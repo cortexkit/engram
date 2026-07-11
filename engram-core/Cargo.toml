@@ -1,0 +1,23 @@
+[package]
+name = "engram-core"
+description = "Pure logic for CortexKit engram: envelope, manifest DAG, DO state machines, capture/restore protocols. No subc dependency."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+blake3 = { workspace = true }
+chacha20poly1305 = { workspace = true }
+ed25519-dalek = { workspace = true }
+hkdf = { workspace = true }
+sha2 = { workspace = true }
+argon2 = { workspace = true }
+zeroize = { workspace = true }
+rand_core = { workspace = true }
+zstd = { workspace = true }
+fastcdc = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = "1"

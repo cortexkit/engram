@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = ["engram-core", "engram-module"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "UNLICENSED"
+repository = "https://github.com/cortexkit/engram"
+
+[workspace.dependencies]
+engram-core = { path = "engram-core" }
+
+# Crypto — boring on purpose (design §4 E7): RustCrypto + BLAKE3 + dalek.
+blake3 = "1"
+chacha20poly1305 = "0.10"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+hkdf = "0.12"
+sha2 = "0.10"
+argon2 = "0.5"
+zeroize = { version = "1", features = ["derive"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+
+# Compression / chunking
+zstd = "0.13"
+fastcdc = "3"
+
+# Serialization (canonical encodings are hand-rolled per design §6.1;
+# serde only for local config/state, never for wire formats)
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Errors / util
+thiserror = "2"
+
+[profile.release]
+lto = "thin"

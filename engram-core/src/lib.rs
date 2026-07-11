@@ -1,0 +1,41 @@
+//! engram-core — pure logic for CortexKit's zero-knowledge backup module.
+//!
+//! Everything in this crate is deterministic, side-effect-free logic:
+//! the cryptographic envelope, canonical wire encodings, the manifest
+//! DAG, and the cloud-plane state machines (modeled in-memory so the
+//! schedule suites can exhaustively interleave them). No I/O, no subc
+//! dependency, no network. The `engram-module` crate wires this into
+//! the fleet.
+//!
+//! The normative source for every rule implemented here is
+//! `docs/engram-design-v3.md` (frozen 2026-07-11). Requirement IDs in
+//! comments (REQ-*) refer to `docs/requirements.tsv` rows.
+
+pub mod envelope;
+
+/// Protocol-wide constants pinned by `ENGRAM_FMT = 1`.
+///
+/// A change to any value here is a format break and requires fmt = 2
+/// (design §4: the format version pins the entire suite; nothing is
+/// negotiated).
+pub mod fmt {
+    /// The one and only format version this crate reads and writes.
+    pub const ENGRAM_FMT: u8 = 1;
+
+    /// Object header magic ("ENGR").
+    pub const OBJECT_MAGIC: [u8; 4] = *b"ENGR";
+
+    /// Recovery wrapper magic ("ENGW") — its own frame, never an object.
+    pub const WRAPPER_MAGIC: [u8; 4] = *b"ENGW";
+
+    /// §4.3 object header length: magic 4 + fmt 1 + object_type 1 +
+    /// key_epoch 4 + encoding_id 1 + nonce 24 + ct_len 8.
+    pub const OBJECT_HEADER_LEN: usize = 43;
+
+    /// Plaintext length prefix inside every object: encoded_len u64 +
+    /// raw_len u64.
+    pub const PLAINTEXT_PREFIX_LEN: usize = 16;
+
+    /// AEAD tag length (XChaCha20-Poly1305).
+    pub const TAG_LEN: usize = 16;
+}

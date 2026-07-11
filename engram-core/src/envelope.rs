@@ -1,0 +1,468 @@
+//! The cryptographic envelope (design §4, normative).
+//!
+//! This module implements exactly two things in the first spike slice:
+//! role-separated key derivation (§4.1) and the object frame
+//! encode/decode with its mandatory decode order (§4.3). Golden vectors
+//! (§4.7) pin every byte; see `tests/vectors.rs` once generated.
+
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use hkdf::Hkdf;
+use sha2::Sha256;
+use zeroize::Zeroizing;
+
+use crate::fmt;
+
+/// Key-derivation roles (§4.1). A key derived for one role MUST never
+/// be used in another — enforced by construction: the role tag is part
+/// of the HKDF info string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Chunk,
+    Manifest,
+    Index,
+    Journal,
+}
+
+impl Role {
+    fn tag(self) -> &'static str {
+        match self {
+            Role::Chunk => "chunk",
+            Role::Manifest => "manifest",
+            Role::Index => "index",
+            Role::Journal => "journal",
+        }
+    }
+}
+
+/// Object types (§4.3 header field). The closed set for fmt = 1;
+/// unknown values fail closed at decode (§4.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ObjectType {
+    Chunk = 0,
+    Slab = 1,
+    Manifest = 2,
+    HeaderArchive = 3,
+    Token = 4,
+    JournalIntent = 5,
+    TokenHeaderArchive = 6,
+}
+
+impl ObjectType {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        Some(match v {
+            0 => Self::Chunk,
+            1 => Self::Slab,
+            2 => Self::Manifest,
+            3 => Self::HeaderArchive,
+            4 => Self::Token,
+            5 => Self::JournalIntent,
+            6 => Self::TokenHeaderArchive,
+            _ => return None,
+        })
+    }
+
+    /// Which role's subkey encrypts this object type.
+    pub fn role(self) -> Role {
+        match self {
+            Self::Chunk | Self::Slab => Role::Chunk,
+            Self::Manifest | Self::HeaderArchive | Self::Token | Self::TokenHeaderArchive => {
+                Role::Manifest
+            }
+            Self::JournalIntent => Role::Journal,
+        }
+    }
+}
+
+/// Encoding ids (§4.3): 0 = raw, 1 = zstd. Closed set for fmt = 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Encoding {
+    Raw = 0,
+    Zstd = 1,
+}
+
+impl Encoding {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        Some(match v {
+            0 => Self::Raw,
+            1 => Self::Zstd,
+            _ => return None,
+        })
+    }
+}
+
+/// Everything that binds a per-object key (§4.2). The key is bound to
+/// the protocol version, account, key epoch, object type, object id,
+/// and encoding — a server that swaps blob A for blob B produces an
+/// AEAD failure, not a confused parser.
+pub struct ObjectContext {
+    pub account_id: [u8; 16],
+    pub keyset_id: [u8; 16],
+    pub key_epoch: u32,
+    pub object_type: ObjectType,
+    pub object_id: [u8; 16],
+    pub encoding: Encoding,
+}
+
+/// Per-type plaintext caps (§4.3/§12.3). Anything over cap is rejected
+/// before allocation.
+fn raw_len_cap(object_type: ObjectType) -> u64 {
+    match object_type {
+        // Chunk raw cap is 4 MiB HARD (closure arithmetic; CDC max).
+        ObjectType::Chunk | ObjectType::Slab => 4 * 1024 * 1024,
+        // Manifests and archives may resolve large logical state.
+        ObjectType::Manifest | ObjectType::HeaderArchive => 256 * 1024 * 1024,
+        ObjectType::Token | ObjectType::JournalIntent | ObjectType::TokenHeaderArchive => {
+            1024 * 1024
+        }
+    }
+}
+
+/// Per-type whole-wire caps (§12.3, closure finding 11: ONE arithmetic —
+/// `wire_len = 43 + ct_len`, caps include the header).
+pub fn wire_cap(object_type: ObjectType) -> u64 {
+    const H: u64 = fmt::OBJECT_HEADER_LEN as u64;
+    match object_type {
+        ObjectType::Chunk | ObjectType::Slab => 5 * 1024 * 1024 + H,
+        ObjectType::Manifest | ObjectType::HeaderArchive => 16 * 1024 * 1024 + H,
+        ObjectType::Token | ObjectType::JournalIntent | ObjectType::TokenHeaderArchive => {
+            1024 * 1024 + H
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum EnvelopeError {
+    /// The single collapsed remote-integrity outcome (§4.6). All
+    /// integrity failures — tag, digest, decompression, caps — map here
+    /// before anything crosses a wire or a log boundary; the detailed
+    /// cause below exists for LOCAL diagnostics only (§15 redaction).
+    #[error("object corrupt")]
+    ObjectCorrupt,
+    #[error("unknown critical field (fail closed, §4.4)")]
+    UnknownCritical,
+    #[error("over cap (§4.3: reject before allocation)")]
+    OverCap,
+    #[error("malformed frame")]
+    Malformed,
+}
+
+/// Derive the role subkey, then the per-object key (§4.1/§4.2).
+///
+/// `info = "engram/v1/" || role || "/" || fmt || account || epoch ||
+/// object_type || object_id || encoding` — every field that must bind
+/// the key is inside the info string, so two contexts differing in any
+/// field derive unrelated keys.
+pub fn object_key(bmk: &[u8; 32], ctx: &ObjectContext) -> Zeroizing<[u8; 32]> {
+    let hk = Hkdf::<Sha256>::new(Some(&ctx.keyset_id), bmk);
+    let mut info = Vec::with_capacity(64);
+    info.extend_from_slice(b"engram/v1/");
+    info.extend_from_slice(ctx.object_type.role().tag().as_bytes());
+    info.push(b'/');
+    info.push(fmt::ENGRAM_FMT);
+    info.extend_from_slice(&ctx.account_id);
+    info.extend_from_slice(&ctx.key_epoch.to_le_bytes());
+    info.push(ctx.object_type as u8);
+    info.extend_from_slice(&ctx.object_id);
+    info.push(ctx.encoding as u8);
+
+    let mut okm = Zeroizing::new([0u8; 32]);
+    hk.expand(&info, okm.as_mut())
+        .expect("32-byte OKM is always valid for HKDF-SHA256");
+    okm
+}
+
+/// §5.2 bucket table over ct_len: 4 KiB steps to 64 KiB, 16 KiB steps
+/// to 256 KiB, 64 KiB steps to 1 MiB, 256 KiB steps to 4 MiB, one 5 MiB
+/// guard bucket. Manifests/tokens use their own multiples at the call
+/// site; this is the chunk-class table.
+pub fn bucket_ct_len(ct_len: u64) -> Option<u64> {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    let step = match ct_len {
+        0..=65_536 => 4 * KIB,
+        ..=262_144 => 16 * KIB,
+        ..=1_048_576 => 64 * KIB,
+        ..=4_194_304 => 256 * KIB,
+        ..=5_242_880 => return Some(5 * MIB), // guard bucket
+        _ => return None,
+    };
+    Some(ct_len.div_ceil(step) * step)
+}
+
+/// Encode one object (§4.3): compress per encoding, build the canonical
+/// plaintext `encoded_len | raw_len | payload | padding`, pad the
+/// ciphertext length to its bucket, AEAD-seal with the header as AAD.
+///
+/// Returns the full wire bytes `header || ciphertext`.
+pub fn seal(
+    bmk: &[u8; 32],
+    ctx: &ObjectContext,
+    nonce: &[u8; 24],
+    content: &[u8],
+) -> Result<Vec<u8>, EnvelopeError> {
+    let raw_len = content.len() as u64;
+    if raw_len > raw_len_cap(ctx.object_type) {
+        return Err(EnvelopeError::OverCap);
+    }
+
+    let payload: Vec<u8> = match ctx.encoding {
+        Encoding::Raw => content.to_vec(),
+        Encoding::Zstd => zstd::bulk::compress(content, 12).map_err(|_| EnvelopeError::Malformed)?,
+    };
+    let encoded_len = payload.len() as u64;
+
+    // Canonical plaintext: prefix + payload, then zero padding chosen so
+    // ct_len (= 16-prefix + payload + pad + 16-tag ... i.e. plaintext+16)
+    // lands exactly on its bucket boundary (closure finding 11).
+    let unpadded_ct = fmt::PLAINTEXT_PREFIX_LEN as u64 + encoded_len + fmt::TAG_LEN as u64;
+    let target_ct = bucket_ct_len(unpadded_ct).ok_or(EnvelopeError::OverCap)?;
+    let pad = (target_ct - unpadded_ct) as usize;
+
+    let mut plaintext =
+        Vec::with_capacity(fmt::PLAINTEXT_PREFIX_LEN + payload.len() + pad);
+    plaintext.extend_from_slice(&encoded_len.to_le_bytes());
+    plaintext.extend_from_slice(&raw_len.to_le_bytes());
+    plaintext.extend_from_slice(&payload);
+    plaintext.resize(plaintext.len() + pad, 0);
+
+    let ct_len = plaintext.len() as u64 + fmt::TAG_LEN as u64;
+    debug_assert_eq!(ct_len, target_ct);
+
+    let header = encode_header(ctx, nonce, ct_len);
+    let key = object_key(bmk, ctx);
+    let cipher = XChaCha20Poly1305::new(key.as_ref().into());
+    let ciphertext = cipher
+        .encrypt(
+            XNonce::from_slice(nonce),
+            Payload { msg: &plaintext, aad: &header },
+        )
+        .map_err(|_| EnvelopeError::ObjectCorrupt)?;
+
+    let mut wire = header;
+    wire.extend_from_slice(&ciphertext);
+    if wire.len() as u64 > wire_cap(ctx.object_type) {
+        return Err(EnvelopeError::OverCap);
+    }
+    Ok(wire)
+}
+
+/// Parsed object header (plaintext, = AAD).
+#[derive(Debug)]
+pub struct Header {
+    pub object_type: ObjectType,
+    pub key_epoch: u32,
+    pub encoding: Encoding,
+    pub nonce: [u8; 24],
+    pub ct_len: u64,
+}
+
+fn encode_header(ctx: &ObjectContext, nonce: &[u8; 24], ct_len: u64) -> Vec<u8> {
+    let mut h = Vec::with_capacity(fmt::OBJECT_HEADER_LEN);
+    h.extend_from_slice(&fmt::OBJECT_MAGIC);
+    h.push(fmt::ENGRAM_FMT);
+    h.push(ctx.object_type as u8);
+    h.extend_from_slice(&ctx.key_epoch.to_le_bytes());
+    h.push(ctx.encoding as u8);
+    h.extend_from_slice(nonce);
+    h.extend_from_slice(&ct_len.to_le_bytes());
+    debug_assert_eq!(h.len(), fmt::OBJECT_HEADER_LEN);
+    h
+}
+
+/// Parse a header with hard field limits (§4.3 decode order step 1).
+/// Unknown object_type / encoding / fmt fail CLOSED (§4.4) — a v1
+/// reader must cleanly refuse a fmt=2 object, never misparse it.
+pub fn parse_header(wire: &[u8]) -> Result<Header, EnvelopeError> {
+    if wire.len() < fmt::OBJECT_HEADER_LEN {
+        return Err(EnvelopeError::Malformed);
+    }
+    if wire[0..4] != fmt::OBJECT_MAGIC {
+        return Err(EnvelopeError::Malformed);
+    }
+    if wire[4] != fmt::ENGRAM_FMT {
+        return Err(EnvelopeError::UnknownCritical);
+    }
+    let object_type = ObjectType::from_u8(wire[5]).ok_or(EnvelopeError::UnknownCritical)?;
+    let key_epoch = u32::from_le_bytes(wire[6..10].try_into().unwrap());
+    let encoding = Encoding::from_u8(wire[10]).ok_or(EnvelopeError::UnknownCritical)?;
+    let nonce: [u8; 24] = wire[11..35].try_into().unwrap();
+    let ct_len = u64::from_le_bytes(wire[35..43].try_into().unwrap());
+
+    // Cap check BEFORE any allocation sized by ct_len (§4.3).
+    if fmt::OBJECT_HEADER_LEN as u64 + ct_len > wire_cap(object_type) {
+        return Err(EnvelopeError::OverCap);
+    }
+    Ok(Header { object_type, key_epoch, encoding, nonce, ct_len })
+}
+
+/// Decode one object under the MANDATORY order (§4.3): parse header →
+/// derive key → AEAD verify+decrypt → read canonical lengths →
+/// decompress with pre-allocation cap → caller verifies BLAKE3 against
+/// the manifest entry. Decompression of unauthenticated bytes never
+/// happens: the AEAD open precedes any zstd call.
+///
+/// `expected` carries the binding fields the caller knows from the
+/// manifest ref; a swapped blob fails the AEAD because the key context
+/// differs (§4.2).
+pub fn open(
+    bmk: &[u8; 32],
+    expected: &ObjectContext,
+    wire: &[u8],
+) -> Result<Vec<u8>, EnvelopeError> {
+    let header = parse_header(wire)?;
+    // Header fields must agree with the expected context; a mismatch is
+    // treated identically to a tag failure (one collapsed outcome, §4.6).
+    if header.object_type != expected.object_type
+        || header.key_epoch != expected.key_epoch
+        || header.encoding != expected.encoding
+    {
+        return Err(EnvelopeError::ObjectCorrupt);
+    }
+    let body = &wire[fmt::OBJECT_HEADER_LEN..];
+    if body.len() as u64 != header.ct_len {
+        return Err(EnvelopeError::Malformed);
+    }
+
+    let key = object_key(bmk, expected);
+    let cipher = XChaCha20Poly1305::new(key.as_ref().into());
+    let aad = &wire[..fmt::OBJECT_HEADER_LEN];
+    let plaintext = cipher
+        .decrypt(XNonce::from_slice(&header.nonce), Payload { msg: body, aad })
+        .map_err(|_| EnvelopeError::ObjectCorrupt)?;
+
+    // Canonical length framing (V13/REQ-ENV-PAD): consume exactly
+    // encoded_len, verify raw_len exactly, reject bad length relations.
+    if plaintext.len() < fmt::PLAINTEXT_PREFIX_LEN {
+        return Err(EnvelopeError::ObjectCorrupt);
+    }
+    let encoded_len = u64::from_le_bytes(plaintext[0..8].try_into().unwrap());
+    let raw_len = u64::from_le_bytes(plaintext[8..16].try_into().unwrap());
+    if raw_len > raw_len_cap(expected.object_type) {
+        return Err(EnvelopeError::OverCap);
+    }
+    let payload_end = fmt::PLAINTEXT_PREFIX_LEN as u64 + encoded_len;
+    if payload_end > plaintext.len() as u64 {
+        return Err(EnvelopeError::ObjectCorrupt);
+    }
+    let payload = &plaintext[fmt::PLAINTEXT_PREFIX_LEN..payload_end as usize];
+    // Padding beyond payload_end is authenticated zeros — discarded
+    // without inspection (its authenticity came from the AEAD).
+
+    let content = match expected.encoding {
+        Encoding::Raw => {
+            if encoded_len != raw_len {
+                return Err(EnvelopeError::ObjectCorrupt);
+            }
+            payload.to_vec()
+        }
+        Encoding::Zstd => {
+            let out = zstd::bulk::decompress(payload, raw_len as usize)
+                .map_err(|_| EnvelopeError::ObjectCorrupt)?;
+            if out.len() as u64 != raw_len {
+                return Err(EnvelopeError::ObjectCorrupt);
+            }
+            out
+        }
+    };
+    Ok(content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx(object_type: ObjectType, encoding: Encoding) -> ObjectContext {
+        ObjectContext {
+            account_id: [7u8; 16],
+            keyset_id: [9u8; 16],
+            key_epoch: 3,
+            object_type,
+            object_id: [0xAB; 16],
+            encoding,
+        }
+    }
+
+    const BMK: [u8; 32] = [0x42; 32];
+    const NONCE: [u8; 24] = [0x11; 24];
+
+    #[test]
+    fn roundtrip_zstd_chunk() {
+        let content = vec![7u8; 100_000];
+        let c = ctx(ObjectType::Chunk, Encoding::Zstd);
+        let wire = seal(&BMK, &c, &NONCE, &content).unwrap();
+        assert_eq!(open(&BMK, &c, &wire).unwrap(), content);
+    }
+
+    #[test]
+    fn ciphertext_lands_exactly_on_bucket() {
+        let content = vec![3u8; 10_000];
+        let c = ctx(ObjectType::Chunk, Encoding::Raw);
+        let wire = seal(&BMK, &c, &NONCE, &content).unwrap();
+        let h = parse_header(&wire).unwrap();
+        assert_eq!(bucket_ct_len(h.ct_len).unwrap(), h.ct_len, "padded to boundary");
+    }
+
+    #[test]
+    fn header_tamper_fails_aead() {
+        let content = b"attack at dawn".to_vec();
+        let c = ctx(ObjectType::Chunk, Encoding::Raw);
+        let mut wire = seal(&BMK, &c, &NONCE, &content).unwrap();
+        wire[6] ^= 1; // flip a key_epoch bit
+        // Tampered epoch = context mismatch = ObjectCorrupt (collapsed).
+        assert_eq!(open(&BMK, &c, &wire).unwrap_err(), EnvelopeError::ObjectCorrupt);
+    }
+
+    #[test]
+    fn swapped_object_id_fails_key_binding() {
+        let content = b"content under id A".to_vec();
+        let c_a = ctx(ObjectType::Chunk, Encoding::Raw);
+        let wire = seal(&BMK, &c_a, &NONCE, &content).unwrap();
+        let mut c_b = ctx(ObjectType::Chunk, Encoding::Raw);
+        c_b.object_id = [0xCD; 16];
+        // Same header bytes, different expected id → different key → tag
+        // failure. This is REQ-4-1's "server swaps blob A for B" case.
+        assert_eq!(open(&BMK, &c_b, &wire).unwrap_err(), EnvelopeError::ObjectCorrupt);
+    }
+
+    #[test]
+    fn zstd_bomb_with_bad_tag_fails_before_decompression() {
+        // 4.7 vector (f): a valid-looking frame whose tag is broken must
+        // die at AEAD, provably before any zstd allocation. We assert the
+        // error class; the allocation hook lands with the golden-vector
+        // harness.
+        let content = vec![0u8; 1_000_000]; // compresses absurdly well
+        let c = ctx(ObjectType::Chunk, Encoding::Zstd);
+        let mut wire = seal(&BMK, &c, &NONCE, &content).unwrap();
+        let last = wire.len() - 1;
+        wire[last] ^= 0xFF; // break the tag
+        assert_eq!(open(&BMK, &c, &wire).unwrap_err(), EnvelopeError::ObjectCorrupt);
+    }
+
+    #[test]
+    fn unknown_fmt_fails_closed() {
+        let content = b"x".to_vec();
+        let c = ctx(ObjectType::Chunk, Encoding::Raw);
+        let mut wire = seal(&BMK, &c, &NONCE, &content).unwrap();
+        wire[4] = 2; // fmt=2
+        assert_eq!(open(&BMK, &c, &wire).unwrap_err(), EnvelopeError::UnknownCritical);
+    }
+
+    #[test]
+    fn role_separation_distinct_keys() {
+        let c_chunk = ctx(ObjectType::Chunk, Encoding::Raw);
+        let c_manifest = ObjectContext { object_type: ObjectType::Manifest, ..ctx(ObjectType::Chunk, Encoding::Raw) };
+        assert_ne!(object_key(&BMK, &c_chunk).as_ref(), object_key(&BMK, &c_manifest).as_ref());
+    }
+
+    #[test]
+    fn over_cap_rejected_without_allocation_path() {
+        // A chunk claiming > 5 MiB + 43 wire dies at parse_header.
+        let c = ctx(ObjectType::Chunk, Encoding::Raw);
+        let mut fake = encode_header(&c, &NONCE, 6 * 1024 * 1024);
+        fake.extend_from_slice(&[0u8; 64]);
+        assert_eq!(parse_header(&fake).unwrap_err(), EnvelopeError::OverCap);
+    }
+}
