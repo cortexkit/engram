@@ -16,7 +16,6 @@ argon2 = { workspace = true }
 zeroize = { workspace = true }
 rand_core = { workspace = true }
 zstd = { workspace = true }
-fastcdc = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
