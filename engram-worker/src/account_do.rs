@@ -50,6 +50,13 @@ const KEY_CHAIN_LEN: &str = "chain_len";
 const KEY_NONCES: &str = "nonces";
 const KEY_HEADS: &str = "heads";
 const KEY_GENERATION: &str = "generation";
+const KEY_RESERVATIONS: &str = "reservations";
+
+/// Storage row for one reservation: (intent_digest bytes, bytes,
+/// pin hex ids, state, expires_do_ms) keyed "hex_pub_id:attempt".
+type StoredReservations = std::collections::BTreeMap<String, (Vec<u8>, u64, Vec<String>, u8, u64)>;
+const KEY_OBJECTS: &str = "objects";
+const KEY_QUOTA: &str = "quota";
 
 impl EngramAccountDo {
     async fn load_state(&self) -> Result<GatewayState> {
@@ -71,12 +78,56 @@ impl EngramAccountDo {
             storage.get(KEY_HEADS).await.ok().flatten().unwrap_or_default();
         let account_generation: u32 =
             storage.get(KEY_GENERATION).await.ok().flatten().unwrap_or(0);
+        // (bytes, quarantined, pin_count) rows keyed by hex object id.
+        let objects: std::collections::BTreeMap<String, (u64, bool, u32)> =
+            storage.get(KEY_OBJECTS).await.ok().flatten().unwrap_or_default();
+        // Serialized reservation rows keyed "hex_pub_id:attempt".
+        let reservations: StoredReservations =
+            storage.get(KEY_RESERVATIONS).await.ok().flatten().unwrap_or_default();
+        // (quota_bytes, used_bytes); the quota default is the v1 free
+        // tier until entitlements land (design §12.2).
+        let (quota_bytes, used_bytes): (u64, u64) = storage
+            .get(KEY_QUOTA)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or((10 << 30, 0));
 
         let mut gs = GatewayState {
             chain,
             account_generation,
+            quota_bytes,
+            used_bytes,
             ..Default::default()
         };
+        for (hex_oid, row) in objects {
+            if let Some(oid) = hex_to_array::<16>(&hex_oid) {
+                gs.objects.insert(oid, row);
+            }
+        }
+        for (key, (intent, bytes, pin_hex, st, exp)) in reservations {
+            let Some((hex_pub, attempt_s)) = key.split_once(':') else { continue };
+            let (Some(pub_id), Ok(attempt), Ok(intent_digest)) = (
+                hex_to_array::<16>(hex_pub),
+                attempt_s.parse::<u32>(),
+                <[u8; 32]>::try_from(intent.as_slice()),
+            ) else {
+                continue;
+            };
+            let pins = pin_hex.iter().filter_map(|h| hex_to_array::<16>(h)).collect();
+            gs.reservations.insert(
+                (pub_id, attempt),
+                engram_core::cloud::gateway::ReservationRow {
+                    pub_id,
+                    attempt,
+                    intent_digest,
+                    bytes,
+                    pins,
+                    state: st,
+                    expires_do_ms: exp,
+                },
+            );
+        }
         for (hex_nonce, exp) in nonces {
             if let Some(n) = hex_to_array::<24>(&hex_nonce) {
                 gs.nonces.insert(n, exp);
@@ -116,6 +167,27 @@ impl EngramAccountDo {
             .collect();
         storage.put(KEY_HEADS, heads).await?;
         storage.put(KEY_GENERATION, gs.account_generation).await?;
+        let objects: std::collections::BTreeMap<String, (u64, bool, u32)> =
+            gs.objects.iter().map(|(o, row)| (hex(o), *row)).collect();
+        storage.put(KEY_OBJECTS, objects).await?;
+        let reservations: StoredReservations =
+            gs.reservations
+                .iter()
+                .map(|((p, a), r)| {
+                    (
+                        format!("{}:{}", hex(p), a),
+                        (
+                            r.intent_digest.to_vec(),
+                            r.bytes,
+                            r.pins.iter().map(|x| hex(x)).collect(),
+                            r.state,
+                            r.expires_do_ms,
+                        ),
+                    )
+                })
+                .collect();
+        storage.put(KEY_RESERVATIONS, reservations).await?;
+        storage.put(KEY_QUOTA, (gs.quota_bytes, gs.used_bytes)).await?;
         Ok(())
     }
 
@@ -144,6 +216,11 @@ impl EngramAccountDo {
                         serde_json::json!({"ok":"control_appended","head":hex(&head),"seq":seq})
                     }
                     GatewayOk::HeadCasOk => serde_json::json!({"ok":"head_cas"}),
+                    GatewayOk::Reserved => serde_json::json!({"ok":"reserved"}),
+                    GatewayOk::ObjectCommitted => serde_json::json!({"ok":"object_committed"}),
+                    GatewayOk::ReservationState(s) => {
+                        serde_json::json!({"ok":"reservation_state","state":s})
+                    }
                 };
                 Response::from_json(&payload)
             }

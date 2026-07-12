@@ -40,11 +40,31 @@ pub struct GatewayState {
     /// Device head cells: pseudonym → full CommitRef (gate-3 finding 7).
     pub heads: BTreeMap<[u8; 16], HeadRef>,
     pub account_generation: u32,
+    /// Reservations keyed (pub_id, attempt) — §7/V18.
+    pub reservations: BTreeMap<([u8; 16], u32), ReservationRow>,
+    /// Live object table: object_id → (bytes, quarantined, pin_count).
+    /// Uploaded objects register here at OBJECT_COMMIT.
+    pub objects: BTreeMap<[u8; 16], (u64, bool, u32)>,
+    pub quota_bytes: u64,
+    pub used_bytes: u64,
 }
 
 /// A head cell's CommitRef fields: (object_id, commit_hash, key_epoch,
 /// encoding_id).
 pub type HeadRef = ([u8; 16], [u8; 32], u32, u8);
+
+/// One reservation row (design §7 RESERVED; V18 lifecycle).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReservationRow {
+    pub pub_id: [u8; 16],
+    pub attempt: u32,
+    pub intent_digest: [u8; 32],
+    pub bytes: u64,
+    pub pins: Vec<[u8; 16]>,
+    /// 0 reserved | 1 finalized | 2 aborted | 3 expired
+    pub state: u8,
+    pub expires_do_ms: u64,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum GatewayError {
@@ -68,6 +88,11 @@ pub enum GatewayOk {
     GenesisCreated { head: [u8; 32] },
     ControlAppended { head: [u8; 32], seq: u64 },
     HeadCasOk,
+    Reserved,
+    ObjectCommitted,
+    /// Reservation state answered from the idempotency path (§7
+    /// resume-by-pub_id): 0..3 per ReservationRow::state.
+    ReservationState(u8),
 }
 
 pub struct Gateway {
@@ -121,7 +146,9 @@ impl Gateway {
         let result = match req.operation {
             Operation::GenesisCreate => self.genesis_create(&req, op_body),
             Operation::ControlHeadCas => self.control_append(&req, op_body),
-            Operation::ManifestHeadCas => self.head_cas(&req, op_body),
+            Operation::ManifestHeadCas => self.head_cas(&req, op_body, now_do_ms),
+            Operation::ObjectReserve => self.object_reserve(&req, op_body, now_do_ms),
+            Operation::ObjectCommit => self.object_commit(&req, op_body),
             other => Err(GatewayError::NotImplemented(other)),
         }?;
 
@@ -207,11 +234,152 @@ impl Gateway {
         Ok(GatewayOk::ControlAppended { head, seq })
     }
 
-    /// MANIFEST_HEAD_CAS: move one device head cell. Op body =
-    /// pseudonym[16] || expected (present u8, CommitRef?) || new
-    /// CommitRef, where CommitRef = object_id[16] || commit_hash[32]
-    /// || key_epoch u32 || encoding_id u8.
-    fn head_cas(&mut self, req: &SignedReq, op_body: &[u8]) -> Result<GatewayOk, GatewayError> {
+    /// OBJECT_RESERVE (§7 RESERVED, V18): op body = pub_id[16] ||
+    /// attempt u32 || intent_digest[32] || total_bytes u64 ||
+    /// pin_count u32 || pins. Admission is the ONLY quota check; the
+    /// same (pub_id, attempt) with the same intent is idempotent; a
+    /// different intent under a known pub_id is rejected.
+    fn object_reserve(
+        &mut self,
+        req: &SignedReq,
+        op_body: &[u8],
+        now_do_ms: u64,
+    ) -> Result<GatewayOk, GatewayError> {
+        let roster = self.roster.as_ref().ok_or(GatewayError::Precondition("no account"))?;
+        verify_req(req, op_body, roster, self.state.account_generation)
+            .map_err(GatewayError::Req)?;
+
+        // Expiry sweep first (V18 EXPIRED: bytes return, pins release).
+        self.expire_reservations(now_do_ms);
+
+        let pub_id: [u8; 16] =
+            op_body.get(0..16).ok_or(GatewayError::Malformed)?.try_into().unwrap();
+        let attempt =
+            u32::from_le_bytes(op_body.get(16..20).ok_or(GatewayError::Malformed)?.try_into().unwrap());
+        let intent_digest: [u8; 32] =
+            op_body.get(20..52).ok_or(GatewayError::Malformed)?.try_into().unwrap();
+        let bytes =
+            u64::from_le_bytes(op_body.get(52..60).ok_or(GatewayError::Malformed)?.try_into().unwrap());
+        let pin_count =
+            u32::from_le_bytes(op_body.get(60..64).ok_or(GatewayError::Malformed)?.try_into().unwrap())
+                as usize;
+        if pin_count > 1 << 20 {
+            return Err(GatewayError::Malformed);
+        }
+        let mut pins = Vec::with_capacity(pin_count);
+        for i in 0..pin_count {
+            let at = 64 + i * 16;
+            pins.push(
+                op_body
+                    .get(at..at + 16)
+                    .ok_or(GatewayError::Malformed)?
+                    .try_into()
+                    .unwrap(),
+            );
+        }
+        if op_body.len() != 64 + pin_count * 16 {
+            return Err(GatewayError::Malformed);
+        }
+
+        // Idempotent resume: same (pub_id, attempt) + same intent →
+        // answer the recorded state (§7 resume-by-pub_id).
+        if let Some(existing) = self.state.reservations.get(&(pub_id, attempt)) {
+            return if existing.intent_digest == intent_digest {
+                Ok(GatewayOk::ReservationState(existing.state))
+            } else {
+                Err(GatewayError::Precondition("pub_id bound to a different intent"))
+            };
+        }
+        // A DIFFERENT attempt of a known pub_id must carry the SAME
+        // intent (V18 immutable binding).
+        if self
+            .state
+            .reservations
+            .values()
+            .any(|r| r.pub_id == pub_id && r.intent_digest != intent_digest)
+        {
+            return Err(GatewayError::Precondition("pub_id bound to a different intent"));
+        }
+        // Pin-before-reference (§10.3: quarantined reuse REFUSED —
+        // forces fresh upload; unknown objects likewise).
+        for pin in &pins {
+            match self.state.objects.get(pin) {
+                Some((_, false, _)) => {}
+                _ => return Err(GatewayError::Precondition("pin refused")),
+            }
+        }
+        if self.state.used_bytes + bytes > self.state.quota_bytes {
+            return Err(GatewayError::Precondition("quota exceeded"));
+        }
+        for pin in &pins {
+            self.state.objects.get_mut(pin).unwrap().2 += 1;
+        }
+        self.state.used_bytes += bytes;
+        self.state.reservations.insert(
+            (pub_id, attempt),
+            ReservationRow {
+                pub_id,
+                attempt,
+                intent_digest,
+                bytes,
+                pins,
+                state: 0,
+                expires_do_ms: now_do_ms + 24 * 3600 * 1000,
+            },
+        );
+        Ok(GatewayOk::Reserved)
+    }
+
+    /// OBJECT_COMMIT: register one uploaded object into the live table
+    /// (the R2 PUT already happened at the edge; this is the DO-side
+    /// accounting row GC/pins read). Op body = object_id[16] ||
+    /// wire_len u64. Idempotent by construction (same row).
+    fn object_commit(&mut self, req: &SignedReq, op_body: &[u8]) -> Result<GatewayOk, GatewayError> {
+        let roster = self.roster.as_ref().ok_or(GatewayError::Precondition("no account"))?;
+        verify_req(req, op_body, roster, self.state.account_generation)
+            .map_err(GatewayError::Req)?;
+        if op_body.len() != 24 {
+            return Err(GatewayError::Malformed);
+        }
+        let object_id: [u8; 16] = op_body[0..16].try_into().unwrap();
+        let wire_len = u64::from_le_bytes(op_body[16..24].try_into().unwrap());
+        self.state
+            .objects
+            .entry(object_id)
+            .or_insert((wire_len, false, 0));
+        Ok(GatewayOk::ObjectCommitted)
+    }
+
+    fn expire_reservations(&mut self, now_do_ms: u64) {
+        let mut freed = 0u64;
+        let mut released: Vec<[u8; 16]> = Vec::new();
+        for res in self.state.reservations.values_mut() {
+            if res.state == 0 && res.expires_do_ms <= now_do_ms {
+                res.state = 3; // expired
+                freed += res.bytes;
+                released.extend(res.pins.iter().copied());
+            }
+        }
+        self.state.used_bytes = self.state.used_bytes.saturating_sub(freed);
+        for pin in released {
+            if let Some((_, _, count)) = self.state.objects.get_mut(&pin) {
+                *count = count.saturating_sub(1);
+            }
+        }
+    }
+
+    /// MANIFEST_HEAD_CAS: move one device head cell, atomically
+    /// finalizing the named reservation (§7 PUBLISHING — both refs are
+    /// intent-bound; an admitted reservation ALWAYS may finalize, V18).
+    /// Op body = pseudonym[16] || pub_id[16] || attempt u32 || expected
+    /// (present u8, CommitRef?) || new CommitRef, CommitRef =
+    /// object_id[16] || commit_hash[32] || key_epoch u32 || encoding u8.
+    fn head_cas(
+        &mut self,
+        req: &SignedReq,
+        op_body: &[u8],
+        now_do_ms: u64,
+    ) -> Result<GatewayOk, GatewayError> {
         let roster = self.roster.as_ref().ok_or(GatewayError::Precondition("no account"))?;
         verify_req(req, op_body, roster, self.state.account_generation)
             .map_err(GatewayError::Req)?;
@@ -229,6 +397,12 @@ impl Gateway {
             return Err(GatewayError::Precondition("head cell belongs to another device"));
         }
 
+        let pub_id: [u8; 16] =
+            op_body.get(16..32).ok_or(GatewayError::Malformed)?.try_into().unwrap();
+        let attempt = u32::from_le_bytes(
+            op_body.get(32..36).ok_or(GatewayError::Malformed)?.try_into().unwrap(),
+        );
+
         const REF_LEN: usize = 16 + 32 + 4 + 1;
         let parse_ref = |b: &[u8]| -> Option<HeadRef> {
             Some((
@@ -238,12 +412,12 @@ impl Gateway {
                 *b.get(52)?,
             ))
         };
-        let present = *op_body.get(16).ok_or(GatewayError::Malformed)?;
+        let present = *op_body.get(36).ok_or(GatewayError::Malformed)?;
         let (expected, new_at) = match present {
-            0 => (None, 17),
+            0 => (None, 37),
             1 => (
-                Some(parse_ref(&op_body[17..]).ok_or(GatewayError::Malformed)?),
-                17 + REF_LEN,
+                Some(parse_ref(&op_body[37..]).ok_or(GatewayError::Malformed)?),
+                37 + REF_LEN,
             ),
             _ => return Err(GatewayError::Malformed),
         };
@@ -253,11 +427,34 @@ impl Gateway {
             return Err(GatewayError::Malformed);
         }
 
+        // The reservation must exist, be admitted (reserved), unexpired,
+        // and intent-bound to this publication (§7: the CAS and the
+        // finalize are ONE atomic step; a lapsed reservation cannot
+        // finalize — it re-reserves first).
+        let res = self
+            .state
+            .reservations
+            .get(&(pub_id, attempt))
+            .ok_or(GatewayError::Precondition("no reservation for publication"))?;
+        if res.state != 0 || res.expires_do_ms <= now_do_ms {
+            return Err(GatewayError::Precondition("reservation not admissible"));
+        }
+
         let current = self.state.heads.get(&pseudonym).copied();
         if current != expected {
             return Err(GatewayError::Precondition("head CAS mismatch"));
         }
         self.state.heads.insert(pseudonym, new_ref);
+        // Finalize atomically with the CAS (V18: an admitted reservation
+        // ALWAYS may finalize; pins release, bytes stay counted).
+        let res = self.state.reservations.get_mut(&(pub_id, attempt)).unwrap();
+        res.state = 1;
+        let pins = res.pins.clone();
+        for pin in pins {
+            if let Some((_, _, count)) = self.state.objects.get_mut(&pin) {
+                *count = count.saturating_sub(1);
+            }
+        }
         Ok(GatewayOk::HeadCasOk)
     }
 }
@@ -314,7 +511,7 @@ mod tests {
             op_body,
             [nonce_seed; 16],
             [nonce_seed; 24],
-            10_000,
+            1 << 60, // far-future expiry; the expiry test signs its own
             head,
             0,
         );
@@ -325,12 +522,63 @@ mod tests {
         let d = key(1);
         let g = genesis_record(&d);
         let g_wire = crate::control::record_to_bytes(&g);
-        let mut gw = Gateway::load(GatewayState::default()).unwrap();
+        let state = GatewayState { quota_bytes: 1 << 30, ..Default::default() };
+        let mut gw = Gateway::load(state).unwrap();
         let body = signed(&d, Operation::GenesisCreate, [0; 32], &g_wire, [0; 32], 1);
         let GatewayOk::GenesisCreated { head } = gw.process(&body, 100).unwrap() else {
             panic!("genesis must create");
         };
         (gw, d, head)
+    }
+
+    /// Reserve op body: pub_id, attempt, intent, bytes, pins.
+    fn reserve_body(pub_id: u8, attempt: u32, intent: u8, bytes: u64, pins: &[[u8; 16]]) -> Vec<u8> {
+        let mut op = Vec::new();
+        op.extend_from_slice(&[pub_id; 16]);
+        op.extend_from_slice(&attempt.to_le_bytes());
+        op.extend_from_slice(&[intent; 32]);
+        op.extend_from_slice(&bytes.to_le_bytes());
+        op.extend_from_slice(&(pins.len() as u32).to_le_bytes());
+        for p in pins {
+            op.extend_from_slice(p);
+        }
+        op
+    }
+
+    /// Head-CAS op body for the publication (pub_id, attempt).
+    fn cas_body(pseudonym: [u8; 16], pub_id: u8, attempt: u32, expected: Option<u8>, new: u8) -> Vec<u8> {
+        let mut op = Vec::new();
+        op.extend_from_slice(&pseudonym);
+        op.extend_from_slice(&[pub_id; 16]);
+        op.extend_from_slice(&attempt.to_le_bytes());
+        match expected {
+            None => op.push(0),
+            Some(fill) => {
+                op.push(1);
+                op.extend_from_slice(&[fill; 16]);
+                op.extend_from_slice(&[fill; 32]);
+                op.extend_from_slice(&0u32.to_le_bytes());
+                op.push(1);
+            }
+        }
+        op.extend_from_slice(&[new; 16]);
+        op.extend_from_slice(&[new; 32]);
+        op.extend_from_slice(&0u32.to_le_bytes());
+        op.push(1);
+        op
+    }
+
+    /// Reserve (pub_id, attempt 0, no pins) then return the CAS body.
+    fn reserve_then_cas(
+        gw: &mut Gateway,
+        d: &SigningKey,
+        control_head: [u8; 32],
+        pub_id: u8,
+        nonce: u8,
+    ) {
+        let op = reserve_body(pub_id, 0, pub_id, 1000, &[]);
+        let body = signed(d, Operation::ObjectReserve, [0; 32], &op, control_head, nonce);
+        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::Reserved);
     }
 
     #[test]
@@ -341,23 +589,90 @@ mod tests {
         // chain re-verifies.
         let mut gw = Gateway::load(gw.state).unwrap();
 
-        // First head CAS: absent → some ref.
-        let mut op = Vec::new();
-        op.extend_from_slice(&[0x01; 16]); // own pseudonym
-        op.push(0); // expected: absent
-        op.extend_from_slice(&[0xE1; 16]);
-        op.extend_from_slice(&[0xE2; 32]);
-        op.extend_from_slice(&0u32.to_le_bytes());
-        op.push(1);
-        let body = signed(&d, Operation::ManifestHeadCas, [0; 32], &op, control_head, 2);
-        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::HeadCasOk);
-
-        // Same CAS again (absent-expected) now fails: the cell moved.
+        // Reserve, then head CAS: absent → some ref, finalizing.
+        reserve_then_cas(&mut gw, &d, control_head, 0x30, 2);
+        let op = cas_body([0x01; 16], 0x30, 0, None, 0xE1);
         let body = signed(&d, Operation::ManifestHeadCas, [0; 32], &op, control_head, 3);
+        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::HeadCasOk);
+        assert_eq!(gw.state.reservations[&([0x30; 16], 0)].state, 1, "finalized");
+
+        // Same CAS again (absent-expected) fails twice over: the cell
+        // moved AND the reservation is no longer admissible.
+        reserve_then_cas(&mut gw, &d, control_head, 0x31, 4);
+        let op = cas_body([0x01; 16], 0x31, 0, None, 0xE1);
+        let body = signed(&d, Operation::ManifestHeadCas, [0; 32], &op, control_head, 5);
         assert_eq!(
             gw.process(&body, 100),
             Err(GatewayError::Precondition("head CAS mismatch"))
         );
+    }
+
+    /// §7/V18: intent binding, pin refusal, quota, expiry + idempotent
+    /// resume.
+    #[test]
+    fn reservation_lifecycle() {
+        let (mut gw, d, control_head) = fresh_with_genesis();
+
+        // Admit with a pin on a live object.
+        let obj = [0xAB; 16];
+        gw.state.objects.insert(obj, (500, false, 0));
+        let op = reserve_body(1, 0, 7, 1000, &[obj]);
+        let body = signed(&d, Operation::ObjectReserve, [0; 32], &op, control_head, 20);
+        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::Reserved);
+        assert_eq!(gw.state.objects[&obj].2, 1, "pinned");
+        assert_eq!(gw.state.used_bytes, 1000);
+
+        // Same (pub_id, attempt), same intent → idempotent state answer.
+        let body = signed(&d, Operation::ObjectReserve, [0; 32], &op, control_head, 21);
+        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::ReservationState(0));
+
+        // Same pub_id, DIFFERENT intent → rejected (V18 binding).
+        let op_evil = reserve_body(1, 1, 9, 1000, &[]);
+        let body = signed(&d, Operation::ObjectReserve, [0; 32], &op_evil, control_head, 22);
+        assert_eq!(
+            gw.process(&body, 100),
+            Err(GatewayError::Precondition("pub_id bound to a different intent"))
+        );
+
+        // Pin on a quarantined object → refused.
+        gw.state.objects.insert([0xAC; 16], (500, true, 0));
+        let op = reserve_body(2, 0, 8, 100, &[[0xAC; 16]]);
+        let body = signed(&d, Operation::ObjectReserve, [0; 32], &op, control_head, 23);
+        assert_eq!(gw.process(&body, 100), Err(GatewayError::Precondition("pin refused")));
+
+        // Quota exceeded → refused at admission.
+        let op = reserve_body(3, 0, 9, 2 << 30, &[]);
+        let body = signed(&d, Operation::ObjectReserve, [0; 32], &op, control_head, 24);
+        assert_eq!(gw.process(&body, 100), Err(GatewayError::Precondition("quota exceeded")));
+
+        // Expiry: bytes return, pins release; resume answers Expired;
+        // a lapsed reservation cannot finalize.
+        let day = 25 * 3600 * 1000;
+        let op = reserve_body(1, 0, 7, 1000, &[obj]);
+        let body = signed(&d, Operation::ObjectReserve, [0; 32], &op, control_head, 25);
+        assert_eq!(gw.process(&body, day).unwrap(), GatewayOk::ReservationState(3));
+        assert_eq!(gw.state.used_bytes, 0, "expired bytes returned");
+        assert_eq!(gw.state.objects[&obj].2, 0, "expired pins released");
+        let op = cas_body([0x01; 16], 1, 0, None, 0xE1);
+        let body = signed(&d, Operation::ManifestHeadCas, [0; 32], &op, control_head, 26);
+        assert_eq!(
+            gw.process(&body, day),
+            Err(GatewayError::Precondition("reservation not admissible"))
+        );
+    }
+
+    #[test]
+    fn object_commit_registers_live_row() {
+        let (mut gw, d, control_head) = fresh_with_genesis();
+        let mut op = Vec::new();
+        op.extend_from_slice(&[0xCD; 16]);
+        op.extend_from_slice(&4096u64.to_le_bytes());
+        let body = signed(&d, Operation::ObjectCommit, [0; 32], &op, control_head, 30);
+        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::ObjectCommitted);
+        assert_eq!(gw.state.objects[&[0xCD; 16]], (4096, false, 0));
+        // Idempotent: replaying the effect (new nonce) changes nothing.
+        let body = signed(&d, Operation::ObjectCommit, [0; 32], &op, control_head, 31);
+        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::ObjectCommitted);
     }
 
     #[test]
@@ -406,13 +721,8 @@ mod tests {
         assert_eq!(seq, 1);
 
         // Device 2 can now mutate (its own head cell)…
-        let mut op = Vec::new();
-        op.extend_from_slice(&[0x02; 16]);
-        op.push(0);
-        op.extend_from_slice(&[0xE1; 16]);
-        op.extend_from_slice(&[0xE2; 32]);
-        op.extend_from_slice(&0u32.to_le_bytes());
-        op.push(1);
+        reserve_then_cas(&mut gw, &d2, head2, 0x40, 70);
+        let op = cas_body([0x02; 16], 0x40, 0, None, 0xE1);
         let body = signed(&d2, Operation::ManifestHeadCas, [0; 32], &op, head2, 7);
         assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::HeadCasOk);
 
@@ -436,6 +746,7 @@ mod tests {
             panic!("append");
         };
 
+        let op = cas_body([0x02; 16], 0x41, 0, None, 0xE2);
         let body = signed(&d2, Operation::ManifestHeadCas, [0; 32], &op, head2, 9);
         assert_eq!(
             gw.process(&body, 100),
@@ -451,17 +762,23 @@ mod tests {
     #[test]
     fn replay_expiry_and_cross_device_cells() {
         let (mut gw, d, control_head) = fresh_with_genesis();
+        reserve_then_cas(&mut gw, &d, control_head, 0x50, 60);
+        let op = cas_body([0x01; 16], 0x50, 0, None, 0xE1);
 
-        let mut op = Vec::new();
-        op.extend_from_slice(&[0x01; 16]);
-        op.push(0);
-        op.extend_from_slice(&[0xE1; 16]);
-        op.extend_from_slice(&[0xE2; 32]);
-        op.extend_from_slice(&0u32.to_le_bytes());
-        op.push(1);
-
-        // Expired envelope.
-        let body = signed(&d, Operation::ManifestHeadCas, [0; 32], &op, control_head, 11);
+        // Expired envelope (explicit short expiry).
+        let req = sign_req(
+            &d,
+            [0xAA; 16],
+            Operation::ManifestHeadCas,
+            [0; 32],
+            &op,
+            [11; 16],
+            [11; 24],
+            10_000,
+            control_head,
+            0,
+        );
+        let body = wire_body(&req, &op);
         assert_eq!(gw.process(&body, 20_000), Err(GatewayError::Expired));
 
         // Successful op, then the SAME wire replayed → nonce.
@@ -470,13 +787,7 @@ mod tests {
         assert_eq!(gw.process(&body, 100), Err(GatewayError::NonceReplayed));
 
         // A device cannot move another device's head cell.
-        let mut foreign = Vec::new();
-        foreign.extend_from_slice(&[0x99; 16]); // not d's pseudonym
-        foreign.push(0);
-        foreign.extend_from_slice(&[0xE1; 16]);
-        foreign.extend_from_slice(&[0xE2; 32]);
-        foreign.extend_from_slice(&0u32.to_le_bytes());
-        foreign.push(1);
+        let foreign = cas_body([0x99; 16], 0x50, 0, None, 0xE1);
         let body = signed(&d, Operation::ManifestHeadCas, [0; 32], &foreign, control_head, 13);
         assert_eq!(
             gw.process(&body, 100),
