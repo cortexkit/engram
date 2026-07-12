@@ -340,7 +340,9 @@ dependencies = [
 name = "engram-module"
 version = "0.1.0"
 dependencies = [
+ "cortexkit-store-types",
  "engram-core",
+ "engram-store",
  "serde",
  "serde_json",
  "subc-core",

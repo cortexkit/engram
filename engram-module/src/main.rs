@@ -82,27 +82,33 @@ impl ModuleConfig {
     }
 }
 
-/// Module state served over the wire. Spike scope: status reports the
-/// honest not-enrolled resting state; run/restore return typed
-/// `not_enrolled` errors until enrollment (§11) lands.
+/// Module state served over the wire. The store opens from the
+/// HELLO_ACK's resolved descriptor (managed storage, fleet pattern);
+/// absent managed storage the module serves status without
+/// persistence (still honest — store presence is itself reported).
 #[derive(Default)]
-struct EngramState {}
+struct EngramState {
+    store: Option<engram_store::EngramStore>,
+}
 
 impl EngramState {
-    /// `backup.status` — honest §13/§15 shape: enrollment absent, no
-    /// generations, stage register (§0a) reporting stage-1 spike.
+    /// `backup.status` — the design's status contract (§13/§15 of
+    /// docs/engram-design-v3.md): every field reported from real
+    /// state, never aspirational — enrollment stays false until the
+    /// ceremony lands on this surface.
     fn status(&self) -> serde_json::Value {
         json!({
             "enrolled": false,
             "account": null,
             "lastGeneration": null,
             "excludedEntries": [],
+            "storeReady": self.store.is_some(),
             "stage": {
                 "backup": "not_enrolled",
                 "resume": "not_available",
             },
-            "detail": "engram spike: local pipeline + cloud models complete; \
-                       enrollment and cloud plane not yet wired",
+            "detail": "engram: core pipeline complete; enrollment and cloud \
+                       plane not yet wired",
         })
     }
 }
@@ -113,8 +119,7 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     let (tx, rx) = mpsc::channel::<Frame>(EGRESS_BUFFER);
     let writer = tokio::spawn(drain_writer(write_half, rx));
 
-    let state = Arc::new(EngramState::default());
-    let loop_result = module_loop(&mut read_half, tx.clone(), &config, state).await;
+    let loop_result = module_loop(&mut read_half, tx.clone(), &config).await;
     drop(tx);
 
     let writer_result = writer.await.map_err(|e| ModuleError::Message(e.to_string()));
@@ -147,13 +152,29 @@ async fn module_loop<R>(
     read_half: &mut R,
     writer: mpsc::Sender<Frame>,
     config: &ModuleConfig,
-    state: Arc<EngramState>,
 ) -> Result<(), ModuleError>
 where
     R: AsyncRead + Unpin,
 {
     send_hello(&writer, config).await?;
-    expect_hello_ack(read_half).await?;
+    let ack = expect_hello_ack(read_half).await?;
+
+    // Open the module store from the daemon-resolved descriptor
+    // (managed storage). A missing descriptor is served honestly as
+    // storeReady=false; a FAILING open is a startup error — a module
+    // that cannot hold its journals must not pretend otherwise.
+    let store = match ack.storage {
+        Some(raw) => {
+            let descriptor: cortexkit_store_types::StorageDescriptor =
+                serde_json::from_value(raw).map_err(ModuleError::Json)?;
+            Some(
+                engram_store::EngramStore::open(&descriptor)
+                    .map_err(|e| ModuleError::Message(format!("open store: {e}")))?,
+            )
+        }
+        None => None,
+    };
+    let state = Arc::new(EngramState { store });
 
     loop {
         let Some(frame) = read_frame(read_half)
