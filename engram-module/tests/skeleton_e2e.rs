@@ -1,0 +1,292 @@
+#![forbid(unsafe_code)]
+
+//! Module skeleton exit gate: prove the management surface end-to-end
+//! over the REAL subc wire, against an IN-PROCESS subc daemon.
+//!
+//! Topology (consumer → subc → ck-engram → back):
+//!   - stand up an in-process subc daemon (loopback TCP + HMAC auth,
+//!     the real `serve_listener` + `Router` + `ControlHandler`);
+//!   - spawn the REAL `ck-engram` binary as a subc client; it
+//!     HELLO-registers a ManagementSurface and connects back;
+//!   - authenticate a consumer, `catalog.list`, `route.open` the
+//!     surface, then drive the three ops on the route channel;
+//!   - assert `backup.status` answers the honest not-enrolled shape,
+//!     `backup.run` refuses with the typed `not_enrolled` error, and
+//!     an unknown method gets `unknown_method` — the design's
+//!     stop-loudly discipline observed on the wire, not just in unit
+//!     tests.
+
+use std::{net::Ipv4Addr, path::Path, path::PathBuf, process, time::Duration};
+
+use serde_json::Value;
+use subc_core::{serve_listener, ControlHandler, Registry, Router, ServerAuth};
+use subc_protocol::{BindIdentity, Flags, FrameType, Priority, RouteTarget};
+use subc_transport::{
+    authenticate_client, connection_file, generate_daemon_id, generate_key, read_frame,
+    write_atomic, write_frame, ConnectionInfo, Endpoint, SCHEMA_VERSION,
+};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    process::{Child, Command},
+    time::{sleep, timeout, Instant},
+};
+
+const MODULE_ID: &str = "engram";
+const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!("{label}-{}-{n}", process::id()))
+}
+
+// ---- in-process daemon ------------------------------------------------------
+
+struct TestDaemon {
+    registry: std::sync::Arc<Registry>,
+    connection_file_path: PathBuf,
+    temp_dir: PathBuf,
+    task: tokio::task::JoinHandle<Result<(), subc_core::ServerError>>,
+}
+
+impl Drop for TestDaemon {
+    fn drop(&mut self) {
+        self.task.abort();
+        let _ = std::fs::remove_dir_all(&self.temp_dir);
+    }
+}
+
+async fn start_daemon() -> TestDaemon {
+    let temp_dir = unique_temp_dir("engram-e2e-daemon");
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let connection_file_path = temp_dir.join("subc-conn.json");
+    let conn = ConnectionInfo {
+        schema: SCHEMA_VERSION,
+        endpoints: vec![Endpoint { host: Ipv4Addr::LOCALHOST.to_string(), port }],
+        key: generate_key().unwrap(),
+        daemon_id: generate_daemon_id().unwrap(),
+        pid: process::id(),
+        daemon_ver: "test-engram-e2e".to_owned(),
+    };
+    write_atomic(&connection_file_path, &conn).unwrap();
+
+    let registry = std::sync::Arc::new(Registry::default());
+    let control = ControlHandler::new(std::sync::Arc::clone(&registry));
+    let router = std::sync::Arc::new(Router::with_control_handler(std::sync::Arc::new(control)));
+    let auth = ServerAuth::new(conn.key, conn.daemon_id, conn.daemon_ver);
+    let task = tokio::spawn(serve_listener(listener, router, auth));
+
+    TestDaemon { registry, connection_file_path, temp_dir, task }
+}
+
+// ---- the real module process ------------------------------------------------
+
+struct ModuleProcess {
+    child: Child,
+}
+
+impl Drop for ModuleProcess {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+    }
+}
+
+fn spawn_engram_module(subc_connection_file: &Path) -> ModuleProcess {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ck-engram"));
+    command
+        .arg("--subc")
+        .arg(subc_connection_file)
+        .env("SUBC_MODULE_ID", MODULE_ID)
+        .stderr(process::Stdio::inherit())
+        .kill_on_drop(true);
+    let child = command.spawn().expect("spawn ck-engram");
+    ModuleProcess { child }
+}
+
+async fn wait_for_registration(registry: &Registry, module_id: &str, wait: Duration) {
+    let deadline = Instant::now() + wait;
+    loop {
+        if registry.get_module(module_id).unwrap().is_some() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "module {module_id} did not register within {wait:?}"
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+// ---- consumer-side wire driver ----------------------------------------------
+
+async fn connect_consumer(connection_file_path: &Path) -> TcpStream {
+    let conn = connection_file::read(connection_file_path).unwrap();
+    let endpoint = conn.endpoints.first().unwrap();
+    let mut stream = TcpStream::connect((endpoint.host.as_str(), endpoint.port)).await.unwrap();
+    authenticate_client(&mut stream, &conn, Duration::from_secs(2)).await.unwrap();
+    stream
+}
+
+async fn read_frame_timeout(stream: &mut TcpStream) -> subc_core::Frame {
+    timeout(READ_TIMEOUT, async {
+        read_frame(stream).await.unwrap().expect("connection should stay open")
+    })
+    .await
+    .expect("timed out waiting for a frame")
+}
+
+async fn control_rpc(stream: &mut TcpStream, corr: u64, body: Value) -> subc_core::Frame {
+    let frame = subc_core::Frame::build(
+        FrameType::Request,
+        Flags::new(false, Priority::Passive, false),
+        0,
+        corr,
+        serde_json::to_vec(&body).unwrap(),
+    )
+    .unwrap();
+    write_frame(stream, &frame).await.unwrap();
+    loop {
+        let frame = read_frame_timeout(stream).await;
+        if frame.header.channel == 0
+            && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
+            && frame.header.corr == corr
+        {
+            return frame;
+        }
+    }
+}
+
+async fn catalog_list(stream: &mut TcpStream, corr: u64) -> Vec<Value> {
+    let frame = control_rpc(stream, corr, serde_json::json!({ "op": "catalog.list" })).await;
+    assert_eq!(frame.header.ty, FrameType::Response);
+    let value: Value = serde_json::from_slice(&frame.body).unwrap();
+    value["modules"].as_array().cloned().unwrap_or_default()
+}
+
+async fn route_open(stream: &mut TcpStream, project_root: &Path, corr: u64) -> u16 {
+    let target = RouteTarget::ManagementSurface { module_id: MODULE_ID.to_string() };
+    let identity = BindIdentity {
+        project_root: project_root.to_path_buf(),
+        harness: "engram-e2e".to_string(),
+        session: "session-1".to_string(),
+    };
+    let frame = control_rpc(
+        stream,
+        corr,
+        serde_json::json!({ "op": "route.open", "target": target, "identity": identity }),
+    )
+    .await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "route.open should succeed: {}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    let value: Value = serde_json::from_slice(&frame.body).unwrap();
+    value["route_channel"].as_u64().unwrap() as u16
+}
+
+/// Send a management request; return the terminal frame (Response OR
+/// Error — callers assert the contract).
+async fn route_request(
+    stream: &mut TcpStream,
+    route_channel: u16,
+    corr: u64,
+    body: Value,
+) -> subc_core::Frame {
+    let frame = subc_core::Frame::build(
+        FrameType::Request,
+        Flags::new(false, Priority::Interactive, false),
+        route_channel,
+        corr,
+        serde_json::to_vec(&body).unwrap(),
+    )
+    .unwrap();
+    write_frame(stream, &frame).await.unwrap();
+    loop {
+        let frame = read_frame_timeout(stream).await;
+        if frame.header.corr == corr
+            && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
+        {
+            return frame;
+        }
+    }
+}
+
+// ---- orchestration ------------------------------------------------------------
+
+async fn open_engram_route() -> (TestDaemon, ModuleProcess, TcpStream, u16) {
+    let daemon = start_daemon().await;
+    let module = spawn_engram_module(&daemon.connection_file_path);
+    wait_for_registration(&daemon.registry, MODULE_ID, SETUP_TIMEOUT).await;
+
+    let project_root = unique_temp_dir("engram-e2e-project");
+    std::fs::create_dir_all(&project_root).unwrap();
+
+    let mut consumer = connect_consumer(&daemon.connection_file_path).await;
+    let modules = catalog_list(&mut consumer, 1).await;
+    assert!(
+        modules.iter().any(|m| m["module_id"] == MODULE_ID),
+        "engram should be in the catalog: {modules:?}"
+    );
+
+    let route_channel = route_open(&mut consumer, &project_root, 2).await;
+    let _ = std::fs::remove_dir_all(&project_root);
+    (daemon, module, consumer, route_channel)
+}
+
+// ---- tests --------------------------------------------------------------------
+
+/// The full wire path: HELLO registration → catalog → route.open →
+/// backup.status answers the honest not-enrolled shape.
+#[tokio::test]
+async fn skeleton_round_trips_backup_status_over_the_wire() {
+    let (_daemon, _module, mut consumer, route_channel) = open_engram_route().await;
+
+    let frame = route_request(
+        &mut consumer,
+        route_channel,
+        3,
+        serde_json::json!({ "method": "backup.status", "params": {} }),
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Response);
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["result"]["enrolled"], serde_json::json!(false));
+    assert_eq!(body["result"]["stage"]["backup"], serde_json::json!("not_enrolled"));
+    assert_eq!(body["result"]["stage"]["resume"], serde_json::json!("not_available"));
+}
+
+/// Stop-loudly on the wire: mutates refuse with typed errors while
+/// enrollment does not exist; unknown methods are named.
+#[tokio::test]
+async fn skeleton_mutates_refuse_and_unknown_method_names_itself() {
+    let (_daemon, _module, mut consumer, route_channel) = open_engram_route().await;
+
+    for (corr, method) in [(10u64, "backup.run"), (11, "restore.run")] {
+        let frame = route_request(
+            &mut consumer,
+            route_channel,
+            corr,
+            serde_json::json!({ "method": method, "params": {} }),
+        )
+        .await;
+        assert_eq!(frame.header.ty, FrameType::Error, "{method} must refuse");
+        let body: Value = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(body["code"], serde_json::json!("not_enrolled"), "{method}");
+    }
+
+    let frame = route_request(
+        &mut consumer,
+        route_channel,
+        12,
+        serde_json::json!({ "method": "bogus.op", "params": {} }),
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Error);
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["code"], serde_json::json!("unknown_method"));
+}

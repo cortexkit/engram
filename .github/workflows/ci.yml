@@ -5,16 +5,54 @@ on:
     branches: [master]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   test:
     runs-on: blacksmith-4vcpu-ubuntu-2404
+    defaults:
+      run:
+        working-directory: engram
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout engram
+        uses: actions/checkout@v4
+        with:
+          path: engram
+
+      # engram-module path-deps the private cortexkit/subconscious sibling
+      # (subc-protocol/subc-transport, plus subc-core as a dev-dep for the
+      # in-process-daemon E2E). The default GITHUB_TOKEN is scoped to this
+      # repo only, so mint a short-lived token from the org-installed
+      # cortexkit-ci GitHub App (Contents: read) to check it out. The
+      # path-dep layout is ../subconscious relative to the workspace, so
+      # the sibling checks out next to engram.
+      - name: Mint cross-repo read token
+        id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.CK_CI_APP_ID }}
+          private-key: ${{ secrets.CK_CI_APP_PRIVATE_KEY }}
+          owner: cortexkit
+          repositories: subconscious
+
+      - name: Checkout subconscious
+        uses: actions/checkout@v4
+        with:
+          repository: cortexkit/subconscious
+          token: ${{ steps.app-token.outputs.token }}
+          path: subconscious
 
       - name: Rust toolchain
         run: rustup toolchain install stable --profile minimal
 
       - uses: useblacksmith/rust-cache@v3
+        with:
+          workspaces: engram
 
       - name: Build
         run: cargo build --workspace --all-targets
@@ -32,8 +70,3 @@ jobs:
         run: |
           rustup component add clippy
           cargo clippy --workspace --all-targets -- -D warnings
-
-# The sibling-subconscious E2E job (cargo build -p subc-core --bins,
-# spawn target/debug/ck-subc, CK_CI_APP_ID/CK_CI_APP_PRIVATE_KEY checkout)
-# lands when the module slice starts talking to a live daemon; the spike
-# is core-only and needs no sibling.

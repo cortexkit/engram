@@ -1,23 +1,592 @@
+#![forbid(unsafe_code)]
+
 //! ck-engram — the wire binary for CortexKit's engram module.
 //!
-//! Spike scaffold: the --version probe contract is live (it must print
-//! before ANY runtime setup — fleet-wide E2E provenance rule); HELLO
-//! registration and the ManagementSurface land with the module slice.
+//! Lifecycle (the canonical module handshake, same shape as every
+//! shipped sibling):
+//!   1. `--version` prints and exits BEFORE any runtime setup — the
+//!      fleet E2E provenance contract;
+//!   2. read `--subc <connection-file>`, HMAC-authenticate to subc;
+//!   3. send `HELLO { manifest }` registering a ManagementSurface
+//!      (`backup.status` query; `backup.run`, `restore.run` mutates —
+//!      wired to engram-core as the capture slices land), await ack;
+//!   4. serve channel-0 control (route.bind → ack, PING → PONG,
+//!      health.check) and route-channel management requests.
+//!
+//! All logic lives in engram-core; this binary is wire glue. The
+//! design doc (docs/engram-design-v3.md, frozen) governs every op this
+//! surface will expose; ops answer honestly from real state or return
+//! typed not-implemented errors — never fabricated results.
 
-fn main() {
-    // Fleet contract: `ck-engram <version>`, one line, exit 0, BEFORE any
-    // runtime setup. E2E harnesses probe this to verify which binary
-    // they spawned; nothing may run ahead of it.
+use std::{error::Error, ffi::OsString, fmt, path::PathBuf, sync::Arc};
+
+use serde::Deserialize;
+use serde_json::json;
+use subc_protocol::{
+    manifest::{
+        Bindings, IdentityBinding, IdentityScope, ManagementOperation, ManagementOperationKind,
+        ModuleManifest, ProviderRole, StorageBinding, StorageKind, StorageScope, TrustTier,
+    },
+    session::{
+        HealthStatus, ModuleControlRequest, ModuleControlResponse, MODULE_CONTROL_OP_HEALTH_CHECK,
+    },
+    ErrorBody, Flags, Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, Priority,
+    PROTOCOL_VERSION, SUBC_MODULE_ID_ENV,
+};
+use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter},
+    net::TcpStream,
+    sync::mpsc,
+};
+
+const DEFAULT_MODULE_ID: &str = "engram";
+const BACKUP_STATUS_OP: &str = "backup.status";
+const BACKUP_RUN_OP: &str = "backup.run";
+const RESTORE_RUN_OP: &str = "restore.run";
+const HELLO_CORR: u64 = 1;
+const EGRESS_BUFFER: usize = 64;
+
+fn main() -> Result<(), ModuleError> {
+    // Fleet contract: `ck-engram <version>`, one line, exit 0, BEFORE
+    // any runtime setup (E2E harnesses probe binary provenance).
     let mut args = std::env::args().skip(1);
     if args.next().as_deref() == Some("--version") {
         println!("ck-engram {}", env!("CARGO_PKG_VERSION"));
-        return;
+        return Ok(());
     }
 
-    eprintln!(
-        "ck-engram {}: spike scaffold — module wiring lands after the \
-         DO state machines prove out (design doc §18 suite 4)",
-        env!("CARGO_PKG_VERSION")
-    );
-    std::process::exit(1);
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| ModuleError::Message(format!("runtime: {e}")))?
+        .block_on(async {
+            let config = ModuleConfig::from_env()?;
+            run(config).await
+        })
+}
+
+struct ModuleConfig {
+    connection_file_path: PathBuf,
+    module_id: String,
+}
+
+impl ModuleConfig {
+    fn from_env() -> Result<Self, ModuleError> {
+        let connection_file_path = parse_subc_arg(std::env::args_os().skip(1))?;
+        let module_id = std::env::var(SUBC_MODULE_ID_ENV)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_MODULE_ID.to_string());
+        Ok(Self { connection_file_path, module_id })
+    }
+}
+
+/// Module state served over the wire. Spike scope: status reports the
+/// honest not-enrolled resting state; run/restore return typed
+/// `not_enrolled` errors until enrollment (§11) lands.
+#[derive(Default)]
+struct EngramState {}
+
+impl EngramState {
+    /// `backup.status` — honest §13/§15 shape: enrollment absent, no
+    /// generations, stage register (§0a) reporting stage-1 spike.
+    fn status(&self) -> serde_json::Value {
+        json!({
+            "enrolled": false,
+            "account": null,
+            "lastGeneration": null,
+            "excludedEntries": [],
+            "stage": {
+                "backup": "not_enrolled",
+                "resume": "not_available",
+            },
+            "detail": "engram spike: local pipeline + cloud models complete; \
+                       enrollment and cloud plane not yet wired",
+        })
+    }
+}
+
+async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
+    let stream = connect_to_subc(&config.connection_file_path).await?;
+    let (mut read_half, write_half) = tokio::io::split(stream);
+    let (tx, rx) = mpsc::channel::<Frame>(EGRESS_BUFFER);
+    let writer = tokio::spawn(drain_writer(write_half, rx));
+
+    let state = Arc::new(EngramState::default());
+    let loop_result = module_loop(&mut read_half, tx.clone(), &config, state).await;
+    drop(tx);
+
+    let writer_result = writer.await.map_err(|e| ModuleError::Message(e.to_string()));
+    match (loop_result, writer_result) {
+        (Err(loop_err), _) => Err(loop_err),
+        (Ok(()), Ok(Ok(()))) => Ok(()),
+        (Ok(()), Ok(Err(writer_err))) => Err(ModuleError::Message(writer_err.to_string())),
+        (Ok(()), Err(join_err)) => Err(join_err),
+    }
+}
+
+async fn connect_to_subc(connection_file_path: &PathBuf) -> Result<TcpStream, ModuleError> {
+    let conn = connection_file::read(connection_file_path)
+        .map_err(|e| ModuleError::Message(format!("reading connection file: {e}")))?;
+    let endpoint = conn
+        .endpoints
+        .first()
+        .ok_or_else(|| ModuleError::Message("connection file has no endpoints".into()))?;
+    let addr = format!("{}:{}", endpoint.host, endpoint.port);
+    let mut stream = TcpStream::connect(&addr)
+        .await
+        .map_err(|e| ModuleError::Message(format!("connect {addr}: {e}")))?;
+    authenticate_client(&mut stream, &conn, std::time::Duration::from_secs(2))
+        .await
+        .map_err(|e| ModuleError::Message(format!("authenticate: {e}")))?;
+    Ok(stream)
+}
+
+async fn module_loop<R>(
+    read_half: &mut R,
+    writer: mpsc::Sender<Frame>,
+    config: &ModuleConfig,
+    state: Arc<EngramState>,
+) -> Result<(), ModuleError>
+where
+    R: AsyncRead + Unpin,
+{
+    send_hello(&writer, config).await?;
+    expect_hello_ack(read_half).await?;
+
+    loop {
+        let Some(frame) = read_frame(read_half)
+            .await
+            .map_err(|e| ModuleError::Message(e.to_string()))?
+        else {
+            return Ok(()); // clean EOF: subc closed the connection.
+        };
+        if !handle_frame(frame, &writer, &state).await? {
+            return Ok(());
+        }
+    }
+}
+
+async fn drain_writer<W>(write_half: W, mut rx: mpsc::Receiver<Frame>) -> Result<(), ModuleError>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut writer = BufWriter::new(write_half);
+    while let Some(frame) = rx.recv().await {
+        write_frame(&mut writer, &frame)
+            .await
+            .map_err(|e| ModuleError::Message(e.to_string()))?;
+        while let Ok(frame) = rx.try_recv() {
+            write_frame(&mut writer, &frame)
+                .await
+                .map_err(|e| ModuleError::Message(e.to_string()))?;
+        }
+        writer.flush().await.map_err(|e| ModuleError::Message(e.to_string()))?;
+    }
+    writer.flush().await.map_err(|e| ModuleError::Message(e.to_string()))?;
+    Ok(())
+}
+
+async fn send_hello(writer: &mpsc::Sender<Frame>, config: &ModuleConfig) -> Result<(), ModuleError> {
+    let body = serde_json::to_vec(&ModuleHelloBody {
+        manifest: manifest(&config.module_id),
+        protocol_ver: PROTOCOL_VERSION,
+        control_ops: Some(vec![MODULE_CONTROL_OP_HEALTH_CHECK.to_string()]),
+        launch_nonce: std::env::var(subc_protocol::SUBC_LAUNCH_NONCE_ENV)
+            .ok()
+            .filter(|value| !value.is_empty()),
+    })
+    .map_err(ModuleError::Json)?;
+    let frame = Frame::build(FrameType::Hello, control_flags(), 0, HELLO_CORR, body)
+        .map_err(|e| ModuleError::Message(e.to_string()))?;
+    send(writer, frame).await
+}
+
+async fn expect_hello_ack<R>(reader: &mut R) -> Result<ModuleHelloAckBody, ModuleError>
+where
+    R: AsyncRead + Unpin,
+{
+    let frame = read_frame(reader)
+        .await
+        .map_err(|e| ModuleError::Message(e.to_string()))?
+        .ok_or_else(|| ModuleError::Message("connection closed before HELLO_ACK".into()))?;
+    match frame.header.ty {
+        FrameType::HelloAck => serde_json::from_slice(&frame.body).map_err(ModuleError::Json),
+        FrameType::Error => {
+            let body =
+                serde_json::from_slice::<ErrorBody>(&frame.body).map_err(ModuleError::Json)?;
+            Err(ModuleError::Message(format!(
+                "subc rejected HELLO: {} — {}",
+                body.code, body.message
+            )))
+        }
+        ty => Err(ModuleError::Message(format!("unexpected frame {ty:?} awaiting HELLO_ACK"))),
+    }
+}
+
+/// Returns `Ok(false)` to stop the loop (graceful goodbye / EOF).
+async fn handle_frame(
+    frame: Frame,
+    writer: &mpsc::Sender<Frame>,
+    state: &Arc<EngramState>,
+) -> Result<bool, ModuleError> {
+    match frame.header.ty {
+        FrameType::Ping if frame.header.channel == 0 => {
+            let pong = Frame::build_with_version(
+                frame.header.ver,
+                FrameType::Pong,
+                frame.header.flags,
+                0,
+                frame.header.corr,
+                Vec::new(),
+            )
+            .map_err(|e| ModuleError::Message(e.to_string()))?;
+            send(writer, pong).await?;
+            Ok(true)
+        }
+        FrameType::Goodbye if frame.header.channel == 0 => Ok(false),
+        FrameType::Goodbye => Ok(true), // route goodbye: no per-route state to tear down.
+        FrameType::Request if frame.header.channel == 0 => {
+            handle_control_request(frame, writer).await?;
+            Ok(true)
+        }
+        FrameType::Request => {
+            handle_management_request(frame, writer, state).await?;
+            Ok(true)
+        }
+        _ => Ok(true),
+    }
+}
+
+async fn handle_control_request(
+    frame: Frame,
+    writer: &mpsc::Sender<Frame>,
+) -> Result<(), ModuleError> {
+    let request =
+        serde_json::from_slice::<ModuleControlRequest>(&frame.body).map_err(ModuleError::Json)?;
+    let response_body = match request {
+        ModuleControlRequest::RouteBind { .. } => {
+            // Project-scoped binds arrive with capture wiring; the spike
+            // surface serves the same honest status to every bind.
+            ModuleControlResponse::RouteBindAck {}
+        }
+        ModuleControlRequest::HealthCheck {} => ModuleControlResponse::HealthCheck {
+            // Spike resting state: the wire loop is alive (this handler
+            // answered) and no capture/publication machinery runs yet, so
+            // there is nothing that can be degraded/failing. Domain health
+            // (staging disk, cloud reachability, lease states) joins as
+            // those subsystems land.
+            status: HealthStatus::Ok,
+            detail: Some("spike surface: wire loop serving; capture/cloud not yet wired".into()),
+            metrics: Some(json!({
+                "enrolled": false,
+                "capturesRunning": 0,
+            })),
+        },
+    };
+    let body = serde_json::to_vec(&response_body).map_err(ModuleError::Json)?;
+    let response = Frame::build_with_version(
+        frame.header.ver,
+        FrameType::Response,
+        control_flags(),
+        0,
+        frame.header.corr,
+        body,
+    )
+    .map_err(|e| ModuleError::Message(e.to_string()))?;
+    send(writer, response).await
+}
+
+/// A management request body: `{ "method": "...", "params": {...} }`.
+#[derive(Debug, Deserialize)]
+struct ManagementRequest {
+    method: String,
+}
+
+async fn handle_management_request(
+    frame: Frame,
+    writer: &mpsc::Sender<Frame>,
+    state: &Arc<EngramState>,
+) -> Result<(), ModuleError> {
+    let channel = frame.header.channel;
+    let corr = frame.header.corr;
+    let ver = frame.header.ver;
+
+    let request: ManagementRequest = match serde_json::from_slice(&frame.body) {
+        Ok(r) => r,
+        Err(e) => {
+            return send_route_error(
+                writer,
+                ver,
+                channel,
+                corr,
+                "invalid_request",
+                &format!("management request body not decodable: {e}"),
+            )
+            .await;
+        }
+    };
+
+    match request.method.as_str() {
+        BACKUP_STATUS_OP => {
+            let body =
+                serde_json::to_vec(&json!({ "result": state.status() })).map_err(ModuleError::Json)?;
+            let response = Frame::build_with_version(
+                ver,
+                FrameType::Response,
+                Flags::new(false, Priority::Interactive, false),
+                channel,
+                corr,
+                body,
+            )
+            .map_err(|e| ModuleError::Message(e.to_string()))?;
+            send(writer, response).await
+        }
+        BACKUP_RUN_OP | RESTORE_RUN_OP => {
+            // Honest typed refusal (design §13 stop-loudly discipline):
+            // enrollment does not exist yet, so mutates cannot run. Never
+            // a fake success.
+            send_route_error(
+                writer,
+                ver,
+                channel,
+                corr,
+                "not_enrolled",
+                "engram is not enrolled: enrollment (design §11) is not yet implemented",
+            )
+            .await
+        }
+        other => {
+            send_route_error(
+                writer,
+                ver,
+                channel,
+                corr,
+                "unknown_method",
+                &format!(
+                    "unknown method '{other}', expected one of \
+                     '{BACKUP_STATUS_OP}', '{BACKUP_RUN_OP}', '{RESTORE_RUN_OP}'"
+                ),
+            )
+            .await
+        }
+    }
+}
+
+async fn send_route_error(
+    writer: &mpsc::Sender<Frame>,
+    ver: u8,
+    channel: u16,
+    corr: u64,
+    code: &str,
+    message: &str,
+) -> Result<(), ModuleError> {
+    let body = serde_json::to_vec(&ErrorBody { code: code.to_string(), message: message.to_string() })
+        .map_err(ModuleError::Json)?;
+    let frame = Frame::build_with_version(
+        ver,
+        FrameType::Error,
+        Flags::new(false, Priority::Interactive, false),
+        channel,
+        corr,
+        body,
+    )
+    .map_err(|e| ModuleError::Message(e.to_string()))?;
+    send(writer, frame).await
+}
+
+async fn send(writer: &mpsc::Sender<Frame>, frame: Frame) -> Result<(), ModuleError> {
+    writer
+        .send(frame)
+        .await
+        .map_err(|_| ModuleError::Message("egress channel closed".into()))
+}
+
+fn control_flags() -> Flags {
+    Flags::new(false, Priority::Passive, false)
+}
+
+/// The module's capability manifest: a ManagementSurface exposing the
+/// backup ops. Project-scoped identity (backups are per-project catalog
+/// entries; §3 descriptors are read per project root). Storage is the
+/// module-owned SQLite the §7/§9 journals and the §5.3 dedup map live
+/// in (owns_schema: true — engram defines those tables).
+fn manifest(module_id: &str) -> ModuleManifest {
+    ModuleManifest {
+        module_id: module_id.to_string(),
+        module_version: env!("CARGO_PKG_VERSION").to_string(),
+        protocol_ver: PROTOCOL_VERSION,
+        trust_tier: TrustTier::FirstParty,
+        provides: vec![ProviderRole::ManagementSurface {
+            operations: vec![
+                ManagementOperation {
+                    name: BACKUP_STATUS_OP.to_string(),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
+                    name: BACKUP_RUN_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: RESTORE_RUN_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                },
+            ],
+            config_schema: json!({ "type": "object" }),
+            observability: Vec::new(),
+            identity_scope: vec![IdentityScope::Project],
+        }],
+        consumes: Vec::new(),
+        scheduled_tasks: Vec::new(),
+        bindings: Bindings {
+            storage: StorageBinding {
+                kind: StorageKind::Sqlite,
+                scope: StorageScope::Project,
+                owns_schema: true,
+            },
+            vault_grants: Vec::new(),
+            identity: IdentityBinding { requires: Vec::new(), optional: Vec::new() },
+        },
+    }
+}
+
+fn parse_subc_arg(args: impl IntoIterator<Item = OsString>) -> Result<PathBuf, ModuleError> {
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        if arg == "--subc" {
+            let value = args
+                .next()
+                .ok_or_else(|| ModuleError::Message("--subc requires a value".into()))?;
+            return Ok(PathBuf::from(value));
+        }
+        if let Some(raw) = arg.to_str().and_then(|a| a.strip_prefix("--subc=")) {
+            if raw.is_empty() {
+                return Err(ModuleError::Message("--subc= requires a value".into()));
+            }
+            return Ok(PathBuf::from(raw));
+        }
+        // Ignore unknown args for forward-compat with supervised launch
+        // conventions.
+    }
+    Err(ModuleError::Message("--subc <connection-file> is required".into()))
+}
+
+#[derive(Debug)]
+enum ModuleError {
+    Message(String),
+    Json(serde_json::Error),
+}
+
+impl fmt::Display for ModuleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Message(m) => write!(f, "{m}"),
+            Self::Json(e) => write!(f, "json: {e}"),
+        }
+    }
+}
+
+impl Error for ModuleError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Drive the REAL channel-0 handler with health.check and assert
+    /// the honest spike resting report.
+    #[tokio::test]
+    async fn health_check_returns_spike_resting_state() {
+        let (tx, mut rx) = mpsc::channel::<Frame>(4);
+        let request = ModuleControlRequest::HealthCheck {};
+        let frame = Frame::build_with_version(
+            PROTOCOL_VERSION,
+            FrameType::Request,
+            control_flags(),
+            0,
+            42,
+            serde_json::to_vec(&request).unwrap(),
+        )
+        .unwrap();
+
+        handle_control_request(frame, &tx).await.unwrap();
+
+        let response = rx.try_recv().expect("a response frame was sent");
+        assert_eq!(response.header.ty, FrameType::Response);
+        assert_eq!(response.header.corr, 42);
+        let body: ModuleControlResponse = serde_json::from_slice(&response.body).unwrap();
+        let ModuleControlResponse::HealthCheck { status, metrics, .. } = body else {
+            panic!("expected a HealthCheck response");
+        };
+        assert_eq!(status, HealthStatus::Ok);
+        let metrics = metrics.expect("metrics present");
+        assert_eq!(metrics["enrolled"], json!(false));
+    }
+
+    /// backup.status answers honestly; backup.run refuses with the
+    /// typed not_enrolled error (never a fake success).
+    #[tokio::test]
+    async fn status_honest_and_mutates_refuse() {
+        let state = Arc::new(EngramState::default());
+        let (tx, mut rx) = mpsc::channel::<Frame>(4);
+
+        let req = |method: &str, corr: u64| {
+            Frame::build_with_version(
+                PROTOCOL_VERSION,
+                FrameType::Request,
+                Flags::new(false, Priority::Interactive, false),
+                3,
+                corr,
+                serde_json::to_vec(&json!({ "method": method })).unwrap(),
+            )
+            .unwrap()
+        };
+
+        handle_management_request(req(BACKUP_STATUS_OP, 1), &tx, &state).await.unwrap();
+        let response = rx.try_recv().unwrap();
+        assert_eq!(response.header.ty, FrameType::Response);
+        let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["result"]["enrolled"], json!(false));
+        assert_eq!(body["result"]["stage"]["backup"], json!("not_enrolled"));
+
+        handle_management_request(req(BACKUP_RUN_OP, 2), &tx, &state).await.unwrap();
+        let err = rx.try_recv().unwrap();
+        assert_eq!(err.header.ty, FrameType::Error);
+        let body: ErrorBody = serde_json::from_slice(&err.body).unwrap();
+        assert_eq!(body.code, "not_enrolled");
+
+        handle_management_request(req("bogus.op", 3), &tx, &state).await.unwrap();
+        let err = rx.try_recv().unwrap();
+        assert_eq!(err.header.ty, FrameType::Error);
+        let body: ErrorBody = serde_json::from_slice(&err.body).unwrap();
+        assert_eq!(body.code, "unknown_method");
+    }
+
+    #[test]
+    fn subc_arg_parsing() {
+        let ok = parse_subc_arg(vec![OsString::from("--subc"), OsString::from("/tmp/c.json")]);
+        assert_eq!(ok.unwrap(), PathBuf::from("/tmp/c.json"));
+        let eq = parse_subc_arg(vec![OsString::from("--subc=/tmp/d.json")]);
+        assert_eq!(eq.unwrap(), PathBuf::from("/tmp/d.json"));
+        assert!(parse_subc_arg(vec![OsString::from("--other")]).is_err());
+        assert!(parse_subc_arg(vec![]).is_err());
+    }
+
+    /// The manifest declares exactly the three ops with the right kinds
+    /// — the shape subc's catalog surfaces to consumers.
+    #[test]
+    fn manifest_shape() {
+        let m = manifest("engram");
+        assert_eq!(m.trust_tier, TrustTier::FirstParty);
+        let ProviderRole::ManagementSurface { operations, identity_scope, .. } = &m.provides[0]
+        else {
+            panic!("expected ManagementSurface");
+        };
+        let names: Vec<_> = operations.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names, vec![BACKUP_STATUS_OP, BACKUP_RUN_OP, RESTORE_RUN_OP]);
+        assert!(matches!(operations[0].kind, ManagementOperationKind::Query));
+        assert!(matches!(operations[1].kind, ManagementOperationKind::Mutate));
+        assert_eq!(identity_scope, &vec![IdentityScope::Project]);
+        assert!(m.bindings.storage.owns_schema);
+    }
 }

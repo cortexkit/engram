@@ -22,6 +22,14 @@ zeroize = { version = "1", features = ["derive"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 getrandom = "0.2"
 
+# subc wire — path deps into the subconscious monorepo, the same
+# arrangement every shipped CortexKit module uses (quota is canonical).
+subc-protocol = { path = "../subconscious/crates/subc-protocol" }
+subc-transport = { path = "../subconscious/crates/subc-transport" }
+subc-core = { path = "../subconscious/crates/subc-core" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time", "process"] }
+tokio-util = "0.7"
+
 # Compression / chunking
 zstd = "0.13"
 

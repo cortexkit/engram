@@ -14,4 +14,11 @@ path = "src/main.rs"
 engram-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+subc-protocol = { workspace = true }
+subc-transport = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+
+[dev-dependencies]
+subc-core = { workspace = true }
