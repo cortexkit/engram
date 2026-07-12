@@ -20,6 +20,7 @@ pub mod commit;
 pub mod control;
 pub mod dedup;
 pub mod envelope;
+pub mod jwt;
 pub mod publish;
 pub mod restore;
 pub mod signed_req;
