@@ -16,6 +16,7 @@ pub mod catalog;
 pub mod chunker;
 pub mod cloud;
 pub mod commit;
+pub mod control;
 pub mod dedup;
 pub mod envelope;
 pub mod publish;

@@ -273,3 +273,101 @@ fn vector_commit_encoding() {
         "§6 commit encoding drifted — this requires fmt=2 + NEW vectors, never an edit"
     );
 }
+
+/// Control-chain golden vector (§6.6): a valid chain exercising all
+/// seven record types, canonical bytes + record hashes pinned. The
+/// signature bytes are deterministic (Ed25519, fixed keys), so the
+/// whole chain pins byte-exact.
+#[test]
+fn vector_control_chain() {
+    use engram_core::control::*;
+
+    let d1 = ed25519_dalek::SigningKey::from_bytes(&[0x11; 32]);
+    let d2 = ed25519_dalek::SigningKey::from_bytes(&[0x22; 32]);
+    let d2_new = ed25519_dalek::SigningKey::from_bytes(&[0x33; 32]);
+    let rec1 = ed25519_dalek::SigningKey::from_bytes(&[0x99; 32]);
+    let rec2 = ed25519_dalek::SigningKey::from_bytes(&[0xAA; 32]);
+    let d3 = ed25519_dalek::SigningKey::from_bytes(&[0x44; 32]);
+    let pk = |k: &ed25519_dalek::SigningKey| k.verifying_key().to_bytes();
+
+    let mut chain = vec![sign_record(
+        [0; 32],
+        0,
+        &d1,
+        RecordBody::Genesis {
+            account_id: [0xAA; 16],
+            keyset_id: [0xBB; 16],
+            device_pseudonym: [0x01; 16],
+            recovery_authority_pubkey: pk(&rec1),
+            bmk_commitment: bmk_commitment(&[0xBB; 16], 0, &[0x42; 32]),
+            wrapper_locator: [0xCC; 32],
+            ts: 1,
+        },
+    )];
+    let mut extend = |chain: &mut Vec<ControlRecord>, key: &ed25519_dalek::SigningKey, body| {
+        let parent = record_hash(chain.last().unwrap());
+        let seq = chain.len() as u64;
+        chain.push(sign_record(parent, seq, key, body));
+    };
+    extend(&mut chain, &d1, RecordBody::RosterAdd {
+        new_pubkey: pk(&d2),
+        device_pseudonym: [0x02; 16],
+        ts: 2,
+    });
+    extend(&mut chain, &d2, RecordBody::RosterRekey {
+        old_pubkey: pk(&d2),
+        new_pubkey: pk(&d2_new),
+        device_pseudonym: [0x02; 16],
+        ts: 3,
+    });
+    extend(&mut chain, &d1, RecordBody::KeyRotate {
+        new_key_epoch: 1,
+        new_wrapper_locator: [0xDD; 32],
+        new_wrapper_ct_hash: [0xEE; 32],
+        new_recovery_authority_pubkey: pk(&rec2),
+        bmk_commitment: bmk_commitment(&[0xBB; 16], 1, &[0x43; 32]),
+        ts: 4,
+    });
+    extend(&mut chain, &d1, RecordBody::GcPlan {
+        plan_digest: [0xF0; 32],
+        sweep_epoch: 1,
+        ts: 5,
+    });
+    extend(&mut chain, &d1, RecordBody::RosterRevoke {
+        revoked_pubkey: pk(&d2_new),
+        reason_class: 1,
+        ts: 6,
+    });
+    extend(&mut chain, &rec2, RecordBody::RecoveryReset {
+        new_device_pubkey: pk(&d3),
+        device_pseudonym: [0x03; 16],
+        recovery_authority_pubkey: pk(&rec2),
+        wrapper_epoch: 2,
+        ts: 7,
+    });
+
+    let state = verify_chain(&chain).unwrap();
+
+    let mut text = String::new();
+    for r in &chain {
+        let canonical = encode_record(&r.parent, r.seq, &r.signer_pubkey, &r.body);
+        text.push_str(&format!(
+            "seq={} canonical={} sig={} hash={}\n",
+            r.seq,
+            hex(&canonical),
+            hex(&r.sig),
+            hex(&record_hash(r))
+        ));
+    }
+    text.push_str(&format!("head={} head_seq={} epoch={}\n", hex(&state.head), state.head_seq, state.key_epoch));
+
+    let path = vec_dir().join("control_chain.txt");
+    if !path.exists() {
+        fs::write(&path, &text).unwrap();
+    }
+    let pinned = fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        pinned, text,
+        "§6.6 control-record encoding drifted — this requires fmt=2 + NEW vectors, never an edit"
+    );
+}
