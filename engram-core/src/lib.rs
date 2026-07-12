@@ -15,6 +15,7 @@ pub mod catalog;
 pub mod chunker;
 pub mod cloud;
 pub mod envelope;
+pub mod staging;
 
 /// Protocol-wide constants pinned by `ENGRAM_FMT = 1`.
 ///

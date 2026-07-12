@@ -47,6 +47,10 @@ pub enum ObjectType {
     Token = 4,
     JournalIntent = 5,
     TokenHeaderArchive = 6,
+    /// LOCAL-ONLY (§7 STAGED): the encrypted staging journal. Never
+    /// uploaded — the Worker rejects this type; it exists so the
+    /// at-rest journal rides the same envelope + INDEX role (V2).
+    StagingJournal = 7,
 }
 
 impl ObjectType {
@@ -59,6 +63,7 @@ impl ObjectType {
             4 => Self::Token,
             5 => Self::JournalIntent,
             6 => Self::TokenHeaderArchive,
+            7 => Self::StagingJournal,
             _ => return None,
         })
     }
@@ -71,6 +76,7 @@ impl ObjectType {
                 Role::Manifest
             }
             Self::JournalIntent => Role::Journal,
+            Self::StagingJournal => Role::Index,
         }
     }
 }
@@ -112,8 +118,11 @@ fn raw_len_cap(object_type: ObjectType) -> u64 {
     match object_type {
         // Chunk raw cap is 4 MiB HARD (closure arithmetic; CDC max).
         ObjectType::Chunk | ObjectType::Slab => 4 * 1024 * 1024,
-        // Manifests and archives may resolve large logical state.
-        ObjectType::Manifest | ObjectType::HeaderArchive => 256 * 1024 * 1024,
+        // Manifests and archives may resolve large logical state; the
+        // staging journal is a local commit-body mirror of one.
+        ObjectType::Manifest | ObjectType::HeaderArchive | ObjectType::StagingJournal => {
+            256 * 1024 * 1024
+        }
         ObjectType::Token | ObjectType::JournalIntent | ObjectType::TokenHeaderArchive => {
             1024 * 1024
         }
@@ -126,7 +135,9 @@ pub fn wire_cap(object_type: ObjectType) -> u64 {
     const H: u64 = fmt::OBJECT_HEADER_LEN as u64;
     match object_type {
         ObjectType::Chunk | ObjectType::Slab => 5 * 1024 * 1024 + H,
-        ObjectType::Manifest | ObjectType::HeaderArchive => 16 * 1024 * 1024 + H,
+        ObjectType::Manifest | ObjectType::HeaderArchive | ObjectType::StagingJournal => {
+            16 * 1024 * 1024 + H
+        }
         ObjectType::Token | ObjectType::JournalIntent | ObjectType::TokenHeaderArchive => {
             1024 * 1024 + H
         }
