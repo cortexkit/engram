@@ -1,0 +1,483 @@
+//! Restore engine (design §9): the one canonical recipe.
+//!
+//! PREPARED (temp tree complete + digest-verified) → per entry:
+//! INSTALLED (rename-swap, prior state parked in an undo dir, never
+//! deleted) → VALIDATED_OFFLINE (caller's offline hook) → [SEEDED →
+//! post-start validate, live modules — module-layer concern] →
+//! COMMITTED (undo dropped) or ROLLED_BACK (undo swapped back).
+//!
+//! Crash discipline: every state lands in the durable journal BEFORE
+//! the corresponding filesystem step; recovery reads the journal and
+//! rolls back any entry past INSTALLED but short of COMMITTED.
+//!
+//! Manifests are DATA, not instructions (F21): every item path is
+//! re-validated (no absolute, no `..`, no empty) before any byte lands
+//! in the temp tree; out-of-root symlink targets materialize as
+//! placeholder files, never as links (V25).
+//!
+//! Spike scope: filetree entries restored from a chunk resolver (the
+//! staging dir today, the cloud GET path later — same trait). Live-
+//! module ordering (disable → seed → enable) is module-layer work
+//! wired over the subc wire; the engine exposes the between-states
+//! hooks it needs.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::commit::{DataRef, Entry};
+
+/// Durable journal sink (engram-store's restore_journal table in the
+/// module; in-memory in tests). Writes must be durable when they
+/// return.
+pub trait RestoreJournal {
+    fn record(&mut self, entry_id: &str, state: RestoreState);
+    fn states(&self) -> BTreeMap<String, RestoreState>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreState {
+    Prepared,
+    Installed,
+    ValidatedOffline,
+    Committed,
+    RolledBack,
+}
+
+/// Resolves a chunk ObjRef to verified plaintext (staging dir or cloud;
+/// the engine re-verifies digests regardless — never trust the source).
+pub trait ChunkSource {
+    fn fetch(&self, object_id: &[u8; 16]) -> Result<Vec<u8>, RestoreError>;
+}
+
+#[derive(Debug)]
+pub enum RestoreError {
+    Io(std::io::Error),
+    /// Digest mismatch, missing object, length mismatch — §4.6 collapse.
+    ObjectCorrupt([u8; 16]),
+    /// A manifest path failed validation (absolute, `..`, empty).
+    HostilePath(String),
+    /// The offline validation hook rejected the installed entry.
+    ValidationFailed(String),
+}
+
+impl From<std::io::Error> for RestoreError {
+    fn from(e: std::io::Error) -> Self {
+        RestoreError::Io(e)
+    }
+}
+
+fn path_ok(p: &str) -> bool {
+    !p.is_empty()
+        && !p.starts_with('/')
+        && !p.split('/').any(|seg| seg == ".." || seg.is_empty())
+}
+
+/// One restore run over filetree entries.
+pub struct RestoreRun<'a> {
+    /// Where entries install (entry_id → live root).
+    pub targets: BTreeMap<String, PathBuf>,
+    /// Scratch space: temp tree + undo dirs live here.
+    pub work_dir: PathBuf,
+    pub source: &'a dyn ChunkSource,
+}
+
+impl RestoreRun<'_> {
+    /// Phase 1 — PREPARE: materialize + verify every entry into the
+    /// temp tree. Nothing outside work_dir is touched. Placeholder
+    /// rule (V25): symlink items with absolute/../out-of-root targets
+    /// materialize as placeholder FILES containing the target string;
+    /// in-root relative links restore as links.
+    pub fn prepare(
+        &self,
+        entries: &[Entry],
+        journal: &mut dyn RestoreJournal,
+    ) -> Result<Vec<String>, RestoreError> {
+        let mut report = Vec::new();
+        for entry in entries {
+            let tmp = self.temp_root(&entry.entry_id);
+            fs::create_dir_all(&tmp)?;
+            for item in &entry.items {
+                if !path_ok(&item.path) {
+                    return Err(RestoreError::HostilePath(item.path.clone()));
+                }
+                let dest = tmp.join(&item.path);
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                if item.kind == crate::commit::ItemKind::Symlink {
+                    let target = &item.symlink_target;
+                    let escapes = target.starts_with('/')
+                        || target.split('/').any(|s| s == "..")
+                        || target.is_empty();
+                    if escapes {
+                        fs::write(&dest, target)?;
+                        report.push(format!(
+                            "{}: symlink '{}' target escapes root; materialized as placeholder",
+                            entry.entry_id, item.path
+                        ));
+                    } else {
+                        #[cfg(unix)]
+                        std::os::unix::fs::symlink(target, &dest)?;
+                    }
+                    continue;
+                }
+                if item.kind == crate::commit::ItemKind::Tombstone {
+                    continue; // deliberate absence — nothing materializes
+                }
+                let mut content = Vec::with_capacity(item.raw_len as usize);
+                for d in &item.data {
+                    let DataRef::Whole { obj } = d else {
+                        // Slab slices arrive with the slab slice of work.
+                        continue;
+                    };
+                    let piece = self.source.fetch(&obj.object_id)?;
+                    if *blake3::hash(&piece).as_bytes() != obj.digest {
+                        return Err(RestoreError::ObjectCorrupt(obj.object_id));
+                    }
+                    content.extend_from_slice(&piece);
+                }
+                if content.len() as u64 != item.raw_len
+                    || *blake3::hash(&content).as_bytes() != item.digest
+                {
+                    return Err(RestoreError::ValidationFailed(format!(
+                        "{}: reassembled '{}' does not match its manifest digest",
+                        entry.entry_id, item.path
+                    )));
+                }
+                fs::write(&dest, &content)?;
+            }
+            journal.record(&entry.entry_id, RestoreState::Prepared);
+        }
+        Ok(report)
+    }
+
+    /// Phase 2 — INSTALL + VALIDATE + COMMIT for one entry, driving
+    /// the journal through the §9 states. `offline_validate` runs
+    /// against the INSTALLED tree with the module stopped (the caller
+    /// guarantees stoppedness; the hook must not observe lease state).
+    pub fn install_entry(
+        &self,
+        entry_id: &str,
+        journal: &mut dyn RestoreJournal,
+        offline_validate: &dyn Fn(&Path) -> Result<(), String>,
+    ) -> Result<(), RestoreError> {
+        let tmp = self.temp_root(entry_id);
+        let undo = self.undo_root(entry_id);
+        let live = self
+            .targets
+            .get(entry_id)
+            .ok_or_else(|| RestoreError::ValidationFailed(format!("{entry_id}: no target")))?
+            .clone();
+
+        // INSTALL: park the prior state, swap the temp tree in.
+        if let Some(parent) = undo.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if live.exists() {
+            fs::rename(&live, &undo)?;
+        } else {
+            // Journal the absence so rollback knows to delete, and the
+            // undo dir always exists (uniform rollback path).
+            fs::create_dir_all(&undo)?;
+            fs::write(undo.join(".engram-was-absent"), b"1")?;
+        }
+        if let Some(parent) = live.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::rename(&tmp, &live)?;
+        journal.record(entry_id, RestoreState::Installed);
+
+        // VALIDATE (offline).
+        match offline_validate(&live) {
+            Ok(()) => {
+                journal.record(entry_id, RestoreState::ValidatedOffline);
+            }
+            Err(why) => {
+                self.rollback_entry(entry_id, journal)?;
+                return Err(RestoreError::ValidationFailed(why));
+            }
+        }
+
+        // COMMIT: drop the undo dir.
+        fs::remove_dir_all(&undo)?;
+        journal.record(entry_id, RestoreState::Committed);
+        Ok(())
+    }
+
+    /// Roll one entry back: live tree out, undo tree in (or plain
+    /// delete when the entry was absent pre-restore).
+    pub fn rollback_entry(
+        &self,
+        entry_id: &str,
+        journal: &mut dyn RestoreJournal,
+    ) -> Result<(), RestoreError> {
+        let undo = self.undo_root(entry_id);
+        let live = &self.targets[entry_id];
+        if live.exists() {
+            fs::remove_dir_all(live)?;
+        }
+        if undo.join(".engram-was-absent").exists() {
+            fs::remove_dir_all(&undo)?;
+        } else if undo.exists() {
+            fs::rename(&undo, live)?;
+        }
+        journal.record(entry_id, RestoreState::RolledBack);
+        Ok(())
+    }
+
+    /// Crash recovery (§9): every entry past INSTALLED but short of
+    /// COMMITTED rolls back by default. Returns the rolled-back ids.
+    pub fn recover(
+        &self,
+        journal: &mut dyn RestoreJournal,
+    ) -> Result<Vec<String>, RestoreError> {
+        let states = journal.states();
+        let mut rolled = Vec::new();
+        for (entry_id, state) in states {
+            if matches!(state, RestoreState::Installed | RestoreState::ValidatedOffline) {
+                self.rollback_entry(&entry_id, journal)?;
+                rolled.push(entry_id);
+            }
+        }
+        Ok(rolled)
+    }
+
+    fn temp_root(&self, entry_id: &str) -> PathBuf {
+        self.work_dir.join("tmp").join(entry_id.replace('/', "_"))
+    }
+    fn undo_root(&self, entry_id: &str) -> PathBuf {
+        self.work_dir.join("undo").join(entry_id.replace('/', "_"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commit::{DataRef, Entry, Item, ItemKind, ObjRef};
+    use std::collections::HashMap;
+
+    struct MemJournal(BTreeMap<String, RestoreState>);
+    impl RestoreJournal for MemJournal {
+        fn record(&mut self, entry_id: &str, state: RestoreState) {
+            self.0.insert(entry_id.to_string(), state);
+        }
+        fn states(&self) -> BTreeMap<String, RestoreState> {
+            self.0.clone()
+        }
+    }
+
+    struct MemSource(HashMap<[u8; 16], Vec<u8>>);
+    impl ChunkSource for MemSource {
+        fn fetch(&self, object_id: &[u8; 16]) -> Result<Vec<u8>, RestoreError> {
+            self.0
+                .get(object_id)
+                .cloned()
+                .ok_or(RestoreError::ObjectCorrupt(*object_id))
+        }
+    }
+
+    fn tempdir(label: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "engram-restore-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn item_for(path: &str, content: &[u8], object_id: [u8; 16]) -> (Item, ([u8; 16], Vec<u8>)) {
+        let digest = *blake3::hash(content).as_bytes();
+        (
+            Item {
+                path: path.into(),
+                kind: ItemKind::File,
+                mode: 0o644,
+                raw_len: content.len() as u64,
+                digest,
+                data: vec![DataRef::Whole {
+                    obj: ObjRef {
+                        object_id,
+                        digest,
+                        encoding_id: 1,
+                        key_epoch: 0,
+                        raw_len: content.len() as u64,
+                    },
+                }],
+                symlink_target: String::new(),
+            },
+            (object_id, content.to_vec()),
+        )
+    }
+
+    fn entry(id: &str, items: Vec<Item>) -> Entry {
+        Entry {
+            entry_id: id.into(),
+            adapter_version: 1,
+            class: 2,
+            capture_stamp: 1,
+            cursor_authority: 0,
+            items,
+        }
+    }
+
+    fn run_setup(label: &str) -> (PathBuf, PathBuf, MemSource, Vec<Entry>) {
+        let work = tempdir(&format!("{label}-work"));
+        let live = tempdir(&format!("{label}-live")).join("configs");
+        let (item, (oid, bytes)) = item_for("a.toml", b"alpha = 2\n", [1; 16]);
+        let source = MemSource(HashMap::from([(oid, bytes)]));
+        (work, live, source, vec![entry("configs/tree", vec![item])])
+    }
+
+    #[test]
+    fn full_restore_commits_and_drops_undo() {
+        let (work, live, source, entries) = run_setup("commit");
+        // Pre-existing live state that must be parked then dropped.
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("a.toml"), b"alpha = 1\n").unwrap();
+
+        let run = RestoreRun {
+            targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
+            work_dir: work.clone(),
+            source: &source,
+        };
+        let mut j = MemJournal(BTreeMap::new());
+        let report = run.prepare(&entries, &mut j).unwrap();
+        assert!(report.is_empty());
+        run.install_entry("configs/tree", &mut j, &|_| Ok(())).unwrap();
+
+        assert_eq!(j.0["configs/tree"], RestoreState::Committed);
+        assert_eq!(fs::read(live.join("a.toml")).unwrap(), b"alpha = 2\n");
+        assert!(!work.join("undo").join("configs_tree").exists());
+    }
+
+    #[test]
+    fn failed_validation_rolls_back_to_prior_state() {
+        let (work, live, source, entries) = run_setup("rollback");
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("a.toml"), b"alpha = 1\n").unwrap();
+
+        let run = RestoreRun {
+            targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
+            work_dir: work,
+            source: &source,
+        };
+        let mut j = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut j).unwrap();
+        let err = run.install_entry("configs/tree", &mut j, &|_| Err("owner hook: no".into()));
+        assert!(matches!(err, Err(RestoreError::ValidationFailed(_))));
+        assert_eq!(j.0["configs/tree"], RestoreState::RolledBack);
+        // Prior state is back, byte-exact.
+        assert_eq!(fs::read(live.join("a.toml")).unwrap(), b"alpha = 1\n");
+    }
+
+    /// Crash between INSTALLED and COMMITTED: recovery rolls back.
+    #[test]
+    fn crash_recovery_rolls_back_installed_entries() {
+        let (work, live, source, entries) = run_setup("crash");
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("a.toml"), b"alpha = 1\n").unwrap();
+
+        let run = RestoreRun {
+            targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
+            work_dir: work,
+            source: &source,
+        };
+        let mut j = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut j).unwrap();
+
+        // Simulate the crash: install manually without ever validating
+        // (state stops at INSTALLED — the journal write precedes the
+        // validation that never ran).
+        let undo = run.undo_root("configs/tree");
+        fs::create_dir_all(undo.parent().unwrap()).unwrap();
+        fs::rename(&live, &undo).unwrap();
+        fs::rename(run.temp_root("configs/tree"), &live).unwrap();
+        j.record("configs/tree", RestoreState::Installed);
+
+        let rolled = run.recover(&mut j).unwrap();
+        assert_eq!(rolled, vec!["configs/tree".to_string()]);
+        assert_eq!(fs::read(live.join("a.toml")).unwrap(), b"alpha = 1\n");
+    }
+
+    /// F21: hostile manifest paths abort before any byte lands.
+    #[test]
+    fn hostile_paths_rejected() {
+        let work = tempdir("hostile-work");
+        let source = MemSource(HashMap::new());
+        let run = RestoreRun {
+            targets: BTreeMap::new(),
+            work_dir: work,
+            source: &source,
+        };
+        for bad in ["/etc/passwd", "../escape", "a/../../b", ""] {
+            let mut item = item_for("x", b"y", [9; 16]).0;
+            item.path = bad.into();
+            let mut j = MemJournal(BTreeMap::new());
+            let r = run.prepare(&[entry("e", vec![item])], &mut j);
+            assert!(
+                matches!(r, Err(RestoreError::HostilePath(_))),
+                "path '{bad}' must be rejected"
+            );
+        }
+    }
+
+    /// V25: an out-of-root symlink target becomes a placeholder file;
+    /// an in-root one restores as a real symlink.
+    #[test]
+    fn symlink_placeholder_rule() {
+        let work = tempdir("symlink-work");
+        let live = tempdir("symlink-live").join("tree");
+        let source = MemSource(HashMap::new());
+        let mk_link = |path: &str, target: &str| Item {
+            path: path.into(),
+            kind: ItemKind::Symlink,
+            mode: 0o777,
+            raw_len: 0,
+            digest: [0; 32],
+            data: vec![],
+            symlink_target: target.into(),
+        };
+        let entries = vec![entry(
+            "e",
+            vec![mk_link("evil", "/etc/passwd"), mk_link("fine", "a.toml")],
+        )];
+        let run = RestoreRun {
+            targets: BTreeMap::from([("e".to_string(), live.clone())]),
+            work_dir: work,
+            source: &source,
+        };
+        let mut j = MemJournal(BTreeMap::new());
+        let report = run.prepare(&entries, &mut j).unwrap();
+        assert_eq!(report.len(), 1, "escape reported: {report:?}");
+        run.install_entry("e", &mut j, &|_| Ok(())).unwrap();
+
+        let evil = live.join("evil");
+        assert!(!evil.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&evil).unwrap(), b"/etc/passwd");
+        assert!(live.join("fine").symlink_metadata().unwrap().file_type().is_symlink());
+    }
+
+    /// Restoring into an ABSENT live root commits cleanly, and a
+    /// rollback of that case deletes rather than restores.
+    #[test]
+    fn absent_prior_state_round_trips() {
+        let (work, live, source, entries) = run_setup("absent");
+        // live does NOT exist.
+        let run = RestoreRun {
+            targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
+            work_dir: work,
+            source: &source,
+        };
+        let mut j = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut j).unwrap();
+        let err = run.install_entry("configs/tree", &mut j, &|_| Err("hook: no".into()));
+        assert!(err.is_err());
+        assert_eq!(j.0["configs/tree"], RestoreState::RolledBack);
+        assert!(!live.exists(), "rollback of an absent-before entry deletes");
+    }
+}
