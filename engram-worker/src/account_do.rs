@@ -221,6 +221,15 @@ impl EngramAccountDo {
                     GatewayOk::ReservationState(s) => {
                         serde_json::json!({"ok":"reservation_state","state":s})
                     }
+                    GatewayOk::PinSet { pin_generation } => {
+                        serde_json::json!({"ok":"pin_set","pinGeneration":pin_generation})
+                    }
+                    GatewayOk::Quarantined { count } => {
+                        serde_json::json!({"ok":"quarantined","count":count})
+                    }
+                    GatewayOk::Deleted { count, freed_bytes } => {
+                        serde_json::json!({"ok":"deleted","count":count,"freedBytes":freed_bytes})
+                    }
                 };
                 Response::from_json(&payload)
             }

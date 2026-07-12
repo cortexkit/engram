@@ -47,6 +47,11 @@ pub struct GatewayState {
     pub objects: BTreeMap<[u8; 16], (u64, bool, u32)>,
     pub quota_bytes: u64,
     pub used_bytes: u64,
+    /// Versioned restore-pin ledger (§10.1, closure finding 10): every
+    /// RESTORE_PIN bumps the generation, invalidating in-flight GC
+    /// plans. Rows: generation → (roots, expires_do_ms).
+    pub pin_generation: u64,
+    pub restore_pins: BTreeMap<u64, (Vec<[u8; 16]>, u64)>,
 }
 
 /// A head cell's CommitRef fields: (object_id, commit_hash, key_epoch,
@@ -93,6 +98,9 @@ pub enum GatewayOk {
     /// Reservation state answered from the idempotency path (§7
     /// resume-by-pub_id): 0..3 per ReservationRow::state.
     ReservationState(u8),
+    PinSet { pin_generation: u64 },
+    Quarantined { count: u64 },
+    Deleted { count: u64, freed_bytes: u64 },
 }
 
 pub struct Gateway {
@@ -149,6 +157,8 @@ impl Gateway {
             Operation::ManifestHeadCas => self.head_cas(&req, op_body, now_do_ms),
             Operation::ObjectReserve => self.object_reserve(&req, op_body, now_do_ms),
             Operation::ObjectCommit => self.object_commit(&req, op_body),
+            Operation::RestorePin => self.restore_pin(&req, op_body, now_do_ms),
+            Operation::GcPlanSubmit => self.gc_plan(&req, op_body, now_do_ms),
             other => Err(GatewayError::NotImplemented(other)),
         }?;
 
@@ -350,6 +360,188 @@ impl Gateway {
         Ok(GatewayOk::ObjectCommitted)
     }
 
+    /// RESTORE_PIN (op 14, §10.1 root-set pins): op body = ttl_ms u64
+    /// || root_count u32 || roots. Pins the whole root set atomically,
+    /// bumps the pin ledger generation (invalidating in-flight GC
+    /// plans, closure finding 10). Quarantined roots are pinnable —
+    /// restores keep working during grace (§10.3).
+    fn restore_pin(
+        &mut self,
+        req: &SignedReq,
+        op_body: &[u8],
+        now_do_ms: u64,
+    ) -> Result<GatewayOk, GatewayError> {
+        let roster = self.roster.as_ref().ok_or(GatewayError::Precondition("no account"))?;
+        verify_req(req, op_body, roster, self.state.account_generation)
+            .map_err(GatewayError::Req)?;
+        self.expire_restore_pins(now_do_ms);
+
+        let ttl_ms =
+            u64::from_le_bytes(op_body.get(0..8).ok_or(GatewayError::Malformed)?.try_into().unwrap());
+        // 72h server-side ceiling (§10.1): a crashed restore leaves at
+        // most a bounded retention extension, never a leak.
+        const TTL_CEIL_MS: u64 = 72 * 3600 * 1000;
+        if ttl_ms == 0 || ttl_ms > TTL_CEIL_MS {
+            return Err(GatewayError::Malformed);
+        }
+        let count = u32::from_le_bytes(
+            op_body.get(8..12).ok_or(GatewayError::Malformed)?.try_into().unwrap(),
+        ) as usize;
+        if count > 1 << 20 {
+            return Err(GatewayError::Malformed);
+        }
+        let mut roots = Vec::with_capacity(count);
+        for i in 0..count {
+            let at = 12 + i * 16;
+            roots.push(
+                op_body.get(at..at + 16).ok_or(GatewayError::Malformed)?.try_into().unwrap(),
+            );
+        }
+        if op_body.len() != 12 + count * 16 {
+            return Err(GatewayError::Malformed);
+        }
+        // Root-set atomicity: every root must exist (quarantined OK).
+        for root in &roots {
+            if !self.state.objects.contains_key(root) {
+                return Err(GatewayError::Precondition("pin refused"));
+            }
+        }
+        for root in &roots {
+            self.state.objects.get_mut(root).unwrap().2 += 1;
+        }
+        self.state.pin_generation += 1;
+        self.state
+            .restore_pins
+            .insert(self.state.pin_generation, (roots, now_do_ms + ttl_ms));
+        Ok(GatewayOk::PinSet { pin_generation: self.state.pin_generation })
+    }
+
+    fn expire_restore_pins(&mut self, now_do_ms: u64) {
+        let expired: Vec<u64> = self
+            .state
+            .restore_pins
+            .iter()
+            .filter(|(_, (_, exp))| *exp <= now_do_ms)
+            .map(|(g, _)| *g)
+            .collect();
+        for generation in expired {
+            let (roots, _) = self.state.restore_pins.remove(&generation).unwrap();
+            for root in roots {
+                if let Some((_, _, count)) = self.state.objects.get_mut(&root) {
+                    *count = count.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    /// GC_PLAN_SUBMIT (§10.3 two-pass): op body = pass u8 (1 quarantine
+    /// | 2 delete) || expected_pin_generation u64 || head_count u32 ||
+    /// (pseudonym[16] || CommitRef[53])* || candidate_count u32 ||
+    /// candidates. Expectations validate ATOMICALLY: every device head
+    /// must match, the head set must be complete, and the pin
+    /// generation must be current — anything moved rejects the whole
+    /// plan (re-mark). The GC_PLAN control record (§6.6 visibility)
+    /// rides CONTROL_HEAD_CAS separately; this op is the execution.
+    fn gc_plan(
+        &mut self,
+        req: &SignedReq,
+        op_body: &[u8],
+        now_do_ms: u64,
+    ) -> Result<GatewayOk, GatewayError> {
+        let roster = self.roster.as_ref().ok_or(GatewayError::Precondition("no account"))?;
+        verify_req(req, op_body, roster, self.state.account_generation)
+            .map_err(GatewayError::Req)?;
+        self.expire_restore_pins(now_do_ms);
+        self.expire_reservations(now_do_ms);
+
+        let pass = *op_body.first().ok_or(GatewayError::Malformed)?;
+        let expected_pin_generation = u64::from_le_bytes(
+            op_body.get(1..9).ok_or(GatewayError::Malformed)?.try_into().unwrap(),
+        );
+        let head_count = u32::from_le_bytes(
+            op_body.get(9..13).ok_or(GatewayError::Malformed)?.try_into().unwrap(),
+        ) as usize;
+        if head_count > 4096 {
+            return Err(GatewayError::Malformed);
+        }
+        const REF_LEN: usize = 16 + 32 + 4 + 1;
+        let mut expected_heads = BTreeMap::new();
+        let mut at = 13;
+        for _ in 0..head_count {
+            let pseudonym: [u8; 16] =
+                op_body.get(at..at + 16).ok_or(GatewayError::Malformed)?.try_into().unwrap();
+            let b = op_body.get(at + 16..at + 16 + REF_LEN).ok_or(GatewayError::Malformed)?;
+            let head: HeadRef = (
+                b[0..16].try_into().unwrap(),
+                b[16..48].try_into().unwrap(),
+                u32::from_le_bytes(b[48..52].try_into().unwrap()),
+                b[52],
+            );
+            expected_heads.insert(pseudonym, head);
+            at += 16 + REF_LEN;
+        }
+        let cand_count = u32::from_le_bytes(
+            op_body.get(at..at + 4).ok_or(GatewayError::Malformed)?.try_into().unwrap(),
+        ) as usize;
+        at += 4;
+        if cand_count > 1 << 20 {
+            return Err(GatewayError::Malformed);
+        }
+        let mut candidates: Vec<[u8; 16]> = Vec::with_capacity(cand_count);
+        for i in 0..cand_count {
+            let o = at + i * 16;
+            candidates.push(
+                op_body.get(o..o + 16).ok_or(GatewayError::Malformed)?.try_into().unwrap(),
+            );
+        }
+        if op_body.len() != at + cand_count * 16 {
+            return Err(GatewayError::Malformed);
+        }
+
+        // Atomic expectation check (both passes): exact head-set match
+        // + current pin generation.
+        if expected_heads != self.state.heads {
+            return Err(GatewayError::Precondition("gc expectations stale: heads moved"));
+        }
+        if expected_pin_generation != self.state.pin_generation {
+            return Err(GatewayError::Precondition("gc expectations stale: pins moved"));
+        }
+
+        match pass {
+            1 => {
+                // Quarantine: candidates must be live, unpinned,
+                // unquarantined — all-or-nothing.
+                for c in &candidates {
+                    match self.state.objects.get(c) {
+                        Some((_, false, 0)) => {}
+                        _ => return Err(GatewayError::Precondition("quarantine candidate not eligible")),
+                    }
+                }
+                for c in &candidates {
+                    self.state.objects.get_mut(c).unwrap().1 = true;
+                }
+                Ok(GatewayOk::Quarantined { count: candidates.len() as u64 })
+            }
+            2 => {
+                // Delete = quarantined ∩ still-unpinned (two marks).
+                for c in &candidates {
+                    match self.state.objects.get(c) {
+                        Some((_, true, 0)) => {}
+                        _ => return Err(GatewayError::Precondition("delete candidate not eligible")),
+                    }
+                }
+                let mut freed = 0u64;
+                for c in &candidates {
+                    let (bytes, _, _) = self.state.objects.remove(c).unwrap();
+                    freed += bytes;
+                }
+                self.state.used_bytes = self.state.used_bytes.saturating_sub(freed);
+                Ok(GatewayOk::Deleted { count: candidates.len() as u64, freed_bytes: freed })
+            }
+            _ => Err(GatewayError::Malformed),
+        }
+    }
+
     fn expire_reservations(&mut self, now_do_ms: u64) {
         let mut freed = 0u64;
         let mut released: Vec<[u8; 16]> = Vec::new();
@@ -466,11 +658,11 @@ mod tests {
     use crate::signed_req::sign_req;
     use ed25519_dalek::SigningKey;
 
-    fn key(seed: u8) -> SigningKey {
+    pub(super) fn key(seed: u8) -> SigningKey {
         SigningKey::from_bytes(&[seed; 32])
     }
 
-    fn genesis_record(device: &SigningKey) -> ControlRecord {
+    pub(super) fn genesis_record(device: &SigningKey) -> ControlRecord {
         sign_record(
             [0; 32],
             0,
@@ -487,7 +679,7 @@ mod tests {
         )
     }
 
-    fn wire_body(req: &SignedReq, op_body: &[u8]) -> Vec<u8> {
+    pub(super) fn wire_body(req: &SignedReq, op_body: &[u8]) -> Vec<u8> {
         let req_wire = crate::signed_req::req_to_bytes(req);
         let mut b = (req_wire.len() as u32).to_le_bytes().to_vec();
         b.extend_from_slice(&req_wire);
@@ -495,7 +687,7 @@ mod tests {
         b
     }
 
-    fn signed(
+    pub(super) fn signed(
         device: &SigningKey,
         op: Operation,
         resource: [u8; 32],
@@ -518,7 +710,7 @@ mod tests {
         wire_body(&req, op_body)
     }
 
-    fn fresh_with_genesis() -> (Gateway, SigningKey, [u8; 32]) {
+    pub(super) fn fresh_with_genesis() -> (Gateway, SigningKey, [u8; 32]) {
         let d = key(1);
         let g = genesis_record(&d);
         let g_wire = crate::control::record_to_bytes(&g);
@@ -532,7 +724,7 @@ mod tests {
     }
 
     /// Reserve op body: pub_id, attempt, intent, bytes, pins.
-    fn reserve_body(pub_id: u8, attempt: u32, intent: u8, bytes: u64, pins: &[[u8; 16]]) -> Vec<u8> {
+    pub(super) fn reserve_body(pub_id: u8, attempt: u32, intent: u8, bytes: u64, pins: &[[u8; 16]]) -> Vec<u8> {
         let mut op = Vec::new();
         op.extend_from_slice(&[pub_id; 16]);
         op.extend_from_slice(&attempt.to_le_bytes());
@@ -546,7 +738,7 @@ mod tests {
     }
 
     /// Head-CAS op body for the publication (pub_id, attempt).
-    fn cas_body(pseudonym: [u8; 16], pub_id: u8, attempt: u32, expected: Option<u8>, new: u8) -> Vec<u8> {
+    pub(super) fn cas_body(pseudonym: [u8; 16], pub_id: u8, attempt: u32, expected: Option<u8>, new: u8) -> Vec<u8> {
         let mut op = Vec::new();
         op.extend_from_slice(&pseudonym);
         op.extend_from_slice(&[pub_id; 16]);
@@ -569,7 +761,7 @@ mod tests {
     }
 
     /// Reserve (pub_id, attempt 0, no pins) then return the CAS body.
-    fn reserve_then_cas(
+    pub(super) fn reserve_then_cas(
         gw: &mut Gateway,
         d: &SigningKey,
         control_head: [u8; 32],
@@ -808,10 +1000,146 @@ mod tests {
     #[test]
     fn unimplemented_ops_are_typed() {
         let (mut gw, d, control_head) = fresh_with_genesis();
-        let body = signed(&d, Operation::RestorePin, [0; 32], b"pin", control_head, 14);
+        let body = signed(&d, Operation::GcUnquarantine, [0; 32], b"x", control_head, 14);
         assert_eq!(
             gw.process(&body, 100),
-            Err(GatewayError::NotImplemented(Operation::RestorePin))
+            Err(GatewayError::NotImplemented(Operation::GcUnquarantine))
         );
+    }
+}
+
+#[cfg(test)]
+mod gc_tests {
+    use super::tests::*;
+    use super::*;
+    use crate::signed_req::Operation;
+
+    fn pin_body(ttl_ms: u64, roots: &[[u8; 16]]) -> Vec<u8> {
+        let mut op = ttl_ms.to_le_bytes().to_vec();
+        op.extend_from_slice(&(roots.len() as u32).to_le_bytes());
+        for r in roots {
+            op.extend_from_slice(r);
+        }
+        op
+    }
+
+    fn gc_body(
+        pass: u8,
+        pin_generation: u64,
+        heads: &BTreeMap<[u8; 16], HeadRef>,
+        candidates: &[[u8; 16]],
+    ) -> Vec<u8> {
+        let mut op = vec![pass];
+        op.extend_from_slice(&pin_generation.to_le_bytes());
+        op.extend_from_slice(&(heads.len() as u32).to_le_bytes());
+        for (p, (o, h, e, enc)) in heads {
+            op.extend_from_slice(p);
+            op.extend_from_slice(o);
+            op.extend_from_slice(h);
+            op.extend_from_slice(&e.to_le_bytes());
+            op.push(*enc);
+        }
+        op.extend_from_slice(&(candidates.len() as u32).to_le_bytes());
+        for c in candidates {
+            op.extend_from_slice(c);
+        }
+        op
+    }
+
+    /// Full two-pass GC over live objects, with the §10.3 protections:
+    /// moved heads reject, a restore pin invalidates the generation,
+    /// quarantined-then-pinned survives pass 2.
+    #[test]
+    fn two_pass_gc_with_pin_races() {
+        let (mut gw, d, control_head) = fresh_with_genesis();
+        // Live objects: A (garbage), B (garbage-then-pinned), C (live head target).
+        for (fill, bytes) in [(0xA1u8, 100u64), (0xB2, 200), (0xC3, 300)] {
+            gw.state.objects.insert([fill; 16], (bytes, false, 0));
+        }
+        gw.state.used_bytes = 600;
+
+        // Pass 1 with a STALE head set (empty map while a head exists
+        // after this CAS) — first move a head to make expectations real.
+        reserve_then_cas(&mut gw, &d, control_head, 0x60, 40);
+        let op = cas_body([0x01; 16], 0x60, 0, None, 0xC3);
+        let body = signed(&d, Operation::ManifestHeadCas, [0; 32], &op, control_head, 41);
+        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::HeadCasOk);
+
+        // Stale plan: claims no heads.
+        let op = gc_body(1, 0, &BTreeMap::new(), &[[0xA1; 16]]);
+        let body = signed(&d, Operation::GcPlanSubmit, [0; 32], &op, control_head, 42);
+        assert_eq!(
+            gw.process(&body, 100),
+            Err(GatewayError::Precondition("gc expectations stale: heads moved"))
+        );
+
+        // Correct plan: quarantine A and B.
+        let heads = gw.state.heads.clone();
+        let op = gc_body(1, 0, &heads, &[[0xA1; 16], [0xB2; 16]]);
+        let body = signed(&d, Operation::GcPlanSubmit, [0; 32], &op, control_head, 43);
+        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::Quarantined { count: 2 });
+
+        // A restore pins B mid-grace (quarantined roots ARE pinnable).
+        let op = pin_body(3600 * 1000, &[[0xB2; 16]]);
+        let body = signed(&d, Operation::RestorePin, [0; 32], &op, control_head, 44);
+        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::PinSet { pin_generation: 1 });
+
+        // Pass 2 against the OLD pin generation: rejected wholesale.
+        let op = gc_body(2, 0, &heads, &[[0xA1; 16], [0xB2; 16]]);
+        let body = signed(&d, Operation::GcPlanSubmit, [0; 32], &op, control_head, 45);
+        assert_eq!(
+            gw.process(&body, 100),
+            Err(GatewayError::Precondition("gc expectations stale: pins moved"))
+        );
+
+        // Re-marked pass 2 at generation 1, naming only A (B is pinned;
+        // naming it would refuse — candidate not eligible).
+        let op = gc_body(2, 1, &heads, &[[0xB2; 16]]);
+        let body = signed(&d, Operation::GcPlanSubmit, [0; 32], &op, control_head, 46);
+        assert_eq!(
+            gw.process(&body, 100),
+            Err(GatewayError::Precondition("delete candidate not eligible"))
+        );
+        let op = gc_body(2, 1, &heads, &[[0xA1; 16]]);
+        let body = signed(&d, Operation::GcPlanSubmit, [0; 32], &op, control_head, 47);
+        assert_eq!(
+            gw.process(&body, 100).unwrap(),
+            GatewayOk::Deleted { count: 1, freed_bytes: 100 }
+        );
+        assert!(!gw.state.objects.contains_key(&[0xA1; 16]));
+        assert!(gw.state.objects.contains_key(&[0xB2; 16]), "pinned survives");
+        // 600 seeded + 1000 finalized reservation − 100 deleted.
+        assert_eq!(gw.state.used_bytes, 1500);
+    }
+
+    /// Pin TTL: expiry releases the roots and a too-long TTL is
+    /// refused at parse (72h server ceiling).
+    #[test]
+    fn restore_pin_ttl_and_ceiling() {
+        let (mut gw, d, control_head) = fresh_with_genesis();
+        gw.state.objects.insert([0xD4; 16], (100, false, 0));
+
+        let op = pin_body(73 * 3600 * 1000, &[[0xD4; 16]]);
+        let body = signed(&d, Operation::RestorePin, [0; 32], &op, control_head, 50);
+        assert_eq!(gw.process(&body, 100), Err(GatewayError::Malformed));
+
+        let op = pin_body(3600 * 1000, &[[0xD4; 16]]);
+        let body = signed(&d, Operation::RestorePin, [0; 32], &op, control_head, 51);
+        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::PinSet { pin_generation: 1 });
+        assert_eq!(gw.state.objects[&[0xD4; 16]].2, 1);
+
+        // Another pin op arriving after expiry sweeps the old one.
+        gw.state.objects.insert([0xD5; 16], (100, false, 0));
+        let op = pin_body(3600 * 1000, &[[0xD5; 16]]);
+        let two_hours = 2 * 3600 * 1000 + 100;
+        let body = signed(&d, Operation::RestorePin, [0; 32], &op, control_head, 52);
+        assert_eq!(gw.process(&body, two_hours).unwrap(), GatewayOk::PinSet { pin_generation: 2 });
+        assert_eq!(gw.state.objects[&[0xD4; 16]].2, 0, "expired pin released");
+
+        // Atomicity: a set naming one missing root pins NOTHING.
+        let op = pin_body(3600 * 1000, &[[0xD5; 16], [0xEE; 16]]);
+        let body = signed(&d, Operation::RestorePin, [0; 32], &op, control_head, 53);
+        assert_eq!(gw.process(&body, two_hours), Err(GatewayError::Precondition("pin refused")));
+        assert_eq!(gw.state.objects[&[0xD5; 16]].2, 1, "no partial pin");
     }
 }
