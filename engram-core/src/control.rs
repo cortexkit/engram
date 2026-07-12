@@ -198,6 +198,120 @@ pub fn record_hash(r: &ControlRecord) -> [u8; 32] {
     record_digest(&encode_record(&r.parent, r.seq, &r.signer_pubkey, &r.body))
 }
 
+/// Record wire form: canonical bytes || 64-byte signature.
+pub fn record_to_bytes(r: &ControlRecord) -> Vec<u8> {
+    let mut w = encode_record(&r.parent, r.seq, &r.signer_pubkey, &r.body);
+    w.extend_from_slice(&r.sig);
+    w
+}
+
+/// Decode one record from wire form (strict: exact length, known type,
+/// §12.3's 1 MiB control-record cap applies at the transport layer).
+pub fn record_from_bytes(wire: &[u8]) -> Option<ControlRecord> {
+    // canonical = tag(1) + parent(32) + seq(8) + signer(32) + body
+    const HEAD: usize = 1 + 32 + 8 + 32;
+    const SIG: usize = 64;
+    if wire.len() < HEAD + SIG {
+        return None;
+    }
+    let (canonical, sig_bytes) = wire.split_at(wire.len() - SIG);
+    let tag = canonical[0];
+    let parent: [u8; 32] = canonical[1..33].try_into().ok()?;
+    let seq = u64::from_le_bytes(canonical[33..41].try_into().ok()?);
+    let signer_pubkey: [u8; 32] = canonical[41..73].try_into().ok()?;
+    let b = &canonical[HEAD..];
+
+    let take16 = |b: &[u8], at: usize| -> Option<[u8; 16]> { b.get(at..at + 16)?.try_into().ok() };
+    let take32 = |b: &[u8], at: usize| -> Option<[u8; 32]> { b.get(at..at + 32)?.try_into().ok() };
+    let take_u32 = |b: &[u8], at: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
+    };
+    let take_u64 = |b: &[u8], at: usize| -> Option<u64> {
+        Some(u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?))
+    };
+
+    let (body, body_len) = match tag {
+        0 => {
+            let body = RecordBody::Genesis {
+                account_id: take16(b, 0)?,
+                keyset_id: take16(b, 16)?,
+                device_pseudonym: take16(b, 32)?,
+                recovery_authority_pubkey: take32(b, 48)?,
+                bmk_commitment: take32(b, 80)?,
+                wrapper_locator: take32(b, 112)?,
+                ts: take_u64(b, 144)?,
+            };
+            (body, 152)
+        }
+        1 => (
+            RecordBody::RosterAdd {
+                new_pubkey: take32(b, 0)?,
+                device_pseudonym: take16(b, 32)?,
+                ts: take_u64(b, 48)?,
+            },
+            56,
+        ),
+        2 => (
+            RecordBody::RosterRevoke {
+                revoked_pubkey: take32(b, 0)?,
+                reason_class: *b.get(32)?,
+                ts: take_u64(b, 33)?,
+            },
+            41,
+        ),
+        3 => (
+            RecordBody::KeyRotate {
+                new_key_epoch: take_u32(b, 0)?,
+                new_wrapper_locator: take32(b, 4)?,
+                new_wrapper_ct_hash: take32(b, 36)?,
+                new_recovery_authority_pubkey: take32(b, 68)?,
+                bmk_commitment: take32(b, 100)?,
+                ts: take_u64(b, 132)?,
+            },
+            140,
+        ),
+        4 => (
+            RecordBody::RecoveryReset {
+                new_device_pubkey: take32(b, 0)?,
+                device_pseudonym: take16(b, 32)?,
+                recovery_authority_pubkey: take32(b, 48)?,
+                wrapper_epoch: take_u32(b, 80)?,
+                ts: take_u64(b, 84)?,
+            },
+            92,
+        ),
+        5 => (
+            RecordBody::GcPlan {
+                plan_digest: take32(b, 0)?,
+                sweep_epoch: take_u64(b, 32)?,
+                ts: take_u64(b, 40)?,
+            },
+            48,
+        ),
+        6 => (
+            RecordBody::RosterRekey {
+                old_pubkey: take32(b, 0)?,
+                new_pubkey: take32(b, 32)?,
+                device_pseudonym: take16(b, 64)?,
+                ts: take_u64(b, 80)?,
+            },
+            88,
+        ),
+        _ => return None,
+    };
+    if b.len() != body_len {
+        return None; // trailing bytes = malformed (strict decode)
+    }
+
+    let sig: [u8; 64] = sig_bytes.try_into().ok()?;
+    let record = ControlRecord { parent, seq, signer_pubkey, body, sig };
+    // Round-trip guarantee: the wire we accept re-encodes byte-equal.
+    if record_to_bytes(&record) != wire {
+        return None;
+    }
+    Some(record)
+}
+
 /// Sign a record (the caller supplies chain position).
 pub fn sign_record(
     parent: [u8; 32],
@@ -697,5 +811,76 @@ mod tests {
         assert_ne!(bmk_commitment(&keyset, 0, &[0x43; 32]), committed);
         assert_ne!(bmk_commitment(&keyset, 1, &real_bmk), committed);
         assert_ne!(bmk_commitment(&[0xBC; 16], 0, &real_bmk), committed);
+    }
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+
+    #[test]
+    fn every_record_type_round_trips_on_the_wire() {
+        let d = SigningKey::from_bytes(&[1; 32]);
+        let bodies = vec![
+            RecordBody::Genesis {
+                account_id: [1; 16],
+                keyset_id: [2; 16],
+                device_pseudonym: [3; 16],
+                recovery_authority_pubkey: [4; 32],
+                bmk_commitment: [5; 32],
+                wrapper_locator: [6; 32],
+                ts: 7,
+            },
+            RecordBody::RosterAdd { new_pubkey: [8; 32], device_pseudonym: [9; 16], ts: 10 },
+            RecordBody::RosterRevoke { revoked_pubkey: [11; 32], reason_class: 2, ts: 12 },
+            RecordBody::KeyRotate {
+                new_key_epoch: 3,
+                new_wrapper_locator: [13; 32],
+                new_wrapper_ct_hash: [14; 32],
+                new_recovery_authority_pubkey: [15; 32],
+                bmk_commitment: [16; 32],
+                ts: 17,
+            },
+            RecordBody::RecoveryReset {
+                new_device_pubkey: [18; 32],
+                device_pseudonym: [19; 16],
+                recovery_authority_pubkey: [20; 32],
+                wrapper_epoch: 4,
+                ts: 21,
+            },
+            RecordBody::GcPlan { plan_digest: [22; 32], sweep_epoch: 23, ts: 24 },
+            RecordBody::RosterRekey {
+                old_pubkey: [25; 32],
+                new_pubkey: [26; 32],
+                device_pseudonym: [27; 16],
+                ts: 28,
+            },
+        ];
+        for body in bodies {
+            let r = sign_record([0x42; 32], 9, &d, body);
+            let wire = record_to_bytes(&r);
+            let back = record_from_bytes(&wire).expect("decodes");
+            assert_eq!(back, r);
+        }
+    }
+
+    #[test]
+    fn wire_tamper_and_truncation_rejected() {
+        let d = SigningKey::from_bytes(&[1; 32]);
+        let r = sign_record(
+            [0x42; 32],
+            9,
+            &d,
+            RecordBody::GcPlan { plan_digest: [22; 32], sweep_epoch: 23, ts: 24 },
+        );
+        let wire = record_to_bytes(&r);
+        assert!(record_from_bytes(&wire[..wire.len() - 1]).is_none(), "truncated");
+        let mut extended = wire.clone();
+        extended.push(0);
+        assert!(record_from_bytes(&extended).is_none(), "trailing byte");
+        let mut bad_tag = wire.clone();
+        bad_tag[0] = 9;
+        assert!(record_from_bytes(&bad_tag).is_none(), "unknown type");
     }
 }

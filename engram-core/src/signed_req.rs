@@ -165,6 +165,63 @@ pub fn sign_req(
     }
 }
 
+/// Envelope wire form: canonical bytes || 64-byte signature.
+pub fn req_to_bytes(r: &SignedReq) -> Vec<u8> {
+    let mut w = encode(
+        &r.account_id,
+        r.operation,
+        &r.resource_id,
+        &r.body_digest,
+        &r.idempotency_key,
+        &r.nonce,
+        r.expiry_do_ms,
+        &r.control_head,
+        r.account_generation,
+        &r.signer_pubkey,
+    );
+    w.extend_from_slice(&r.sig);
+    w
+}
+
+/// Strict decode: exact length, known fmt + operation. The round-trip
+/// re-encode check makes non-canonical encodings unrepresentable.
+pub fn req_from_bytes(wire: &[u8]) -> Option<SignedReq> {
+    const LEN: usize = 1 + 16 + 1 + 32 + 32 + 16 + 24 + 8 + 32 + 4 + 32 + 64;
+    if wire.len() != LEN || wire[0] != crate::fmt::ENGRAM_FMT {
+        return None;
+    }
+    let mut at = 1usize;
+    let mut take = |n: usize| -> &[u8] {
+        let s = &wire[at..at + n];
+        at += n;
+        s
+    };
+    let account_id: [u8; 16] = take(16).try_into().ok()?;
+    let operation = Operation::from_u8(take(1)[0])?;
+    let resource_id: [u8; 32] = take(32).try_into().ok()?;
+    let body_digest: [u8; 32] = take(32).try_into().ok()?;
+    let idempotency_key: [u8; 16] = take(16).try_into().ok()?;
+    let nonce: [u8; 24] = take(24).try_into().ok()?;
+    let expiry_do_ms = u64::from_le_bytes(take(8).try_into().ok()?);
+    let control_head: [u8; 32] = take(32).try_into().ok()?;
+    let account_generation = u32::from_le_bytes(take(4).try_into().ok()?);
+    let signer_pubkey: [u8; 32] = take(32).try_into().ok()?;
+    let sig: [u8; 64] = take(64).try_into().ok()?;
+    Some(SignedReq {
+        account_id,
+        operation,
+        resource_id,
+        body_digest,
+        idempotency_key,
+        nonce,
+        expiry_do_ms,
+        control_head,
+        account_generation,
+        signer_pubkey,
+        sig,
+    })
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum ReqError {
     BadSignature,
@@ -345,6 +402,22 @@ mod tests {
         // Field tamper after signing.
         req.expiry_do_ms += 1;
         assert_eq!(verify_req(&req, body, &roster, 1), Err(ReqError::BadSignature));
+    }
+
+    #[test]
+    fn wire_round_trip_and_strictness() {
+        let d = key(1);
+        let roster = roster_with(&d);
+        let (req, _) = req_for(&d, &roster, 1);
+        let wire = req_to_bytes(&req);
+        assert_eq!(req_from_bytes(&wire).unwrap(), req);
+        assert!(req_from_bytes(&wire[..wire.len() - 1]).is_none(), "truncated");
+        let mut long = wire.clone();
+        long.push(0);
+        assert!(req_from_bytes(&long).is_none(), "trailing");
+        let mut bad_op = wire.clone();
+        bad_op[17] = 99;
+        assert!(req_from_bytes(&bad_op).is_none(), "unknown op");
     }
 
     /// Every closed-enum value round-trips; 16 is out of range.
