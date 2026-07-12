@@ -410,9 +410,12 @@ async fn enroll_and_backup_over_the_wire() {
     assert_eq!(body["result"]["generation"], serde_json::json!(1));
     assert_eq!(body["result"]["entries"], serde_json::json!(1));
     assert_eq!(body["result"]["published"], serde_json::json!(false));
-    assert!(body["result"]["stagedObjects"].as_u64().unwrap() >= 2);
+    assert!(body["result"]["totalChunks"].as_u64().unwrap() >= 2);
+    assert_eq!(body["result"]["pinnedObjects"], serde_json::json!(0), "first run: nothing to pin");
 
-    // Run again: device_seq advances (the §6 per-device chain).
+    // Run again: device_seq advances (the §6 per-device chain), and
+    // the dedup map warmed by run 1 turns every unchanged chunk into a
+    // pin — nothing re-uploads for identical content (§5.3).
     let frame = route_request(
         &mut consumer,
         route_channel,
@@ -425,6 +428,12 @@ async fn enroll_and_backup_over_the_wire() {
     .await;
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(body["result"]["generation"], serde_json::json!(2));
+    assert_eq!(
+        body["result"]["pinnedObjects"],
+        body["result"]["totalChunks"],
+        "unchanged content must dedup fully on the second run: {body}"
+    );
+    assert_eq!(body["result"]["uploadObjects"], serde_json::json!(1), "only the manifest uploads");
 
     // Status now: enrolled, same account.
     let frame = route_request(
@@ -482,4 +491,26 @@ async fn enroll_and_backup_over_the_wire() {
     assert_eq!(frame.header.ty, FrameType::Error);
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(body["code"], serde_json::json!("not_found"));
+
+    // Restore generation 2 — its manifest references generation 1's
+    // objects via dedup (cross-publication staging lookup).
+    let restore_root2 = daemon.temp_dir.join("restored2");
+    let frame = route_request(
+        &mut consumer,
+        route_channel,
+        28,
+        serde_json::json!({ "method": "restore.run", "params": {
+            "generation": 2,
+            "targetRoot": restore_root2.to_string_lossy(),
+        }}),
+    )
+    .await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "restore of a dedup'd generation should succeed: {}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    let restored = std::fs::read(restore_root2.join("configs_tree/b.bin")).unwrap();
+    assert_eq!(restored, vec![7u8; 100_000]);
 }

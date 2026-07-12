@@ -102,20 +102,41 @@ impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
     }
 }
 
-/// The staging dir of a past generation as a restore chunk source.
+/// Locally staged objects as a restore chunk source. Primary lookup is
+/// the generation's own staging dir; DEDUP means a manifest may
+/// reference objects first staged by an EARLIER publication, so misses
+/// fall back to the sibling staging dirs (until cloud GETs exist,
+/// staged dirs are retained — they are the only object store).
 struct StagingSource {
     staging_dir: std::path::PathBuf,
+    staging_root: std::path::PathBuf,
     bmk: [u8; 32],
     account_id: [u8; 16],
     keyset_id: [u8; 16],
     key_epoch: u32,
 }
 
+impl StagingSource {
+    fn find(&self, name: &str) -> Option<Vec<u8>> {
+        if let Ok(wire) = std::fs::read(self.staging_dir.join(name)) {
+            return Some(wire);
+        }
+        let siblings = std::fs::read_dir(&self.staging_root).ok()?;
+        for dir in siblings.flatten() {
+            if let Ok(wire) = std::fs::read(dir.path().join(name)) {
+                return Some(wire);
+            }
+        }
+        None
+    }
+}
+
 impl engram_core::restore::ChunkSource for StagingSource {
     fn fetch(&self, object_id: &[u8; 16]) -> Result<Vec<u8>, engram_core::restore::RestoreError> {
         let name: String = object_id.iter().map(|b| format!("{b:02x}")).collect();
-        let wire = std::fs::read(self.staging_dir.join(&name))
-            .map_err(|_| engram_core::restore::RestoreError::ObjectCorrupt(*object_id))?;
+        let wire = self
+            .find(&name)
+            .ok_or(engram_core::restore::RestoreError::ObjectCorrupt(*object_id))?;
         let ctx = engram_core::envelope::ObjectContext {
             account_id: self.account_id,
             keyset_id: self.keyset_id,
@@ -335,8 +356,26 @@ impl EngramState {
             }
         }
 
-        // Dedup map from the store blob (fail-open to empty — §5.3).
-        let dedup = engram_core::dedup::DedupMap::default();
+        // Dedup map from the store blob (fail-open to empty — §5.3:
+        // a missing/corrupt cache costs duplicate uploads, never
+        // correctness).
+        let dedup = store
+            .get_dedup_map()
+            .ok()
+            .flatten()
+            .and_then(|(object_id, blob)| {
+                let ctx = engram_core::envelope::ObjectContext {
+                    account_id: ks.account_id,
+                    keyset_id: ks.keyset_id,
+                    object_id,
+                    object_type: engram_core::envelope::ObjectType::DedupMap,
+                    key_epoch: 0, // map rides epoch-0 (BMK-stable, like the gear)
+                    encoding: engram_core::envelope::Encoding::Zstd,
+                };
+                let body = engram_core::envelope::open(&bmk0, &ctx, &blob).ok()?;
+                serde_json::from_slice::<engram_core::dedup::DedupMap>(&body).ok()
+            })
+            .unwrap_or_default();
 
         // §6 commit: parents = latest local generation (single-parent
         // chain until cloud sync introduces observed sibling heads).
@@ -430,12 +469,44 @@ impl EngramState {
             .record_generation(pub_id, commit_hash, manifest_object_id, entry_count, staged_bytes)
             .map_err(|e| ("store_failed".to_string(), format!("{e}")))?;
 
+        // Warm the dedup map with this generation's entries and seal it
+        // back (best-effort: a failed save costs future duplicate
+        // uploads, never this publication).
+        let mut dedup = dedup;
+        dedup.warm_from_entries(&split.entries);
+        let map_body = serde_json::to_vec(&dedup).expect("map serializes");
+        let mut map_object_id = [0u8; 16];
+        getrandom::getrandom(&mut map_object_id).expect("OS CSPRNG");
+        let map_ctx = engram_core::envelope::ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id: map_object_id,
+            object_type: engram_core::envelope::ObjectType::DedupMap,
+            key_epoch: 0,
+            encoding: engram_core::envelope::Encoding::Zstd,
+        };
+        let mut map_nonce = [0u8; 24];
+        getrandom::getrandom(&mut map_nonce).expect("OS CSPRNG");
+        if let Ok(map_wire) =
+            engram_core::envelope::seal(&bmk0, &map_ctx, &map_nonce, &map_body)
+        {
+            let _ = store.put_dedup_map(map_object_id, &map_wire);
+        }
+
+        // Upload set = staged chunks that missed the map + the sealed
+        // manifest; pins = map hits (the cloud half consumes both).
+        let total_chunks = staged_wire.len() as u64;
+        let upload_objects = split.upload_ids.len() as u64 + 1; // + manifest
+        let pinned_objects = split.pin_ids.len() as u64;
+
         Ok(json!({
             "generation": seq,
             "commitHash": commit_hash.iter().map(|b| format!("{b:02x}")).collect::<String>(),
             "entries": entry_count,
             "stagedBytes": staged_bytes,
-            "stagedObjects": staged_wire.len(),
+            "totalChunks": total_chunks,
+            "uploadObjects": upload_objects,
+            "pinnedObjects": pinned_objects,
             "published": false,
             "detail": "captured + committed locally; cloud upload engages when the worker deploys",
         }))
@@ -522,6 +593,7 @@ impl EngramState {
         getrandom::getrandom(&mut restore_id).expect("OS CSPRNG");
         let source = StagingSource {
             staging_dir,
+            staging_root: kf.data_dir().join("staging"),
             bmk: bmk0,
             account_id: ks.account_id,
             keyset_id: ks.keyset_id,
