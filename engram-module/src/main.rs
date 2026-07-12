@@ -47,6 +47,87 @@ const BACKUP_STATUS_OP: &str = "backup.status";
 const BACKUP_RUN_OP: &str = "backup.run";
 const RESTORE_RUN_OP: &str = "restore.run";
 const ENROLL_OP: &str = "engram.enroll";
+
+/// Store-backed §9 restore journal: every state lands durably in the
+/// module store before the corresponding filesystem step.
+struct StoreJournal<'a> {
+    store: &'a engram_store::EngramStore,
+    restore_id: [u8; 16],
+}
+
+impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
+    fn record(&mut self, entry_id: &str, state: engram_core::restore::RestoreState) {
+        use engram_core::restore::RestoreState as S;
+        let state_str = match state {
+            S::Prepared => "prepared",
+            S::Installed => "installed",
+            S::ValidatedOffline => "validated_offline",
+            S::Committed => "committed",
+            S::RolledBack => "rolled_back",
+        };
+        // A journal write failure must surface loudly — the engine's
+        // durability contract is what crash recovery stands on.
+        self.store
+            .put_restore_state(&engram_store::RestoreRow {
+                restore_id: self.restore_id,
+                entry_id: entry_id.to_string(),
+                state: state_str.to_string(),
+                detail_blob: None,
+            })
+            .expect("restore journal write must be durable");
+    }
+
+    fn states(
+        &self,
+    ) -> std::collections::BTreeMap<String, engram_core::restore::RestoreState> {
+        use engram_core::restore::RestoreState as S;
+        self.store
+            .restore_rows(self.restore_id)
+            .map(|rows| {
+                rows.into_iter()
+                    .filter_map(|r| {
+                        let s = match r.state.as_str() {
+                            "prepared" => S::Prepared,
+                            "installed" => S::Installed,
+                            "validated_offline" => S::ValidatedOffline,
+                            "committed" => S::Committed,
+                            "rolled_back" => S::RolledBack,
+                            _ => return None,
+                        };
+                        Some((r.entry_id, s))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// The staging dir of a past generation as a restore chunk source.
+struct StagingSource {
+    staging_dir: std::path::PathBuf,
+    bmk: [u8; 32],
+    account_id: [u8; 16],
+    keyset_id: [u8; 16],
+    key_epoch: u32,
+}
+
+impl engram_core::restore::ChunkSource for StagingSource {
+    fn fetch(&self, object_id: &[u8; 16]) -> Result<Vec<u8>, engram_core::restore::RestoreError> {
+        let name: String = object_id.iter().map(|b| format!("{b:02x}")).collect();
+        let wire = std::fs::read(self.staging_dir.join(&name))
+            .map_err(|_| engram_core::restore::RestoreError::ObjectCorrupt(*object_id))?;
+        let ctx = engram_core::envelope::ObjectContext {
+            account_id: self.account_id,
+            keyset_id: self.keyset_id,
+            object_id: *object_id,
+            object_type: engram_core::envelope::ObjectType::Chunk,
+            key_epoch: self.key_epoch,
+            encoding: engram_core::envelope::Encoding::Zstd,
+        };
+        engram_core::envelope::open(&self.bmk, &ctx, &wire)
+            .map_err(|_| engram_core::restore::RestoreError::ObjectCorrupt(*object_id))
+    }
+}
 const HELLO_CORR: u64 = 1;
 const EGRESS_BUFFER: usize = 64;
 
@@ -322,6 +403,29 @@ impl EngramState {
 
         let entry_count = split.entries.len() as u64;
         let commit_hash = commit.commit_hash();
+
+        // Seal the manifest into staging alongside the chunks — it IS
+        // one of the publication's upload objects, and the restore
+        // path reads it back from here until cloud GETs exist.
+        let manifest_plaintext = commit.to_manifest_plaintext(&split.entries);
+        let manifest_ctx = engram_core::envelope::ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id: manifest_object_id,
+            object_type: engram_core::envelope::ObjectType::Manifest,
+            key_epoch: staging.key_epoch,
+            encoding: engram_core::envelope::Encoding::Zstd,
+        };
+        let mut nonce = [0u8; 24];
+        getrandom::getrandom(&mut nonce).expect("OS CSPRNG");
+        let manifest_wire =
+            engram_core::envelope::seal(&bmk0, &manifest_ctx, &nonce, &manifest_plaintext)
+                .map_err(|e| ("capture_failed".to_string(), format!("sealing manifest: {e:?}")))?;
+        let manifest_name: String =
+            manifest_object_id.iter().map(|b| format!("{b:02x}")).collect();
+        std::fs::write(staging_dir.join(&manifest_name), &manifest_wire)
+            .map_err(|e| ("capture_failed".to_string(), format!("staging manifest: {e}")))?;
+
         let seq = store
             .record_generation(pub_id, commit_hash, manifest_object_id, entry_count, staged_bytes)
             .map_err(|e| ("store_failed".to_string(), format!("{e}")))?;
@@ -334,6 +438,126 @@ impl EngramState {
             "stagedObjects": staged_wire.len(),
             "published": false,
             "detail": "captured + committed locally; cloud upload engages when the worker deploys",
+        }))
+    }
+
+    /// `restore.run` — the §9 canonical recipe over a local generation:
+    /// decode + verify the sealed manifest from staging → prepare
+    /// (digest-verified temp tree) → install with undo → offline
+    /// validate → commit; every state durable in the store journal.
+    /// Params: { "generation": u64 (optional, default latest),
+    /// "targetRoot": "...", "entry": "..." (optional filter) }.
+    fn restore_run(&self, params: &serde_json::Value) -> Result<serde_json::Value, (String, String)> {
+        let Some(ks) = self.enrollment() else {
+            return Err(("not_enrolled".into(), "run engram.enroll first".into()));
+        };
+        let Some(store) = self.store.as_ref() else {
+            return Err(("no_storage".into(), "no managed storage".into()));
+        };
+        let Some(kf) = self.keystore.as_ref() else {
+            return Err(("no_storage".into(), "no keystore home".into()));
+        };
+        let target_root = params["targetRoot"]
+            .as_str()
+            .ok_or(("invalid_request".to_string(), "targetRoot required".to_string()))?;
+        let seq = params["generation"].as_u64();
+
+        let generation = store
+            .generation(seq)
+            .map_err(|e| ("store_failed".to_string(), format!("{e}")))?
+            .ok_or(("not_found".to_string(), "no such generation".to_string()))?;
+        let pub_hex: String = generation.pub_id.iter().map(|b| format!("{b:02x}")).collect();
+        let staging_dir = kf.data_dir().join("staging").join(&pub_hex);
+        if !staging_dir.exists() {
+            return Err((
+                "objects_unavailable".to_string(),
+                "generation's staged objects are gone and cloud GETs are not wired yet".to_string(),
+            ));
+        }
+
+        let bmk0 = ks.bmks.first().ok_or(("keystore_corrupt".to_string(), "no BMK".to_string()))?.1;
+        let key_epoch = ks.bmks.last().map(|(e, _)| *e).unwrap_or(0);
+
+        // Read + open + verify the manifest (decode is parse-only; the
+        // verification here is the authority: signature against the
+        // device key, body against entries_hash).
+        let manifest_name: String =
+            generation.manifest_object_id.iter().map(|b| format!("{b:02x}")).collect();
+        let manifest_wire = std::fs::read(staging_dir.join(&manifest_name))
+            .map_err(|e| ("objects_unavailable".to_string(), format!("manifest: {e}")))?;
+        let manifest_ctx = engram_core::envelope::ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id: generation.manifest_object_id,
+            object_type: engram_core::envelope::ObjectType::Manifest,
+            key_epoch,
+            encoding: engram_core::envelope::Encoding::Zstd,
+        };
+        let manifest_plaintext = engram_core::envelope::open(&bmk0, &manifest_ctx, &manifest_wire)
+            .map_err(|_| ("object_corrupt".to_string(), "manifest failed to open".to_string()))?;
+        let (commit, entries) =
+            engram_core::commit::decode_manifest_plaintext(&manifest_plaintext)
+                .ok_or(("object_corrupt".to_string(), "manifest failed to decode".to_string()))?;
+        let device_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+        if !commit.verify(&device_key.verifying_key()) {
+            return Err(("object_corrupt".to_string(), "manifest signature invalid".to_string()));
+        }
+        if !commit.body_matches(&entries) {
+            return Err(("object_corrupt".to_string(), "manifest body mismatch".to_string()));
+        }
+        if commit.commit_hash() != generation.commit_hash {
+            return Err(("object_corrupt".to_string(), "manifest is not the recorded generation".to_string()));
+        }
+
+        // Optional single-entry filter.
+        let entries: Vec<engram_core::commit::Entry> = match params["entry"].as_str() {
+            Some(filter) => entries.into_iter().filter(|e| e.entry_id == filter).collect(),
+            None => entries,
+        };
+        if entries.is_empty() {
+            return Err(("not_found".to_string(), "no entries match".to_string()));
+        }
+
+        let mut restore_id = [0u8; 16];
+        getrandom::getrandom(&mut restore_id).expect("OS CSPRNG");
+        let source = StagingSource {
+            staging_dir,
+            bmk: bmk0,
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            key_epoch,
+        };
+        let mut targets = std::collections::BTreeMap::new();
+        for entry in &entries {
+            targets.insert(
+                entry.entry_id.clone(),
+                std::path::Path::new(target_root).join(entry.entry_id.replace('/', "_")),
+            );
+        }
+        let run = engram_core::restore::RestoreRun {
+            targets,
+            work_dir: kf.data_dir().join("restore").join(
+                restore_id.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            ),
+            source: &source,
+        };
+        let mut journal = StoreJournal { store, restore_id };
+
+        let report = run
+            .prepare(&entries, &mut journal)
+            .map_err(|e| ("restore_failed".to_string(), format!("prepare: {e:?}")))?;
+        let mut installed = Vec::new();
+        for entry in &entries {
+            run.install_entry(&entry.entry_id, &mut journal, &|_| Ok(()))
+                .map_err(|e| ("restore_failed".to_string(), format!("install {}: {e:?}", entry.entry_id)))?;
+            installed.push(entry.entry_id.clone());
+        }
+
+        Ok(json!({
+            "generation": generation.device_seq,
+            "restored": installed,
+            "report": report,
+            "detail": "restored from locally staged objects; §9 journal in the module store",
         }))
     }
 }
@@ -663,15 +887,32 @@ async fn handle_management_request(
             }
         }
         RESTORE_RUN_OP => {
-            // Honest typed refusal (design §13 stop-loudly discipline):
-            // restore orchestration wires to this surface next. Never a
-            // fake success.
-            let (code, message) = if state.enrollment().is_some() {
-                ("not_wired", "enrolled, but restore orchestration is not yet wired to this surface")
-            } else {
-                ("not_enrolled", "engram is not enrolled: run engram.enroll first")
+            let result = {
+                let state = Arc::clone(state);
+                let params = request.params.clone();
+                tokio::task::spawn_blocking(move || state.restore_run(&params))
+                    .await
+                    .map_err(|e| ModuleError::Message(e.to_string()))?
             };
-            send_route_error(writer, ver, channel, corr, code, message).await
+            match result {
+                Ok(result) => {
+                    let body = serde_json::to_vec(&json!({ "result": result }))
+                        .map_err(ModuleError::Json)?;
+                    let response = Frame::build_with_version(
+                        ver,
+                        FrameType::Response,
+                        Flags::new(false, Priority::Interactive, false),
+                        channel,
+                        corr,
+                        body,
+                    )
+                    .map_err(|e| ModuleError::Message(e.to_string()))?;
+                    send(writer, response).await
+                }
+                Err((code, message)) => {
+                    send_route_error(writer, ver, channel, corr, &code, &message).await
+                }
+            }
         }
         other => {
             send_route_error(

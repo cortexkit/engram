@@ -155,6 +155,15 @@ pub struct LeaseRow {
     pub acquire_id: Option<[u8; 16]>,
 }
 
+/// One generation-ledger row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenerationRow {
+    pub device_seq: u64,
+    pub pub_id: [u8; 16],
+    pub commit_hash: [u8; 32],
+    pub manifest_object_id: [u8; 16],
+}
+
 /// A restore-journal row (§9).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreRow {
@@ -264,6 +273,51 @@ impl EngramStore {
             Ok(conn.last_insert_rowid() as u64)
         })
         .map_err(Into::into)
+    }
+
+    /// One generation by seq (latest when None): (device_seq, pub_id,
+    /// commit_hash, manifest_object_id).
+    pub fn generation(
+        &self,
+        seq: Option<u64>,
+    ) -> Result<Option<GenerationRow>, EngramStoreError> {
+        let row = self.inner.with_conn(|conn| {
+            let map = |r: &rusqlite::Row<'_>| {
+                Ok((
+                    r.get::<_, i64>(0)? as u64,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                ))
+            };
+            Ok(match seq {
+                Some(s) => conn
+                    .query_row(
+                        "SELECT device_seq, pub_id, commit_hash, manifest_object_id
+                         FROM generations WHERE device_seq = ?1",
+                        params![s as i64],
+                        map,
+                    )
+                    .ok(),
+                None => conn
+                    .query_row(
+                        "SELECT device_seq, pub_id, commit_hash, manifest_object_id
+                         FROM generations ORDER BY device_seq DESC LIMIT 1",
+                        [],
+                        map,
+                    )
+                    .ok(),
+            })
+        })?;
+        Ok(row.map(|(seq, pub_id, hash, moid)| {
+            let mut p = [0u8; 16];
+            p.copy_from_slice(&pub_id);
+            let mut h = [0u8; 32];
+            h.copy_from_slice(&hash);
+            let mut m = [0u8; 16];
+            m.copy_from_slice(&moid);
+            GenerationRow { device_seq: seq, pub_id: p, commit_hash: h, manifest_object_id: m }
+        }))
     }
 
     /// The latest generation row: (device_seq, commit_hash, published).

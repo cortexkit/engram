@@ -438,4 +438,48 @@ async fn enroll_and_backup_over_the_wire() {
     assert_eq!(body["result"]["enrolled"], serde_json::json!(true));
     assert_eq!(body["result"]["account"], serde_json::json!(account));
     assert_eq!(body["result"]["stage"]["backup"], serde_json::json!("enrolled_no_cloud"));
+
+    // restore.run generation 1 into a fresh root: the ORIGINAL bytes
+    // come back although the source tree has since changed — the
+    // full backup→restore loop over the wire.
+    std::fs::write(src.join("tree/a.toml"), b"alpha = MUTATED\n").unwrap();
+    let restore_root = daemon.temp_dir.join("restored");
+    let frame = route_request(
+        &mut consumer,
+        route_channel,
+        26,
+        serde_json::json!({ "method": "restore.run", "params": {
+            "generation": 1,
+            "targetRoot": restore_root.to_string_lossy(),
+        }}),
+    )
+    .await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "restore.run should succeed: {}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["result"]["generation"], serde_json::json!(1));
+    assert_eq!(body["result"]["restored"], serde_json::json!(["configs/tree"]));
+    let restored = std::fs::read(restore_root.join("configs_tree/a.toml")).unwrap();
+    assert_eq!(restored, b"alpha = 1\n", "generation-1 bytes, not the mutated file");
+    let big = std::fs::read(restore_root.join("configs_tree/b.bin")).unwrap();
+    assert_eq!(big, vec![7u8; 100_000]);
+
+    // Unknown generation refuses typed.
+    let frame = route_request(
+        &mut consumer,
+        route_channel,
+        27,
+        serde_json::json!({ "method": "restore.run", "params": {
+            "generation": 99,
+            "targetRoot": restore_root.to_string_lossy(),
+        }}),
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Error);
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["code"], serde_json::json!("not_found"));
 }
