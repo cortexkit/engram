@@ -5,7 +5,9 @@
 //! encode/decode with its mandatory decode order (§4.3). Golden vectors
 //! (§4.7) pin every byte; see `tests/vectors.rs` once generated.
 
+#[cfg(feature = "client")]
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+#[cfg(feature = "client")]
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
 use sha2::Sha256;
@@ -118,6 +120,7 @@ pub struct ObjectContext {
 
 /// Per-type plaintext caps (§4.3/§12.3). Anything over cap is rejected
 /// before allocation.
+#[cfg_attr(not(feature = "client"), allow(dead_code))]
 fn raw_len_cap(object_type: ObjectType) -> u64 {
     match object_type {
         // Chunk raw cap is 4 MiB HARD (closure arithmetic; CDC max).
@@ -280,6 +283,7 @@ pub struct Header {
     pub ct_len: u64,
 }
 
+#[cfg_attr(not(feature = "client"), allow(dead_code))]
 fn encode_header(ctx: &ObjectContext, nonce: &[u8; 24], ct_len: u64) -> Vec<u8> {
     let mut h = Vec::with_capacity(fmt::OBJECT_HEADER_LEN);
     h.extend_from_slice(&fmt::OBJECT_MAGIC);

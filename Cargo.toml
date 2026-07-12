@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["engram-core", "engram-module", "engram-store"]
+members = ["engram-core", "engram-module", "engram-store", "engram-worker"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,7 +9,10 @@ license = "UNLICENSED"
 repository = "https://github.com/cortexkit/engram"
 
 [workspace.dependencies]
-engram-core = { path = "engram-core" }
+# default-features = false HERE so members can opt IN per crate —
+# workspace inheritance cannot turn defaults off, only on (the
+# engram-worker wasm build depends on this).
+engram-core = { path = "engram-core", default-features = false }
 
 # Crypto — boring on purpose (design §4 E7): RustCrypto + BLAKE3 + dalek.
 blake3 = "1"

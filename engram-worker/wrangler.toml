@@ -1,0 +1,31 @@
+# engram-worker — the engram cloud plane (standalone Worker project,
+# design §12.1). Deploy discipline (account-service precedent): CI runs
+# `wrangler deploy --dry-run` only; production deploys are manual; no
+# prod tokens live in CI. Secrets via `wrangler secret put`.
+
+name = "engram-worker"
+main = "build/worker/shim.mjs"
+compatibility_date = "2026-07-01"
+
+[build]
+command = "cargo install -q worker-build && worker-build --release"
+
+[durable_objects]
+bindings = [
+  { name = "ENGRAM_ACCOUNT", class_name = "EngramAccountDo" },
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["EngramAccountDo"]
+
+[[r2_buckets]]
+binding = "ENGRAM_OBJECTS"
+bucket_name = "engram-objects"
+
+[vars]
+# Pre-prod posture: inline static JWKS fixture (CKCRED-published shape).
+# Production replaces this with ACCOUNT_JWKS_URL once
+# account.cortexkit.io serves /.well-known/jwks.json live.
+# ACCOUNT_JWKS = '{"keys":[...]}'    # set per environment
+# ACCOUNT_JWKS_URL = "https://account.cortexkit.io/.well-known/jwks.json"

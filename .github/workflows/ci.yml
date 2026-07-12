@@ -56,7 +56,9 @@ jobs:
           path: commons
 
       - name: Rust toolchain
-        run: rustup toolchain install stable --profile minimal
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add wasm32-unknown-unknown
 
       - uses: useblacksmith/rust-cache@v3
         with:
@@ -78,3 +80,8 @@ jobs:
         run: |
           rustup component add clippy
           cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Worker (wasm32)
+        run: |
+          cargo build -p engram-worker --target wasm32-unknown-unknown
+          cargo clippy -p engram-worker --target wasm32-unknown-unknown -- -D warnings
