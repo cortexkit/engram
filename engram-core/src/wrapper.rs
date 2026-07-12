@@ -1,0 +1,424 @@
+//! Recovery wrapper (design §4.5): the code-derived frame that makes
+//! total-loss recovery possible. NOT a §4.2 object — no BMK-derived
+//! key appears anywhere in its path (V9's de-circularization).
+//!
+//! Frame (byte-exact):
+//!   magic "ENGW" | fmt u8=1 | wrapper_epoch u32 |
+//!   argon2id{version u8=0x13, m_kib u32, t u32, p u32} | salt[16] |
+//!   nonce[24]                                          = 62 bytes
+//! body: XChaCha20-Poly1305 under KEK, AAD = frame || account_id ||
+//!   keyset_id. Duplicating ids/params in the AAD means a server
+//!   cannot silently weaken params or splice wrappers across accounts.
+//!
+//! KEK = Argon2id(normalize(code), salt). Recovery code: generated
+//! 128-bit, Crockford base32 (26 symbols), 2-symbol checksum, grouped
+//! presentation; normalization strips separators, uppercases, folds
+//! I/L→1 and O→0, and verifies the checksum BEFORE the expensive KDF.
+//!
+//! Floors and ceilings (F7): writing params below m=256 MiB / t=3 /
+//! p=1 is refused; opening a wrapper CLAIMING m>1 GiB or t>10 is
+//! refused as KDF-DoS (attacker-influenceable claims, §4.4).
+
+use argon2::{Algorithm, Argon2, Params, Version};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use zeroize::Zeroizing;
+
+pub const WRAPPER_FRAME_LEN: usize = 62;
+
+// Write floors (refuse to create weaker) and open ceilings (refuse to
+// honor stronger-than-sane claims — KDF-DoS guard).
+pub const ARGON_M_FLOOR_KIB: u32 = 256 * 1024;
+pub const ARGON_T_FLOOR: u32 = 3;
+pub const ARGON_P_FLOOR: u32 = 1;
+pub const ARGON_M_CEIL_KIB: u32 = 1024 * 1024;
+pub const ARGON_T_CEIL: u32 = 10;
+
+const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum WrapperError {
+    /// Code failed checksum / decode — caught before the KDF runs.
+    BadCode,
+    /// Frame malformed, wrong magic/fmt, or params out of bounds.
+    BadFrame,
+    /// Params below write floor (create) or above ceiling (open).
+    ParamsOutOfBounds,
+    /// AEAD failure — wrong code, tampered body, or spliced AAD.
+    OpenFailed,
+    Kdf,
+}
+
+/// Generate a recovery code from 128 bits of entropy: 26 Crockford
+/// symbols + 2 checksum symbols, grouped 4-4-4-4-4-4-4 for display.
+pub fn generate_code(entropy: &[u8; 16]) -> String {
+    // 128 bits → 26 symbols (130 bit capacity, top 2 bits zero-padded).
+    let mut bits: Vec<bool> = Vec::with_capacity(130);
+    bits.push(false);
+    bits.push(false);
+    for byte in entropy {
+        for i in (0..8).rev() {
+            bits.push((byte >> i) & 1 == 1);
+        }
+    }
+    let mut symbols: Vec<u8> = bits
+        .chunks(5)
+        .map(|c| {
+            let mut v = 0u8;
+            for b in c {
+                v = (v << 1) | (*b as u8);
+            }
+            CROCKFORD[v as usize]
+        })
+        .collect();
+    // Checksum: BLAKE3 of the 26 payload symbols, 2 symbols appended.
+    let digest = blake3::hash(&symbols);
+    symbols.push(CROCKFORD[(digest.as_bytes()[0] & 0x1F) as usize]);
+    symbols.push(CROCKFORD[(digest.as_bytes()[1] & 0x1F) as usize]);
+
+    symbols
+        .chunks(4)
+        .map(|c| std::str::from_utf8(c).unwrap().to_string())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// Normalize + checksum-verify a typed code (§4.5): strip separators
+/// and whitespace, uppercase, fold I/L→1 and O→0, verify the 2-symbol
+/// checksum. Returns the canonical 28-symbol string.
+pub fn normalize_code(input: &str) -> Result<String, WrapperError> {
+    let mut symbols: Vec<u8> = Vec::with_capacity(28);
+    for ch in input.chars() {
+        let c = match ch.to_ascii_uppercase() {
+            '-' | ' ' | '_' => continue,
+            'I' | 'L' => '1',
+            'O' => '0',
+            c => c,
+        };
+        if !CROCKFORD.contains(&(c as u8)) {
+            return Err(WrapperError::BadCode);
+        }
+        symbols.push(c as u8);
+    }
+    if symbols.len() != 28 {
+        return Err(WrapperError::BadCode);
+    }
+    let (payload, check) = symbols.split_at(26);
+    let digest = blake3::hash(payload);
+    if check[0] != CROCKFORD[(digest.as_bytes()[0] & 0x1F) as usize]
+        || check[1] != CROCKFORD[(digest.as_bytes()[1] & 0x1F) as usize]
+    {
+        return Err(WrapperError::BadCode);
+    }
+    Ok(String::from_utf8(symbols).unwrap())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArgonParams {
+    pub m_kib: u32,
+    pub t: u32,
+    pub p: u32,
+}
+
+impl Default for ArgonParams {
+    /// The write floor is the default; creation calibrates UP from
+    /// here to ≥1s on the creating device (§4.5), never down.
+    fn default() -> Self {
+        Self { m_kib: ARGON_M_FLOOR_KIB, t: ARGON_T_FLOOR, p: ARGON_P_FLOOR }
+    }
+}
+
+fn kek(code_canonical: &str, salt: &[u8; 16], p: ArgonParams) -> Result<Zeroizing<[u8; 32]>, WrapperError> {
+    let params =
+        Params::new(p.m_kib, p.t, p.p, Some(32)).map_err(|_| WrapperError::Kdf)?;
+    let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut out = Zeroizing::new([0u8; 32]);
+    argon
+        .hash_password_into(code_canonical.as_bytes(), salt, out.as_mut())
+        .map_err(|_| WrapperError::Kdf)?;
+    Ok(out)
+}
+
+fn encode_frame(wrapper_epoch: u32, p: ArgonParams, salt: &[u8; 16], nonce: &[u8; 24]) -> Vec<u8> {
+    let mut f = Vec::with_capacity(WRAPPER_FRAME_LEN);
+    f.extend_from_slice(&crate::fmt::WRAPPER_MAGIC);
+    f.push(crate::fmt::ENGRAM_FMT);
+    f.extend_from_slice(&wrapper_epoch.to_le_bytes());
+    f.push(0x13); // argon2id version, pinned
+    f.extend_from_slice(&p.m_kib.to_le_bytes());
+    f.extend_from_slice(&p.t.to_le_bytes());
+    f.extend_from_slice(&p.p.to_le_bytes());
+    f.extend_from_slice(salt);
+    f.extend_from_slice(nonce);
+    f
+}
+
+/// Seal a wrapper. `payload` is the §4.5 inside (keyset, bmk epochs,
+/// recovery privkey, roster + roots snapshots, genesis statement) —
+/// serialized by the caller; this function is payload-agnostic.
+#[allow(clippy::too_many_arguments)] // §4.5's frame fields, all required
+pub fn seal_wrapper(
+    code: &str,
+    account_id: &[u8; 16],
+    keyset_id: &[u8; 16],
+    wrapper_epoch: u32,
+    params: ArgonParams,
+    salt: [u8; 16],
+    nonce: [u8; 24],
+    payload: &[u8],
+) -> Result<Vec<u8>, WrapperError> {
+    if params.m_kib < ARGON_M_FLOOR_KIB || params.t < ARGON_T_FLOOR || params.p < ARGON_P_FLOOR {
+        return Err(WrapperError::ParamsOutOfBounds);
+    }
+    let canonical = normalize_code(code)?;
+    let frame = encode_frame(wrapper_epoch, params, &salt, &nonce);
+    let key = kek(&canonical, &salt, params)?;
+
+    let mut aad = frame.clone();
+    aad.extend_from_slice(account_id);
+    aad.extend_from_slice(keyset_id);
+
+    let cipher = XChaCha20Poly1305::new(key.as_ref().into());
+    let ct = cipher
+        .encrypt(XNonce::from_slice(&nonce), Payload { msg: payload, aad: &aad })
+        .map_err(|_| WrapperError::OpenFailed)?;
+
+    let mut wire = frame;
+    wire.extend_from_slice(&ct);
+    Ok(wire)
+}
+
+/// Open a wrapper: parse + bound-check the frame BEFORE the KDF runs
+/// (a hostile wrapper cannot make us burn >1 GiB / t>10), then derive
+/// and decrypt.
+pub fn open_wrapper(
+    code: &str,
+    account_id: &[u8; 16],
+    keyset_id: &[u8; 16],
+    wire: &[u8],
+) -> Result<(u32, Vec<u8>), WrapperError> {
+    if wire.len() < WRAPPER_FRAME_LEN + 16 {
+        return Err(WrapperError::BadFrame);
+    }
+    let frame = &wire[..WRAPPER_FRAME_LEN];
+    if frame[0..4] != crate::fmt::WRAPPER_MAGIC || frame[4] != crate::fmt::ENGRAM_FMT {
+        return Err(WrapperError::BadFrame);
+    }
+    let wrapper_epoch = u32::from_le_bytes(frame[5..9].try_into().unwrap());
+    if frame[9] != 0x13 {
+        return Err(WrapperError::BadFrame);
+    }
+    let params = ArgonParams {
+        m_kib: u32::from_le_bytes(frame[10..14].try_into().unwrap()),
+        t: u32::from_le_bytes(frame[14..18].try_into().unwrap()),
+        p: u32::from_le_bytes(frame[18..22].try_into().unwrap()),
+    };
+    // Ceiling check BEFORE the KDF (KDF-DoS guard, F7). Floor check
+    // too: a below-floor CLAIM is hostile (§4.4 — claims are
+    // attacker-influenceable; our own writes never go below floor).
+    if params.m_kib > ARGON_M_CEIL_KIB
+        || params.t > ARGON_T_CEIL
+        || params.m_kib < ARGON_M_FLOOR_KIB
+        || params.t < ARGON_T_FLOOR
+        || params.p < ARGON_P_FLOOR
+        || params.p > 8
+    {
+        return Err(WrapperError::ParamsOutOfBounds);
+    }
+    let salt: [u8; 16] = frame[22..38].try_into().unwrap();
+    let nonce: [u8; 24] = frame[38..62].try_into().unwrap();
+
+    let canonical = normalize_code(code)?;
+    let key = kek(&canonical, &salt, params)?;
+
+    let mut aad = frame.to_vec();
+    aad.extend_from_slice(account_id);
+    aad.extend_from_slice(keyset_id);
+
+    let cipher = XChaCha20Poly1305::new(key.as_ref().into());
+    let pt = cipher
+        .decrypt(XNonce::from_slice(&nonce), Payload { msg: &wire[WRAPPER_FRAME_LEN..], aad: &aad })
+        .map_err(|_| WrapperError::OpenFailed)?;
+    Ok((wrapper_epoch, pt))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fast params for tests: the floor Argon2id run costs ~1s; tests
+    /// exercise the CODE and FRAME paths with a reduced-memory profile
+    /// via the internal functions (floors are asserted separately).
+    fn fast() -> ArgonParams {
+        ArgonParams { m_kib: 8 * 1024, t: 1, p: 1 }
+    }
+
+    /// Test-only seal that bypasses the write-floor check to keep the
+    /// suite fast; the floor checks themselves are covered below.
+    fn seal_fast(
+        code: &str,
+        account: &[u8; 16],
+        keyset: &[u8; 16],
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let canonical = normalize_code(code).unwrap();
+        let salt = [0x51; 16];
+        let nonce = [0x52; 24];
+        let frame = encode_frame(3, fast(), &salt, &nonce);
+        let key = kek(&canonical, &salt, fast()).unwrap();
+        let mut aad = frame.clone();
+        aad.extend_from_slice(account);
+        aad.extend_from_slice(keyset);
+        let cipher = XChaCha20Poly1305::new(key.as_ref().into());
+        let ct = cipher
+            .encrypt(XNonce::from_slice(&nonce), Payload { msg: payload, aad: &aad })
+            .unwrap();
+        let mut wire = frame;
+        wire.extend_from_slice(&ct);
+        wire
+    }
+
+    /// Opening a fast-params wrapper fails the floor check — proves
+    /// open_wrapper refuses below-floor CLAIMS. (The dedicated
+    /// open-path tests below therefore use open_fast, mirroring
+    /// open_wrapper minus bounds.)
+    #[test]
+    fn below_floor_claim_is_hostile() {
+        let code = generate_code(&[1; 16]);
+        let wire = seal_fast(&code, &[1; 16], &[2; 16], b"x");
+        // The frame bound check fires before any KDF work, even with
+        // the correct code in hand.
+        let r = open_wrapper(&code, &[1; 16], &[2; 16], &wire);
+        assert_eq!(r, Err(WrapperError::ParamsOutOfBounds));
+    }
+
+    fn open_fast(
+        code: &str,
+        account: &[u8; 16],
+        keyset: &[u8; 16],
+        wire: &[u8],
+    ) -> Result<Vec<u8>, WrapperError> {
+        let frame = &wire[..WRAPPER_FRAME_LEN];
+        let params = ArgonParams {
+            m_kib: u32::from_le_bytes(frame[10..14].try_into().unwrap()),
+            t: u32::from_le_bytes(frame[14..18].try_into().unwrap()),
+            p: u32::from_le_bytes(frame[18..22].try_into().unwrap()),
+        };
+        let salt: [u8; 16] = frame[22..38].try_into().unwrap();
+        let nonce: [u8; 24] = frame[38..62].try_into().unwrap();
+        let canonical = normalize_code(code)?;
+        let key = kek(&canonical, &salt, params)?;
+        let mut aad = frame.to_vec();
+        aad.extend_from_slice(account);
+        aad.extend_from_slice(keyset);
+        let cipher = XChaCha20Poly1305::new(key.as_ref().into());
+        cipher
+            .decrypt(XNonce::from_slice(&nonce), Payload { msg: &wire[WRAPPER_FRAME_LEN..], aad: &aad })
+            .map_err(|_| WrapperError::OpenFailed)
+    }
+
+    #[test]
+    fn code_generate_normalize_roundtrip() {
+        let code = generate_code(&[0x42; 16]);
+        assert_eq!(code.len(), 26 + 2 + 6, "26+2 symbols in 7 groups of 4");
+        let canonical = normalize_code(&code).unwrap();
+        assert_eq!(canonical.len(), 28);
+        // Confusable folding: lowercase + I/L/O substitutions decode
+        // to the same canonical form.
+        let mangled = code.to_lowercase().replace('1', "l").replace('0', "o");
+        assert_eq!(normalize_code(&mangled).unwrap(), canonical);
+    }
+
+    #[test]
+    fn code_typo_caught_before_kdf() {
+        let code = generate_code(&[0x42; 16]);
+        // Flip one payload symbol to a different valid symbol.
+        let mut chars: Vec<char> = code.chars().collect();
+        let pos = 2;
+        chars[pos] = if chars[pos] == 'A' { 'B' } else { 'A' };
+        let typo: String = chars.into_iter().collect();
+        assert_eq!(normalize_code(&typo), Err(WrapperError::BadCode));
+        // Wrong length too.
+        assert_eq!(normalize_code("ABCD"), Err(WrapperError::BadCode));
+    }
+
+    #[test]
+    fn wrapper_roundtrip_and_wrong_code() {
+        let code = generate_code(&[7; 16]);
+        let wire = seal_fast(&code, &[1; 16], &[2; 16], b"bmk-payload");
+        assert_eq!(open_fast(&code, &[1; 16], &[2; 16], &wire).unwrap(), b"bmk-payload");
+
+        let wrong = generate_code(&[8; 16]);
+        assert_eq!(
+            open_fast(&wrong, &[1; 16], &[2; 16], &wire),
+            Err(WrapperError::OpenFailed)
+        );
+    }
+
+    /// AAD splice: the same wrapper presented under a different
+    /// account or keyset fails (server cannot splice wrappers).
+    #[test]
+    fn cross_account_splice_fails() {
+        let code = generate_code(&[7; 16]);
+        let wire = seal_fast(&code, &[1; 16], &[2; 16], b"payload");
+        assert_eq!(
+            open_fast(&code, &[9; 16], &[2; 16], &wire),
+            Err(WrapperError::OpenFailed)
+        );
+        assert_eq!(
+            open_fast(&code, &[1; 16], &[9; 16], &wire),
+            Err(WrapperError::OpenFailed)
+        );
+    }
+
+    /// KDF-DoS: a hostile frame claiming huge params is refused before
+    /// any KDF work; write floors are refused at seal.
+    #[test]
+    fn param_bounds_enforced() {
+        let code = generate_code(&[7; 16]);
+        // Hostile claim on open.
+        let mut wire = seal_fast(&code, &[1; 16], &[2; 16], b"x");
+        wire[10..14].copy_from_slice(&(2 * 1024 * 1024u32).to_le_bytes()); // 2 GiB claim
+        assert_eq!(
+            open_wrapper(&code, &[1; 16], &[2; 16], &wire),
+            Err(WrapperError::ParamsOutOfBounds)
+        );
+        // Below-floor write refused.
+        assert_eq!(
+            seal_wrapper(&code, &[1; 16], &[2; 16], 1, fast(), [0; 16], [0; 24], b"x"),
+            Err(WrapperError::ParamsOutOfBounds)
+        );
+    }
+
+    #[test]
+    fn frame_tamper_fails() {
+        let code = generate_code(&[7; 16]);
+        let mut wire = seal_fast(&code, &[1; 16], &[2; 16], b"payload");
+        wire[5] ^= 1; // wrapper_epoch bit — part of frame = AAD
+        assert_eq!(
+            open_fast(&code, &[1; 16], &[2; 16], &wire),
+            Err(WrapperError::OpenFailed)
+        );
+    }
+
+    /// One REAL floor-params seal/open — the production path end to
+    /// end. ~2s of Argon2id; one test carries that cost deliberately.
+    #[test]
+    fn floor_params_production_roundtrip() {
+        let code = generate_code(&[3; 16]);
+        let wire = seal_wrapper(
+            &code,
+            &[1; 16],
+            &[2; 16],
+            1,
+            ArgonParams::default(),
+            [0x61; 16],
+            [0x62; 24],
+            b"production-payload",
+        )
+        .unwrap();
+        let (epoch, pt) = open_wrapper(&code, &[1; 16], &[2; 16], &wire).unwrap();
+        assert_eq!(epoch, 1);
+        assert_eq!(pt, b"production-payload");
+    }
+}
