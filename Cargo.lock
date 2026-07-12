@@ -380,6 +380,7 @@ name = "engram-module"
 version = "0.1.0"
 dependencies = [
  "cortexkit-store-types",
+ "ed25519-dalek",
  "engram-core",
  "engram-store",
  "getrandom 0.2.17",

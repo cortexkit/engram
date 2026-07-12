@@ -56,3 +56,26 @@ thiserror = "2"
 
 [profile.release]
 lto = "thin"
+
+# KDF/crypto hot loops are unusably slow unoptimized (debug Argon2id at
+# the 256 MiB floor takes tens of seconds; the enroll E2E would time
+# out). Tests and dev builds get optimized crypto, everything else
+# stays debug.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.blake3]
+opt-level = 3
+[profile.dev.package.chacha20poly1305]
+opt-level = 3
+[profile.dev.package.chacha20]
+opt-level = 3
+[profile.dev.package.poly1305]
+opt-level = 3
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+[profile.dev.package.zstd]
+opt-level = 3

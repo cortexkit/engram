@@ -14,6 +14,7 @@ path = "src/main.rs"
 engram-core = { workspace = true, features = ["client", "capture-db"] }
 engram-store = { path = "../engram-store" }
 cortexkit-store-types = { workspace = true }
+ed25519-dalek = { workspace = true }
 getrandom = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

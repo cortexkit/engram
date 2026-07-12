@@ -63,6 +63,12 @@ impl KeystoreFile {
         Self { path: data_dir.join("keystore.json") }
     }
 
+    /// The module data dir this keystore lives in (staging lives here
+    /// too — module-owned space, outside every catalog root).
+    pub fn data_dir(&self) -> PathBuf {
+        self.path.parent().expect("keystore path has a parent").to_path_buf()
+    }
+
     pub fn exists(&self) -> bool {
         self.path.exists()
     }

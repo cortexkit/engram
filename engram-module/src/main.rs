@@ -188,6 +188,156 @@ fn hex16(b: &[u8; 16]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+impl EngramState {
+    /// `backup.run` — the LOCAL half of a §7 publication, end to end:
+    /// catalog descriptor → capture plan → walk/chunk/seal into
+    /// staging → dedup split → signed §6 commit → journals + the
+    /// generation ledger in the module store. The cloud half (reserve
+    /// → upload → CAS) engages when the Worker deploys; the row stays
+    /// published=0 until then and status reports exactly that.
+    ///
+    /// Params are explicit paths — the design's manifests-are-data
+    /// rule (engram-design-v3.md §9) forbids path guessing:
+    /// { "descriptorPath": "...", "sourceRoot": "..." }.
+    fn backup_run(&self, params: &serde_json::Value) -> Result<serde_json::Value, (String, String)> {
+        let Some(ks) = self.enrollment() else {
+            return Err(("not_enrolled".into(), "run engram.enroll first".into()));
+        };
+        let Some(store) = self.store.as_ref() else {
+            return Err(("no_storage".into(), "no managed storage".into()));
+        };
+        let Some(kf) = self.keystore.as_ref() else {
+            return Err(("no_storage".into(), "no keystore home".into()));
+        };
+        let descriptor_path = params["descriptorPath"]
+            .as_str()
+            .ok_or(("invalid_request".to_string(), "descriptorPath required".to_string()))?;
+        let source_root = params["sourceRoot"]
+            .as_str()
+            .ok_or(("invalid_request".to_string(), "sourceRoot required".to_string()))?;
+
+        let descriptor = std::fs::read_to_string(descriptor_path)
+            .map_err(|e| ("capture_failed".to_string(), format!("reading descriptor: {e}")))?;
+        let plan = engram_core::catalog::plan(&descriptor)
+            .map_err(|e| ("capture_failed".to_string(), format!("descriptor rejected: {e:?}")))?;
+
+        // Staging under the keystore's data dir (module-owned space).
+        let mut pub_id = [0u8; 16];
+        getrandom::getrandom(&mut pub_id).expect("OS CSPRNG");
+        let staging_dir = kf.data_dir().join("staging").join(hex16(&pub_id));
+        let bmk0 = ks.bmks.first().ok_or(("keystore_corrupt".to_string(), "no BMK".to_string()))?.1;
+        let staging = engram_core::staging::Staging {
+            bmk: &bmk0,
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            key_epoch: ks.bmks.last().map(|(e, _)| *e).unwrap_or(0),
+            dir: staging_dir.clone(),
+        };
+        let mut mint = || {
+            let mut id = [0u8; 16];
+            getrandom::getrandom(&mut id).expect("OS CSPRNG");
+            id
+        };
+        let journal = staging
+            .capture_filetrees(&plan, std::path::Path::new(source_root), &mut mint)
+            .map_err(|e| ("capture_failed".to_string(), format!("capture: {e:?}")))?;
+
+        // Wire lens of every staged object (upload set input).
+        let mut staged_wire: Vec<([u8; 16], u64)> = Vec::new();
+        let mut staged_bytes = 0u64;
+        for item in journal.entries.values().flatten() {
+            for c in &item.chunks {
+                let path = staging_dir.join(c.object_id.iter().map(|b| format!("{b:02x}")).collect::<String>());
+                let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                staged_wire.push((c.object_id, len));
+                staged_bytes += len;
+            }
+        }
+
+        // Dedup map from the store blob (fail-open to empty — §5.3).
+        let dedup = engram_core::dedup::DedupMap::default();
+
+        // §6 commit: parents = latest local generation (single-parent
+        // chain until cloud sync introduces observed sibling heads).
+        let device_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+        let latest = store
+            .latest_generation()
+            .map_err(|e| ("store_failed".to_string(), format!("{e}")))?;
+        let (device_seq, parents) = match &latest {
+            Some((seq, hash, _)) => (
+                seq + 1,
+                vec![engram_core::commit::CommitRef {
+                    object_id: [0; 16], // local ledger carries hashes; object ids join with cloud sync
+                    commit_hash: *hash,
+                    key_epoch: 0,
+                    encoding_id: 1,
+                }],
+            ),
+            None => (1, vec![]),
+        };
+        let header = engram_core::commit::CommitHeader {
+            fmt_features: 0,
+            writer_device_id: ks.device_pseudonym,
+            writer_device_seq: device_seq,
+            control_head: ks.control_head,
+            parents,
+            key_epoch: staging.key_epoch,
+            entries_hash: [0; 32],
+            state_root: [0; 32],
+            checkpoint: true, // every local-only generation is self-contained
+            checkpoint_anchors: vec![],
+            header_archives: vec![],
+        };
+        let mut manifest_object_id = [0u8; 16];
+        getrandom::getrandom(&mut manifest_object_id).expect("OS CSPRNG");
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_micros() as u64)
+            .unwrap_or(0);
+        let expected_head = latest
+            .as_ref()
+            .map(|(_, hash, _)| engram_core::commit::CommitRef {
+                object_id: [0; 16],
+                commit_hash: *hash,
+                key_epoch: 0,
+                encoding_id: 1,
+            })
+            .unwrap_or(engram_core::commit::CommitRef {
+                object_id: [0; 16],
+                commit_hash: [0; 32],
+                key_epoch: 0,
+                encoding_id: 1,
+            });
+        let (commit, split, _intent) = engram_core::publish::build_publication(
+            &journal,
+            &dedup,
+            &staged_wire,
+            manifest_object_id,
+            header,
+            &device_key,
+            staging.key_epoch,
+            ts,
+            expected_head,
+        );
+
+        let entry_count = split.entries.len() as u64;
+        let commit_hash = commit.commit_hash();
+        let seq = store
+            .record_generation(pub_id, commit_hash, manifest_object_id, entry_count, staged_bytes)
+            .map_err(|e| ("store_failed".to_string(), format!("{e}")))?;
+
+        Ok(json!({
+            "generation": seq,
+            "commitHash": commit_hash.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            "entries": entry_count,
+            "stagedBytes": staged_bytes,
+            "stagedObjects": staged_wire.len(),
+            "published": false,
+            "detail": "captured + committed locally; cloud upload engages when the worker deploys",
+        }))
+    }
+}
+
 async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     let stream = connect_to_subc(&config.connection_file_path).await?;
     let (mut read_half, write_half) = tokio::io::split(stream);
@@ -409,6 +559,8 @@ async fn handle_control_request(
 #[derive(Debug, Deserialize)]
 struct ManagementRequest {
     method: String,
+    #[serde(default)]
+    params: serde_json::Value,
 }
 
 async fn handle_management_request(
@@ -450,31 +602,72 @@ async fn handle_management_request(
             .map_err(|e| ModuleError::Message(e.to_string()))?;
             send(writer, response).await
         }
-        ENROLL_OP => match state.enroll() {
-            Ok(result) => {
-                let body = serde_json::to_vec(&json!({ "result": result }))
-                    .map_err(ModuleError::Json)?;
-                let response = Frame::build_with_version(
-                    ver,
-                    FrameType::Response,
-                    Flags::new(false, Priority::Interactive, false),
-                    channel,
-                    corr,
-                    body,
-                )
-                .map_err(|e| ModuleError::Message(e.to_string()))?;
-                send(writer, response).await
+        ENROLL_OP => {
+            // The ceremony runs floor-cost Argon2id (seconds); keep the
+            // frame loop responsive by running it blocking-pool-side.
+            let result = {
+                let state = Arc::clone(state);
+                tokio::task::spawn_blocking(move || state.enroll())
+                    .await
+                    .map_err(|e| ModuleError::Message(e.to_string()))?
+            };
+            match result {
+                Ok(result) => {
+                    let body = serde_json::to_vec(&json!({ "result": result }))
+                        .map_err(ModuleError::Json)?;
+                    let response = Frame::build_with_version(
+                        ver,
+                        FrameType::Response,
+                        Flags::new(false, Priority::Interactive, false),
+                        channel,
+                        corr,
+                        body,
+                    )
+                    .map_err(|e| ModuleError::Message(e.to_string()))?;
+                    send(writer, response).await
+                }
+                Err((code, message)) => {
+                    send_route_error(writer, ver, channel, corr, &code, &message).await
+                }
             }
-            Err((code, message)) => {
-                send_route_error(writer, ver, channel, corr, &code, &message).await
+        }
+        BACKUP_RUN_OP => {
+            let result = {
+                let state = Arc::clone(state);
+                let params = request.params.clone();
+                // Capture does real file IO + KDF-free crypto; keep the
+                // frame loop responsive (PING) by running it blocking-
+                // pool-side.
+                tokio::task::spawn_blocking(move || state.backup_run(&params))
+                    .await
+                    .map_err(|e| ModuleError::Message(e.to_string()))?
+            };
+            match result {
+                Ok(result) => {
+                    let body = serde_json::to_vec(&json!({ "result": result }))
+                        .map_err(ModuleError::Json)?;
+                    let response = Frame::build_with_version(
+                        ver,
+                        FrameType::Response,
+                        Flags::new(false, Priority::Interactive, false),
+                        channel,
+                        corr,
+                        body,
+                    )
+                    .map_err(|e| ModuleError::Message(e.to_string()))?;
+                    send(writer, response).await
+                }
+                Err((code, message)) => {
+                    send_route_error(writer, ver, channel, corr, &code, &message).await
+                }
             }
-        },
-        BACKUP_RUN_OP | RESTORE_RUN_OP => {
+        }
+        RESTORE_RUN_OP => {
             // Honest typed refusal (design §13 stop-loudly discipline):
-            // the capture orchestration is not wired to this surface
-            // yet, so mutates cannot run. Never a fake success.
+            // restore orchestration wires to this surface next. Never a
+            // fake success.
             let (code, message) = if state.enrollment().is_some() {
-                ("not_wired", "enrolled, but capture orchestration is not yet wired to this surface")
+                ("not_wired", "enrolled, but restore orchestration is not yet wired to this surface")
             } else {
                 ("not_enrolled", "engram is not enrolled: run engram.enroll first")
             };

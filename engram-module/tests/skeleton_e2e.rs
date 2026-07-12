@@ -58,6 +58,16 @@ impl Drop for TestDaemon {
 }
 
 async fn start_daemon() -> TestDaemon {
+    start_daemon_inner(false).await
+}
+
+/// Daemon with a central storage policy: HELLO_ACK delivers a resolved
+/// per-module descriptor under this temp dir (the enroll/backup path).
+async fn start_daemon_with_storage() -> TestDaemon {
+    start_daemon_inner(true).await
+}
+
+async fn start_daemon_inner(with_storage: bool) -> TestDaemon {
     let temp_dir = unique_temp_dir("engram-e2e-daemon");
     std::fs::create_dir_all(&temp_dir).unwrap();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -74,7 +84,12 @@ async fn start_daemon() -> TestDaemon {
     write_atomic(&connection_file_path, &conn).unwrap();
 
     let registry = std::sync::Arc::new(Registry::default());
-    let control = ControlHandler::new(std::sync::Arc::clone(&registry));
+    let mut control = ControlHandler::new(std::sync::Arc::clone(&registry));
+    if with_storage {
+        control = control.with_storage_config(Some(
+            subc_core::daemon_config::StorageConfig::Sqlite { data_home: temp_dir.join("data") },
+        ));
+    }
     let router = std::sync::Arc::new(Router::with_control_handler(std::sync::Arc::new(control)));
     let auth = ServerAuth::new(conn.key, conn.daemon_id, conn.daemon_ver);
     let task = tokio::spawn(serve_listener(listener, router, auth));
@@ -219,7 +234,14 @@ async fn route_request(
 // ---- orchestration ------------------------------------------------------------
 
 async fn open_engram_route() -> (TestDaemon, ModuleProcess, TcpStream, u16) {
-    let daemon = start_daemon().await;
+    open_route_on(start_daemon().await).await
+}
+
+async fn open_engram_route_with_storage() -> (TestDaemon, ModuleProcess, TcpStream, u16) {
+    open_route_on(start_daemon_with_storage().await).await
+}
+
+async fn open_route_on(daemon: TestDaemon) -> (TestDaemon, ModuleProcess, TcpStream, u16) {
     let module = spawn_engram_module(&daemon.connection_file_path);
     wait_for_registration(&daemon.registry, MODULE_ID, SETUP_TIMEOUT).await;
 
@@ -303,4 +325,117 @@ async fn skeleton_mutates_refuse_and_unknown_method_names_itself() {
     assert_eq!(frame.header.ty, FrameType::Error);
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(body["code"], serde_json::json!("no_storage"));
+}
+
+/// The enroll → backup.run → generation-advance loop over the real
+/// wire: the module receives managed storage via HELLO_ACK, enrolls
+/// (real ceremony: BMK, device key, recovery code), captures a real
+/// source tree through the full local pipeline, and status reflects
+/// every step from persisted state — including across a second
+/// backup.run (device_seq advances).
+#[tokio::test]
+async fn enroll_and_backup_over_the_wire() {
+    let (daemon, _module, mut consumer, route_channel) = open_engram_route_with_storage().await;
+
+    // Pre-enroll: status says not enrolled, store ready.
+    let frame = route_request(
+        &mut consumer,
+        route_channel,
+        20,
+        serde_json::json!({ "method": "backup.status", "params": {} }),
+    )
+    .await;
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["result"]["enrolled"], serde_json::json!(false));
+    assert_eq!(body["result"]["storeReady"], serde_json::json!(true));
+
+    // Enroll: a recovery code comes back exactly once.
+    let frame = route_request(
+        &mut consumer,
+        route_channel,
+        21,
+        serde_json::json!({ "method": "engram.enroll", "params": {} }),
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Response);
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    let code = body["result"]["recoveryCode"].as_str().unwrap();
+    assert_eq!(code.len(), 34, "26+2 symbols in 7 dash-joined groups");
+    let account = body["result"]["account"].as_str().unwrap().to_string();
+
+    // Second enroll refused.
+    let frame = route_request(
+        &mut consumer,
+        route_channel,
+        22,
+        serde_json::json!({ "method": "engram.enroll", "params": {} }),
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Error);
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["code"], serde_json::json!("already_enrolled"));
+
+    // A real source tree + descriptor.
+    let src = daemon.temp_dir.join("src");
+    std::fs::create_dir_all(src.join("tree")).unwrap();
+    std::fs::write(src.join("tree/a.toml"), b"alpha = 1\n").unwrap();
+    std::fs::write(src.join("tree/b.bin"), vec![7u8; 100_000]).unwrap();
+    let descriptor_path = daemon.temp_dir.join("engram-catalog.json");
+    std::fs::write(
+        &descriptor_path,
+        r#"{"schema_version":1,"module_id":"configs","entries":[
+            {"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"}
+        ]}"#,
+    )
+    .unwrap();
+
+    // backup.run: the full local pipeline.
+    let frame = route_request(
+        &mut consumer,
+        route_channel,
+        23,
+        serde_json::json!({ "method": "backup.run", "params": {
+            "descriptorPath": descriptor_path.to_string_lossy(),
+            "sourceRoot": src.to_string_lossy(),
+        }}),
+    )
+    .await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "backup.run should succeed: {}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["result"]["generation"], serde_json::json!(1));
+    assert_eq!(body["result"]["entries"], serde_json::json!(1));
+    assert_eq!(body["result"]["published"], serde_json::json!(false));
+    assert!(body["result"]["stagedObjects"].as_u64().unwrap() >= 2);
+
+    // Run again: device_seq advances (the §6 per-device chain).
+    let frame = route_request(
+        &mut consumer,
+        route_channel,
+        24,
+        serde_json::json!({ "method": "backup.run", "params": {
+            "descriptorPath": descriptor_path.to_string_lossy(),
+            "sourceRoot": src.to_string_lossy(),
+        }}),
+    )
+    .await;
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["result"]["generation"], serde_json::json!(2));
+
+    // Status now: enrolled, same account.
+    let frame = route_request(
+        &mut consumer,
+        route_channel,
+        25,
+        serde_json::json!({ "method": "backup.status", "params": {} }),
+    )
+    .await;
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["result"]["enrolled"], serde_json::json!(true));
+    assert_eq!(body["result"]["account"], serde_json::json!(account));
+    assert_eq!(body["result"]["stage"]["backup"], serde_json::json!("enrolled_no_cloud"));
 }

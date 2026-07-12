@@ -34,6 +34,19 @@ const NS: &str = "engram";
 const MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: r#"
+        CREATE TABLE generations (
+            device_seq INTEGER PRIMARY KEY AUTOINCREMENT,  -- §6 writer.device_seq:
+                                                           -- monotonic, never reused
+                                                           -- even after row deletes
+            pub_id BLOB NOT NULL UNIQUE,
+            commit_hash BLOB NOT NULL,
+            manifest_object_id BLOB NOT NULL,
+            entry_count INTEGER NOT NULL,
+            staged_bytes INTEGER NOT NULL,
+            published INTEGER NOT NULL DEFAULT 0,          -- 0 local, 1 cloud-acked
+            created_at INTEGER NOT NULL
+        ) STRICT;
+
         CREATE TABLE staging_journal (
             pub_id BLOB PRIMARY KEY,            -- 16 bytes, client-minted
             object_id BLOB NOT NULL,            -- envelope object id of the blob
@@ -221,6 +234,65 @@ impl EngramStore {
         Ok(())
     }
 
+    // ---- generations (§6 device chain, local ledger) --------------------
+
+    /// Record a built generation and mint its device_seq (§6: per-device
+    /// monotonic, allocated at commit-build time so equivocation is
+    /// evident — AUTOINCREMENT never reuses a seq).
+    pub fn record_generation(
+        &self,
+        pub_id: [u8; 16],
+        commit_hash: [u8; 32],
+        manifest_object_id: [u8; 16],
+        entry_count: u64,
+        staged_bytes: u64,
+    ) -> Result<u64, EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO generations
+                   (pub_id, commit_hash, manifest_object_id, entry_count, staged_bytes,
+                    published, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, unixepoch())",
+                params![
+                    pub_id,
+                    commit_hash,
+                    manifest_object_id,
+                    entry_count as i64,
+                    staged_bytes as i64
+                ],
+            )?;
+            Ok(conn.last_insert_rowid() as u64)
+        })
+        .map_err(Into::into)
+    }
+
+    /// The latest generation row: (device_seq, commit_hash, published).
+    pub fn latest_generation(
+        &self,
+    ) -> Result<Option<(u64, [u8; 32], bool)>, EngramStoreError> {
+        let row = self.inner.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT device_seq, commit_hash, published FROM generations
+                     ORDER BY device_seq DESC LIMIT 1",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)? as u64,
+                            r.get::<_, Vec<u8>>(1)?,
+                            r.get::<_, i64>(2)? != 0,
+                        ))
+                    },
+                )
+                .ok())
+        })?;
+        Ok(row.map(|(seq, hash, published)| {
+            let mut h = [0u8; 32];
+            h.copy_from_slice(&hash);
+            (seq, h, published)
+        }))
+    }
+
     // ---- dedup map (§5.3) ----------------------------------------------
 
     pub fn put_dedup_map(
@@ -400,6 +472,21 @@ mod tests {
         })
         .unwrap();
         (dir, s)
+    }
+
+    #[test]
+    fn generation_ledger_monotonic_seq() {
+        let (_dir, s) = store();
+        assert!(s.latest_generation().unwrap().is_none());
+        let seq1 = s.record_generation([1; 16], [0xA1; 32], [0xB1; 16], 3, 1000).unwrap();
+        let seq2 = s.record_generation([2; 16], [0xA2; 32], [0xB2; 16], 3, 1000).unwrap();
+        assert!(seq2 > seq1, "device_seq must advance");
+        let (seq, hash, published) = s.latest_generation().unwrap().unwrap();
+        assert_eq!(seq, seq2);
+        assert_eq!(hash, [0xA2; 32]);
+        assert!(!published);
+        // Duplicate pub_id refused (one generation per publication).
+        assert!(s.record_generation([2; 16], [0xA3; 32], [0xB3; 16], 1, 1).is_err());
     }
 
     #[test]
