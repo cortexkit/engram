@@ -15,6 +15,7 @@ pub mod account;
 #[cfg(feature = "capture-db")]
 pub mod capture_db;
 pub mod catalog;
+pub mod client_ops;
 pub mod chunker;
 pub mod cloud;
 pub mod commit;
