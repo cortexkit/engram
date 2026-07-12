@@ -323,6 +323,237 @@ impl SignedCommit {
     }
 }
 
+/// Strict decoder for the canonical encodings (the restore path and
+/// any cold reader). Every read is bounds-checked; counts are capped
+/// per the §6.1 bounds BEFORE allocation; trailing bytes reject.
+mod decode {
+    use super::*;
+
+    pub struct Cursor<'a> {
+        b: &'a [u8],
+        at: usize,
+    }
+
+    impl<'a> Cursor<'a> {
+        pub fn new(b: &'a [u8]) -> Self {
+            Self { b, at: 0 }
+        }
+        pub fn done(&self) -> bool {
+            self.at == self.b.len()
+        }
+        pub fn u8(&mut self) -> Option<u8> {
+            let v = *self.b.get(self.at)?;
+            self.at += 1;
+            Some(v)
+        }
+        pub fn u16(&mut self) -> Option<u16> {
+            let v = u16::from_le_bytes(self.b.get(self.at..self.at + 2)?.try_into().ok()?);
+            self.at += 2;
+            Some(v)
+        }
+        pub fn u32(&mut self) -> Option<u32> {
+            let v = u32::from_le_bytes(self.b.get(self.at..self.at + 4)?.try_into().ok()?);
+            self.at += 4;
+            Some(v)
+        }
+        pub fn u64(&mut self) -> Option<u64> {
+            let v = u64::from_le_bytes(self.b.get(self.at..self.at + 8)?.try_into().ok()?);
+            self.at += 8;
+            Some(v)
+        }
+        pub fn fixed<const N: usize>(&mut self) -> Option<[u8; N]> {
+            let v: [u8; N] = self.b.get(self.at..self.at + N)?.try_into().ok()?;
+            self.at += N;
+            Some(v)
+        }
+        pub fn bytes(&mut self) -> Option<&'a [u8]> {
+            let len = self.u32()? as usize;
+            if len > 4096 {
+                return None; // §6.1 bound: utf8 fields ≤ 4 KiB
+            }
+            let v = self.b.get(self.at..self.at + len)?;
+            self.at += len;
+            Some(v)
+        }
+        pub fn string(&mut self) -> Option<String> {
+            std::str::from_utf8(self.bytes()?).ok().map(str::to_string)
+        }
+    }
+
+    pub fn objref(c: &mut Cursor) -> Option<ObjRef> {
+        Some(ObjRef {
+            object_id: c.fixed()?,
+            digest: c.fixed()?,
+            encoding_id: c.u8()?,
+            key_epoch: c.u32()?,
+            raw_len: c.u64()?,
+        })
+    }
+
+    pub fn commitref(c: &mut Cursor) -> Option<CommitRef> {
+        Some(CommitRef {
+            object_id: c.fixed()?,
+            commit_hash: c.fixed()?,
+            key_epoch: c.u32()?,
+            encoding_id: c.u8()?,
+        })
+    }
+
+    pub fn item(c: &mut Cursor) -> Option<Item> {
+        let path = c.string()?;
+        let kind = match c.u8()? {
+            0 => ItemKind::File,
+            1 => ItemKind::Symlink,
+            2 => ItemKind::Db,
+            3 => ItemKind::WalSegment,
+            4 => ItemKind::Tombstone,
+            _ => return None,
+        };
+        let mode = c.u16()?;
+        let raw_len = c.u64()?;
+        let digest = c.fixed()?;
+        let data_count = c.u32()? as usize;
+        if data_count > 1 << 16 {
+            return None;
+        }
+        let mut data = Vec::with_capacity(data_count);
+        for _ in 0..data_count {
+            data.push(match c.u8()? {
+                0 => DataRef::Whole { obj: objref(c)? },
+                1 => DataRef::Slice { slab: objref(c)?, offset: c.u64()?, len: c.u64()? },
+                _ => return None,
+            });
+        }
+        let symlink_target = c.string()?;
+        Some(Item { path, kind, mode, raw_len, digest, data, symlink_target })
+    }
+
+    pub fn entry(c: &mut Cursor) -> Option<Entry> {
+        let entry_id = c.string()?;
+        let adapter_version = c.u32()?;
+        let class = c.u8()?;
+        let capture_stamp = c.u64()?;
+        let cursor_authority = c.u8()?;
+        if c.u8()? != 0 {
+            return None; // payload variant 1 (DeltaRef) is reserved
+        }
+        let item_count = c.u32()? as usize;
+        if item_count > 1 << 20 {
+            return None; // §6.1 bound
+        }
+        let mut items = Vec::with_capacity(item_count.min(4096));
+        for _ in 0..item_count {
+            items.push(item(c)?);
+        }
+        Some(Entry { entry_id, adapter_version, class, capture_stamp, cursor_authority, items })
+    }
+}
+
+/// Decode canonical body bytes (strict: trailing bytes reject).
+pub fn decode_body(bytes: &[u8]) -> Option<Vec<Entry>> {
+    let mut c = decode::Cursor::new(bytes);
+    let count = c.u32()? as usize;
+    if count > 1 << 20 {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(count.min(4096));
+    for _ in 0..count {
+        entries.push(decode::entry(&mut c)?);
+    }
+    if !c.done() {
+        return None;
+    }
+    Some(entries)
+}
+
+fn decode_header(bytes: &[u8]) -> Option<CommitHeader> {
+    let mut c = decode::Cursor::new(bytes);
+    let fmt_features = c.u64()?;
+    let writer_device_id = c.fixed()?;
+    let writer_device_seq = c.u64()?;
+    let control_head = c.fixed()?;
+    let parent_count = c.u32()? as usize;
+    if parent_count > 64 {
+        return None; // §6.1 bound
+    }
+    let mut parents = Vec::with_capacity(parent_count);
+    for _ in 0..parent_count {
+        parents.push(decode::commitref(&mut c)?);
+    }
+    let key_epoch = c.u32()?;
+    let entries_hash = c.fixed()?;
+    let state_root = c.fixed()?;
+    let checkpoint = match c.u8()? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    let anchor_count = c.u32()? as usize;
+    if anchor_count > 64 {
+        return None;
+    }
+    let mut checkpoint_anchors = Vec::with_capacity(anchor_count);
+    for _ in 0..anchor_count {
+        checkpoint_anchors.push(decode::commitref(&mut c)?);
+    }
+    let archive_count = c.u32()? as usize;
+    if archive_count > 4096 {
+        return None;
+    }
+    let mut header_archives = Vec::with_capacity(archive_count.min(64));
+    for _ in 0..archive_count {
+        let obj = decode::objref(&mut c)?;
+        let device_id = c.fixed()?;
+        let from_seq = c.u64()?;
+        let to_seq = c.u64()?;
+        header_archives.push((obj, device_id, from_seq, to_seq));
+    }
+    if !c.done() {
+        return None;
+    }
+    Some(CommitHeader {
+        fmt_features,
+        writer_device_id,
+        writer_device_seq,
+        control_head,
+        parents,
+        key_epoch,
+        entries_hash,
+        state_root,
+        checkpoint,
+        checkpoint_anchors,
+        header_archives,
+    })
+}
+
+/// Decode a stored manifest plaintext `{header, sig, body}` (§6.1).
+/// Verifies NOTHING — the caller runs signature + entries_hash + body
+/// re-encode checks (SignedCommit::verify / body_matches); this is
+/// parse-only by design so verification stays in one place.
+pub fn decode_manifest_plaintext(bytes: &[u8]) -> Option<(SignedCommit, Vec<Entry>)> {
+    let mut c = decode::Cursor::new(bytes);
+    let header_len = c.u32()? as usize;
+    if header_len > 1 << 20 {
+        return None;
+    }
+    // Re-take the header bytes through the cursor's remaining slice.
+    let rest_at = 4usize;
+    let header_bytes = bytes.get(rest_at..rest_at + header_len)?;
+    let header = decode_header(header_bytes)?;
+    let sig_at = rest_at + header_len;
+    let sig: [u8; 64] = bytes.get(sig_at..sig_at + 64)?.try_into().ok()?;
+    let body_len_at = sig_at + 64;
+    let body_len =
+        u32::from_le_bytes(bytes.get(body_len_at..body_len_at + 4)?.try_into().ok()?) as usize;
+    let body_at = body_len_at + 4;
+    let body_bytes = bytes.get(body_at..body_at + body_len)?;
+    if bytes.len() != body_at + body_len {
+        return None;
+    }
+    let entries = decode_body(body_bytes)?;
+    Some((SignedCommit { header, sig }, entries))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,5 +698,139 @@ mod tests {
         let sc = SignedCommit::build(header(), &entries, &key());
         assert!(sc.verify(&key().verifying_key()));
         assert!(sc.body_matches(&entries));
+    }
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+
+    fn full_commit() -> (SignedCommit, Vec<Entry>) {
+        let key = SigningKey::from_bytes(&[0x42; 32]);
+        let entries = vec![Entry {
+            entry_id: "e/one".into(),
+            adapter_version: 1,
+            class: 2,
+            capture_stamp: 99,
+            cursor_authority: 1,
+            items: vec![
+                Item {
+                    path: "f".into(),
+                    kind: ItemKind::File,
+                    mode: 0o644,
+                    raw_len: 5,
+                    digest: [1; 32],
+                    data: vec![
+                        DataRef::Whole {
+                            obj: ObjRef {
+                                object_id: [2; 16],
+                                digest: [3; 32],
+                                encoding_id: 1,
+                                key_epoch: 0,
+                                raw_len: 5,
+                            },
+                        },
+                        DataRef::Slice {
+                            slab: ObjRef {
+                                object_id: [4; 16],
+                                digest: [5; 32],
+                                encoding_id: 1,
+                                key_epoch: 0,
+                                raw_len: 100,
+                            },
+                            offset: 10,
+                            len: 5,
+                        },
+                    ],
+                    symlink_target: String::new(),
+                },
+                Item {
+                    path: "link".into(),
+                    kind: ItemKind::Symlink,
+                    mode: 0o777,
+                    raw_len: 0,
+                    digest: [0; 32],
+                    data: vec![],
+                    symlink_target: "f".into(),
+                },
+            ],
+        }];
+        let header = CommitHeader {
+            fmt_features: 7,
+            writer_device_id: [0xD1; 16],
+            writer_device_seq: 3,
+            control_head: [0xC0; 32],
+            parents: vec![CommitRef {
+                object_id: [0xE0; 16],
+                commit_hash: [0xE1; 32],
+                key_epoch: 0,
+                encoding_id: 1,
+            }],
+            key_epoch: 0,
+            entries_hash: [0; 32],
+            state_root: [0; 32],
+            checkpoint: true,
+            checkpoint_anchors: vec![],
+            header_archives: vec![(
+                ObjRef {
+                    object_id: [6; 16],
+                    digest: [7; 32],
+                    encoding_id: 1,
+                    key_epoch: 0,
+                    raw_len: 200,
+                },
+                [0xD1; 16],
+                1,
+                2,
+            )],
+        };
+        let sc = SignedCommit::build(header, &entries, &key);
+        (sc, entries)
+    }
+
+    /// encode → decode → re-encode is the identity, verification
+    /// passes on the decoded form, and every truncation of the wire
+    /// rejects (no panic, no partial parse).
+    #[test]
+    fn manifest_plaintext_round_trip_and_truncation_sweep() {
+        let (sc, entries) = full_commit();
+        let wire = sc.to_manifest_plaintext(&entries);
+
+        let (back_sc, back_entries) = decode_manifest_plaintext(&wire).expect("decodes");
+        assert_eq!(back_sc, sc);
+        assert_eq!(back_entries, entries);
+        let key = SigningKey::from_bytes(&[0x42; 32]);
+        assert!(back_sc.verify(&key.verifying_key()));
+        assert!(back_sc.body_matches(&back_entries));
+        assert_eq!(back_sc.to_manifest_plaintext(&back_entries), wire, "re-encode identity");
+
+        for cut in 0..wire.len() {
+            assert!(
+                decode_manifest_plaintext(&wire[..cut]).is_none(),
+                "truncation at {cut} must reject"
+            );
+        }
+        let mut extended = wire.clone();
+        extended.push(0);
+        assert!(decode_manifest_plaintext(&extended).is_none(), "trailing byte rejects");
+    }
+
+    /// Body decode enforces the reserved-variant and bound rules.
+    #[test]
+    fn decode_body_strictness() {
+        let (sc, entries) = full_commit();
+        let body = encode_body(&entries);
+        assert_eq!(decode_body(&body).unwrap(), entries);
+        assert!(sc.body_matches(&entries));
+
+        // Corrupt the payload-variant byte of the first entry (0 →
+        // 1 = reserved DeltaRef) — find it structurally: it follows
+        // entry_id, adapter_version, class, capture_stamp, authority.
+        let variant_at = 4 + (4 + 5) + 4 + 1 + 8 + 1;
+        let mut evil = body.clone();
+        assert_eq!(evil[variant_at], 0);
+        evil[variant_at] = 1;
+        assert!(decode_body(&evil).is_none(), "reserved variant rejects");
     }
 }
