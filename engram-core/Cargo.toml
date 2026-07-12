@@ -6,6 +6,16 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# The worker (wasm32) builds with --no-default-features: it gets the
+# pure protocol/verification surface (signed_req, control chain, jwt,
+# commit encoding, envelope header parsing) and none of the
+# client-side machinery. "client" gates everything that compresses or
+# touches disk (zstd), "capture-db" additionally links bundled SQLite.
+default = ["client", "capture-db"]
+client = ["dep:zstd"]
+capture-db = ["client", "dep:rusqlite"]
+
 [dependencies]
 blake3 = { workspace = true }
 chacha20poly1305 = { workspace = true }
@@ -16,10 +26,10 @@ argon2 = { workspace = true }
 zeroize = { workspace = true }
 rand_core = { workspace = true }
 getrandom = { workspace = true }
-rusqlite = { workspace = true }
+rusqlite = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-zstd = { workspace = true }
+zstd = { workspace = true, optional = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

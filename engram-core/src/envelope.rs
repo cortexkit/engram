@@ -217,6 +217,7 @@ pub fn bucket_ct_len(ct_len: u64) -> Option<u64> {
 /// ciphertext length to its bucket, AEAD-seal with the header as AAD.
 ///
 /// Returns the full wire bytes `header || ciphertext`.
+#[cfg(feature = "client")]
 pub fn seal(
     bmk: &[u8; 32],
     ctx: &ObjectContext,
@@ -327,6 +328,7 @@ pub fn parse_header(wire: &[u8]) -> Result<Header, EnvelopeError> {
 /// `expected` carries the binding fields the caller knows from the
 /// manifest ref; a swapped blob fails the AEAD because the key context
 /// differs (§4.2).
+#[cfg(feature = "client")]
 pub fn open(
     bmk: &[u8; 32],
     expected: &ObjectContext,

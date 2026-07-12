@@ -12,20 +12,25 @@
 //! comments (REQ-*) refer to `docs/requirements.tsv` rows.
 
 pub mod account;
+#[cfg(feature = "capture-db")]
 pub mod capture_db;
 pub mod catalog;
 pub mod chunker;
 pub mod cloud;
 pub mod commit;
 pub mod control;
+#[cfg(feature = "client")]
 pub mod dedup;
 pub mod envelope;
 pub mod jwt;
+#[cfg(feature = "client")]
 pub mod publish;
+#[cfg(feature = "client")]
 pub mod restore;
 pub mod signed_req;
-pub mod wrapper;
+#[cfg(feature = "client")]
 pub mod staging;
+pub mod wrapper;
 
 /// Protocol-wide constants pinned by `ENGRAM_FMT = 1`.
 ///

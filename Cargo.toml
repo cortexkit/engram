@@ -20,7 +20,9 @@ sha2 = "0.10"
 argon2 = "0.5"
 zeroize = { version = "1", features = ["derive"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
-getrandom = "0.2"
+# The "js" feature is inert on native targets and makes wasm32 builds
+# (the engram-worker) draw entropy from the JS host.
+getrandom = { version = "0.2", features = ["js"] }
 
 # subc wire — path deps into the subconscious monorepo, the same
 # arrangement every shipped CortexKit module uses (quota is canonical).
