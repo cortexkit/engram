@@ -20,5 +20,6 @@
 
 pub mod account;
 pub mod explore;
+pub mod gateway;
 pub mod session;
 pub mod types;

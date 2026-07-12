@@ -13,6 +13,7 @@
 //! contract carries through the model's own idempotency ledger, which
 //! persists WITH the state it guards).
 
+use engram_core::cloud::gateway::{Gateway, GatewayError, GatewayOk, GatewayState};
 use worker::*;
 
 #[durable_object]
@@ -40,25 +41,158 @@ impl DurableObject for EngramAccountDo {
     }
 }
 
+/// Storage keys for the gateway state. The chain is stored as one
+/// value per record (append-mostly, bounded record size); nonces and
+/// heads as JSON maps (small, rewritten per mutation — DO storage
+/// writes within one invocation are transactional, so effect + ledger
+/// land together, REQ-2A-7a).
+const KEY_CHAIN_LEN: &str = "chain_len";
+const KEY_NONCES: &str = "nonces";
+const KEY_HEADS: &str = "heads";
+const KEY_GENERATION: &str = "generation";
+
 impl EngramAccountDo {
-    /// Decode + verify a §2A signed request and drive the model. The
-    /// wire body is `{envelope bytes, op body bytes}` — canonical
-    /// encodings, no JSON on the mutation path.
-    async fn handle_op(&self, _body: &[u8]) -> Result<Response> {
-        // The op decode + control-chain-backed verification + model
-        // dispatch lands with the first end-to-end mutation slice
-        // (genesis enable). Until then the surface refuses honestly —
-        // never a fabricated success.
-        Response::error("mutation surface not yet wired", 501)
+    async fn load_state(&self) -> Result<GatewayState> {
+        let storage = self.state.storage();
+        let chain_len: u64 = storage.get(KEY_CHAIN_LEN).await.ok().flatten().unwrap_or(0);
+        let mut chain = Vec::with_capacity(chain_len as usize);
+        for i in 0..chain_len {
+            let rec: Vec<u8> = storage
+                .get(&format!("chain_{i}"))
+                .await
+                .ok()
+                .flatten()
+                .ok_or_else(|| Error::RustError("chain record missing".into()))?;
+            chain.push(rec);
+        }
+        let nonces: std::collections::BTreeMap<String, u64> =
+            storage.get(KEY_NONCES).await.ok().flatten().unwrap_or_default();
+        let heads: std::collections::BTreeMap<String, (Vec<u8>, Vec<u8>, u32, u8)> =
+            storage.get(KEY_HEADS).await.ok().flatten().unwrap_or_default();
+        let account_generation: u32 =
+            storage.get(KEY_GENERATION).await.ok().flatten().unwrap_or(0);
+
+        let mut gs = GatewayState {
+            chain,
+            account_generation,
+            ..Default::default()
+        };
+        for (hex_nonce, exp) in nonces {
+            if let Some(n) = hex_to_array::<24>(&hex_nonce) {
+                gs.nonces.insert(n, exp);
+            }
+        }
+        for (hex_pseudonym, (oid, hash, epoch, enc)) in heads {
+            if let (Some(p), Ok(o), Ok(h)) = (
+                hex_to_array::<16>(&hex_pseudonym),
+                <[u8; 16]>::try_from(oid.as_slice()),
+                <[u8; 32]>::try_from(hash.as_slice()),
+            ) {
+                gs.heads.insert(p, (o, h, epoch, enc));
+            }
+        }
+        Ok(gs)
     }
 
-    /// Read view: heads + quota (JWT-gated at the Worker edge).
+    async fn persist_state(&self, gs: &GatewayState) -> Result<()> {
+        let storage = self.state.storage();
+        // Records are immutable once appended: write only the tail.
+        let stored_len: u64 = storage.get(KEY_CHAIN_LEN).await.ok().flatten().unwrap_or(0);
+        for (i, rec) in gs.chain.iter().enumerate().skip(stored_len as usize) {
+            storage.put(&format!("chain_{i}"), rec).await?;
+        }
+        storage.put(KEY_CHAIN_LEN, gs.chain.len() as u64).await?;
+
+        let nonces: std::collections::BTreeMap<String, u64> = gs
+            .nonces
+            .iter()
+            .map(|(n, exp)| (hex(n), *exp))
+            .collect();
+        storage.put(KEY_NONCES, nonces).await?;
+        let heads: std::collections::BTreeMap<String, (Vec<u8>, Vec<u8>, u32, u8)> = gs
+            .heads
+            .iter()
+            .map(|(p, (o, h, e, enc))| (hex(p), (o.to_vec(), h.to_vec(), *e, *enc)))
+            .collect();
+        storage.put(KEY_HEADS, heads).await?;
+        storage.put(KEY_GENERATION, gs.account_generation).await?;
+        Ok(())
+    }
+
+    /// One signed mutating request (design §2A, engram-design-v3.md):
+    /// load → verify-on-load → process → persist → respond. Any error
+    /// leaves storage untouched.
+    async fn handle_op(&self, body: &[u8]) -> Result<Response> {
+        let gs = self.load_state().await?;
+        let mut gateway = match Gateway::load(gs) {
+            Ok(g) => g,
+            Err(GatewayError::CorruptState) => {
+                // Refuse to serve corrupt state — loud, never a guess.
+                return Response::error("account state failed verification", 500);
+            }
+            Err(_) => return Response::error("gateway load failed", 500),
+        };
+        let now = Date::now().as_millis();
+        match gateway.process(body, now) {
+            Ok(ok) => {
+                self.persist_state(&gateway.state).await?;
+                let payload = match ok {
+                    GatewayOk::GenesisCreated { head } => {
+                        serde_json::json!({"ok":"genesis_created","head":hex(&head)})
+                    }
+                    GatewayOk::ControlAppended { head, seq } => {
+                        serde_json::json!({"ok":"control_appended","head":hex(&head),"seq":seq})
+                    }
+                    GatewayOk::HeadCasOk => serde_json::json!({"ok":"head_cas"}),
+                };
+                Response::from_json(&payload)
+            }
+            Err(e) => {
+                let (msg, code) = gateway_error(&e);
+                Response::error(msg, code)
+            }
+        }
+    }
+
+    /// Read view: device heads + chain head (JWT-gated at the edge).
     async fn read_view(&self) -> Result<Response> {
-        let heads: Option<String> =
-            self.state.storage().get("view_heads").await.ok().flatten();
+        let gs = self.load_state().await?;
+        let heads: std::collections::BTreeMap<String, String> = gs
+            .heads
+            .iter()
+            .map(|(p, (o, h, _, _))| (hex(p), format!("{}:{}", hex(o), hex(h))))
+            .collect();
         Response::from_json(&serde_json::json!({
+            "chainLen": gs.chain.len(),
             "heads": heads,
-            "wired": false,
+            "generation": gs.account_generation,
         }))
     }
+}
+
+fn gateway_error(e: &GatewayError) -> (String, u16) {
+    match e {
+        GatewayError::Malformed => ("malformed request".into(), 400),
+        GatewayError::Req(_) => ("request verification failed".into(), 403),
+        GatewayError::NonceReplayed => ("nonce replayed".into(), 409),
+        GatewayError::Expired => ("envelope expired".into(), 401),
+        GatewayError::Precondition(why) => ((*why).into(), 409),
+        GatewayError::NotImplemented(_) => ("operation not yet available".into(), 501),
+        GatewayError::CorruptState => ("account state failed verification".into(), 500),
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn hex_to_array<const N: usize>(s: &str) -> Option<[u8; N]> {
+    if s.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for i in 0..N {
+        out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
 }
