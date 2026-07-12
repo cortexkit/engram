@@ -11,6 +11,7 @@
 //! `docs/engram-design-v3.md` (frozen 2026-07-11). Requirement IDs in
 //! comments (REQ-*) refer to `docs/requirements.tsv` rows.
 
+pub mod cloud;
 pub mod envelope;
 
 /// Protocol-wide constants pinned by `ENGRAM_FMT = 1`.
