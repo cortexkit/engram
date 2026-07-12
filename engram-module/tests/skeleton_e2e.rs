@@ -289,4 +289,18 @@ async fn skeleton_mutates_refuse_and_unknown_method_names_itself() {
     assert_eq!(frame.header.ty, FrameType::Error);
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(body["code"], serde_json::json!("unknown_method"));
+
+    // engram.enroll without managed storage (this daemon resolves no
+    // storage descriptor): typed no_storage refusal — the keystore has
+    // no home, so the ceremony must not run.
+    let frame = route_request(
+        &mut consumer,
+        route_channel,
+        13,
+        serde_json::json!({ "method": "engram.enroll", "params": {} }),
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Error);
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["code"], serde_json::json!("no_storage"));
 }

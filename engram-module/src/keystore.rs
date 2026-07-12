@@ -1,0 +1,240 @@
+//! Device-local key custody for ck-engram.
+//!
+//! Holds the §4.1 secrets: BMK epochs, the device Ed25519 seed, and
+//! account identity. The design's end-state custodian is the subc
+//! VAULT; the vault surface is manifest-declared fleet-wide but not
+//! yet callable, so custody is a 0600 file in engram's own data dir
+//! until it lands (the manifest already declares the grant). Two
+//! structural protections hold either way:
+//! - the keystore lives OUTSIDE every catalog root, so it can never be
+//!   captured into a backup (vault-excluded-structurally rule);
+//! - the file is unreadable by other users (0600, checked on load —
+//!   a loosened mode refuses to load rather than serve).
+//!
+//! Serialization is serde_json (local config posture, never wire).
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use engram_core::account::GenesisOutput;
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct Keystore {
+    pub account_id: [u8; 16],
+    pub keyset_id: [u8; 16],
+    pub device_pseudonym: [u8; 16],
+    /// Ed25519 seed for the device key (ROSTER_REKEY rotates it).
+    pub device_seed: [u8; 32],
+    /// BMK epochs, ascending. Never leaves this file unencrypted.
+    pub bmks: Vec<(u32, [u8; 32])>,
+    /// The §12.4 opaque wrapper locator (non-secret, cached).
+    pub wrapper_locator: [u8; 32],
+    /// Last-seen control-chain head + seq (the §2 persisted root).
+    pub control_head: [u8; 32],
+    pub control_seq: u64,
+}
+
+#[derive(Debug)]
+pub enum KeystoreError {
+    // Payloads surface through the Debug formatting in module error
+    // strings; no field is read programmatically.
+    #[allow(dead_code)]
+    Io(std::io::Error),
+    /// File exists with permissions other than 0600.
+    #[allow(dead_code)]
+    BadMode(u32),
+    Malformed,
+    AlreadyEnrolled,
+}
+
+impl From<std::io::Error> for KeystoreError {
+    fn from(e: std::io::Error) -> Self {
+        KeystoreError::Io(e)
+    }
+}
+
+pub struct KeystoreFile {
+    path: PathBuf,
+}
+
+impl KeystoreFile {
+    pub fn new(data_dir: &Path) -> Self {
+        Self { path: data_dir.join("keystore.json") }
+    }
+
+    pub fn exists(&self) -> bool {
+        self.path.exists()
+    }
+
+    /// Persist a fresh enrollment. Refuses to overwrite an existing
+    /// keystore — un-enrolling is an explicit destructive op, never a
+    /// side effect.
+    pub fn store_genesis(
+        &self,
+        out: &GenesisOutput,
+        account_id: [u8; 16],
+        keyset_id: [u8; 16],
+        device_pseudonym: [u8; 16],
+        control_head: [u8; 32],
+    ) -> Result<(), KeystoreError> {
+        if self.exists() {
+            return Err(KeystoreError::AlreadyEnrolled);
+        }
+        let ks = Keystore {
+            account_id,
+            keyset_id,
+            device_pseudonym,
+            device_seed: out.device_key.to_bytes(),
+            bmks: vec![(0, *out.bmk)],
+            wrapper_locator: out.wrapper_locator,
+            control_head,
+            control_seq: 0,
+        };
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let body = serde_json::to_vec_pretty(&ks).expect("keystore serializes");
+        let tmp = self.path.with_extension("tmp");
+        {
+            let mut fh = fs::File::create(&tmp)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fh.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            fh.write_all(&body)?;
+            fh.sync_all()?;
+        }
+        fs::rename(&tmp, &self.path)?;
+        Ok(())
+    }
+
+    /// Load, refusing loosened file modes (a keystore another user can
+    /// read is treated as absent-with-alarm, never silently used).
+    pub fn load(&self) -> Result<Option<Keystore>, KeystoreError> {
+        if !self.exists() {
+            return Ok(None);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&self.path)?.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(KeystoreError::BadMode(mode));
+            }
+        }
+        let body = fs::read(&self.path)?;
+        let ks = serde_json::from_slice(&body).map_err(|_| KeystoreError::Malformed)?;
+        Ok(Some(ks))
+    }
+
+    /// Advance the persisted control root (§2: devices persist their
+    /// last-seen head; regression is rollback evidence, refused here).
+    /// The cloud sync loop consumes this; tests exercise it today.
+    #[allow(dead_code)]
+    pub fn advance_control_root(
+        &self,
+        head: [u8; 32],
+        seq: u64,
+    ) -> Result<(), KeystoreError> {
+        let Some(mut ks) = self.load()? else {
+            return Err(KeystoreError::Malformed);
+        };
+        if seq < ks.control_seq {
+            return Err(KeystoreError::Malformed);
+        }
+        ks.control_head = head;
+        ks.control_seq = seq;
+        let body = serde_json::to_vec_pretty(&ks).expect("keystore serializes");
+        let tmp = self.path.with_extension("tmp");
+        {
+            let mut fh = fs::File::create(&tmp)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fh.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            fh.write_all(&body)?;
+            fh.sync_all()?;
+        }
+        fs::rename(&tmp, &self.path)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engram_core::account::{create_account, GenesisEntropy};
+    use engram_core::wrapper::ArgonParams;
+
+    fn tempdir() -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "engram-keystore-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn genesis() -> GenesisOutput {
+        create_account(
+            [0xAA; 16],
+            GenesisEntropy {
+                bmk: [0x42; 32],
+                device_seed: [0x11; 32],
+                recovery_seed: [0x99; 32],
+                code: [0x07; 16],
+                device_pseudonym: [0x01; 16],
+                keyset_id: [0xBB; 16],
+                wrapper_salt: [0x51; 16],
+                wrapper_nonce: [0x52; 24],
+                locator_salt: [0x53; 32],
+            },
+            ArgonParams::default(),
+            1,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn roundtrip_no_overwrite_and_root_advance() {
+        let dir = tempdir();
+        let kf = KeystoreFile::new(&dir);
+        assert!(kf.load().unwrap().is_none());
+
+        let out = genesis();
+        kf.store_genesis(&out, [0xAA; 16], [0xBB; 16], [0x01; 16], [0xC1; 32]).unwrap();
+        let ks = kf.load().unwrap().unwrap();
+        assert_eq!(ks.bmks, vec![(0, [0x42; 32])]);
+        assert_eq!(ks.control_head, [0xC1; 32]);
+
+        // Second enrollment refused.
+        assert!(matches!(
+            kf.store_genesis(&out, [0xAA; 16], [0xBB; 16], [0x01; 16], [0xC1; 32]),
+            Err(KeystoreError::AlreadyEnrolled)
+        ));
+
+        // Root advances forward, never backward.
+        kf.advance_control_root([0xC2; 32], 3).unwrap();
+        assert!(kf.advance_control_root([0xC1; 32], 1).is_err());
+        assert_eq!(kf.load().unwrap().unwrap().control_seq, 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loosened_mode_refuses_to_load() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir();
+        let kf = KeystoreFile::new(&dir);
+        kf.store_genesis(&genesis(), [0xAA; 16], [0xBB; 16], [0x01; 16], [0xC1; 32]).unwrap();
+        fs::set_permissions(dir.join("keystore.json"), fs::Permissions::from_mode(0o644))
+            .unwrap();
+        assert!(matches!(kf.load(), Err(KeystoreError::BadMode(_))));
+    }
+}

@@ -18,6 +18,8 @@
 //! surface will expose; ops answer honestly from real state or return
 //! typed not-implemented errors — never fabricated results.
 
+mod keystore;
+
 use std::{error::Error, ffi::OsString, fmt, path::PathBuf, sync::Arc};
 
 use serde::Deserialize;
@@ -44,6 +46,7 @@ const DEFAULT_MODULE_ID: &str = "engram";
 const BACKUP_STATUS_OP: &str = "backup.status";
 const BACKUP_RUN_OP: &str = "backup.run";
 const RESTORE_RUN_OP: &str = "restore.run";
+const ENROLL_OP: &str = "engram.enroll";
 const HELLO_CORR: u64 = 1;
 const EGRESS_BUFFER: usize = 64;
 
@@ -86,31 +89,103 @@ impl ModuleConfig {
 /// HELLO_ACK's resolved descriptor (managed storage, fleet pattern);
 /// absent managed storage the module serves status without
 /// persistence (still honest — store presence is itself reported).
+/// The keystore holds enrollment (device keys, BMKs) in a 0600 file
+/// outside every catalog root.
 #[derive(Default)]
 struct EngramState {
     store: Option<engram_store::EngramStore>,
+    keystore: Option<keystore::KeystoreFile>,
 }
 
 impl EngramState {
+    fn enrollment(&self) -> Option<keystore::Keystore> {
+        self.keystore.as_ref().and_then(|kf| kf.load().ok().flatten())
+    }
+
     /// `backup.status` — the design's status contract (§13/§15 of
     /// docs/engram-design-v3.md): every field reported from real
-    /// state, never aspirational — enrollment stays false until the
-    /// ceremony lands on this surface.
+    /// state, never aspirational.
     fn status(&self) -> serde_json::Value {
+        let enrollment = self.enrollment();
         json!({
-            "enrolled": false,
-            "account": null,
+            "enrolled": enrollment.is_some(),
+            "account": enrollment.as_ref().map(|k| hex16(&k.account_id)),
+            "devicePseudonym": enrollment.as_ref().map(|k| hex16(&k.device_pseudonym)),
             "lastGeneration": null,
             "excludedEntries": [],
             "storeReady": self.store.is_some(),
             "stage": {
-                "backup": "not_enrolled",
+                "backup": if enrollment.is_some() { "enrolled_no_cloud" } else { "not_enrolled" },
                 "resume": "not_available",
             },
-            "detail": "engram: core pipeline complete; enrollment and cloud \
-                       plane not yet wired",
+            "detail": "engram: local pipeline + enrollment live; cloud plane \
+                       deployment pending",
         })
     }
+
+    /// `engram.enroll` — the §2.5 genesis ceremony, local half: mint
+    /// everything, persist the keystore, return the recovery code +
+    /// genesis artifacts. The cloud half (GENESIS_CREATE via the
+    /// Worker) runs when the deployment exists; until then the
+    /// enrollment is honestly local-only (status says so).
+    fn enroll(&self) -> Result<serde_json::Value, (String, String)> {
+        let Some(kf) = self.keystore.as_ref() else {
+            return Err(("no_storage".into(), "no managed storage: keystore has no home".into()));
+        };
+        if kf.exists() {
+            return Err(("already_enrolled".into(), "this device already holds an enrollment; unenroll is an explicit destructive operation".into()));
+        }
+        let rand = |n: usize| {
+            let mut v = vec![0u8; n];
+            getrandom::getrandom(&mut v).expect("OS CSPRNG");
+            v
+        };
+        let to16 = |v: Vec<u8>| -> [u8; 16] { v.try_into().unwrap() };
+        let to32 = |v: Vec<u8>| -> [u8; 32] { v.try_into().unwrap() };
+        let account_id = to16(rand(16));
+        let entropy = engram_core::account::GenesisEntropy {
+            bmk: to32(rand(32)),
+            device_seed: to32(rand(32)),
+            recovery_seed: to32(rand(32)),
+            code: to16(rand(16)),
+            device_pseudonym: to16(rand(16)),
+            keyset_id: to16(rand(16)),
+            wrapper_salt: to16(rand(16)),
+            wrapper_nonce: rand(24).try_into().unwrap(),
+            locator_salt: to32(rand(32)),
+        };
+        let keyset_id = entropy.keyset_id;
+        let device_pseudonym = entropy.device_pseudonym;
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_micros() as u64)
+            .unwrap_or(0);
+        let out = engram_core::account::create_account(
+            account_id,
+            entropy,
+            engram_core::wrapper::ArgonParams::default(),
+            ts,
+        )
+        .map_err(|e| ("ceremony_failed".into(), format!("genesis ceremony: {e:?}")))?;
+        let control_head = engram_core::control::record_hash(&out.genesis);
+        kf.store_genesis(&out, account_id, keyset_id, device_pseudonym, control_head)
+            .map_err(|e| ("keystore_failed".into(), format!("persisting keystore: {e:?}")))?;
+
+        // The recovery code crosses the wire ONCE, here, to the caller
+        // who must show it and demand typed re-entry (S0.3 UX contract
+        // is the app layer's; this surface's contract is show-once).
+        Ok(json!({
+            "account": hex16(&account_id),
+            "devicePseudonym": hex16(&device_pseudonym),
+            "recoveryCode": out.recovery_code,
+            "wrapperLocator": out.wrapper_locator.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            "cloud": "pending: wrapper + genesis upload run when the cloud plane deploys",
+        }))
+    }
+}
+
+fn hex16(b: &[u8; 16]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
@@ -163,18 +238,29 @@ where
     // (managed storage). A missing descriptor is served honestly as
     // storeReady=false; a FAILING open is a startup error — a module
     // that cannot hold its journals must not pretend otherwise.
-    let store = match ack.storage {
+    let (store, keystore) = match ack.storage {
         Some(raw) => {
             let descriptor: cortexkit_store_types::StorageDescriptor =
                 serde_json::from_value(raw).map_err(ModuleError::Json)?;
-            Some(
-                engram_store::EngramStore::open(&descriptor)
-                    .map_err(|e| ModuleError::Message(format!("open store: {e}")))?,
-            )
+            let store = engram_store::EngramStore::open(&descriptor)
+                .map_err(|e| ModuleError::Message(format!("open store: {e}")))?;
+            // The keystore lives NEXT TO the module store (engram's own
+            // data dir) — outside every catalog root by construction.
+            let keystore = match &descriptor.backend {
+                cortexkit_store_types::StorageBackend::Sqlite { path } => {
+                    std::path::Path::new(path)
+                        .parent()
+                        .map(keystore::KeystoreFile::new)
+                }
+                // Non-file backends have no adjacent dir; the keystore
+                // gains a vault custodian before any such backend ships.
+                _ => None,
+            };
+            (Some(store), keystore)
         }
-        None => None,
+        None => (None, None),
     };
-    let state = Arc::new(EngramState { store });
+    let state = Arc::new(EngramState { store, keystore });
 
     loop {
         let Some(frame) = read_frame(read_half)
@@ -364,19 +450,35 @@ async fn handle_management_request(
             .map_err(|e| ModuleError::Message(e.to_string()))?;
             send(writer, response).await
         }
+        ENROLL_OP => match state.enroll() {
+            Ok(result) => {
+                let body = serde_json::to_vec(&json!({ "result": result }))
+                    .map_err(ModuleError::Json)?;
+                let response = Frame::build_with_version(
+                    ver,
+                    FrameType::Response,
+                    Flags::new(false, Priority::Interactive, false),
+                    channel,
+                    corr,
+                    body,
+                )
+                .map_err(|e| ModuleError::Message(e.to_string()))?;
+                send(writer, response).await
+            }
+            Err((code, message)) => {
+                send_route_error(writer, ver, channel, corr, &code, &message).await
+            }
+        },
         BACKUP_RUN_OP | RESTORE_RUN_OP => {
             // Honest typed refusal (design §13 stop-loudly discipline):
-            // enrollment does not exist yet, so mutates cannot run. Never
-            // a fake success.
-            send_route_error(
-                writer,
-                ver,
-                channel,
-                corr,
-                "not_enrolled",
-                "engram is not enrolled: enrollment (design §11) is not yet implemented",
-            )
-            .await
+            // the capture orchestration is not wired to this surface
+            // yet, so mutates cannot run. Never a fake success.
+            let (code, message) = if state.enrollment().is_some() {
+                ("not_wired", "enrolled, but capture orchestration is not yet wired to this surface")
+            } else {
+                ("not_enrolled", "engram is not enrolled: run engram.enroll first")
+            };
+            send_route_error(writer, ver, channel, corr, code, message).await
         }
         other => {
             send_route_error(
@@ -387,7 +489,7 @@ async fn handle_management_request(
                 "unknown_method",
                 &format!(
                     "unknown method '{other}', expected one of \
-                     '{BACKUP_STATUS_OP}', '{BACKUP_RUN_OP}', '{RESTORE_RUN_OP}'"
+                     '{BACKUP_STATUS_OP}', '{BACKUP_RUN_OP}', '{RESTORE_RUN_OP}', '{ENROLL_OP}'"
                 ),
             )
             .await
@@ -451,6 +553,10 @@ fn manifest(module_id: &str) -> ModuleManifest {
                 },
                 ManagementOperation {
                     name: RESTORE_RUN_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: ENROLL_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
                 },
             ],
@@ -604,7 +710,7 @@ mod tests {
             panic!("expected ManagementSurface");
         };
         let names: Vec<_> = operations.iter().map(|o| o.name.as_str()).collect();
-        assert_eq!(names, vec![BACKUP_STATUS_OP, BACKUP_RUN_OP, RESTORE_RUN_OP]);
+        assert_eq!(names, vec![BACKUP_STATUS_OP, BACKUP_RUN_OP, RESTORE_RUN_OP, ENROLL_OP]);
         assert!(matches!(operations[0].kind, ManagementOperationKind::Query));
         assert!(matches!(operations[1].kind, ManagementOperationKind::Mutate));
         assert_eq!(identity_scope, &vec![IdentityScope::Project]);
