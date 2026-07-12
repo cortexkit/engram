@@ -235,4 +235,113 @@ impl AccountDo {
     pub fn put_object(&mut self, oid: ObjectId, bytes: u64) {
         self.objects.insert(oid, ObjectRow { bytes, quarantined: false, pin_count: 0 });
     }
+
+    // ---- GC (§10.3 two-pass protocol) ----
+
+    /// PASS 1: quarantine. The plan names its expectations (every device
+    /// head + sweep_epoch); the DO validates ATOMICALLY — any moved head
+    /// rejects the whole plan (re-mark). Candidates that are pinned or
+    /// hold reservation pins are rejected as stale-sweeper evidence
+    /// (§10.3: a pass-2-visible re-pin is the loud-flag case; here it
+    /// simply refuses).
+    pub fn gc_quarantine(
+        &mut self,
+        env: &Envelope,
+        expected_heads: &BTreeMap<DeviceId, Option<CommitRef>>,
+        expected_pin_generation: u64,
+        candidates: &BTreeSet<ObjectId>,
+    ) -> OpResult {
+        if let Some(r) = self.replay(env) {
+            return r;
+        }
+        if let Err(d) = self.authorize(env) {
+            return self.record(env, OpResult::Denied(d as u8));
+        }
+        // Atomic expectation check: heads AND pin-ledger version
+        // (closure finding 10: a pin landing mid-sweep invalidates the
+        // plan's generation; the plan loses and re-marks).
+        let heads_match = expected_heads.iter().all(|(dev, exp)| {
+            self.heads.get(dev).map(|c| c.0).unwrap_or(None) == *exp
+        }) && self.heads.keys().all(|d| expected_heads.contains_key(d));
+        if !heads_match || self.pin_generation != expected_pin_generation {
+            return self.record(env, OpResult::Denied(Denied::PreconditionFailed as u8));
+        }
+        for oid in candidates {
+            match self.objects.get(oid) {
+                Some(row) if row.pin_count == 0 && !row.quarantined => {}
+                _ => return self.record(env, OpResult::Denied(Denied::PreconditionFailed as u8)),
+            }
+        }
+        for oid in candidates {
+            self.objects.get_mut(oid).unwrap().quarantined = true;
+        }
+        self.record(env, OpResult::PinOk)
+    }
+
+    /// PASS 2: delete = pass-1 quarantine ∩ this plan's candidates,
+    /// under a fresh expectation check (two independent marks).
+    pub fn gc_delete(
+        &mut self,
+        env: &Envelope,
+        expected_heads: &BTreeMap<DeviceId, Option<CommitRef>>,
+        expected_pin_generation: u64,
+        candidates: &BTreeSet<ObjectId>,
+    ) -> OpResult {
+        if let Some(r) = self.replay(env) {
+            return r;
+        }
+        if let Err(d) = self.authorize(env) {
+            return self.record(env, OpResult::Denied(d as u8));
+        }
+        let heads_match = expected_heads.iter().all(|(dev, exp)| {
+            self.heads.get(dev).map(|c| c.0).unwrap_or(None) == *exp
+        });
+        if !heads_match || self.pin_generation != expected_pin_generation {
+            return self.record(env, OpResult::Denied(Denied::PreconditionFailed as u8));
+        }
+        for oid in candidates {
+            match self.objects.get(oid) {
+                // Delete only what pass 1 quarantined AND nothing re-pinned.
+                Some(row) if row.quarantined && row.pin_count == 0 => {}
+                _ => return self.record(env, OpResult::Denied(Denied::PreconditionFailed as u8)),
+            }
+        }
+        for oid in candidates {
+            self.objects.remove(oid);
+        }
+        self.record(env, OpResult::PinOk)
+    }
+
+    /// Restore-pin set (op 14): bumps the pin ledger generation —
+    /// invalidating any in-flight GC plan's expectations (§10.1).
+    pub fn restore_pin_set(
+        &mut self,
+        env: &Envelope,
+        roots: &BTreeSet<ObjectId>,
+        ttl: u64,
+    ) -> OpResult {
+        if let Some(r) = self.replay(env) {
+            return r;
+        }
+        if let Err(d) = self.authorize(env) {
+            return self.record(env, OpResult::Denied(d as u8));
+        }
+        // Pinning requires the roots to still exist; quarantined roots
+        // are still READABLE during grace (§10.3) and pinnable by a
+        // restore — that is quarantine's purpose.
+        for oid in roots {
+            if !self.objects.contains_key(oid) {
+                return self.record(env, OpResult::PinRefused);
+            }
+        }
+        for oid in roots {
+            self.objects.get_mut(oid).unwrap().pin_count += 1;
+        }
+        self.pin_generation += 1;
+        self.restore_pins.insert(
+            self.pin_generation,
+            RestorePin { roots: roots.clone(), expires_at: self.clock + ttl },
+        );
+        self.record(env, OpResult::PinOk)
+    }
 }
