@@ -97,6 +97,46 @@ impl SessionDo {
         CasResult::Ok
     }
 
+    /// FOLD (§16.6): the header interval since the last fold is
+    /// published as a token-header archive; the DO's interval resets.
+    /// Returns the archived headers (the model's archive object).
+    pub fn fold(&mut self, device: DeviceId, term: u64) -> Option<Vec<Token>> {
+        if self.holder != Some(device) || self.term != term {
+            return None;
+        }
+        let archived = std::mem::take(&mut self.header_interval);
+        Some(archived)
+    }
+
+    /// Descent verification for a device anchored at `anchor_hash`
+    /// (§16.1, closure finding 4): walk archives + the DO-held interval
+    /// + current/predecessor.
+    ///
+    /// Returns true iff a contiguous predecessor-hash chain connects
+    /// the anchor to the current token.
+    pub fn verify_descent(&self, anchor_hash: u64, archives: &[Vec<Token>]) -> bool {
+        // Collect the full known chain in order: archives (oldest first),
+        // then the live interval, then predecessor + current.
+        let mut chain: Vec<Token> = Vec::new();
+        for a in archives {
+            chain.extend_from_slice(a);
+        }
+        chain.extend_from_slice(&self.header_interval);
+        if let Some(p) = self.predecessor {
+            if chain.last().map(|t| t.hash) != Some(p.hash) {
+                chain.push(p);
+            }
+        }
+        if let Some(c) = self.current {
+            chain.push(c);
+        }
+        // Find the anchor, then require an unbroken hash chain to the end.
+        let Some(start) = chain.iter().position(|t| t.hash == anchor_hash) else {
+            return false;
+        };
+        chain[start..].windows(2).all(|w| w[1].predecessor_hash == w[0].hash)
+    }
+
     pub fn heartbeat(&mut self, device: DeviceId, term: u64) -> bool {
         if self.holder == Some(device) && self.term == term && self.expiry > self.clock {
             self.expiry = self.clock + 6;
