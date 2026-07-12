@@ -24,13 +24,14 @@ jobs:
         with:
           path: engram
 
-      # engram-module path-deps the private cortexkit/subconscious sibling
-      # (subc-protocol/subc-transport, plus subc-core as a dev-dep for the
-      # in-process-daemon E2E). The default GITHUB_TOKEN is scoped to this
+      # The workspace path-deps two private siblings: subconscious
+      # (subc-protocol/subc-transport, plus subc-core as a dev-dep for
+      # the in-process-daemon E2E) and commons (cortexkit-store for the
+      # module-owned SQLite). The default GITHUB_TOKEN is scoped to this
       # repo only, so mint a short-lived token from the org-installed
-      # cortexkit-ci GitHub App (Contents: read) to check it out. The
-      # path-dep layout is ../subconscious relative to the workspace, so
-      # the sibling checks out next to engram.
+      # cortexkit-ci GitHub App (Contents: read) to check them out. The
+      # path-dep layout is ../subconscious and ../commons relative to
+      # the workspace, so the siblings check out next to engram.
       - name: Mint cross-repo read token
         id: app-token
         uses: actions/create-github-app-token@v2
@@ -38,7 +39,7 @@ jobs:
           app-id: ${{ secrets.CK_CI_APP_ID }}
           private-key: ${{ secrets.CK_CI_APP_PRIVATE_KEY }}
           owner: cortexkit
-          repositories: subconscious
+          repositories: subconscious,commons
 
       - name: Checkout subconscious
         uses: actions/checkout@v4
@@ -46,6 +47,13 @@ jobs:
           repository: cortexkit/subconscious
           token: ${{ steps.app-token.outputs.token }}
           path: subconscious
+
+      - name: Checkout commons
+        uses: actions/checkout@v4
+        with:
+          repository: cortexkit/commons
+          token: ${{ steps.app-token.outputs.token }}
+          path: commons
 
       - name: Rust toolchain
         run: rustup toolchain install stable --profile minimal
