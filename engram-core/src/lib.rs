@@ -14,6 +14,7 @@
 pub mod catalog;
 pub mod chunker;
 pub mod cloud;
+pub mod commit;
 pub mod envelope;
 pub mod staging;
 

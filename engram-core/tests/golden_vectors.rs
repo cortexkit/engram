@@ -158,3 +158,118 @@ fn check_or_write(name: &str, content: &str) {
         fs::write(&path, content).unwrap();
     }
 }
+
+/// Commit encoding (design §6), pinned byte-exact — the design makes
+/// canonical byte-identical re-encode a golden-vector requirement. Covers: header encoding with parents/anchors,
+/// body encoding with every DataRef/ItemKind variant incl. tombstone +
+/// slice, entries_hash, state_root, commit_hash, and the signature
+/// (Ed25519 is deterministic — same key, same digest, same sig bytes).
+#[test]
+fn vector_commit_encoding() {
+    use engram_core::commit::*;
+    let key = ed25519_dalek::SigningKey::from_bytes(&[0x42; 32]);
+
+    let obj = |fill: u8, raw_len: u64| ObjRef {
+        object_id: [fill; 16],
+        digest: [fill.wrapping_add(1); 32],
+        encoding_id: 1,
+        key_epoch: 4,
+        raw_len,
+    };
+    let entries = vec![
+        Entry {
+            entry_id: "broca/projA".into(),
+            adapter_version: 1,
+            class: 0,
+            capture_stamp: 1_752_300_000_000_000,
+            cursor_authority: 1,
+            items: vec![Item {
+                path: "wal/000001.log".into(),
+                kind: ItemKind::WalSegment,
+                mode: 0o600,
+                raw_len: 4096,
+                digest: [0x11; 32],
+                data: vec![DataRef::Whole { obj: obj(0x20, 4096) }],
+                symlink_target: String::new(),
+            }],
+        },
+        Entry {
+            entry_id: "configs/tree".into(),
+            adapter_version: 2,
+            class: 2,
+            capture_stamp: 1_752_300_000_100_000,
+            cursor_authority: 0,
+            items: vec![
+                Item {
+                    path: "a.toml".into(),
+                    kind: ItemKind::File,
+                    mode: 0o644,
+                    raw_len: 64,
+                    digest: [0x22; 32],
+                    data: vec![DataRef::Slice { slab: obj(0x30, 1024), offset: 128, len: 64 }],
+                    symlink_target: String::new(),
+                },
+                Item {
+                    path: "gone.toml".into(),
+                    kind: ItemKind::Tombstone,
+                    mode: 0,
+                    raw_len: 0,
+                    digest: [0; 32],
+                    data: vec![],
+                    symlink_target: String::new(),
+                },
+                Item {
+                    path: "link".into(),
+                    kind: ItemKind::Symlink,
+                    mode: 0o777,
+                    raw_len: 0,
+                    digest: [0; 32],
+                    data: vec![],
+                    symlink_target: "a.toml".into(),
+                },
+            ],
+        },
+    ];
+    let header = CommitHeader {
+        fmt_features: 0,
+        writer_device_id: [0xD1; 16],
+        writer_device_seq: 42,
+        control_head: [0xC0; 32],
+        parents: vec![CommitRef {
+            object_id: [0xE0; 16],
+            commit_hash: [0xE1; 32],
+            key_epoch: 4,
+            encoding_id: 1,
+        }],
+        key_epoch: 4,
+        entries_hash: [0; 32],
+        state_root: [0; 32],
+        checkpoint: false,
+        checkpoint_anchors: vec![],
+        header_archives: vec![],
+    };
+    let sc = SignedCommit::build(header, &entries, &key);
+    assert!(sc.verify(&key.verifying_key()));
+
+    let mut text = String::new();
+    text.push_str(&format!("header {}\n", hex(&encode_header(&sc.header))));
+    text.push_str(&format!("body {}\n", hex(&encode_body(&entries))));
+    text.push_str(&format!("entries_hash {}\n", hex(&sc.header.entries_hash)));
+    text.push_str(&format!("state_root {}\n", hex(&sc.header.state_root)));
+    text.push_str(&format!("commit_hash {}\n", hex(&sc.commit_hash())));
+    text.push_str(&format!("sig {}\n", hex(&sc.sig)));
+    text.push_str(&format!(
+        "manifest_plaintext {}\n",
+        hex(&sc.to_manifest_plaintext(&entries))
+    ));
+
+    let path = vec_dir().join("commit.txt");
+    if !path.exists() {
+        fs::write(&path, &text).unwrap();
+    }
+    let pinned = fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        pinned, text,
+        "§6 commit encoding drifted — this requires fmt=2 + NEW vectors, never an edit"
+    );
+}
