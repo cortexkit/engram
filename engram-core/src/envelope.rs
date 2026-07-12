@@ -51,6 +51,9 @@ pub enum ObjectType {
     /// uploaded — the Worker rejects this type; it exists so the
     /// at-rest journal rides the same envelope + INDEX role (V2).
     StagingJournal = 7,
+    /// LOCAL-ONLY (§5.3): the encrypted digest→object dedup map. Never
+    /// uploaded; INDEX role (it names plaintext digests).
+    DedupMap = 8,
 }
 
 impl ObjectType {
@@ -64,6 +67,7 @@ impl ObjectType {
             5 => Self::JournalIntent,
             6 => Self::TokenHeaderArchive,
             7 => Self::StagingJournal,
+            8 => Self::DedupMap,
             _ => return None,
         })
     }
@@ -76,7 +80,7 @@ impl ObjectType {
                 Role::Manifest
             }
             Self::JournalIntent => Role::Journal,
-            Self::StagingJournal => Role::Index,
+            Self::StagingJournal | Self::DedupMap => Role::Index,
         }
     }
 }
@@ -120,9 +124,10 @@ fn raw_len_cap(object_type: ObjectType) -> u64 {
         ObjectType::Chunk | ObjectType::Slab => 4 * 1024 * 1024,
         // Manifests and archives may resolve large logical state; the
         // staging journal is a local commit-body mirror of one.
-        ObjectType::Manifest | ObjectType::HeaderArchive | ObjectType::StagingJournal => {
-            256 * 1024 * 1024
-        }
+        ObjectType::Manifest
+        | ObjectType::HeaderArchive
+        | ObjectType::StagingJournal
+        | ObjectType::DedupMap => 256 * 1024 * 1024,
         ObjectType::Token | ObjectType::JournalIntent | ObjectType::TokenHeaderArchive => {
             1024 * 1024
         }
@@ -135,9 +140,10 @@ pub fn wire_cap(object_type: ObjectType) -> u64 {
     const H: u64 = fmt::OBJECT_HEADER_LEN as u64;
     match object_type {
         ObjectType::Chunk | ObjectType::Slab => 5 * 1024 * 1024 + H,
-        ObjectType::Manifest | ObjectType::HeaderArchive | ObjectType::StagingJournal => {
-            16 * 1024 * 1024 + H
-        }
+        ObjectType::Manifest
+        | ObjectType::HeaderArchive
+        | ObjectType::StagingJournal
+        | ObjectType::DedupMap => 16 * 1024 * 1024 + H,
         ObjectType::Token | ObjectType::JournalIntent | ObjectType::TokenHeaderArchive => {
             1024 * 1024 + H
         }

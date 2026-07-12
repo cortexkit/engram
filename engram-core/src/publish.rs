@@ -15,14 +15,36 @@ use ed25519_dalek::SigningKey;
 use crate::commit::{
     CommitHeader, CommitRef, DataRef, Entry, Item, ItemKind, ObjRef, SignedCommit,
 };
+use crate::dedup::DedupMap;
 use crate::staging::Journal;
 
 pub const CTX_INTENT: &str = "engram/v1/intent";
 
-/// Convert a STAGED journal into sorted §6 entries. Every staged item
-/// becomes a File item whose chunks are Whole DataRefs (slab slicing
-/// arrives with the small-file slab slice).
-pub fn journal_to_entries(journal: &Journal, key_epoch: u32, capture_stamp: u64) -> Vec<Entry> {
+/// The dedup split of a journal (§5.3): which staged chunks upload and
+/// which become pins on already-remote objects.
+pub struct DedupSplit {
+    pub entries: Vec<Entry>,
+    /// Staged object_ids that must upload (map miss).
+    pub upload_ids: Vec<[u8; 16]>,
+    /// Remote object_ids reused by reference (map hit) — the intent's
+    /// pin set; the DO verifies existence at reservation (§7).
+    pub pin_ids: Vec<[u8; 16]>,
+}
+
+/// Convert a STAGED journal into sorted §6 entries, splitting chunks
+/// into uploads vs pins via the dedup map. Every staged item becomes a
+/// File item whose chunks are Whole DataRefs (slab slicing arrives with
+/// the small-file slab slice). A map hit swaps the staged object for
+/// the remembered remote ObjRef; the staged duplicate is simply never
+/// uploaded (deleted with the staging dir after PUBLISHED).
+pub fn journal_to_entries(
+    journal: &Journal,
+    dedup: &DedupMap,
+    key_epoch: u32,
+    capture_stamp: u64,
+) -> DedupSplit {
+    let mut upload_ids = Vec::new();
+    let mut pin_ids = Vec::new();
     let mut entries: Vec<Entry> = journal
         .entries
         .iter()
@@ -43,14 +65,22 @@ pub fn journal_to_entries(journal: &Journal, key_epoch: u32, capture_stamp: u64)
                     data: si
                         .chunks
                         .iter()
-                        .map(|c| DataRef::Whole {
-                            obj: ObjRef {
-                                object_id: c.object_id,
-                                digest: c.digest,
-                                encoding_id: 1, // zstd — staging seals with it
-                                key_epoch,
-                                raw_len: c.raw_len,
-                            },
+                        .map(|c| {
+                            if let Some(remote) = dedup.to_objref(&c.digest) {
+                                pin_ids.push(remote.object_id);
+                                DataRef::Whole { obj: remote }
+                            } else {
+                                upload_ids.push(c.object_id);
+                                DataRef::Whole {
+                                    obj: ObjRef {
+                                        object_id: c.object_id,
+                                        digest: c.digest,
+                                        encoding_id: 1, // zstd — staging seals with it
+                                        key_epoch,
+                                        raw_len: c.raw_len,
+                                    },
+                                }
+                            }
                         })
                         .collect(),
                     symlink_target: String::new(),
@@ -59,7 +89,9 @@ pub fn journal_to_entries(journal: &Journal, key_epoch: u32, capture_stamp: u64)
         })
         .collect();
     entries.sort_by(|a, b| a.entry_id.cmp(&b.entry_id));
-    entries
+    pin_ids.sort();
+    pin_ids.dedup();
+    DedupSplit { entries, upload_ids, pin_ids }
 }
 
 /// Everything the reservation binds (§7 RESERVED). `upload_set` is
@@ -110,12 +142,15 @@ impl PublicationIntent {
     }
 }
 
-/// Build the signed commit + intent for a STAGED journal (no dedup
-/// reuse yet: every staged object uploads; pin_set arrives with the
-/// dedup-map slice).
+/// Build the signed commit + intent for a STAGED journal. The dedup
+/// map splits staged chunks into the upload set (map miss; wire_len
+/// looked up from staging) and the pin set (map hit; the DO verifies
+/// existence at reservation — §5.3's stale-cache-surfaces-at-publish
+/// rule).
 #[allow(clippy::too_many_arguments)]
 pub fn build_publication(
     journal: &Journal,
+    dedup: &DedupMap,
     staged_wire_lens: &[([u8; 16], u64)],
     manifest_object_id: [u8; 16],
     header: CommitHeader,
@@ -123,25 +158,31 @@ pub fn build_publication(
     key_epoch: u32,
     capture_stamp: u64,
     expected_head: CommitRef,
-) -> (SignedCommit, Vec<Entry>, PublicationIntent) {
-    let entries = journal_to_entries(journal, key_epoch, capture_stamp);
-    let commit = SignedCommit::build(header, &entries, signing_key);
+) -> (SignedCommit, DedupSplit, PublicationIntent) {
+    let split = journal_to_entries(journal, dedup, key_epoch, capture_stamp);
+    let commit = SignedCommit::build(header, &split.entries, signing_key);
     let manifest = CommitRef {
         object_id: manifest_object_id,
         commit_hash: commit.commit_hash(),
         key_epoch,
         encoding_id: 1,
     };
-    let total_bytes: u64 = staged_wire_lens.iter().map(|(_, l)| l).sum();
+    let upload_set: Vec<([u8; 16], u64)> = staged_wire_lens
+        .iter()
+        .filter(|(id, _)| split.upload_ids.contains(id))
+        .copied()
+        .collect();
+    let total_bytes: u64 = upload_set.iter().map(|(_, l)| l).sum();
+    let object_count = upload_set.len() as u64;
     let intent = PublicationIntent {
-        upload_set: staged_wire_lens.to_vec(),
-        pin_set: vec![],
+        upload_set,
+        pin_set: split.pin_ids.clone(),
         manifest,
         expected_head,
         total_bytes,
-        object_count: staged_wire_lens.len() as u64,
+        object_count,
     };
-    (commit, entries, intent)
+    (commit, split, intent)
 }
 
 #[cfg(test)]
@@ -187,8 +228,9 @@ mod tests {
     #[test]
     fn journal_bridges_to_verifiable_commit() {
         let key = SigningKey::from_bytes(&[7; 32]);
-        let (commit, entries, intent) = build_publication(
+        let (commit, split, intent) = build_publication(
             &journal(),
+            &DedupMap::default(),
             &[([2; 16], 4139)],
             [9; 16],
             header(),
@@ -198,10 +240,64 @@ mod tests {
             head(0xE0),
         );
         assert!(commit.verify(&key.verifying_key()));
-        assert!(commit.body_matches(&entries));
+        assert!(commit.body_matches(&split.entries));
         assert_eq!(intent.manifest.commit_hash, commit.commit_hash());
         assert_eq!(intent.total_bytes, 4139);
         assert_eq!(intent.object_count, 1);
+        assert!(intent.pin_set.is_empty());
+    }
+
+    /// §5.3: a dedup hit moves the chunk from upload set to pin set and
+    /// the manifest references the REMOTE object; the digest changes
+    /// accordingly (pin set binds).
+    #[test]
+    fn dedup_hit_pins_instead_of_uploading() {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let mut map = DedupMap::default();
+        map.insert(
+            [3; 32], // the journal chunk's digest
+            crate::dedup::MapRow {
+                object_id: [0xEE; 16],
+                encoding_id: 1,
+                key_epoch: 0,
+                raw_len: 10,
+            },
+        );
+        let (commit, split, intent) = build_publication(
+            &journal(),
+            &map,
+            &[([2; 16], 4139)],
+            [9; 16],
+            header(),
+            &key,
+            0,
+            123,
+            head(0xE0),
+        );
+        assert!(commit.verify(&key.verifying_key()));
+        assert!(intent.upload_set.is_empty(), "hit chunk must not upload");
+        assert_eq!(intent.pin_set, vec![[0xEE; 16]]);
+        assert_eq!(intent.total_bytes, 0);
+        // Manifest references the REMOTE object id, not the staged one.
+        let item = &split.entries[0].items[0];
+        match &item.data[0] {
+            DataRef::Whole { obj } => assert_eq!(obj.object_id, [0xEE; 16]),
+            other => panic!("expected Whole, got {other:?}"),
+        }
+        // And a fresh-map run of the same journal digests differently
+        // (pin set + upload set both bind).
+        let (_, _, intent2) = build_publication(
+            &journal(),
+            &DedupMap::default(),
+            &[([2; 16], 4139)],
+            [9; 16],
+            header(),
+            &key,
+            0,
+            123,
+            head(0xE0),
+        );
+        assert_ne!(intent.digest(), intent2.digest());
     }
 
     /// The complete-intent-binding property (§7): ANY component change
@@ -213,6 +309,7 @@ mod tests {
         let build = |wire: u64, head_fill: u8| {
             build_publication(
                 &journal(),
+                &DedupMap::default(),
                 &[([2; 16], wire)],
                 [9; 16],
                 header(),
@@ -249,8 +346,8 @@ mod tests {
             "alfonso/docs".to_string(),
             vec![StagedItem { path: "d.md".into(), raw_len: 1, digest: [4; 32], chunks: vec![] }],
         );
-        let entries = journal_to_entries(&j, 0, 1);
-        let ids: Vec<_> = entries.iter().map(|e| e.entry_id.as_str()).collect();
+        let split = journal_to_entries(&j, &DedupMap::default(), 0, 1);
+        let ids: Vec<_> = split.entries.iter().map(|e| e.entry_id.as_str()).collect();
         assert_eq!(ids, vec!["alfonso/docs", "configs/tree"]);
     }
 }
