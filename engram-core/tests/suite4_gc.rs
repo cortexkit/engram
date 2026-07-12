@@ -68,6 +68,7 @@ fn gc_never_deletes_pinned_object() {
         // INVARIANT: if the uploader's reservation was admitted with its
         // pin, object 500 exists. (PinRefused means quarantine beat the
         // pin — the uploader re-uploads fresh; also safe.)
+        #[allow(clippy::single_match_else)]
         match pin_result {
             Some(OpResult::Reserved { ok: true }) => {
                 assert!(
@@ -121,12 +122,10 @@ fn quarantined_reuse_always_refused() {
 
         let env_u = Envelope { device: UPLOADER, account_generation: 0, idem: 0x52, attempt: 0 };
         for _ in 0..2 {
-            match call(schedule, || acc.reserve(&env_u, 12, 0xAC, 100, &cand)) {
-                Some(r) => {
-                    assert_eq!(r, OpResult::PinRefused, "quarantined reuse must refuse");
-                    break;
-                }
-                None => {} // retry same idem — replay-safe
+            // A lost response retries the same idem — replay-safe.
+            if let Some(r) = call(schedule, || acc.reserve(&env_u, 12, 0xAC, 100, &cand)) {
+                assert_eq!(r, OpResult::PinRefused, "quarantined reuse must refuse");
+                break;
             }
         }
         assert!(acc.objects[&500].quarantined);

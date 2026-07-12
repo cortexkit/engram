@@ -183,10 +183,13 @@ pub fn bucket_ct_len(ct_len: u64) -> Option<u64> {
     const MIB: u64 = 1024 * 1024;
     let step = match ct_len {
         0..=65_536 => 4 * KIB,
-        ..=262_144 => 16 * KIB,
-        ..=1_048_576 => 64 * KIB,
-        ..=4_194_304 => 256 * KIB,
-        ..=5_242_880 => return Some(5 * MIB), // guard bucket
+        65_537..=262_144 => 16 * KIB,
+        262_145..=1_048_576 => 64 * KIB,
+        1_048_577..=4_194_304 => 256 * KIB,
+        // Final fixed bucket: a 4 MiB raw chunk that compresses poorly
+        // can exceed 4 MiB ciphertext with frame+tag overhead; it pads
+        // to exactly 5 MiB rather than leaking its true size.
+        4_194_305..=5_242_880 => return Some(5 * MIB),
         _ => return None,
     };
     Some(ct_len.div_ceil(step) * step)

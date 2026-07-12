@@ -33,6 +33,7 @@ pub struct Schedule {
 }
 
 impl Schedule {
+    #[allow(clippy::should_implement_trait)] // deliberate name: reads as "next delivery decision"
     pub fn next(&mut self) -> Delivery {
         let d = self.choices.get(self.cursor).copied().unwrap_or(Delivery::Ok);
         self.cursor += 1;
