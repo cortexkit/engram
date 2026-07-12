@@ -1,0 +1,13 @@
+[package]
+name = "engram-store"
+description = "engram's module-owned SQLite store via cortexkit-store: lease-guarded, migrated tables for the staging journal, dedup map, and restore journal. Blob columns hold envelope-sealed ciphertext; this crate never sees plaintext."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+cortexkit-store = { workspace = true }
+cortexkit-store-types = { workspace = true }
+rusqlite = { workspace = true }
+thiserror = { workspace = true }

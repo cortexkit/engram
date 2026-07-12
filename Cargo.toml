@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["engram-core", "engram-module"]
+members = ["engram-core", "engram-module", "engram-store"]
 
 [workspace.package]
 version = "0.1.0"
@@ -27,6 +27,14 @@ getrandom = "0.2"
 subc-protocol = { path = "../subconscious/crates/subc-protocol" }
 subc-transport = { path = "../subconscious/crates/subc-transport" }
 subc-core = { path = "../subconscious/crates/subc-core" }
+
+# Module storage — commons path deps (fleet pattern: the module owns its
+# schema, cortexkit-store owns lease + migration mechanics). rusqlite
+# pinned to the same version+features cortexkit-store uses so the
+# bundled SQLite is compiled once.
+cortexkit-store = { path = "../commons/crates/cortexkit-store", features = ["sqlite"] }
+cortexkit-store-types = { path = "../commons/crates/cortexkit-store-types" }
+rusqlite = { version = "0.32", features = ["bundled"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time", "process"] }
 tokio-util = "0.7"
 

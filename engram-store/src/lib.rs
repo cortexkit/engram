@@ -1,0 +1,510 @@
+#![forbid(unsafe_code)]
+
+//! engram's module-owned SQLite store, opened through cortexkit-store
+//! (lease-guarded single writer, versioned migrations — the fleet
+//! pattern; the module owns only its schema and queries).
+//!
+//! CIPHERTEXT DISCIPLINE: every payload column in this schema is an
+//! envelope-sealed blob (design §4). This crate stores and returns
+//! opaque bytes; sealing/opening happens in engram-core with keys this
+//! crate never sees. The only plaintext columns are non-secret
+//! bookkeeping (ids, seqs, states, timestamps) whose disclosure posture
+//! matches the design's device-local state contract (§9/§12 journals).
+//!
+//! Tables (one namespace, `engram`):
+//! - `staging_journal` — the §7 STAGED journal blob per publication
+//!   (pub_id keyed; replaces the spike's loose journal.bin/journal.id
+//!   file pair with a fenced, crash-safe row).
+//! - `dedup_map` — the §5.3 digest→object cache blob (single row; the
+//!   whole map seals as one object, exactly as the loose-file version).
+//! - `restore_journal` — the §9 restore-transaction rows: one row per
+//!   (restore_id, entry_id) carrying the durable state machine
+//!   (PREPARED → INSTALLED → VALIDATED_OFFLINE → SEEDED → COMMITTED |
+//!   ROLLED_BACK).
+//! - `lease_state` — the §16.2 durable lease-state row per session
+//!   (state, classification, last token hash, in-flight acquire_id —
+//!   persisted BEFORE the corresponding network call, gate-4 S3).
+
+use cortexkit_store::{open_sqlite, Migration, SqliteStore, StoreError};
+use cortexkit_store_types::StorageDescriptor;
+use rusqlite::params;
+
+const NS: &str = "engram";
+
+const MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: r#"
+        CREATE TABLE staging_journal (
+            pub_id BLOB PRIMARY KEY,            -- 16 bytes, client-minted
+            object_id BLOB NOT NULL,            -- envelope object id of the blob
+            journal_blob BLOB NOT NULL,         -- §4-sealed ciphertext
+            updated_at INTEGER NOT NULL
+        ) STRICT;
+
+        CREATE TABLE dedup_map (
+            id INTEGER PRIMARY KEY CHECK (id = 1),  -- single row
+            object_id BLOB NOT NULL,
+            map_blob BLOB NOT NULL,             -- §4-sealed ciphertext
+            updated_at INTEGER NOT NULL
+        ) STRICT;
+
+        CREATE TABLE restore_journal (
+            restore_id BLOB NOT NULL,           -- 16 bytes per restore run
+            entry_id TEXT NOT NULL,
+            state TEXT NOT NULL CHECK (state IN (
+                'prepared','installed','validated_offline','seeded',
+                'committed','rolled_back'
+            )),
+            detail_blob BLOB,                   -- §4-sealed step detail (paths)
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (restore_id, entry_id)
+        ) STRICT;
+
+        CREATE TABLE lease_state (
+            session_ref BLOB PRIMARY KEY,       -- 16 bytes, opaque handle
+            state TEXT NOT NULL CHECK (state IN (
+                'inactive','active','uncertain','local_only','handoff',
+                'takeover_verify','ambiguous','acquire_ambiguous',
+                'parked','forked'
+            )),
+            classification_blob BLOB,           -- §4-sealed {term, base_token_hash, cloud_durable}
+            last_token_hash BLOB,               -- 32 bytes (hash only, non-secret)
+            acquire_id BLOB,                    -- 16 bytes when an acquisition is in flight
+            updated_at INTEGER NOT NULL
+        ) STRICT;
+    "#,
+}];
+
+#[derive(Debug, thiserror::Error)]
+pub enum EngramStoreError {
+    #[error("store: {0}")]
+    Store(#[from] StoreError),
+    #[error("db: {0}")]
+    Db(#[from] rusqlite::Error),
+}
+
+/// The ten §16.2 lease states as stored. Conversions are total in both
+/// directions so a bad row is unrepresentable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseState {
+    Inactive,
+    Active,
+    Uncertain,
+    LocalOnly,
+    Handoff,
+    TakeoverVerify,
+    Ambiguous,
+    AcquireAmbiguous,
+    Parked,
+    Forked,
+}
+
+impl LeaseState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inactive => "inactive",
+            Self::Active => "active",
+            Self::Uncertain => "uncertain",
+            Self::LocalOnly => "local_only",
+            Self::Handoff => "handoff",
+            Self::TakeoverVerify => "takeover_verify",
+            Self::Ambiguous => "ambiguous",
+            Self::AcquireAmbiguous => "acquire_ambiguous",
+            Self::Parked => "parked",
+            Self::Forked => "forked",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "inactive" => Self::Inactive,
+            "active" => Self::Active,
+            "uncertain" => Self::Uncertain,
+            "local_only" => Self::LocalOnly,
+            "handoff" => Self::Handoff,
+            "takeover_verify" => Self::TakeoverVerify,
+            "ambiguous" => Self::Ambiguous,
+            "acquire_ambiguous" => Self::AcquireAmbiguous,
+            "parked" => Self::Parked,
+            "forked" => Self::Forked,
+            _ => return None,
+        })
+    }
+}
+
+/// A durable lease row (§16.2 / gate-4 S3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseRow {
+    pub session_ref: [u8; 16],
+    pub state: LeaseState,
+    pub classification_blob: Option<Vec<u8>>,
+    pub last_token_hash: Option<[u8; 32]>,
+    pub acquire_id: Option<[u8; 16]>,
+}
+
+/// A restore-journal row (§9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreRow {
+    pub restore_id: [u8; 16],
+    pub entry_id: String,
+    pub state: String,
+    pub detail_blob: Option<Vec<u8>>,
+}
+
+/// A sealed blob plus the envelope object id it was sealed under (the
+/// id is the §4.2 key-derivation context, so both travel together).
+pub type SealedBlob = ([u8; 16], Vec<u8>);
+
+pub struct EngramStore {
+    inner: SqliteStore,
+}
+
+impl EngramStore {
+    pub fn open(descriptor: &StorageDescriptor) -> Result<Self, EngramStoreError> {
+        let inner = open_sqlite(descriptor)?;
+        inner.migrate(NS, MIGRATIONS)?;
+        Ok(Self { inner })
+    }
+
+    // ---- staging journal (§7) ------------------------------------------
+
+    /// Upsert the sealed journal blob for a publication. Fenced write:
+    /// a superseded writer (newer lease epoch in the DB) is rejected.
+    pub fn put_staging_journal(
+        &self,
+        pub_id: [u8; 16],
+        object_id: [u8; 16],
+        journal_blob: &[u8],
+    ) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO staging_journal (pub_id, object_id, journal_blob, updated_at)
+                 VALUES (?1, ?2, ?3, unixepoch())
+                 ON CONFLICT(pub_id) DO UPDATE SET
+                   object_id = excluded.object_id,
+                   journal_blob = excluded.journal_blob,
+                   updated_at = excluded.updated_at",
+                params![pub_id, object_id, journal_blob],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// The sealed journal + its envelope object id, if this publication
+    /// reached STAGED.
+    pub fn get_staging_journal(
+        &self,
+        pub_id: [u8; 16],
+    ) -> Result<Option<SealedBlob>, EngramStoreError> {
+        let row = self.inner.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT object_id, journal_blob FROM staging_journal WHERE pub_id = ?1",
+                    params![pub_id],
+                    |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
+                )
+                .ok())
+        })?;
+        Ok(row.map(|(oid, blob)| {
+            let mut object_id = [0u8; 16];
+            object_id.copy_from_slice(&oid);
+            (object_id, blob)
+        }))
+    }
+
+    pub fn delete_staging_journal(&self, pub_id: [u8; 16]) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute("DELETE FROM staging_journal WHERE pub_id = ?1", params![pub_id])?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    // ---- dedup map (§5.3) ----------------------------------------------
+
+    pub fn put_dedup_map(
+        &self,
+        object_id: [u8; 16],
+        map_blob: &[u8],
+    ) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO dedup_map (id, object_id, map_blob, updated_at)
+                 VALUES (1, ?1, ?2, unixepoch())
+                 ON CONFLICT(id) DO UPDATE SET
+                   object_id = excluded.object_id,
+                   map_blob = excluded.map_blob,
+                   updated_at = excluded.updated_at",
+                params![object_id, map_blob],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn get_dedup_map(&self) -> Result<Option<SealedBlob>, EngramStoreError> {
+        let row = self.inner.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT object_id, map_blob FROM dedup_map WHERE id = 1",
+                    [],
+                    |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
+                )
+                .ok())
+        })?;
+        Ok(row.map(|(oid, blob)| {
+            let mut object_id = [0u8; 16];
+            object_id.copy_from_slice(&oid);
+            (object_id, blob)
+        }))
+    }
+
+    // ---- restore journal (§9) -------------------------------------------
+
+    /// Record an entry's restore state. States only advance through the
+    /// §9 machine; the caller owns ordering, the table owns durability.
+    pub fn put_restore_state(&self, row: &RestoreRow) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO restore_journal (restore_id, entry_id, state, detail_blob, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, unixepoch())
+                 ON CONFLICT(restore_id, entry_id) DO UPDATE SET
+                   state = excluded.state,
+                   detail_blob = excluded.detail_blob,
+                   updated_at = excluded.updated_at",
+                params![row.restore_id, row.entry_id, row.state, row.detail_blob],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// All rows of a restore run — crash recovery reads this to decide
+    /// what rolls back (INSTALLED-not-COMMITTED per §9).
+    pub fn restore_rows(&self, restore_id: [u8; 16]) -> Result<Vec<RestoreRow>, EngramStoreError> {
+        self.inner.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT entry_id, state, detail_blob FROM restore_journal
+                 WHERE restore_id = ?1 ORDER BY entry_id",
+            )?;
+            let rows = stmt
+                .query_map(params![restore_id], |r| {
+                    Ok(RestoreRow {
+                        restore_id,
+                        entry_id: r.get(0)?,
+                        state: r.get(1)?,
+                        detail_blob: r.get(2)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .map_err(Into::into)
+    }
+
+    // ---- lease state (§16.2, gate-4 S3) ----------------------------------
+
+    /// Persist a lease row — called BEFORE the corresponding network
+    /// call (the durability contract that makes every state resumable).
+    pub fn put_lease_state(&self, row: &LeaseRow) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO lease_state
+                   (session_ref, state, classification_blob, last_token_hash, acquire_id, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, unixepoch())
+                 ON CONFLICT(session_ref) DO UPDATE SET
+                   state = excluded.state,
+                   classification_blob = excluded.classification_blob,
+                   last_token_hash = excluded.last_token_hash,
+                   acquire_id = excluded.acquire_id,
+                   updated_at = excluded.updated_at",
+                params![
+                    row.session_ref,
+                    row.state.as_str(),
+                    row.classification_blob,
+                    row.last_token_hash,
+                    row.acquire_id
+                ],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn get_lease_state(
+        &self,
+        session_ref: [u8; 16],
+    ) -> Result<Option<LeaseRow>, EngramStoreError> {
+        self.inner.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT state, classification_blob, last_token_hash, acquire_id
+                     FROM lease_state WHERE session_ref = ?1",
+                    params![session_ref],
+                    |r| {
+                        let state_s: String = r.get(0)?;
+                        let hash: Option<Vec<u8>> = r.get(2)?;
+                        let acq: Option<Vec<u8>> = r.get(3)?;
+                        Ok(LeaseRow {
+                            session_ref,
+                            state: LeaseState::parse(&state_s)
+                                .expect("CHECK constraint guarantees a known state"),
+                            classification_blob: r.get(1)?,
+                            last_token_hash: hash.map(|h| {
+                                let mut a = [0u8; 32];
+                                a.copy_from_slice(&h);
+                                a
+                            }),
+                            acquire_id: acq.map(|h| {
+                                let mut a = [0u8; 16];
+                                a.copy_from_slice(&h);
+                                a
+                            }),
+                        })
+                    },
+                )
+                .ok())
+        })
+        .map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cortexkit_store_types::{Isolation, StorageBackend};
+
+    fn store() -> (std::path::PathBuf, EngramStore) {
+        let dir = std::env::temp_dir().join(format!(
+            "engram-store-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = EngramStore::open(&StorageDescriptor {
+            module_id: "engram-test".to_string(),
+            storage_namespace: "engram".to_string(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: dir.join("store.db").to_string_lossy().to_string(),
+            },
+        })
+        .unwrap();
+        (dir, s)
+    }
+
+    #[test]
+    fn staging_journal_roundtrip_and_delete() {
+        let (_dir, s) = store();
+        assert!(s.get_staging_journal([1; 16]).unwrap().is_none());
+        s.put_staging_journal([1; 16], [2; 16], b"sealed-bytes").unwrap();
+        let (oid, blob) = s.get_staging_journal([1; 16]).unwrap().unwrap();
+        assert_eq!(oid, [2; 16]);
+        assert_eq!(blob, b"sealed-bytes");
+        // Upsert replaces.
+        s.put_staging_journal([1; 16], [3; 16], b"resealed").unwrap();
+        let (oid, blob) = s.get_staging_journal([1; 16]).unwrap().unwrap();
+        assert_eq!(oid, [3; 16]);
+        assert_eq!(blob, b"resealed");
+        s.delete_staging_journal([1; 16]).unwrap();
+        assert!(s.get_staging_journal([1; 16]).unwrap().is_none());
+    }
+
+    #[test]
+    fn dedup_map_single_row_upsert() {
+        let (_dir, s) = store();
+        assert!(s.get_dedup_map().unwrap().is_none());
+        s.put_dedup_map([1; 16], b"map-v1").unwrap();
+        s.put_dedup_map([2; 16], b"map-v2").unwrap();
+        let (oid, blob) = s.get_dedup_map().unwrap().unwrap();
+        assert_eq!(oid, [2; 16]);
+        assert_eq!(blob, b"map-v2");
+    }
+
+    #[test]
+    fn restore_journal_states_and_recovery_read() {
+        let (_dir, s) = store();
+        let rid = [7; 16];
+        for (entry, state) in
+            [("a", "committed"), ("b", "installed"), ("c", "prepared")]
+        {
+            s.put_restore_state(&RestoreRow {
+                restore_id: rid,
+                entry_id: entry.into(),
+                state: state.into(),
+                detail_blob: None,
+            })
+            .unwrap();
+        }
+        let rows = s.restore_rows(rid).unwrap();
+        assert_eq!(rows.len(), 3);
+        // Crash recovery: INSTALLED-not-COMMITTED must be identifiable.
+        let needs_rollback: Vec<_> = rows
+            .iter()
+            .filter(|r| r.state == "installed")
+            .map(|r| r.entry_id.as_str())
+            .collect();
+        assert_eq!(needs_rollback, vec!["b"]);
+        // Unknown state is unrepresentable (CHECK constraint).
+        let bad = s.put_restore_state(&RestoreRow {
+            restore_id: rid,
+            entry_id: "x".into(),
+            state: "exploded".into(),
+            detail_blob: None,
+        });
+        assert!(bad.is_err());
+    }
+
+    #[test]
+    fn lease_state_roundtrip_all_states() {
+        let (_dir, s) = store();
+        let all = [
+            LeaseState::Inactive,
+            LeaseState::Active,
+            LeaseState::Uncertain,
+            LeaseState::LocalOnly,
+            LeaseState::Handoff,
+            LeaseState::TakeoverVerify,
+            LeaseState::Ambiguous,
+            LeaseState::AcquireAmbiguous,
+            LeaseState::Parked,
+            LeaseState::Forked,
+        ];
+        for (i, state) in all.into_iter().enumerate() {
+            let row = LeaseRow {
+                session_ref: [i as u8; 16],
+                state,
+                classification_blob: Some(vec![1, 2, 3]),
+                last_token_hash: Some([9; 32]),
+                acquire_id: (state == LeaseState::AcquireAmbiguous).then_some([4; 16]),
+            };
+            s.put_lease_state(&row).unwrap();
+            let loaded = s.get_lease_state([i as u8; 16]).unwrap().unwrap();
+            assert_eq!(loaded, row);
+        }
+    }
+
+    /// The fleet single-writer guarantee holds for engram's store: a
+    /// second open of the same descriptor is refused by the lease.
+    #[test]
+    fn second_writer_is_rejected() {
+        let (dir, s) = store();
+        let second = EngramStore::open(&StorageDescriptor {
+            module_id: "engram-test".to_string(),
+            storage_namespace: "engram".to_string(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: dir.join("store.db").to_string_lossy().to_string(),
+            },
+        });
+        assert!(matches!(
+            second,
+            Err(EngramStoreError::Store(StoreError::Lease(_)))
+        ));
+        drop(s);
+    }
+}
