@@ -1,0 +1,361 @@
+//! Signed mutating requests (design §2A.4): THE primitive every cloud
+//! mutation rides. One canonical envelope, signed by a roster device
+//! key, verified by the account DO against the control chain.
+//!
+//! This module owns the envelope's canonical bytes, signing, and the
+//! CLIENT+VERIFIER-side checks that don't need DO state (signature,
+//! roster membership at head, generation comparison). The DO-side
+//! checks that need durable ledgers (nonce replay window, expiry
+//! against DO time, current-head freshness) are the cloud plane's:
+//! the in-memory account-DO model enforces them today, the Worker/DO
+//! port will inherit both.
+
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+
+use crate::control::RosterState;
+
+pub const CTX_REQ: &str = "engram/v1/req";
+
+/// The closed operation enum — exactly 16 ops (§2A.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Operation {
+    GenesisCreate = 0,
+    ControlHeadCas = 1,
+    ManifestHeadCas = 2,
+    ObjectReserve = 3,
+    ObjectCommit = 4,
+    GcPlanSubmit = 5,
+    GcUnquarantine = 6,
+    LeaseAcquire = 7,
+    LeaseRenew = 8,
+    LeaseRelease = 9,
+    QuotaReserve = 10,
+    JournalIntentAppend = 11,
+    DoReseed = 12,
+    AccountPurgeRequest = 13,
+    RestorePin = 14,
+    TokenHeadCas = 15,
+}
+
+impl Operation {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        Some(match v {
+            0 => Self::GenesisCreate,
+            1 => Self::ControlHeadCas,
+            2 => Self::ManifestHeadCas,
+            3 => Self::ObjectReserve,
+            4 => Self::ObjectCommit,
+            5 => Self::GcPlanSubmit,
+            6 => Self::GcUnquarantine,
+            7 => Self::LeaseAcquire,
+            8 => Self::LeaseRenew,
+            9 => Self::LeaseRelease,
+            10 => Self::QuotaReserve,
+            11 => Self::JournalIntentAppend,
+            12 => Self::DoReseed,
+            13 => Self::AccountPurgeRequest,
+            14 => Self::RestorePin,
+            15 => Self::TokenHeadCas,
+            _ => return None,
+        })
+    }
+
+    /// Ops validated by a typed BOOTSTRAP predicate instead of
+    /// roster-membership-at-current-head (REQ-2A-4(b)).
+    pub fn is_bootstrap(self) -> bool {
+        matches!(self, Self::GenesisCreate | Self::DoReseed)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedReq {
+    pub account_id: [u8; 16],
+    pub operation: Operation,
+    pub resource_id: [u8; 32],
+    pub body_digest: [u8; 32],
+    pub idempotency_key: [u8; 16],
+    pub nonce: [u8; 24],
+    pub expiry_do_ms: u64,
+    pub control_head: [u8; 32],
+    pub account_generation: u32,
+    pub signer_pubkey: [u8; 32],
+    pub sig: [u8; 64],
+}
+
+/// Canonical envelope bytes — everything the signature covers, §2A.4
+/// field order exactly.
+#[allow(clippy::too_many_arguments)]
+fn encode(
+    account_id: &[u8; 16],
+    operation: Operation,
+    resource_id: &[u8; 32],
+    body_digest: &[u8; 32],
+    idempotency_key: &[u8; 16],
+    nonce: &[u8; 24],
+    expiry_do_ms: u64,
+    control_head: &[u8; 32],
+    account_generation: u32,
+    signer_pubkey: &[u8; 32],
+) -> Vec<u8> {
+    let mut e = Vec::with_capacity(1 + 16 + 1 + 32 + 32 + 16 + 24 + 8 + 32 + 4 + 32);
+    e.push(crate::fmt::ENGRAM_FMT);
+    e.extend_from_slice(account_id);
+    e.push(operation as u8);
+    e.extend_from_slice(resource_id);
+    e.extend_from_slice(body_digest);
+    e.extend_from_slice(idempotency_key);
+    e.extend_from_slice(nonce);
+    e.extend_from_slice(&expiry_do_ms.to_le_bytes());
+    e.extend_from_slice(control_head);
+    e.extend_from_slice(&account_generation.to_le_bytes());
+    e.extend_from_slice(signer_pubkey);
+    e
+}
+
+fn digest(canonical: &[u8]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(CTX_REQ.as_bytes());
+    h.update(canonical);
+    *h.finalize().as_bytes()
+}
+
+/// Build + sign an envelope. The caller supplies chain position
+/// (control_head, generation) and freshness material (nonce, expiry).
+#[allow(clippy::too_many_arguments)]
+pub fn sign_req(
+    key: &SigningKey,
+    account_id: [u8; 16],
+    operation: Operation,
+    resource_id: [u8; 32],
+    body: &[u8],
+    idempotency_key: [u8; 16],
+    nonce: [u8; 24],
+    expiry_do_ms: u64,
+    control_head: [u8; 32],
+    account_generation: u32,
+) -> SignedReq {
+    let body_digest = *blake3::hash(body).as_bytes();
+    let signer_pubkey = key.verifying_key().to_bytes();
+    let canonical = encode(
+        &account_id,
+        operation,
+        &resource_id,
+        &body_digest,
+        &idempotency_key,
+        &nonce,
+        expiry_do_ms,
+        &control_head,
+        account_generation,
+        &signer_pubkey,
+    );
+    let sig = key.sign(&digest(&canonical)).to_bytes();
+    SignedReq {
+        account_id,
+        operation,
+        resource_id,
+        body_digest,
+        idempotency_key,
+        nonce,
+        expiry_do_ms,
+        control_head,
+        account_generation,
+        signer_pubkey,
+        sig,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReqError {
+    BadSignature,
+    /// Signer not an unrevoked roster member at the named head.
+    UnauthorizedSigner,
+    /// Envelope names a control head other than the verifier's current
+    /// head (STALE_CONTROL_HEAD) — closes the revocation race.
+    StaleControlHead,
+    /// Envelope generation older than the verifier's
+    /// (STALE_GENERATION, REQ-2A-7b).
+    StaleGeneration,
+    /// Body bytes don't hash to body_digest.
+    BodyMismatch,
+    WrongAccount,
+}
+
+/// Stateless verification (REQ-2A-4 a–c): signature, authorization
+/// predicate, head freshness, generation fence, body binding. The
+/// nonce/expiry ledger checks (d) live with the DO state.
+pub fn verify_req(
+    req: &SignedReq,
+    body: &[u8],
+    roster: &RosterState,
+    current_generation: u32,
+) -> Result<(), ReqError> {
+    if req.account_id != roster.account_id {
+        return Err(ReqError::WrongAccount);
+    }
+    if *blake3::hash(body).as_bytes() != req.body_digest {
+        return Err(ReqError::BodyMismatch);
+    }
+
+    let canonical = encode(
+        &req.account_id,
+        req.operation,
+        &req.resource_id,
+        &req.body_digest,
+        &req.idempotency_key,
+        &req.nonce,
+        req.expiry_do_ms,
+        &req.control_head,
+        req.account_generation,
+        &req.signer_pubkey,
+    );
+    let vk = VerifyingKey::from_bytes(&req.signer_pubkey).map_err(|_| ReqError::BadSignature)?;
+    let sig = Signature::from_slice(&req.sig).map_err(|_| ReqError::BadSignature)?;
+    if vk.verify(&digest(&canonical), &sig).is_err() {
+        return Err(ReqError::BadSignature);
+    }
+
+    if !req.operation.is_bootstrap() {
+        // Ordinary ops: unrevoked member AT the current head, envelope
+        // must name that exact head.
+        if req.control_head != roster.head {
+            return Err(ReqError::StaleControlHead);
+        }
+        if !roster.devices.contains_key(&req.signer_pubkey) {
+            return Err(ReqError::UnauthorizedSigner);
+        }
+        if req.account_generation < current_generation {
+            return Err(ReqError::StaleGeneration);
+        }
+    }
+    // Bootstrap ops (GENESIS_CREATE, DO_RESEED) are validated by their
+    // typed predicates — attestation / descent-from-persisted-root —
+    // which live with the DO/Worker state, not here.
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::{sign_record, verify_chain, RecordBody};
+
+    fn key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    fn roster_with(device: &SigningKey) -> RosterState {
+        let rec = key(9);
+        let g = sign_record(
+            [0; 32],
+            0,
+            device,
+            RecordBody::Genesis {
+                account_id: [0xAA; 16],
+                keyset_id: [0xBB; 16],
+                device_pseudonym: [0x01; 16],
+                recovery_authority_pubkey: rec.verifying_key().to_bytes(),
+                bmk_commitment: [0; 32],
+                wrapper_locator: [0xCC; 32],
+                ts: 1,
+            },
+        );
+        verify_chain(&[g]).unwrap()
+    }
+
+    fn req_for(device: &SigningKey, roster: &RosterState, generation: u32) -> (SignedReq, &'static [u8]) {
+        let body: &[u8] = b"op-body";
+        (
+            sign_req(
+                device,
+                roster.account_id,
+                Operation::ManifestHeadCas,
+                [0x33; 32],
+                body,
+                [0x44; 16],
+                [0x55; 24],
+                1_000_000,
+                roster.head,
+                generation,
+            ),
+            body,
+        )
+    }
+
+    #[test]
+    fn valid_request_verifies() {
+        let d = key(1);
+        let roster = roster_with(&d);
+        let (req, body) = req_for(&d, &roster, 1);
+        assert_eq!(verify_req(&req, body, &roster, 1), Ok(()));
+    }
+
+    /// REQ-2A-1: JWT-only (unsigned / non-roster-signed) mutation
+    /// attempts fail on every surface — here, a non-roster key.
+    #[test]
+    fn non_roster_signer_fails() {
+        let d = key(1);
+        let outsider = key(7);
+        let roster = roster_with(&d);
+        let (req, body) = req_for(&outsider, &roster, 1);
+        assert_eq!(
+            verify_req(&req, body, &roster, 1),
+            Err(ReqError::UnauthorizedSigner)
+        );
+    }
+
+    /// Revocation race closed: an envelope signed against a superseded
+    /// head is STALE_CONTROL_HEAD regardless of signer.
+    #[test]
+    fn stale_control_head_fails() {
+        let d = key(1);
+        let roster = roster_with(&d);
+        let mut stale = roster.clone();
+        stale.head = [0x77; 32]; // envelope will name this old head
+        let (req, body) = req_for(&d, &stale, 1);
+        assert_eq!(
+            verify_req(&req, body, &roster, 1),
+            Err(ReqError::StaleControlHead)
+        );
+    }
+
+    /// REQ-2A-7b: older-generation envelopes are rejected.
+    #[test]
+    fn stale_generation_fails() {
+        let d = key(1);
+        let roster = roster_with(&d);
+        let (req, body) = req_for(&d, &roster, 1);
+        assert_eq!(
+            verify_req(&req, body, &roster, 2),
+            Err(ReqError::StaleGeneration)
+        );
+    }
+
+    #[test]
+    fn tampered_envelope_and_body_fail() {
+        let d = key(1);
+        let roster = roster_with(&d);
+        let (mut req, body) = req_for(&d, &roster, 1);
+
+        // Body substitution.
+        assert_eq!(
+            verify_req(&req, b"other-body", &roster, 1),
+            Err(ReqError::BodyMismatch)
+        );
+
+        // Field tamper after signing.
+        req.expiry_do_ms += 1;
+        assert_eq!(verify_req(&req, body, &roster, 1), Err(ReqError::BadSignature));
+    }
+
+    /// Every closed-enum value round-trips; 16 is out of range.
+    #[test]
+    fn operation_enum_closed() {
+        for v in 0..=15u8 {
+            assert_eq!(Operation::from_u8(v).map(|o| o as u8), Some(v));
+        }
+        assert!(Operation::from_u8(16).is_none());
+        assert!(Operation::GenesisCreate.is_bootstrap());
+        assert!(Operation::DoReseed.is_bootstrap());
+        assert!(!Operation::TokenHeadCas.is_bootstrap());
+    }
+}

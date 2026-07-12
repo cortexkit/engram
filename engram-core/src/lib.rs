@@ -21,6 +21,7 @@ pub mod dedup;
 pub mod envelope;
 pub mod publish;
 pub mod restore;
+pub mod signed_req;
 pub mod staging;
 
 /// Protocol-wide constants pinned by `ENGRAM_FMT = 1`.

@@ -376,13 +376,18 @@ mod tests {
     use cortexkit_store_types::{Isolation, StorageBackend};
 
     fn store() -> (std::path::PathBuf, EngramStore) {
+        // Unique per call WITHIN the process: SystemTime alone is
+        // microsecond-grained on macOS, so two parallel test threads
+        // can collide on it (observed as a flaky lease Held).
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "engram-store-test-{}-{}",
+            "engram-store-test-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let s = EngramStore::open(&StorageDescriptor {

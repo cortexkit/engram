@@ -304,7 +304,7 @@ fn vector_control_chain() {
             ts: 1,
         },
     )];
-    let mut extend = |chain: &mut Vec<ControlRecord>, key: &ed25519_dalek::SigningKey, body| {
+    let extend = |chain: &mut Vec<ControlRecord>, key: &ed25519_dalek::SigningKey, body| {
         let parent = record_hash(chain.last().unwrap());
         let seq = chain.len() as u64;
         chain.push(sign_record(parent, seq, key, body));
