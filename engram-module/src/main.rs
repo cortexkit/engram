@@ -751,7 +751,7 @@ async fn send_hello(writer: &mpsc::Sender<Frame>, config: &ModuleConfig) -> Resu
             .filter(|value| !value.is_empty()),
     })
     .map_err(ModuleError::Json)?;
-    let frame = Frame::build(FrameType::Hello, control_flags(), 0, HELLO_CORR, body)
+    let frame = Frame::build(FrameType::Hello, control_flags(), 0, 0, HELLO_CORR, body)
         .map_err(|e| ModuleError::Message(e.to_string()))?;
     send(writer, frame).await
 }
@@ -790,6 +790,7 @@ async fn handle_frame(
                 frame.header.ver,
                 FrameType::Pong,
                 frame.header.flags,
+                0,
                 0,
                 frame.header.corr,
                 Vec::new(),
@@ -844,6 +845,7 @@ async fn handle_control_request(
         FrameType::Response,
         control_flags(),
         0,
+        0,
         frame.header.corr,
         body,
     )
@@ -866,6 +868,9 @@ async fn handle_management_request(
 ) -> Result<(), ModuleError> {
     let channel = frame.header.channel;
     let corr = frame.header.corr;
+    // The route's binding epoch must echo on every reply, or the daemon
+    // drops the frame as belonging to a stale binding of the slot.
+    let epoch = frame.header.epoch;
     let ver = frame.header.ver;
 
     let request: ManagementRequest = match serde_json::from_slice(&frame.body) {
@@ -875,6 +880,7 @@ async fn handle_management_request(
                 writer,
                 ver,
                 channel,
+                epoch,
                 corr,
                 "invalid_request",
                 &format!("management request body not decodable: {e}"),
@@ -892,6 +898,7 @@ async fn handle_management_request(
                 FrameType::Response,
                 Flags::new(false, Priority::Interactive, false),
                 channel,
+                epoch,
                 corr,
                 body,
             )
@@ -916,6 +923,7 @@ async fn handle_management_request(
                         FrameType::Response,
                         Flags::new(false, Priority::Interactive, false),
                         channel,
+                        epoch,
                         corr,
                         body,
                     )
@@ -923,7 +931,7 @@ async fn handle_management_request(
                     send(writer, response).await
                 }
                 Err((code, message)) => {
-                    send_route_error(writer, ver, channel, corr, &code, &message).await
+                    send_route_error(writer, ver, channel, epoch, corr, &code, &message).await
                 }
             }
         }
@@ -947,6 +955,7 @@ async fn handle_management_request(
                         FrameType::Response,
                         Flags::new(false, Priority::Interactive, false),
                         channel,
+                        epoch,
                         corr,
                         body,
                     )
@@ -954,7 +963,7 @@ async fn handle_management_request(
                     send(writer, response).await
                 }
                 Err((code, message)) => {
-                    send_route_error(writer, ver, channel, corr, &code, &message).await
+                    send_route_error(writer, ver, channel, epoch, corr, &code, &message).await
                 }
             }
         }
@@ -975,6 +984,7 @@ async fn handle_management_request(
                         FrameType::Response,
                         Flags::new(false, Priority::Interactive, false),
                         channel,
+                        epoch,
                         corr,
                         body,
                     )
@@ -982,7 +992,7 @@ async fn handle_management_request(
                     send(writer, response).await
                 }
                 Err((code, message)) => {
-                    send_route_error(writer, ver, channel, corr, &code, &message).await
+                    send_route_error(writer, ver, channel, epoch, corr, &code, &message).await
                 }
             }
         }
@@ -991,6 +1001,7 @@ async fn handle_management_request(
                 writer,
                 ver,
                 channel,
+                epoch,
                 corr,
                 "unknown_method",
                 &format!(
@@ -1007,6 +1018,7 @@ async fn send_route_error(
     writer: &mpsc::Sender<Frame>,
     ver: u8,
     channel: u16,
+    epoch: u32,
     corr: u64,
     code: &str,
     message: &str,
@@ -1018,6 +1030,7 @@ async fn send_route_error(
         FrameType::Error,
         Flags::new(false, Priority::Interactive, false),
         channel,
+        epoch,
         corr,
         body,
     )
@@ -1137,6 +1150,7 @@ mod tests {
             FrameType::Request,
             control_flags(),
             0,
+            0,
             42,
             serde_json::to_vec(&request).unwrap(),
         )
@@ -1169,6 +1183,7 @@ mod tests {
                 FrameType::Request,
                 Flags::new(false, Priority::Interactive, false),
                 3,
+                0,
                 corr,
                 serde_json::to_vec(&json!({ "method": method })).unwrap(),
             )

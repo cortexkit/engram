@@ -80,6 +80,7 @@ async fn start_daemon_inner(with_storage: bool) -> TestDaemon {
         daemon_id: generate_daemon_id().unwrap(),
         pid: process::id(),
         daemon_ver: "test-engram-e2e".to_owned(),
+        wire_version: Some(subc_protocol::PROTOCOL_VERSION),
     };
     write_atomic(&connection_file_path, &conn).unwrap();
 
@@ -158,6 +159,7 @@ async fn control_rpc(stream: &mut TcpStream, corr: u64, body: Value) -> subc_cor
         FrameType::Request,
         Flags::new(false, Priority::Passive, false),
         0,
+        0,
         corr,
         serde_json::to_vec(&body).unwrap(),
     )
@@ -181,7 +183,7 @@ async fn catalog_list(stream: &mut TcpStream, corr: u64) -> Vec<Value> {
     value["modules"].as_array().cloned().unwrap_or_default()
 }
 
-async fn route_open(stream: &mut TcpStream, project_root: &Path, corr: u64) -> u16 {
+async fn route_open(stream: &mut TcpStream, project_root: &Path, corr: u64) -> (u16, u32) {
     let target = RouteTarget::ManagementSurface { module_id: MODULE_ID.to_string() };
     let identity = BindIdentity {
         project_root: project_root.to_path_buf(),
@@ -201,21 +203,26 @@ async fn route_open(stream: &mut TcpStream, project_root: &Path, corr: u64) -> u
         String::from_utf8_lossy(&frame.body)
     );
     let value: Value = serde_json::from_slice(&frame.body).unwrap();
-    value["route_channel"].as_u64().unwrap() as u16
+    (
+        value["route_channel"].as_u64().unwrap() as u16,
+        value["route_epoch"].as_u64().unwrap_or(0) as u32,
+    )
 }
 
 /// Send a management request; return the terminal frame (Response OR
 /// Error — callers assert the contract).
 async fn route_request(
     stream: &mut TcpStream,
-    route_channel: u16,
+    route: (u16, u32),
     corr: u64,
     body: Value,
 ) -> subc_core::Frame {
+    let (route_channel, route_epoch) = route;
     let frame = subc_core::Frame::build(
         FrameType::Request,
         Flags::new(false, Priority::Interactive, false),
         route_channel,
+        route_epoch,
         corr,
         serde_json::to_vec(&body).unwrap(),
     )
@@ -233,15 +240,15 @@ async fn route_request(
 
 // ---- orchestration ------------------------------------------------------------
 
-async fn open_engram_route() -> (TestDaemon, ModuleProcess, TcpStream, u16) {
+async fn open_engram_route() -> (TestDaemon, ModuleProcess, TcpStream, (u16, u32)) {
     open_route_on(start_daemon().await).await
 }
 
-async fn open_engram_route_with_storage() -> (TestDaemon, ModuleProcess, TcpStream, u16) {
+async fn open_engram_route_with_storage() -> (TestDaemon, ModuleProcess, TcpStream, (u16, u32)) {
     open_route_on(start_daemon_with_storage().await).await
 }
 
-async fn open_route_on(daemon: TestDaemon) -> (TestDaemon, ModuleProcess, TcpStream, u16) {
+async fn open_route_on(daemon: TestDaemon) -> (TestDaemon, ModuleProcess, TcpStream, (u16, u32)) {
     let module = spawn_engram_module(&daemon.connection_file_path);
     wait_for_registration(&daemon.registry, MODULE_ID, SETUP_TIMEOUT).await;
 
