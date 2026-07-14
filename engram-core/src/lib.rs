@@ -29,6 +29,7 @@ pub mod jwt;
 pub mod publish;
 #[cfg(feature = "client")]
 pub mod restore;
+pub mod scheduler;
 pub mod signed_req;
 #[cfg(feature = "client")]
 pub mod staging;
