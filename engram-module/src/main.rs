@@ -1591,6 +1591,26 @@ where
     };
     let state = Arc::new(EngramState { store, keystore, capture_busy: Default::default() });
 
+    // Boot-time plaintext hygiene sweep (§7): stranded WholeDb
+    // snapshots and definite-incomplete staging dirs from a crashed
+    // capture are removed BEFORE any new work — not lazily at the next
+    // capture, which might never run.
+    if let (Some(kf), Some(ks)) = (state.keystore.as_ref(), state.enrollment()) {
+        if let Some(bmk0) = ks.bmks.first().map(|(_, b)| *b) {
+            let key_epoch = ks.bmks.last().map(|(e, _)| *e).unwrap_or(0);
+            let removed = engram_core::staging::Staging::sweep_staging_root(
+                &kf.data_dir().join("staging"),
+                &bmk0,
+                ks.account_id,
+                ks.keyset_id,
+                key_epoch,
+            );
+            for path in &removed {
+                eprintln!("engram: boot sweep removed {}", path.display());
+            }
+        }
+    }
+
     // §14 scheduler: a background cadence loop sampling OS signals and
     // driving fleet captures. It lives exactly as long as the module
     // loop (its JoinHandle aborts on exit) and shares the state's

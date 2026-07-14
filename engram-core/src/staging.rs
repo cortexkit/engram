@@ -243,6 +243,58 @@ impl Staging<'_> {
         Ok(item)
     }
 
+    /// Boot-time hygiene sweep (§7 plaintext rules; owner-export
+    /// contract obligation 2): remove every PLAINTEXT leftover under a
+    /// staging root — `snapshot/` subdirs (a crash between WholeDb
+    /// snapshot and delete-after-seal strands one) and any staging dir
+    /// whose journal is absent/incomplete (CAPTURING crashed: the §7
+    /// crash table says discard, and the discard must happen even if
+    /// no new capture ever runs). Sealed-object dirs with complete
+    /// journals are untouched (they are ciphertext, and the warm
+    /// restore cache). Returns the removed paths for the status log.
+    pub fn sweep_staging_root(
+        staging_root: &Path,
+        bmk: &[u8; 32],
+        account_id: [u8; 16],
+        keyset_id: [u8; 16],
+        key_epoch: u32,
+    ) -> Vec<PathBuf> {
+        let mut removed = Vec::new();
+        let Ok(entries) = fs::read_dir(staging_root) else {
+            return removed;
+        };
+        for dir in entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
+            // Stranded plaintext snapshot subdir: always removable.
+            let snap = dir.join("snapshot");
+            if snap.exists() && fs::remove_dir_all(&snap).is_ok() {
+                removed.push(snap);
+            }
+            // Incomplete staging: discard ONLY on definite evidence —
+            // journal files absent (CAPTURING crashed before the
+            // two-file commit) or a journal that decrypts to
+            // complete=false. A PRESENT journal that fails to decrypt
+            // is NOT deleted (e.g. sealed under an older key epoch:
+            // deleting would destroy a possibly-unpublished backup);
+            // it is left for the capture path to report loudly.
+            let definite_incomplete = !dir.join("journal.bin").exists()
+                || !dir.join("journal.id").exists()
+                || {
+                    let staging = Staging {
+                        bmk,
+                        account_id,
+                        keyset_id,
+                        key_epoch,
+                        dir: dir.clone(),
+                    };
+                    matches!(staging.resume(), Err(StageError::Incomplete))
+                };
+            if definite_incomplete && fs::remove_dir_all(&dir).is_ok() {
+                removed.push(dir);
+            }
+        }
+        removed
+    }
+
     /// STAGED journal, encrypted at rest under the INDEX role (V2).
     /// Public for multi-plan callers (fleet capture merges per-module
     /// journals and re-writes the combined one — last write is the
@@ -421,5 +473,95 @@ mod whole_db_tests {
         assert_eq!(ok, "ok");
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM rows", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 2);
+    }
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    use super::*;
+
+    fn tempdir(label: &str) -> PathBuf {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let d = std::env::temp_dir().join(format!(
+            "engram-sweep-{label}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// The boot sweep removes exactly the §7 discard classes: stranded
+    /// plaintext snapshots and definite-incomplete staging dirs —
+    /// while complete staging and undecryptable-but-present journals
+    /// survive untouched.
+    #[test]
+    fn sweep_removes_only_definite_leftovers() {
+        let root = tempdir("root");
+        let bmk = [0x42u8; 32];
+        let mk = |name: &str| {
+            let d = root.join(name);
+            fs::create_dir_all(&d).unwrap();
+            d
+        };
+
+        // (a) COMPLETE staging: real capture through the normal path.
+        let complete = mk("complete");
+        let src = tempdir("src");
+        fs::create_dir_all(src.join("t")).unwrap();
+        fs::write(src.join("t/f.txt"), b"data").unwrap();
+        let staging = Staging {
+            bmk: &bmk,
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            key_epoch: 0,
+            dir: complete.clone(),
+        };
+        let plan = crate::catalog::plan(
+            r#"{"schema_version":1,"module_id":"m","entries":[
+                {"entry_id":"m/t","class":"portable","mechanism":"filetree","path":"t"}
+            ]}"#,
+        )
+        .unwrap();
+        let mut n: u128 = 0;
+        let mut mint = move || {
+            n += 1;
+            n.to_le_bytes()
+        };
+        staging.capture_filetrees(&plan, &src, &mut mint).unwrap();
+
+        // (b) CAPTURING crash: chunks but no journal.
+        let crashed = mk("crashed");
+        fs::write(crashed.join("00112233445566778899aabbccddeeff"), b"x").unwrap();
+
+        // (c) stranded plaintext snapshot inside an otherwise complete
+        // dir (crash between snapshot and delete-after-seal).
+        let snap = complete.join("snapshot");
+        fs::create_dir_all(&snap).unwrap();
+        fs::write(snap.join("db-snapshot"), b"PLAINTEXT").unwrap();
+
+        // (d) journal present but sealed under a DIFFERENT key: kept.
+        let foreign = mk("foreign");
+        let other = Staging {
+            bmk: &[0x43u8; 32],
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            key_epoch: 0,
+            dir: foreign.clone(),
+        };
+        let mut n2: u128 = 1000;
+        let mut mint2 = move || {
+            n2 += 1;
+            n2.to_le_bytes()
+        };
+        other.capture_filetrees(&plan, &src, &mut mint2).unwrap();
+
+        let removed = Staging::sweep_staging_root(&root, &bmk, [1; 16], [2; 16], 0);
+
+        assert!(complete.join("journal.bin").exists(), "complete staging survives");
+        assert!(!snap.exists(), "plaintext snapshot swept");
+        assert!(!crashed.exists(), "journal-less staging swept");
+        assert!(foreign.join("journal.bin").exists(), "undecryptable journal KEPT");
+        assert_eq!(removed.len(), 2);
     }
 }
