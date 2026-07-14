@@ -177,6 +177,16 @@ impl KeystoreFile {
         head: [u8; 32],
         seq: u64,
     ) -> Result<(), KeystoreError> {
+        self.advance_control_root_with_roster(head, seq, Vec::new())
+    }
+
+    /// Advance the root AND refresh the roster snapshot (chain sync).
+    pub fn advance_control_root_with_roster(
+        &self,
+        head: [u8; 32],
+        seq: u64,
+        roster_devices: Vec<([u8; 32], [u8; 16])>,
+    ) -> Result<(), KeystoreError> {
         let Some(mut ks) = self.load()? else {
             return Err(KeystoreError::Malformed);
         };
@@ -185,6 +195,9 @@ impl KeystoreFile {
         }
         ks.control_head = head;
         ks.control_seq = seq;
+        if !roster_devices.is_empty() {
+            ks.roster_devices = roster_devices;
+        }
         let body = serde_json::to_vec_pretty(&ks).expect("keystore serializes");
         let tmp = self.path.with_extension("tmp");
         {

@@ -298,6 +298,61 @@ fn hex16(b: &[u8; 16]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// Sync the control chain from the cloud before any signed operation
+/// (design §2 discipline): fetch, re-verify from genesis, prove our
+/// persisted root APPEARS at its seq (a served chain that does not
+/// descend from what this device once verified is rollback evidence —
+/// hard stop, never adoption), then advance the persisted root and
+/// roster snapshot. Returns the verified current head for the ops.
+fn sync_chain(
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    kf: &keystore::KeystoreFile,
+) -> Result<[u8; 32], (String, String)> {
+    let wires = target
+        .get_chain(&ks.account_id, 0)
+        .map_err(|e| ("cloud_unreachable".to_string(), format!("{e:?}")))?;
+    if wires.is_empty() {
+        // Empty account (genesis not yet published) — the local head
+        // stands; genesis publication follows.
+        return Ok(ks.control_head);
+    }
+    let chain: Vec<engram_core::control::ControlRecord> = wires
+        .iter()
+        .map(|w| engram_core::control::record_from_bytes(w))
+        .collect::<Option<_>>()
+        .ok_or(("chain_invalid".to_string(), "undecodable control record".to_string()))?;
+    let roster = engram_core::control::verify_chain(&chain)
+        .map_err(|e| ("chain_invalid".to_string(), format!("{e:?}")))?;
+
+    // Descent proof: our persisted root must BE the record hash at our
+    // persisted seq. Anything else means the server rolled the chain
+    // back or swapped it — detection evidence, never tolerated drift
+    // (design §2.2).
+    let at_our_seq = chain
+        .get(ks.control_seq as usize)
+        .map(engram_core::control::record_hash);
+    if at_our_seq != Some(ks.control_head) {
+        return Err((
+            "chain_rollback_detected".to_string(),
+            format!(
+                "the served chain does not contain this device's verified root at seq {} — refusing all cloud operations (possible rollback/equivocation)",
+                ks.control_seq
+            ),
+        ));
+    }
+
+    if roster.head_seq > ks.control_seq {
+        kf.advance_control_root_with_roster(
+            roster.head,
+            roster.head_seq,
+            roster.devices.iter().map(|(pk, ps)| (*pk, *ps)).collect(),
+        )
+        .map_err(|e| ("keystore_failed".to_string(), format!("{e:?}")))?;
+    }
+    Ok(roster.head)
+}
+
 /// Pull (manifest_object_id, commit_hash) out of one /state head cell.
 fn head_cell(
     heads: &serde_json::Map<String, serde_json::Value>,
@@ -701,6 +756,13 @@ impl EngramState {
         let mut cloud_detail = json!(null);
         if let Some(target) = cloud_target(params) {
             let device_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+            // Chain sync FIRST (§2): verify the served chain, prove
+            // descent from our persisted root, advance it. A rollback
+            // refuses every cloud op below.
+            let synced_head = sync_chain(&target, &ks, kf)?;
+            let ks_fresh = self.enrollment().ok_or(("keystore_corrupt".to_string(), "keystore vanished mid-run".to_string()))?;
+            let ks = &ks_fresh;
+            let _ = synced_head;
             // First cloud contact uploads the recovery WRAPPER (the
             // total-loss promise depends on the cloud copy; write-once
             // idempotent) and publishes GENESIS (idempotent: an
