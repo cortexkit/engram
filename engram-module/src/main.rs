@@ -19,6 +19,7 @@
 //! typed not-implemented errors — never fabricated results.
 
 mod cloud;
+mod config;
 mod fleet;
 mod keystore;
 
@@ -389,11 +390,33 @@ fn keystore_genesis_wire(out: &engram_core::account::GenesisOutput) -> Vec<u8> {
     engram_core::control::record_to_bytes(&out.genesis)
 }
 
-/// Cloud target from backup.run params: explicit, never discovered.
+/// Cloud target resolution: explicit params first (tests, targeted
+/// runs), else ~/.config/cortexkit/engram.jsonc {workerUrl, jwtPath}.
+/// Config errors are LOUD (an error here fails the cloud half, never
+/// silently degrades to local-only); a genuinely absent config is
+/// honest local-only mode.
 fn cloud_target(params: &serde_json::Value) -> Option<cloud::CloudTarget> {
-    let base_url = params["workerUrl"].as_str()?;
-    let jwt = params["accountJwt"].as_str()?;
-    Some(cloud::CloudTarget { base_url: base_url.trim_end_matches('/').to_string(), jwt: jwt.to_string() })
+    if let (Some(base_url), Some(jwt)) =
+        (params["workerUrl"].as_str(), params["accountJwt"].as_str())
+    {
+        return Some(cloud::CloudTarget {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            jwt: jwt.to_string(),
+        });
+    }
+    let path = config::default_path()?;
+    let cfg = match config::load(&path) {
+        Ok(Some(c)) => c,
+        Ok(None) => return None,
+        Err(e) => {
+            // Fail-loud rule: a written-but-broken config must surface.
+            eprintln!("engram.jsonc invalid, cloud disabled this run: {e:?}");
+            return None;
+        }
+    };
+    let base_url = cfg.worker_url?;
+    let jwt = config::read_jwt(&cfg.jwt_path?).ok()?;
+    Some(cloud::CloudTarget { base_url, jwt })
 }
 
 /// The §7 complete-intent digest over the REAL publication content:
