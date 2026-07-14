@@ -653,6 +653,35 @@ async fn live_cloud_backup_publishes() {
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(body["result"]["published"], serde_json::json!(true), "{body}");
     assert_eq!(body["result"]["cloud"]["ok"], serde_json::json!("head_cas"), "{body}");
+
+    // THE POINT OF THE PRODUCT: delete every locally staged object
+    // (simulating a fresh machine that only holds the keystore +
+    // store), then restore FROM THE CLOUD.
+    let staging_root = daemon.temp_dir.join("data/cortexkit/engram/staging");
+    std::fs::remove_dir_all(&staging_root).expect("staged objects existed");
+    assert!(!staging_root.exists());
+
+    let restore_root = daemon.temp_dir.join("restored-from-cloud");
+    let frame = route_request(
+        &mut consumer,
+        route,
+        42,
+        serde_json::json!({ "method": "restore.run", "params": {
+            "generation": 1,
+            "targetRoot": restore_root.to_string_lossy(),
+            "workerUrl": worker_url,
+            "accountJwt": jwt,
+        }}),
+    )
+    .await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "cloud restore should succeed: {}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    let restored = std::fs::read(restore_root.join("configs_tree/live.txt")).unwrap();
+    assert_eq!(restored, b"live cloud bytes\n", "cloud round trip is byte-identical");
 }
 
 fn mint_fixture_jwt(seed: &[u8; 32], sub: &str) -> String {

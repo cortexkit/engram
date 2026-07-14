@@ -67,6 +67,27 @@ pub fn publish_blocking(
     target.publish(&device_key, &args)
 }
 
+impl CloudTarget {
+    /// GET one object's wire bytes (restore path). 404 → None so the
+    /// caller distinguishes absent from transport failure.
+    pub fn get_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, CloudError> {
+        let url = format!("{}/o/{}", self.base_url, hex(object_id));
+        let resp = self
+            .client()
+            .get(&url)
+            .bearer_auth(&self.jwt)
+            .send()
+            .map_err(|e| CloudError::Http(e.to_string()))?;
+        match resp.status().as_u16() {
+            200 => Ok(Some(
+                resp.bytes().map_err(|e| CloudError::Http(e.to_string()))?.to_vec(),
+            )),
+            404 => Ok(None),
+            s => Err(CloudError::Rejected(s, resp.text().unwrap_or_default())),
+        }
+    }
+}
+
 /// Blocking genesis publication (first cloud contact).
 pub fn publish_genesis_blocking(
     target: &CloudTarget,

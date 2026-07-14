@@ -103,14 +103,16 @@ impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
     }
 }
 
-/// Locally staged objects as a restore chunk source. Primary lookup is
-/// the generation's own staging dir; DEDUP means a manifest may
-/// reference objects first staged by an EARLIER publication, so misses
-/// fall back to the sibling staging dirs (until cloud GETs exist,
-/// staged dirs are retained — they are the only object store).
+/// Restore chunk source: locally staged objects first, cloud GETs as
+/// fallback. Primary lookup is the generation's own staging dir; DEDUP
+/// means a manifest may reference objects first staged by an EARLIER
+/// publication, so misses walk the sibling staging dirs; a configured
+/// cloud target then serves anything local staging no longer holds —
+/// which is the entire inventory on a fresh machine.
 struct StagingSource {
     staging_dir: std::path::PathBuf,
     staging_root: std::path::PathBuf,
+    cloud: Option<cloud::CloudTarget>,
     bmk: [u8; 32],
     account_id: [u8; 16],
     keyset_id: [u8; 16],
@@ -118,17 +120,21 @@ struct StagingSource {
 }
 
 impl StagingSource {
-    fn find(&self, name: &str) -> Option<Vec<u8>> {
+    fn find(&self, object_id: &[u8; 16], name: &str) -> Option<Vec<u8>> {
         if let Ok(wire) = std::fs::read(self.staging_dir.join(name)) {
             return Some(wire);
         }
-        let siblings = std::fs::read_dir(&self.staging_root).ok()?;
-        for dir in siblings.flatten() {
-            if let Ok(wire) = std::fs::read(dir.path().join(name)) {
-                return Some(wire);
+        if let Ok(siblings) = std::fs::read_dir(&self.staging_root) {
+            for dir in siblings.flatten() {
+                if let Ok(wire) = std::fs::read(dir.path().join(name)) {
+                    return Some(wire);
+                }
             }
         }
-        None
+        // Cloud fallback — the AEAD open below authenticates; a
+        // malicious/corrupt response cannot slip past it (the object
+        // key binds account/keyset/object_id/type, design §4.2).
+        self.cloud.as_ref()?.get_object(object_id).ok().flatten()
     }
 }
 
@@ -136,7 +142,7 @@ impl engram_core::restore::ChunkSource for StagingSource {
     fn fetch(&self, object_id: &[u8; 16]) -> Result<Vec<u8>, engram_core::restore::RestoreError> {
         let name: String = object_id.iter().map(|b| format!("{b:02x}")).collect();
         let wire = self
-            .find(&name)
+            .find(object_id, &name)
             .ok_or(engram_core::restore::RestoreError::ObjectCorrupt(*object_id))?;
         let ctx = engram_core::envelope::ObjectContext {
             account_id: self.account_id,
@@ -675,10 +681,11 @@ impl EngramState {
             .ok_or(("not_found".to_string(), "no such generation".to_string()))?;
         let pub_hex: String = generation.pub_id.iter().map(|b| format!("{b:02x}")).collect();
         let staging_dir = kf.data_dir().join("staging").join(&pub_hex);
-        if !staging_dir.exists() {
+        let cloud = cloud_target(params);
+        if !staging_dir.exists() && cloud.is_none() {
             return Err((
                 "objects_unavailable".to_string(),
-                "generation's staged objects are gone and cloud GETs are not wired yet".to_string(),
+                "generation's staged objects are gone locally; pass workerUrl/accountJwt to restore from the cloud".to_string(),
             ));
         }
 
@@ -687,11 +694,20 @@ impl EngramState {
 
         // Read + open + verify the manifest (decode is parse-only; the
         // verification here is the authority: signature against the
-        // device key, body against entries_hash).
+        // device key, body against entries_hash). Local staging first,
+        // cloud GET fallback — same policy as chunks.
         let manifest_name: String =
             generation.manifest_object_id.iter().map(|b| format!("{b:02x}")).collect();
-        let manifest_wire = std::fs::read(staging_dir.join(&manifest_name))
-            .map_err(|e| ("objects_unavailable".to_string(), format!("manifest: {e}")))?;
+        let manifest_wire = match std::fs::read(staging_dir.join(&manifest_name)) {
+            Ok(w) => w,
+            Err(_) => cloud
+                .as_ref()
+                .and_then(|c| c.get_object(&generation.manifest_object_id).ok().flatten())
+                .ok_or((
+                    "objects_unavailable".to_string(),
+                    "manifest neither staged locally nor retrievable from the cloud".to_string(),
+                ))?,
+        };
         let manifest_ctx = engram_core::envelope::ObjectContext {
             account_id: ks.account_id,
             keyset_id: ks.keyset_id,
@@ -730,6 +746,7 @@ impl EngramState {
         let source = StagingSource {
             staging_dir,
             staging_root: kf.data_dir().join("staging"),
+            cloud: cloud_target(params),
             bmk: bmk0,
             account_id: ks.account_id,
             keyset_id: ks.keyset_id,
