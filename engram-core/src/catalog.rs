@@ -46,6 +46,41 @@ pub enum CursorAuthority {
     Seq,
 }
 
+/// How capture coexists with the store's writer (whole-db entries).
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum WriterInteraction {
+    /// Capture runs against the live DB (safe under WAL; the backup
+    /// API never takes the writer lock). The default.
+    #[default]
+    BackupApiLive,
+    /// The owner module must be asked to pause writes first.
+    QuiesceRequired,
+    /// No interaction concern declared (non-DB mechanisms).
+    None,
+}
+
+/// Typed root a portable entry's path resolves against. Paths are
+/// NEVER absolute; the root enum is what makes entry ids durable
+/// across machines and env-configured locations.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum EntryRoot {
+    /// The module's daemon-resolved data dir (default).
+    #[default]
+    Data,
+    /// The fleet config home (the engram-owned cortexkit/config-home
+    /// entry only — modules are config consumers, not owners).
+    ConfigHome,
+}
+
+/// A module-op contract reference: `{ "op": "engram.export", "version": 1 }`.
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+pub struct OpContract {
+    pub op: String,
+    pub version: u32,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Descriptor {
     pub schema_version: u32,
@@ -59,12 +94,24 @@ pub struct EntryDecl {
     pub class: Class,
     pub mechanism: CaptureMechanism,
     /// Root-relative path of the entry's data (file or directory).
-    pub path: String,
+    /// OPTIONAL for owner-export entries (capture calls the op; no
+    /// path exists) and for device-local/rebuild entries (their path
+    /// is exclusion documentation, not a capture instruction).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Which typed root `path` resolves against.
+    #[serde(default)]
+    pub root: EntryRoot,
     #[serde(default)]
     pub cursor_authority: CursorAuthority,
-    /// Export/import op contract version, required for OwnerExport.
     #[serde(default)]
-    pub export_contract: Option<u32>,
+    pub writer_interaction: WriterInteraction,
+    /// Export/import op contract, required for OwnerExport.
+    #[serde(default)]
+    pub export_contract: Option<OpContract>,
+    /// Post-restore validation op, optional for any portable entry.
+    #[serde(default)]
+    pub validate_hook: Option<OpContract>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -92,8 +139,13 @@ pub struct CapturePlan {
 pub struct PlannedEntry {
     pub entry_id: String,
     pub mechanism: CaptureMechanism,
+    /// Empty for owner-export entries (capture calls the op).
     pub rel_path: PathBuf,
+    pub root: EntryRoot,
     pub cursor_authority: CursorAuthority,
+    pub writer_interaction: WriterInteraction,
+    pub export_contract: Option<OpContract>,
+    pub validate_hook: Option<OpContract>,
 }
 
 /// Parse and validate a descriptor into a capture plan (fail-closed).
@@ -108,16 +160,29 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
     for e in d.entries {
         match e.class {
             Class::Portable => {
-                let rel = validate_rel_path(&e.path)
-                    .ok_or_else(|| CatalogError::PathEscape(e.path.clone()))?;
                 if e.mechanism == CaptureMechanism::OwnerExport && e.export_contract.is_none() {
                     return Err(CatalogError::MissingExportContract(e.entry_id));
                 }
+                // Owner-export entries need no path (capture calls the
+                // op); every other portable mechanism does.
+                let rel = match (&e.path, e.mechanism) {
+                    (None, CaptureMechanism::OwnerExport) => PathBuf::new(),
+                    (None, _) => return Err(CatalogError::Malformed(format!(
+                        "{}: path required for this mechanism",
+                        e.entry_id
+                    ))),
+                    (Some(p), _) => validate_rel_path(p)
+                        .ok_or_else(|| CatalogError::PathEscape(p.clone()))?,
+                };
                 include.push(PlannedEntry {
                     entry_id: e.entry_id,
                     mechanism: e.mechanism,
                     rel_path: rel,
+                    root: e.root,
                     cursor_authority: e.cursor_authority,
+                    writer_interaction: e.writer_interaction,
+                    export_contract: e.export_contract,
+                    validate_hook: e.validate_hook,
                 });
             }
             c @ (Class::DeviceLocal | Class::Rebuild) => {
@@ -159,16 +224,40 @@ mod tests {
 
     #[test]
     fn portable_planned_device_local_excluded() {
+        // Owner-export without a path (capture calls the op — the
+        // thalamus lineage-store shape) + device-local/rebuild entries
+        // sharing the same underlying file.
         let json = base(
-            r#"{"entry_id":"mid","class":"portable","mechanism":"owner-export","path":"store.db","export_contract":1},
+            r#"{"entry_id":"mid","class":"portable","mechanism":"owner-export","export_contract":{"op":"engram.export","version":1},"validate_hook":{"op":"engram.validate","version":1}},
                {"entry_id":"lease","class":"device-local","mechanism":"whole-db","path":"store.db"},
                {"entry_id":"index","class":"rebuild","mechanism":"whole-db","path":"idx.db"}"#,
         );
         let p = plan(&json).unwrap();
         assert_eq!(p.include.len(), 1);
         assert_eq!(p.include[0].entry_id, "mid");
+        assert_eq!(p.include[0].rel_path, PathBuf::new());
+        assert_eq!(
+            p.include[0].export_contract,
+            Some(OpContract { op: "engram.export".into(), version: 1 })
+        );
         assert_eq!(p.excluded.len(), 2);
         assert_eq!(p.excluded["lease"], Class::DeviceLocal);
+    }
+
+    #[test]
+    fn pathless_non_export_rejected_and_typed_roots_parse() {
+        // A filetree entry without a path is malformed…
+        let json = base(r#"{"entry_id":"a","class":"portable","mechanism":"filetree"}"#);
+        assert!(matches!(plan(&json), Err(CatalogError::Malformed(_))));
+        // …while typed roots + writer_interaction round-trip.
+        let json = base(
+            r#"{"entry_id":"cfg","class":"portable","mechanism":"filetree","path":"cortexkit","root":"config-home"},
+               {"entry_id":"db","class":"portable","mechanism":"whole-db","path":"ctx.db","writer_interaction":"backup-api-live"}"#,
+        );
+        let p = plan(&json).unwrap();
+        assert_eq!(p.include[0].root, EntryRoot::ConfigHome);
+        assert_eq!(p.include[1].root, EntryRoot::Data);
+        assert_eq!(p.include[1].writer_interaction, WriterInteraction::BackupApiLive);
     }
 
     #[test]

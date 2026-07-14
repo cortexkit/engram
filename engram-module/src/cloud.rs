@@ -44,6 +44,12 @@ impl WireRefOwned {
 
 pub struct PublishArgs {
     pub account_id: [u8; 16],
+    pub keyset_id: [u8; 16],
+    pub bmk: [u8; 32],
+    pub key_epoch: u32,
+    /// §12.4 journal-chain cursor: (next_seq, prev record object id).
+    pub journal_cursor: (u64, [u8; 16]),
+    pub commit_hash: [u8; 32],
     pub control_head: [u8; 32],
     pub device_seed: [u8; 32],
     pub device_pseudonym: [u8; 16],
@@ -62,7 +68,7 @@ pub struct PublishArgs {
 pub fn publish_blocking(
     target: &CloudTarget,
     args: PublishArgs,
-) -> Result<serde_json::Value, CloudError> {
+) -> Result<(serde_json::Value, (u64, [u8; 16])), CloudError> {
     let device_key = ed25519_dalek::SigningKey::from_bytes(&args.device_seed);
     target.publish(&device_key, &args)
 }
@@ -101,6 +107,80 @@ impl CloudTarget {
             404 => Ok(None),
             s => Err(CloudError::Rejected(s, resp.text().unwrap_or_default())),
         }
+    }
+
+    /// Seal + PUT one journal record, then register it in the DO's
+    /// per-device index (design §12.4: object first, index second — an
+    /// indexed-but-missing object would poison reconstruction, while
+    /// an uploaded-but-unindexed object is a harmless orphan).
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_journal_record(
+        &self,
+        account_id: [u8; 16],
+        keyset_id: [u8; 16],
+        bmk: &[u8; 32],
+        device_key: &ed25519_dalek::SigningKey,
+        pseudonym: [u8; 16],
+        control_head: [u8; 32],
+        record: &engram_core::journal_records::JournalRecord,
+    ) -> Result<[u8; 16], CloudError> {
+        let mut object_id = [0u8; 16];
+        getrandom::getrandom(&mut object_id).expect("OS CSPRNG");
+        let ctx = engram_core::envelope::ObjectContext {
+            account_id,
+            keyset_id,
+            object_id,
+            object_type: engram_core::envelope::ObjectType::JournalIntent,
+            key_epoch: record.key_epoch,
+            encoding: engram_core::envelope::Encoding::Zstd,
+        };
+        let mut nonce = [0u8; 24];
+        getrandom::getrandom(&mut nonce).expect("OS CSPRNG");
+        let wire = engram_core::envelope::seal(
+            bmk,
+            &ctx,
+            &nonce,
+            &engram_core::journal_records::journal_record_to_bytes(record),
+        )
+        .map_err(|e| CloudError::Http(format!("seal: {e:?}")))?;
+        let url = format!("{}/o/{}", self.base_url, hex(&object_id));
+        let resp = self
+            .client()
+            .put(&url)
+            .bearer_auth(&self.jwt)
+            .body(wire)
+            .send()
+            .map_err(|e| CloudError::Http(e.to_string()))?;
+        if resp.status().as_u16() != 200 {
+            return Err(CloudError::Rejected(
+                resp.status().as_u16(),
+                resp.text().unwrap_or_default(),
+            ));
+        }
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let op_ctx = OpContext {
+            account_id,
+            control_head,
+            account_generation: 0,
+            expiry_do_ms: now_ms + 120_000,
+        };
+        let mut op_nonce = [0u8; 24];
+        getrandom::getrandom(&mut op_nonce).expect("OS CSPRNG");
+        let body = client_ops::journal_intent_append(
+            device_key,
+            &op_ctx,
+            pseudonym,
+            record.intent_seq,
+            object_id,
+            record.kind,
+            op_nonce,
+        );
+        self.post_op(&account_id, body)?;
+        Ok(object_id)
     }
 
     /// GET the account state view (heads, control head, quota).
@@ -269,17 +349,18 @@ impl CloudTarget {
         Ok(())
     }
 
-    /// Drive the §7 cloud half. Returns the DO's head-CAS response.
-    /// Every step is resumable: reserve is idempotent by (pub_id,
-    /// attempt, intent), PUTs are write-once-idempotent, object
-    /// commits are effect-idempotent, and a repeated CAS surfaces as
-    /// a nonce/precondition rejection the caller reconciles via §7's
+    /// Drive the §7 cloud half. Returns the DO's head-CAS response
+    /// plus the advanced journal cursor. Every step is resumable:
+    /// reserve is idempotent by (pub_id, attempt, intent), PUTs are
+    /// write-once-idempotent, object commits and journal registrations
+    /// are effect-idempotent, and a repeated CAS surfaces as a
+    /// nonce/precondition rejection the caller reconciles via §7's
     /// AMBIGUOUS rules.
     fn publish(
         &self,
         device_key: &ed25519_dalek::SigningKey,
         p: &PublishArgs,
-    ) -> Result<serde_json::Value, CloudError> {
+    ) -> Result<(serde_json::Value, (u64, [u8; 16])), CloudError> {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -318,7 +399,32 @@ impl CloudTarget {
             self.post_op(&p.account_id, body)?;
         }
 
-        // 3. Head CAS — finalizes the reservation atomically.
+        // 3. PUB_INTENT journal record BEFORE the CAS (§12.4:
+        // reconstruction must see the intent even if we die mid-CAS).
+        let (mut next_seq, mut prev_oid) = p.journal_cursor;
+        let intent_rec = engram_core::journal_records::sign_journal_record(
+            engram_core::journal_records::KIND_INTENT,
+            next_seq,
+            p.device_pseudonym,
+            p.pub_id,
+            p.new_head.object_id,
+            p.commit_hash,
+            p.key_epoch,
+            prev_oid,
+            device_key,
+        );
+        prev_oid = self.put_journal_record(
+            p.account_id,
+            p.keyset_id,
+            &p.bmk,
+            device_key,
+            p.device_pseudonym,
+            p.control_head,
+            &intent_rec,
+        )?;
+        next_seq += 1;
+
+        // 4. Head CAS — finalizes the reservation atomically.
         let expected = p.expected_head.as_ref().map(WireRefOwned::as_wire);
         let body = client_ops::manifest_head_cas(
             device_key,
@@ -330,7 +436,42 @@ impl CloudTarget {
             &p.new_head.as_wire(),
             nonce(),
         );
-        self.post_op(&p.account_id, body)
+        let cas_resp = self.post_op(&p.account_id, body)?;
+
+        // 5. PUB_LANDED after readback (§12.4: landing is proven by
+        // the LANDED record; the state read is the readback).
+        let state = self.get_state(&p.account_id)?;
+        let landed_confirmed = state["heads"][hex(&p.device_pseudonym)]["commitHash"]
+            .as_str()
+            .map(|h| h == hex(&p.commit_hash))
+            .unwrap_or(false);
+        if landed_confirmed {
+            let landed_rec = engram_core::journal_records::sign_journal_record(
+                engram_core::journal_records::KIND_LANDED,
+                next_seq,
+                p.device_pseudonym,
+                p.pub_id,
+                p.new_head.object_id,
+                p.commit_hash,
+                p.key_epoch,
+                prev_oid,
+                device_key,
+            );
+            prev_oid = self.put_journal_record(
+                p.account_id,
+                p.keyset_id,
+                &p.bmk,
+                device_key,
+                p.device_pseudonym,
+                p.control_head,
+                &landed_rec,
+            )?;
+            next_seq += 1;
+        }
+        // An unconfirmed readback leaves the intent without a LANDED —
+        // exactly the §12.4 AMBIGUOUS-branch shape; the next
+        // publication (or reconstruction) resolves it.
+        Ok((cas_resp, (next_seq, prev_oid)))
     }
 
     /// Publish the account's GENESIS record (first-enable, §2.5 cloud

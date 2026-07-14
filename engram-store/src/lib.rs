@@ -86,6 +86,16 @@ const MIGRATIONS: &[Migration] = &[Migration {
             updated_at INTEGER NOT NULL
         ) STRICT;
     "#,
+},
+Migration {
+    version: 2,
+    statements: r#"
+        CREATE TABLE journal_chain (
+            id INTEGER PRIMARY KEY CHECK (id = 1),  -- single-row cursor
+            next_seq INTEGER NOT NULL,
+            prev_object_id BLOB NOT NULL             -- 16 bytes
+        ) STRICT;
+    "#,
 }];
 
 #[derive(Debug, thiserror::Error)]
@@ -368,6 +378,47 @@ impl EngramStore {
             .into_iter()
             .filter_map(|v| v.try_into().ok())
             .collect())
+    }
+
+    /// This device's §12.4 journal-chain cursor: (next_seq,
+    /// prev_record_object_id). Zeros before the first record.
+    pub fn journal_cursor(&self) -> Result<(u64, [u8; 16]), EngramStoreError> {
+        let row = self.inner.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT next_seq, prev_object_id FROM journal_chain WHERE id = 1",
+                    [],
+                    |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Vec<u8>>(1)?)),
+                )
+                .ok())
+        })?;
+        Ok(row
+            .and_then(|(seq, prev)| {
+                let prev: [u8; 16] = prev.try_into().ok()?;
+                Some((seq, prev))
+            })
+            .unwrap_or((0, [0; 16])))
+    }
+
+    /// Advance the journal cursor after a record is uploaded+indexed.
+    pub fn advance_journal_cursor(
+        &self,
+        next_seq: u64,
+        prev_object_id: [u8; 16],
+    ) -> Result<(), EngramStoreError> {
+        self.inner
+            .with_conn_fenced(|conn| {
+                conn.execute(
+                    "INSERT INTO journal_chain (id, next_seq, prev_object_id)
+                     VALUES (1, ?1, ?2)
+                     ON CONFLICT(id) DO UPDATE SET
+                       next_seq = excluded.next_seq,
+                       prev_object_id = excluded.prev_object_id",
+                    params![next_seq as i64, prev_object_id],
+                )?;
+                Ok(())
+            })
+            .map_err(Into::into)
     }
 
     /// Flip a generation to published=1 after the cloud CAS lands.

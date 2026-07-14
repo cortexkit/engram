@@ -825,10 +825,18 @@ impl EngramState {
                 _ => None,
             };
             let intent = intent_digest_of(&uploads, &split.pin_ids, &commit_hash);
+            let journal_cursor = store
+                .journal_cursor()
+                .map_err(|e| ("store_failed".to_string(), format!("{e}")))?;
             let result = cloud::publish_blocking(
                 &target,
                 cloud::PublishArgs {
                     account_id: ks.account_id,
+                    keyset_id: ks.keyset_id,
+                    bmk: bmk0,
+                    key_epoch: staging.key_epoch,
+                    journal_cursor,
+                    commit_hash,
                     control_head: ks.control_head,
                     device_seed: ks.device_seed,
                     device_pseudonym: ks.device_pseudonym,
@@ -847,9 +855,15 @@ impl EngramState {
                 },
             );
             match result {
-                Ok(resp) => {
+                Ok((resp, advanced_cursor)) => {
                     store
                         .mark_generation_published(seq)
+                        .map_err(|e| ("store_failed".to_string(), format!("{e}")))?;
+                    // The journal cursor advances only after the records
+                    // are uploaded + indexed (crash-safe: a stale cursor
+                    // re-registers idempotently, never gaps).
+                    store
+                        .advance_journal_cursor(advanced_cursor.0, advanced_cursor.1)
                         .map_err(|e| ("store_failed".to_string(), format!("{e}")))?;
                     published = true;
                     cloud_detail = resp;

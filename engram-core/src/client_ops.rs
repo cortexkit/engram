@@ -171,6 +171,26 @@ pub fn manifest_head_cas(
     build(key, ctx, Operation::ManifestHeadCas, [0; 32], op, pub_id, nonce)
 }
 
+/// JOURNAL_INTENT_APPEND (§12.4): register one journal-record object
+/// in the device's gapless index chain.
+#[allow(clippy::too_many_arguments)]
+pub fn journal_intent_append(
+    key: &SigningKey,
+    ctx: &OpContext,
+    pseudonym: [u8; 16],
+    intent_seq: u64,
+    object_id: [u8; 16],
+    kind: u8,
+    nonce: [u8; 24],
+) -> Vec<u8> {
+    let mut op = Vec::with_capacity(41);
+    op.extend_from_slice(&pseudonym);
+    op.extend_from_slice(&intent_seq.to_le_bytes());
+    op.extend_from_slice(&object_id);
+    op.push(kind);
+    build(key, ctx, Operation::JournalIntentAppend, [0; 32], op, object_id, nonce)
+}
+
 /// RESTORE_PIN (§10.1): pin a root set for a restore run.
 pub fn restore_pin(
     key: &SigningKey,

@@ -23,6 +23,7 @@ pub mod control;
 #[cfg(feature = "client")]
 pub mod dedup;
 pub mod envelope;
+pub mod journal_records;
 pub mod jwt;
 #[cfg(feature = "client")]
 pub mod publish;
