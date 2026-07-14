@@ -298,6 +298,24 @@ fn hex16(b: &[u8; 16]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// Pull (manifest_object_id, commit_hash) out of one /state head cell.
+fn head_cell(
+    heads: &serde_json::Map<String, serde_json::Value>,
+    pseudonym: &str,
+) -> Option<([u8; 16], [u8; 32])> {
+    let cell = heads.get(pseudonym)?;
+    let oid = hex_to_16(cell["objectId"].as_str()?)?;
+    let hash_hex = cell["commitHash"].as_str()?;
+    if hash_hex.len() != 64 {
+        return None;
+    }
+    let mut hash = [0u8; 32];
+    for i in 0..32 {
+        hash[i] = u8::from_str_radix(&hash_hex[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some((oid, hash))
+}
+
 fn hex_to_16(s: &str) -> Option<[u8; 16]> {
     if s.len() != 32 {
         return None;
@@ -816,14 +834,64 @@ impl EngramState {
             .as_str()
             .ok_or(("invalid_request".to_string(), "targetRoot required".to_string()))?;
         let seq = params["generation"].as_u64();
-
-        let generation = store
-            .generation(seq)
-            .map_err(|e| ("store_failed".to_string(), format!("{e}")))?
-            .ok_or(("not_found".to_string(), "no such generation".to_string()))?;
-        let pub_hex: String = generation.pub_id.iter().map(|b| format!("{b:02x}")).collect();
-        let staging_dir = kf.data_dir().join("staging").join(&pub_hex);
         let cloud = cloud_target(params);
+
+        // Generation source: the local ledger, else the CLOUD HEAD
+        // CELL — recovered machines have no ledger, which is exactly
+        // why head cells carry full CommitRefs (design §6.2): cold
+        // traversal starts from the cell alone.
+        let local = store
+            .generation(seq)
+            .map_err(|e| ("store_failed".to_string(), format!("{e}")))?;
+        let (manifest_object_id, expected_commit_hash, pub_hex) = match &local {
+            Some(g) => (
+                g.manifest_object_id,
+                g.commit_hash,
+                g.pub_id.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            ),
+            None => {
+                let Some(c) = cloud.as_ref() else {
+                    return Err(("not_found".to_string(), "no such generation".to_string()));
+                };
+                if seq.is_some() {
+                    // Point-in-time by seq needs the local ledger; the
+                    // cloud head is only ever the LATEST generation.
+                    return Err((
+                        "not_found".to_string(),
+                        "no local ledger for that generation; omit 'generation' to restore the cloud head".to_string(),
+                    ));
+                }
+                let state = c
+                    .get_state(&ks.account_id)
+                    .map_err(|e| ("cloud_unreachable".to_string(), format!("{e:?}")))?;
+                let heads = state["heads"].as_object().cloned().unwrap_or_default();
+                let (oid, hash) = match params["device"].as_str() {
+                    Some(p) => head_cell(&heads, p).ok_or((
+                        "not_found".to_string(),
+                        format!("no head cell for device {p}"),
+                    ))?,
+                    None if heads.len() == 1 => {
+                        let (p, _) = heads.iter().next().unwrap();
+                        head_cell(&heads, p).ok_or((
+                            "cloud_unreachable".to_string(),
+                            "malformed head cell".to_string(),
+                        ))?
+                    }
+                    None => {
+                        let devices: Vec<&str> = heads.keys().map(String::as_str).collect();
+                        return Err((
+                            "ambiguous".to_string(),
+                            format!(
+                                "multiple device heads exist; pass 'device' as one of: {}",
+                                devices.join(", ")
+                            ),
+                        ));
+                    }
+                };
+                (oid, hash, "cloud-head".to_string())
+            }
+        };
+        let staging_dir = kf.data_dir().join("staging").join(&pub_hex);
         if !staging_dir.exists() && cloud.is_none() {
             return Err((
                 "objects_unavailable".to_string(),
@@ -839,12 +907,12 @@ impl EngramState {
         // device key, body against entries_hash). Local staging first,
         // cloud GET fallback — same policy as chunks.
         let manifest_name: String =
-            generation.manifest_object_id.iter().map(|b| format!("{b:02x}")).collect();
+            manifest_object_id.iter().map(|b| format!("{b:02x}")).collect();
         let manifest_wire = match std::fs::read(staging_dir.join(&manifest_name)) {
             Ok(w) => w,
             Err(_) => cloud
                 .as_ref()
-                .and_then(|c| c.get_object(&generation.manifest_object_id).ok().flatten())
+                .and_then(|c| c.get_object(&manifest_object_id).ok().flatten())
                 .ok_or((
                     "objects_unavailable".to_string(),
                     "manifest neither staged locally nor retrievable from the cloud".to_string(),
@@ -853,7 +921,7 @@ impl EngramState {
         let manifest_ctx = engram_core::envelope::ObjectContext {
             account_id: ks.account_id,
             keyset_id: ks.keyset_id,
-            object_id: generation.manifest_object_id,
+            object_id: manifest_object_id,
             object_type: engram_core::envelope::ObjectType::Manifest,
             key_epoch,
             encoding: engram_core::envelope::Encoding::Zstd,
@@ -863,15 +931,25 @@ impl EngramState {
         let (commit, entries) =
             engram_core::commit::decode_manifest_plaintext(&manifest_plaintext)
                 .ok_or(("object_corrupt".to_string(), "manifest failed to decode".to_string()))?;
-        let device_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
-        if !commit.verify(&device_key.verifying_key()) {
-            return Err(("object_corrupt".to_string(), "manifest signature invalid".to_string()));
+        // Signature verifies against ANY roster device (a recovered
+        // machine restores generations signed by the LOST device — the
+        // keystore's roster snapshot carries every member's pubkey).
+        let own_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+        let mut roster_keys: Vec<[u8; 32]> = vec![own_key.verifying_key().to_bytes()];
+        roster_keys.extend(ks.roster_devices.iter().map(|(pk, _)| *pk));
+        let verified = roster_keys.iter().any(|pk| {
+            ed25519_dalek::VerifyingKey::from_bytes(pk)
+                .map(|vk| commit.verify(&vk))
+                .unwrap_or(false)
+        });
+        if !verified {
+            return Err(("object_corrupt".to_string(), "manifest signature matches no roster device".to_string()));
         }
         if !commit.body_matches(&entries) {
             return Err(("object_corrupt".to_string(), "manifest body mismatch".to_string()));
         }
-        if commit.commit_hash() != generation.commit_hash {
-            return Err(("object_corrupt".to_string(), "manifest is not the recorded generation".to_string()));
+        if commit.commit_hash() != expected_commit_hash {
+            return Err(("object_corrupt".to_string(), "manifest is not the expected generation".to_string()));
         }
 
         // Optional single-entry filter.
@@ -950,9 +1028,10 @@ impl EngramState {
             })
             .collect();
 
+        let generation_label = local.as_ref().map(|g| g.device_seq).unwrap_or(0);
         if dry_run {
             return Ok(json!({
-                "generation": generation.device_seq,
+                "generation": generation_label,
                 "dryRun": true,
                 "plan": plan_json,
                 "report": report,
@@ -985,7 +1064,7 @@ impl EngramState {
         }
 
         Ok(json!({
-            "generation": generation.device_seq,
+            "generation": generation_label,
             "restored": installed,
             "plan": plan_json,
             "report": report,

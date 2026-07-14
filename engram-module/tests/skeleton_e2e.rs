@@ -723,17 +723,42 @@ async fn live_cloud_backup_publishes() {
     assert_eq!(body["result"]["enrolled"], serde_json::json!(true));
     assert_eq!(body["result"]["account"], serde_json::json!(account_hex));
 
-    // The recovered machine has NO local generations ledger (fresh
-    // store), so data recovery is the next slice: cloud head → manifest
-    // → restore without a local generation row. Assert the honest
-    // refusal today.
+    // DATA RECOVERY: no local generations ledger exists on this
+    // machine — omitting 'generation' restores the CLOUD HEAD (the
+    // lost device's last published state), signature verified against
+    // the recovered roster snapshot.
+    let recovered_data = daemon2.temp_dir.join("recovered-data");
     let frame = route_request(
         &mut consumer2,
         route2,
         52,
         serde_json::json!({ "method": "restore.run", "params": {
+            "targetRoot": recovered_data.to_string_lossy(),
+            "workerUrl": worker_url,
+            "accountJwt": jwt,
+        }}),
+    )
+    .await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "cloud-head restore on the recovered machine should succeed: {}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    let restored = std::fs::read(recovered_data.join("configs_tree/live.txt")).unwrap();
+    assert_eq!(
+        restored, b"live cloud bytes\n",
+        "the lost machine's data is back from nothing but the code"
+    );
+
+    // Point-in-time by seq still refuses honestly (no local ledger).
+    let frame = route_request(
+        &mut consumer2,
+        route2,
+        53,
+        serde_json::json!({ "method": "restore.run", "params": {
             "generation": 1,
-            "targetRoot": daemon2.temp_dir.join("recovered-data").to_string_lossy(),
+            "targetRoot": daemon2.temp_dir.join("x").to_string_lossy(),
             "workerUrl": worker_url,
             "accountJwt": jwt,
         }}),

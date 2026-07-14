@@ -103,6 +103,23 @@ impl CloudTarget {
         }
     }
 
+    /// GET the account state view (heads, control head, quota).
+    pub fn get_state(&self, account_id: &[u8; 16]) -> Result<serde_json::Value, CloudError> {
+        let url = format!("{}/account/{}/state", self.base_url, hex(account_id));
+        let resp = self
+            .client()
+            .get(&url)
+            .bearer_auth(&self.jwt)
+            .send()
+            .map_err(|e| CloudError::Http(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let text = resp.text().unwrap_or_default();
+        if status != 200 {
+            return Err(CloudError::Rejected(status, text));
+        }
+        serde_json::from_str(&text).map_err(|e| CloudError::Http(format!("bad json: {e}")))
+    }
+
     /// GET the control chain from a seq (length-prefixed wire records;
     /// the caller re-verifies every record — zero server trust).
     pub fn get_chain(&self, account_id: &[u8; 16], from_seq: u64) -> Result<Vec<Vec<u8>>, CloudError> {
