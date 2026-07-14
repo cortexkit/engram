@@ -111,28 +111,53 @@ impl Staging<'_> {
         };
 
         for entry in &plan.include {
-            if entry.mechanism != CaptureMechanism::Filetree {
-                // Only filetrees walk here. WholeDb entries are captured
-                // by capture_whole_db (snapshot + integrity gate);
+            match entry.mechanism {
+                CaptureMechanism::Filetree => {
+                    let root = source_root.join(&entry.rel_path);
+                    let mut items = Vec::new();
+                    for file in walk_files(&root)? {
+                        let rel = file
+                            .strip_prefix(&root)
+                            .expect("walk stays under root")
+                            .to_string_lossy()
+                            .into_owned();
+                        let content = fs::read(&file)?;
+                        let mut item = self.stage_bytes(&content, mint_object_id, &gear)?;
+                        item.path = rel;
+                        items.push(item);
+                    }
+                    items.sort_by(|a, b| a.path.cmp(&b.path));
+                    journal.entries.insert(entry.entry_id.clone(), items);
+                }
+                #[cfg(feature = "capture-db")]
+                CaptureMechanism::WholeDb => {
+                    // Snapshot via the backup API + integrity gate; the
+                    // plaintext snapshot is deleted before this returns.
+                    let db_path = source_root.join(&entry.rel_path);
+                    let items = self
+                        .capture_whole_db(&entry.entry_id, &db_path, mint_object_id)
+                        .map_err(|e| {
+                            StageError::Io(std::io::Error::other(format!(
+                                "{}: whole-db capture: {e:?}",
+                                entry.entry_id
+                            )))
+                        })?;
+                    journal.entries.insert(entry.entry_id.clone(), items);
+                }
+                #[cfg(not(feature = "capture-db"))]
+                CaptureMechanism::WholeDb => {
+                    return Err(StageError::Io(std::io::Error::other(format!(
+                        "{}: whole-db capture requires the capture-db feature",
+                        entry.entry_id
+                    ))));
+                }
                 // OwnerExport entries are captured by calling the owning
-                // module's engram.export op over the subc wire.
-                continue;
+                // module's engram.export op over the subc wire (module
+                // layer); LogStream capture (cursored WAL tails) ships
+                // with the session-resume feature. Neither is reachable
+                // from this walk.
+                CaptureMechanism::OwnerExport | CaptureMechanism::LogStream => continue,
             }
-            let root = source_root.join(&entry.rel_path);
-            let mut items = Vec::new();
-            for file in walk_files(&root)? {
-                let rel = file
-                    .strip_prefix(&root)
-                    .expect("walk stays under root")
-                    .to_string_lossy()
-                    .into_owned();
-                let content = fs::read(&file)?;
-                let mut item = self.stage_bytes(&content, mint_object_id, &gear)?;
-                item.path = rel;
-                items.push(item);
-            }
-            items.sort_by(|a, b| a.path.cmp(&b.path));
-            journal.entries.insert(entry.entry_id.clone(), items);
         }
 
         journal.complete = true;
@@ -285,4 +310,89 @@ fn walk_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     }
     out.sort();
     Ok(out)
+}
+
+#[cfg(all(test, feature = "capture-db"))]
+mod whole_db_tests {
+    use super::*;
+    use crate::catalog::plan;
+
+    fn tempdir(label: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "engram-wdb-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A mixed descriptor (filetree + whole_db) captures both classes
+    /// in one journal, and the DB snapshot round-trips through chunk
+    /// reassembly into a database that passes integrity and holds the
+    /// rows.
+    #[test]
+    fn mixed_plan_captures_filetree_and_db() {
+        let src = tempdir("src");
+        fs::create_dir_all(src.join("tree")).unwrap();
+        fs::write(src.join("tree/a.toml"), b"x = 1\n").unwrap();
+        let db_path = src.join("state.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE rows(id INTEGER PRIMARY KEY, v TEXT NOT NULL);
+                 INSERT INTO rows(v) VALUES ('alpha'), ('beta');",
+            )
+            .unwrap();
+        }
+
+        let descriptor = r#"{"schema_version":1,"module_id":"mixed","entries":[
+            {"entry_id":"mixed/tree","class":"portable","mechanism":"filetree","path":"tree"},
+            {"entry_id":"mixed/db","class":"portable","mechanism":"whole-db","path":"state.db"}
+        ]}"#;
+        let p = plan(descriptor).unwrap();
+
+        let bmk = [0x42u8; 32];
+        let staging = Staging {
+            bmk: &bmk,
+            account_id: [0xA1; 16],
+            keyset_id: [0xB2; 16],
+            key_epoch: 0,
+            dir: tempdir("stage"),
+        };
+        let mut n: u128 = 0;
+        let mut ids = move || {
+            n += 1;
+            n.to_le_bytes()
+        };
+        let journal = staging.capture_filetrees(&p, &src, &mut ids).unwrap();
+
+        assert_eq!(journal.entries.len(), 2);
+        assert_eq!(journal.entries["mixed/tree"].len(), 1);
+        let db_items = &journal.entries["mixed/db"];
+        assert_eq!(db_items.len(), 1);
+        assert_eq!(db_items[0].path, "db");
+
+        // No plaintext snapshot survived.
+        assert!(!staging.dir.join("snapshot").exists());
+
+        // Reassemble the DB from its sealed chunks and validate.
+        let mut reassembled = Vec::new();
+        for c in &db_items[0].chunks {
+            reassembled.extend_from_slice(&staging.read_chunk(c).unwrap());
+        }
+        let out = tempdir("out").join("restored.db");
+        fs::write(&out, &reassembled).unwrap();
+        let conn = rusqlite::Connection::open(&out).unwrap();
+        let ok: String = conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ok, "ok");
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM rows", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 2);
+    }
 }
