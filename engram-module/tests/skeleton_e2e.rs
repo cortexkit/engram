@@ -852,6 +852,108 @@ fn mint_fixture_jwt(seed: &[u8; 32], sub: &str) -> String {
     format!("{input}.{}", b64(&sig.to_bytes()))
 }
 
+/// backup.verify: full-coverage restorability check over the wire —
+/// green on an intact generation, then a corrupted staged object is
+/// NAMED in the failure report (digest/AEAD class), never silently
+/// passed.
+#[tokio::test]
+async fn verify_catches_corruption() {
+    let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
+
+    // Enroll + one generation.
+    let frame = route_request(
+        &mut consumer,
+        route,
+        60,
+        serde_json::json!({ "method": "engram.enroll", "params": {} }),
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Response);
+    let src = daemon.temp_dir.join("src");
+    std::fs::create_dir_all(src.join("tree")).unwrap();
+    // Incompressible content (xorshift stream) so the sealed chunk
+    // stays large enough to find and corrupt mid-ciphertext — a
+    // periodic pattern would compress to nearly nothing.
+    let mut data = Vec::with_capacity(50_000);
+    let mut x: u64 = 0x9E3779B97F4A7C15;
+    while data.len() < 50_000 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        data.extend_from_slice(&x.to_le_bytes());
+    }
+    std::fs::write(src.join("tree/data.bin"), &data).unwrap();
+    let descriptor_path = daemon.temp_dir.join("engram-catalog.json");
+    std::fs::write(
+        &descriptor_path,
+        r#"{"schema_version":1,"module_id":"configs","entries":[
+            {"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"}
+        ]}"#,
+    )
+    .unwrap();
+    let frame = route_request(
+        &mut consumer,
+        route,
+        61,
+        serde_json::json!({ "method": "backup.run", "params": {
+            "descriptorPath": descriptor_path.to_string_lossy(),
+            "sourceRoot": src.to_string_lossy(),
+        }}),
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Response);
+
+    // Full verify: green.
+    let frame = route_request(
+        &mut consumer,
+        route,
+        62,
+        serde_json::json!({ "method": "backup.verify", "params": { "generation": 1 } }),
+    )
+    .await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "verify: {}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["result"]["ok"], serde_json::json!(true));
+    assert!(body["result"]["chunksChecked"].as_u64().unwrap() >= 1);
+    assert!(body["result"]["scope"].as_str().unwrap().starts_with("FULL"));
+
+    // Corrupt one staged chunk on disk (flip a ciphertext byte —
+    // stock storage would serve it happily; the AEAD must not).
+    let staging_root = daemon.temp_dir.join("data/cortexkit/engram/staging");
+    let pub_dir = std::fs::read_dir(&staging_root).unwrap().next().unwrap().unwrap().path();
+    let chunk = std::fs::read_dir(&pub_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            let n = p.file_name().unwrap().to_string_lossy().into_owned();
+            n.len() == 32 && std::fs::metadata(p).unwrap().len() > 20_000
+        })
+        .expect("a staged chunk object");
+    let mut bytes = std::fs::read(&chunk).unwrap();
+    let at = bytes.len() - 10;
+    bytes[at] ^= 1;
+    std::fs::write(&chunk, &bytes).unwrap();
+
+    let frame = route_request(
+        &mut consumer,
+        route,
+        63,
+        serde_json::json!({ "method": "backup.verify", "params": { "generation": 1 } }),
+    )
+    .await;
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["result"]["ok"], serde_json::json!(false), "corruption must fail verify");
+    let failures = body["result"]["failures"].as_array().unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0]["path"], serde_json::json!("data.bin"));
+}
+
 /// Fleet discovery capture: modules drop engram-catalog.json at their
 /// data-dir roots; backup.run with NO params discovers, captures the
 /// enrolled ones, reports the rest honestly, and restore brings a

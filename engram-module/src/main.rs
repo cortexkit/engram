@@ -51,6 +51,7 @@ const BACKUP_STATUS_OP: &str = "backup.status";
 const BACKUP_RUN_OP: &str = "backup.run";
 const RESTORE_RUN_OP: &str = "restore.run";
 const ENROLL_OP: &str = "engram.enroll";
+const VERIFY_OP: &str = "backup.verify";
 const RECOVER_OP: &str = "engram.recover";
 
 /// Store-backed §9 restore journal: every state lands durably in the
@@ -527,6 +528,147 @@ fn intent_digest_of(
 }
 
 impl EngramState {
+    /// `backup.verify` — §15 restorability check: for the chosen
+    /// generation (latest by default), fetch + AEAD-open + digest-check
+    /// EVERY object the manifest references, without writing anything
+    /// to any target. `sample` limits per-entry chunk verification for
+    /// cheap scheduled runs; the report is labeled with exactly what
+    /// was and wasn't checked (§15's scope-label rule — a sampled
+    /// verify never claims full coverage).
+    fn backup_verify(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let Some(ks) = self.enrollment() else {
+            return Err(("not_enrolled".into(), "run engram.enroll first".into()));
+        };
+        let Some(store) = self.store.as_ref() else {
+            return Err(("no_storage".into(), "no managed storage".into()));
+        };
+        let Some(kf) = self.keystore.as_ref() else {
+            return Err(("no_storage".into(), "no keystore home".into()));
+        };
+        let seq = params["generation"].as_u64();
+        let sample_per_entry = params["sample"].as_u64(); // None = full
+
+        let generation = store
+            .generation(seq)
+            .map_err(|e| ("store_failed".to_string(), format!("{e}")))?
+            .ok_or(("not_found".to_string(), "no such generation".to_string()))?;
+        let pub_hex: String = generation.pub_id.iter().map(|b| format!("{b:02x}")).collect();
+        let staging_dir = kf.data_dir().join("staging").join(&pub_hex);
+        let cloud = cloud_target(params);
+
+        let bmk0 = ks.bmks.first().ok_or(("keystore_corrupt".to_string(), "no BMK".to_string()))?.1;
+        let key_epoch = ks.bmks.last().map(|(e, _)| *e).unwrap_or(0);
+        let source = StagingSource {
+            staging_dir: staging_dir.clone(),
+            staging_root: kf.data_dir().join("staging"),
+            cloud: cloud_target(params),
+            bmk: bmk0,
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            key_epoch,
+        };
+
+        // Manifest: fetch, open, verify signature + body + identity.
+        let manifest_name: String =
+            generation.manifest_object_id.iter().map(|b| format!("{b:02x}")).collect();
+        let manifest_wire = match std::fs::read(staging_dir.join(&manifest_name)) {
+            Ok(w) => w,
+            Err(_) => cloud
+                .as_ref()
+                .and_then(|c| c.get_object(&generation.manifest_object_id).ok().flatten())
+                .ok_or((
+                    "objects_unavailable".to_string(),
+                    "manifest neither staged locally nor retrievable from the cloud".to_string(),
+                ))?,
+        };
+        let manifest_ctx = engram_core::envelope::ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id: generation.manifest_object_id,
+            object_type: engram_core::envelope::ObjectType::Manifest,
+            key_epoch,
+            encoding: engram_core::envelope::Encoding::Zstd,
+        };
+        let manifest_plaintext = engram_core::envelope::open(&bmk0, &manifest_ctx, &manifest_wire)
+            .map_err(|_| ("object_corrupt".to_string(), "manifest failed to open".to_string()))?;
+        let (commit, entries) = engram_core::commit::decode_manifest_plaintext(&manifest_plaintext)
+            .ok_or(("object_corrupt".to_string(), "manifest failed to decode".to_string()))?;
+        let own_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+        let mut roster_keys: Vec<[u8; 32]> = vec![own_key.verifying_key().to_bytes()];
+        roster_keys.extend(ks.roster_devices.iter().map(|(pk, _)| *pk));
+        let sig_ok = roster_keys.iter().any(|pk| {
+            ed25519_dalek::VerifyingKey::from_bytes(pk)
+                .map(|vk| commit.verify(&vk))
+                .unwrap_or(false)
+        });
+        if !sig_ok || !commit.body_matches(&entries) || commit.commit_hash() != generation.commit_hash
+        {
+            return Err(("object_corrupt".to_string(), "manifest verification failed".to_string()));
+        }
+
+        // Chunks: fetch + open + digest-check (ChunkSource::fetch does
+        // the AEAD; digest equality proves content identity, §6.0).
+        use engram_core::restore::ChunkSource;
+        let mut checked = 0u64;
+        let mut skipped = 0u64;
+        let mut failures: Vec<serde_json::Value> = Vec::new();
+        for entry in &entries {
+            for item in &entry.items {
+                let mut per_item = 0u64;
+                for data in &item.data {
+                    let obj = match data {
+                        engram_core::commit::DataRef::Whole { obj } => obj,
+                        engram_core::commit::DataRef::Slice { slab, .. } => slab,
+                    };
+                    if let Some(limit) = sample_per_entry {
+                        if per_item >= limit {
+                            skipped += 1;
+                            continue;
+                        }
+                    }
+                    per_item += 1;
+                    match source.fetch(&obj.object_id) {
+                        Ok(plain) => {
+                            if *blake3::hash(&plain).as_bytes() != obj.digest {
+                                failures.push(json!({
+                                    "entry": entry.entry_id,
+                                    "path": item.path,
+                                    "object": obj.object_id.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                                    "problem": "digest mismatch",
+                                }));
+                            }
+                            checked += 1;
+                        }
+                        Err(_) => failures.push(json!({
+                            "entry": entry.entry_id,
+                            "path": item.path,
+                            "object": obj.object_id.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                            "problem": "unfetchable or failed AEAD",
+                        })),
+                    }
+                }
+            }
+        }
+
+        let ok = failures.is_empty();
+        Ok(json!({
+            "generation": generation.device_seq,
+            "ok": ok,
+            "manifestVerified": true,
+            "chunksChecked": checked,
+            "chunksSkipped": skipped,
+            "scope": if sample_per_entry.is_some() {
+                format!("SAMPLED: {checked} checked, {skipped} skipped — not a full-coverage claim")
+            } else {
+                format!("FULL: every referenced object verified ({checked})")
+            },
+            "failures": failures,
+        }))
+    }
+
     /// `engram.recover` — total-loss recovery (§2.6): this machine
     /// holds NOTHING but {account id + recovery code + cloud access}.
     /// Chain GET → full verification → wrapper GET → code opens it →
@@ -1779,6 +1921,37 @@ async fn handle_management_request(
                 }
             }
         }
+        VERIFY_OP => {
+            // Full-coverage verify fetches + decrypts every object —
+            // blocking pool, same as capture.
+            let result = {
+                let state = Arc::clone(state);
+                let params = request.params.clone();
+                tokio::task::spawn_blocking(move || state.backup_verify(&params))
+                    .await
+                    .map_err(|e| ModuleError::Message(e.to_string()))?
+            };
+            match result {
+                Ok(result) => {
+                    let body = serde_json::to_vec(&json!({ "result": result }))
+                        .map_err(ModuleError::Json)?;
+                    let response = Frame::build_with_version(
+                        ver,
+                        FrameType::Response,
+                        Flags::new(false, Priority::Interactive, false),
+                        channel,
+                        epoch,
+                        corr,
+                        body,
+                    )
+                    .map_err(|e| ModuleError::Message(e.to_string()))?;
+                    send(writer, response).await
+                }
+                Err((code, message)) => {
+                    send_route_error(writer, ver, channel, epoch, corr, &code, &message).await
+                }
+            }
+        }
         BACKUP_RUN_OP => {
             let result = {
                 let state = Arc::clone(state);
@@ -1851,7 +2024,7 @@ async fn handle_management_request(
                 &format!(
                     "unknown method '{other}', expected one of \
                      '{BACKUP_STATUS_OP}', '{BACKUP_RUN_OP}', '{RESTORE_RUN_OP}', \
-                     '{ENROLL_OP}', '{RECOVER_OP}'"
+                     '{ENROLL_OP}', '{RECOVER_OP}', '{VERIFY_OP}'"
                 ),
             )
             .await
@@ -1926,6 +2099,10 @@ fn manifest(module_id: &str) -> ModuleManifest {
                 ManagementOperation {
                     name: RECOVER_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: VERIFY_OP.to_string(),
+                    kind: ManagementOperationKind::Query,
                 },
             ],
             config_schema: json!({ "type": "object" }),
@@ -2082,7 +2259,7 @@ mod tests {
         let names: Vec<_> = operations.iter().map(|o| o.name.as_str()).collect();
         assert_eq!(
             names,
-            vec![BACKUP_STATUS_OP, BACKUP_RUN_OP, RESTORE_RUN_OP, ENROLL_OP, RECOVER_OP]
+            vec![BACKUP_STATUS_OP, BACKUP_RUN_OP, RESTORE_RUN_OP, ENROLL_OP, RECOVER_OP, VERIFY_OP]
         );
         assert!(matches!(operations[0].kind, ManagementOperationKind::Query));
         assert!(matches!(operations[1].kind, ManagementOperationKind::Mutate));
