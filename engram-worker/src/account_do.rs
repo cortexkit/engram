@@ -294,6 +294,9 @@ impl EngramAccountDo {
                     GatewayOk::IntentRegistered { intent_seq } => {
                         serde_json::json!({"ok":"intent_registered","intentSeq":intent_seq})
                     }
+                    GatewayOk::Reseeded { account_generation, heads } => {
+                        serde_json::json!({"ok":"reseeded","accountGeneration":account_generation,"heads":heads})
+                    }
                 };
                 Response::from_json(&payload)
             }

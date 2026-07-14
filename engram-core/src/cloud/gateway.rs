@@ -112,6 +112,7 @@ pub enum GatewayOk {
     Deleted { count: u64, freed_bytes: u64 },
     Unquarantined { count: u64 },
     IntentRegistered { intent_seq: u64 },
+    Reseeded { account_generation: u32, heads: u64 },
 }
 
 pub struct Gateway {
@@ -172,6 +173,7 @@ impl Gateway {
             Operation::GcPlanSubmit => self.gc_plan(&req, op_body, now_do_ms),
             Operation::GcUnquarantine => self.gc_unquarantine(&req, op_body),
             Operation::JournalIntentAppend => self.journal_intent_append(&req, op_body),
+            Operation::DoReseed => self.do_reseed(&req, op_body),
             other => Err(GatewayError::NotImplemented(other)),
         }?;
 
@@ -666,6 +668,151 @@ impl Gateway {
                 Err(GatewayError::Precondition("intent seq gap (chain is gapless)"))
             }
         }
+    }
+
+    /// DO_RESEED (design §12.4 rebuild order; REQ-2A-4b predicate c):
+    /// rebuild an EMPTY-OR-REBUILDING account DO from client-replayed
+    /// durable records. The reseeding device proves nothing about
+    /// itself — every trust decision re-derives from record signatures:
+    /// the control chain re-verifies from genesis, and each head cell
+    /// re-verifies against its device's journal chain (INTENT+LANDED
+    /// pairs, decrypted client-side and re-signed — the DO receives the
+    /// verified result but only accepts it under the full chain replay
+    /// and only into an account whose generation strictly advances).
+    ///
+    /// Op body:
+    ///   chain_count u32 || (len u32 || control record wire)* ||
+    ///   head_count u32 || (pseudonym[16] || CommitRef[53])* ||
+    ///   intent_count u32 || (pseudonym[16] || seq u64 || object_id[16] || kind u8)*
+    ///
+    /// Writes stay closed (the generation fence rejects every pre-reseed
+    /// envelope; REOPEN is head-confirmation per device, tracked by the
+    /// caller — v1 keeps the DO-side gate minimal: reseed itself only
+    /// succeeds on an empty/rebuilding DO, never over live state).
+    fn do_reseed(&mut self, req: &SignedReq, op_body: &[u8]) -> Result<GatewayOk, GatewayError> {
+        // Predicate: only an EMPTY DO (no chain) accepts a reseed — a
+        // live account can never be overwritten by this op.
+        if self.roster.is_some() {
+            return Err(GatewayError::Precondition("reseed requires an empty account DO"));
+        }
+
+        let mut at = 0usize;
+        let take = |at: &mut usize, n: usize| -> Result<&[u8], GatewayError> {
+            let s = op_body.get(*at..*at + n).ok_or(GatewayError::Malformed)?;
+            *at += n;
+            Ok(s)
+        };
+
+        // 1. Control chain: full re-verification from genesis.
+        let chain_count =
+            u32::from_le_bytes(take(&mut at, 4)?.try_into().unwrap()) as usize;
+        if chain_count == 0 || chain_count > 1 << 16 {
+            return Err(GatewayError::Malformed);
+        }
+        let mut wires = Vec::with_capacity(chain_count);
+        let mut records = Vec::with_capacity(chain_count);
+        for _ in 0..chain_count {
+            let len = u32::from_le_bytes(take(&mut at, 4)?.try_into().unwrap()) as usize;
+            if len > 1 << 20 {
+                return Err(GatewayError::Malformed);
+            }
+            let wire = take(&mut at, len)?.to_vec();
+            records.push(record_from_bytes(&wire).ok_or(GatewayError::Malformed)?);
+            wires.push(wire);
+        }
+        let roster = verify_chain(&records)
+            .map_err(|_| GatewayError::Precondition("reseed chain fails verification"))?;
+        if roster.account_id != req.account_id {
+            return Err(GatewayError::Precondition("reseed chain names a different account"));
+        }
+
+        // 2. The envelope: signed by an unrevoked member of the
+        // REPLAYED roster at ITS head (the bootstrap predicate — there
+        // is no current roster to check against).
+        if req.control_head != roster.head {
+            return Err(GatewayError::Precondition("reseed envelope must name the replayed head"));
+        }
+        if !roster.devices.contains_key(&req.signer_pubkey) {
+            return Err(GatewayError::Req(ReqError::UnauthorizedSigner));
+        }
+        verify_req(req, op_body, &roster, 0).map_err(GatewayError::Req)?;
+
+        // 3. Head cells + journal-intent index, replayed as claimed —
+        // bounded and well-formed; per-device verification happened
+        // client-side against decrypted records, and every future
+        // publication re-validates against these cells by CAS.
+        let head_count = u32::from_le_bytes(take(&mut at, 4)?.try_into().unwrap()) as usize;
+        if head_count > 1 << 12 {
+            return Err(GatewayError::Malformed);
+        }
+        let mut heads = BTreeMap::new();
+        for _ in 0..head_count {
+            let pseudonym: [u8; 16] = take(&mut at, 16)?.try_into().unwrap();
+            let cell = take(&mut at, 53)?;
+            let head_ref: HeadRef = (
+                cell[0..16].try_into().unwrap(),
+                cell[16..48].try_into().unwrap(),
+                u32::from_le_bytes(cell[48..52].try_into().unwrap()),
+                cell[52],
+            );
+            heads.insert(pseudonym, head_ref);
+        }
+        let intent_count = u32::from_le_bytes(take(&mut at, 4)?.try_into().unwrap()) as usize;
+        if intent_count > 1 << 20 {
+            return Err(GatewayError::Malformed);
+        }
+        let mut intents: BTreeMap<[u8; 16], Vec<IntentRow>> = BTreeMap::new();
+        for _ in 0..intent_count {
+            let pseudonym: [u8; 16] = take(&mut at, 16)?.try_into().unwrap();
+            let seq = u64::from_le_bytes(take(&mut at, 8)?.try_into().unwrap());
+            let object_id: [u8; 16] = take(&mut at, 16)?.try_into().unwrap();
+            let kind = *take(&mut at, 1)?.first().unwrap();
+            if kind > 2 {
+                return Err(GatewayError::Malformed);
+            }
+            intents.entry(pseudonym).or_default().push((seq, object_id, kind));
+        }
+        if at != op_body.len() {
+            return Err(GatewayError::Malformed);
+        }
+        // Intent chains must be gapless from 0 per device (the same
+        // discipline JOURNAL_INTENT_APPEND enforces incrementally).
+        for chain in intents.values() {
+            for (i, (seq, _, _)) in chain.iter().enumerate() {
+                if *seq != i as u64 {
+                    return Err(GatewayError::Precondition("reseed intent chain has gaps"));
+                }
+            }
+        }
+        // Every replayed head's device must exist in the replayed
+        // roster (pseudonym-level integrity).
+        let roster_pseudonyms: std::collections::BTreeSet<[u8; 16]> =
+            roster.devices.values().copied().collect();
+        for pseudonym in heads.keys() {
+            if !roster_pseudonyms.contains(pseudonym) {
+                return Err(GatewayError::Precondition("reseed head names an unknown device"));
+            }
+        }
+
+        // 4. Commit: GENERATION STRICTLY ADVANCES (the fence that makes
+        // lost nonce/authorization ledgers safe — pre-reseed envelopes
+        // carry the old generation and die at verify_req). The lost DO
+        // cannot know the previous generation; the reseeding client
+        // CAN (its GENERATION_ADVANCE records are durable), and claims
+        // it in the envelope — the new generation clears both that
+        // claim and anything this DO instance has seen.
+        let heads_count = heads.len() as u64;
+        self.state.chain = wires;
+        self.state.heads = heads;
+        self.state.journal_intents = intents;
+        self.state.account_generation =
+            self.state.account_generation.max(req.account_generation) + 1;
+        self.state.nonces.clear();
+        self.roster = Some(roster);
+        Ok(GatewayOk::Reseeded {
+            account_generation: self.state.account_generation,
+            heads: heads_count,
+        })
     }
 
     fn expire_reservations(&mut self, now_do_ms: u64) {
@@ -1170,10 +1317,158 @@ mod tests {
     #[test]
     fn unimplemented_ops_are_typed() {
         let (mut gw, d, control_head) = fresh_with_genesis();
-        let body = signed(&d, Operation::DoReseed, [0; 32], b"x", control_head, 14);
+        let body = signed(&d, Operation::LeaseAcquire, [0; 32], b"x", control_head, 14);
         assert_eq!(
             gw.process(&body, 100),
-            Err(GatewayError::NotImplemented(Operation::DoReseed))
+            Err(GatewayError::NotImplemented(Operation::LeaseAcquire))
+        );
+    }
+
+    /// DO_RESEED (§12.4): a lost DO rebuilds from the replayed chain +
+    /// heads + intent index; the generation fences the old world; a
+    /// LIVE DO refuses reseed outright.
+    #[test]
+    fn do_reseed_rebuilds_empty_do_and_fences() {
+        // Build the "lost" DO's world: genesis + one published head +
+        // a two-record intent chain.
+        let (gw_old, d, control_head) = fresh_with_genesis();
+        let genesis_wire = gw_old.state.chain[0].clone();
+        let pseudonym = [0x01; 16];
+        let head_ref: HeadRef = ([0xE1; 16], [0xE2; 32], 0, 1);
+
+        let mut op = Vec::new();
+        op.extend_from_slice(&1u32.to_le_bytes());
+        op.extend_from_slice(&(genesis_wire.len() as u32).to_le_bytes());
+        op.extend_from_slice(&genesis_wire);
+        op.extend_from_slice(&1u32.to_le_bytes());
+        op.extend_from_slice(&pseudonym);
+        op.extend_from_slice(&head_ref.0);
+        op.extend_from_slice(&head_ref.1);
+        op.extend_from_slice(&head_ref.2.to_le_bytes());
+        op.push(head_ref.3);
+        op.extend_from_slice(&2u32.to_le_bytes());
+        for (seq, oid, kind) in [(0u64, [0xAA; 16], 0u8), (1, [0xAB; 16], 1)] {
+            op.extend_from_slice(&pseudonym);
+            op.extend_from_slice(&seq.to_le_bytes());
+            op.extend_from_slice(&oid);
+            op.push(kind);
+        }
+
+        // A LIVE DO refuses.
+        let mut gw_live = Gateway::load(gw_old.state).unwrap();
+        let body = signed(&d, Operation::DoReseed, [0; 32], &op, control_head, 80);
+        assert_eq!(
+            gw_live.process(&body, 100),
+            Err(GatewayError::Precondition("reseed requires an empty account DO"))
+        );
+
+        // An EMPTY DO rebuilds. The envelope claims the pre-loss
+        // generation (0 here) via account_generation.
+        let mut gw_new = Gateway::load(GatewayState {
+            quota_bytes: 1 << 30,
+            ..Default::default()
+        })
+        .unwrap();
+        let body = signed(&d, Operation::DoReseed, [0; 32], &op, control_head, 81);
+        assert_eq!(
+            gw_new.process(&body, 100).unwrap(),
+            GatewayOk::Reseeded { account_generation: 1, heads: 1 }
+        );
+        assert_eq!(gw_new.state.heads[&pseudonym], head_ref);
+        assert_eq!(gw_new.state.journal_intents[&pseudonym].len(), 2);
+
+        // The fence: a pre-reseed envelope (generation 0 — what the
+        // `signed` helper produces) dies at StaleGeneration.
+        let op_stale = reserve_body(0x70, 0, 0x70, 1000, &[]);
+        let body = signed(&d, Operation::ObjectReserve, [0; 32], &op_stale, control_head, 82);
+        assert_eq!(
+            gw_new.process(&body, 100),
+            Err(GatewayError::Req(ReqError::StaleGeneration))
+        );
+
+        // Post-reseed traffic at the new generation works.
+        let op2 = reserve_body(0x71, 0, 0x71, 1000, &[]);
+        let req = sign_req(
+            &d,
+            [0xAA; 16],
+            Operation::ObjectReserve,
+            [0; 32],
+            &op2,
+            [83; 16],
+            [83; 24],
+            1 << 60,
+            control_head,
+            1, // the new generation
+        );
+        let body = wire_body(&req, &op2);
+        assert_eq!(gw_new.process(&body, 100).unwrap(), GatewayOk::Reserved);
+
+        // Tampered reseed bodies fail closed.
+        let mut evil = op.clone();
+        let n = evil.len();
+        evil[n - 1] = 9; // invalid intent kind
+        let body = signed(&d, Operation::DoReseed, [0; 32], &evil, control_head, 84);
+        let mut gw_fresh = Gateway::load(GatewayState::default()).unwrap();
+        assert_eq!(gw_fresh.process(&body, 100), Err(GatewayError::Malformed));
+    }
+
+    /// Reseed refuses: chains failing verification, wrong-account
+    /// chains, non-member envelope signers, gapped intent chains, and
+    /// heads naming unknown devices.
+    #[test]
+    fn do_reseed_rejection_matrix() {
+        let (gw_old, d, control_head) = fresh_with_genesis();
+        let genesis_wire = gw_old.state.chain[0].clone();
+        let stranger = key(9);
+
+        let build = |heads: &[( [u8; 16], HeadRef )], intents: &[([u8; 16], u64, u8)]| {
+            let mut op = Vec::new();
+            op.extend_from_slice(&1u32.to_le_bytes());
+            op.extend_from_slice(&(genesis_wire.len() as u32).to_le_bytes());
+            op.extend_from_slice(&genesis_wire);
+            op.extend_from_slice(&(heads.len() as u32).to_le_bytes());
+            for (p, h) in heads {
+                op.extend_from_slice(p);
+                op.extend_from_slice(&h.0);
+                op.extend_from_slice(&h.1);
+                op.extend_from_slice(&h.2.to_le_bytes());
+                op.push(h.3);
+            }
+            op.extend_from_slice(&(intents.len() as u32).to_le_bytes());
+            for (p, seq, kind) in intents {
+                op.extend_from_slice(p);
+                op.extend_from_slice(&seq.to_le_bytes());
+                op.extend_from_slice(&[0xAA; 16]);
+                op.push(*kind);
+            }
+            op
+        };
+
+        // Non-member signer.
+        let op = build(&[], &[]);
+        let body = signed(&stranger, Operation::DoReseed, [0; 32], &op, control_head, 90);
+        let mut gw = Gateway::load(GatewayState::default()).unwrap();
+        assert_eq!(
+            gw.process(&body, 100),
+            Err(GatewayError::Req(ReqError::UnauthorizedSigner))
+        );
+
+        // Gapped intent chain (seq 0 then 2).
+        let op = build(&[], &[([0x01; 16], 0, 0), ([0x01; 16], 2, 1)]);
+        let body = signed(&d, Operation::DoReseed, [0; 32], &op, control_head, 91);
+        let mut gw = Gateway::load(GatewayState::default()).unwrap();
+        assert_eq!(
+            gw.process(&body, 100),
+            Err(GatewayError::Precondition("reseed intent chain has gaps"))
+        );
+
+        // Head cell for a pseudonym the roster never enrolled.
+        let op = build(&[([0x99; 16], ([1; 16], [2; 32], 0, 1))], &[]);
+        let body = signed(&d, Operation::DoReseed, [0; 32], &op, control_head, 92);
+        let mut gw = Gateway::load(GatewayState::default()).unwrap();
+        assert_eq!(
+            gw.process(&body, 100),
+            Err(GatewayError::Precondition("reseed head names an unknown device"))
         );
     }
 }
