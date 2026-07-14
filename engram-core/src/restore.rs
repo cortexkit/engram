@@ -149,27 +149,45 @@ impl RestoreRun<'_> {
                 if item.kind == crate::commit::ItemKind::Tombstone {
                     continue; // deliberate absence — nothing materializes
                 }
-                let mut content = Vec::with_capacity(item.raw_len as usize);
+                // Stream chunk-by-chunk into the temp file with a
+                // running item hash — never hold the whole item in
+                // memory (a multi-GB whole-db restore stays flat: peak
+                // is one chunk ≤ MAX_CHUNK). The write lands in the TEMP
+                // tree, so a final digest mismatch aborts before any
+                // install touches live data.
+                use std::io::Write as _;
+                let mut fh = fs::File::create(&dest)?;
+                let mut hasher = blake3::Hasher::new();
+                let mut raw_len = 0u64;
                 for d in &item.data {
                     let DataRef::Whole { obj } = d else {
                         // Slab slices arrive with the slab slice of work.
                         continue;
                     };
-                    let piece = self.source.fetch(&obj.object_id)?;
-                    if *blake3::hash(&piece).as_bytes() != obj.digest {
-                        return Err(RestoreError::ObjectCorrupt(obj.object_id));
-                    }
-                    content.extend_from_slice(&piece);
+                    let piece = match self.source.fetch(&obj.object_id) {
+                        Ok(p) if *blake3::hash(&p).as_bytes() == obj.digest => p,
+                        Ok(_) | Err(_) => {
+                            // Corrupt/missing chunk: drop the partial temp
+                            // file so no half-written item can be installed.
+                            drop(fh);
+                            let _ = fs::remove_file(&dest);
+                            return Err(RestoreError::ObjectCorrupt(obj.object_id));
+                        }
+                    };
+                    hasher.update(&piece);
+                    raw_len += piece.len() as u64;
+                    fh.write_all(&piece)?;
                 }
-                if content.len() as u64 != item.raw_len
-                    || *blake3::hash(&content).as_bytes() != item.digest
-                {
+                if raw_len != item.raw_len || *hasher.finalize().as_bytes() != item.digest {
+                    // Drop the partial temp file — nothing was installed.
+                    drop(fh);
+                    let _ = fs::remove_file(&dest);
                     return Err(RestoreError::ValidationFailed(format!(
                         "{}: reassembled '{}' does not match its manifest digest",
                         entry.entry_id, item.path
                     )));
                 }
-                fs::write(&dest, &content)?;
+                fh.sync_all()?;
             }
             journal.record(&entry.entry_id, RestoreState::Prepared);
         }
@@ -459,6 +477,84 @@ mod tests {
         assert_eq!(j.0["configs/tree"], RestoreState::RolledBack);
         // Prior state is back, byte-exact.
         assert_eq!(fs::read(live.join("a.toml")).unwrap(), b"alpha = 1\n");
+    }
+
+    /// Streaming reassembly: a multi-chunk item restores byte-exact,
+    /// and a corrupt chunk leaves NO partial file in the temp tree
+    /// (nothing to install). The item is large enough that the old
+    /// buffer-whole path would have held it all in memory.
+    #[test]
+    fn multi_chunk_streams_and_corrupt_leaves_no_partial() {
+        let work = tempdir("stream-work");
+        let live = tempdir("stream-live").join("configs");
+
+        // Three chunks → one item; each a distinct object.
+        let c0 = vec![0xA1u8; 300_000];
+        let c1 = vec![0xB2u8; 300_000];
+        let c2 = vec![0xC3u8; 137];
+        let mut full = Vec::new();
+        full.extend_from_slice(&c0);
+        full.extend_from_slice(&c1);
+        full.extend_from_slice(&c2);
+        let item_digest = *blake3::hash(&full).as_bytes();
+        let mk = |fill: u8, b: &[u8]| ObjRef {
+            object_id: [fill; 16],
+            digest: *blake3::hash(b).as_bytes(),
+            encoding_id: 1,
+            key_epoch: 0,
+            raw_len: b.len() as u64,
+        };
+        let item = Item {
+            path: "big.bin".into(),
+            kind: ItemKind::File,
+            mode: 0o644,
+            raw_len: full.len() as u64,
+            digest: item_digest,
+            data: vec![
+                DataRef::Whole { obj: mk(1, &c0) },
+                DataRef::Whole { obj: mk(2, &c1) },
+                DataRef::Whole { obj: mk(3, &c2) },
+            ],
+            symlink_target: String::new(),
+        };
+        let good = MemSource(HashMap::from([
+            ([1; 16], c0.clone()),
+            ([2; 16], c1.clone()),
+            ([3; 16], c2.clone()),
+        ]));
+        let run = RestoreRun {
+            targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
+            work_dir: work.clone(),
+            source: &good,
+            retain_backup_dir: None,
+        };
+        let mut j = MemJournal(BTreeMap::new());
+        run.prepare(&[entry("configs/tree", vec![item.clone()])], &mut j).unwrap();
+        run.install_entry("configs/tree", &mut j, &|_| Ok(())).unwrap();
+        assert_eq!(fs::read(live.join("big.bin")).unwrap(), full);
+
+        // Corrupt the middle chunk: the item aborts, no partial file.
+        let work2 = tempdir("stream-work2");
+        let mut bad_c1 = c1.clone();
+        bad_c1[0] ^= 0xFF;
+        let bad = MemSource(HashMap::from([
+            ([1; 16], c0),
+            ([2; 16], bad_c1),
+            ([3; 16], c2),
+        ]));
+        let run = RestoreRun {
+            targets: BTreeMap::from([("configs/tree".to_string(), tempdir("s2-live"))]),
+            work_dir: work2.clone(),
+            source: &bad,
+            retain_backup_dir: None,
+        };
+        let mut j = MemJournal(BTreeMap::new());
+        let err = run.prepare(&[entry("configs/tree", vec![item])], &mut j);
+        assert!(matches!(err, Err(RestoreError::ObjectCorrupt(_))));
+        assert!(
+            !work2.join("tmp").join("configs_tree").join("big.bin").exists(),
+            "a corrupt reassembly must leave no partial file"
+        );
     }
 
     /// Crash between INSTALLED and COMMITTED: recovery rolls back.
