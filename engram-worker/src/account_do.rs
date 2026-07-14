@@ -425,6 +425,7 @@ fn gateway_error(e: &GatewayError) -> (String, u16) {
         GatewayError::Req(_) => ("request verification failed".into(), 403),
         GatewayError::NonceReplayed => ("nonce replayed".into(), 409),
         GatewayError::Expired => ("envelope expired".into(), 401),
+        GatewayError::Precondition(why @ "account is being purged") => ((*why).into(), 412),
         GatewayError::Precondition(why) => ((*why).into(), 409),
         GatewayError::NotImplemented(_) => ("operation not yet available".into(), 501),
         GatewayError::CorruptState => ("account state failed verification".into(), 500),

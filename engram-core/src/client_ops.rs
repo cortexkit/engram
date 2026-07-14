@@ -191,6 +191,20 @@ pub fn journal_intent_append(
     build(key, ctx, Operation::JournalIntentAppend, [0; 32], op, object_id, nonce)
 }
 
+/// ACCOUNT_PURGE_REQUEST (§13): flip the terminal purge flag. The op
+/// body is the fixed confirmation string the gateway demands.
+pub fn account_purge_request(key: &SigningKey, ctx: &OpContext, nonce: [u8; 24]) -> Vec<u8> {
+    build(
+        key,
+        ctx,
+        Operation::AccountPurgeRequest,
+        [0; 32],
+        b"purge-this-account-permanently".to_vec(),
+        [0; 16],
+        nonce,
+    )
+}
+
 /// RESTORE_PIN (§10.1): pin a root set for a restore run.
 pub fn restore_pin(
     key: &SigningKey,

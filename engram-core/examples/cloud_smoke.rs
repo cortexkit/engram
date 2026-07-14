@@ -194,7 +194,31 @@ fn main() {
     assert!(state.contains("\"chainLen\":1"), "state: {state}");
     println!("state read OK: {state}");
 
-    println!("\nALL SMOKE CHECKS PASSED — the cloud plane is live.");
+    // ---- 6. §13 purge: request → fence → execute → verify gone ------------
+    let body = client_ops::account_purge_request(&device, &ctx, nonce());
+    let (code, resp) = post(&format!("/account/{account_hex}/op"), &body);
+    assert_eq!(code, 200, "purge request: {}", String::from_utf8_lossy(&resp));
+    // Every other mutation is fenced now.
+    let body = client_ops::object_commit(&device, &ctx, [0xEE; 16], 64, nonce());
+    let (code, resp) = post(&format!("/account/{account_hex}/op"), &body);
+    assert_eq!(code, 412, "post-purge mutation must fence: {}", String::from_utf8_lossy(&resp));
+    // Execute the deletion job.
+    let (code, resp) = curl(&["-X", "DELETE", "-H", &auth, &format!("{base}/account/{account_hex}/purge")]);
+    assert_eq!(code, 200, "purge job: {}", String::from_utf8_lossy(&resp));
+    println!("purge OK: {}", String::from_utf8_lossy(&resp));
+    // Account state is gone (fresh empty DO) and the object with it.
+    let (code, resp) = curl(&["-H", &auth, &format!("{base}/account/{account_hex}/state")]);
+    assert_eq!(code, 200);
+    assert!(
+        String::from_utf8_lossy(&resp).contains("\"chainLen\":0"),
+        "post-purge state must be empty: {}",
+        String::from_utf8_lossy(&resp)
+    );
+    let (code, _) = curl(&["-H", &auth, &format!("{base}/o/{oid_hex}")]);
+    assert_eq!(code, 404, "purged object must be gone");
+    println!("post-purge verification OK (state empty, objects gone)");
+
+    println!("\nALL SMOKE CHECKS PASSED — the cloud plane is live (incl. purge).");
 }
 
 fn now_ms() -> u64 {
