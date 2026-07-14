@@ -347,6 +347,19 @@ impl EngramStore {
         }))
     }
 
+    /// Flip a generation to published=1 after the cloud CAS lands.
+    pub fn mark_generation_published(&self, device_seq: u64) -> Result<(), EngramStoreError> {
+        self.inner
+            .with_conn_fenced(|conn| {
+                conn.execute(
+                    "UPDATE generations SET published = 1 WHERE device_seq = ?1",
+                    params![device_seq as i64],
+                )?;
+                Ok(())
+            })
+            .map_err(Into::into)
+    }
+
     // ---- dedup map (§5.3) ----------------------------------------------
 
     pub fn put_dedup_map(

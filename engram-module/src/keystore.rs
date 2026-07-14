@@ -33,6 +33,10 @@ pub struct Keystore {
     /// Last-seen control-chain head + seq (the §2 persisted root).
     pub control_head: [u8; 32],
     pub control_seq: u64,
+    /// The GENESIS record's wire bytes — kept until the cloud half
+    /// publishes it (engram.cloud-init), then retained as provenance.
+    #[serde(default)]
+    pub genesis_wire: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -96,6 +100,7 @@ impl KeystoreFile {
             wrapper_locator: out.wrapper_locator,
             control_head,
             control_seq: 0,
+            genesis_wire: crate::keystore_genesis_wire(out),
         };
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;

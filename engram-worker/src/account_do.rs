@@ -36,6 +36,15 @@ impl DurableObject for EngramAccountDo {
                 self.handle_op(&body).await
             }
             (Method::Get, p) if p.ends_with("/state") => self.read_view().await,
+            (Method::Get, p) if p.contains("/chain") => {
+                let from_seq = req
+                    .url()?
+                    .query_pairs()
+                    .find(|(k, _)| k == "from")
+                    .and_then(|(_, v)| v.parse().ok())
+                    .unwrap_or(0);
+                self.read_chain(from_seq).await
+            }
             _ => Response::error("not found", 404),
         }
     }
@@ -240,19 +249,59 @@ impl EngramAccountDo {
         }
     }
 
-    /// Read view: device heads + chain head (JWT-gated at the edge).
+    /// Read view: device heads (full CommitRef fields — a cold client
+    /// starts traversal from here, gate-3 finding 7), the control
+    /// chain's current head/seq (clients verify records themselves;
+    /// this is the sync anchor), and quota. JWT-gated at the edge.
     async fn read_view(&self) -> Result<Response> {
         let gs = self.load_state().await?;
-        let heads: std::collections::BTreeMap<String, String> = gs
+        let heads: std::collections::BTreeMap<String, serde_json::Value> = gs
             .heads
             .iter()
-            .map(|(p, (o, h, _, _))| (hex(p), format!("{}:{}", hex(o), hex(h))))
+            .map(|(p, (o, h, epoch, enc))| {
+                (
+                    hex(p),
+                    serde_json::json!({
+                        "objectId": hex(o),
+                        "commitHash": hex(h),
+                        "keyEpoch": epoch,
+                        "encodingId": enc,
+                    }),
+                )
+            })
             .collect();
+        // Chain entries are stored as raw wire records; decode the
+        // tail for the head hash + seq (decode cannot fail here — the
+        // gateway verified the chain on this same load).
+        let control = gs.chain.last().and_then(|wire| {
+            let r = engram_core::control::record_from_bytes(wire)?;
+            Some(serde_json::json!({
+                "head": hex(&engram_core::control::record_hash(&r)),
+                "seq": r.seq,
+            }))
+        });
         Response::from_json(&serde_json::json!({
             "chainLen": gs.chain.len(),
+            "control": control,
             "heads": heads,
             "generation": gs.account_generation,
+            "quotaBytes": gs.quota_bytes,
+            "usedBytes": gs.used_bytes,
         }))
+    }
+
+    /// Serve the raw control chain from `seq` onward (wire records,
+    /// length-prefixed). Plaintext by design (6.6): clients re-verify
+    /// every record; the server cannot forge what it cannot sign. The
+    /// chain is seq-ordered by construction, so `from_seq` is a skip.
+    async fn read_chain(&self, from_seq: u64) -> Result<Response> {
+        let gs = self.load_state().await?;
+        let mut out = Vec::new();
+        for wire in gs.chain.iter().skip(from_seq as usize) {
+            out.extend_from_slice(&(wire.len() as u32).to_le_bytes());
+            out.extend_from_slice(wire);
+        }
+        Response::from_bytes(out)
     }
 }
 

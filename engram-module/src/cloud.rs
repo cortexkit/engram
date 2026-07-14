@@ -1,0 +1,229 @@
+//! The module's cloud client: drives a STAGED publication through the
+//! deployed Worker — reserve → upload staged objects → object commits
+//! → manifest head CAS (which finalizes the reservation server-side,
+//! design §7 PUBLISHING).
+//!
+//! Configuration is explicit (no ambient discovery): `backup.run`
+//! params or module config supply {workerUrl, accountJwt}. The JWT is
+//! transport identity only; every mutation is a §2A signed request
+//! built by engram-core's client_ops — the same bytes the gateway
+//! tests prove.
+//!
+//! Blocking HTTP (ureq-style hand-rolled over std TcpStream would cost
+//! TLS; reqwest::blocking matches the fleet convention) — callers are
+//! already on the blocking pool.
+
+use engram_core::client_ops::{self, OpContext, WireRef};
+
+pub struct CloudTarget {
+    pub base_url: String,
+    pub jwt: String,
+}
+
+/// An owned WireRef (client_ops::WireRef borrows nothing but keeping
+/// the module's call sites free of lifetime plumbing is worth the
+/// eight-byte copy).
+#[derive(Clone)]
+pub struct WireRefOwned {
+    pub object_id: [u8; 16],
+    pub commit_hash: [u8; 32],
+    pub key_epoch: u32,
+    pub encoding_id: u8,
+}
+
+impl WireRefOwned {
+    fn as_wire(&self) -> WireRef {
+        WireRef {
+            object_id: self.object_id,
+            commit_hash: self.commit_hash,
+            key_epoch: self.key_epoch,
+            encoding_id: self.encoding_id,
+        }
+    }
+}
+
+pub struct PublishArgs {
+    pub account_id: [u8; 16],
+    pub control_head: [u8; 32],
+    pub device_seed: [u8; 32],
+    pub device_pseudonym: [u8; 16],
+    pub pub_id: [u8; 16],
+    pub attempt: u32,
+    pub intent_digest: [u8; 32],
+    /// (object_id, wire bytes) for every upload-set object, manifest
+    /// INCLUDED (the caller orders; the manifest must be present).
+    pub uploads: Vec<([u8; 16], Vec<u8>)>,
+    pub pins: Vec<[u8; 16]>,
+    pub expected_head: Option<WireRefOwned>,
+    pub new_head: WireRefOwned,
+}
+
+/// Blocking publish entry point for the module's blocking-pool arms.
+pub fn publish_blocking(
+    target: &CloudTarget,
+    args: PublishArgs,
+) -> Result<serde_json::Value, CloudError> {
+    let device_key = ed25519_dalek::SigningKey::from_bytes(&args.device_seed);
+    target.publish(&device_key, &args)
+}
+
+/// Blocking genesis publication (first cloud contact).
+pub fn publish_genesis_blocking(
+    target: &CloudTarget,
+    account_id: [u8; 16],
+    device_seed: [u8; 32],
+    genesis_wire: Vec<u8>,
+) -> Result<serde_json::Value, CloudError> {
+    let device_key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
+    target.publish_genesis(account_id, &device_key, genesis_wire)
+}
+
+#[derive(Debug)]
+pub enum CloudError {
+    // Payloads surface through Debug formatting in the module's typed
+    // route errors; nothing reads them programmatically except the 409
+    // genesis-race check on Rejected.0.
+    #[allow(dead_code)]
+    Http(String),
+    /// Typed server rejection: (status, body).
+    Rejected(u16, #[allow(dead_code)] String),
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+impl CloudTarget {
+    fn client(&self) -> reqwest::blocking::Client {
+        reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .expect("client builds")
+    }
+
+    fn post_op(
+        &self,
+        account_id: &[u8; 16],
+        body: Vec<u8>,
+    ) -> Result<serde_json::Value, CloudError> {
+        let url = format!("{}/account/{}/op", self.base_url, hex(account_id));
+        let resp = self
+            .client()
+            .post(&url)
+            .bearer_auth(&self.jwt)
+            .body(body)
+            .send()
+            .map_err(|e| CloudError::Http(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let text = resp.text().unwrap_or_default();
+        if status != 200 {
+            return Err(CloudError::Rejected(status, text));
+        }
+        serde_json::from_str(&text).map_err(|e| CloudError::Http(format!("bad json: {e}")))
+    }
+
+    fn put_object(&self, object_id: &[u8; 16], wire: &[u8]) -> Result<(), CloudError> {
+        let url = format!("{}/o/{}", self.base_url, hex(object_id));
+        let resp = self
+            .client()
+            .put(&url)
+            .bearer_auth(&self.jwt)
+            .body(wire.to_vec())
+            .send()
+            .map_err(|e| CloudError::Http(e.to_string()))?;
+        let status = resp.status().as_u16();
+        if status != 200 {
+            return Err(CloudError::Rejected(status, resp.text().unwrap_or_default()));
+        }
+        Ok(())
+    }
+
+    /// Drive the §7 cloud half. Returns the DO's head-CAS response.
+    /// Every step is resumable: reserve is idempotent by (pub_id,
+    /// attempt, intent), PUTs are write-once-idempotent, object
+    /// commits are effect-idempotent, and a repeated CAS surfaces as
+    /// a nonce/precondition rejection the caller reconciles via §7's
+    /// AMBIGUOUS rules.
+    fn publish(
+        &self,
+        device_key: &ed25519_dalek::SigningKey,
+        p: &PublishArgs,
+    ) -> Result<serde_json::Value, CloudError> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let ctx = OpContext {
+            account_id: p.account_id,
+            control_head: p.control_head,
+            account_generation: 0,
+            expiry_do_ms: now_ms + 120_000,
+        };
+        let nonce = || {
+            let mut v = [0u8; 24];
+            getrandom::getrandom(&mut v).expect("OS CSPRNG");
+            v
+        };
+
+        // 1. RESERVE (admission = the only quota check).
+        let total: u64 = p.uploads.iter().map(|(_, w)| w.len() as u64).sum();
+        let body = client_ops::object_reserve(
+            device_key,
+            &ctx,
+            p.pub_id,
+            p.attempt,
+            p.intent_digest,
+            total,
+            &p.pins,
+            nonce(),
+        );
+        self.post_op(&p.account_id, body)?;
+
+        // 2. Upload + register every upload-set object.
+        for (object_id, wire) in &p.uploads {
+            self.put_object(object_id, wire)?;
+            let body =
+                client_ops::object_commit(device_key, &ctx, *object_id, wire.len() as u64, nonce());
+            self.post_op(&p.account_id, body)?;
+        }
+
+        // 3. Head CAS — finalizes the reservation atomically.
+        let expected = p.expected_head.as_ref().map(WireRefOwned::as_wire);
+        let body = client_ops::manifest_head_cas(
+            device_key,
+            &ctx,
+            p.device_pseudonym,
+            p.pub_id,
+            p.attempt,
+            expected.as_ref(),
+            &p.new_head.as_wire(),
+            nonce(),
+        );
+        self.post_op(&p.account_id, body)
+    }
+
+    /// Publish the account's GENESIS record (first-enable, §2.5 cloud
+    /// half). Idempotent server-side per REQ-2A-8's spirit: an empty
+    /// account accepts exactly one.
+    pub fn publish_genesis(
+        &self,
+        account_id: [u8; 16],
+        device_key: &ed25519_dalek::SigningKey,
+        genesis_wire: Vec<u8>,
+    ) -> Result<serde_json::Value, CloudError> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let ctx = OpContext {
+            account_id,
+            control_head: [0; 32],
+            account_generation: 0,
+            expiry_do_ms: now_ms + 120_000,
+        };
+        let mut v = [0u8; 24];
+        getrandom::getrandom(&mut v).expect("OS CSPRNG");
+        let body = client_ops::genesis_create(device_key, &ctx, genesis_wire, v);
+        self.post_op(&account_id, body)
+    }
+}

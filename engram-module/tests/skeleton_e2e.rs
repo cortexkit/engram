@@ -521,3 +521,100 @@ async fn enroll_and_backup_over_the_wire() {
     let restored = std::fs::read(restore_root2.join("configs_tree/b.bin")).unwrap();
     assert_eq!(restored, vec![7u8; 100_000]);
 }
+
+/// LIVE cloud publication: the full backup.run with a real deployed
+/// Worker — enroll, publish genesis, capture + publish to the cloud,
+/// verify the account state advanced. `#[ignore]` because it needs a
+/// deployed engram-worker + the dev JWT fixture; run explicitly:
+///   ENGRAM_WORKER_URL=https://... ENGRAM_JWT_SEED=path \
+///   cargo test -p engram-module --test skeleton_e2e -- --ignored
+#[tokio::test]
+#[ignore]
+async fn live_cloud_backup_publishes() {
+    let Ok(worker_url) = std::env::var("ENGRAM_WORKER_URL") else {
+        panic!("set ENGRAM_WORKER_URL");
+    };
+    let seed_path = std::env::var("ENGRAM_JWT_SEED").expect("set ENGRAM_JWT_SEED");
+
+    let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
+
+    // Enroll (local ceremony).
+    let frame = route_request(
+        &mut consumer,
+        route,
+        40,
+        serde_json::json!({ "method": "engram.enroll", "params": {} }),
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Response);
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    let account_hex = body["result"]["account"].as_str().unwrap().to_string();
+
+    // Mint a JWT for this account with the dev fixture key.
+    let seed: [u8; 32] = std::fs::read(&seed_path).unwrap().try_into().unwrap();
+    let jwt = mint_fixture_jwt(&seed, &account_hex);
+
+    let src = daemon.temp_dir.join("src");
+    std::fs::create_dir_all(src.join("tree")).unwrap();
+    std::fs::write(src.join("tree/live.txt"), b"live cloud bytes\n").unwrap();
+    let descriptor_path = daemon.temp_dir.join("engram-catalog.json");
+    std::fs::write(
+        &descriptor_path,
+        r#"{"schema_version":1,"module_id":"configs","entries":[
+            {"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"}
+        ]}"#,
+    )
+    .unwrap();
+
+    let frame = route_request(
+        &mut consumer,
+        route,
+        41,
+        serde_json::json!({ "method": "backup.run", "params": {
+            "descriptorPath": descriptor_path.to_string_lossy(),
+            "sourceRoot": src.to_string_lossy(),
+            "workerUrl": worker_url,
+            "accountJwt": jwt,
+        }}),
+    )
+    .await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "live cloud backup should publish: {}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["result"]["published"], serde_json::json!(true), "{body}");
+    assert_eq!(body["result"]["cloud"]["ok"], serde_json::json!("head_cas"), "{body}");
+}
+
+fn mint_fixture_jwt(seed: &[u8; 32], sub: &str) -> String {
+    use ed25519_dalek::Signer;
+    let key = ed25519_dalek::SigningKey::from_bytes(seed);
+    let b64 = |data: &[u8]| -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let mut buf = [0u8; 3];
+            buf[..chunk.len()].copy_from_slice(chunk);
+            let n = u32::from_be_bytes([0, buf[0], buf[1], buf[2]]);
+            for i in 0..(chunk.len() * 8).div_ceil(6) {
+                out.push(T[((n >> (18 - 6 * i)) & 0x3F) as usize] as char);
+            }
+        }
+        out
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let header = r#"{"alg":"EdDSA","kid":"engram-test-1"}"#;
+    let payload = format!(
+        "{{\"iss\":\"https://account.cortexkit.io\",\"aud\":\"cortexkit\",\"sub\":\"{sub}\",\"exp\":{}}}",
+        now + 3600
+    );
+    let input = format!("{}.{}", b64(header.as_bytes()), b64(payload.as_bytes()));
+    let sig = key.sign(input.as_bytes());
+    format!("{input}.{}", b64(&sig.to_bytes()))
+}

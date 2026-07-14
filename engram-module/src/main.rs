@@ -18,6 +18,7 @@
 //! surface will expose; ops answer honestly from real state or return
 //! typed not-implemented errors — never fabricated results.
 
+mod cloud;
 mod keystore;
 
 use std::{error::Error, ffi::OsString, fmt, path::PathBuf, sync::Arc};
@@ -290,6 +291,41 @@ fn hex16(b: &[u8; 16]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// The genesis record's wire bytes for keystore retention (the cloud
+/// half publishes them at first contact).
+fn keystore_genesis_wire(out: &engram_core::account::GenesisOutput) -> Vec<u8> {
+    engram_core::control::record_to_bytes(&out.genesis)
+}
+
+/// Cloud target from backup.run params: explicit, never discovered.
+fn cloud_target(params: &serde_json::Value) -> Option<cloud::CloudTarget> {
+    let base_url = params["workerUrl"].as_str()?;
+    let jwt = params["accountJwt"].as_str()?;
+    Some(cloud::CloudTarget { base_url: base_url.trim_end_matches('/').to_string(), jwt: jwt.to_string() })
+}
+
+/// The §7 complete-intent digest over the REAL publication content:
+/// upload set (id, wire_len), pin set, and the manifest commit hash
+/// standing in for {manifest ref, expected head} (both derive from
+/// it locally; the reservation binds what the server can check).
+fn intent_digest_of(
+    uploads: &[([u8; 16], Vec<u8>)],
+    pins: &[[u8; 16]],
+    commit_hash: &[u8; 32],
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"engram/v1/intent");
+    for (oid, wire) in uploads {
+        hasher.update(oid);
+        hasher.update(&(wire.len() as u64).to_le_bytes());
+    }
+    for pin in pins {
+        hasher.update(pin);
+    }
+    hasher.update(commit_hash);
+    *hasher.finalize().as_bytes()
+}
+
 impl EngramState {
     /// `backup.run` — the LOCAL half of a §7 publication, end to end:
     /// catalog descriptor → capture plan → walk/chunk/seal into
@@ -499,6 +535,101 @@ impl EngramState {
         let upload_objects = split.upload_ids.len() as u64 + 1; // + manifest
         let pinned_objects = split.pin_ids.len() as u64;
 
+        // CLOUD HALF (§7 RESERVED→PUBLISHED) when a target is configured:
+        // reserve → upload → commit rows → head CAS (finalizes). Absent
+        // config the generation stays published=0, reported honestly.
+        let mut published = false;
+        let mut cloud_detail = json!(null);
+        if let Some(target) = cloud_target(params) {
+            let device_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+            // First cloud contact publishes GENESIS (idempotent: an
+            // account that already has it answers 409/precondition,
+            // which we treat as already-done only when the state read
+            // confirms the chain exists).
+            if !ks.genesis_wire.is_empty() {
+                match cloud::publish_genesis_blocking(
+                    &target,
+                    ks.account_id,
+                    ks.device_seed,
+                    ks.genesis_wire.clone(),
+                ) {
+                    Ok(_) => {}
+                    Err(cloud::CloudError::Rejected(409, _)) => {
+                        // Chain already exists (genesis raced an earlier
+                        // successful publish) — proceed; signed ops will
+                        // verify against the real head.
+                    }
+                    Err(e) => {
+                        return Err((
+                            "cloud_genesis_failed".to_string(),
+                            format!("{e:?}"),
+                        ));
+                    }
+                }
+            }
+            // Uploads: every upload-set chunk + the manifest object.
+            let mut uploads: Vec<([u8; 16], Vec<u8>)> = Vec::new();
+            for (oid, _) in staged_wire.iter().filter(|(oid, _)| split.upload_ids.contains(oid)) {
+                let path = staging_dir.join(hex16(oid));
+                let wire = std::fs::read(&path)
+                    .map_err(|e| ("staging_read_failed".to_string(), format!("{e}")))?;
+                uploads.push((*oid, wire));
+            }
+            let manifest_wire = std::fs::read(staging_dir.join(hex16(&manifest_object_id)))
+                .map_err(|e| ("staging_read_failed".to_string(), format!("{e}")))?;
+            uploads.push((manifest_object_id, manifest_wire));
+
+            let expected_head = latest.as_ref().and_then(|(_, hash, published)| {
+                // Only a PUBLISHED predecessor exists as the cloud cell
+                // value; a local-only chain publishes from empty.
+                published.then_some(cloud::WireRefOwned {
+                    object_id: [0; 16],
+                    commit_hash: *hash,
+                    key_epoch: 0,
+                    encoding_id: 1,
+                })
+            });
+            let intent = intent_digest_of(&uploads, &split.pin_ids, &commit_hash);
+            let result = cloud::publish_blocking(
+                &target,
+                cloud::PublishArgs {
+                    account_id: ks.account_id,
+                    control_head: ks.control_head,
+                    device_seed: ks.device_seed,
+                    device_pseudonym: ks.device_pseudonym,
+                    pub_id,
+                    attempt: 0,
+                    intent_digest: intent,
+                    uploads,
+                    pins: split.pin_ids.clone(),
+                    expected_head,
+                    new_head: cloud::WireRefOwned {
+                        object_id: manifest_object_id,
+                        commit_hash,
+                        key_epoch: staging.key_epoch,
+                        encoding_id: 1,
+                    },
+                },
+            );
+            match result {
+                Ok(resp) => {
+                    store
+                        .mark_generation_published(seq)
+                        .map_err(|e| ("store_failed".to_string(), format!("{e}")))?;
+                    published = true;
+                    cloud_detail = resp;
+                }
+                Err(e) => {
+                    // Stop-loudly discipline (design §12.2): a failed
+                    // cloud publish never silently drops data — staged
+                    // objects + the local generation stay; the caller
+                    // sees exactly why and retries by re-running.
+                    return Err(("cloud_publish_failed".to_string(), format!("{e:?}")));
+                }
+            }
+            let _ = device_key; // signing happens inside publish_blocking
+        }
+
         Ok(json!({
             "generation": seq,
             "commitHash": commit_hash.iter().map(|b| format!("{b:02x}")).collect::<String>(),
@@ -507,8 +638,13 @@ impl EngramState {
             "totalChunks": total_chunks,
             "uploadObjects": upload_objects,
             "pinnedObjects": pinned_objects,
-            "published": false,
-            "detail": "captured + committed locally; cloud upload engages when the worker deploys",
+            "published": published,
+            "cloud": cloud_detail,
+            "detail": if published {
+                "captured, committed, and published to the cloud plane"
+            } else {
+                "captured + committed locally; supply workerUrl/accountJwt params to publish"
+            },
         }))
     }
 

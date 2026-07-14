@@ -58,6 +58,9 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         (Method::Get, ["account", account_id, "state"]) => {
             forward_to_account_do(req, &env, account_id, "state").await
         }
+        (Method::Get, ["account", account_id, "chain"]) => {
+            forward_to_account_do(req, &env, account_id, "chain").await
+        }
 
         _ => Response::error("not found", 404),
     }
