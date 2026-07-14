@@ -14,7 +14,12 @@ const EXPECTED_ISS: &str = "https://account.cortexkit.io";
 const EXPECTED_AUD: &str = "cortexkit";
 
 async fn load_jwks(env: &Env) -> std::result::Result<Vec<JwksKey>, String> {
-    // Inline JWKS (fixture/dev posture) takes precedence.
+    // Inline JWKS (fixture/dev posture) takes precedence. Checked in
+    // both binding classes: `wrangler secret put` lands in secrets,
+    // a wrangler.toml [vars] entry lands in vars.
+    if let Ok(inline) = env.secret("ACCOUNT_JWKS") {
+        return parse_jwks(&inline.to_string()).map_err(|e| format!("inline JWKS: {e:?}"));
+    }
     if let Ok(inline) = env.var("ACCOUNT_JWKS") {
         return parse_jwks(&inline.to_string()).map_err(|e| format!("inline JWKS: {e:?}"));
     }
