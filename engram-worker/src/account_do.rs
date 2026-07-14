@@ -66,6 +66,13 @@ const KEY_RESERVATIONS: &str = "reservations";
 type StoredReservations = std::collections::BTreeMap<String, (Vec<u8>, u64, Vec<String>, u8, u64)>;
 const KEY_OBJECTS: &str = "objects";
 const KEY_QUOTA: &str = "quota";
+const KEY_PINS: &str = "restore_pins";
+const KEY_INTENTS: &str = "journal_intents";
+
+/// Storage rows: pin generation → (hex root ids, expires_do_ms) and
+/// hex pseudonym → [(seq, hex object id, kind)].
+type StoredPins = std::collections::BTreeMap<String, (Vec<String>, u64)>;
+type StoredIntents = std::collections::BTreeMap<String, Vec<(u64, String, u8)>>;
 
 impl EngramAccountDo {
     async fn load_state(&self) -> Result<GatewayState> {
@@ -151,6 +158,29 @@ impl EngramAccountDo {
                 gs.heads.insert(p, (o, h, epoch, enc));
             }
         }
+        let pins: StoredPins = storage.get(KEY_PINS).await.ok().flatten().unwrap_or_default();
+        for (gen_s, (roots_hex, exp)) in pins {
+            let (Ok(generation), roots) = (
+                gen_s.parse::<u64>(),
+                roots_hex.iter().filter_map(|h| hex_to_array::<16>(h)).collect::<Vec<_>>(),
+            ) else {
+                continue;
+            };
+            gs.pin_generation = gs.pin_generation.max(generation);
+            gs.restore_pins.insert(generation, (roots, exp));
+        }
+        let intents: StoredIntents =
+            storage.get(KEY_INTENTS).await.ok().flatten().unwrap_or_default();
+        for (hex_pseudonym, rows) in intents {
+            let Some(p) = hex_to_array::<16>(&hex_pseudonym) else { continue };
+            let chain: Vec<(u64, [u8; 16], u8)> = rows
+                .into_iter()
+                .filter_map(|(seq, oid_hex, kind)| {
+                    hex_to_array::<16>(&oid_hex).map(|oid| (seq, oid, kind))
+                })
+                .collect();
+            gs.journal_intents.insert(p, chain);
+        }
         Ok(gs)
     }
 
@@ -197,6 +227,25 @@ impl EngramAccountDo {
                 .collect();
         storage.put(KEY_RESERVATIONS, reservations).await?;
         storage.put(KEY_QUOTA, (gs.quota_bytes, gs.used_bytes)).await?;
+        let pins: StoredPins = gs
+            .restore_pins
+            .iter()
+            .map(|(generation, (roots, exp))| {
+                (generation.to_string(), (roots.iter().map(|r| hex(r)).collect(), *exp))
+            })
+            .collect();
+        storage.put(KEY_PINS, pins).await?;
+        let intents: StoredIntents = gs
+            .journal_intents
+            .iter()
+            .map(|(p, chain)| {
+                (
+                    hex(p),
+                    chain.iter().map(|(seq, oid, kind)| (*seq, hex(oid), *kind)).collect(),
+                )
+            })
+            .collect();
+        storage.put(KEY_INTENTS, intents).await?;
         Ok(())
     }
 
@@ -241,6 +290,9 @@ impl EngramAccountDo {
                     }
                     GatewayOk::Unquarantined { count } => {
                         serde_json::json!({"ok":"unquarantined","count":count})
+                    }
+                    GatewayOk::IntentRegistered { intent_seq } => {
+                        serde_json::json!({"ok":"intent_registered","intentSeq":intent_seq})
                     }
                 };
                 Response::from_json(&payload)

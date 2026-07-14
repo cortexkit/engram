@@ -222,9 +222,14 @@ mod tests {
     use engram_core::wrapper::ArgonParams;
 
     fn tempdir() -> PathBuf {
+        // A per-process counter joins the name: SystemTime alone has
+        // microsecond granularity on macOS, and two parallel test
+        // threads minting names in the same tick collide.
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let d = std::env::temp_dir().join(format!(
-            "engram-keystore-test-{}-{}",
+            "engram-keystore-test-{}-{}-{}",
             std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()

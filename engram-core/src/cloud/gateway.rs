@@ -52,7 +52,16 @@ pub struct GatewayState {
     /// plans. Rows: generation → (roots, expires_do_ms).
     pub pin_generation: u64,
     pub restore_pins: BTreeMap<u64, (Vec<[u8; 16]>, u64)>,
+    /// Journal-intent index (§12.4): per device pseudonym, the ordered
+    /// list of (intent_seq, object_id, kind) registrations. PROTECTED
+    /// class — GC never names these; DO-loss reconstruction replays
+    /// them.
+    pub journal_intents: BTreeMap<[u8; 16], Vec<IntentRow>>,
 }
+
+/// One journal-intent registration: (intent_seq, object_id, kind)
+/// where kind: 0 intent | 1 landed | 2 rollup.
+pub type IntentRow = (u64, [u8; 16], u8);
 
 /// A head cell's CommitRef fields: (object_id, commit_hash, key_epoch,
 /// encoding_id).
@@ -102,6 +111,7 @@ pub enum GatewayOk {
     Quarantined { count: u64 },
     Deleted { count: u64, freed_bytes: u64 },
     Unquarantined { count: u64 },
+    IntentRegistered { intent_seq: u64 },
 }
 
 pub struct Gateway {
@@ -161,6 +171,7 @@ impl Gateway {
             Operation::RestorePin => self.restore_pin(&req, op_body, now_do_ms),
             Operation::GcPlanSubmit => self.gc_plan(&req, op_body, now_do_ms),
             Operation::GcUnquarantine => self.gc_unquarantine(&req, op_body),
+            Operation::JournalIntentAppend => self.journal_intent_append(&req, op_body),
             other => Err(GatewayError::NotImplemented(other)),
         }?;
 
@@ -598,6 +609,63 @@ impl Gateway {
         // like a new pin would (the two-mark rule's re-pin case).
         self.state.pin_generation += 1;
         Ok(GatewayOk::Unquarantined { count: ids.len() as u64 })
+    }
+
+    /// JOURNAL_INTENT_APPEND (design §12.4): register one journal
+    /// record object in the protected per-device index. The object
+    /// itself is a normal encrypted R2 PUT (journal role); this op is
+    /// the DO-side index entry reconstruction replays. Op body =
+    /// pseudonym[16] || intent_seq u64 || object_id[16] || kind u8.
+    /// intent_seq must be the device's next (gapless per-device chain;
+    /// an equal-seq replay with the same object id is idempotent).
+    fn journal_intent_append(
+        &mut self,
+        req: &SignedReq,
+        op_body: &[u8],
+    ) -> Result<GatewayOk, GatewayError> {
+        let roster = self.roster.as_ref().ok_or(GatewayError::Precondition("no account"))?;
+        verify_req(req, op_body, roster, self.state.account_generation)
+            .map_err(GatewayError::Req)?;
+        if op_body.len() != 16 + 8 + 16 + 1 {
+            return Err(GatewayError::Malformed);
+        }
+        let pseudonym: [u8; 16] = op_body[0..16].try_into().unwrap();
+        let intent_seq = u64::from_le_bytes(op_body[16..24].try_into().unwrap());
+        let object_id: [u8; 16] = op_body[24..40].try_into().unwrap();
+        let kind = op_body[40];
+        if kind > 2 {
+            return Err(GatewayError::Malformed);
+        }
+        // The signer registers under ITS OWN pseudonym only (per-device
+        // chains; §12.4's origin-signature rule).
+        let signer_pseudonym = roster
+            .devices
+            .get(&req.signer_pubkey)
+            .ok_or(GatewayError::Req(ReqError::UnauthorizedSigner))?;
+        if *signer_pseudonym != pseudonym {
+            return Err(GatewayError::Precondition("intent chain belongs to another device"));
+        }
+        let chain = self.state.journal_intents.entry(pseudonym).or_default();
+        let next = chain.last().map(|(s, _, _)| s + 1).unwrap_or(0);
+        match intent_seq.cmp(&next) {
+            std::cmp::Ordering::Equal => {
+                chain.push((intent_seq, object_id, kind));
+                Ok(GatewayOk::IntentRegistered { intent_seq })
+            }
+            std::cmp::Ordering::Less => {
+                // Replay of an existing seq: idempotent iff identical.
+                let existing = chain.iter().find(|(s, _, _)| *s == intent_seq);
+                match existing {
+                    Some((_, oid, k)) if *oid == object_id && *k == kind => {
+                        Ok(GatewayOk::IntentRegistered { intent_seq })
+                    }
+                    _ => Err(GatewayError::Precondition("intent seq already bound differently")),
+                }
+            }
+            std::cmp::Ordering::Greater => {
+                Err(GatewayError::Precondition("intent seq gap (chain is gapless)"))
+            }
+        }
     }
 
     fn expire_reservations(&mut self, now_do_ms: u64) {
@@ -1055,13 +1123,57 @@ mod tests {
         assert_eq!(Gateway::load(state).err(), Some(GatewayError::CorruptState));
     }
 
+    /// §12.4 journal-intent chains: gapless per device, idempotent
+    /// same-content replay, cross-device registration refused.
+    #[test]
+    fn journal_intent_chain_discipline() {
+        let (mut gw, d, control_head) = fresh_with_genesis();
+        let intent = |seq: u64, oid: u8, kind: u8| {
+            let mut op = Vec::new();
+            op.extend_from_slice(&[0x01; 16]); // own pseudonym
+            op.extend_from_slice(&seq.to_le_bytes());
+            op.extend_from_slice(&[oid; 16]);
+            op.push(kind);
+            op
+        };
+        let send = |gw: &mut Gateway, op: &[u8], nonce: u8| {
+            let body = signed(&d, Operation::JournalIntentAppend, [0; 32], op, control_head, nonce);
+            gw.process(&body, 100)
+        };
+
+        assert_eq!(send(&mut gw, &intent(0, 0xA0, 0), 70).unwrap(), GatewayOk::IntentRegistered { intent_seq: 0 });
+        assert_eq!(send(&mut gw, &intent(1, 0xA1, 1), 71).unwrap(), GatewayOk::IntentRegistered { intent_seq: 1 });
+        // Gap refused.
+        assert_eq!(
+            send(&mut gw, &intent(3, 0xA3, 0), 72),
+            Err(GatewayError::Precondition("intent seq gap (chain is gapless)"))
+        );
+        // Same-content replay of seq 1: idempotent.
+        assert_eq!(send(&mut gw, &intent(1, 0xA1, 1), 73).unwrap(), GatewayOk::IntentRegistered { intent_seq: 1 });
+        // Different content under seq 1: refused.
+        assert_eq!(
+            send(&mut gw, &intent(1, 0xEE, 1), 74),
+            Err(GatewayError::Precondition("intent seq already bound differently"))
+        );
+        // Another device's chain: refused.
+        let mut foreign = Vec::new();
+        foreign.extend_from_slice(&[0x99; 16]);
+        foreign.extend_from_slice(&0u64.to_le_bytes());
+        foreign.extend_from_slice(&[0xB0; 16]);
+        foreign.push(0);
+        assert_eq!(
+            send(&mut gw, &foreign, 75),
+            Err(GatewayError::Precondition("intent chain belongs to another device"))
+        );
+    }
+
     #[test]
     fn unimplemented_ops_are_typed() {
         let (mut gw, d, control_head) = fresh_with_genesis();
-        let body = signed(&d, Operation::JournalIntentAppend, [0; 32], b"x", control_head, 14);
+        let body = signed(&d, Operation::DoReseed, [0; 32], b"x", control_head, 14);
         assert_eq!(
             gw.process(&body, 100),
-            Err(GatewayError::NotImplemented(Operation::JournalIntentAppend))
+            Err(GatewayError::NotImplemented(Operation::DoReseed))
         );
     }
 }

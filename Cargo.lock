@@ -1675,7 +1675,7 @@ dependencies = [
 
 [[package]]
 name = "subc-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cortexkit-paths",
  "fs4",
@@ -1706,7 +1706,7 @@ dependencies = [
 
 [[package]]
 name = "subc-transport"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "getrandom 0.2.17",
  "hmac",
