@@ -37,6 +37,15 @@ pub struct Keystore {
     /// publishes it (engram.cloud-init), then retained as provenance.
     #[serde(default)]
     pub genesis_wire: Vec<u8>,
+    /// The recovery wrapper's wire bytes — uploaded at first cloud
+    /// contact (total-loss recovery depends on the cloud copy).
+    #[serde(default)]
+    pub wrapper_wire: Vec<u8>,
+    /// Roster devices (pubkey, pseudonym) at the persisted head —
+    /// manifest signatures verify against ANY member (a recovered
+    /// machine restores generations signed by the lost device).
+    #[serde(default)]
+    pub roster_devices: Vec<([u8; 32], [u8; 16])>,
 }
 
 #[derive(Debug)]
@@ -101,11 +110,21 @@ impl KeystoreFile {
             control_head,
             control_seq: 0,
             genesis_wire: crate::keystore_genesis_wire(out),
+            wrapper_wire: out.wrapper_wire.clone(),
+            roster_devices: vec![(
+                out.device_key.verifying_key().to_bytes(),
+                device_pseudonym,
+            )],
         };
+        self.write_new(&ks)
+    }
+
+    /// Atomic 0600 write of a fresh keystore file.
+    fn write_new(&self, ks: &Keystore) -> Result<(), KeystoreError> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let body = serde_json::to_vec_pretty(&ks).expect("keystore serializes");
+        let body = serde_json::to_vec_pretty(ks).expect("keystore serializes");
         let tmp = self.path.with_extension("tmp");
         {
             let mut fh = fs::File::create(&tmp)?;
@@ -138,6 +157,15 @@ impl KeystoreFile {
         let body = fs::read(&self.path)?;
         let ks = serde_json::from_slice(&body).map_err(|_| KeystoreError::Malformed)?;
         Ok(Some(ks))
+    }
+
+    /// Persist a RECOVERED enrollment (total loss: this file replaces
+    /// nothing — the machine had no keystore).
+    pub fn store_recovered(&self, ks: &Keystore) -> Result<(), KeystoreError> {
+        if self.exists() {
+            return Err(KeystoreError::AlreadyEnrolled);
+        }
+        self.write_new(ks)
     }
 
     /// Advance the persisted control root (§2: devices persist their

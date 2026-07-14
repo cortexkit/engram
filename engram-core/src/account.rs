@@ -265,3 +265,187 @@ mod tests {
         assert!(parse_wrapper_payload(&extended).is_none());
     }
 }
+
+/// Everything total-loss recovery reconstructs from {account login +
+/// recovery code} on a machine that holds NOTHING else (§2.6 / S0.3).
+pub struct RecoveredAccount {
+    pub bmks: Vec<(u32, [u8; 32])>,
+    pub device_key: SigningKey,
+    pub device_pseudonym: [u8; 16],
+    /// The RECOVERY_RESET record, signed by the recovery authority,
+    /// ready for the control-append bootstrap path.
+    pub reset_record: ControlRecord,
+    /// The verified roster AFTER the reset record (what the keystore
+    /// persists: head, devices, commitments).
+    pub roster_after: RosterState,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RecoverError {
+    /// The fetched chain fails verification — do not proceed.
+    ChainInvalid,
+    /// Wrong code, tampered wrapper, or a wrapper for another account.
+    WrapperRejected,
+    /// The wrapper's genesis hash does not match this chain — the
+    /// server paired a valid wrapper with the wrong chain (§4.5's
+    /// chain-names-the-wrapper rule, inverted check).
+    WrapperChainMismatch,
+    /// A transferred BMK fails its chain commitment (§11 gate).
+    BmkMismatch,
+    /// The recovery key derived from the wrapper does not match the
+    /// chain's current recovery authority (rotated-out code).
+    StaleRecoveryCode,
+}
+
+/// Total-loss recovery, client side: verify the chain, open the
+/// wrapper with the code, cross-verify both directions (wrapper→chain
+/// via genesis hash, chain→wrapper via BMK commitments and the
+/// recovery-authority key), then mint the new device identity and the
+/// signed RECOVERY_RESET record.
+pub fn recover_account(
+    chain: &[ControlRecord],
+    wrapper_wire: &[u8],
+    code: &str,
+    account_id: [u8; 16],
+    new_device_seed: [u8; 32],
+    new_pseudonym: [u8; 16],
+    ts: u64,
+) -> Result<RecoveredAccount, RecoverError> {
+    // 1. The chain must verify from genesis — full replay, zero trust.
+    let roster = crate::control::verify_chain(chain).map_err(|_| RecoverError::ChainInvalid)?;
+
+    // 2. Open the wrapper under the code (Argon2id per its frame).
+    let (_wrapper_epoch, payload) =
+        crate::wrapper::open_wrapper(code, &account_id, &roster.keyset_id, wrapper_wire)
+            .map_err(|_| RecoverError::WrapperRejected)?;
+    let parsed = parse_wrapper_payload(&payload).ok_or(RecoverError::WrapperRejected)?;
+
+    // 3. Wrapper ↔ chain binding, both directions.
+    let genesis_hash = crate::control::record_hash(&chain[0]);
+    if parsed.genesis_hash != genesis_hash {
+        return Err(RecoverError::WrapperChainMismatch);
+    }
+    verify_transferred_bmks(&roster, &parsed.bmks).map_err(|_| RecoverError::BmkMismatch)?;
+    let recovery_key = SigningKey::from_bytes(&parsed.recovery_seed);
+    if recovery_key.verifying_key().to_bytes() != roster.recovery_authority {
+        return Err(RecoverError::StaleRecoveryCode);
+    }
+
+    // 4. Mint the new device + the signed reset record at the head.
+    let device_key = SigningKey::from_bytes(&new_device_seed);
+    let reset_record = sign_record(
+        roster.head,
+        roster.head_seq + 1,
+        &recovery_key,
+        RecordBody::RecoveryReset {
+            new_device_pubkey: device_key.verifying_key().to_bytes(),
+            device_pseudonym: new_pseudonym,
+            recovery_authority_pubkey: roster.recovery_authority,
+            wrapper_epoch: roster.key_epoch,
+            ts,
+        },
+    );
+
+    // 5. The roster the keystore will persist = chain + reset.
+    let mut extended: Vec<ControlRecord> = chain.to_vec();
+    extended.push(reset_record.clone());
+    let roster_after =
+        crate::control::verify_chain(&extended).map_err(|_| RecoverError::ChainInvalid)?;
+
+    Ok(RecoveredAccount {
+        bmks: parsed.bmks,
+        device_key,
+        device_pseudonym: new_pseudonym,
+        reset_record,
+        roster_after,
+    })
+}
+
+#[cfg(test)]
+mod recover_tests {
+    use super::*;
+
+    fn fixture() -> (GenesisOutput, [u8; 16], Vec<ControlRecord>) {
+        let account_id = [0xAA; 16];
+        let e = GenesisEntropy {
+            bmk: [0x42; 32],
+            device_seed: [0x01; 32],
+            recovery_seed: [0x99; 32],
+            code: [0x07; 16],
+            device_pseudonym: [0x11; 16],
+            keyset_id: [0xBB; 16],
+            wrapper_salt: [0x22; 16],
+            wrapper_nonce: [0x33; 24],
+            locator_salt: [0x44; 32],
+        };
+        let out = create_account(account_id, e, ArgonParams::default(), 1).unwrap();
+        let chain = vec![out.genesis.clone()];
+        (out, account_id, chain)
+    }
+
+    #[test]
+    fn total_loss_round_trip() {
+        let (out, account_id, chain) = fixture();
+        let rec = recover_account(
+            &chain,
+            &out.wrapper_wire,
+            &out.recovery_code,
+            account_id,
+            [0x55; 32],
+            [0x66; 16],
+            2,
+        )
+        .unwrap();
+        assert_eq!(rec.bmks, vec![(0, [0x42; 32])]);
+        // The new device is a roster member after the reset.
+        let new_pk = rec.device_key.verifying_key().to_bytes();
+        assert_eq!(rec.roster_after.devices.get(&new_pk), Some(&[0x66; 16]));
+        // The OLD device is still a member (total loss ≠ revocation).
+        let old_pk = out.device_key.verifying_key().to_bytes();
+        assert!(rec.roster_after.devices.contains_key(&old_pk));
+    }
+
+    #[test]
+    fn rejection_matrix() {
+        let (out, account_id, chain) = fixture();
+        // Wrong code.
+        assert_eq!(
+            recover_account(&chain, &out.wrapper_wire, "AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA", account_id, [0x55; 32], [0x66; 16], 2)
+                .err(),
+            Some(RecoverError::WrapperRejected)
+        );
+        // Wrapper from a DIFFERENT account paired with this chain.
+        let e2 = GenesisEntropy {
+            bmk: [0x43; 32],
+            device_seed: [0x02; 32],
+            recovery_seed: [0x9A; 32],
+            code: [0x08; 16],
+            device_pseudonym: [0x12; 16],
+            keyset_id: [0xBB; 16], // same keyset id — the AAD's account half must still reject
+            wrapper_salt: [0x23; 16],
+            wrapper_nonce: [0x34; 24],
+            locator_salt: [0x45; 32],
+        };
+        let other = create_account([0xAB; 16], e2, ArgonParams::default(), 1).unwrap();
+        assert_eq!(
+            recover_account(&chain, &other.wrapper_wire, &other.recovery_code, account_id, [0x55; 32], [0x66; 16], 2)
+                .err(),
+            Some(RecoverError::WrapperRejected),
+            "cross-account wrapper must fail the AAD, not decrypt"
+        );
+        // Tampered chain (genesis swapped) → wrapper/chain mismatch or
+        // chain-invalid, never success.
+        let mut evil_chain = chain.clone();
+        evil_chain[0] = other.genesis.clone();
+        let r = recover_account(
+            &evil_chain,
+            &out.wrapper_wire,
+            &out.recovery_code,
+            account_id,
+            [0x55; 32],
+            [0x66; 16],
+            2,
+        );
+        assert!(r.is_err(), "foreign genesis must not recover");
+    }
+}

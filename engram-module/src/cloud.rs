@@ -68,6 +68,99 @@ pub fn publish_blocking(
 }
 
 impl CloudTarget {
+    /// PUT the recovery wrapper at its locator (idempotent write-once,
+    /// same digest discipline as objects).
+    pub fn put_wrapper(&self, locator: &[u8; 32], wire: &[u8]) -> Result<(), CloudError> {
+        let url = format!("{}/wrapper/{}", self.base_url, hex(locator));
+        let resp = self
+            .client()
+            .put(&url)
+            .bearer_auth(&self.jwt)
+            .body(wire.to_vec())
+            .send()
+            .map_err(|e| CloudError::Http(e.to_string()))?;
+        let status = resp.status().as_u16();
+        if status != 200 {
+            return Err(CloudError::Rejected(status, resp.text().unwrap_or_default()));
+        }
+        Ok(())
+    }
+
+    /// GET the recovery wrapper (total-loss path: JWT is the only
+    /// credential that exists; the code does the real work locally).
+    pub fn get_wrapper(&self, locator: &[u8; 32]) -> Result<Option<Vec<u8>>, CloudError> {
+        let url = format!("{}/wrapper/{}", self.base_url, hex(locator));
+        let resp = self
+            .client()
+            .get(&url)
+            .bearer_auth(&self.jwt)
+            .send()
+            .map_err(|e| CloudError::Http(e.to_string()))?;
+        match resp.status().as_u16() {
+            200 => Ok(Some(resp.bytes().map_err(|e| CloudError::Http(e.to_string()))?.to_vec())),
+            404 => Ok(None),
+            s => Err(CloudError::Rejected(s, resp.text().unwrap_or_default())),
+        }
+    }
+
+    /// GET the control chain from a seq (length-prefixed wire records;
+    /// the caller re-verifies every record — zero server trust).
+    pub fn get_chain(&self, account_id: &[u8; 16], from_seq: u64) -> Result<Vec<Vec<u8>>, CloudError> {
+        let url = format!("{}/account/{}/chain?from={from_seq}", self.base_url, hex(account_id));
+        let resp = self
+            .client()
+            .get(&url)
+            .bearer_auth(&self.jwt)
+            .send()
+            .map_err(|e| CloudError::Http(e.to_string()))?;
+        let status = resp.status().as_u16();
+        if status != 200 {
+            return Err(CloudError::Rejected(status, resp.text().unwrap_or_default()));
+        }
+        let body = resp.bytes().map_err(|e| CloudError::Http(e.to_string()))?;
+        let mut records = Vec::new();
+        let mut at = 0usize;
+        while at + 4 <= body.len() {
+            let len = u32::from_le_bytes(body[at..at + 4].try_into().unwrap()) as usize;
+            at += 4;
+            if at + len > body.len() {
+                return Err(CloudError::Http("truncated chain response".into()));
+            }
+            records.push(body[at..at + len].to_vec());
+            at += len;
+        }
+        if at != body.len() {
+            return Err(CloudError::Http("trailing bytes in chain response".into()));
+        }
+        Ok(records)
+    }
+
+    /// Append one control record (the RECOVERY_RESET path signs the
+    /// envelope with the recovery-authority key — the gateway's typed
+    /// bootstrap exception).
+    pub fn control_append(
+        &self,
+        account_id: [u8; 16],
+        signer: &ed25519_dalek::SigningKey,
+        control_head: [u8; 32],
+        record_wire: Vec<u8>,
+    ) -> Result<serde_json::Value, CloudError> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let ctx = OpContext {
+            account_id,
+            control_head,
+            account_generation: 0,
+            expiry_do_ms: now_ms + 120_000,
+        };
+        let mut v = [0u8; 24];
+        getrandom::getrandom(&mut v).expect("OS CSPRNG");
+        let body = client_ops::control_append(signer, &ctx, record_wire, v);
+        self.post_op(&account_id, body)
+    }
+
     /// GET one object's wire bytes (restore path). 404 → None so the
     /// caller distinguishes absent from transport failure.
     pub fn get_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, CloudError> {

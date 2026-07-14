@@ -30,6 +30,7 @@ use worker::*;
 mod account_do;
 mod auth;
 mod objects;
+mod wrapper_routes;
 
 pub use account_do::EngramAccountDo;
 
@@ -51,6 +52,13 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
 
         (Method::Put, ["o", object_id]) => objects::put_object(req, &env, object_id).await,
         (Method::Get, ["o", object_id]) => objects::get_object(req, &env, object_id).await,
+
+        (Method::Put, ["wrapper", locator]) => {
+            wrapper_routes::put_wrapper(req, &env, locator).await
+        }
+        (Method::Get, ["wrapper", locator]) => {
+            wrapper_routes::get_wrapper(req, &env, locator).await
+        }
 
         (Method::Post, ["account", account_id, "op"]) => {
             forward_to_account_do(req, &env, account_id, "op").await

@@ -217,10 +217,25 @@ impl Gateway {
         op_body: &[u8],
     ) -> Result<GatewayOk, GatewayError> {
         let roster = self.roster.as_ref().ok_or(GatewayError::Precondition("no account"))?;
-        verify_req(req, op_body, roster, self.state.account_generation)
-            .map_err(GatewayError::Req)?;
-
         let record = record_from_bytes(op_body).ok_or(GatewayError::Malformed)?;
+
+        // Authorization predicate (REQ-2A-4b): ordinary records need a
+        // roster member at the current head; RECOVERY_RESET is the
+        // typed bootstrap case — total loss means NO device key exists,
+        // so the envelope is signed by the RECOVERY AUTHORITY itself
+        // (the same key verify_chain requires on the record). Envelope
+        // freshness (head, generation) still applies; nonce/expiry ran
+        // in process().
+        match verify_req(req, op_body, roster, self.state.account_generation) {
+            Ok(()) => {}
+            Err(crate::signed_req::ReqError::UnauthorizedSigner)
+                if matches!(record.body, RecordBody::RecoveryReset { .. })
+                    && req.signer_pubkey == roster.recovery_authority
+                    && req.control_head == roster.head
+                    && req.account_generation >= self.state.account_generation => {}
+            Err(e) => return Err(GatewayError::Req(e)),
+        }
+
         // CAS discipline: resource_id names the head this append
         // expects (serialization under concurrent writers).
         if req.resource_id != roster.head {
@@ -1005,6 +1020,86 @@ mod tests {
             gw.process(&body, 100),
             Err(GatewayError::NotImplemented(Operation::GcUnquarantine))
         );
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::tests::*;
+    use super::*;
+    use crate::control::sign_record;
+    use crate::signed_req::{sign_req, Operation};
+
+    /// Total-loss recovery against the gateway: the RECOVERY_RESET
+    /// control append is signed by the recovery AUTHORITY (no device
+    /// key exists), lands as a bootstrap-predicate exception, and the
+    /// new device is a functioning roster member afterwards. A
+    /// non-authority signer with the same shape still fails.
+    #[test]
+    fn recovery_reset_bootstrap_append() {
+        let (mut gw, _lost_device, control_head) = fresh_with_genesis();
+        let recovery = key(9); // fresh_with_genesis names key(9) as the authority
+        let new_device = key(7);
+
+        let reset = sign_record(
+            control_head,
+            1,
+            &recovery,
+            RecordBody::RecoveryReset {
+                new_device_pubkey: new_device.verifying_key().to_bytes(),
+                device_pseudonym: [0x77; 16],
+                recovery_authority_pubkey: recovery.verifying_key().to_bytes(),
+                wrapper_epoch: 0,
+                ts: 9,
+            },
+        );
+        let wire = crate::control::record_to_bytes(&reset);
+
+        // A RANDOM key signing the envelope (even with the valid
+        // record inside) must fail — only the authority passes.
+        let impostor = key(8);
+        let body = {
+            let req = sign_req(
+                &impostor,
+                [0xAA; 16],
+                Operation::ControlHeadCas,
+                control_head,
+                &wire,
+                [90; 16],
+                [90; 24],
+                1 << 60,
+                control_head,
+                0,
+            );
+            wire_body(&req, &wire)
+        };
+        assert!(gw.process(&body, 100).is_err(), "impostor envelope must fail");
+
+        // The authority's envelope passes.
+        let body = {
+            let req = sign_req(
+                &recovery,
+                [0xAA; 16],
+                Operation::ControlHeadCas,
+                control_head,
+                &wire,
+                [91; 16],
+                [91; 24],
+                1 << 60,
+                control_head,
+                0,
+            );
+            wire_body(&req, &wire)
+        };
+        let GatewayOk::ControlAppended { head, seq } = gw.process(&body, 100).unwrap() else {
+            panic!("reset must append");
+        };
+        assert_eq!(seq, 1);
+
+        // The recovered device can now mutate (reserve).
+        let op = reserve_body(0x71, 0, 1, 100, &[]);
+        let body = signed(&new_device, Operation::ObjectReserve, [0; 32], &op, head, 92);
+        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::Reserved);
     }
 }
 

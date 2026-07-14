@@ -48,6 +48,7 @@ const BACKUP_STATUS_OP: &str = "backup.status";
 const BACKUP_RUN_OP: &str = "backup.run";
 const RESTORE_RUN_OP: &str = "restore.run";
 const ENROLL_OP: &str = "engram.enroll";
+const RECOVER_OP: &str = "engram.recover";
 
 /// Store-backed §9 restore journal: every state lands durably in the
 /// module store before the corresponding filesystem step.
@@ -297,6 +298,17 @@ fn hex16(b: &[u8; 16]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+fn hex_to_16(s: &str) -> Option<[u8; 16]> {
+    if s.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
 /// The genesis record's wire bytes for keystore retention (the cloud
 /// half publishes them at first contact).
 fn keystore_genesis_wire(out: &engram_core::account::GenesisOutput) -> Vec<u8> {
@@ -333,6 +345,129 @@ fn intent_digest_of(
 }
 
 impl EngramState {
+    /// `engram.recover` — total-loss recovery (§2.6): this machine
+    /// holds NOTHING but {account id + recovery code + cloud access}.
+    /// Chain GET → full verification → wrapper GET → code opens it →
+    /// cross-checks both directions (genesis hash, BMK commitments,
+    /// authority key) → RECOVERY_RESET appended cloud-side → fresh
+    /// keystore persisted. Refuses when a keystore already exists
+    /// (recovery is for empty machines; enrolled machines use normal
+    /// device enrollment).
+    fn recover(&self, params: &serde_json::Value) -> Result<serde_json::Value, (String, String)> {
+        let Some(kf) = self.keystore.as_ref() else {
+            return Err(("no_storage".into(), "no managed storage: keystore has no home".into()));
+        };
+        if kf.exists() {
+            return Err((
+                "already_enrolled".into(),
+                "this device already holds an enrollment; total-loss recovery is for empty machines".into(),
+            ));
+        }
+        let Some(target) = cloud_target(params) else {
+            return Err(("invalid_request".into(), "workerUrl and accountJwt required".into()));
+        };
+        let account_hex = params["accountId"]
+            .as_str()
+            .ok_or(("invalid_request".to_string(), "accountId (hex) required".to_string()))?;
+        let code = params["recoveryCode"]
+            .as_str()
+            .ok_or(("invalid_request".to_string(), "recoveryCode required".to_string()))?;
+        let account_id = hex_to_16(account_hex)
+            .ok_or(("invalid_request".to_string(), "accountId must be 32 hex chars".to_string()))?;
+
+        // 1. Fetch + verify the chain (zero server trust).
+        let wires = target
+            .get_chain(&account_id, 0)
+            .map_err(|e| ("cloud_unreachable".to_string(), format!("{e:?}")))?;
+        let chain: Vec<engram_core::control::ControlRecord> = wires
+            .iter()
+            .map(|w| engram_core::control::record_from_bytes(w))
+            .collect::<Option<_>>()
+            .ok_or(("chain_invalid".to_string(), "undecodable control record".to_string()))?;
+        let roster = engram_core::control::verify_chain(&chain)
+            .map_err(|e| ("chain_invalid".to_string(), format!("{e:?}")))?;
+
+        // 2. Fetch the wrapper the CHAIN names (never a caller-supplied
+        // locator).
+        let wrapper_wire = target
+            .get_wrapper(&roster.wrapper_locator)
+            .map_err(|e| ("cloud_unreachable".to_string(), format!("{e:?}")))?
+            .ok_or((
+                "wrapper_missing".to_string(),
+                "the chain-named wrapper is not stored cloud-side".to_string(),
+            ))?;
+
+        // 3. The full §2.6 client ceremony.
+        let mut new_seed = [0u8; 32];
+        getrandom::getrandom(&mut new_seed).expect("OS CSPRNG");
+        let mut new_pseudonym = [0u8; 16];
+        getrandom::getrandom(&mut new_pseudonym).expect("OS CSPRNG");
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_micros() as u64)
+            .unwrap_or(0);
+        let rec = engram_core::account::recover_account(
+            &chain,
+            &wrapper_wire,
+            code,
+            account_id,
+            new_seed,
+            new_pseudonym,
+            ts,
+        )
+        .map_err(|e| ("recovery_rejected".to_string(), format!("{e:?}")))?;
+
+        // 4. Publish the reset record (bootstrap append, signed by the
+        // recovery authority whose key just came out of the wrapper).
+        let recovery_key =
+            ed25519_dalek::SigningKey::from_bytes(&engram_core::account::parse_wrapper_payload(
+                &engram_core::wrapper::open_wrapper(
+                    code,
+                    &account_id,
+                    &roster.keyset_id,
+                    &wrapper_wire,
+                )
+                .expect("opened moments ago")
+                .1,
+            )
+            .expect("parsed moments ago")
+            .recovery_seed);
+        let reset_wire = engram_core::control::record_to_bytes(&rec.reset_record);
+        target
+            .control_append(account_id, &recovery_key, roster.head, reset_wire)
+            .map_err(|e| ("cloud_reset_failed".to_string(), format!("{e:?}")))?;
+
+        // 5. Persist the recovered keystore.
+        let ks = keystore::Keystore {
+            account_id,
+            keyset_id: roster.keyset_id,
+            device_pseudonym: new_pseudonym,
+            device_seed: new_seed,
+            bmks: rec.bmks.clone(),
+            wrapper_locator: roster.wrapper_locator,
+            control_head: rec.roster_after.head,
+            control_seq: rec.roster_after.head_seq,
+            genesis_wire: Vec::new(), // genesis already lives cloud-side
+            wrapper_wire,             // retained for future re-upload
+            roster_devices: rec
+                .roster_after
+                .devices
+                .iter()
+                .map(|(pk, ps)| (*pk, *ps))
+                .collect(),
+        };
+        kf.store_recovered(&ks)
+            .map_err(|e| ("keystore_failed".to_string(), format!("{e:?}")))?;
+
+        Ok(json!({
+            "account": account_hex,
+            "devicePseudonym": hex16(&new_pseudonym),
+            "recoveredEpochs": rec.bmks.iter().map(|(e, _)| *e).collect::<Vec<u32>>(),
+            "controlSeq": rec.roster_after.head_seq,
+            "detail": "recovered: keys restored from the wrapper, new device enrolled via RECOVERY_RESET; run restore.run with cloud params to pull data",
+        }))
+    }
+
     /// `backup.run` — the LOCAL half of a §7 publication, end to end:
     /// catalog descriptor → capture plan → walk/chunk/seal into
     /// staging → dedup split → signed §6 commit → journals + the
@@ -548,10 +683,17 @@ impl EngramState {
         let mut cloud_detail = json!(null);
         if let Some(target) = cloud_target(params) {
             let device_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
-            // First cloud contact publishes GENESIS (idempotent: an
+            // First cloud contact uploads the recovery WRAPPER (the
+            // total-loss promise depends on the cloud copy; write-once
+            // idempotent) and publishes GENESIS (idempotent: an
             // account that already has it answers 409/precondition,
             // which we treat as already-done only when the state read
             // confirms the chain exists).
+            if !ks.wrapper_wire.is_empty() {
+                if let Err(e) = target.put_wrapper(&ks.wrapper_locator, &ks.wrapper_wire) {
+                    return Err(("cloud_wrapper_failed".to_string(), format!("{e:?}")));
+                }
+            }
             if !ks.genesis_wire.is_empty() {
                 match cloud::publish_genesis_blocking(
                     &target,
@@ -1124,14 +1266,22 @@ async fn handle_management_request(
             .map_err(|e| ModuleError::Message(e.to_string()))?;
             send(writer, response).await
         }
-        ENROLL_OP => {
-            // The ceremony runs floor-cost Argon2id (seconds); keep the
-            // frame loop responsive by running it blocking-pool-side.
+        ENROLL_OP | RECOVER_OP => {
+            // Both ceremonies run floor-cost Argon2id (seconds); keep
+            // the frame loop responsive via the blocking pool.
             let result = {
                 let state = Arc::clone(state);
-                tokio::task::spawn_blocking(move || state.enroll())
-                    .await
-                    .map_err(|e| ModuleError::Message(e.to_string()))?
+                let params = request.params.clone();
+                let is_recover = request.method == RECOVER_OP;
+                tokio::task::spawn_blocking(move || {
+                    if is_recover {
+                        state.recover(&params)
+                    } else {
+                        state.enroll()
+                    }
+                })
+                .await
+                .map_err(|e| ModuleError::Message(e.to_string()))?
             };
             match result {
                 Ok(result) => {
@@ -1225,7 +1375,8 @@ async fn handle_management_request(
                 "unknown_method",
                 &format!(
                     "unknown method '{other}', expected one of \
-                     '{BACKUP_STATUS_OP}', '{BACKUP_RUN_OP}', '{RESTORE_RUN_OP}', '{ENROLL_OP}'"
+                     '{BACKUP_STATUS_OP}', '{BACKUP_RUN_OP}', '{RESTORE_RUN_OP}', \
+                     '{ENROLL_OP}', '{RECOVER_OP}'"
                 ),
             )
             .await
@@ -1295,6 +1446,10 @@ fn manifest(module_id: &str) -> ModuleManifest {
                 },
                 ManagementOperation {
                     name: ENROLL_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: RECOVER_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
                 },
             ],
@@ -1450,7 +1605,10 @@ mod tests {
             panic!("expected ManagementSurface");
         };
         let names: Vec<_> = operations.iter().map(|o| o.name.as_str()).collect();
-        assert_eq!(names, vec![BACKUP_STATUS_OP, BACKUP_RUN_OP, RESTORE_RUN_OP, ENROLL_OP]);
+        assert_eq!(
+            names,
+            vec![BACKUP_STATUS_OP, BACKUP_RUN_OP, RESTORE_RUN_OP, ENROLL_OP, RECOVER_OP]
+        );
         assert!(matches!(operations[0].kind, ManagementOperationKind::Query));
         assert!(matches!(operations[1].kind, ManagementOperationKind::Mutate));
         assert_eq!(identity_scope, &vec![IdentityScope::Project]);

@@ -615,6 +615,7 @@ async fn live_cloud_backup_publishes() {
     assert_eq!(frame.header.ty, FrameType::Response);
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
     let account_hex = body["result"]["account"].as_str().unwrap().to_string();
+    let recovery_code = body["result"]["recoveryCode"].as_str().unwrap().to_string();
 
     // Mint a JWT for this account with the dev fixture key.
     let seed: [u8; 32] = std::fs::read(&seed_path).unwrap().try_into().unwrap();
@@ -682,6 +683,65 @@ async fn live_cloud_backup_publishes() {
     );
     let restored = std::fs::read(restore_root.join("configs_tree/live.txt")).unwrap();
     assert_eq!(restored, b"live cloud bytes\n", "cloud round trip is byte-identical");
+
+    // ---- TOTAL-LOSS DRILL --------------------------------------------
+    // A SECOND daemon with a fresh, empty data home = a brand-new
+    // machine holding nothing but {account id + recovery code + JWT}.
+    drop(consumer);
+    let (daemon2, _module2, mut consumer2, route2) = open_engram_route_with_storage().await;
+
+    let frame = route_request(
+        &mut consumer2,
+        route2,
+        50,
+        serde_json::json!({ "method": "engram.recover", "params": {
+            "accountId": account_hex,
+            "recoveryCode": recovery_code,
+            "workerUrl": worker_url,
+            "accountJwt": jwt,
+        }}),
+    )
+    .await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "total-loss recovery should succeed: {}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["result"]["recoveredEpochs"], serde_json::json!([0]));
+
+    // The recovered machine's status: enrolled, same account.
+    let frame = route_request(
+        &mut consumer2,
+        route2,
+        51,
+        serde_json::json!({ "method": "backup.status", "params": {} }),
+    )
+    .await;
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["result"]["enrolled"], serde_json::json!(true));
+    assert_eq!(body["result"]["account"], serde_json::json!(account_hex));
+
+    // The recovered machine has NO local generations ledger (fresh
+    // store), so data recovery is the next slice: cloud head → manifest
+    // → restore without a local generation row. Assert the honest
+    // refusal today.
+    let frame = route_request(
+        &mut consumer2,
+        route2,
+        52,
+        serde_json::json!({ "method": "restore.run", "params": {
+            "generation": 1,
+            "targetRoot": daemon2.temp_dir.join("recovered-data").to_string_lossy(),
+            "workerUrl": worker_url,
+            "accountJwt": jwt,
+        }}),
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Error);
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["code"], serde_json::json!("not_found"), "{body}");
 }
 
 fn mint_fixture_jwt(seed: &[u8; 32], sub: &str) -> String {
