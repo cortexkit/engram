@@ -57,6 +57,9 @@ pub struct GatewayState {
     /// class — GC never names these; DO-loss reconstruction replays
     /// them.
     pub journal_intents: BTreeMap<[u8; 16], Vec<IntentRow>>,
+    /// §13 purge flag: set by ACCOUNT_PURGE_REQUEST, consumed by the
+    /// Worker's deletion job. A purging account refuses all mutations.
+    pub purging: bool,
 }
 
 /// One journal-intent registration: (intent_seq, object_id, kind)
@@ -113,6 +116,7 @@ pub enum GatewayOk {
     Unquarantined { count: u64 },
     IntentRegistered { intent_seq: u64 },
     Reseeded { account_generation: u32, heads: u64 },
+    PurgeAccepted,
 }
 
 pub struct Gateway {
@@ -162,6 +166,11 @@ impl Gateway {
             return Err(GatewayError::NonceReplayed);
         }
 
+        // ---- purge fence (§13): a purging account is terminal --------
+        if self.state.purging && req.operation != Operation::AccountPurgeRequest {
+            return Err(GatewayError::Precondition("account is being purged"));
+        }
+
         // ---- authorization ---------------------------------------------
         let result = match req.operation {
             Operation::GenesisCreate => self.genesis_create(&req, op_body),
@@ -174,6 +183,7 @@ impl Gateway {
             Operation::GcUnquarantine => self.gc_unquarantine(&req, op_body),
             Operation::JournalIntentAppend => self.journal_intent_append(&req, op_body),
             Operation::DoReseed => self.do_reseed(&req, op_body),
+            Operation::AccountPurgeRequest => self.purge_request(&req, op_body),
             other => Err(GatewayError::NotImplemented(other)),
         }?;
 
@@ -668,6 +678,24 @@ impl Gateway {
                 Err(GatewayError::Precondition("intent seq gap (chain is gapless)"))
             }
         }
+    }
+
+    /// ACCOUNT_PURGE_REQUEST (design §13): an enrolled device requests
+    /// full account deletion. The gateway flips the purge flag — the
+    /// Worker's purge job (retryable, queryable) does the actual R2 +
+    /// DO deletion. Op body = the fixed confirmation string (a typed
+    /// speed bump against a stray signed call; the REAL consent gate
+    /// is client-side UX). Purge is terminal: every subsequent
+    /// mutation on this DO is refused until deletion completes.
+    fn purge_request(&mut self, req: &SignedReq, op_body: &[u8]) -> Result<GatewayOk, GatewayError> {
+        let roster = self.roster.as_ref().ok_or(GatewayError::Precondition("no account"))?;
+        verify_req(req, op_body, roster, self.state.account_generation)
+            .map_err(GatewayError::Req)?;
+        if op_body != b"purge-this-account-permanently" {
+            return Err(GatewayError::Malformed);
+        }
+        self.state.purging = true;
+        Ok(GatewayOk::PurgeAccepted)
     }
 
     /// DO_RESEED (design §12.4 rebuild order; REQ-2A-4b predicate c):
@@ -1410,6 +1438,33 @@ mod tests {
         let body = signed(&d, Operation::DoReseed, [0; 32], &evil, control_head, 84);
         let mut gw_fresh = Gateway::load(GatewayState::default()).unwrap();
         assert_eq!(gw_fresh.process(&body, 100), Err(GatewayError::Malformed));
+    }
+
+    /// §13 purge: typed confirmation body, terminal fence on every
+    /// other op, idempotent re-request.
+    #[test]
+    fn purge_flag_and_fence() {
+        let (mut gw, d, control_head) = fresh_with_genesis();
+        // Wrong confirmation string → malformed, nothing flips.
+        let body = signed(&d, Operation::AccountPurgeRequest, [0; 32], b"yes", control_head, 70);
+        assert_eq!(gw.process(&body, 100), Err(GatewayError::Malformed));
+        assert!(!gw.state.purging);
+
+        let confirm = b"purge-this-account-permanently";
+        let body = signed(&d, Operation::AccountPurgeRequest, [0; 32], confirm, control_head, 71);
+        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::PurgeAccepted);
+        assert!(gw.state.purging);
+
+        // Every other mutation is fenced.
+        let op = reserve_body(0x60, 0, 0x60, 100, &[]);
+        let body = signed(&d, Operation::ObjectReserve, [0; 32], &op, control_head, 72);
+        assert_eq!(
+            gw.process(&body, 100),
+            Err(GatewayError::Precondition("account is being purged"))
+        );
+        // Re-request stays answerable (idempotent job kick).
+        let body = signed(&d, Operation::AccountPurgeRequest, [0; 32], confirm, control_head, 73);
+        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::PurgeAccepted);
     }
 
     /// Reseed refuses: chains failing verification, wrong-account

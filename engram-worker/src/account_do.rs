@@ -36,6 +36,18 @@ impl DurableObject for EngramAccountDo {
                 self.handle_op(&body).await
             }
             (Method::Get, p) if p.ends_with("/state") => self.read_view().await,
+            (Method::Delete, p) if p.ends_with("/purge") => {
+                // Path shape: /account/<hex>/purge — the account id is
+                // the R2 key prefix (the Worker edge already verified
+                // the JWT matches it).
+                let account = path
+                    .trim_matches('/')
+                    .split('/')
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_string();
+                self.execute_purge(&account).await
+            }
             (Method::Get, p) if p.contains("/chain") => {
                 let from_seq = req
                     .url()?
@@ -68,6 +80,7 @@ const KEY_OBJECTS: &str = "objects";
 const KEY_QUOTA: &str = "quota";
 const KEY_PINS: &str = "restore_pins";
 const KEY_INTENTS: &str = "journal_intents";
+const KEY_PURGING: &str = "purging";
 
 /// Storage rows: pin generation → (hex root ids, expires_do_ms) and
 /// hex pseudonym → [(seq, hex object id, kind)].
@@ -108,12 +121,14 @@ impl EngramAccountDo {
             .ok()
             .flatten()
             .unwrap_or((10 << 30, 0));
+        let purging: bool = storage.get(KEY_PURGING).await.ok().flatten().unwrap_or(false);
 
         let mut gs = GatewayState {
             chain,
             account_generation,
             quota_bytes,
             used_bytes,
+            purging,
             ..Default::default()
         };
         for (hex_oid, row) in objects {
@@ -246,6 +261,7 @@ impl EngramAccountDo {
             })
             .collect();
         storage.put(KEY_INTENTS, intents).await?;
+        storage.put(KEY_PURGING, gs.purging).await?;
         Ok(())
     }
 
@@ -297,6 +313,9 @@ impl EngramAccountDo {
                     GatewayOk::Reseeded { account_generation, heads } => {
                         serde_json::json!({"ok":"reseeded","accountGeneration":account_generation,"heads":heads})
                     }
+                    GatewayOk::PurgeAccepted => {
+                        serde_json::json!({"ok":"purge_accepted","status":"run DELETE /account/<id>/purge to execute; state is queryable until deletion completes"})
+                    }
                 };
                 Response::from_json(&payload)
             }
@@ -305,6 +324,43 @@ impl EngramAccountDo {
                 Response::error(msg, code)
             }
         }
+    }
+
+    /// §13 purge execution: DELETE every R2 object under the account
+    /// prefix, then wipe DO storage. Retryable — a partial failure
+    /// leaves `purging=true`, mutations stay fenced, and the next call
+    /// resumes (R2 list is the ground truth, deletion is idempotent).
+    /// Authorized by the purge flag itself: only ACCOUNT_PURGE_REQUEST
+    /// (a signed op) sets it, so this route holds no extra authority.
+    async fn execute_purge(&self, account: &str) -> Result<Response> {
+        let storage = self.state.storage();
+        let purging: bool = storage.get(KEY_PURGING).await.ok().flatten().unwrap_or(false);
+        if !purging {
+            return Response::error("account is not marked for purge", 412);
+        }
+        if account.len() != 32 || !account.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Response::error("malformed account id", 400);
+        }
+        let bucket = self.env.bucket("ENGRAM_OBJECTS")?;
+        let mut deleted = 0u64;
+        loop {
+            let listed = bucket.list().prefix(format!("{account}/")).execute().await?;
+            let objects = listed.objects();
+            if objects.is_empty() {
+                break;
+            }
+            for obj in &objects {
+                bucket.delete(obj.key()).await?;
+                deleted += 1;
+            }
+        }
+        // Deletion completed: the flag is gone with the rest of the
+        // state; a fresh GENESIS_CREATE can then re-create the account.
+        storage.delete_all().await?;
+        Response::from_json(&serde_json::json!({
+            "ok": "purged",
+            "objectsDeleted": deleted,
+        }))
     }
 
     /// Read view: device heads (full CommitRef fields — a cold client

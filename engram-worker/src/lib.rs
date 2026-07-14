@@ -19,6 +19,8 @@
 //!                                     forwarded to the ACCOUNT DO (the
 //!                                     single authorizer, REQ-2A-7)
 //!   GET  /account/:account_id/state — read view (heads, quota; JWT)
+//!   DELETE /account/:account_id/purge — §13 purge job (JWT + purge
+//!                                     flag set by the signed request)
 //!
 //! The ACCOUNT DO embeds the same `engram_core::cloud::account` model
 //! the suite-4 schedules exhaustively verified, wrapped with durable
@@ -68,6 +70,9 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         }
         (Method::Get, ["account", account_id, "chain"]) => {
             forward_to_account_do(req, &env, account_id, "chain").await
+        }
+        (Method::Delete, ["account", account_id, "purge"]) => {
+            forward_to_account_do(req, &env, account_id, "purge").await
         }
 
         _ => Response::error("not found", 404),
