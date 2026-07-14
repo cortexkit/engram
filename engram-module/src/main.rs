@@ -742,18 +742,82 @@ impl EngramState {
                 std::path::Path::new(target_root).join(entry.entry_id.replace('/', "_")),
             );
         }
+        // SAFETY GUARDS (all default-on):
+        // - dryRun: prepare + per-file plan, ZERO writes to any target.
+        // - overwrite: false → any Replace in the plan refuses the run
+        //   with the conflict list (explicit overwrite:true unlocks).
+        // - keepBackup: true → pre-restore state retained under
+        //   restore-backups/<restore-id>/ even after success.
+        let dry_run = params["dryRun"].as_bool().unwrap_or(false);
+        let overwrite = params["overwrite"].as_bool().unwrap_or(false);
+        let keep_backup = params["keepBackup"].as_bool().unwrap_or(true);
+        let restore_hex: String = restore_id.iter().map(|b| format!("{b:02x}")).collect();
+        let backup_dir = kf.data_dir().join("restore-backups").join(&restore_hex);
+
         let run = engram_core::restore::RestoreRun {
             targets,
-            work_dir: kf.data_dir().join("restore").join(
-                restore_id.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-            ),
+            work_dir: kf.data_dir().join("restore").join(&restore_hex),
             source: &source,
+            retain_backup_dir: keep_backup.then(|| backup_dir.clone()),
         };
         let mut journal = StoreJournal { store, restore_id };
 
         let report = run
             .prepare(&entries, &mut journal)
             .map_err(|e| ("restore_failed".to_string(), format!("prepare: {e:?}")))?;
+
+        // The plan is always computed — it is the dry-run output AND
+        // the overwrite gate's evidence.
+        let mut plan = Vec::new();
+        for entry in &entries {
+            plan.extend(
+                run.plan_entry(&entry.entry_id)
+                    .map_err(|e| ("restore_failed".to_string(), format!("plan: {e:?}")))?,
+            );
+        }
+        let plan_json: Vec<serde_json::Value> = plan
+            .iter()
+            .map(|c| {
+                json!({
+                    "entry": c.entry_id,
+                    "path": c.path,
+                    "action": match c.action {
+                        engram_core::restore::PlannedAction::Add => "add",
+                        engram_core::restore::PlannedAction::Replace => "replace",
+                        engram_core::restore::PlannedAction::Unchanged => "unchanged",
+                    },
+                    "bytes": c.bytes,
+                })
+            })
+            .collect();
+
+        if dry_run {
+            return Ok(json!({
+                "generation": generation.device_seq,
+                "dryRun": true,
+                "plan": plan_json,
+                "report": report,
+                "detail": "dry run: nothing was written outside engram's work dir",
+            }));
+        }
+
+        let conflicts: Vec<&engram_core::restore::PlannedChange> = plan
+            .iter()
+            .filter(|c| c.action == engram_core::restore::PlannedAction::Replace)
+            .collect();
+        if !overwrite && !conflicts.is_empty() {
+            let list: Vec<String> =
+                conflicts.iter().map(|c| format!("{}:{}", c.entry_id, c.path)).collect();
+            return Err((
+                "would_overwrite".to_string(),
+                format!(
+                    "{} existing file(s) differ and would be replaced (pass overwrite:true after reviewing a dryRun): {}",
+                    list.len(),
+                    list.join(", ")
+                ),
+            ));
+        }
+
         let mut installed = Vec::new();
         for entry in &entries {
             run.install_entry(&entry.entry_id, &mut journal, &|_| Ok(()))
@@ -764,8 +828,10 @@ impl EngramState {
         Ok(json!({
             "generation": generation.device_seq,
             "restored": installed,
+            "plan": plan_json,
             "report": report,
-            "detail": "restored from locally staged objects; §9 journal in the module store",
+            "preRestoreBackup": keep_backup.then(|| backup_dir.to_string_lossy().into_owned()),
+            "detail": "restored; §9 journal in the module store",
         }))
     }
 }

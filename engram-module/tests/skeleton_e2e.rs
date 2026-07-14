@@ -457,9 +457,26 @@ async fn enroll_and_backup_over_the_wire() {
 
     // restore.run generation 1 into a fresh root: the ORIGINAL bytes
     // come back although the source tree has since changed — the
-    // full backup→restore loop over the wire.
+    // full backup→restore loop over the wire. First a DRY RUN: the
+    // plan reports adds, nothing lands on disk.
     std::fs::write(src.join("tree/a.toml"), b"alpha = MUTATED\n").unwrap();
     let restore_root = daemon.temp_dir.join("restored");
+    let frame = route_request(
+        &mut consumer,
+        route_channel,
+        30,
+        serde_json::json!({ "method": "restore.run", "params": {
+            "generation": 1,
+            "targetRoot": restore_root.to_string_lossy(),
+            "dryRun": true,
+        }}),
+    )
+    .await;
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["result"]["dryRun"], serde_json::json!(true));
+    assert_eq!(body["result"]["plan"][0]["action"], serde_json::json!("add"));
+    assert!(!restore_root.exists(), "dry run must write nothing");
+
     let frame = route_request(
         &mut consumer,
         route_channel,
@@ -520,6 +537,55 @@ async fn enroll_and_backup_over_the_wire() {
     );
     let restored = std::fs::read(restore_root2.join("configs_tree/b.bin")).unwrap();
     assert_eq!(restored, vec![7u8; 100_000]);
+
+    // OVERWRITE GATE: drift a restored file, then restore again WITHOUT
+    // overwrite — typed refusal naming the conflict, file untouched.
+    std::fs::write(restore_root2.join("configs_tree/a.toml"), b"drifted\n").unwrap();
+    let frame = route_request(
+        &mut consumer,
+        route_channel,
+        31,
+        serde_json::json!({ "method": "restore.run", "params": {
+            "generation": 2,
+            "targetRoot": restore_root2.to_string_lossy(),
+        }}),
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Error);
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["code"], serde_json::json!("would_overwrite"));
+    assert_eq!(
+        std::fs::read(restore_root2.join("configs_tree/a.toml")).unwrap(),
+        b"drifted\n",
+        "refused restore must not touch the target"
+    );
+
+    // With overwrite:true it proceeds, and the drifted state is kept
+    // in the pre-restore backup (keepBackup defaults on).
+    let frame = route_request(
+        &mut consumer,
+        route_channel,
+        32,
+        serde_json::json!({ "method": "restore.run", "params": {
+            "generation": 2,
+            "targetRoot": restore_root2.to_string_lossy(),
+            "overwrite": true,
+        }}),
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Response, "{}", String::from_utf8_lossy(&frame.body));
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    let backup = body["result"]["preRestoreBackup"].as_str().unwrap();
+    assert_eq!(
+        std::fs::read(restore_root2.join("configs_tree/a.toml")).unwrap(),
+        b"alpha = 1\n",
+        "generation-2 bytes restored (captured before the mutation)"
+    );
+    assert_eq!(
+        std::fs::read(std::path::Path::new(backup).join("configs_tree/a.toml")).unwrap(),
+        b"drifted\n",
+        "pre-restore state retained in the backup dir"
+    );
 }
 
 /// LIVE cloud publication: the full backup.run with a real deployed

@@ -80,6 +80,30 @@ pub struct RestoreRun<'a> {
     /// Scratch space: temp tree + undo dirs live here.
     pub work_dir: PathBuf,
     pub source: &'a dyn ChunkSource,
+    /// COMMITTED keeps the pre-restore state: the undo dir moves to
+    /// this directory (named per entry) instead of being deleted — a
+    /// successful restore stays reversible until the caller's own
+    /// retention drops the backup. None = classic drop-at-commit.
+    pub retain_backup_dir: Option<PathBuf>,
+}
+
+/// One planned file action, dry-run output (nothing was written).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedChange {
+    pub entry_id: String,
+    pub path: String,
+    pub action: PlannedAction,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlannedAction {
+    /// Path absent at the target — restore adds it.
+    Add,
+    /// Path exists with DIFFERENT content — restore replaces it.
+    Replace,
+    /// Path exists byte-identical — restore rewrites the same bytes.
+    Unchanged,
 }
 
 impl RestoreRun<'_> {
@@ -199,10 +223,66 @@ impl RestoreRun<'_> {
             }
         }
 
-        // COMMIT: drop the undo dir.
-        fs::remove_dir_all(&undo)?;
+        // COMMIT: retain the pre-restore state when a backup dir is
+        // configured (a successful restore stays reversible); drop
+        // otherwise. The was-absent marker travels with it, so a
+        // manual un-restore knows the target should be DELETED.
+        match &self.retain_backup_dir {
+            Some(dir) => {
+                let kept = dir.join(entry_id.replace('/', "_"));
+                if let Some(parent) = kept.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                if kept.exists() {
+                    fs::remove_dir_all(&kept)?;
+                }
+                fs::rename(&undo, &kept)?;
+            }
+            None => fs::remove_dir_all(&undo)?,
+        }
         journal.record(entry_id, RestoreState::Committed);
         Ok(())
+    }
+
+    /// DRY RUN: compare the PREPARED temp tree against the live target
+    /// and report what an install WOULD do — per file: add / replace /
+    /// unchanged (digest compare). Touches nothing outside work_dir;
+    /// call after `prepare`.
+    pub fn plan_entry(&self, entry_id: &str) -> Result<Vec<PlannedChange>, RestoreError> {
+        let tmp = self.temp_root(entry_id);
+        let live = self
+            .targets
+            .get(entry_id)
+            .ok_or_else(|| RestoreError::ValidationFailed(format!("{entry_id}: no target")))?;
+        let mut plan = Vec::new();
+        let mut stack = vec![tmp.clone()];
+        while let Some(dir) = stack.pop() {
+            for e in fs::read_dir(&dir)? {
+                let path = e?.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let rel = path.strip_prefix(&tmp).expect("under tmp").to_string_lossy().into_owned();
+                let staged = fs::read(&path)?;
+                let target = live.join(&rel);
+                let action = match fs::read(&target) {
+                    Err(_) => PlannedAction::Add,
+                    Ok(existing) if blake3::hash(&existing) == blake3::hash(&staged) => {
+                        PlannedAction::Unchanged
+                    }
+                    Ok(_) => PlannedAction::Replace,
+                };
+                plan.push(PlannedChange {
+                    entry_id: entry_id.to_string(),
+                    path: rel,
+                    action,
+                    bytes: staged.len() as u64,
+                });
+            }
+        }
+        plan.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(plan)
     }
 
     /// Roll one entry back: live tree out, undo tree in (or plain
@@ -257,7 +337,7 @@ mod tests {
     use crate::commit::{DataRef, Entry, Item, ItemKind, ObjRef};
     use std::collections::HashMap;
 
-    struct MemJournal(BTreeMap<String, RestoreState>);
+    pub(super) struct MemJournal(pub(super) BTreeMap<String, RestoreState>);
     impl RestoreJournal for MemJournal {
         fn record(&mut self, entry_id: &str, state: RestoreState) {
             self.0.insert(entry_id.to_string(), state);
@@ -267,7 +347,7 @@ mod tests {
         }
     }
 
-    struct MemSource(HashMap<[u8; 16], Vec<u8>>);
+    pub(super) struct MemSource(pub(super) HashMap<[u8; 16], Vec<u8>>);
     impl ChunkSource for MemSource {
         fn fetch(&self, object_id: &[u8; 16]) -> Result<Vec<u8>, RestoreError> {
             self.0
@@ -277,7 +357,7 @@ mod tests {
         }
     }
 
-    fn tempdir(label: &str) -> PathBuf {
+    pub(super) fn tempdir(label: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
             "engram-restore-{label}-{}-{}",
             std::process::id(),
@@ -290,7 +370,11 @@ mod tests {
         d
     }
 
-    fn item_for(path: &str, content: &[u8], object_id: [u8; 16]) -> (Item, ([u8; 16], Vec<u8>)) {
+    pub(super) fn item_for(
+        path: &str,
+        content: &[u8],
+        object_id: [u8; 16],
+    ) -> (Item, ([u8; 16], Vec<u8>)) {
         let digest = *blake3::hash(content).as_bytes();
         (
             Item {
@@ -314,7 +398,7 @@ mod tests {
         )
     }
 
-    fn entry(id: &str, items: Vec<Item>) -> Entry {
+    pub(super) fn entry(id: &str, items: Vec<Item>) -> Entry {
         Entry {
             entry_id: id.into(),
             adapter_version: 1,
@@ -344,6 +428,7 @@ mod tests {
             targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
             work_dir: work.clone(),
             source: &source,
+            retain_backup_dir: None,
         };
         let mut j = MemJournal(BTreeMap::new());
         let report = run.prepare(&entries, &mut j).unwrap();
@@ -365,6 +450,7 @@ mod tests {
             targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
             work_dir: work,
             source: &source,
+            retain_backup_dir: None,
         };
         let mut j = MemJournal(BTreeMap::new());
         run.prepare(&entries, &mut j).unwrap();
@@ -386,6 +472,7 @@ mod tests {
             targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
             work_dir: work,
             source: &source,
+            retain_backup_dir: None,
         };
         let mut j = MemJournal(BTreeMap::new());
         run.prepare(&entries, &mut j).unwrap();
@@ -413,6 +500,7 @@ mod tests {
             targets: BTreeMap::new(),
             work_dir: work,
             source: &source,
+            retain_backup_dir: None,
         };
         for bad in ["/etc/passwd", "../escape", "a/../../b", ""] {
             let mut item = item_for("x", b"y", [9; 16]).0;
@@ -450,6 +538,7 @@ mod tests {
             targets: BTreeMap::from([("e".to_string(), live.clone())]),
             work_dir: work,
             source: &source,
+            retain_backup_dir: None,
         };
         let mut j = MemJournal(BTreeMap::new());
         let report = run.prepare(&entries, &mut j).unwrap();
@@ -472,6 +561,7 @@ mod tests {
             targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
             work_dir: work,
             source: &source,
+            retain_backup_dir: None,
         };
         let mut j = MemJournal(BTreeMap::new());
         run.prepare(&entries, &mut j).unwrap();
@@ -479,5 +569,86 @@ mod tests {
         assert!(err.is_err());
         assert_eq!(j.0["configs/tree"], RestoreState::RolledBack);
         assert!(!live.exists(), "rollback of an absent-before entry deletes");
+    }
+}
+
+#[cfg(test)]
+mod safety_tests {
+    use super::tests::{entry, item_for, tempdir, MemJournal, MemSource};
+    use super::*;
+    use std::collections::HashMap;
+
+    fn fixture(content: &[u8]) -> (MemSource, Vec<Entry>) {
+        let (item, (oid, bytes)) = item_for("f", content, [1; 16]);
+        (MemSource(HashMap::from([(oid, bytes)])), vec![entry("e", vec![item])])
+    }
+
+    /// COMMITTED with a retain dir keeps the pre-restore state
+    /// (including the was-absent marker for un-restore semantics).
+    #[test]
+    fn retained_backup_survives_commit() {
+        let (source, entries) = fixture(b"new bytes");
+        let work = tempdir("retain-work");
+        let live = tempdir("retain-live").join("live");
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("f"), b"precious original").unwrap();
+        let backups = tempdir("retain-bak").join("backups");
+
+        let run = RestoreRun {
+            targets: BTreeMap::from([("e".to_string(), live.clone())]),
+            work_dir: work,
+            source: &source,
+            retain_backup_dir: Some(backups.clone()),
+        };
+        let mut j = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut j).unwrap();
+        run.install_entry("e", &mut j, &|_| Ok(())).unwrap();
+
+        assert_eq!(fs::read(live.join("f")).unwrap(), b"new bytes");
+        assert_eq!(
+            fs::read(backups.join("e").join("f")).unwrap(),
+            b"precious original",
+            "pre-restore state retained after successful commit"
+        );
+        assert_eq!(j.0["e"], RestoreState::Committed);
+    }
+
+    /// plan_entry reports add/replace/unchanged without touching the
+    /// live tree.
+    #[test]
+    fn dry_run_plan_reports_and_writes_nothing() {
+        let (source, entries) = fixture(b"same bytes");
+        let work = tempdir("plan-work");
+        let live = tempdir("plan-live").join("live");
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("f"), b"same bytes").unwrap(); // unchanged
+        fs::write(live.join("extra"), b"kept").unwrap();
+
+        let run = RestoreRun {
+            targets: BTreeMap::from([("e".to_string(), live.clone())]),
+            work_dir: work,
+            source: &source,
+            retain_backup_dir: None,
+        };
+        let mut j = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut j).unwrap();
+        let plan = run.plan_entry("e").unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].action, PlannedAction::Unchanged);
+
+        // Live tree untouched by prepare+plan.
+        assert_eq!(fs::read(live.join("f")).unwrap(), b"same bytes");
+        assert_eq!(fs::read(live.join("extra")).unwrap(), b"kept");
+
+        // Now mutate the target and re-plan: replace + the temp tree
+        // knows nothing of 'extra' (never deleted by restore).
+        fs::write(live.join("f"), b"drifted").unwrap();
+        let plan = run.plan_entry("e").unwrap();
+        assert_eq!(plan[0].action, PlannedAction::Replace);
+
+        // Absent target → everything is Add.
+        fs::remove_dir_all(&live).unwrap();
+        let plan = run.plan_entry("e").unwrap();
+        assert_eq!(plan[0].action, PlannedAction::Add);
     }
 }

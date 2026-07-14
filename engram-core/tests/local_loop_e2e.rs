@@ -165,6 +165,7 @@ fn backup_then_restore_round_trips_byte_identical() {
         targets: BTreeMap::from([("configs/tree".to_string(), live_root.clone())]),
         work_dir: tempdir("work"),
         source: &source,
+        retain_backup_dir: None,
     };
     let mut rj = MemJournal(BTreeMap::new());
     let report = run.prepare(&split.entries, &mut rj).unwrap();
