@@ -849,3 +849,89 @@ fn mint_fixture_jwt(seed: &[u8; 32], sub: &str) -> String {
     let sig = key.sign(input.as_bytes());
     format!("{input}.{}", b64(&sig.to_bytes()))
 }
+
+/// Fleet discovery capture: modules drop engram-catalog.json at their
+/// data-dir roots; backup.run with NO params discovers, captures the
+/// enrolled ones, reports the rest honestly, and restore brings a
+/// discovered module's tree back byte-identical.
+#[tokio::test]
+async fn fleet_discovery_backup() {
+    let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
+
+    // Enroll.
+    let frame = route_request(
+        &mut consumer,
+        route,
+        50,
+        serde_json::json!({ "method": "engram.enroll", "params": {} }),
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Response);
+
+    // Two sibling "modules" in the daemon data home: one enrolled with
+    // a descriptor + real files, one bare.
+    let data_home = daemon.temp_dir.join("data/cortexkit");
+    let alpha = data_home.join("alphamod");
+    std::fs::create_dir_all(alpha.join("docs")).unwrap();
+    std::fs::write(alpha.join("docs/readme.md"), b"alpha docs\n").unwrap();
+    std::fs::write(
+        alpha.join("engram-catalog.json"),
+        r#"{"schema_version":1,"module_id":"alphamod","entries":[
+            {"entry_id":"alphamod/docs","class":"portable","mechanism":"filetree","path":"docs"},
+            {"entry_id":"alphamod/cache","class":"rebuild","mechanism":"filetree","path":"cache"}
+        ]}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(data_home.join("baremod")).unwrap();
+
+    // Fleet backup: no params.
+    let frame = route_request(
+        &mut consumer,
+        route,
+        51,
+        serde_json::json!({ "method": "backup.run", "params": {} }),
+    )
+    .await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "fleet backup should succeed: {}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["result"]["entries"], serde_json::json!(1), "alpha's docs entry");
+    let fleet = body["result"]["fleet"].as_array().unwrap();
+    let statuses: Vec<(String, String)> = fleet
+        .iter()
+        .map(|s| {
+            (
+                s["module"].as_str().unwrap().to_string(),
+                s["status"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert!(statuses.contains(&("alphamod".into(), "captured".into())));
+    assert!(statuses.contains(&("baremod".into(), "not_enrolled".into())));
+
+    // Restore alpha's entry into a fresh root.
+    let restore_root = daemon.temp_dir.join("fleet-restored");
+    let frame = route_request(
+        &mut consumer,
+        route,
+        52,
+        serde_json::json!({ "method": "restore.run", "params": {
+            "generation": 1,
+            "entry": "alphamod/docs",
+            "targetRoot": restore_root.to_string_lossy(),
+        }}),
+    )
+    .await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "restore: {}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    let restored = std::fs::read(restore_root.join("alphamod_docs/readme.md")).unwrap();
+    assert_eq!(restored, b"alpha docs\n");
+}

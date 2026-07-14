@@ -220,7 +220,10 @@ impl Staging<'_> {
     }
 
     /// STAGED journal, encrypted at rest under the INDEX role (V2).
-    fn write_journal(
+    /// Public for multi-plan callers (fleet capture merges per-module
+    /// journals and re-writes the combined one — last write is the
+    /// resume authority).
+    pub fn write_journal(
         &self,
         journal: &Journal,
         mint_object_id: &mut dyn FnMut() -> [u8; 16],

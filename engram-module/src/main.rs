@@ -19,6 +19,7 @@
 //! typed not-implemented errors — never fabricated results.
 
 mod cloud;
+mod fleet;
 mod keystore;
 
 use std::{error::Error, ffi::OsString, fmt, path::PathBuf, sync::Arc};
@@ -561,17 +562,71 @@ impl EngramState {
         let Some(kf) = self.keystore.as_ref() else {
             return Err(("no_storage".into(), "no keystore home".into()));
         };
-        let descriptor_path = params["descriptorPath"]
-            .as_str()
-            .ok_or(("invalid_request".to_string(), "descriptorPath required".to_string()))?;
-        let source_root = params["sourceRoot"]
-            .as_str()
-            .ok_or(("invalid_request".to_string(), "sourceRoot required".to_string()))?;
-
-        let descriptor = std::fs::read_to_string(descriptor_path)
-            .map_err(|e| ("capture_failed".to_string(), format!("reading descriptor: {e}")))?;
-        let plan = engram_core::catalog::plan(&descriptor)
-            .map_err(|e| ("capture_failed".to_string(), format!("descriptor rejected: {e:?}")))?;
+        // Capture set: explicit {descriptorPath, sourceRoot} params
+        // (single-module mode, tests and targeted runs), or — absent
+        // both — FLEET DISCOVERY (SUBC ruling (a)): walk the daemon
+        // data home's module dirs for engram-catalog.json files.
+        let mut capture_set: Vec<(String, engram_core::catalog::CapturePlan, std::path::PathBuf)> =
+            Vec::new();
+        let mut fleet_status: Vec<serde_json::Value> = Vec::new();
+        match (params["descriptorPath"].as_str(), params["sourceRoot"].as_str()) {
+            (Some(descriptor_path), Some(source_root)) => {
+                let descriptor = std::fs::read_to_string(descriptor_path)
+                    .map_err(|e| ("capture_failed".to_string(), format!("reading descriptor: {e}")))?;
+                let plan = engram_core::catalog::plan(&descriptor).map_err(|e| {
+                    ("capture_failed".to_string(), format!("descriptor rejected: {e:?}"))
+                })?;
+                capture_set.push((
+                    plan.module_id.clone(),
+                    plan,
+                    std::path::PathBuf::from(source_root),
+                ));
+            }
+            (None, None) => {
+                // The data home is the keystore dir's parent (the
+                // layout is contract: <data_home>/cortexkit/<module>/).
+                let data_home = kf
+                    .data_dir()
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .ok_or(("no_storage".to_string(), "data dir has no parent".to_string()))?;
+                for found in fleet::discover(&data_home) {
+                    match found {
+                        fleet::ModuleCatalog::Enrolled { module_id, data_dir, plan } => {
+                            fleet_status.push(json!({"module": module_id, "status": "captured"}));
+                            capture_set.push((module_id, plan, data_dir));
+                        }
+                        fleet::ModuleCatalog::NotEnrolled { module_id } => {
+                            if module_id != "engram" {
+                                fleet_status.push(
+                                    json!({"module": module_id, "status": "not_enrolled"}),
+                                );
+                            }
+                        }
+                        fleet::ModuleCatalog::Invalid { module_id, error } => {
+                            // Loud but non-blocking: one module's bad
+                            // descriptor never stops the fleet backup.
+                            fleet_status.push(json!({
+                                "module": module_id, "status": "invalid", "error": error,
+                            }));
+                        }
+                    }
+                }
+                if capture_set.is_empty() {
+                    return Err((
+                        "nothing_to_capture".to_string(),
+                        format!("no enrolled module descriptors found: {fleet_status:?}"),
+                    ));
+                }
+            }
+            _ => {
+                return Err((
+                    "invalid_request".to_string(),
+                    "pass BOTH descriptorPath and sourceRoot, or NEITHER (fleet discovery)"
+                        .to_string(),
+                ));
+            }
+        }
 
         // Staging under the keystore's data dir (module-owned space).
         let mut pub_id = [0u8; 16];
@@ -590,9 +645,28 @@ impl EngramState {
             getrandom::getrandom(&mut id).expect("OS CSPRNG");
             id
         };
-        let journal = staging
-            .capture_filetrees(&plan, std::path::Path::new(source_root), &mut mint)
-            .map_err(|e| ("capture_failed".to_string(), format!("capture: {e:?}")))?;
+        // Capture every module in the set into ONE journal (one
+        // generation covers the fleet; entry_ids are already
+        // module-prefixed by the descriptor convention). The combined
+        // journal is re-written last, making it the resume authority.
+        let mut journal = engram_core::staging::Journal {
+            module_id: "fleet".to_string(),
+            complete: true,
+            ..Default::default()
+        };
+        for (module_id, plan, source_root) in &capture_set {
+            let one = staging
+                .capture_filetrees(plan, source_root, &mut mint)
+                .map_err(|e| {
+                    ("capture_failed".to_string(), format!("capture {module_id}: {e:?}"))
+                })?;
+            for (entry_id, items) in one.entries {
+                journal.entries.insert(entry_id, items);
+            }
+        }
+        staging
+            .write_journal(&journal, &mut mint)
+            .map_err(|e| ("capture_failed".to_string(), format!("journal: {e:?}")))?;
 
         // Wire lens of every staged object (upload set input).
         let mut staged_wire: Vec<([u8; 16], u64)> = Vec::new();
@@ -902,6 +976,7 @@ impl EngramState {
             "pinnedObjects": pinned_objects,
             "published": published,
             "cloud": cloud_detail,
+            "fleet": fleet_status,
             "detail": if published {
                 "captured, committed, and published to the cloud plane"
             } else {
