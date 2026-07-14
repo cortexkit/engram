@@ -221,6 +221,21 @@ pub fn restore_pin(
     build(key, ctx, Operation::RestorePin, [0; 32], op, [0; 16], nonce)
 }
 
+/// GC_UNQUARANTINE (§10.3): explicit rescue out of quarantine during
+/// the grace window. Op body = count u32 || object ids.
+pub fn gc_unquarantine(
+    key: &SigningKey,
+    ctx: &OpContext,
+    ids: &[[u8; 16]],
+    nonce: [u8; 24],
+) -> Vec<u8> {
+    let mut op = (ids.len() as u32).to_le_bytes().to_vec();
+    for id in ids {
+        op.extend_from_slice(id);
+    }
+    build(key, ctx, Operation::GcUnquarantine, [0; 32], op, [0; 16], nonce)
+}
+
 /// GC_PLAN_SUBMIT (§10.3): pass 1 quarantine / pass 2 delete.
 #[allow(clippy::too_many_arguments)]
 pub fn gc_plan(

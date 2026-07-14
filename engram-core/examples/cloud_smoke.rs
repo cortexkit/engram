@@ -194,7 +194,55 @@ fn main() {
     assert!(state.contains("\"chainLen\":1"), "state: {state}");
     println!("state read OK: {state}");
 
-    // ---- 6. §13 purge: request → fence → execute → verify gone ------------
+    // ---- 6. recovery-plane ops (§10/§12.4) against the LIVE Worker -------
+    // These have model-checked + gateway-unit coverage; this exercises
+    // their persistence + fencing on the deployed DO for the first time.
+
+    // (a) JOURNAL_INTENT_APPEND: register a gapless per-device chain.
+    let some_obj = [0x5A; 16];
+    let body = client_ops::journal_intent_append(&device, &ctx, [0x01; 16], 0, some_obj, 0, nonce());
+    let (code, resp) = post(&format!("/account/{account_hex}/op"), &body);
+    assert_eq!(code, 200, "journal intent seq 0: {}", String::from_utf8_lossy(&resp));
+    // A gap (seq 2 before seq 1) rejects.
+    let body = client_ops::journal_intent_append(&device, &ctx, [0x01; 16], 2, some_obj, 1, nonce());
+    let (code, _) = post(&format!("/account/{account_hex}/op"), &body);
+    assert_eq!(code, 409, "gapped intent seq must reject");
+    println!("journal intent append OK (chain + gap reject)");
+
+    // (b) Register a throwaway object G, then RESTORE_PIN the live chunk.
+    let g = [0x6B; 16];
+    let body = client_ops::object_commit(&device, &ctx, g, 4096, nonce());
+    let (code, _) = post(&format!("/account/{account_hex}/op"), &body);
+    assert_eq!(code, 200, "commit throwaway object");
+    let body = client_ops::restore_pin(&device, &ctx, 3600 * 1000, &[object_id], nonce());
+    let (code, resp) = post(&format!("/account/{account_hex}/op"), &body);
+    assert_eq!(code, 200, "restore pin: {}", String::from_utf8_lossy(&resp));
+    assert!(
+        String::from_utf8_lossy(&resp).contains("\"pinGeneration\":1"),
+        "pin generation should be 1: {}",
+        String::from_utf8_lossy(&resp)
+    );
+    println!("restore pin OK (generation 1)");
+
+    // (c) Two-pass GC over G: quarantine (pass 1) then rescue
+    // (unquarantine). expected_heads must match the live head cell.
+    let head_ref = WireRef { object_id, commit_hash: [0x21; 32], key_epoch: 0, encoding_id: 1 };
+    let heads = [([0x01; 16], head_ref)];
+    let body = client_ops::gc_plan(&device, &ctx, 1, 1, &heads, &[g], nonce());
+    let (code, resp) = post(&format!("/account/{account_hex}/op"), &body);
+    assert_eq!(code, 200, "gc pass 1 quarantine: {}", String::from_utf8_lossy(&resp));
+    assert!(String::from_utf8_lossy(&resp).contains("\"quarantined\""), "quarantine ack");
+    // A stale pin generation (0) now rejects — the pin bumped it to 1.
+    let body = client_ops::gc_plan(&device, &ctx, 2, 0, &heads, &[g], nonce());
+    let (code, _) = post(&format!("/account/{account_hex}/op"), &body);
+    assert_eq!(code, 409, "stale pin-generation GC must reject");
+    // Rescue G out of quarantine.
+    let body = client_ops::gc_unquarantine(&device, &ctx, &[g], nonce());
+    let (code, resp) = post(&format!("/account/{account_hex}/op"), &body);
+    assert_eq!(code, 200, "gc unquarantine: {}", String::from_utf8_lossy(&resp));
+    println!("two-pass GC + unquarantine OK (pin-generation fence honored)");
+
+    // ---- 7. §13 purge: request → fence → execute → verify gone ------------
     let body = client_ops::account_purge_request(&device, &ctx, nonce());
     let (code, resp) = post(&format!("/account/{account_hex}/op"), &body);
     assert_eq!(code, 200, "purge request: {}", String::from_utf8_lossy(&resp));
