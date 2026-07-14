@@ -421,6 +421,21 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
+    /// Unix seconds of the most recent recorded generation (0 = never)
+    /// — the scheduler's last-full-capture input.
+    pub fn latest_capture_unix(&self) -> Result<u64, EngramStoreError> {
+        let v = self.inner.with_conn(|conn| {
+            Ok(conn
+                .query_row("SELECT MAX(created_at) FROM generations", [], |r| {
+                    r.get::<_, Option<i64>>(0)
+                })
+                .ok()
+                .flatten()
+                .unwrap_or(0) as u64)
+        })?;
+        Ok(v)
+    }
+
     /// Flip a generation to published=1 after the cloud CAS lands.
     pub fn mark_generation_published(&self, device_seq: u64) -> Result<(), EngramStoreError> {
         self.inner

@@ -22,6 +22,7 @@ mod cloud;
 mod config;
 mod fleet;
 mod keystore;
+mod signals;
 
 use std::{error::Error, ffi::OsString, fmt, path::PathBuf, sync::Arc};
 
@@ -207,6 +208,10 @@ impl ModuleConfig {
 struct EngramState {
     store: Option<engram_store::EngramStore>,
     keystore: Option<keystore::KeystoreFile>,
+    /// One capture at a time — manual backup.run and the §14 scheduler
+    /// serialize here (design §7: one publication per device; the
+    /// loser reports `busy`, never queues silently).
+    capture_busy: std::sync::atomic::AtomicBool,
 }
 
 impl EngramState {
@@ -396,6 +401,12 @@ fn keystore_genesis_wire(out: &engram_core::account::GenesisOutput) -> Vec<u8> {
 /// silently degrades to local-only); a genuinely absent config is
 /// honest local-only mode.
 fn cloud_target(params: &serde_json::Value) -> Option<cloud::CloudTarget> {
+    // §14 stage-only gate (metered network without opt-in): no cloud
+    // target this run — capture stages locally, uploads ride the next
+    // unmetered (or opted-in) run.
+    if params["stageOnly"].as_bool() == Some(true) {
+        return None;
+    }
     if let (Some(base_url), Some(jwt)) =
         (params["workerUrl"].as_str(), params["accountJwt"].as_str())
     {
@@ -576,6 +587,28 @@ impl EngramState {
     /// rule (engram-design-v3.md §9) forbids path guessing:
     /// { "descriptorPath": "...", "sourceRoot": "..." }.
     fn backup_run(&self, params: &serde_json::Value) -> Result<serde_json::Value, (String, String)> {
+        // Serialize captures (manual vs scheduler vs double-send).
+        if self
+            .capture_busy
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return Err(("busy".into(), "a capture is already running".into()));
+        }
+        let result = self.backup_run_inner(params);
+        self.capture_busy.store(false, std::sync::atomic::Ordering::Release);
+        result
+    }
+
+    fn backup_run_inner(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
         let Some(ks) = self.enrollment() else {
             return Err(("not_enrolled".into(), "run engram.enroll first".into()));
         };
@@ -1340,17 +1373,112 @@ where
         }
         None => (None, None),
     };
-    let state = Arc::new(EngramState { store, keystore });
+    let state = Arc::new(EngramState { store, keystore, capture_busy: Default::default() });
 
+    // §14 scheduler: a background cadence loop sampling OS signals and
+    // driving fleet captures. It lives exactly as long as the module
+    // loop (its JoinHandle aborts on exit) and shares the state's
+    // capture_busy serialization with manual runs.
+    let scheduler = tokio::spawn(scheduler_loop(Arc::clone(&state)));
+
+    let result = async {
+        loop {
+            let Some(frame) = read_frame(read_half)
+                .await
+                .map_err(|e| ModuleError::Message(e.to_string()))?
+            else {
+                return Ok(()); // clean EOF: subc closed the connection.
+            };
+            if !handle_frame(frame, &writer, &state).await? {
+                return Ok(());
+            }
+        }
+    }
+    .await;
+    scheduler.abort();
+    result
+}
+
+/// The §14 cadence loop: sample → decide → run → sleep. Decisions are
+/// engram-core's pure scheduler; this loop only feeds it real inputs
+/// (clock, power, network, ledger timestamps) and executes RunFull as
+/// a fleet backup.run (RunIncrements is a no-op until log-stream
+/// capture ships — there is no increment-only mechanism yet, so
+/// battery time simply stays idle within the hard bound, which the
+/// bound then overrides at 24h exactly as §14 specifies).
+async fn scheduler_loop(state: Arc<EngramState>) {
+    const SAMPLE_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
     loop {
-        let Some(frame) = read_frame(read_half)
-            .await
-            .map_err(|e| ModuleError::Message(e.to_string()))?
-        else {
-            return Ok(()); // clean EOF: subc closed the connection.
+        tokio::time::sleep(SAMPLE_EVERY).await;
+        // Enrolled + store present, else nothing to schedule.
+        if state.enrollment().is_none() || state.store.is_none() {
+            continue;
+        }
+        let last_full_unix = state
+            .store
+            .as_ref()
+            .and_then(|s| s.latest_capture_unix().ok())
+            .unwrap_or(0);
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let optin = config::default_path()
+            .and_then(|p| config::load(&p).ok().flatten())
+            .map(|c| c.metered_upload_optin)
+            .unwrap_or(false);
+        let (on_ac, metered, optin) = signals::to_scheduler_flags(
+            signals::sample_power(),
+            signals::sample_network(),
+            optin,
+        );
+        let inputs = engram_core::scheduler::SchedulerInputs {
+            now_ms: now_unix * 1000,
+            on_ac,
+            network_metered: metered,
+            metered_upload_optin: optin,
+            last_full_capture_ms: last_full_unix * 1000,
+            last_any_capture_ms: last_full_unix * 1000,
+            event_trigger_pending: false,
         };
-        if !handle_frame(frame, &writer, &state).await? {
-            return Ok(());
+        match engram_core::scheduler::decide(&inputs) {
+            engram_core::scheduler::Decision::RunFull => {
+                let upload = matches!(
+                    engram_core::scheduler::upload_gate(&inputs),
+                    engram_core::scheduler::UploadGate::Upload
+                );
+                let state = Arc::clone(&state);
+                // Blocking pool — same as the wire-driven path.
+                let outcome = tokio::task::spawn_blocking(move || {
+                    // Fleet discovery params; the metered gate drops the
+                    // cloud half by clearing the config-derived target
+                    // (staging still runs — §14's stage-only rule).
+                    let params = if upload {
+                        serde_json::json!({})
+                    } else {
+                        serde_json::json!({"stageOnly": true})
+                    };
+                    state.backup_run(&params)
+                })
+                .await;
+                match outcome {
+                    Ok(Ok(r)) => {
+                        eprintln!(
+                            "engram scheduler: capture ok (generation {}, published {})",
+                            r["generation"], r["published"]
+                        );
+                    }
+                    Ok(Err((code, msg))) if code == "busy" => {
+                        let _ = msg; // manual run in flight — next tick retries
+                    }
+                    Ok(Err((code, msg))) => {
+                        eprintln!("engram scheduler: capture failed [{code}]: {msg}");
+                    }
+                    Err(join) => eprintln!("engram scheduler: capture panicked: {join}"),
+                }
+            }
+            engram_core::scheduler::Decision::RunIncrements
+            | engram_core::scheduler::Decision::Idle => {}
         }
     }
 }
