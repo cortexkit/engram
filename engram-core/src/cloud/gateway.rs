@@ -101,6 +101,7 @@ pub enum GatewayOk {
     PinSet { pin_generation: u64 },
     Quarantined { count: u64 },
     Deleted { count: u64, freed_bytes: u64 },
+    Unquarantined { count: u64 },
 }
 
 pub struct Gateway {
@@ -159,6 +160,7 @@ impl Gateway {
             Operation::ObjectCommit => self.object_commit(&req, op_body),
             Operation::RestorePin => self.restore_pin(&req, op_body, now_do_ms),
             Operation::GcPlanSubmit => self.gc_plan(&req, op_body, now_do_ms),
+            Operation::GcUnquarantine => self.gc_unquarantine(&req, op_body),
             other => Err(GatewayError::NotImplemented(other)),
         }?;
 
@@ -555,6 +557,47 @@ impl Gateway {
             }
             _ => Err(GatewayError::Malformed),
         }
+    }
+
+    /// GC_UNQUARANTINE (design §10.3): explicit operator/repair path
+    /// out of quarantine during the grace window — the loud recovery
+    /// for a sweep the user disputes. Op body = count u32 || ids.
+    /// All-or-nothing; unquarantined/unknown candidates reject.
+    fn gc_unquarantine(
+        &mut self,
+        req: &SignedReq,
+        op_body: &[u8],
+    ) -> Result<GatewayOk, GatewayError> {
+        let roster = self.roster.as_ref().ok_or(GatewayError::Precondition("no account"))?;
+        verify_req(req, op_body, roster, self.state.account_generation)
+            .map_err(GatewayError::Req)?;
+        let count = u32::from_le_bytes(
+            op_body.get(0..4).ok_or(GatewayError::Malformed)?.try_into().unwrap(),
+        ) as usize;
+        if count == 0 || count > 1 << 20 {
+            return Err(GatewayError::Malformed);
+        }
+        let mut ids: Vec<[u8; 16]> = Vec::with_capacity(count);
+        for i in 0..count {
+            let at = 4 + i * 16;
+            ids.push(op_body.get(at..at + 16).ok_or(GatewayError::Malformed)?.try_into().unwrap());
+        }
+        if op_body.len() != 4 + count * 16 {
+            return Err(GatewayError::Malformed);
+        }
+        for id in &ids {
+            match self.state.objects.get(id) {
+                Some((_, true, _)) => {}
+                _ => return Err(GatewayError::Precondition("unquarantine candidate not eligible")),
+            }
+        }
+        for id in &ids {
+            self.state.objects.get_mut(id).unwrap().1 = false;
+        }
+        // Leaving quarantine invalidates in-flight pass-2 plans exactly
+        // like a new pin would (the two-mark rule's re-pin case).
+        self.state.pin_generation += 1;
+        Ok(GatewayOk::Unquarantined { count: ids.len() as u64 })
     }
 
     fn expire_reservations(&mut self, now_do_ms: u64) {
@@ -1015,10 +1058,10 @@ mod tests {
     #[test]
     fn unimplemented_ops_are_typed() {
         let (mut gw, d, control_head) = fresh_with_genesis();
-        let body = signed(&d, Operation::GcUnquarantine, [0; 32], b"x", control_head, 14);
+        let body = signed(&d, Operation::JournalIntentAppend, [0; 32], b"x", control_head, 14);
         assert_eq!(
             gw.process(&body, 100),
-            Err(GatewayError::NotImplemented(Operation::GcUnquarantine))
+            Err(GatewayError::NotImplemented(Operation::JournalIntentAppend))
         );
     }
 }
@@ -1205,6 +1248,54 @@ mod gc_tests {
         assert!(gw.state.objects.contains_key(&[0xB2; 16]), "pinned survives");
         // 600 seeded + 1000 finalized reservation − 100 deleted.
         assert_eq!(gw.state.used_bytes, 1500);
+    }
+
+    /// The unquarantine escape hatch: rescued objects leave quarantine,
+    /// bump the pin generation (killing in-flight pass-2 plans), and
+    /// survive a re-marked pass 2 that no longer names them.
+    #[test]
+    fn unquarantine_rescues_and_invalidates_pass2() {
+        let (mut gw, d, control_head) = fresh_with_genesis();
+        gw.state.objects.insert([0xA1; 16], (100, false, 0));
+        let heads = gw.state.heads.clone();
+
+        // Quarantine A.
+        let op = gc_body(1, 0, &heads, &[[0xA1; 16]]);
+        let body = signed(&d, Operation::GcPlanSubmit, [0; 32], &op, control_head, 60);
+        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::Quarantined { count: 1 });
+
+        // Rescue it.
+        let mut op = 1u32.to_le_bytes().to_vec();
+        op.extend_from_slice(&[0xA1; 16]);
+        let body = signed(&d, Operation::GcUnquarantine, [0; 32], &op, control_head, 61);
+        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::Unquarantined { count: 1 });
+        assert!(!gw.state.objects[&[0xA1; 16]].1, "left quarantine");
+
+        // Pass 2 against the pre-rescue pin generation: stale.
+        let op = gc_body(2, 0, &heads, &[[0xA1; 16]]);
+        let body = signed(&d, Operation::GcPlanSubmit, [0; 32], &op, control_head, 62);
+        assert_eq!(
+            gw.process(&body, 100),
+            Err(GatewayError::Precondition("gc expectations stale: pins moved"))
+        );
+
+        // Re-marked pass 2 at generation 1 naming the rescued object:
+        // not eligible (it is no longer quarantined).
+        let op = gc_body(2, 1, &heads, &[[0xA1; 16]]);
+        let body = signed(&d, Operation::GcPlanSubmit, [0; 32], &op, control_head, 63);
+        assert_eq!(
+            gw.process(&body, 100),
+            Err(GatewayError::Precondition("delete candidate not eligible"))
+        );
+
+        // Rescuing a never-quarantined object refuses.
+        let mut op = 1u32.to_le_bytes().to_vec();
+        op.extend_from_slice(&[0xA1; 16]);
+        let body = signed(&d, Operation::GcUnquarantine, [0; 32], &op, control_head, 64);
+        assert_eq!(
+            gw.process(&body, 100),
+            Err(GatewayError::Precondition("unquarantine candidate not eligible"))
+        );
     }
 
     /// Pin TTL: expiry releases the roots and a too-long TTL is

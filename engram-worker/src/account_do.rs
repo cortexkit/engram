@@ -239,6 +239,9 @@ impl EngramAccountDo {
                     GatewayOk::Deleted { count, freed_bytes } => {
                         serde_json::json!({"ok":"deleted","count":count,"freedBytes":freed_bytes})
                     }
+                    GatewayOk::Unquarantined { count } => {
+                        serde_json::json!({"ok":"unquarantined","count":count})
+                    }
                 };
                 Response::from_json(&payload)
             }
