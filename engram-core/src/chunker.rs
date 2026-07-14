@@ -68,6 +68,14 @@ impl Gear {
         out
     }
 
+    /// Streaming chunker over this gear: feed bytes incrementally,
+    /// complete chunks come out — bounded memory (≤ MAX_CHUNK + one
+    /// feed's length buffered), identical boundaries to
+    /// `chunk_lengths` on the concatenated input.
+    pub fn stream(&self) -> StreamChunker<'_> {
+        StreamChunker { gear: self, buf: Vec::with_capacity(TARGET_CHUNK), out: Vec::new() }
+    }
+
     /// One FastCDC cut point on `data` (length of the first chunk).
     fn cut(&self, data: &[u8]) -> usize {
         let n = data.len();
@@ -95,6 +103,49 @@ impl Gear {
             i += 1;
         }
         end
+    }
+}
+
+/// Incremental CDC (design §5.1 over a stream): the memory-bounded
+/// front end for capture paths that must not read whole files —
+/// `feed` buffers at most MAX_CHUNK before emitting, `finish` flushes
+/// the sub-minimum tail. Boundary-identical to the batch path because
+/// `cut` only ever needs MAX_CHUNK bytes of lookahead.
+pub struct StreamChunker<'a> {
+    gear: &'a Gear,
+    buf: Vec<u8>,
+    out: Vec<Vec<u8>>,
+}
+
+impl StreamChunker<'_> {
+    /// Feed more bytes; returns complete chunks ready to seal (may be
+    /// empty). A chunk is emitted only when the buffer holds enough
+    /// lookahead (MAX_CHUNK past the candidate cut) OR the cut is
+    /// unconditionally final (buffer ≥ 2×MAX_CHUNK guarantees at least
+    /// one emission).
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
+        self.buf.extend_from_slice(bytes);
+        // Emit while a cut decision cannot change with more input: the
+        // batch `cut` inspects at most MAX_CHUNK bytes, so any cut
+        // found while the buffer holds > MAX_CHUNK bytes is final.
+        while self.buf.len() > MAX_CHUNK {
+            let len = self.gear.cut(&self.buf);
+            let rest = self.buf.split_off(len);
+            let chunk = std::mem::replace(&mut self.buf, rest);
+            self.out.push(chunk);
+        }
+        std::mem::take(&mut self.out)
+    }
+
+    /// End of stream: flush remaining buffered bytes as final chunks.
+    pub fn finish(mut self) -> Vec<Vec<u8>> {
+        while !self.buf.is_empty() {
+            let len = self.gear.cut(&self.buf);
+            let rest = self.buf.split_off(len);
+            let chunk = std::mem::replace(&mut self.buf, rest);
+            self.out.push(chunk);
+        }
+        self.out
     }
 }
 
@@ -177,5 +228,47 @@ mod tests {
         let g = gear(4);
         let d = data(10_000, 5);
         assert_eq!(g.chunk_lengths(&d), vec![10_000]);
+    }
+
+    /// The streaming front end must produce EXACTLY the batch
+    /// boundaries regardless of feed granularity, with bounded
+    /// buffering — the §5.1 incremental-sealing obligation's core.
+    #[test]
+    fn stream_matches_batch_at_any_feed_size() {
+        let g = gear(5);
+        let d = data(20 * 1024 * 1024, 11);
+        let batch = g.chunk_lengths(&d);
+
+        for feed_size in [4096, 65536, 1024 * 1024, 7 * 1024 * 1024] {
+            let mut s = g.stream();
+            let mut lens = Vec::new();
+            for piece in d.chunks(feed_size) {
+                for c in s.feed(piece) {
+                    lens.push(c.len());
+                }
+            }
+            for c in s.finish() {
+                lens.push(c.len());
+            }
+            assert_eq!(lens, batch, "feed_size {feed_size} diverged from batch");
+        }
+    }
+
+    /// Reassembly sanity: streamed chunks concatenate to the input.
+    #[test]
+    fn stream_chunks_reassemble() {
+        let g = gear(6);
+        let d = data(9 * 1024 * 1024, 13);
+        let mut s = g.stream();
+        let mut all = Vec::new();
+        for piece in d.chunks(100_000) {
+            for c in s.feed(piece) {
+                all.extend_from_slice(&c);
+            }
+        }
+        for c in s.finish() {
+            all.extend_from_slice(&c);
+        }
+        assert_eq!(all, d);
     }
 }

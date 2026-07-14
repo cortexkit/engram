@@ -121,8 +121,8 @@ impl Staging<'_> {
                             .expect("walk stays under root")
                             .to_string_lossy()
                             .into_owned();
-                        let content = fs::read(&file)?;
-                        let mut item = self.stage_bytes(&content, mint_object_id, &gear)?;
+                        let mut fh = fs::File::open(&file)?;
+                        let mut item = self.stage_stream(&mut fh, mint_object_id, &gear)?;
                         item.path = rel;
                         items.push(item);
                     }
@@ -165,47 +165,71 @@ impl Staging<'_> {
         Ok(journal)
     }
 
-    /// Chunk + seal one blob of source bytes into staged chunk objects.
-    /// The returned item carries an empty path — the caller names it.
-    pub(crate) fn stage_bytes(
+    /// Seal one complete chunk into staging (write + fsync).
+    fn seal_chunk(
         &self,
-        content: &[u8],
+        piece: &[u8],
+        mint_object_id: &mut dyn FnMut() -> [u8; 16],
+    ) -> Result<ChunkRef, StageError> {
+        let object_id = mint_object_id();
+        let wire = seal(
+            self.bmk,
+            &self.ctx(object_id, ObjectType::Chunk),
+            &fresh_nonce(),
+            piece,
+        )?;
+        let f = self.dir.join(hex(&object_id));
+        let mut fh = fs::File::create(&f)?;
+        fh.write_all(&wire)?;
+        fh.sync_all()?;
+        Ok(ChunkRef {
+            object_id,
+            digest: *blake3::hash(piece).as_bytes(),
+            raw_len: piece.len() as u64,
+        })
+    }
+
+    /// Stage one source stream INCREMENTALLY (the flat-memory path:
+    /// bounded by the reader's buffer + the chunker's ≤ MAX_CHUNK
+    /// lookahead — never the whole source). Used by every file-capture
+    /// path and, when the owner-export contract lands, by the export
+    /// route's chunk consumer.
+    pub fn stage_stream(
+        &self,
+        reader: &mut dyn std::io::Read,
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         gear: &Gear,
     ) -> Result<StagedItem, StageError> {
-        let digest = *blake3::hash(content).as_bytes();
+        let mut stream = gear.stream();
+        let mut hasher = blake3::Hasher::new();
         let mut chunks = Vec::new();
-        let mut off = 0;
-        for len in gear.chunk_lengths(content) {
-            let piece = &content[off..off + len];
-            off += len;
-            let object_id = mint_object_id();
-            let wire = seal(
-                self.bmk,
-                &self.ctx(object_id, ObjectType::Chunk),
-                &fresh_nonce(),
-                piece,
-            )?;
-            let f = self.dir.join(hex(&object_id));
-            let mut fh = fs::File::create(&f)?;
-            fh.write_all(&wire)?;
-            fh.sync_all()?;
-            chunks.push(ChunkRef {
-                object_id,
-                digest: *blake3::hash(piece).as_bytes(),
-                raw_len: piece.len() as u64,
-            });
+        let mut raw_len = 0u64;
+        let mut buf = vec![0u8; 1024 * 1024];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            raw_len += n as u64;
+            hasher.update(&buf[..n]);
+            for piece in stream.feed(&buf[..n]) {
+                chunks.push(self.seal_chunk(&piece, mint_object_id)?);
+            }
+        }
+        for piece in stream.finish() {
+            chunks.push(self.seal_chunk(&piece, mint_object_id)?);
         }
         Ok(StagedItem {
             path: String::new(),
-            raw_len: content.len() as u64,
-            digest,
+            raw_len,
+            digest: *hasher.finalize().as_bytes(),
             chunks,
         })
     }
 
-    /// Stage one on-disk file (used by the WholeDb snapshot path; the
-    /// caller owns the file's lifecycle — e.g. delete-after-seal).
+    /// Stage one on-disk file via the incremental path (WholeDb
+    /// snapshots and large tree files; the caller owns the file's
+    /// lifecycle — e.g. delete-after-seal).
     pub(crate) fn stage_file(
         &self,
         _entry_id: &str,
@@ -213,8 +237,8 @@ impl Staging<'_> {
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
     ) -> Result<StagedItem, StageError> {
         let gear = Gear::derive(self.bmk);
-        let content = fs::read(file)?;
-        let mut item = self.stage_bytes(&content, mint_object_id, &gear)?;
+        let mut fh = fs::File::open(file)?;
+        let mut item = self.stage_stream(&mut fh, mint_object_id, &gear)?;
         item.path = "db".to_string();
         Ok(item)
     }
