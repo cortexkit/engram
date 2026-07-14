@@ -684,6 +684,57 @@ async fn live_cloud_backup_publishes() {
     let restored = std::fs::read(restore_root.join("configs_tree/live.txt")).unwrap();
     assert_eq!(restored, b"live cloud bytes\n", "cloud round trip is byte-identical");
 
+    // ---- STAGED-DIR RETENTION ----------------------------------------
+    // A second cloud publication sweeps the FIRST generation's staging
+    // (published + older), keeps its own, and restore of generation 1
+    // still works via cloud GETs.
+    std::fs::write(src.join("tree/live.txt"), b"second generation\n").unwrap();
+    let frame = route_request(
+        &mut consumer,
+        route,
+        45,
+        serde_json::json!({ "method": "backup.run", "params": {
+            "descriptorPath": descriptor_path.to_string_lossy(),
+            "sourceRoot": src.to_string_lossy(),
+            "workerUrl": worker_url,
+            "accountJwt": jwt,
+        }}),
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Response, "{}", String::from_utf8_lossy(&frame.body));
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["result"]["published"], serde_json::json!(true));
+    let staging_root2 = daemon.temp_dir.join("data/cortexkit/engram/staging");
+    let remaining: Vec<_> = std::fs::read_dir(&staging_root2)
+        .map(|rd| rd.flatten().count())
+        .into_iter()
+        .collect();
+    assert_eq!(remaining, vec![1], "only the newest published staging dir survives");
+
+    let g1_root = daemon.temp_dir.join("g1-after-retention");
+    let frame = route_request(
+        &mut consumer,
+        route,
+        46,
+        serde_json::json!({ "method": "restore.run", "params": {
+            "generation": 1,
+            "targetRoot": g1_root.to_string_lossy(),
+            "workerUrl": worker_url,
+            "accountJwt": jwt,
+        }}),
+    )
+    .await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "generation 1 must restore from cloud after its staging was swept: {}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    assert_eq!(
+        std::fs::read(g1_root.join("configs_tree/live.txt")).unwrap(),
+        b"live cloud bytes\n"
+    );
+
     // ---- TOTAL-LOSS DRILL --------------------------------------------
     // A SECOND daemon with a fresh, empty data home = a brand-new
     // machine holding nothing but {account id + recovery code + JWT}.
@@ -747,8 +798,8 @@ async fn live_cloud_backup_publishes() {
     );
     let restored = std::fs::read(recovered_data.join("configs_tree/live.txt")).unwrap();
     assert_eq!(
-        restored, b"live cloud bytes\n",
-        "the lost machine's data is back from nothing but the code"
+        restored, b"second generation\n",
+        "the lost machine's LATEST data (the cloud head) is back from nothing but the code"
     );
 
     // Point-in-time by seq still refuses honestly (no local ledger).

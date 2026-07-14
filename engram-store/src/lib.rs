@@ -347,6 +347,29 @@ impl EngramStore {
         }))
     }
 
+    /// pub_ids of PUBLISHED generations strictly older than the given
+    /// device_seq — the staged-dir retention sweep's input (staged
+    /// objects are deletable once the cloud holds them; the newest
+    /// published generation's staging stays as a warm restore cache).
+    pub fn published_pub_ids_before(
+        &self,
+        device_seq: u64,
+    ) -> Result<Vec<[u8; 16]>, EngramStoreError> {
+        let rows = self.inner.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT pub_id FROM generations WHERE published = 1 AND device_seq < ?1",
+            )?;
+            let ids = stmt
+                .query_map(params![device_seq as i64], |r| r.get::<_, Vec<u8>>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(ids)
+        })?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|v| v.try_into().ok())
+            .collect())
+    }
+
     /// Flip a generation to published=1 after the cloud CAS lands.
     pub fn mark_generation_published(&self, device_seq: u64) -> Result<(), EngramStoreError> {
         self.inner

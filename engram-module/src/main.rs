@@ -807,16 +807,23 @@ impl EngramState {
                 .map_err(|e| ("staging_read_failed".to_string(), format!("{e}")))?;
             uploads.push((manifest_object_id, manifest_wire));
 
-            let expected_head = latest.as_ref().and_then(|(_, hash, published)| {
-                // Only a PUBLISHED predecessor exists as the cloud cell
-                // value; a local-only chain publishes from empty.
-                published.then_some(cloud::WireRefOwned {
-                    object_id: [0; 16],
-                    commit_hash: *hash,
-                    key_epoch: 0,
-                    encoding_id: 1,
-                })
-            });
+            // Only a PUBLISHED predecessor exists as the cloud cell
+            // value; a local-only chain publishes from empty. The cell
+            // stores the FULL CommitRef, so the expected value must
+            // carry the real manifest object id from the ledger row.
+            let expected_head = match &latest {
+                Some((seq_prev, _, true)) => store
+                    .generation(Some(*seq_prev))
+                    .ok()
+                    .flatten()
+                    .map(|g| cloud::WireRefOwned {
+                        object_id: g.manifest_object_id,
+                        commit_hash: g.commit_hash,
+                        key_epoch: 0,
+                        encoding_id: 1,
+                    }),
+                _ => None,
+            };
             let intent = intent_digest_of(&uploads, &split.pin_ids, &commit_hash);
             let result = cloud::publish_blocking(
                 &target,
@@ -846,6 +853,19 @@ impl EngramState {
                         .map_err(|e| ("store_failed".to_string(), format!("{e}")))?;
                     published = true;
                     cloud_detail = resp;
+                    // Staged-dir retention: once THIS publication is
+                    // cloud-acked, older published generations' staging
+                    // is redundant (restore falls back to cloud GETs).
+                    // The newest published staging stays as a warm
+                    // cache. Best-effort: a failed delete costs disk,
+                    // never correctness.
+                    if let Ok(old) = store.published_pub_ids_before(seq) {
+                        for pub_id in old {
+                            let dir =
+                                kf.data_dir().join("staging").join(hex16(&pub_id));
+                            let _ = std::fs::remove_dir_all(dir);
+                        }
+                    }
                 }
                 Err(e) => {
                     // Stop-loudly discipline (design §12.2): a failed
