@@ -221,22 +221,96 @@ impl EngramState {
 
     /// `backup.status` — the design's status contract (§13/§15 of
     /// docs/engram-design-v3.md): every field reported from real
-    /// state, never aspirational.
+    /// state, never aspirational. Staleness is LOUD (§14/§15): a
+    /// never-captured or >24h-stale account reads as an error-class
+    /// status, not a quiet field.
     fn status(&self) -> serde_json::Value {
         let enrollment = self.enrollment();
+
+        // Latest generation + staleness from the ledger.
+        let latest = self.store.as_ref().and_then(|s| s.latest_generation().ok().flatten());
+        let last_capture_unix =
+            self.store.as_ref().and_then(|s| s.latest_capture_unix().ok()).unwrap_or(0);
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let staleness = if enrollment.is_none() {
+            "not_enrolled"
+        } else {
+            let i = engram_core::scheduler::SchedulerInputs {
+                now_ms: now_unix * 1000,
+                on_ac: true,
+                network_metered: false,
+                metered_upload_optin: false,
+                last_full_capture_ms: last_capture_unix * 1000,
+                last_any_capture_ms: last_capture_unix * 1000,
+                event_trigger_pending: false,
+            };
+            match engram_core::scheduler::staleness(&i) {
+                engram_core::scheduler::Staleness::Fresh => "fresh",
+                engram_core::scheduler::Staleness::Behind => "behind",
+                engram_core::scheduler::Staleness::StaleLoud => "STALE: no backup within 24h",
+            }
+        };
+
+        // Fleet view + excluded entries from live discovery (the same
+        // walk backup.run uses — status never invents a catalog).
+        let mut fleet = Vec::new();
+        let mut excluded = Vec::new();
+        if let Some(kf) = self.keystore.as_ref() {
+            if let Some(data_home) = kf.data_dir().parent() {
+                for found in fleet::discover(data_home) {
+                    match found {
+                        fleet::ModuleCatalog::Enrolled { module_id, plan, .. } => {
+                            for (entry_id, class) in &plan.excluded {
+                                excluded.push(json!({
+                                    "entryId": entry_id,
+                                    "class": format!("{class:?}"),
+                                }));
+                            }
+                            fleet.push(json!({
+                                "module": module_id,
+                                "status": "enrolled",
+                                "entries": plan.include.len(),
+                            }));
+                        }
+                        fleet::ModuleCatalog::NotEnrolled { module_id } => {
+                            if module_id != "engram" {
+                                fleet.push(json!({"module": module_id, "status": "not_enrolled"}));
+                            }
+                        }
+                        fleet::ModuleCatalog::Invalid { module_id, error } => {
+                            fleet.push(json!({
+                                "module": module_id, "status": "invalid", "error": error,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
         json!({
             "enrolled": enrollment.is_some(),
             "account": enrollment.as_ref().map(|k| hex16(&k.account_id)),
             "devicePseudonym": enrollment.as_ref().map(|k| hex16(&k.device_pseudonym)),
-            "lastGeneration": null,
-            "excludedEntries": [],
+            "lastGeneration": latest.as_ref().map(|(seq, _, published)| json!({
+                "generation": seq,
+                "published": published,
+                "capturedUnix": last_capture_unix,
+            })),
+            "staleness": staleness,
+            "fleet": fleet,
+            "excludedEntries": excluded,
             "storeReady": self.store.is_some(),
             "stage": {
-                "backup": if enrollment.is_some() { "enrolled_no_cloud" } else { "not_enrolled" },
+                "backup": match (&enrollment, &latest) {
+                    (None, _) => "not_enrolled",
+                    (Some(_), Some((_, _, true))) => "cloud_backed",
+                    (Some(_), _) => "enrolled_local_only",
+                },
                 "resume": "not_available",
             },
-            "detail": "engram: local pipeline + enrollment live; cloud plane \
-                       deployment pending",
         })
     }
 

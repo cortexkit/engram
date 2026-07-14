@@ -453,7 +453,9 @@ async fn enroll_and_backup_over_the_wire() {
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(body["result"]["enrolled"], serde_json::json!(true));
     assert_eq!(body["result"]["account"], serde_json::json!(account));
-    assert_eq!(body["result"]["stage"]["backup"], serde_json::json!("enrolled_no_cloud"));
+    assert_eq!(body["result"]["stage"]["backup"], serde_json::json!("enrolled_local_only"));
+    assert_eq!(body["result"]["lastGeneration"]["generation"], serde_json::json!(2));
+    assert_eq!(body["result"]["staleness"], serde_json::json!("fresh"));
 
     // restore.run generation 1 into a fresh root: the ORIGINAL bytes
     // come back although the source tree has since changed — the
