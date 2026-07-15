@@ -65,8 +65,8 @@ const MIGRATIONS: &[Migration] = &[Migration {
             restore_id BLOB NOT NULL,           -- 16 bytes per restore run
             entry_id TEXT NOT NULL,
             state TEXT NOT NULL CHECK (state IN (
-                'prepared','installed','validated_offline','seeded',
-                'committed','rolled_back'
+                'prepared','installing','installed','validated_offline',
+                'seeded','committed','rolled_back'
             )),
             detail_blob BLOB,                   -- §4-sealed step detail (paths)
             updated_at INTEGER NOT NULL,

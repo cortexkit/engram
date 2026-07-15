@@ -66,6 +66,7 @@ impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
         use engram_core::restore::RestoreState as S;
         let state_str = match state {
             S::Prepared => "prepared",
+            S::Installing => "installing",
             S::Installed => "installed",
             S::ValidatedOffline => "validated_offline",
             S::Committed => "committed",
@@ -94,6 +95,7 @@ impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
                     .filter_map(|r| {
                         let s = match r.state.as_str() {
                             "prepared" => S::Prepared,
+                            "installing" => S::Installing,
                             "installed" => S::Installed,
                             "validated_offline" => S::ValidatedOffline,
                             "committed" => S::Committed,

@@ -38,6 +38,13 @@ pub trait RestoreJournal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestoreState {
     Prepared,
+    /// Durable INTENT recorded BEFORE any live-tree mutation (§9
+    /// journal-before-mutation). A crash anywhere in the install
+    /// window is observed as Installing and rolled back; without this
+    /// state the window sat at Prepared, which recover() ignores —
+    /// leaving the parked prior state stranded and the live path empty
+    /// (the restore data-loss class).
+    Installing,
     Installed,
     ValidatedOffline,
     Committed,
@@ -212,6 +219,13 @@ impl RestoreRun<'_> {
             .ok_or_else(|| RestoreError::ValidationFailed(format!("{entry_id}: no target")))?
             .clone();
 
+        // INTENT BEFORE MUTATION (§9): record Installing while the
+        // live tree is still untouched, so a crash ANYWHERE in the swap
+        // window is observed and rolled back. Without this the window
+        // sat at Prepared — which recover() skips — stranding the parked
+        // prior state and leaving the live path empty (data loss).
+        journal.record(entry_id, RestoreState::Installing);
+
         // INSTALL: park the prior state, swap the temp tree in.
         if let Some(parent) = undo.parent() {
             fs::create_dir_all(parent)?;
@@ -312,12 +326,24 @@ impl RestoreRun<'_> {
     ) -> Result<(), RestoreError> {
         let undo = self.undo_root(entry_id);
         let live = &self.targets[entry_id];
+        // CRITICAL: if nothing was parked, the live tree is still its
+        // pristine original (present-original or absent) — a crash after
+        // the Installing record but before the first rename. Touch
+        // NOTHING; deleting live here would destroy the very data we are
+        // protecting (the restore data-loss class).
+        if !undo.exists() {
+            journal.record(entry_id, RestoreState::RolledBack);
+            return Ok(());
+        }
+        // undo exists ⇒ the original was parked (rename is atomic, so
+        // undo holds the WHOLE original). live now holds new content (or
+        // nothing, if we crashed mid-swap): remove it, then restore.
         if live.exists() {
             fs::remove_dir_all(live)?;
         }
         if undo.join(".engram-was-absent").exists() {
             fs::remove_dir_all(&undo)?;
-        } else if undo.exists() {
+        } else {
             fs::rename(&undo, live)?;
         }
         journal.record(entry_id, RestoreState::RolledBack);
@@ -333,7 +359,12 @@ impl RestoreRun<'_> {
         let states = journal.states();
         let mut rolled = Vec::new();
         for (entry_id, state) in states {
-            if matches!(state, RestoreState::Installed | RestoreState::ValidatedOffline) {
+            if matches!(
+                state,
+                RestoreState::Installing
+                    | RestoreState::Installed
+                    | RestoreState::ValidatedOffline
+            ) {
                 self.rollback_entry(&entry_id, journal)?;
                 rolled.push(entry_id);
             }
@@ -477,6 +508,67 @@ mod tests {
         assert_eq!(j.0["configs/tree"], RestoreState::RolledBack);
         // Prior state is back, byte-exact.
         assert_eq!(fs::read(live.join("a.toml")).unwrap(), b"alpha = 1\n");
+    }
+
+    /// §9 journal-before-mutation: a crash ANYWHERE in the install
+    /// window must not lose the pristine original. This drives the two
+    /// dangerous sub-windows explicitly against the durable journal.
+    #[test]
+    fn crash_in_install_window_never_loses_original() {
+        // Sub-window A: crash AFTER the Installing record but BEFORE the
+        // live->undo rename (undo does not exist; live is pristine). The
+        // recovery must touch nothing.
+        {
+            let (work, live, source, entries) = run_setup("win-a");
+            fs::create_dir_all(&live).unwrap();
+            fs::write(live.join("a.toml"), b"alpha = 1\n").unwrap();
+            let run = RestoreRun {
+                targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
+                work_dir: work,
+                source: &source,
+                retain_backup_dir: None,
+            };
+            let mut j = MemJournal(BTreeMap::new());
+            run.prepare(&entries, &mut j).unwrap();
+            // Simulate the crash: only the intent landed, no rename ran.
+            j.record("configs/tree", RestoreState::Installing);
+            let rolled = run.recover(&mut j).unwrap();
+            assert_eq!(rolled, vec!["configs/tree".to_string()]);
+            assert_eq!(
+                fs::read(live.join("a.toml")).unwrap(),
+                b"alpha = 1\n",
+                "pristine original must survive a pre-rename crash"
+            );
+        }
+        // Sub-window B: crash AFTER live->undo rename but BEFORE the
+        // Installed record (journal still at Installing; original parked
+        // in undo, live path empty). Recovery restores from undo.
+        {
+            let (work, live, source, entries) = run_setup("win-b");
+            fs::create_dir_all(&live).unwrap();
+            fs::write(live.join("a.toml"), b"alpha = 1\n").unwrap();
+            let run = RestoreRun {
+                targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
+                work_dir: work,
+                source: &source,
+                retain_backup_dir: None,
+            };
+            let mut j = MemJournal(BTreeMap::new());
+            run.prepare(&entries, &mut j).unwrap();
+            j.record("configs/tree", RestoreState::Installing);
+            // Simulate the partial mutation: original parked, live gone.
+            let undo = run.undo_root("configs/tree");
+            fs::create_dir_all(undo.parent().unwrap()).unwrap();
+            fs::rename(&live, &undo).unwrap();
+            assert!(!live.exists(), "precondition: live path emptied by the swap");
+            let rolled = run.recover(&mut j).unwrap();
+            assert_eq!(rolled, vec!["configs/tree".to_string()]);
+            assert_eq!(
+                fs::read(live.join("a.toml")).unwrap(),
+                b"alpha = 1\n",
+                "parked original must be restored from undo"
+            );
+        }
     }
 
     /// Streaming reassembly: a multi-chunk item restores byte-exact,
