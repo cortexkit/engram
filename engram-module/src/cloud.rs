@@ -402,8 +402,11 @@ impl CloudTarget {
             v
         };
 
-        // 1. RESERVE (admission = the only quota check).
+        // 1. RESERVE (admission = the only quota check). The reservation
+        // authorizes exactly this publication's upload object-ids
+        // (audit #2b) — every PUT below is checked against them.
         let total: u64 = p.uploads.iter().map(|(_, w)| w.len() as u64).sum();
+        let upload_ids: Vec<[u8; 16]> = p.uploads.iter().map(|(id, _)| *id).collect();
         let body = client_ops::object_reserve(
             device_key,
             &ctx,
@@ -412,6 +415,7 @@ impl CloudTarget {
             p.intent_digest,
             total,
             &p.pins,
+            &upload_ids,
             nonce(),
         );
         self.post_op(&p.account_id, body)?;

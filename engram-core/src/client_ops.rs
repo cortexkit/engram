@@ -101,9 +101,10 @@ pub fn object_reserve(
     intent_digest: [u8; 32],
     total_bytes: u64,
     pins: &[[u8; 16]],
+    upload_ids: &[[u8; 16]],
     nonce: [u8; 24],
 ) -> Vec<u8> {
-    let mut op = Vec::with_capacity(64 + pins.len() * 16);
+    let mut op = Vec::with_capacity(68 + (pins.len() + upload_ids.len()) * 16);
     op.extend_from_slice(&pub_id);
     op.extend_from_slice(&attempt.to_le_bytes());
     op.extend_from_slice(&intent_digest);
@@ -111,6 +112,12 @@ pub fn object_reserve(
     op.extend_from_slice(&(pins.len() as u32).to_le_bytes());
     for p in pins {
         op.extend_from_slice(p);
+    }
+    // Authorized upload set (audit #2b): the object-ids the DO admits
+    // for a publication-class PUT under this reservation.
+    op.extend_from_slice(&(upload_ids.len() as u32).to_le_bytes());
+    for u in upload_ids {
+        op.extend_from_slice(u);
     }
     build(key, ctx, Operation::ObjectReserve, [0; 32], op, pub_id, nonce)
 }
@@ -334,7 +341,7 @@ mod tests {
         ctx.control_head = head;
 
         // Reserve → commit an object → head CAS finalizes.
-        let body = object_reserve(&d, &ctx, [0x10; 16], 0, [0x77; 32], 4096, &[], nonce());
+        let body = object_reserve(&d, &ctx, [0x10; 16], 0, [0x77; 32], 4096, &[], &[[0x20; 16]], nonce());
         assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::Reserved);
         let body = object_commit(&d, &ctx, [0x20; 16], 4096, nonce());
         assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::ObjectCommitted);

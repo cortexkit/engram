@@ -108,16 +108,20 @@ fn main() {
     ctx.control_head = control_head;
 
     // ---- 2. reserve → PUT → commit → head CAS ----------------------------
+    // Mint the object id FIRST so the reservation can authorize it
+    // (§2b: a PUT is admitted only if an open reservation named it).
+    let mut object_id = [0u8; 16];
+    getrandom::getrandom(&mut object_id).expect("rng");
     let pub_id = [0x10; 16];
     let intent = [0x77; 32];
-    let body = client_ops::object_reserve(&device, &ctx, pub_id, 0, intent, 4096, &[], nonce());
+    let body = client_ops::object_reserve(
+        &device, &ctx, pub_id, 0, intent, 4096, &[], &[object_id], nonce(),
+    );
     let (code, resp) = post(&format!("/account/{account_hex}/op"), &body);
     assert_eq!(code, 200, "reserve: {}", String::from_utf8_lossy(&resp));
     println!("reserve OK");
 
-    // A real sealed chunk.
-    let mut object_id = [0u8; 16];
-    getrandom::getrandom(&mut object_id).expect("rng");
+    // A real sealed chunk under the reserved id.
     let obj_ctx = ObjectContext {
         account_id,
         keyset_id: [0xBB; 16],

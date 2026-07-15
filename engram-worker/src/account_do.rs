@@ -50,6 +50,12 @@ impl DurableObject for EngramAccountDo {
                 let body = req.bytes().await?;
                 self.handle_op(&body, bootstrap).await
             }
+            (Method::Get, p) if p.contains("/authorize-upload/") => {
+                // §2b: is this publication-class object authorized by an
+                // open reservation? Path: /account/<id>/authorize-upload/<oid>.
+                let oid = path.trim_matches('/').rsplit('/').next().unwrap_or_default();
+                self.authorize_upload(oid).await
+            }
             (Method::Get, p) if p.ends_with("/state") => self.read_view().await,
             (Method::Delete, p) if p.ends_with("/purge") => {
                 // Path shape: /account/<hex>/purge — the account id is
@@ -90,7 +96,10 @@ const KEY_RESERVATIONS: &str = "reservations";
 
 /// Storage row for one reservation: (intent_digest bytes, bytes,
 /// pin hex ids, state, expires_do_ms) keyed "hex_pub_id:attempt".
-type StoredReservations = std::collections::BTreeMap<String, (Vec<u8>, u64, Vec<String>, u8, u64)>;
+// (intent, bytes, pin_hex, state, expires, upload_hex) keyed
+// "hex_pub_id:attempt".
+type StoredReservations =
+    std::collections::BTreeMap<String, (Vec<u8>, u64, Vec<String>, u8, u64, Vec<String>)>;
 const KEY_OBJECTS: &str = "objects";
 const KEY_QUOTA: &str = "quota";
 const KEY_PINS: &str = "restore_pins";
@@ -160,7 +169,7 @@ impl EngramAccountDo {
                 gs.objects.insert(oid, row);
             }
         }
-        for (key, (intent, bytes, pin_hex, st, exp)) in reservations {
+        for (key, (intent, bytes, pin_hex, st, exp, upload_hex)) in reservations {
             let Some((hex_pub, attempt_s)) = key.split_once(':') else { continue };
             let (Some(pub_id), Ok(attempt), Ok(intent_digest)) = (
                 hex_to_array::<16>(hex_pub),
@@ -170,6 +179,7 @@ impl EngramAccountDo {
                 continue;
             };
             let pins = pin_hex.iter().filter_map(|h| hex_to_array::<16>(h)).collect();
+            let upload_ids = upload_hex.iter().filter_map(|h| hex_to_array::<16>(h)).collect();
             gs.reservations.insert(
                 (pub_id, attempt),
                 engram_core::cloud::gateway::ReservationRow {
@@ -178,6 +188,7 @@ impl EngramAccountDo {
                     intent_digest,
                     bytes,
                     pins,
+                    upload_ids,
                     state: st,
                     expires_do_ms: exp,
                 },
@@ -260,6 +271,7 @@ impl EngramAccountDo {
                             r.pins.iter().map(|x| hex(x)).collect(),
                             r.state,
                             r.expires_do_ms,
+                            r.upload_ids.iter().map(|x| hex(x)).collect(),
                         ),
                     )
                 })
@@ -366,6 +378,23 @@ impl EngramAccountDo {
                 Response::error(msg, code)
             }
         }
+    }
+
+    /// §2b upload authorization: does an OPEN reservation authorize a
+    /// publication-class PUT of this object? Loads state, asks the pure
+    /// gateway, answers {authorized: bool}. Read-only (no persist).
+    async fn authorize_upload(&self, object_id_hex: &str) -> Result<Response> {
+        let Some(oid) = hex_to_array::<16>(object_id_hex) else {
+            return Response::error("bad object id", 400);
+        };
+        let gs = self.load_state().await?;
+        let gateway = match Gateway::load(gs) {
+            Ok(g) => g,
+            Err(_) => return Response::error("gateway load failed", 500),
+        };
+        Response::from_json(&serde_json::json!({
+            "authorized": gateway.is_upload_authorized(&oid)
+        }))
     }
 
     /// §13 purge execution: DELETE every R2 object under the account

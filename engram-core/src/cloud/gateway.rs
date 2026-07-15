@@ -85,6 +85,12 @@ pub struct ReservationRow {
     pub intent_digest: [u8; 32],
     pub bytes: u64,
     pub pins: Vec<[u8; 16]>,
+    /// The publication-class object-ids this reservation AUTHORIZES for
+    /// upload (audit #2b). A PUT of a publication object is admitted
+    /// only if its id is in some OPEN reservation's set — an attacker
+    /// without a reservation cannot spend R2 storage. Bounded because
+    /// the reservation counted these objects' bytes against quota.
+    pub upload_ids: Vec<[u8; 16]>,
     /// 0 reserved | 1 finalized | 2 aborted | 3 expired
     pub state: u8,
     pub expires_do_ms: u64,
@@ -182,6 +188,20 @@ impl Gateway {
     pub fn with_bootstrap(mut self, bootstrap: BootstrapAuthz) -> Self {
         self.bootstrap = bootstrap;
         self
+    }
+
+    /// Is `object_id` authorized for a publication-class PUT (audit
+    /// #2b)? True iff it appears in some OPEN (state==reserved)
+    /// reservation's upload set. The Worker calls this before writing a
+    /// chunk/slab/manifest/header-archive to R2, so an attacker without
+    /// a reservation cannot spend storage. Journal-intent objects are
+    /// NOT gated here (small, capped, separately accounted) — the
+    /// Worker only consults this for publication-class types.
+    pub fn is_upload_authorized(&self, object_id: &[u8; 16]) -> bool {
+        self.state
+            .reservations
+            .values()
+            .any(|r| r.state == 0 && r.upload_ids.contains(object_id))
     }
 
     /// Process one mutating request. `now_do_ms` is DO time (the
@@ -411,7 +431,23 @@ impl Gateway {
                     .unwrap(),
             );
         }
-        if op_body.len() != 64 + pin_count * 16 {
+        // Authorized upload set (audit #2b): the object-ids this
+        // reservation permits PUTting. Follows the pin list.
+        let upload_base = 64 + pin_count * 16;
+        let upload_count = u32::from_le_bytes(
+            op_body.get(upload_base..upload_base + 4).ok_or(GatewayError::Malformed)?.try_into().unwrap(),
+        ) as usize;
+        if upload_count > 1 << 20 {
+            return Err(GatewayError::Malformed);
+        }
+        let mut upload_ids = Vec::with_capacity(upload_count);
+        for i in 0..upload_count {
+            let at = upload_base + 4 + i * 16;
+            upload_ids.push(
+                op_body.get(at..at + 16).ok_or(GatewayError::Malformed)?.try_into().unwrap(),
+            );
+        }
+        if op_body.len() != upload_base + 4 + upload_count * 16 {
             return Err(GatewayError::Malformed);
         }
 
@@ -457,6 +493,7 @@ impl Gateway {
                 intent_digest,
                 bytes,
                 pins,
+                upload_ids,
                 state: 0,
                 expires_do_ms: now_do_ms + 24 * 3600 * 1000,
             },
@@ -1268,6 +1305,17 @@ mod tests {
 
     /// Reserve op body: pub_id, attempt, intent, bytes, pins.
     pub(super) fn reserve_body(pub_id: u8, attempt: u32, intent: u8, bytes: u64, pins: &[[u8; 16]]) -> Vec<u8> {
+        reserve_body_with_uploads(pub_id, attempt, intent, bytes, pins, &[])
+    }
+
+    pub(super) fn reserve_body_with_uploads(
+        pub_id: u8,
+        attempt: u32,
+        intent: u8,
+        bytes: u64,
+        pins: &[[u8; 16]],
+        uploads: &[[u8; 16]],
+    ) -> Vec<u8> {
         let mut op = Vec::new();
         op.extend_from_slice(&[pub_id; 16]);
         op.extend_from_slice(&attempt.to_le_bytes());
@@ -1276,6 +1324,10 @@ mod tests {
         op.extend_from_slice(&(pins.len() as u32).to_le_bytes());
         for p in pins {
             op.extend_from_slice(p);
+        }
+        op.extend_from_slice(&(uploads.len() as u32).to_le_bytes());
+        for u in uploads {
+            op.extend_from_slice(u);
         }
         op
     }
@@ -1342,8 +1394,28 @@ mod tests {
         );
     }
 
-    /// §7/V18: intent binding, pin refusal, quota, expiry + idempotent
-    /// resume.
+    /// §2b: a publication PUT is authorized ONLY while an OPEN
+    /// reservation names its object-id — before reserve: no; while
+    /// reserved: yes; after finalize/expiry: no.
+    #[test]
+    fn upload_authorization_follows_reservation_lifecycle() {
+        let (mut gw, d, control_head) = fresh_with_genesis();
+        let oid = [0xD7; 16];
+        assert!(!gw.is_upload_authorized(&oid), "unreserved id must be unauthorized");
+
+        let op = reserve_body_with_uploads(0x21, 0, 0x21, 1000, &[], &[oid]);
+        let body = signed(&d, Operation::ObjectReserve, [0; 32], &op, control_head, 95);
+        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::Reserved);
+        assert!(gw.is_upload_authorized(&oid), "open reservation authorizes");
+        assert!(!gw.is_upload_authorized(&[0xD8; 16]), "unnamed id stays unauthorized");
+
+        // Finalize via head CAS → the reservation closes → unauthorized.
+        let op = cas_body([0x01; 16], 0x21, 0, None, 0xE9);
+        let body = signed(&d, Operation::ManifestHeadCas, [0; 32], &op, control_head, 96);
+        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::HeadCasOk);
+        assert!(!gw.is_upload_authorized(&oid), "finalized reservation no longer authorizes");
+    }
+
     #[test]
     fn reservation_lifecycle() {
         let (mut gw, d, control_head) = fresh_with_genesis();
