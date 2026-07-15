@@ -48,6 +48,26 @@ pub struct Keystore {
     pub roster_devices: Vec<([u8; 32], [u8; 16])>,
 }
 
+impl Keystore {
+    /// The (epoch, BMK) pair to SEAL new objects under: always the
+    /// current (highest) epoch and ITS BMK. Returns the pair together
+    /// so a caller can never seal under one epoch's key while stamping
+    /// another's (audit #10 — the write path used bmks.first() for the
+    /// key but bmks.last() for the stamp; identical at one epoch, silent
+    /// corruption the moment KEY_ROTATE adds a second).
+    pub fn write_key(&self) -> Option<(u32, [u8; 32])> {
+        self.bmks.iter().max_by_key(|(e, _)| *e).copied()
+    }
+
+    /// The BMK to OPEN an object stamped with `epoch`. A stamped epoch
+    /// with no matching BMK is unopenable — return None, never a wrong
+    /// key (which would fail AEAD anyway, but this is the honest miss).
+    #[allow(dead_code)]
+    pub fn bmk_for_epoch(&self, epoch: u32) -> Option<[u8; 32]> {
+        self.bmks.iter().find(|(e, _)| *e == epoch).map(|(_, b)| *b)
+    }
+}
+
 #[derive(Debug)]
 pub enum KeystoreError {
     // Payloads surface through the Debug formatting in module error

@@ -591,8 +591,13 @@ impl EngramState {
         let staging_dir = kf.data_dir().join("staging").join(&pub_hex);
         let cloud = cloud_target(params);
 
-        let bmk0 = ks.bmks.first().ok_or(("keystore_corrupt".to_string(), "no BMK".to_string()))?.1;
-        let key_epoch = ks.bmks.last().map(|(e, _)| *e).unwrap_or(0);
+        // Matched (epoch, BMK) pair for opening — never first()-key with
+        // last()-stamp (audit #10). Stage-1 is single-epoch; when
+        // KEY_ROTATE lands, per-object epochs (already in the manifest
+        // ObjRef) drive bmk_for_epoch at the fetch boundary.
+        let (key_epoch, bmk0) = ks
+            .write_key()
+            .ok_or(("keystore_corrupt".to_string(), "no BMK".to_string()))?;
         let source = StagingSource {
             staging_dir: staging_dir.clone(),
             staging_root: kf.data_dir().join("staging"),
@@ -936,12 +941,16 @@ impl EngramState {
         let mut pub_id = [0u8; 16];
         getrandom::getrandom(&mut pub_id).expect("OS CSPRNG");
         let staging_dir = kf.data_dir().join("staging").join(hex16(&pub_id));
-        let bmk0 = ks.bmks.first().ok_or(("keystore_corrupt".to_string(), "no BMK".to_string()))?.1;
+        // Seal under the MATCHED (epoch, BMK) pair — never bmk[0]-key
+        // with bmk.last()-stamp (audit #10).
+        let (write_epoch, write_bmk) = ks
+            .write_key()
+            .ok_or(("keystore_corrupt".to_string(), "no BMK".to_string()))?;
         let staging = engram_core::staging::Staging {
-            bmk: &bmk0,
+            bmk: &write_bmk,
             account_id: ks.account_id,
             keyset_id: ks.keyset_id,
-            key_epoch: ks.bmks.last().map(|(e, _)| *e).unwrap_or(0),
+            key_epoch: write_epoch,
             dir: staging_dir.clone(),
         };
         let mut mint = || {
@@ -1000,7 +1009,10 @@ impl EngramState {
                     key_epoch: 0, // map rides epoch-0 (BMK-stable, like the gear)
                     encoding: engram_core::envelope::Encoding::Zstd,
                 };
-                let body = engram_core::envelope::open(&bmk0, &ctx, &blob).ok()?;
+                // Dedup map rides epoch-0 (BMK-stable) — open under
+                // epoch-0's BMK explicitly, never the write epoch's.
+                let body =
+                    engram_core::envelope::open(&ks.bmk_for_epoch(0)?, &ctx, &blob).ok()?;
                 serde_json::from_slice::<engram_core::dedup::DedupMap>(&body).ok()
             })
             .unwrap_or_default();
@@ -1085,8 +1097,10 @@ impl EngramState {
         };
         let mut nonce = [0u8; 24];
         getrandom::getrandom(&mut nonce).expect("OS CSPRNG");
+        // Manifest rides the write epoch (matches manifest_ctx.key_epoch
+        // = staging.key_epoch = write_epoch).
         let manifest_wire =
-            engram_core::envelope::seal(&bmk0, &manifest_ctx, &nonce, &manifest_plaintext)
+            engram_core::envelope::seal(&write_bmk, &manifest_ctx, &nonce, &manifest_plaintext)
                 .map_err(|e| ("capture_failed".to_string(), format!("sealing manifest: {e:?}")))?;
         let manifest_name: String =
             manifest_object_id.iter().map(|b| format!("{b:02x}")).collect();
@@ -1115,10 +1129,14 @@ impl EngramState {
         };
         let mut map_nonce = [0u8; 24];
         getrandom::getrandom(&mut map_nonce).expect("OS CSPRNG");
-        if let Ok(map_wire) =
-            engram_core::envelope::seal(&bmk0, &map_ctx, &map_nonce, &map_body)
-        {
-            let _ = store.put_dedup_map(map_object_id, &map_wire);
+        // The map is sealed under epoch-0 (map_ctx.key_epoch = 0) —
+        // open and seal must agree, so use epoch-0's BMK on both sides.
+        if let Some(map_bmk) = ks.bmk_for_epoch(0) {
+            if let Ok(map_wire) =
+                engram_core::envelope::seal(&map_bmk, &map_ctx, &map_nonce, &map_body)
+            {
+                let _ = store.put_dedup_map(map_object_id, &map_wire);
+            }
         }
 
         // Upload set = staged chunks that missed the map + the sealed
@@ -1223,7 +1241,7 @@ impl EngramState {
                 cloud::PublishArgs {
                     account_id: ks.account_id,
                     keyset_id: ks.keyset_id,
-                    bmk: bmk0,
+                    bmk: write_bmk,
                     key_epoch: staging.key_epoch,
                     journal_cursor,
                     commit_hash,
@@ -1399,8 +1417,10 @@ impl EngramState {
             ));
         }
 
-        let bmk0 = ks.bmks.first().ok_or(("keystore_corrupt".to_string(), "no BMK".to_string()))?.1;
-        let key_epoch = ks.bmks.last().map(|(e, _)| *e).unwrap_or(0);
+        // Matched (epoch, BMK) pair for opening (audit #10).
+        let (key_epoch, bmk0) = ks
+            .write_key()
+            .ok_or(("keystore_corrupt".to_string(), "no BMK".to_string()))?;
 
         // Read + open + verify the manifest (decode is parse-only; the
         // verification here is the authority: signature against the
@@ -1653,8 +1673,7 @@ where
     // capture are removed BEFORE any new work — not lazily at the next
     // capture, which might never run.
     if let (Some(kf), Some(ks)) = (state.keystore.as_ref(), state.enrollment()) {
-        if let Some(bmk0) = ks.bmks.first().map(|(_, b)| *b) {
-            let key_epoch = ks.bmks.last().map(|(e, _)| *e).unwrap_or(0);
+        if let Some((key_epoch, bmk0)) = ks.write_key() {
             let removed = engram_core::staging::Staging::sweep_staging_root(
                 &kf.data_dir().join("staging"),
                 &bmk0,
