@@ -60,6 +60,13 @@ pub struct GatewayState {
     /// §13 purge flag: set by ACCOUNT_PURGE_REQUEST, consumed by the
     /// Worker's deletion job. A purging account refuses all mutations.
     pub purging: bool,
+    /// §12.4 REOPEN RULE (audit #6): after DO_RESEED, writes stay FROZEN
+    /// until every unrevoked roster device confirms its own head cell
+    /// (ReseedConfirm) or the recovery authority overrides the missing
+    /// ones (ReseedOverride). The set holds the pseudonyms still
+    /// awaiting confirmation; empty ⇒ writes reopen. `None` ⇒ no reseed
+    /// pending, writes open (the normal steady state).
+    pub reseed_unconfirmed: Option<std::collections::BTreeSet<[u8; 16]>>,
 }
 
 /// One journal-intent registration: (intent_seq, object_id, kind)
@@ -116,6 +123,9 @@ pub enum GatewayOk {
     Unquarantined { count: u64 },
     IntentRegistered { intent_seq: u64 },
     Reseeded { account_generation: u32, heads: u64 },
+    /// §12.4 REOPEN RULE: a device confirmed (or the authority
+    /// overrode); `writes_open` true once the last one clears.
+    ReseedConfirmed { writes_open: bool },
     PurgeAccepted,
 }
 
@@ -202,9 +212,29 @@ impl Gateway {
             return Err(GatewayError::Precondition("account is being purged"));
         }
 
+        // ---- reseed freeze (§12.4 REOPEN RULE, audit #6): after a
+        // reseed, writes stay FROZEN until every roster device confirms
+        // its head (or the recovery authority overrides). Only the
+        // reopen ops — and an idempotent re-reseed — are admitted while
+        // frozen; reads never reach process(), so they stay available.
+        if self.state.reseed_unconfirmed.is_some()
+            && !matches!(
+                req.operation,
+                Operation::ReseedConfirm
+                    | Operation::ReseedOverride
+                    | Operation::DoReseed
+            )
+        {
+            return Err(GatewayError::Precondition(
+                "account writes are frozen pending post-reseed head confirmation",
+            ));
+        }
+
         // ---- authorization ---------------------------------------------
         let result = match req.operation {
             Operation::GenesisCreate => self.genesis_create(&req, op_body),
+            Operation::ReseedConfirm => self.reseed_confirm(&req, op_body),
+            Operation::ReseedOverride => self.reseed_override(&req, op_body),
             Operation::ControlHeadCas => self.control_append(&req, op_body),
             Operation::ManifestHeadCas => self.head_cas(&req, op_body, now_do_ms),
             Operation::ObjectReserve => self.object_reserve(&req, op_body, now_do_ms),
@@ -890,11 +920,122 @@ impl Gateway {
         self.state.account_generation =
             self.state.account_generation.max(req.account_generation) + 1;
         self.state.nonces.clear();
+
+        // §12.4 REOPEN RULE (audit #6): writes FREEZE until every
+        // unrevoked roster device confirms its own head cell. The
+        // reseeding device presented the whole state, so its own cell is
+        // taken as confirmed; every OTHER unrevoked device must confirm
+        // (or be overridden by the recovery authority). A sole-device
+        // account (the reseeder is the only member) reopens immediately.
+        let reseeder_pseudonym = roster.devices.get(&req.signer_pubkey).copied();
+        let unconfirmed: std::collections::BTreeSet<[u8; 16]> = roster
+            .devices
+            .values()
+            .copied()
+            .filter(|p| Some(*p) != reseeder_pseudonym)
+            .collect();
+        self.state.reseed_unconfirmed =
+            if unconfirmed.is_empty() { None } else { Some(unconfirmed) };
+
         self.roster = Some(roster);
         Ok(GatewayOk::Reseeded {
             account_generation: self.state.account_generation,
             heads: heads_count,
         })
+    }
+
+    /// RESEED_CONFIRM (§12.4 REOPEN RULE): a roster device asserts its
+    /// AUTHORITATIVE head cell after a reseed. Because a device is the
+    /// sole authority for its own head cell (heads move only via their
+    /// device), this OVERWRITES the reseed-provisional cell with the
+    /// device's true head — so a reseeder that fabricated another
+    /// device's head cannot make it stick; the real device corrects it
+    /// on confirmation. When the last device confirms, writes reopen.
+    /// Op body = the confirming device's CommitRef (53 bytes:
+    /// object_id[16] || commit_hash[32] || key_epoch u32 || encoding u8).
+    fn reseed_confirm(
+        &mut self,
+        req: &SignedReq,
+        op_body: &[u8],
+    ) -> Result<GatewayOk, GatewayError> {
+        let roster = self.roster.as_ref().ok_or(GatewayError::Precondition("no account"))?;
+        verify_req(req, op_body, roster, self.state.account_generation)
+            .map_err(GatewayError::Req)?;
+        let pseudonym = *roster
+            .devices
+            .get(&req.signer_pubkey)
+            .ok_or(GatewayError::Req(ReqError::UnauthorizedSigner))?;
+        if op_body.len() != 53 {
+            return Err(GatewayError::Malformed);
+        }
+        let cell: HeadRef = (
+            op_body[0..16].try_into().unwrap(),
+            op_body[16..48].try_into().unwrap(),
+            u32::from_le_bytes(op_body[48..52].try_into().unwrap()),
+            op_body[52],
+        );
+        // The device owns its cell — set it to the confirmed value.
+        self.state.heads.insert(pseudonym, cell);
+        let reopened = match self.state.reseed_unconfirmed.as_mut() {
+            Some(set) => {
+                set.remove(&pseudonym);
+                if set.is_empty() {
+                    self.state.reseed_unconfirmed = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => true, // already open — a redundant confirm is harmless
+        };
+        Ok(GatewayOk::ReseedConfirmed { writes_open: reopened })
+    }
+
+    /// RESEED_OVERRIDE (§12.4 REOPEN RULE): the RECOVERY AUTHORITY signs
+    /// off the lost/unreachable devices so a sole-survivor account is
+    /// not dead-ended forever. Op body = count u32 || pseudonyms[16*n].
+    /// Signed by the recovery-authority key (the one the chain names),
+    /// NOT a device key — the same authority that can author
+    /// RECOVERY_RESET. Named devices are cleared from the unconfirmed
+    /// set; when empty, writes reopen.
+    fn reseed_override(
+        &mut self,
+        req: &SignedReq,
+        op_body: &[u8],
+    ) -> Result<GatewayOk, GatewayError> {
+        let roster = self.roster.as_ref().ok_or(GatewayError::Precondition("no account"))?;
+        // Recovery-authority signature (not device membership): the
+        // envelope must verify under the chain-named recovery authority.
+        crate::signed_req::verify_req_by_key(
+            req,
+            op_body,
+            &roster.recovery_authority,
+            self.state.account_generation,
+        )
+        .map_err(GatewayError::Req)?;
+        let count = u32::from_le_bytes(
+            op_body.get(0..4).ok_or(GatewayError::Malformed)?.try_into().unwrap(),
+        ) as usize;
+        if op_body.len() != 4 + count * 16 {
+            return Err(GatewayError::Malformed);
+        }
+        let reopened = match self.state.reseed_unconfirmed.as_mut() {
+            Some(set) => {
+                for i in 0..count {
+                    let at = 4 + i * 16;
+                    let p: [u8; 16] = op_body[at..at + 16].try_into().unwrap();
+                    set.remove(&p);
+                }
+                if set.is_empty() {
+                    self.state.reseed_unconfirmed = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => true,
+        };
+        Ok(GatewayOk::ReseedConfirmed { writes_open: reopened })
     }
 
     fn expire_reservations(&mut self, now_do_ms: u64) {
@@ -1539,6 +1680,101 @@ mod tests {
         let body = signed(&d, Operation::DoReseed, [0; 32], &evil, control_head, 84);
         let mut gw_fresh = Gateway::load(GatewayState::default()).unwrap();
         assert_eq!(gw_fresh.process(&body, 100), Err(GatewayError::Malformed));
+    }
+
+    /// §12.4 REOPEN RULE (audit #6): a MULTI-device reseed FREEZES
+    /// writes until every non-reseeding device confirms its head (or
+    /// the recovery authority overrides). The single-device case
+    /// reopens immediately (covered by do_reseed_rebuilds_*).
+    #[test]
+    fn reseed_freezes_writes_until_devices_confirm() {
+        use crate::control::{record_hash, record_to_bytes, sign_record, RecordBody};
+        // Two-device roster: genesis d1 ([0x01]) + ROSTER_ADD d2 ([0x02]).
+        let d1 = key(1);
+        let d2 = key(2);
+        let genesis = genesis_record(&d1);
+        let g_wire = record_to_bytes(&genesis);
+        let g_head = record_hash(&genesis);
+        let add = sign_record(
+            g_head,
+            1,
+            &d1,
+            RecordBody::RosterAdd {
+                new_pubkey: d2.verifying_key().to_bytes(),
+                device_pseudonym: [0x02; 16],
+                ts: 2,
+            },
+        );
+        let add_wire = record_to_bytes(&add);
+        let head2 = record_hash(&add);
+
+        // Reseed op: both records + both device head cells + no intents.
+        let cell1: HeadRef = ([0xE1; 16], [0xE2; 32], 0, 1);
+        let cell2: HeadRef = ([0xF1; 16], [0xF2; 32], 0, 1);
+        let mut op = Vec::new();
+        op.extend_from_slice(&2u32.to_le_bytes());
+        for w in [&g_wire, &add_wire] {
+            op.extend_from_slice(&(w.len() as u32).to_le_bytes());
+            op.extend_from_slice(w);
+        }
+        op.extend_from_slice(&2u32.to_le_bytes());
+        for (p, c) in [([0x01u8; 16], cell1), ([0x02; 16], cell2)] {
+            op.extend_from_slice(&p);
+            op.extend_from_slice(&c.0);
+            op.extend_from_slice(&c.1);
+            op.extend_from_slice(&c.2.to_le_bytes());
+            op.push(c.3);
+        }
+        op.extend_from_slice(&0u32.to_le_bytes()); // no intents
+
+        // Reseed into an empty DO, signed by d1 (names the replayed head).
+        let mut gw = Gateway::load(GatewayState { quota_bytes: 1 << 30, ..Default::default() })
+            .unwrap();
+        let req =
+            sign_req(&d1, [0xAA; 16], Operation::DoReseed, [0; 32], &op, [90; 16], [90; 24], 1 << 60, head2, 0);
+        let body = wire_body(&req, &op);
+        assert_eq!(
+            gw.process(&body, 100).unwrap(),
+            GatewayOk::Reseeded { account_generation: 1, heads: 2 }
+        );
+        // d1 (the reseeder) counts confirmed; d2 is still pending → frozen.
+        assert_eq!(
+            gw.state.reseed_unconfirmed.as_ref().unwrap().iter().copied().collect::<Vec<_>>(),
+            vec![[0x02; 16]]
+        );
+
+        // A write is FROZEN while confirmation is pending.
+        let op_r = reserve_body(0x70, 0, 0x70, 1000, &[]);
+        let req = sign_req(&d1, [0xAA; 16], Operation::ObjectReserve, [0; 32], &op_r, [91; 16], [91; 24], 1 << 60, head2, 1);
+        let body = wire_body(&req, &op_r);
+        assert_eq!(
+            gw.process(&body, 100),
+            Err(GatewayError::Precondition(
+                "account writes are frozen pending post-reseed head confirmation"
+            ))
+        );
+
+        // d2 confirms its OWN head → its cell is set + writes reopen.
+        let confirmed: HeadRef = ([0xC2; 16], [0xC3; 32], 0, 1);
+        let mut cbody = Vec::new();
+        cbody.extend_from_slice(&confirmed.0);
+        cbody.extend_from_slice(&confirmed.1);
+        cbody.extend_from_slice(&confirmed.2.to_le_bytes());
+        cbody.push(confirmed.3);
+        let req = sign_req(&d2, [0xAA; 16], Operation::ReseedConfirm, [0; 32], &cbody, [92; 16], [92; 24], 1 << 60, head2, 1);
+        let body = wire_body(&req, &cbody);
+        assert_eq!(
+            gw.process(&body, 100).unwrap(),
+            GatewayOk::ReseedConfirmed { writes_open: true }
+        );
+        assert!(gw.state.reseed_unconfirmed.is_none(), "writes reopened");
+        assert_eq!(gw.state.heads[&[0x02; 16]], confirmed, "d2's cell corrected to its truth");
+
+        // Now a write is admitted.
+        let op_r = reserve_body(0x71, 0, 0x71, 1000, &[]);
+        let req = sign_req(&d1, [0xAA; 16], Operation::ObjectReserve, [0; 32], &op_r, [93; 16], [93; 24], 1 << 60, head2, 1);
+        let body = wire_body(&req, &op_r);
+        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::Reserved);
     }
 
     /// §13 purge: typed confirmation body, terminal fence on every

@@ -96,6 +96,7 @@ const KEY_QUOTA: &str = "quota";
 const KEY_PINS: &str = "restore_pins";
 const KEY_INTENTS: &str = "journal_intents";
 const KEY_PURGING: &str = "purging";
+const KEY_RESEED_UNCONFIRMED: &str = "reseed_unconfirmed";
 
 /// Storage rows: pin generation → (hex root ids, expires_do_ms) and
 /// hex pseudonym → [(seq, hex object id, kind)].
@@ -137,6 +138,13 @@ impl EngramAccountDo {
             .flatten()
             .unwrap_or((10 << 30, 0));
         let purging: bool = storage.get(KEY_PURGING).await.ok().flatten().unwrap_or(false);
+        // §12.4 REOPEN RULE: hex pseudonyms still awaiting post-reseed
+        // confirmation. Absent key ⇒ None ⇒ writes open.
+        let reseed_hex: Option<Vec<String>> =
+            storage.get(KEY_RESEED_UNCONFIRMED).await.ok().flatten();
+        let reseed_unconfirmed = reseed_hex.map(|v| {
+            v.iter().filter_map(|h| hex_to_array::<16>(h)).collect::<std::collections::BTreeSet<_>>()
+        });
 
         let mut gs = GatewayState {
             chain,
@@ -144,6 +152,7 @@ impl EngramAccountDo {
             quota_bytes,
             used_bytes,
             purging,
+            reseed_unconfirmed,
             ..Default::default()
         };
         for (hex_oid, row) in objects {
@@ -277,6 +286,17 @@ impl EngramAccountDo {
             .collect();
         storage.put(KEY_INTENTS, intents).await?;
         storage.put(KEY_PURGING, gs.purging).await?;
+        // Store the frozen set only when frozen; DELETE the key when
+        // open (a None/null put is invalid on Cloudflare DO storage).
+        match gs.reseed_unconfirmed.as_ref() {
+            Some(set) => {
+                let hexed: Vec<String> = set.iter().map(|p| hex(p)).collect();
+                storage.put(KEY_RESEED_UNCONFIRMED, hexed).await?;
+            }
+            None => {
+                storage.delete(KEY_RESEED_UNCONFIRMED).await.ok();
+            }
+        }
         Ok(())
     }
 
@@ -331,6 +351,9 @@ impl EngramAccountDo {
                     }
                     GatewayOk::Reseeded { account_generation, heads } => {
                         serde_json::json!({"ok":"reseeded","accountGeneration":account_generation,"heads":heads})
+                    }
+                    GatewayOk::ReseedConfirmed { writes_open } => {
+                        serde_json::json!({"ok":"reseed_confirmed","writesOpen":writes_open})
                     }
                     GatewayOk::PurgeAccepted => {
                         serde_json::json!({"ok":"purge_accepted","status":"run DELETE /account/<id>/purge to execute; state is queryable until deletion completes"})

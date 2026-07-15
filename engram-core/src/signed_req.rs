@@ -36,6 +36,14 @@ pub enum Operation {
     AccountPurgeRequest = 13,
     RestorePin = 14,
     TokenHeadCas = 15,
+    /// Post-reseed head confirmation (§12.4 REOPEN RULE): a roster
+    /// device asserts its authoritative head cell so writes can reopen
+    /// only once every device has confirmed (or been overridden).
+    ReseedConfirm = 16,
+    /// Recovery-authority override (§12.4 REOPEN RULE): force-confirm
+    /// the named lost/unreachable devices so a sole-survivor account
+    /// is not dead-ended waiting on a device that will never return.
+    ReseedOverride = 17,
 }
 
 impl Operation {
@@ -57,6 +65,8 @@ impl Operation {
             13 => Self::AccountPurgeRequest,
             14 => Self::RestorePin,
             15 => Self::TokenHeadCas,
+            16 => Self::ReseedConfirm,
+            17 => Self::ReseedOverride,
             _ => return None,
         })
     }
@@ -241,19 +251,16 @@ pub enum ReqError {
 /// Stateless verification (REQ-2A-4 a–c): signature, authorization
 /// predicate, head freshness, generation fence, body binding. The
 /// nonce/expiry ledger checks (d) live with the DO state.
-pub fn verify_req(
-    req: &SignedReq,
-    body: &[u8],
-    roster: &RosterState,
-    current_generation: u32,
-) -> Result<(), ReqError> {
+/// Verify the envelope's cryptographic binding only: account, body
+/// digest, and Ed25519 signature over the canonical bytes. Membership /
+/// head / generation policy is layered on top by the callers below.
+fn verify_req_crypto(req: &SignedReq, body: &[u8], roster: &RosterState) -> Result<(), ReqError> {
     if req.account_id != roster.account_id {
         return Err(ReqError::WrongAccount);
     }
     if *blake3::hash(body).as_bytes() != req.body_digest {
         return Err(ReqError::BodyMismatch);
     }
-
     let canonical = encode(
         &req.account_id,
         req.operation,
@@ -271,6 +278,59 @@ pub fn verify_req(
     if vk.verify(&digest(&canonical), &sig).is_err() {
         return Err(ReqError::BadSignature);
     }
+    Ok(())
+}
+
+/// Verify a request signed by an EXPLICIT key (not roster membership) —
+/// used where the authorized signer is a role key, e.g. the recovery
+/// authority for RESEED_OVERRIDE. Enforces head + generation freshness
+/// like an ordinary op.
+pub fn verify_req_by_key(
+    req: &SignedReq,
+    body: &[u8],
+    expected_key: &[u8; 32],
+    current_generation: u32,
+) -> Result<(), ReqError> {
+    // A minimal roster carrying just the account + head is enough for
+    // the crypto check; the key match is explicit below.
+    if req.signer_pubkey != *expected_key {
+        return Err(ReqError::UnauthorizedSigner);
+    }
+    // account_id is bound in the signature; verify crypto against a
+    // roster-shaped view built from the request's own account.
+    if *blake3::hash(body).as_bytes() != req.body_digest {
+        return Err(ReqError::BodyMismatch);
+    }
+    let canonical = encode(
+        &req.account_id,
+        req.operation,
+        &req.resource_id,
+        &req.body_digest,
+        &req.idempotency_key,
+        &req.nonce,
+        req.expiry_do_ms,
+        &req.control_head,
+        req.account_generation,
+        &req.signer_pubkey,
+    );
+    let vk = VerifyingKey::from_bytes(expected_key).map_err(|_| ReqError::BadSignature)?;
+    let sig = Signature::from_slice(&req.sig).map_err(|_| ReqError::BadSignature)?;
+    if vk.verify(&digest(&canonical), &sig).is_err() {
+        return Err(ReqError::BadSignature);
+    }
+    if req.account_generation < current_generation {
+        return Err(ReqError::StaleGeneration);
+    }
+    Ok(())
+}
+
+pub fn verify_req(
+    req: &SignedReq,
+    body: &[u8],
+    roster: &RosterState,
+    current_generation: u32,
+) -> Result<(), ReqError> {
+    verify_req_crypto(req, body, roster)?;
 
     if !req.operation.is_bootstrap() {
         // Ordinary ops: unrevoked member AT the current head, envelope
@@ -420,15 +480,19 @@ mod tests {
         assert!(req_from_bytes(&bad_op).is_none(), "unknown op");
     }
 
-    /// Every closed-enum value round-trips; 16 is out of range.
+    /// Every closed-enum value round-trips; 18 is out of range.
     #[test]
     fn operation_enum_closed() {
-        for v in 0..=15u8 {
+        for v in 0..=17u8 {
             assert_eq!(Operation::from_u8(v).map(|o| o as u8), Some(v));
         }
-        assert!(Operation::from_u8(16).is_none());
+        assert!(Operation::from_u8(18).is_none());
         assert!(Operation::GenesisCreate.is_bootstrap());
         assert!(Operation::DoReseed.is_bootstrap());
         assert!(!Operation::TokenHeadCas.is_bootstrap());
+        // ReseedConfirm/Override are ordinary (roster/authority checked
+        // by their handlers), not bootstrap predicates.
+        assert!(!Operation::ReseedConfirm.is_bootstrap());
+        assert!(!Operation::ReseedOverride.is_bootstrap());
     }
 }

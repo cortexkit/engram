@@ -122,6 +122,7 @@ impl CloudTarget {
         device_key: &ed25519_dalek::SigningKey,
         pseudonym: [u8; 16],
         control_head: [u8; 32],
+        account_generation: u32,
         record: &engram_core::journal_records::JournalRecord,
     ) -> Result<[u8; 16], CloudError> {
         let mut object_id = [0u8; 16];
@@ -165,7 +166,7 @@ impl CloudTarget {
         let op_ctx = OpContext {
             account_id,
             control_head,
-            account_generation: 0,
+            account_generation,
             expiry_do_ms: now_ms + 120_000,
         };
         let mut op_nonce = [0u8; 24];
@@ -184,6 +185,15 @@ impl CloudTarget {
     }
 
     /// GET the account state view (heads, control head, quota).
+    /// The account's current generation from /state (bumped by
+    /// DO_RESEED). Every signed op must carry it — a stale generation
+    /// is rejected by the executor fence (REQ-2A-7b). Absent field ⇒ 0
+    /// (a fresh account before any reseed).
+    pub fn current_generation(&self, account_id: &[u8; 16]) -> Result<u32, CloudError> {
+        let state = self.get_state(account_id)?;
+        Ok(state["generation"].as_u64().unwrap_or(0) as u32)
+    }
+
     pub fn get_state(&self, account_id: &[u8; 16]) -> Result<serde_json::Value, CloudError> {
         let url = format!("{}/account/{}/state", self.base_url, hex(account_id));
         let resp = self
@@ -249,7 +259,7 @@ impl CloudTarget {
         let ctx = OpContext {
             account_id,
             control_head,
-            account_generation: 0,
+            account_generation: self.current_generation(&account_id)?,
             expiry_do_ms: now_ms + 120_000,
         };
         let mut v = [0u8; 24];
@@ -376,10 +386,14 @@ impl CloudTarget {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64;
+        // The account generation the WHOLE publication runs under (read
+        // once; every sub-op carries it so a post-reseed fence rejects a
+        // stale-generation envelope — REQ-2A-7b).
+        let account_generation = self.current_generation(&p.account_id)?;
         let ctx = OpContext {
             account_id: p.account_id,
             control_head: p.control_head,
-            account_generation: 0,
+            account_generation,
             expiry_do_ms: now_ms + 120_000,
         };
         let nonce = || {
@@ -431,6 +445,7 @@ impl CloudTarget {
             device_key,
             p.device_pseudonym,
             p.control_head,
+            account_generation,
             &intent_rec,
         )?;
         next_seq += 1;
@@ -485,6 +500,7 @@ impl CloudTarget {
                 device_key,
                 p.device_pseudonym,
                 p.control_head,
+                account_generation,
                 &landed_rec,
             )?;
             next_seq += 1;
@@ -519,6 +535,8 @@ impl CloudTarget {
         let ctx = OpContext {
             account_id,
             control_head: [0; 32],
+            // Genesis runs on an EMPTY account before any reseed exists,
+            // so generation 0 is correct here (not a placeholder).
             account_generation: 0,
             expiry_do_ms: now_ms + 120_000,
         };
