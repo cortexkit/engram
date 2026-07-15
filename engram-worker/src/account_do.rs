@@ -849,27 +849,36 @@ impl EngramAccountDo {
         };
         let mut gateway = Gateway::load(self.load_state().await?)
             .map_err(|_| Error::RustError("gateway load failed".into()))?;
+        // This path is client-facing (the object PUT), so gateway
+        // rejections carry typed HTTP status (a write-once/binding
+        // conflict is a 409, not an opaque 500).
         let payload = if finalize {
-            let upload_seq = gateway
-                .put_finalize(mutation.account_generation, object_id, &binding)
-                .map_err(internal_gateway_error)?;
-            serde_json::json!({"ok":"registered","uploadSeq":upload_seq})
-        } else {
-            let result = gateway
-                .put_claim(
-                    mutation.account_generation,
-                    object_id,
-                    binding,
-                    mutation.now_do_ms,
-                )
-                .map_err(internal_gateway_error)?;
-            serde_json::json!({
-                "ok": match result {
-                    PutClaimOk::Claimed => "claimed",
-                    PutClaimOk::RetryPending => "retry_pending",
-                    PutClaimOk::AlreadyLive => "already_live",
+            match gateway.put_finalize(mutation.account_generation, object_id, &binding) {
+                Ok(upload_seq) => serde_json::json!({"ok":"registered","uploadSeq":upload_seq}),
+                Err(error) => {
+                    let (message, status) = gateway_error(&error);
+                    return Response::error(message, status);
                 }
-            })
+            }
+        } else {
+            match gateway.put_claim(
+                mutation.account_generation,
+                object_id,
+                binding,
+                mutation.now_do_ms,
+            ) {
+                Ok(result) => serde_json::json!({
+                    "ok": match result {
+                        PutClaimOk::Claimed => "claimed",
+                        PutClaimOk::RetryPending => "retry_pending",
+                        PutClaimOk::AlreadyLive => "already_live",
+                    }
+                }),
+                Err(error) => {
+                    let (message, status) = gateway_error(&error);
+                    return Response::error(message, status);
+                }
+            }
         };
         self.persist_state(&gateway.state).await?;
         Response::from_json(&payload)

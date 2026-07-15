@@ -118,28 +118,12 @@ fn main() {
     ctx.control_head = control_head;
 
     // ---- 2. reserve → Worker-registered PUT → head CAS -------------------
-    // Mint the object id FIRST so the reservation can authorize it
-    // (§2b: a PUT is admitted only if an open reservation named it).
+    // Mint the object id and SEAL first: the reservation must authorize
+    // both the id (§2b) and cover the exact wire byte total (§2b/M1 —
+    // the DO now enforces per-PUT that uploads stay within reserved
+    // bytes), so we reserve the real sealed wire length.
     let mut object_id = [0u8; 16];
     getrandom::getrandom(&mut object_id).expect("rng");
-    let pub_id = [0x10; 16];
-    let intent = [0x77; 32];
-    let body = client_ops::object_reserve(
-        &device,
-        &ctx,
-        pub_id,
-        0,
-        intent,
-        4096,
-        &[],
-        &[object_id],
-        nonce(),
-    );
-    let (code, resp) = post(&format!("/account/{account_hex}/op"), &body);
-    assert_eq!(code, 200, "reserve: {}", String::from_utf8_lossy(&resp));
-    println!("reserve OK");
-
-    // A real sealed chunk under the reserved id.
     let obj_ctx = ObjectContext {
         account_id,
         keyset_id: [0xBB; 16],
@@ -157,6 +141,22 @@ fn main() {
         b"the first real engram cloud chunk",
     )
     .unwrap();
+    let pub_id = [0x10; 16];
+    let intent = [0x77; 32];
+    let body = client_ops::object_reserve(
+        &device,
+        &ctx,
+        pub_id,
+        0,
+        intent,
+        wire.len() as u64,
+        &[],
+        &[object_id],
+        nonce(),
+    );
+    let (code, resp) = post(&format!("/account/{account_hex}/op"), &body);
+    assert_eq!(code, 200, "reserve: {}", String::from_utf8_lossy(&resp));
+    println!("reserve OK");
     let oid_hex = hex(&object_id);
     let tmp = std::env::temp_dir().join(format!("engram-smoke-put-{}", std::process::id()));
     std::fs::write(&tmp, &wire).unwrap();
