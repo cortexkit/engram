@@ -32,6 +32,12 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
     if object_id.len() != 32 || !object_id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Response::error("object id must be 32 hex chars", 400);
     }
+    // Pre-buffer guard: reject an advertised-oversized body before
+    // reading it (unmetered-write DoS, audit #2). The type-specific cap
+    // below still applies once the header is parsed.
+    if let Some(resp) = crate::precheck_content_length(&req, crate::MAX_PUT_BYTES) {
+        return resp;
+    }
 
     let body = req.bytes().await?;
     // Header-first validation: 43-byte §4.3 header, known object_type,

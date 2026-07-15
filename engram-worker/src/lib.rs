@@ -43,6 +43,59 @@ pub(crate) fn wire_cap_for_type(object_type: u8) -> Option<u64> {
         .map(engram_core::envelope::wire_cap)
 }
 
+/// The largest whole-wire cap any object type allows (manifest class,
+/// 16 MiB + header). No PUT body can legitimately exceed this, whatever
+/// its type — so a declared Content-Length above it is rejected BEFORE
+/// buffering a single byte (unmetered-write DoS guard, audit #2).
+pub(crate) const MAX_PUT_BYTES: u64 = 16 * 1024 * 1024 + 64;
+
+/// Reject a PUT whose declared Content-Length exceeds `limit` before
+/// the body is read. Returns Some(error response) to short-circuit, or
+/// None to proceed to buffering. A missing/unparseable Content-Length
+/// is allowed through (the post-buffer cap still bounds it); the guard
+/// exists to refuse the ADVERTISED-huge upload cheaply.
+pub(crate) fn precheck_content_length(req: &Request, limit: u64) -> Option<Result<Response>> {
+    let declared = req
+        .headers()
+        .get("content-length")
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse::<u64>().ok());
+    if content_length_exceeds(declared, limit) {
+        Some(Response::error("body exceeds maximum object size", 413))
+    } else {
+        None
+    }
+}
+
+/// Pure guard decision (testable without a Worker runtime): reject only
+/// when a length is DECLARED and exceeds the limit. A missing length
+/// (None) proceeds — the post-buffer type cap still bounds it.
+pub(crate) fn content_length_exceeds(declared: Option<u64>, limit: u64) -> bool {
+    matches!(declared, Some(n) if n > limit)
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::{content_length_exceeds, MAX_PUT_BYTES};
+
+    #[test]
+    fn oversized_declared_length_is_rejected_before_buffering() {
+        assert!(content_length_exceeds(Some(MAX_PUT_BYTES + 1), MAX_PUT_BYTES));
+        assert!(content_length_exceeds(Some(u64::MAX), MAX_PUT_BYTES));
+    }
+
+    #[test]
+    fn at_or_below_limit_and_absent_length_proceed() {
+        assert!(!content_length_exceeds(Some(MAX_PUT_BYTES), MAX_PUT_BYTES));
+        assert!(!content_length_exceeds(Some(0), MAX_PUT_BYTES));
+        // Absent length proceeds (post-buffer cap catches it).
+        assert!(!content_length_exceeds(None, MAX_PUT_BYTES));
+        // Wrapper's tighter limit.
+        assert!(content_length_exceeds(Some(1024 * 1024 + 1), 1024 * 1024));
+    }
+}
+
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let url = req.url()?;

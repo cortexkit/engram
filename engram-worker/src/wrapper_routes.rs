@@ -28,6 +28,11 @@ pub async fn put_wrapper(mut req: Request, env: &Env, locator: &str) -> Result<R
     if !locator_ok(locator) {
         return Response::error("locator must be 64 hex chars", 400);
     }
+    // Pre-buffer guard: the wrapper caps at 1 MiB, so refuse an
+    // advertised-larger body before reading it (audit #2).
+    if let Some(resp) = crate::precheck_content_length(&req, 1024 * 1024) {
+        return resp;
+    }
     let body = req.bytes().await?;
     // The ENGW frame is at least 62 bytes + AEAD tag; cap at 1 MiB
     // whole-wire (§12.3).
