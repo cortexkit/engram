@@ -29,10 +29,7 @@ fn enrolled_account() -> AccountDo {
 
 /// Deliver one modeled call: applies `effect` on Ok/ResponseLost,
 /// returns the result only on Ok.
-fn call<T>(
-    schedule: &mut Schedule,
-    effect: impl FnOnce() -> T,
-) -> Option<T> {
+fn call<T>(schedule: &mut Schedule, effect: impl FnOnce() -> T) -> Option<T> {
     match schedule.next() {
         Delivery::Ok => Some(effect()),
         Delivery::ResponseLost => {
@@ -51,17 +48,27 @@ fn publication_exactly_once_under_all_schedules() {
     explore(3, |schedule| {
         let mut acc = enrolled_account();
         let intent = 0xD1;
-        let new_head = CommitRef { object_id: 100, commit_hash: 0xC1 };
+        let new_head = CommitRef {
+            object_id: 100,
+            commit_hash: 0xC1,
+        };
         let mut published = false;
 
         // Reserve (idem = pub_id ⊕ attempt tag).
-        let env_r = Envelope { device: DEV_A, account_generation: 0, idem: 0x10, attempt: 0 };
+        let env_r = Envelope {
+            device: DEV_A,
+            account_generation: 0,
+            idem: 0x10,
+            attempt: 0,
+        };
         let mut reserved = false;
         for _ in 0..3 {
             if reserved {
                 break;
             }
-            match call(schedule, || acc.reserve(&env_r, 1, intent, 500, &BTreeSet::new())) {
+            match call(schedule, || {
+                acc.reserve(&env_r, 1, intent, 500, &BTreeSet::new())
+            }) {
                 Some(OpResult::Reserved { ok }) => {
                     assert!(ok, "first reservation must admit");
                     reserved = true;
@@ -75,7 +82,12 @@ fn publication_exactly_once_under_all_schedules() {
         // Even if we never saw the response, the effect may exist. The
         // retry loop's idempotency makes both worlds equivalent; proceed
         // as the client would after a successful re-query.
-        let env_c = Envelope { device: DEV_A, account_generation: 0, idem: 0x11, attempt: 0 };
+        let env_c = Envelope {
+            device: DEV_A,
+            account_generation: 0,
+            idem: 0x11,
+            attempt: 0,
+        };
         for _ in 0..3 {
             if published {
                 break;
@@ -88,6 +100,12 @@ fn publication_exactly_once_under_all_schedules() {
                     // our own new head, never a third value.
                     assert_eq!(current, Some(new_head), "head moved by someone else?");
                     published = true;
+                }
+                Some(OpResult::Denied(_)) if !acc.reservations.contains_key(&(1, 0)) => {
+                    // Every reserve delivery was dropped before the DO.
+                    // Finalize must fail loudly rather than publish a
+                    // head whose upload set was never protected.
+                    break;
                 }
                 Some(other) => panic!("unexpected CAS result {other:?}"),
                 None => {}
@@ -116,7 +134,14 @@ fn self_succession_never_forks_against_itself() {
         let mut client = LeaseClient::new(DEV_A);
 
         // Setup: client held term 1 and went LOCAL_ONLY (expiry passed).
-        let base = Token { term: 1, token_seq: 5, holder: DEV_A, predecessor_hash: 0, last_seq: 50, hash: 0xA5 };
+        let base = Token {
+            term: 1,
+            token_seq: 5,
+            holder: DEV_A,
+            predecessor_hash: 0,
+            last_seq: 50,
+            hash: 0xA5,
+        };
         sdo.term = 1;
         sdo.holder = Some(DEV_A);
         sdo.current = Some(base);
@@ -177,15 +202,29 @@ fn expiry_re_reserve_never_double_counts_quota() {
     explore(2, |schedule| {
         let mut acc = enrolled_account();
 
-        let env0 = Envelope { device: DEV_A, account_generation: 0, idem: 0x20, attempt: 0 };
-        let _ = call(schedule, || acc.reserve(&env0, 7, 0xD7, 400, &BTreeSet::new()));
+        let env0 = Envelope {
+            device: DEV_A,
+            account_generation: 0,
+            idem: 0x20,
+            attempt: 0,
+        };
+        let _ = call(schedule, || {
+            acc.reserve(&env0, 7, 0xD7, 400, &BTreeSet::new())
+        });
 
         // Clock passes the 24-tick expiry.
         acc.tick(25);
 
         // Re-reserve attempt 1, same intent (V18 EXPIRED exit).
-        let env1 = Envelope { device: DEV_A, account_generation: 0, idem: 0x21, attempt: 1 };
-        let _ = call(schedule, || acc.reserve(&env1, 7, 0xD7, 400, &BTreeSet::new()));
+        let env1 = Envelope {
+            device: DEV_A,
+            account_generation: 0,
+            idem: 0x21,
+            attempt: 1,
+        };
+        let _ = call(schedule, || {
+            acc.reserve(&env1, 7, 0xD7, 400, &BTreeSet::new())
+        });
 
         // Whatever the delivery pattern: used_bytes is 0 (nothing
         // admitted), or 400 (exactly one live reservation) — never 800.
@@ -205,7 +244,12 @@ fn revoked_device_cannot_mutate() {
         let mut acc = enrolled_account();
         acc.roster.insert(DEV_A, true); // revoked
 
-        let env = Envelope { device: DEV_A, account_generation: 0, idem: 0x30, attempt: 0 };
+        let env = Envelope {
+            device: DEV_A,
+            account_generation: 0,
+            idem: 0x30,
+            attempt: 0,
+        };
         let r = call(schedule, || {
             acc.reserve(&env, 9, 0xD9, 100, &BTreeSet::new())
         });

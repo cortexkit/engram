@@ -1,6 +1,6 @@
 //! The module's cloud client: drives a STAGED publication through the
-//! deployed Worker — reserve → upload staged objects → object commits
-//! → manifest head CAS (which finalizes the reservation server-side,
+//! deployed Worker — reserve → Worker-claimed staged uploads → manifest
+//! head CAS (which finalizes the reservation server-side,
 //! design §7 PUBLISHING).
 //!
 //! Configuration is explicit (no ambient discovery): `backup.run`
@@ -15,9 +15,36 @@
 
 use engram_core::client_ops::{self, OpContext, WireRef};
 
+#[derive(Clone)]
 pub struct CloudTarget {
     pub base_url: String,
     pub jwt: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct GcStatus {
+    #[serde(rename = "gcAlert")]
+    pub gc_alert: bool,
+    pub quarantines: Vec<serde_json::Value>,
+    #[serde(rename = "pendingR2Deletes")]
+    pub pending_r2_deletes: u64,
+}
+
+const RESTORE_PIN_TTL_MS: u64 = 60 * 60 * 1000;
+const RESTORE_PIN_RENEW_AFTER_MS: u64 = RESTORE_PIN_TTL_MS * 2 / 3;
+
+/// RAII guard for a cloud restore's explicit object closure. A failed
+/// renewal is terminal: callers must stop before reading unpinned data.
+#[derive(Clone)]
+pub struct CloudRestorePin {
+    target: CloudTarget,
+    account_id: [u8; 16],
+    device_seed: [u8; 32],
+    control_head: [u8; 32],
+    pin_id: [u8; 16],
+    object_ids: Vec<[u8; 16]>,
+    last_renewed_ms: std::sync::Arc<std::sync::Mutex<u64>>,
+    released: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// An owned WireRef (client_ops::WireRef borrows nothing but keeping
@@ -87,7 +114,10 @@ impl CloudTarget {
             .map_err(|e| CloudError::Http(e.to_string()))?;
         let status = resp.status().as_u16();
         if status != 200 {
-            return Err(CloudError::Rejected(status, resp.text().unwrap_or_default()));
+            return Err(CloudError::Rejected(
+                status,
+                resp.text().unwrap_or_default(),
+            ));
         }
         Ok(())
     }
@@ -103,7 +133,11 @@ impl CloudTarget {
             .send()
             .map_err(|e| CloudError::Http(e.to_string()))?;
         match resp.status().as_u16() {
-            200 => Ok(Some(resp.bytes().map_err(|e| CloudError::Http(e.to_string()))?.to_vec())),
+            200 => Ok(Some(
+                resp.bytes()
+                    .map_err(|e| CloudError::Http(e.to_string()))?
+                    .to_vec(),
+            )),
             404 => Ok(None),
             s => Err(CloudError::Rejected(s, resp.text().unwrap_or_default())),
         }
@@ -149,6 +183,7 @@ impl CloudTarget {
             .client()
             .put(&url)
             .bearer_auth(&self.jwt)
+            .header("x-engram-generation", account_generation.to_string())
             .body(wire)
             .send()
             .map_err(|e| CloudError::Http(e.to_string()))?;
@@ -210,10 +245,40 @@ impl CloudTarget {
         serde_json::from_str(&text).map_err(|e| CloudError::Http(format!("bad json: {e}")))
     }
 
+    pub fn gc_status(&self) -> Result<GcStatus, CloudError> {
+        let account = self.jwt_account_id()?;
+        let value = self.get_state(&account)?;
+        serde_json::from_value(value).map_err(|error| CloudError::Http(format!("bad GC status: {error}")))
+    }
+
+    fn jwt_account_id(&self) -> Result<[u8; 16], CloudError> {
+        let payload = self
+            .jwt
+            .split('.')
+            .nth(1)
+            .ok_or_else(|| CloudError::Http("JWT payload missing".into()))?;
+        let decoded = base64url_decode(payload)
+            .ok_or_else(|| CloudError::Http("JWT payload malformed".into()))?;
+        let value: serde_json::Value = serde_json::from_slice(&decoded)
+            .map_err(|error| CloudError::Http(format!("JWT payload: {error}")))?;
+        let subject = value["sub"]
+            .as_str()
+            .ok_or_else(|| CloudError::Http("JWT subject missing".into()))?;
+        hex_to_array(subject).ok_or_else(|| CloudError::Http("JWT subject is not an account id".into()))
+    }
+
     /// GET the control chain from a seq (length-prefixed wire records;
     /// the caller re-verifies every record — zero server trust).
-    pub fn get_chain(&self, account_id: &[u8; 16], from_seq: u64) -> Result<Vec<Vec<u8>>, CloudError> {
-        let url = format!("{}/account/{}/chain?from={from_seq}", self.base_url, hex(account_id));
+    pub fn get_chain(
+        &self,
+        account_id: &[u8; 16],
+        from_seq: u64,
+    ) -> Result<Vec<Vec<u8>>, CloudError> {
+        let url = format!(
+            "{}/account/{}/chain?from={from_seq}",
+            self.base_url,
+            hex(account_id)
+        );
         let resp = self
             .client()
             .get(&url)
@@ -222,7 +287,24 @@ impl CloudTarget {
             .map_err(|e| CloudError::Http(e.to_string()))?;
         let status = resp.status().as_u16();
         if status != 200 {
-            return Err(CloudError::Rejected(status, resp.text().unwrap_or_default()));
+            return Err(CloudError::Rejected(
+                status,
+                resp.text().unwrap_or_default(),
+            ));
+        }
+        if resp
+            .headers()
+            .get("x-engram-gc-alert")
+            .is_some_and(|value| value == "true")
+        {
+            let count = resp
+                .headers()
+                .get("x-engram-quarantine-count")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("unknown");
+            eprintln!(
+                "engram GC alert: {count} quarantined object(s); run backup.status for details"
+            );
         }
         let body = resp.bytes().map_err(|e| CloudError::Http(e.to_string()))?;
         let mut records = Vec::new();
@@ -268,6 +350,129 @@ impl CloudTarget {
         self.post_op(&account_id, body)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn restore_pin_op(
+        &self,
+        account_id: [u8; 16],
+        device_seed: [u8; 32],
+        control_head: [u8; 32],
+        pin_id: [u8; 16],
+        ttl_ms: u64,
+        object_ids: &[[u8; 16]],
+        renew: bool,
+    ) -> Result<(), CloudError> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let context = OpContext {
+            account_id,
+            control_head,
+            account_generation: self.current_generation(&account_id)?,
+            expiry_do_ms: now_ms + 120_000,
+        };
+        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
+        let mut nonce = [0u8; 24];
+        getrandom::getrandom(&mut nonce).expect("OS CSPRNG");
+        let body = if renew {
+            client_ops::restore_pin_renew(&key, &context, pin_id, ttl_ms, object_ids, nonce)
+        } else {
+            client_ops::restore_pin_set(&key, &context, pin_id, ttl_ms, object_ids, nonce)
+        };
+        self.post_op(&account_id, body)?;
+        Ok(())
+    }
+
+    pub fn restore_pin_set(
+        &self,
+        account_id: [u8; 16],
+        device_seed: [u8; 32],
+        control_head: [u8; 32],
+        pin_id: [u8; 16],
+        ttl_ms: u64,
+        object_ids: &[[u8; 16]],
+    ) -> Result<(), CloudError> {
+        self.restore_pin_op(
+            account_id,
+            device_seed,
+            control_head,
+            pin_id,
+            ttl_ms,
+            object_ids,
+            false,
+        )
+    }
+
+    pub fn restore_pin_renew(
+        &self,
+        account_id: [u8; 16],
+        device_seed: [u8; 32],
+        control_head: [u8; 32],
+        pin_id: [u8; 16],
+        ttl_ms: u64,
+        object_ids: &[[u8; 16]],
+    ) -> Result<(), CloudError> {
+        self.restore_pin_op(
+            account_id,
+            device_seed,
+            control_head,
+            pin_id,
+            ttl_ms,
+            object_ids,
+            true,
+        )
+    }
+
+    pub fn restore_pin_release(
+        &self,
+        account_id: [u8; 16],
+        device_seed: [u8; 32],
+        control_head: [u8; 32],
+        pin_id: [u8; 16],
+    ) -> Result<(), CloudError> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let context = OpContext {
+            account_id,
+            control_head,
+            account_generation: self.current_generation(&account_id)?,
+            expiry_do_ms: now_ms + 120_000,
+        };
+        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
+        let mut nonce = [0u8; 24];
+        getrandom::getrandom(&mut nonce).expect("OS CSPRNG");
+        let body = client_ops::restore_pin_release(&key, &context, pin_id, nonce);
+        self.post_op(&account_id, body)?;
+        Ok(())
+    }
+
+    pub fn gc_unquarantine(
+        &self,
+        account_id: [u8; 16],
+        device_seed: [u8; 32],
+        control_head: [u8; 32],
+        object_ids: &[[u8; 16]],
+    ) -> Result<(), CloudError> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let context = OpContext {
+            account_id,
+            control_head,
+            account_generation: self.current_generation(&account_id)?,
+            expiry_do_ms: now_ms + 120_000,
+        };
+        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
+        let mut nonce = [0u8; 24];
+        getrandom::getrandom(&mut nonce).expect("OS CSPRNG");
+        let body = client_ops::gc_unquarantine(&key, &context, object_ids, nonce);
+        self.post_op(&account_id, body)?;
+        Ok(())
+    }
+
     /// GET one object's wire bytes (restore path). 404 → None so the
     /// caller distinguishes absent from transport failure.
     pub fn get_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, CloudError> {
@@ -280,7 +485,9 @@ impl CloudTarget {
             .map_err(|e| CloudError::Http(e.to_string()))?;
         match resp.status().as_u16() {
             200 => Ok(Some(
-                resp.bytes().map_err(|e| CloudError::Http(e.to_string()))?.to_vec(),
+                resp.bytes()
+                    .map_err(|e| CloudError::Http(e.to_string()))?
+                    .to_vec(),
             )),
             404 => Ok(None),
             s => Err(CloudError::Rejected(s, resp.text().unwrap_or_default())),
@@ -297,6 +504,106 @@ pub fn publish_genesis_blocking(
 ) -> Result<serde_json::Value, CloudError> {
     let device_key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
     target.publish_genesis(account_id, &device_key, genesis_wire)
+}
+
+impl CloudRestorePin {
+    pub fn acquire_manifest(
+        target: CloudTarget,
+        account_id: [u8; 16],
+        device_seed: [u8; 32],
+        control_head: [u8; 32],
+        manifest_id: [u8; 16],
+    ) -> Result<Self, CloudError> {
+        let mut pin_id = [0u8; 16];
+        getrandom::getrandom(&mut pin_id).expect("OS CSPRNG");
+        let pin = Self {
+            target,
+            account_id,
+            device_seed,
+            control_head,
+            pin_id,
+            object_ids: vec![manifest_id],
+            last_renewed_ms: std::sync::Arc::new(std::sync::Mutex::new(0)),
+            released: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        pin.set(false)?;
+        Ok(pin)
+    }
+
+    /// Replace the manifest-only pin with the resolved payload closure.
+    /// The release is attempted only after the closure pin is durable,
+    /// so every payload remains protected across the handoff.
+    pub fn extend_to_closure(
+        &mut self,
+        object_ids: &std::collections::BTreeSet<[u8; 16]>,
+    ) -> Result<(), CloudError> {
+        let old_pin_id = self.pin_id;
+        let mut replacement = self.clone();
+        getrandom::getrandom(&mut replacement.pin_id).expect("OS CSPRNG");
+        replacement.object_ids = object_ids.iter().copied().collect();
+        replacement.last_renewed_ms = std::sync::Arc::new(std::sync::Mutex::new(0));
+        replacement.released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        replacement.set(false)?;
+        self.release_id(old_pin_id)?;
+        self.released.store(true, std::sync::atomic::Ordering::Release);
+        *self = replacement;
+        Ok(())
+    }
+
+    pub fn ensure_valid(&self) -> Result<(), CloudError> {
+        if self.released.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(CloudError::Http("restore pin was released".into()));
+        }
+        let now = now_ms();
+        let renewed = *self.last_renewed_ms.lock().expect("restore pin mutex");
+        if now.saturating_sub(renewed) >= RESTORE_PIN_RENEW_AFTER_MS {
+            self.set(true)?;
+        }
+        Ok(())
+    }
+
+    fn set(&self, renew: bool) -> Result<(), CloudError> {
+        if renew {
+            self.target.restore_pin_renew(
+                self.account_id,
+                self.device_seed,
+                self.control_head,
+                self.pin_id,
+                RESTORE_PIN_TTL_MS,
+                &self.object_ids,
+            )?;
+        } else {
+            self.target.restore_pin_set(
+                self.account_id,
+                self.device_seed,
+                self.control_head,
+                self.pin_id,
+                RESTORE_PIN_TTL_MS,
+                &self.object_ids,
+            )?;
+        }
+        *self.last_renewed_ms.lock().expect("restore pin mutex") = now_ms();
+        Ok(())
+    }
+
+    fn release_id(&self, pin_id: [u8; 16]) -> Result<(), CloudError> {
+        self.target.restore_pin_release(
+            self.account_id,
+            self.device_seed,
+            self.control_head,
+            pin_id,
+        )
+    }
+}
+
+impl Drop for CloudRestorePin {
+    fn drop(&mut self) {
+        if std::sync::Arc::strong_count(&self.released) == 1
+            && !self.released.swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            let _ = self.release_id(self.pin_id);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -324,6 +631,49 @@ pub enum CloudError {
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
+
+fn hex_to_array(s: &str) -> Option<[u8; 16]> {
+    if s.len() != 32 {
+        return None;
+    }
+    let mut result = [0u8; 16];
+    for (index, byte) in result.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&s[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(result)
+}
+
+fn base64url_decode(value: &str) -> Option<Vec<u8>> {
+    let mut bits = 0u32;
+    let mut available = 0u8;
+    let mut output = Vec::new();
+    for byte in value.bytes() {
+        let digit = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        };
+        bits = (bits << 6) | u32::from(digit);
+        available += 6;
+        if available >= 8 {
+            available -= 8;
+            output.push((bits >> available) as u8);
+            bits &= (1u32 << available).saturating_sub(1);
+        }
+    }
+    Some(output)
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system time after epoch")
+        .as_millis() as u64
+}
+
 
 impl CloudTarget {
     fn client(&self) -> reqwest::blocking::Client {
@@ -354,18 +704,34 @@ impl CloudTarget {
         serde_json::from_str(&text).map_err(|e| CloudError::Http(format!("bad json: {e}")))
     }
 
-    fn put_object(&self, object_id: &[u8; 16], wire: &[u8]) -> Result<(), CloudError> {
+    fn put_object(
+        &self,
+        object_id: &[u8; 16],
+        wire: &[u8],
+        reservation: Option<([u8; 16], u32)>,
+        account_generation: u32,
+    ) -> Result<(), CloudError> {
         let url = format!("{}/o/{}", self.base_url, hex(object_id));
-        let resp = self
+        let mut request = self
             .client()
             .put(&url)
             .bearer_auth(&self.jwt)
+            .header("x-engram-generation", account_generation.to_string());
+        if let Some((pub_id, attempt)) = reservation {
+            request = request
+                .header("x-engram-pub-id", hex(&pub_id))
+                .header("x-engram-attempt", attempt.to_string());
+        }
+        let resp = request
             .body(wire.to_vec())
             .send()
             .map_err(|e| CloudError::Http(e.to_string()))?;
         let status = resp.status().as_u16();
         if status != 200 {
-            return Err(CloudError::Rejected(status, resp.text().unwrap_or_default()));
+            return Err(CloudError::Rejected(
+                status,
+                resp.text().unwrap_or_default(),
+            ));
         }
         Ok(())
     }
@@ -373,7 +739,7 @@ impl CloudTarget {
     /// Drive the §7 cloud half. Returns the DO's head-CAS response
     /// plus the advanced journal cursor. Every step is resumable:
     /// reserve is idempotent by (pub_id, attempt, intent), PUTs are
-    /// write-once-idempotent, object commits and journal registrations
+    /// write-once-idempotent, Worker registration and journal indexing
     /// are effect-idempotent, and a repeated CAS surfaces as a
     /// nonce/precondition rejection the caller reconciles via §7's
     /// AMBIGUOUS rules.
@@ -420,12 +786,14 @@ impl CloudTarget {
         );
         self.post_op(&p.account_id, body)?;
 
-        // 2. Upload + register every upload-set object.
+        // 2. Each PUT is claimed and Worker-registered before success.
         for (object_id, wire) in &p.uploads {
-            self.put_object(object_id, wire)?;
-            let body =
-                client_ops::object_commit(device_key, &ctx, *object_id, wire.len() as u64, nonce());
-            self.post_op(&p.account_id, body)?;
+            self.put_object(
+                object_id,
+                wire,
+                Some((p.pub_id, p.attempt)),
+                account_generation,
+            )?;
         }
 
         // 3. PUB_INTENT journal record BEFORE the CAS (§12.4:

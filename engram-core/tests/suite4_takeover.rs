@@ -129,6 +129,19 @@ fn landed_only_after_matching_readback() {
         let mut acc = AccountDo::new(1_000_000);
         acc.roster.insert(DEV_A, false);
         let new_head = CommitRef { object_id: 7, commit_hash: 0x77 };
+        let uploads = std::collections::BTreeSet::from([new_head.object_id]);
+        assert_eq!(
+            acc.reserve_with_uploads(
+                &Envelope { device: DEV_A, account_generation: 0, idem: 0x90, attempt: 0 },
+                1,
+                1,
+                1,
+                &std::collections::BTreeSet::new(),
+                &uploads,
+            ),
+            OpResult::Reserved { ok: true }
+        );
+        acc.put_object(new_head.object_id, 1);
 
         let env = Envelope { device: DEV_A, account_generation: 0, idem: 0x91, attempt: 0 };
         let cas = call(schedule, || acc.head_cas(&env, 1, None, new_head));

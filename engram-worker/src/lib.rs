@@ -18,7 +18,10 @@
 //!   POST /account/:account_id/op    — §2A signed mutating request →
 //!                                     forwarded to the ACCOUNT DO (the
 //!                                     single authorizer, REQ-2A-7)
-//!   GET  /account/:account_id/state — read view (heads, quota; JWT)
+//!   GET  /account/:account_id/state — read view (heads, quota, GC alerts; JWT)
+//!   GET  /account/:account_id/inventory — lease-cut accounting inventory (JWT)
+//!   GET  /account/:account_id/gc-plan/:digest — immutable plan preimage (JWT)
+//!   POST /account/:account_id/gc-delete — resume fenced explicit-key deletes (JWT)
 //!   DELETE /account/:account_id/purge — §13 purge job (JWT + purge
 //!                                     flag set by the signed request)
 //!
@@ -39,8 +42,7 @@ pub use account_do::EngramAccountDo;
 /// Wire caps re-exported for the fetch handler's early body-size
 /// rejection (before any buffering) — same constants the clients pin.
 pub(crate) fn wire_cap_for_type(object_type: u8) -> Option<u64> {
-    engram_core::envelope::ObjectType::from_u8(object_type)
-        .map(engram_core::envelope::wire_cap)
+    engram_core::envelope::ObjectType::from_u8(object_type).map(engram_core::envelope::wire_cap)
 }
 
 /// The largest whole-wire cap any object type allows (manifest class,
@@ -81,7 +83,10 @@ mod guard_tests {
 
     #[test]
     fn oversized_declared_length_is_rejected_before_buffering() {
-        assert!(content_length_exceeds(Some(MAX_PUT_BYTES + 1), MAX_PUT_BYTES));
+        assert!(content_length_exceeds(
+            Some(MAX_PUT_BYTES + 1),
+            MAX_PUT_BYTES
+        ));
         assert!(content_length_exceeds(Some(u64::MAX), MAX_PUT_BYTES));
     }
 
@@ -121,8 +126,17 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         (Method::Get, ["account", account_id, "state"]) => {
             forward_to_account_do(req, &env, account_id, "state").await
         }
+        (Method::Get, ["account", account_id, "inventory"]) => {
+            forward_to_account_do(req, &env, account_id, "inventory").await
+        }
         (Method::Get, ["account", account_id, "chain"]) => {
             forward_to_account_do(req, &env, account_id, "chain").await
+        }
+        (Method::Get, ["account", account_id, "gc-plan", plan_digest]) => {
+            objects::get_gc_plan(req, &env, account_id, plan_digest).await
+        }
+        (Method::Post, ["account", account_id, "gc-delete"]) => {
+            forward_to_account_do(req, &env, account_id, "gc-delete").await
         }
         (Method::Delete, ["account", account_id, "purge"]) => {
             forward_to_account_do(req, &env, account_id, "purge").await

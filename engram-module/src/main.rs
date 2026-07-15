@@ -50,6 +50,7 @@ const DEFAULT_MODULE_ID: &str = "engram";
 const BACKUP_STATUS_OP: &str = "backup.status";
 const BACKUP_RUN_OP: &str = "backup.run";
 const RESTORE_RUN_OP: &str = "restore.run";
+const GC_UNQUARANTINE_OP: &str = "gc.unquarantine";
 const ENROLL_OP: &str = "engram.enroll";
 const VERIFY_OP: &str = "backup.verify";
 const RECOVER_OP: &str = "engram.recover";
@@ -120,6 +121,7 @@ struct StagingSource {
     staging_dir: std::path::PathBuf,
     staging_root: std::path::PathBuf,
     cloud: Option<cloud::CloudTarget>,
+    restore_pin: Option<cloud::CloudRestorePin>,
     bmk: [u8; 32],
     account_id: [u8; 16],
     keyset_id: [u8; 16],
@@ -147,6 +149,11 @@ impl StagingSource {
 
 impl engram_core::restore::ChunkSource for StagingSource {
     fn fetch(&self, object_id: &[u8; 16]) -> Result<Vec<u8>, engram_core::restore::RestoreError> {
+        if let Some(pin) = &self.restore_pin {
+            pin.ensure_valid().map_err(|error| {
+                std::io::Error::other(format!("restore pin renewal failed: {error:?}"))
+            })?;
+        }
         let name: String = object_id.iter().map(|b| format!("{b:02x}")).collect();
         let wire = self
             .find(object_id, &name)
@@ -227,7 +234,7 @@ impl EngramState {
     /// state, never aspirational. Staleness is LOUD (§14/§15): a
     /// never-captured or >24h-stale account reads as an error-class
     /// status, not a quiet field.
-    fn status(&self) -> serde_json::Value {
+    fn status(&self, params: &serde_json::Value) -> serde_json::Value {
         let enrollment = self.enrollment();
 
         // Latest generation + staleness from the ledger.
@@ -293,6 +300,23 @@ impl EngramState {
             }
         }
 
+        let gc = match (enrollment.as_ref(), cloud_target(params)) {
+            (Some(keystore), Some(target)) => match target.gc_status() {
+                Ok(status) => json!({
+                    "configured": true,
+                    "alert": status.gc_alert,
+                    "pendingR2Deletes": status.pending_r2_deletes,
+                    "quarantines": status.quarantines,
+                }),
+                Err(error) => json!({
+                    "configured": true,
+                    "error": format!("{error:?}"),
+                    "account": hex16(&keystore.account_id),
+                }),
+            },
+            _ => json!({"configured": false}),
+        };
+
         json!({
             "enrolled": enrollment.is_some(),
             "account": enrollment.as_ref().map(|k| hex16(&k.account_id)),
@@ -305,6 +329,7 @@ impl EngramState {
             "staleness": staleness,
             "fleet": fleet,
             "excludedEntries": excluded,
+            "gc": gc,
             "storeReady": self.store.is_some(),
             "stage": {
                 "backup": match (&enrollment, &latest) {
@@ -602,6 +627,7 @@ impl EngramState {
             staging_dir: staging_dir.clone(),
             staging_root: kf.data_dir().join("staging"),
             cloud: cloud_target(params),
+            restore_pin: None,
             bmk: bmk0,
             account_id: ks.account_id,
             keyset_id: ks.keyset_id,
@@ -1437,6 +1463,23 @@ impl EngramState {
             .write_key()
             .ok_or(("keystore_corrupt".to_string(), "no BMK".to_string()))?;
 
+        // A cloud restore pins the manifest before its first GET. Once
+        // decrypted locally, the pin is extended to the exact payload
+        // closure before any chunk or slab can be fetched.
+        let mut restore_pin = cloud
+            .as_ref()
+            .map(|target| {
+                cloud::CloudRestorePin::acquire_manifest(
+                    target.clone(),
+                    ks.account_id,
+                    ks.device_seed,
+                    ks.control_head,
+                    manifest_object_id,
+                )
+            })
+            .transpose()
+            .map_err(|error| ("restore_pin_failed".to_string(), format!("{error:?}")))?;
+
         // Read + open + verify the manifest (decode is parse-only; the
         // verification here is the authority: signature against the
         // device key, body against entries_hash). Local staging first,
@@ -1486,6 +1529,20 @@ impl EngramState {
         if commit.commit_hash() != expected_commit_hash {
             return Err(("object_corrupt".to_string(), "manifest is not the expected generation".to_string()));
         }
+        if let Some(pin) = restore_pin.as_mut() {
+            let closure = std::iter::once(manifest_object_id)
+                .chain(entries.iter().flat_map(|entry| {
+                    entry.items.iter().flat_map(|item| {
+                        item.data.iter().map(|data| match data {
+                            engram_core::commit::DataRef::Whole { obj } => obj.object_id,
+                            engram_core::commit::DataRef::Slice { slab, .. } => slab.object_id,
+                        })
+                    })
+                }))
+                .collect::<std::collections::BTreeSet<_>>();
+            pin.extend_to_closure(&closure)
+                .map_err(|error| ("restore_pin_failed".to_string(), format!("{error:?}")))?;
+        }
 
         // Optional single-entry filter.
         let entries: Vec<engram_core::commit::Entry> = match params["entry"].as_str() {
@@ -1501,7 +1558,8 @@ impl EngramState {
         let source = StagingSource {
             staging_dir,
             staging_root: kf.data_dir().join("staging"),
-            cloud: cloud_target(params),
+            cloud: cloud.clone(),
+            restore_pin,
             bmk: bmk0,
             account_id: ks.account_id,
             keyset_id: ks.keyset_id,
@@ -1606,6 +1664,41 @@ impl EngramState {
             "preRestoreBackup": keep_backup.then(|| backup_dir.to_string_lossy().into_owned()),
             "detail": "restored; §9 journal in the module store",
         }))
+    }
+
+    fn gc_unquarantine(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let Some(keystore) = self.enrollment() else {
+            return Err(("not_enrolled".into(), "run engram.enroll first".into()));
+        };
+        let target = cloud_target(params).ok_or((
+            "cloud_unconfigured".to_string(),
+            "workerUrl and accountJwt are required".to_string(),
+        ))?;
+        let ids = params["objectIds"].as_array().ok_or((
+            "invalid_request".to_string(),
+            "objectIds must be an array".to_string(),
+        ))?;
+        let object_ids = ids
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .and_then(hex_to_16)
+                    .ok_or(("invalid_request".to_string(), "object id must be 32 hex chars".to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        target
+            .gc_unquarantine(
+                keystore.account_id,
+                keystore.device_seed,
+                keystore.control_head,
+                &object_ids,
+            )
+            .map_err(|error| ("gc_rescue_failed".to_string(), format!("{error:?}")))?;
+        Ok(json!({"rescued": object_ids.len()}))
     }
 }
 
@@ -1980,8 +2073,15 @@ async fn handle_management_request(
 
     match request.method.as_str() {
         BACKUP_STATUS_OP => {
+            let result = {
+                let state = Arc::clone(state);
+                let params = request.params.clone();
+                tokio::task::spawn_blocking(move || state.status(&params))
+                    .await
+                    .map_err(|error| ModuleError::Message(error.to_string()))?
+            };
             let body =
-                serde_json::to_vec(&json!({ "result": state.status() })).map_err(ModuleError::Json)?;
+                serde_json::to_vec(&json!({ "result": result })).map_err(ModuleError::Json)?;
             let response = Frame::build_with_version(
                 ver,
                 FrameType::Response,
@@ -2095,11 +2195,18 @@ async fn handle_management_request(
                 }
             }
         }
-        RESTORE_RUN_OP => {
+        RESTORE_RUN_OP | GC_UNQUARANTINE_OP => {
             let result = {
                 let state = Arc::clone(state);
                 let params = request.params.clone();
-                tokio::task::spawn_blocking(move || state.restore_run(&params))
+                let rescue = request.method == GC_UNQUARANTINE_OP;
+                tokio::task::spawn_blocking(move || {
+                    if rescue {
+                        state.gc_unquarantine(&params)
+                    } else {
+                        state.restore_run(&params)
+                    }
+                })
                     .await
                     .map_err(|e| ModuleError::Message(e.to_string()))?
             };
@@ -2135,7 +2242,7 @@ async fn handle_management_request(
                 &format!(
                     "unknown method '{other}', expected one of \
                      '{BACKUP_STATUS_OP}', '{BACKUP_RUN_OP}', '{RESTORE_RUN_OP}', \
-                     '{ENROLL_OP}', '{RECOVER_OP}', '{VERIFY_OP}'"
+                     '{GC_UNQUARANTINE_OP}', '{ENROLL_OP}', '{RECOVER_OP}', '{VERIFY_OP}'"
                 ),
             )
             .await
@@ -2201,6 +2308,10 @@ fn manifest(module_id: &str) -> ModuleManifest {
                 },
                 ManagementOperation {
                     name: RESTORE_RUN_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: GC_UNQUARANTINE_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
@@ -2396,8 +2507,8 @@ mod tests {
         assert!(parse_subc_arg(vec![]).is_err());
     }
 
-    /// The manifest declares exactly the three ops with the right kinds
-    /// — the shape subc's catalog surfaces to consumers.
+    /// The manifest declares the complete management surface with the
+    /// right kinds — the shape subc's catalog surfaces to consumers.
     #[test]
     fn manifest_shape() {
         let m = manifest("engram");
@@ -2409,7 +2520,15 @@ mod tests {
         let names: Vec<_> = operations.iter().map(|o| o.name.as_str()).collect();
         assert_eq!(
             names,
-            vec![BACKUP_STATUS_OP, BACKUP_RUN_OP, RESTORE_RUN_OP, ENROLL_OP, RECOVER_OP, VERIFY_OP]
+            vec![
+                BACKUP_STATUS_OP,
+                BACKUP_RUN_OP,
+                RESTORE_RUN_OP,
+                GC_UNQUARANTINE_OP,
+                ENROLL_OP,
+                RECOVER_OP,
+                VERIFY_OP,
+            ]
         );
         assert!(matches!(operations[0].kind, ManagementOperationKind::Query));
         assert!(matches!(operations[1].kind, ManagementOperationKind::Mutate));

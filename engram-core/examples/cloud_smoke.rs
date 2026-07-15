@@ -27,7 +27,11 @@ fn curl(args: &[&str]) -> (u16, Vec<u8>) {
         .expect("curl runs");
     let body = out.stdout;
     let split = body.iter().rposition(|&b| b == b'\n').expect("status line");
-    let code: u16 = std::str::from_utf8(&body[split + 1..]).unwrap().trim().parse().unwrap();
+    let code: u16 = std::str::from_utf8(&body[split + 1..])
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
     (code, body[..split].to_vec())
 }
 
@@ -66,7 +70,13 @@ fn main() {
         std::fs::write(&tmp, body).unwrap();
         let url = format!("{base}{path}");
         curl(&[
-            "-X", method, "-H", &auth, "--data-binary", &format!("@{}", tmp.display()), &url,
+            "-X",
+            method,
+            "-H",
+            &auth,
+            "--data-binary",
+            &format!("@{}", tmp.display()),
+            &url,
         ])
     };
     let post = |path: &str, body: &[u8]| send("POST", path, body);
@@ -107,7 +117,7 @@ fn main() {
     println!("genesis OK: {}", String::from_utf8_lossy(&resp));
     ctx.control_head = control_head;
 
-    // ---- 2. reserve → PUT → commit → head CAS ----------------------------
+    // ---- 2. reserve → Worker-registered PUT → head CAS -------------------
     // Mint the object id FIRST so the reservation can authorize it
     // (§2b: a PUT is admitted only if an open reservation named it).
     let mut object_id = [0u8; 16];
@@ -115,7 +125,15 @@ fn main() {
     let pub_id = [0x10; 16];
     let intent = [0x77; 32];
     let body = client_ops::object_reserve(
-        &device, &ctx, pub_id, 0, intent, 4096, &[], &[object_id], nonce(),
+        &device,
+        &ctx,
+        pub_id,
+        0,
+        intent,
+        4096,
+        &[],
+        &[object_id],
+        nonce(),
     );
     let (code, resp) = post(&format!("/account/{account_hex}/op"), &body);
     assert_eq!(code, 200, "reserve: {}", String::from_utf8_lossy(&resp));
@@ -132,22 +150,52 @@ fn main() {
     };
     let mut obj_nonce = [0u8; 24];
     getrandom::getrandom(&mut obj_nonce).expect("rng");
-    let wire = seal(&bmk, &obj_ctx, &obj_nonce, b"the first real engram cloud chunk").unwrap();
+    let wire = seal(
+        &bmk,
+        &obj_ctx,
+        &obj_nonce,
+        b"the first real engram cloud chunk",
+    )
+    .unwrap();
     let oid_hex = hex(&object_id);
-    let (code, resp) = send("PUT", &format!("/o/{oid_hex}"), &wire);
+    let tmp = std::env::temp_dir().join(format!("engram-smoke-put-{}", std::process::id()));
+    std::fs::write(&tmp, &wire).unwrap();
+    let put_args = [
+        "-X",
+        "PUT",
+        "-H",
+        &auth,
+        "-H",
+        "x-engram-generation: 0",
+        "-H",
+        &format!("x-engram-pub-id: {}", hex(&pub_id)),
+        "-H",
+        "x-engram-attempt: 0",
+        "--data-binary",
+        &format!("@{}", tmp.display()),
+        &format!("{base}/o/{oid_hex}"),
+    ];
+    let (code, resp) = curl(&put_args);
     assert_eq!(code, 200, "put: {}", String::from_utf8_lossy(&resp));
     // Idempotent re-PUT.
-    let (code, _) = send("PUT", &format!("/o/{oid_hex}"), &wire);
+    let (code, _) = curl(&put_args);
     assert_eq!(code, 200, "re-put should be idempotent");
     // Different bytes under the same id must 409.
-    let wire2 = seal(&bmk, &obj_ctx, &{ let mut v = [0u8; 24]; getrandom::getrandom(&mut v).unwrap(); v }, b"different").unwrap();
-    let (code, _) = send("PUT", &format!("/o/{oid_hex}"), &wire2);
+    let wire2 = seal(
+        &bmk,
+        &obj_ctx,
+        &{
+            let mut v = [0u8; 24];
+            getrandom::getrandom(&mut v).unwrap();
+            v
+        },
+        b"different",
+    )
+    .unwrap();
+    std::fs::write(&tmp, &wire2).unwrap();
+    let (code, _) = curl(&put_args);
     assert_eq!(code, 409, "write-once violation must 409");
     println!("object PUT OK (idempotent + write-once)");
-
-    let body = client_ops::object_commit(&device, &ctx, object_id, wire.len() as u64, nonce());
-    let (code, resp) = post(&format!("/account/{account_hex}/op"), &body);
-    assert_eq!(code, 200, "commit: {}", String::from_utf8_lossy(&resp));
 
     let new_head = WireRef {
         object_id,
@@ -156,7 +204,14 @@ fn main() {
         encoding_id: 1,
     };
     let body = client_ops::manifest_head_cas(
-        &device, &ctx, [0x01; 16], pub_id, 0, None, &new_head, nonce(),
+        &device,
+        &ctx,
+        [0x01; 16],
+        pub_id,
+        0,
+        None,
+        &new_head,
+        nonce(),
     );
     let (code, resp) = post(&format!("/account/{account_hex}/op"), &body);
     assert_eq!(code, 200, "head cas: {}", String::from_utf8_lossy(&resp));
@@ -164,7 +219,12 @@ fn main() {
 
     // Replay the SAME wire body → nonce rejection.
     let (code, resp) = post(&format!("/account/{account_hex}/op"), &body);
-    assert_eq!(code, 409, "nonce replay must reject: {}", String::from_utf8_lossy(&resp));
+    assert_eq!(
+        code,
+        409,
+        "nonce replay must reject: {}",
+        String::from_utf8_lossy(&resp)
+    );
     println!("nonce replay rejected OK");
 
     // ---- 3. GET the object back and decrypt ------------------------------
@@ -181,12 +241,19 @@ fn main() {
     // ---- 4. cross-account isolation --------------------------------------
     let other_jwt = mint_jwt(&SigningKey::from_bytes(&jwt_seed), &hex(&[0xEE; 16]));
     let (code, _) = curl(&[
-        "-H", &format!("Authorization: Bearer {other_jwt}"), &format!("{base}/o/{oid_hex}"),
+        "-H",
+        &format!("Authorization: Bearer {other_jwt}"),
+        &format!("{base}/o/{oid_hex}"),
     ]);
     assert_eq!(code, 404, "another account must not see the object");
     let (code, _) = curl(&[
-        "-X", "POST", "-H", &format!("Authorization: Bearer {other_jwt}"),
-        "--data-binary", "x", &format!("{base}/account/{account_hex}/op"),
+        "-X",
+        "POST",
+        "-H",
+        &format!("Authorization: Bearer {other_jwt}"),
+        "--data-binary",
+        "x",
+        &format!("{base}/account/{account_hex}/op"),
     ]);
     assert_eq!(code, 403, "path/JWT account mismatch must 403");
     println!("cross-account isolation OK");
@@ -198,64 +265,47 @@ fn main() {
     assert!(state.contains("\"chainLen\":1"), "state: {state}");
     println!("state read OK: {state}");
 
-    // ---- 6. recovery-plane ops (§10/§12.4) against the LIVE Worker -------
-    // These have model-checked + gateway-unit coverage; this exercises
-    // their persistence + fencing on the deployed DO for the first time.
-
-    // (a) JOURNAL_INTENT_APPEND: register a gapless per-device chain.
-    let some_obj = [0x5A; 16];
-    let body = client_ops::journal_intent_append(&device, &ctx, [0x01; 16], 0, some_obj, 0, nonce());
-    let (code, resp) = post(&format!("/account/{account_hex}/op"), &body);
-    assert_eq!(code, 200, "journal intent seq 0: {}", String::from_utf8_lossy(&resp));
-    // A gap (seq 2 before seq 1) rejects.
-    let body = client_ops::journal_intent_append(&device, &ctx, [0x01; 16], 2, some_obj, 1, nonce());
-    let (code, _) = post(&format!("/account/{account_hex}/op"), &body);
-    assert_eq!(code, 409, "gapped intent seq must reject");
-    println!("journal intent append OK (chain + gap reject)");
-
-    // (b) Register a throwaway object G, then RESTORE_PIN the live chunk.
-    let g = [0x6B; 16];
-    let body = client_ops::object_commit(&device, &ctx, g, 4096, nonce());
-    let (code, _) = post(&format!("/account/{account_hex}/op"), &body);
-    assert_eq!(code, 200, "commit throwaway object");
-    let body = client_ops::restore_pin(&device, &ctx, 3600 * 1000, &[object_id], nonce());
+    // ---- 6. Restore-pin lifecycle against the live Worker -----------------
+    let pin_id = [0x44; 16];
+    let body = client_ops::restore_pin_set(&device, &ctx, pin_id, 3_600_000, &[object_id], nonce());
     let (code, resp) = post(&format!("/account/{account_hex}/op"), &body);
     assert_eq!(code, 200, "restore pin: {}", String::from_utf8_lossy(&resp));
-    assert!(
-        String::from_utf8_lossy(&resp).contains("\"pinGeneration\":1"),
-        "pin generation should be 1: {}",
+    let body = client_ops::restore_pin_release(&device, &ctx, pin_id, nonce());
+    let (code, resp) = post(&format!("/account/{account_hex}/op"), &body);
+    assert_eq!(
+        code,
+        200,
+        "restore pin release: {}",
         String::from_utf8_lossy(&resp)
     );
-    println!("restore pin OK (generation 1)");
-
-    // (c) Two-pass GC over G: quarantine (pass 1) then rescue
-    // (unquarantine). expected_heads must match the live head cell.
-    let head_ref = WireRef { object_id, commit_hash: [0x21; 32], key_epoch: 0, encoding_id: 1 };
-    let heads = [([0x01; 16], head_ref)];
-    let body = client_ops::gc_plan(&device, &ctx, 1, 1, &heads, &[g], nonce());
-    let (code, resp) = post(&format!("/account/{account_hex}/op"), &body);
-    assert_eq!(code, 200, "gc pass 1 quarantine: {}", String::from_utf8_lossy(&resp));
-    assert!(String::from_utf8_lossy(&resp).contains("\"quarantined\""), "quarantine ack");
-    // A stale pin generation (0) now rejects — the pin bumped it to 1.
-    let body = client_ops::gc_plan(&device, &ctx, 2, 0, &heads, &[g], nonce());
-    let (code, _) = post(&format!("/account/{account_hex}/op"), &body);
-    assert_eq!(code, 409, "stale pin-generation GC must reject");
-    // Rescue G out of quarantine.
-    let body = client_ops::gc_unquarantine(&device, &ctx, &[g], nonce());
-    let (code, resp) = post(&format!("/account/{account_hex}/op"), &body);
-    assert_eq!(code, 200, "gc unquarantine: {}", String::from_utf8_lossy(&resp));
-    println!("two-pass GC + unquarantine OK (pin-generation fence honored)");
+    println!("restore pin set + release OK");
 
     // ---- 7. §13 purge: request → fence → execute → verify gone ------------
     let body = client_ops::account_purge_request(&device, &ctx, nonce());
     let (code, resp) = post(&format!("/account/{account_hex}/op"), &body);
-    assert_eq!(code, 200, "purge request: {}", String::from_utf8_lossy(&resp));
+    assert_eq!(
+        code,
+        200,
+        "purge request: {}",
+        String::from_utf8_lossy(&resp)
+    );
     // Every other mutation is fenced now.
-    let body = client_ops::object_commit(&device, &ctx, [0xEE; 16], 64, nonce());
+    let body = client_ops::lease_acquire(&device, &ctx, [0xEE; 16], nonce());
     let (code, resp) = post(&format!("/account/{account_hex}/op"), &body);
-    assert_eq!(code, 412, "post-purge mutation must fence: {}", String::from_utf8_lossy(&resp));
+    assert_eq!(
+        code,
+        412,
+        "post-purge mutation must fence: {}",
+        String::from_utf8_lossy(&resp)
+    );
     // Execute the deletion job.
-    let (code, resp) = curl(&["-X", "DELETE", "-H", &auth, &format!("{base}/account/{account_hex}/purge")]);
+    let (code, resp) = curl(&[
+        "-X",
+        "DELETE",
+        "-H",
+        &auth,
+        &format!("{base}/account/{account_hex}/purge"),
+    ]);
     assert_eq!(code, 200, "purge job: {}", String::from_utf8_lossy(&resp));
     println!("purge OK: {}", String::from_utf8_lossy(&resp));
     // Account state is gone (fresh empty DO) and the object with it.

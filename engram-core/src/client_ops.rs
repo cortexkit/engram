@@ -119,21 +119,15 @@ pub fn object_reserve(
     for u in upload_ids {
         op.extend_from_slice(u);
     }
-    build(key, ctx, Operation::ObjectReserve, [0; 32], op, pub_id, nonce)
-}
-
-/// OBJECT_COMMIT: register one uploaded object's accounting row.
-pub fn object_commit(
-    key: &SigningKey,
-    ctx: &OpContext,
-    object_id: [u8; 16],
-    wire_len: u64,
-    nonce: [u8; 24],
-) -> Vec<u8> {
-    let mut op = Vec::with_capacity(24);
-    op.extend_from_slice(&object_id);
-    op.extend_from_slice(&wire_len.to_le_bytes());
-    build(key, ctx, Operation::ObjectCommit, [0; 32], op, object_id, nonce)
+    build(
+        key,
+        ctx,
+        Operation::ObjectReserve,
+        [0; 32],
+        op,
+        pub_id,
+        nonce,
+    )
 }
 
 /// A CommitRef as the head-CAS wire encodes it.
@@ -175,7 +169,15 @@ pub fn manifest_head_cas(
         }
     }
     push_ref(&mut op, new_head);
-    build(key, ctx, Operation::ManifestHeadCas, [0; 32], op, pub_id, nonce)
+    build(
+        key,
+        ctx,
+        Operation::ManifestHeadCas,
+        [0; 32],
+        op,
+        pub_id,
+        nonce,
+    )
 }
 
 /// JOURNAL_INTENT_APPEND (§12.4): register one journal-record object
@@ -195,7 +197,15 @@ pub fn journal_intent_append(
     op.extend_from_slice(&intent_seq.to_le_bytes());
     op.extend_from_slice(&object_id);
     op.push(kind);
-    build(key, ctx, Operation::JournalIntentAppend, [0; 32], op, object_id, nonce)
+    build(
+        key,
+        ctx,
+        Operation::JournalIntentAppend,
+        [0; 32],
+        op,
+        object_id,
+        nonce,
+    )
 }
 
 /// ACCOUNT_PURGE_REQUEST (§13): flip the terminal purge flag. The op
@@ -212,24 +222,71 @@ pub fn account_purge_request(key: &SigningKey, ctx: &OpContext, nonce: [u8; 24])
     )
 }
 
-/// RESTORE_PIN (§10.1): pin a root set for a restore run.
-pub fn restore_pin(
+/// Set an explicit-closure restore pin. The caller pins the manifest
+/// alone before its first cloud GET, then releases that pin and installs
+/// a second pin over the resolved payload closure before payload reads.
+#[allow(clippy::too_many_arguments)]
+pub fn restore_pin_set(
     key: &SigningKey,
     ctx: &OpContext,
+    pin_id: [u8; 16],
     ttl_ms: u64,
-    roots: &[[u8; 16]],
+    object_ids: &[[u8; 16]],
     nonce: [u8; 24],
 ) -> Vec<u8> {
-    let mut op = ttl_ms.to_le_bytes().to_vec();
-    op.extend_from_slice(&(roots.len() as u32).to_le_bytes());
-    for r in roots {
-        op.extend_from_slice(r);
-    }
-    build(key, ctx, Operation::RestorePin, [0; 32], op, [0; 16], nonce)
+    restore_pin_action(key, ctx, 0, pin_id, ttl_ms, object_ids, nonce)
 }
 
-/// GC_UNQUARANTINE (§10.3): explicit rescue out of quarantine during
-/// the grace window. Op body = count u32 || object ids.
+#[allow(clippy::too_many_arguments)]
+pub fn restore_pin_renew(
+    key: &SigningKey,
+    ctx: &OpContext,
+    pin_id: [u8; 16],
+    ttl_ms: u64,
+    object_ids: &[[u8; 16]],
+    nonce: [u8; 24],
+) -> Vec<u8> {
+    restore_pin_action(key, ctx, 1, pin_id, ttl_ms, object_ids, nonce)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restore_pin_action(
+    key: &SigningKey,
+    ctx: &OpContext,
+    action: u8,
+    pin_id: [u8; 16],
+    ttl_ms: u64,
+    object_ids: &[[u8; 16]],
+    nonce: [u8; 24],
+) -> Vec<u8> {
+    let mut op = vec![action];
+    op.extend_from_slice(&pin_id);
+    op.extend_from_slice(&ttl_ms.to_le_bytes());
+    op.extend_from_slice(&(object_ids.len() as u32).to_le_bytes());
+    for id in object_ids {
+        op.extend_from_slice(id);
+    }
+    build(key, ctx, Operation::RestorePin, [0; 32], op, pin_id, nonce)
+}
+
+pub fn restore_pin_release(
+    key: &SigningKey,
+    ctx: &OpContext,
+    pin_id: [u8; 16],
+    nonce: [u8; 24],
+) -> Vec<u8> {
+    build(
+        key,
+        ctx,
+        Operation::RestorePinRelease,
+        [0; 32],
+        pin_id.to_vec(),
+        pin_id,
+        nonce,
+    )
+}
+
+/// GC_UNQUARANTINE: explicit rescue during quarantine grace.
 pub fn gc_unquarantine(
     key: &SigningKey,
     ctx: &OpContext,
@@ -240,48 +297,100 @@ pub fn gc_unquarantine(
     for id in ids {
         op.extend_from_slice(id);
     }
-    build(key, ctx, Operation::GcUnquarantine, [0; 32], op, [0; 16], nonce)
+    build(
+        key,
+        ctx,
+        Operation::GcUnquarantine,
+        [0; 32],
+        op,
+        [0; 16],
+        nonce,
+    )
 }
 
-/// GC_PLAN_SUBMIT (§10.3): pass 1 quarantine / pass 2 delete.
-#[allow(clippy::too_many_arguments)]
+pub fn lease_acquire(
+    key: &SigningKey,
+    ctx: &OpContext,
+    lease_id: [u8; 16],
+    nonce: [u8; 24],
+) -> Vec<u8> {
+    build(
+        key,
+        ctx,
+        Operation::LeaseAcquire,
+        [0; 32],
+        lease_id.to_vec(),
+        lease_id,
+        nonce,
+    )
+}
+
+pub fn lease_renew(
+    key: &SigningKey,
+    ctx: &OpContext,
+    lease_id: [u8; 16],
+    nonce: [u8; 24],
+) -> Vec<u8> {
+    build(
+        key,
+        ctx,
+        Operation::LeaseRenew,
+        [0; 32],
+        lease_id.to_vec(),
+        lease_id,
+        nonce,
+    )
+}
+
+pub fn lease_release(
+    key: &SigningKey,
+    ctx: &OpContext,
+    lease_id: [u8; 16],
+    nonce: [u8; 24],
+) -> Vec<u8> {
+    build(
+        key,
+        ctx,
+        Operation::LeaseRelease,
+        [0; 32],
+        lease_id.to_vec(),
+        lease_id,
+        nonce,
+    )
+}
+
 pub fn gc_plan(
     key: &SigningKey,
     ctx: &OpContext,
-    pass: u8,
-    expected_pin_generation: u64,
-    expected_heads: &[([u8; 16], WireRef)],
-    candidates: &[[u8; 16]],
+    plan: &crate::cloud::gateway::GcPlan,
     nonce: [u8; 24],
-) -> Vec<u8> {
-    let mut op = vec![pass];
-    op.extend_from_slice(&expected_pin_generation.to_le_bytes());
-    op.extend_from_slice(&(expected_heads.len() as u32).to_le_bytes());
-    for (pseudonym, head) in expected_heads {
-        op.extend_from_slice(pseudonym);
-        push_ref(&mut op, head);
-    }
-    op.extend_from_slice(&(candidates.len() as u32).to_le_bytes());
-    for c in candidates {
-        op.extend_from_slice(c);
-    }
-    build(key, ctx, Operation::GcPlanSubmit, [0; 32], op, [0; 16], nonce)
+) -> Result<Vec<u8>, crate::cloud::gateway::GatewayError> {
+    let op = plan.to_body()?;
+    Ok(build(
+        key,
+        ctx,
+        Operation::GcPlanSubmit,
+        plan.plan_digest,
+        op,
+        plan.lease_id,
+        nonce,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cloud::gateway::{Gateway, GatewayOk, GatewayState};
+    use crate::cloud::gateway::{Gateway, GatewayOk, GatewayState, PutClaimOk, UploadBinding};
     use crate::control::{record_to_bytes, sign_record, RecordBody};
+    use crate::envelope::ObjectType;
 
     fn key(seed: u8) -> SigningKey {
         SigningKey::from_bytes(&[seed; 32])
     }
 
     /// The end-to-end client↔gateway proof: every builder's bytes are
-    /// accepted by the REAL gateway — a full publication lifecycle
-    /// (genesis → roster add → reserve → commit → head CAS → pin →
-    /// two-pass GC) driven exclusively through client_ops.
+    /// accepted by the real gateway through publication and restore-pin
+    /// release; Worker claim/finalize is exercised at its pure boundary.
     #[test]
     fn full_lifecycle_through_builders() {
         let d = key(1);
@@ -301,7 +410,10 @@ mod tests {
             },
         );
 
-        let state = GatewayState { quota_bytes: 1 << 30, ..Default::default() };
+        let state = GatewayState {
+            quota_bytes: 1 << 30,
+            ..Default::default()
+        };
         let mut gw = Gateway::load(state).unwrap();
         let mut ctx = OpContext {
             account_id: [0xAA; 16],
@@ -340,11 +452,31 @@ mod tests {
         };
         ctx.control_head = head;
 
-        // Reserve → commit an object → head CAS finalizes.
-        let body = object_reserve(&d, &ctx, [0x10; 16], 0, [0x77; 32], 4096, &[], &[[0x20; 16]], nonce());
+        // Reserve → Worker claim/finalize → head CAS.
+        let body = object_reserve(
+            &d,
+            &ctx,
+            [0x10; 16],
+            0,
+            [0x77; 32],
+            4096,
+            &[],
+            &[[0x20; 16]],
+            nonce(),
+        );
         assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::Reserved);
-        let body = object_commit(&d, &ctx, [0x20; 16], 4096, nonce());
-        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::ObjectCommitted);
+        let binding = UploadBinding {
+            pub_id: Some([0x10; 16]),
+            attempt: 0,
+            object_type: ObjectType::Manifest as u8,
+            bytes: 4096,
+            wire_b3: [3; 32],
+        };
+        assert_eq!(
+            gw.put_claim(0, [0x20; 16], binding.clone(), 100).unwrap(),
+            PutClaimOk::Claimed
+        );
+        gw.put_finalize(0, [0x20; 16], &binding).unwrap();
         let new_head = WireRef {
             object_id: [0x20; 16],
             commit_hash: [0x21; 32],
@@ -352,28 +484,27 @@ mod tests {
             encoding_id: 1,
         };
         let body = manifest_head_cas(
-            &d, &ctx, [0x01; 16], [0x10; 16], 0, None, &new_head, nonce(),
+            &d,
+            &ctx,
+            [0x01; 16],
+            [0x10; 16],
+            0,
+            None,
+            &new_head,
+            nonce(),
         );
         assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::HeadCasOk);
 
-        // Restore pin on the committed object.
-        let body = restore_pin(&d, &ctx, 3600 * 1000, &[[0x20; 16]], nonce());
-        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::PinSet { pin_generation: 1 });
-
-        // GC: quarantine nothing-eligible → the pinned object refuses.
-        let heads: Vec<([u8; 16], WireRef)> = vec![(
-            [0x01; 16],
-            WireRef {
-                object_id: [0x20; 16],
-                commit_hash: [0x21; 32],
-                key_epoch: 0,
-                encoding_id: 1,
-            },
-        )];
-        let body = gc_plan(&d, &ctx, 1, 1, &heads, &[[0x20; 16]], nonce());
-        assert!(
-            gw.process(&body, 100).is_err(),
-            "pinned object must refuse quarantine"
-        );
+        let pin_id = [0x44; 16];
+        let body = restore_pin_set(&d, &ctx, pin_id, 3_600_000, &[[0x20; 16]], nonce());
+        assert!(matches!(
+            gw.process(&body, 100),
+            Ok(GatewayOk::PinSet { .. })
+        ));
+        let body = restore_pin_release(&d, &ctx, pin_id, nonce());
+        assert!(matches!(
+            gw.process(&body, 100),
+            Ok(GatewayOk::PinReleased { .. })
+        ));
     }
 }

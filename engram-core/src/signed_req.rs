@@ -16,7 +16,7 @@ use crate::control::RosterState;
 
 pub const CTX_REQ: &str = "engram/v1/req";
 
-/// The closed operation enum — exactly 16 ops (§2A.4).
+/// The closed operation enum for signed account mutations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Operation {
@@ -44,6 +44,8 @@ pub enum Operation {
     /// the named lost/unreachable devices so a sole-survivor account
     /// is not dead-ended waiting on a device that will never return.
     ReseedOverride = 17,
+    /// Release an explicit-closure restore pin.
+    RestorePinRelease = 18,
 }
 
 impl Operation {
@@ -67,6 +69,7 @@ impl Operation {
             15 => Self::TokenHeadCas,
             16 => Self::ReseedConfirm,
             17 => Self::ReseedOverride,
+            18 => Self::RestorePinRelease,
             _ => return None,
         })
     }
@@ -318,7 +321,7 @@ pub fn verify_req_by_key(
     if vk.verify(&digest(&canonical), &sig).is_err() {
         return Err(ReqError::BadSignature);
     }
-    if req.account_generation < current_generation {
+    if req.account_generation != current_generation {
         return Err(ReqError::StaleGeneration);
     }
     Ok(())
@@ -383,7 +386,11 @@ mod tests {
         verify_chain(&[g]).unwrap()
     }
 
-    fn req_for(device: &SigningKey, roster: &RosterState, generation: u32) -> (SignedReq, &'static [u8]) {
+    fn req_for(
+        device: &SigningKey,
+        roster: &RosterState,
+        generation: u32,
+    ) -> (SignedReq, &'static [u8]) {
         let body: &[u8] = b"op-body";
         (
             sign_req(
@@ -449,6 +456,12 @@ mod tests {
             verify_req(&req, body, &roster, 2),
             Err(ReqError::StaleGeneration)
         );
+        let (future, body) = req_for(&d, &roster, 3);
+        assert_eq!(
+            verify_req(&future, body, &roster, 2),
+            Err(ReqError::StaleGeneration),
+            "future generations must not bypass the reseed delete fence"
+        );
     }
 
     #[test]
@@ -465,7 +478,10 @@ mod tests {
 
         // Field tamper after signing.
         req.expiry_do_ms += 1;
-        assert_eq!(verify_req(&req, body, &roster, 1), Err(ReqError::BadSignature));
+        assert_eq!(
+            verify_req(&req, body, &roster, 1),
+            Err(ReqError::BadSignature)
+        );
     }
 
     #[test]
@@ -475,7 +491,10 @@ mod tests {
         let (req, _) = req_for(&d, &roster, 1);
         let wire = req_to_bytes(&req);
         assert_eq!(req_from_bytes(&wire).unwrap(), req);
-        assert!(req_from_bytes(&wire[..wire.len() - 1]).is_none(), "truncated");
+        assert!(
+            req_from_bytes(&wire[..wire.len() - 1]).is_none(),
+            "truncated"
+        );
         let mut long = wire.clone();
         long.push(0);
         assert!(req_from_bytes(&long).is_none(), "trailing");
@@ -484,13 +503,13 @@ mod tests {
         assert!(req_from_bytes(&bad_op).is_none(), "unknown op");
     }
 
-    /// Every closed-enum value round-trips; 18 is out of range.
+    /// Every closed-enum value round-trips; 19 is out of range.
     #[test]
     fn operation_enum_closed() {
-        for v in 0..=17u8 {
+        for v in 0..=18u8 {
             assert_eq!(Operation::from_u8(v).map(|o| o as u8), Some(v));
         }
-        assert!(Operation::from_u8(18).is_none());
+        assert!(Operation::from_u8(19).is_none());
         assert!(Operation::GenesisCreate.is_bootstrap());
         assert!(Operation::DoReseed.is_bootstrap());
         assert!(!Operation::TokenHeadCas.is_bootstrap());

@@ -1,18 +1,16 @@
-//! The ACCOUNT DO model (§12.1): head cells, quota ledger, reservations,
-//! GC lease + quarantine + pin ledger, control-chain head, session
-//! index, and the REQ-2A-7 authorization/execution ledger.
-//!
-//! Transition discipline: every public method is one atomic DO event.
-//! The method computes the full effect, applies it, and records the
-//! idempotency result IN THE SAME step — the explorer can lose the
-//! RESPONSE but never observe a half-applied effect (that is what
-//! Cloudflare DO storage transactions give the port).
+//! Executable account-DO schedule model. The identifiers are reduced to
+//! integers, but every GC lifecycle field and protection fence mirrors the
+//! production gateway so schedule exploration exercises the same races.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::types::*;
 
-/// §7 server-side reservation lifecycle (V18).
+pub const MODEL_GC_GRACE: u64 = 21 * 24;
+pub const MODEL_CHUNK: u8 = 0;
+pub const MODEL_SLAB: u8 = 1;
+pub const MODEL_MANIFEST: u8 = 2;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReservationState {
     Reserved,
@@ -29,58 +27,66 @@ pub struct Reservation {
     pub intent_digest: u64,
     pub bytes: u64,
     pub pins: BTreeSet<ObjectId>,
+    pub upload_ids: BTreeSet<ObjectId>,
     pub state: ReservationState,
-    /// Model clock tick at which this reservation expires.
     pub expires_at: u64,
 }
 
-/// One device head cell: a full CommitRef (gate-3 finding 7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeadCell(pub Option<CommitRef>);
 
-/// Result of an idempotent operation replay (REQ-2A-27): the recorded
-/// result is returned verbatim, the effect is not re-applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpResult {
     HeadCasOk { new_head: CommitRef },
     HeadCasConflict { current: Option<CommitRef> },
     Reserved { ok: bool },
     Finalized,
+    PutClaimed,
+    PutRegistered,
+    DeletePending,
+    DeleteConfirmed,
     PinOk,
     PinRefused,
     Denied(u8),
 }
 
-/// The account DO. All fields are "durable storage" in the model.
-#[derive(Debug, Clone, Default)]
-pub struct AccountDo {
-    pub generation: u64,
-    pub control_head: u64,
-    /// Roster: device -> revoked?
-    pub roster: BTreeMap<DeviceId, bool>,
-    pub heads: BTreeMap<DeviceId, HeadCell>,
-    pub reservations: BTreeMap<(PubId, u32), Reservation>,
-    /// Live object table: id -> (bytes, quarantined?, pin_count).
-    pub objects: BTreeMap<ObjectId, ObjectRow>,
-    pub quota_bytes: u64,
-    pub used_bytes: u64,
-    /// REQ-2A-7a executor idempotency ledger: idem -> recorded result.
-    pub exec_ledger: BTreeMap<u64, OpResult>,
-    pub next_authorization_seq: u64,
-    /// Versioned restore-pin ledger (closure finding 10).
-    pub pin_generation: u64,
-    pub restore_pins: BTreeMap<u64, RestorePin>,
-    /// Session index: ref -> registered generation.
-    pub sessions: BTreeMap<SessionRef, u64>,
-    pub retired_sessions: BTreeMap<SessionRef, u64 /* terminal token hash */>,
-    pub clock: u64,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectState {
+    UploadPending,
+    Live,
+    Quarantined {
+        plan_digest: u64,
+        quarantined_at: u64,
+    },
+    DeletePending,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ObjectRow {
     pub bytes: u64,
-    pub quarantined: bool,
     pub pin_count: u32,
+    pub object_type: u8,
+    pub upload_seq: u64,
+    pub wire_b3: u64,
+    pub state: ObjectState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UploadBinding {
+    pub pub_id: Option<PubId>,
+    pub attempt: u32,
+    pub object_type: u8,
+    pub bytes: u64,
+    pub wire_b3: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeleteEntry {
+    pub account_generation: u64,
+    pub delete_token: u64,
+    pub object_type: u8,
+    pub bytes: u64,
+    pub wire_b3: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,30 +95,79 @@ pub struct RestorePin {
     pub expires_at: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GcLease {
+    pub lease_id: u64,
+    pub owner: DeviceId,
+    pub sweep_epoch: u64,
+    pub inventory_cutoff: u64,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveGcPlan {
+    pub phase: u8,
+    pub plan_digest: u64,
+    pub signer: DeviceId,
+    pub sweep_epoch: u64,
+    pub inventory_cutoff: u64,
+    pub q_plan_digest: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AccountDo {
+    pub generation: u64,
+    pub control_head: u64,
+    pub roster: BTreeMap<DeviceId, bool>,
+    pub heads: BTreeMap<DeviceId, HeadCell>,
+    pub reservations: BTreeMap<(PubId, u32), Reservation>,
+    pub objects: BTreeMap<ObjectId, ObjectRow>,
+    pub upload_bindings: BTreeMap<ObjectId, UploadBinding>,
+    pub upload_seq_hi: u64,
+    pub retired_ids: BTreeSet<ObjectId>,
+    pub pending_r2_delete: BTreeMap<ObjectId, DeleteEntry>,
+    pub sweep_epoch: u64,
+    pub active_lease: Option<GcLease>,
+    pub current_gc_plan: Option<ActiveGcPlan>,
+    pub chain_committed_at: BTreeMap<u64, u64>,
+    pub quota_bytes: u64,
+    pub used_bytes: u64,
+    pub exec_ledger: BTreeMap<u64, OpResult>,
+    pub next_authorization_seq: u64,
+    pub pin_generation: u64,
+    pub gc_protection_generation: u64,
+    pub restore_pins: BTreeMap<u64, RestorePin>,
+    pub journal_intents: BTreeSet<ObjectId>,
+    pub purging: bool,
+    pub reseed_unconfirmed: Option<BTreeSet<DeviceId>>,
+    pub reseed_inventory_pending: bool,
+    pub sessions: BTreeMap<SessionRef, u64>,
+    pub retired_sessions: BTreeMap<SessionRef, u64>,
+    pub clock: u64,
+    pub last_do_ms: u64,
+}
+
 impl AccountDo {
     pub fn new(quota_bytes: u64) -> Self {
-        Self { quota_bytes, ..Default::default() }
+        Self {
+            quota_bytes,
+            ..Default::default()
+        }
     }
 
-    /// The single §2A authorization gate every mutating op passes
-    /// (REQ-2A-4 core predicate + REQ-2A-26 generation fence). Bootstrap
-    /// predicates (genesis/recovery/reseed) are separate typed entry
-    /// points, not modeled in this slice.
     fn authorize(&mut self, env: &Envelope) -> Result<Authorized, Denied> {
         match self.roster.get(&env.device) {
-            None => return Err(Denied::NotRosterMember),
-            Some(true) => return Err(Denied::NotRosterMember),
             Some(false) => {}
+            _ => return Err(Denied::NotRosterMember),
         }
         if env.account_generation != self.generation {
             return Err(Denied::StaleGeneration);
         }
-        let seq = self.next_authorization_seq;
+        let authorization_seq = self.next_authorization_seq;
         self.next_authorization_seq += 1;
-        Ok(Authorized { authorization_seq: seq })
+        Ok(Authorized { authorization_seq })
     }
 
-    /// Idempotent replay check (REQ-2A-27): BEFORE effect.
     fn replay(&self, env: &Envelope) -> Option<OpResult> {
         self.exec_ledger.get(&env.idem).cloned()
     }
@@ -122,7 +177,15 @@ impl AccountDo {
         result
     }
 
-    /// RESERVE (§7): admission is the ONLY entitlement/quota check.
+    fn bump_pin_protection(&mut self) {
+        self.pin_generation += 1;
+        self.gc_protection_generation += 1;
+    }
+
+    fn bump_gc_protection(&mut self) {
+        self.gc_protection_generation += 1;
+    }
+
     pub fn reserve(
         &mut self,
         env: &Envelope,
@@ -131,34 +194,61 @@ impl AccountDo {
         bytes: u64,
         pins: &BTreeSet<ObjectId>,
     ) -> OpResult {
-        if let Some(r) = self.replay(env) {
-            return r;
+        self.reserve_with_uploads(env, pub_id, intent_digest, bytes, pins, &BTreeSet::new())
+    }
+
+    pub fn reserve_with_uploads(
+        &mut self,
+        env: &Envelope,
+        pub_id: PubId,
+        intent_digest: u64,
+        bytes: u64,
+        pins: &BTreeSet<ObjectId>,
+        upload_ids: &BTreeSet<ObjectId>,
+    ) -> OpResult {
+        if let Some(result) = self.replay(env) {
+            return result;
         }
-        if let Err(d) = self.authorize(env) {
-            return self.record(env, OpResult::Denied(d as u8));
+        if let Err(denied) = self.authorize(env) {
+            return self.record(env, OpResult::Denied(denied as u8));
         }
-        // Same pub_id, different intent → reject (V18 immutable binding).
-        if let Some(prev) = self
+        if self
             .reservations
             .values()
-            .find(|r| r.pub_id == pub_id && r.intent_digest != intent_digest)
+            .any(|row| row.pub_id == pub_id && row.intent_digest != intent_digest)
         {
-            debug_assert!(prev.intent_digest != intent_digest);
             return self.record(env, OpResult::Reserved { ok: false });
         }
-        // Pin-before-reference: every pinned object must be live and
-        // unquarantined (§10.3: quarantined reuse is REFUSED).
-        for oid in pins {
-            match self.objects.get(oid) {
-                Some(row) if !row.quarantined => {}
+        for id in pins {
+            match self.objects.get(id) {
+                Some(ObjectRow {
+                    state: ObjectState::Live,
+                    ..
+                }) => {}
                 _ => return self.record(env, OpResult::PinRefused),
             }
         }
-        if self.used_bytes + bytes > self.quota_bytes {
+        if upload_ids.iter().any(|id| {
+            self.retired_ids.contains(id)
+                || matches!(
+                    self.objects.get(id).map(|row| row.state),
+                    Some(ObjectState::Quarantined { .. } | ObjectState::DeletePending)
+                )
+        }) {
+            return self.record(env, OpResult::PinRefused);
+        }
+        if self
+            .used_bytes
+            .checked_add(bytes)
+            .is_none_or(|used| used > self.quota_bytes)
+        {
             return self.record(env, OpResult::Denied(Denied::Quota as u8));
         }
-        for oid in pins {
-            self.objects.get_mut(oid).unwrap().pin_count += 1;
+        for id in pins {
+            self.objects.get_mut(id).unwrap().pin_count += 1;
+        }
+        if !pins.is_empty() {
+            self.bump_pin_protection();
         }
         self.used_bytes += bytes;
         self.reservations.insert(
@@ -169,6 +259,7 @@ impl AccountDo {
                 intent_digest,
                 bytes,
                 pins: pins.clone(),
+                upload_ids: upload_ids.clone(),
                 state: ReservationState::Reserved,
                 expires_at: self.clock + 24,
             },
@@ -176,7 +267,107 @@ impl AccountDo {
         self.record(env, OpResult::Reserved { ok: true })
     }
 
-    /// Head CAS + reservation finalize, atomic (§7 PUBLISHING).
+    pub fn put_claim(
+        &mut self,
+        env: &Envelope,
+        object_id: ObjectId,
+        binding: UploadBinding,
+    ) -> OpResult {
+        if let Some(result) = self.replay(env) {
+            return result;
+        }
+        if let Err(denied) = self.authorize(env) {
+            return self.record(env, OpResult::Denied(denied as u8));
+        }
+        if self.purging
+            || self.reseed_inventory_pending
+            || self.reseed_unconfirmed.is_some()
+            || self.retired_ids.contains(&object_id)
+        {
+            return self.record(env, OpResult::Denied(Denied::PreconditionFailed as u8));
+        }
+        if let Some(existing) = self.upload_bindings.get(&object_id) {
+            let retryable_state = matches!(
+                self.objects.get(&object_id).map(|row| row.state),
+                Some(ObjectState::UploadPending | ObjectState::Live)
+            );
+            let result = if *existing == binding && retryable_state {
+                OpResult::PutClaimed
+            } else {
+                OpResult::Denied(Denied::PreconditionFailed as u8)
+            };
+            return self.record(env, result);
+        }
+        if let Some(pub_id) = binding.pub_id {
+            let claimed_bytes: u64 = self
+                .upload_bindings
+                .values()
+                .filter(|claimed| {
+                    claimed.pub_id == Some(pub_id) && claimed.attempt == binding.attempt
+                })
+                .map(|claimed| claimed.bytes)
+                .sum();
+            let authorized = self
+                .reservations
+                .get(&(pub_id, binding.attempt))
+                .is_some_and(|row| {
+                    matches!(
+                        row.state,
+                        ReservationState::Reserved | ReservationState::Uploading
+                    ) && row.expires_at > self.clock
+                        && row.upload_ids.contains(&object_id)
+                        && claimed_bytes
+                            .checked_add(binding.bytes)
+                            .is_some_and(|total| total <= row.bytes)
+                });
+            if !authorized {
+                return self.record(env, OpResult::Denied(Denied::PreconditionFailed as u8));
+            }
+        }
+        self.upload_bindings.insert(object_id, binding);
+        self.objects.insert(
+            object_id,
+            ObjectRow {
+                bytes: binding.bytes,
+                pin_count: 0,
+                object_type: binding.object_type,
+                upload_seq: 0,
+                wire_b3: binding.wire_b3,
+                state: ObjectState::UploadPending,
+            },
+        );
+        self.record(env, OpResult::PutClaimed)
+    }
+
+    pub fn put_finalize(
+        &mut self,
+        env: &Envelope,
+        object_id: ObjectId,
+        binding: UploadBinding,
+    ) -> OpResult {
+        if let Some(result) = self.replay(env) {
+            return result;
+        }
+        if let Err(denied) = self.authorize(env) {
+            return self.record(env, OpResult::Denied(denied as u8));
+        }
+        if self.upload_bindings.get(&object_id) != Some(&binding)
+            || !matches!(
+                self.objects.get(&object_id).map(|row| row.state),
+                Some(ObjectState::UploadPending | ObjectState::Live)
+            )
+        {
+            return self.record(env, OpResult::Denied(Denied::PreconditionFailed as u8));
+        }
+        let row = self.objects.get_mut(&object_id).unwrap();
+        if matches!(row.state, ObjectState::UploadPending) {
+            self.upload_seq_hi += 1;
+            row.upload_seq = self.upload_seq_hi;
+            row.state = ObjectState::Live;
+        }
+        self.record(env, OpResult::PutRegistered)
+    }
+
     pub fn head_cas(
         &mut self,
         env: &Envelope,
@@ -184,164 +375,411 @@ impl AccountDo {
         expected: Option<CommitRef>,
         new_head: CommitRef,
     ) -> OpResult {
-        if let Some(r) = self.replay(env) {
-            return r;
+        if let Some(result) = self.replay(env) {
+            return result;
         }
-        if let Err(d) = self.authorize(env) {
-            return self.record(env, OpResult::Denied(d as u8));
+        if let Err(denied) = self.authorize(env) {
+            return self.record(env, OpResult::Denied(denied as u8));
         }
-        let cell = self.heads.entry(env.device).or_insert(HeadCell(None));
-        if cell.0 != expected {
-            let current = cell.0;
+        if self.heads.get(&env.device).and_then(|cell| cell.0) != expected {
+            let current = self.heads.get(&env.device).and_then(|cell| cell.0);
             return self.record(env, OpResult::HeadCasConflict { current });
         }
-        cell.0 = Some(new_head);
-        // Finalize the reservation: reserved bytes become counted; pins
-        // release. An admitted reservation ALWAYS may finalize (V18 one
-        // rule) — no entitlement re-check here by design.
-        if let Some(res) = self.reservations.get_mut(&(pub_id, env.attempt)) {
-            res.state = ReservationState::Finalized;
-            let pins = res.pins.clone();
-            for oid in pins {
-                if let Some(row) = self.objects.get_mut(&oid) {
-                    row.pin_count = row.pin_count.saturating_sub(1);
-                }
-            }
+        let Some(reservation) = self.reservations.get(&(pub_id, env.attempt)) else {
+            return self.record(env, OpResult::Denied(Denied::PreconditionFailed as u8));
+        };
+        if !matches!(
+            reservation.state,
+            ReservationState::Reserved | ReservationState::Uploading
+        ) || reservation.expires_at <= self.clock
+            || (!reservation.upload_ids.is_empty()
+                && (!reservation.upload_ids.contains(&new_head.object_id)
+                    || reservation.upload_ids.iter().any(|id| {
+                        !matches!(
+                            self.objects.get(id).map(|row| row.state),
+                            Some(ObjectState::Live)
+                        )
+                    })))
+            || reservation.pins.iter().any(|id| {
+                !matches!(
+                    self.objects.get(id),
+                    Some(ObjectRow { state: ObjectState::Live, pin_count, .. }) if *pin_count > 0
+                )
+            })
+        {
+            return self.record(env, OpResult::Denied(Denied::PreconditionFailed as u8));
+        }
+        self.heads.insert(env.device, HeadCell(Some(new_head)));
+        let reservation = self.reservations.get_mut(&(pub_id, env.attempt)).unwrap();
+        reservation.state = ReservationState::Finalized;
+        let pins = reservation.pins.clone();
+        for id in &pins {
+            self.objects.get_mut(id).unwrap().pin_count -= 1;
+        }
+        self.bump_gc_protection();
+        if !pins.is_empty() {
+            self.bump_pin_protection();
         }
         self.record(env, OpResult::HeadCasOk { new_head })
     }
 
-    /// Model clock advance: expires reservations (V18 EXPIRED exit).
     pub fn tick(&mut self, by: u64) {
         self.clock += by;
-        let clock = self.clock;
-        for res in self.reservations.values_mut() {
-            if matches!(res.state, ReservationState::Reserved | ReservationState::Uploading)
-                && res.expires_at <= clock
+        self.last_do_ms = self.last_do_ms.max(self.clock);
+        let mut released = Vec::new();
+        let mut freed = 0;
+        for reservation in self.reservations.values_mut() {
+            if matches!(
+                reservation.state,
+                ReservationState::Reserved | ReservationState::Uploading
+            ) && reservation.expires_at <= self.clock
             {
-                res.state = ReservationState::Expired;
-                // Reserved bytes return; pins release.
-                self.used_bytes = self.used_bytes.saturating_sub(res.bytes);
-                for oid in res.pins.clone() {
-                    if let Some(row) = self.objects.get_mut(&oid) {
-                        row.pin_count = row.pin_count.saturating_sub(1);
-                    }
+                reservation.state = ReservationState::Expired;
+                freed += reservation.bytes;
+                released.extend(reservation.pins.iter().copied());
+            }
+        }
+        self.used_bytes = self.used_bytes.saturating_sub(freed);
+        for id in &released {
+            if let Some(row) = self.objects.get_mut(id) {
+                row.pin_count = row.pin_count.saturating_sub(1);
+            }
+        }
+        if !released.is_empty() {
+            self.bump_pin_protection();
+        }
+        let expired: Vec<u64> = self
+            .restore_pins
+            .iter()
+            .filter(|(_, pin)| pin.expires_at <= self.clock)
+            .map(|(id, _)| *id)
+            .collect();
+        for pin_id in &expired {
+            let pin = self.restore_pins.remove(pin_id).unwrap();
+            for id in pin.roots {
+                if let Some(row) = self.objects.get_mut(&id) {
+                    row.pin_count = row.pin_count.saturating_sub(1);
                 }
             }
         }
+        if !expired.is_empty() {
+            self.bump_pin_protection();
+        }
     }
 
-    /// Test helper: put an object into the live table.
-    pub fn put_object(&mut self, oid: ObjectId, bytes: u64) {
-        self.objects.insert(oid, ObjectRow { bytes, quarantined: false, pin_count: 0 });
+    pub fn put_object(&mut self, object_id: ObjectId, bytes: u64) {
+        self.upload_seq_hi += 1;
+        self.objects.insert(
+            object_id,
+            ObjectRow {
+                bytes,
+                pin_count: 0,
+                object_type: MODEL_CHUNK,
+                upload_seq: self.upload_seq_hi,
+                wire_b3: object_id,
+                state: ObjectState::Live,
+            },
+        );
     }
 
-    // ---- GC (§10.3 two-pass protocol) ----
+    pub fn lease_acquire(&mut self, env: &Envelope, lease_id: u64) -> OpResult {
+        if let Some(result) = self.replay(env) {
+            return result;
+        }
+        if let Err(denied) = self.authorize(env) {
+            return self.record(env, OpResult::Denied(denied as u8));
+        }
+        if self
+            .active_lease
+            .is_some_and(|lease| lease.expires_at > self.clock)
+        {
+            return self.record(env, OpResult::Denied(Denied::PreconditionFailed as u8));
+        }
+        self.sweep_epoch += 1;
+        self.active_lease = Some(GcLease {
+            lease_id,
+            owner: env.device,
+            sweep_epoch: self.sweep_epoch,
+            inventory_cutoff: self.upload_seq_hi,
+            expires_at: self.clock + 2,
+        });
+        self.record(env, OpResult::PinOk)
+    }
 
-    /// PASS 1: quarantine. The plan names its expectations (every device
-    /// head + sweep_epoch); the DO validates ATOMICALLY — any moved head
-    /// rejects the whole plan (re-mark). Candidates that are pinned or
-    /// hold reservation pins are rejected as stale-sweeper evidence
-    /// (§10.3: a pass-2-visible re-pin is the loud-flag case; here it
-    /// simply refuses).
+    fn gc_snapshot_matches(
+        &self,
+        env: &Envelope,
+        expected_heads: &BTreeMap<DeviceId, Option<CommitRef>>,
+        expected_pin_generation: u64,
+        expected_gc_protection_generation: u64,
+    ) -> bool {
+        let heads_match = expected_heads
+            .iter()
+            .all(|(device, expected)| self.heads.get(device).and_then(|cell| cell.0) == *expected)
+            && self
+                .heads
+                .keys()
+                .all(|device| expected_heads.contains_key(device));
+        heads_match
+            && self.pin_generation == expected_pin_generation
+            && self.gc_protection_generation == expected_gc_protection_generation
+            && self
+                .active_lease
+                .is_some_and(|lease| lease.owner == env.device && lease.expires_at > self.clock)
+    }
+
+    fn candidate_protected(&self, object_id: ObjectId, row: &ObjectRow, cutoff: u64) -> bool {
+        !matches!(row.object_type, MODEL_CHUNK | MODEL_SLAB)
+            || row.pin_count > 0
+            || row.upload_seq == 0
+            || row.upload_seq > cutoff
+            || self
+                .heads
+                .values()
+                .any(|cell| cell.0.is_some_and(|head| head.object_id == object_id))
+            || self.reservations.values().any(|reservation| {
+                matches!(
+                    reservation.state,
+                    ReservationState::Reserved | ReservationState::Uploading
+                ) && reservation.upload_ids.contains(&object_id)
+            })
+            || self
+                .restore_pins
+                .values()
+                .any(|pin| pin.roots.contains(&object_id))
+            || self.journal_intents.contains(&object_id)
+    }
+
     pub fn gc_quarantine(
         &mut self,
         env: &Envelope,
         expected_heads: &BTreeMap<DeviceId, Option<CommitRef>>,
         expected_pin_generation: u64,
+        expected_gc_protection_generation: u64,
         candidates: &BTreeSet<ObjectId>,
     ) -> OpResult {
-        if let Some(r) = self.replay(env) {
-            return r;
+        if let Some(result) = self.replay(env) {
+            return result;
         }
-        if let Err(d) = self.authorize(env) {
-            return self.record(env, OpResult::Denied(d as u8));
+        if let Err(denied) = self.authorize(env) {
+            return self.record(env, OpResult::Denied(denied as u8));
         }
-        // Atomic expectation check: heads AND pin-ledger version
-        // (closure finding 10: a pin landing mid-sweep invalidates the
-        // plan's generation; the plan loses and re-marks).
-        let heads_match = expected_heads.iter().all(|(dev, exp)| {
-            self.heads.get(dev).map(|c| c.0).unwrap_or(None) == *exp
-        }) && self.heads.keys().all(|d| expected_heads.contains_key(d));
-        if !heads_match || self.pin_generation != expected_pin_generation {
+        if !self.gc_snapshot_matches(
+            env,
+            expected_heads,
+            expected_pin_generation,
+            expected_gc_protection_generation,
+        ) {
             return self.record(env, OpResult::Denied(Denied::PreconditionFailed as u8));
         }
-        for oid in candidates {
-            match self.objects.get(oid) {
-                Some(row) if row.pin_count == 0 && !row.quarantined => {}
+        let cutoff = self.active_lease.unwrap().inventory_cutoff;
+        for id in candidates {
+            match self.objects.get(id) {
+                Some(row)
+                    if matches!(row.state, ObjectState::Live)
+                        && !self.candidate_protected(*id, row, cutoff) => {}
                 _ => return self.record(env, OpResult::Denied(Denied::PreconditionFailed as u8)),
             }
         }
-        for oid in candidates {
-            self.objects.get_mut(oid).unwrap().quarantined = true;
+        for id in candidates {
+            self.objects.get_mut(id).unwrap().state = ObjectState::Quarantined {
+                plan_digest: env.idem,
+                quarantined_at: self.clock,
+            };
         }
+        let lease = self.active_lease.take().unwrap();
+        self.current_gc_plan = Some(ActiveGcPlan {
+            phase: 1,
+            plan_digest: env.idem,
+            signer: env.device,
+            sweep_epoch: lease.sweep_epoch,
+            inventory_cutoff: lease.inventory_cutoff,
+            q_plan_digest: None,
+        });
         self.record(env, OpResult::PinOk)
     }
 
-    /// PASS 2: delete = pass-1 quarantine ∩ this plan's candidates,
-    /// under a fresh expectation check (two independent marks).
     pub fn gc_delete(
         &mut self,
         env: &Envelope,
         expected_heads: &BTreeMap<DeviceId, Option<CommitRef>>,
         expected_pin_generation: u64,
+        expected_gc_protection_generation: u64,
         candidates: &BTreeSet<ObjectId>,
     ) -> OpResult {
-        if let Some(r) = self.replay(env) {
-            return r;
+        if let Some(result) = self.replay(env) {
+            return result;
         }
-        if let Err(d) = self.authorize(env) {
-            return self.record(env, OpResult::Denied(d as u8));
+        if let Err(denied) = self.authorize(env) {
+            return self.record(env, OpResult::Denied(denied as u8));
         }
-        let heads_match = expected_heads.iter().all(|(dev, exp)| {
-            self.heads.get(dev).map(|c| c.0).unwrap_or(None) == *exp
-        });
-        if !heads_match || self.pin_generation != expected_pin_generation {
+        if !self.gc_snapshot_matches(
+            env,
+            expected_heads,
+            expected_pin_generation,
+            expected_gc_protection_generation,
+        ) {
             return self.record(env, OpResult::Denied(Denied::PreconditionFailed as u8));
         }
-        for oid in candidates {
-            match self.objects.get(oid) {
-                // Delete only what pass 1 quarantined AND nothing re-pinned.
-                Some(row) if row.quarantined && row.pin_count == 0 => {}
+        let cutoff = self.active_lease.unwrap().inventory_cutoff;
+        let mut q_plan_digest = None;
+        for id in candidates {
+            match self.objects.get(id) {
+                Some(row)
+                    if !self.candidate_protected(*id, row, cutoff)
+                        && matches!(
+                            row.state,
+                            ObjectState::Quarantined { quarantined_at, .. }
+                                if quarantined_at <= self.clock
+                                    && self.clock - quarantined_at >= MODEL_GC_GRACE
+                        ) =>
+                {
+                    let ObjectState::Quarantined { plan_digest, .. } = row.state else {
+                        unreachable!()
+                    };
+                    if q_plan_digest.is_some_and(|digest| digest != plan_digest) {
+                        return self
+                            .record(env, OpResult::Denied(Denied::PreconditionFailed as u8));
+                    }
+                    q_plan_digest = Some(plan_digest);
+                }
                 _ => return self.record(env, OpResult::Denied(Denied::PreconditionFailed as u8)),
             }
         }
-        for oid in candidates {
-            self.objects.remove(oid);
+        for id in candidates {
+            let row = self.objects.get_mut(id).unwrap();
+            row.state = ObjectState::DeletePending;
+            self.pending_r2_delete.insert(
+                *id,
+                DeleteEntry {
+                    account_generation: self.generation,
+                    delete_token: env.idem ^ *id,
+                    object_type: row.object_type,
+                    bytes: row.bytes,
+                    wire_b3: row.wire_b3,
+                },
+            );
         }
+        let lease = self.active_lease.take().unwrap();
+        self.current_gc_plan = Some(ActiveGcPlan {
+            phase: 2,
+            plan_digest: env.idem,
+            signer: env.device,
+            sweep_epoch: lease.sweep_epoch,
+            inventory_cutoff: lease.inventory_cutoff,
+            q_plan_digest,
+        });
+        self.record(env, OpResult::DeletePending)
+    }
+
+    pub fn validate_delete_token(
+        &self,
+        account_generation: u64,
+        object_id: ObjectId,
+        entry: DeleteEntry,
+    ) -> bool {
+        account_generation == self.generation
+            && self.pending_r2_delete.get(&object_id) == Some(&entry)
+            && matches!(
+                self.objects.get(&object_id).map(|row| row.state),
+                Some(ObjectState::DeletePending)
+            )
+    }
+
+    pub fn delete_confirm(
+        &mut self,
+        account_generation: u64,
+        object_id: ObjectId,
+        entry: DeleteEntry,
+    ) -> OpResult {
+        if self.retired_ids.contains(&object_id) {
+            return OpResult::DeleteConfirmed;
+        }
+        if !self.validate_delete_token(account_generation, object_id, entry) {
+            return OpResult::Denied(Denied::PreconditionFailed as u8);
+        }
+        let row = self.objects.remove(&object_id).unwrap();
+        self.pending_r2_delete.remove(&object_id);
+        self.upload_bindings.remove(&object_id);
+        self.retired_ids.insert(object_id);
+        self.used_bytes = self.used_bytes.saturating_sub(row.bytes);
+        OpResult::DeleteConfirmed
+    }
+
+    pub fn gc_unquarantine(&mut self, env: &Envelope, candidates: &BTreeSet<ObjectId>) -> OpResult {
+        if let Some(result) = self.replay(env) {
+            return result;
+        }
+        if let Err(denied) = self.authorize(env) {
+            return self.record(env, OpResult::Denied(denied as u8));
+        }
+        if candidates.iter().any(|id| {
+            !matches!(
+                self.objects.get(id).map(|row| row.state),
+                Some(ObjectState::Quarantined { .. })
+            )
+        }) {
+            return self.record(env, OpResult::Denied(Denied::PreconditionFailed as u8));
+        }
+        for id in candidates {
+            self.objects.get_mut(id).unwrap().state = ObjectState::Live;
+        }
+        self.bump_gc_protection();
         self.record(env, OpResult::PinOk)
     }
 
-    /// Restore-pin set (op 14): bumps the pin ledger generation —
-    /// invalidating any in-flight GC plan's expectations (§10.1).
     pub fn restore_pin_set(
         &mut self,
         env: &Envelope,
         roots: &BTreeSet<ObjectId>,
         ttl: u64,
     ) -> OpResult {
-        if let Some(r) = self.replay(env) {
-            return r;
+        if let Some(result) = self.replay(env) {
+            return result;
         }
-        if let Err(d) = self.authorize(env) {
-            return self.record(env, OpResult::Denied(d as u8));
+        if let Err(denied) = self.authorize(env) {
+            return self.record(env, OpResult::Denied(denied as u8));
         }
-        // Pinning requires the roots to still exist; quarantined roots
-        // are still READABLE during grace (§10.3) and pinnable by a
-        // restore — that is quarantine's purpose.
-        for oid in roots {
-            if !self.objects.contains_key(oid) {
-                return self.record(env, OpResult::PinRefused);
+        if !self.pending_r2_delete.is_empty()
+            || roots.iter().any(|id| {
+                !matches!(
+                    self.objects.get(id).map(|row| row.state),
+                    Some(ObjectState::Live | ObjectState::Quarantined { .. })
+                )
+            })
+        {
+            return self.record(env, OpResult::PinRefused);
+        }
+        for id in roots {
+            self.objects.get_mut(id).unwrap().pin_count += 1;
+        }
+        self.bump_pin_protection();
+        self.restore_pins.insert(
+            env.idem,
+            RestorePin {
+                roots: roots.clone(),
+                expires_at: self.clock + ttl,
+            },
+        );
+        self.record(env, OpResult::PinOk)
+    }
+
+    pub fn restore_pin_release(&mut self, env: &Envelope, pin_id: u64) -> OpResult {
+        if let Some(result) = self.replay(env) {
+            return result;
+        }
+        if let Err(denied) = self.authorize(env) {
+            return self.record(env, OpResult::Denied(denied as u8));
+        }
+        let Some(pin) = self.restore_pins.remove(&pin_id) else {
+            return self.record(env, OpResult::PinRefused);
+        };
+        for id in pin.roots {
+            if let Some(row) = self.objects.get_mut(&id) {
+                row.pin_count = row.pin_count.saturating_sub(1);
             }
         }
-        for oid in roots {
-            self.objects.get_mut(oid).unwrap().pin_count += 1;
-        }
-        self.pin_generation += 1;
-        self.restore_pins.insert(
-            self.pin_generation,
-            RestorePin { roots: roots.clone(), expires_at: self.clock + ttl },
-        );
+        self.bump_pin_protection();
         self.record(env, OpResult::PinOk)
     }
 }
