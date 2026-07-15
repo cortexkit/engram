@@ -298,6 +298,17 @@ pub enum CloudError {
     Http(String),
     /// Typed server rejection: (status, body).
     Rejected(u16, #[allow(dead_code)] String),
+    /// §7 AMBIGUOUS case 2: the CAS returned success but the readback
+    /// shows our head did NOT move to the published commit (still at the
+    /// expected/prior value). The publication is NOT durable; never
+    /// mark PUBLISHED. Retryable on the same pub_id/attempt.
+    CasNotLanded,
+    /// §2 rollback/equivocation EVIDENCE: the readback shows our device
+    /// head at a value that is neither the commit we published nor the
+    /// head we expected. Device heads move ONLY via this device, so a
+    /// third value is impossible absent server misbehavior — surface it
+    /// loudly, never silently continue. (§7 AMBIGUOUS case 3.)
+    Equivocation(#[allow(dead_code)] String),
 }
 
 fn hex(b: &[u8]) -> String {
@@ -438,14 +449,24 @@ impl CloudTarget {
         );
         let cas_resp = self.post_op(&p.account_id, body)?;
 
-        // 5. PUB_LANDED after readback (§12.4: landing is proven by
-        // the LANDED record; the state read is the readback).
+        // 5. READBACK (§7 AMBIGUOUS reconcile, three cases): the CAS
+        // response alone is not proof — READ our own head cell and
+        // classify. Device heads move ONLY via this device, so the
+        // observed value is one of exactly three things.
         let state = self.get_state(&p.account_id)?;
-        let landed_confirmed = state["heads"][hex(&p.device_pseudonym)]["commitHash"]
+        let observed = state["heads"][hex(&p.device_pseudonym)]["commitHash"]
             .as_str()
-            .map(|h| h == hex(&p.commit_hash))
-            .unwrap_or(false);
-        if landed_confirmed {
+            .map(|s| s.to_string());
+        let ours = hex(&p.commit_hash);
+        let expected = p.expected_head.as_ref().map(|w| hex(&w.commit_hash));
+        // Absent cell == the all-zero "no head" the first publication's
+        // expected_head expresses.
+        let observed_norm = observed.clone().unwrap_or_else(|| hex(&[0u8; 32]));
+        let expected_norm = expected.unwrap_or_else(|| hex(&[0u8; 32]));
+
+        if observed_norm == ours {
+            // Case 1 — LANDED. Proven by readback; write the LANDED
+            // record (§12.4) and report the publication durable.
             let landed_rec = engram_core::journal_records::sign_journal_record(
                 engram_core::journal_records::KIND_LANDED,
                 next_seq,
@@ -467,11 +488,19 @@ impl CloudTarget {
                 &landed_rec,
             )?;
             next_seq += 1;
+            Ok((cas_resp, (next_seq, prev_oid)))
+        } else if observed_norm == expected_norm {
+            // Case 2 — the head did NOT move despite a CAS response.
+            // The publication is not durable; caller must NOT mark
+            // PUBLISHED. Retryable (same pub_id/attempt reconciles).
+            Err(CloudError::CasNotLanded)
+        } else {
+            // Case 3 — a head value we neither published nor expected.
+            // Impossible without server misbehavior: §2 evidence.
+            Err(CloudError::Equivocation(format!(
+                "device head is {observed_norm}, expected our {ours} or prior {expected_norm}"
+            )))
         }
-        // An unconfirmed readback leaves the intent without a LANDED —
-        // exactly the §12.4 AMBIGUOUS-branch shape; the next
-        // publication (or reconstruction) resolves it.
-        Ok((cas_resp, (next_seq, prev_oid)))
     }
 
     /// Publish the account's GENESIS record (first-enable, §2.5 cloud

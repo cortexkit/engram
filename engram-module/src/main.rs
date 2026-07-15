@@ -507,26 +507,56 @@ fn cloud_target(params: &serde_json::Value) -> Option<cloud::CloudTarget> {
     Some(cloud::CloudTarget { base_url, jwt })
 }
 
-/// The §7 complete-intent digest over the REAL publication content:
-/// upload set (id, wire_len), pin set, and the manifest commit hash
-/// standing in for {manifest ref, expected head} (both derive from
-/// it locally; the reservation binds what the server can check).
-fn intent_digest_of(
+/// The §7 COMPLETE-intent digest (V18) over the real wire publication:
+/// every uploaded object (chunks + manifest) with its wire length, the
+/// pin set, the manifest CommitRef, the expected head CommitRef, and
+/// the totals — via engram-core's canonical `PublicationIntent::digest`
+/// so the module and the schedule-tested gateway model bind the SAME
+/// fields. The prior stub hashed only {uploads, pins, commit_hash},
+/// omitting the manifest ref, expected head, and totals — so two
+/// publications differing only in their target head collided to one
+/// digest, defeating the reservation's complete-binding (audit #5).
+fn complete_intent(
     uploads: &[([u8; 16], Vec<u8>)],
     pins: &[[u8; 16]],
-    commit_hash: &[u8; 32],
-) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"engram/v1/intent");
-    for (oid, wire) in uploads {
-        hasher.update(oid);
-        hasher.update(&(wire.len() as u64).to_le_bytes());
+    manifest_object_id: [u8; 16],
+    commit_hash: [u8; 32],
+    key_epoch: u32,
+    expected_head: &Option<cloud::WireRefOwned>,
+) -> engram_core::publish::PublicationIntent {
+    let upload_set: Vec<([u8; 16], u64)> =
+        uploads.iter().map(|(id, wire)| (*id, wire.len() as u64)).collect();
+    let total_bytes = upload_set.iter().map(|(_, l)| l).sum();
+    let object_count = upload_set.len() as u64;
+    // A first publication (no predecessor) binds the all-zero CommitRef
+    // — the same canonical "absent head" the CAS expresses as absent.
+    let expected = expected_head
+        .as_ref()
+        .map(|w| engram_core::commit::CommitRef {
+            object_id: w.object_id,
+            commit_hash: w.commit_hash,
+            key_epoch: w.key_epoch,
+            encoding_id: w.encoding_id,
+        })
+        .unwrap_or(engram_core::commit::CommitRef {
+            object_id: [0; 16],
+            commit_hash: [0; 32],
+            key_epoch: 0,
+            encoding_id: 1,
+        });
+    engram_core::publish::PublicationIntent {
+        upload_set,
+        pin_set: pins.to_vec(),
+        manifest: engram_core::commit::CommitRef {
+            object_id: manifest_object_id,
+            commit_hash,
+            key_epoch,
+            encoding_id: 1,
+        },
+        expected_head: expected,
+        total_bytes,
+        object_count,
     }
-    for pin in pins {
-        hasher.update(pin);
-    }
-    hasher.update(commit_hash);
-    *hasher.finalize().as_bytes()
 }
 
 impl EngramState {
@@ -1172,7 +1202,19 @@ impl EngramState {
                     }),
                 _ => None,
             };
-            let intent = intent_digest_of(&uploads, &split.pin_ids, &commit_hash);
+            // Complete intent bound over the REAL wire set + the SAME
+            // expected_head the CAS below checks (V18): the digest and
+            // the CAS name one head, so a retry with any different
+            // component is refused server-side.
+            let intent = complete_intent(
+                &uploads,
+                &split.pin_ids,
+                manifest_object_id,
+                commit_hash,
+                staging.key_epoch,
+                &expected_head,
+            )
+            .digest();
             let journal_cursor = store
                 .journal_cursor()
                 .map_err(|e| ("store_failed".to_string(), format!("{e}")))?;
@@ -1229,11 +1271,24 @@ impl EngramState {
                         }
                     }
                 }
+                Err(cloud::CloudError::Equivocation(detail)) => {
+                    // §2 rollback/equivocation evidence: our device head
+                    // moved to a value only server misbehavior could
+                    // produce. This is NOT a retry — it is a trust
+                    // signal. Stop loudly with a distinct code; staged
+                    // data + the local generation stay untouched.
+                    return Err((
+                        "cloud_equivocation_detected".to_string(),
+                        format!("device head anomaly (possible rollback/equivocation): {detail}"),
+                    ));
+                }
                 Err(e) => {
                     // Stop-loudly discipline (design §12.2): a failed
                     // cloud publish never silently drops data — staged
                     // objects + the local generation stay; the caller
                     // sees exactly why and retries by re-running.
+                    // CasNotLanded lands here: not durable, not
+                    // published, retryable by re-running.
                     return Err(("cloud_publish_failed".to_string(), format!("{e:?}")));
                 }
             }
@@ -2186,6 +2241,45 @@ impl Error for ModuleError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// V18 complete-intent binding (audit #5): two publications that
+    /// differ ONLY in their expected head must produce DIFFERENT intent
+    /// digests — the old stub hashed only {uploads, pins, commit_hash}
+    /// and collided them, letting a retry bind a different head under a
+    /// reserved pub_id. This test would FAIL against the old stub.
+    #[test]
+    fn complete_intent_binds_expected_head() {
+        let uploads = vec![([1u8; 16], vec![0u8; 100]), ([2u8; 16], vec![0u8; 200])];
+        let pins = vec![[9u8; 16]];
+        let manifest = [7u8; 16];
+        let commit = [8u8; 32];
+
+        let head_a = Some(cloud::WireRefOwned {
+            object_id: [0xA0; 16],
+            commit_hash: [0xA1; 32],
+            key_epoch: 0,
+            encoding_id: 1,
+        });
+        let head_b = Some(cloud::WireRefOwned {
+            object_id: [0xB0; 16],
+            commit_hash: [0xB1; 32],
+            key_epoch: 0,
+            encoding_id: 1,
+        });
+
+        let d_a = complete_intent(&uploads, &pins, manifest, commit, 0, &head_a).digest();
+        let d_b = complete_intent(&uploads, &pins, manifest, commit, 0, &head_b).digest();
+        assert_ne!(d_a, d_b, "different expected heads must not collide");
+
+        // And it matches engram-core's canonical digest over the same
+        // fields (module and gateway model bind identically).
+        let intent = complete_intent(&uploads, &pins, manifest, commit, 0, &head_a);
+        assert_eq!(intent.digest(), d_a);
+        // A first publication (no predecessor) is stable and distinct
+        // from any predecessor-bound one.
+        let d_first = complete_intent(&uploads, &pins, manifest, commit, 0, &None).digest();
+        assert_ne!(d_first, d_a);
+    }
 
     /// Drive the REAL channel-0 handler with health.check and assert
     /// the honest spike resting report.
