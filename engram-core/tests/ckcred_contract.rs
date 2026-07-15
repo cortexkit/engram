@@ -70,3 +70,18 @@ fn tampered_signature_rejects_on_signature() {
         .expect_err("tampered signature must reject");
     assert_eq!(err, JwtError::BadSignature);
 }
+
+/// The LIVE prod JWKS (snapshot fetched 2026-07-16 from
+/// https://account.cortexkit.io/.well-known/jwks.json, first prod
+/// deploy) must parse through the same code path the Worker uses:
+/// one Ed25519 key, kid acct-2026-07-15. Real prod-SIGNED tokens
+/// don't exist until CKCRED's phase 2 (login methods); this pins the
+/// trust-root SHAPE so a JWKS format drift fails here, not at the
+/// 3am cutover.
+#[test]
+fn live_prod_jwks_snapshot_parses() {
+    let raw = include_str!("fixtures/live-prod-jwks-snapshot.json");
+    let keys = parse_jwks(raw).expect("live prod JWKS must parse");
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].kid, "acct-2026-07-15");
+}
