@@ -1,0 +1,39 @@
+{
+  "note": "Static engram-enable attestation contract fixture. Configure the attestation verifier with issuer=https://account.cortexkit.io, audience=cortexkit-account:engram-enable, and the jwks below (throwaway test key test-key-1, NEVER prod). `valid` MUST verify and carries the documented binding tuple (check purpose=engram-enable and exact string equality of wrapper_locator/wrapper_ct_hash/genesis_hash against the presenting op); `expired` MUST reject on expiry; `resting_account_jwt` MUST reject on audience (the stolen-resting-JWT squat this gate closes). Wrong-tuple cases: verify `valid` against ops whose tuple differs. Cutover to live = same key/claim shape under the prod kid.",
+  "attestation_samples": {
+    "valid": "eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFTQU1QTEVBQ0NPVU5USUQwMDAwMDAwMDAwIiwicHVycG9zZSI6ImVuZ3JhbS1lbmFibGUiLCJ3cmFwcGVyX2xvY2F0b3IiOiJBUUVCQVFFQkFRRUJBUUVCQVFFQkFRRUJBUUVCQVFFQkFRRUJBUUVCQVFFIiwid3JhcHBlcl9jdF9oYXNoIjoiQWdJQ0FnSUNBZ0lDQWdJQ0FnSUNBZ0lDQWdJQ0FnSUNBZ0lDQWdJQ0FnSSIsImdlbmVzaXNfaGFzaCI6IkF3TURBd01EQXdNREF3TURBd01EQXdNREF3TURBd01EQXdNREF3TURBd00iLCJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LWFjY291bnQ6ZW5ncmFtLWVuYWJsZSIsInN1YiI6IjAxU0FNUExFQUNDT1VOVElEMDAwMDAwMDAwMCIsImlhdCI6MCwiZXhwIjo0MTAyNDQ0ODAwLCJqdGkiOiJzYW1wbGUtZW5ncmFtLWF0dGVzdGF0aW9uLXZhbGlkIn0.D0YorJr_1hPXGrrpiE75vkOdzxA4PF8cQeFiov2QcWPGP6KJq7KgVfWnbNZ2PciUiJkLzyoF_AoX-jSsZRr9Aw",
+    "expired": "eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFTQU1QTEVBQ0NPVU5USUQwMDAwMDAwMDAwIiwicHVycG9zZSI6ImVuZ3JhbS1lbmFibGUiLCJ3cmFwcGVyX2xvY2F0b3IiOiJBUUVCQVFFQkFRRUJBUUVCQVFFQkFRRUJBUUVCQVFFQkFRRUJBUUVCQVFFIiwid3JhcHBlcl9jdF9oYXNoIjoiQWdJQ0FnSUNBZ0lDQWdJQ0FnSUNBZ0lDQWdJQ0FnSUNBZ0lDQWdJQ0FnSSIsImdlbmVzaXNfaGFzaCI6IkF3TURBd01EQXdNREF3TURBd01EQXdNREF3TURBd01EQXdNREF3TURBd00iLCJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LWFjY291bnQ6ZW5ncmFtLWVuYWJsZSIsInN1YiI6IjAxU0FNUExFQUNDT1VOVElEMDAwMDAwMDAwMCIsImlhdCI6MCwiZXhwIjoxMDAwLCJqdGkiOiJzYW1wbGUtZW5ncmFtLWF0dGVzdGF0aW9uLWV4cGlyZWQifQ.3WX2gtdfqSwHZzyTClFdANP0CBlakorXAMv7_hBEZueZgUx9PphcmEOqK4khUrDrnLchqEyLp-9qPTknvFarAw",
+    "resting_account_jwt": "eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFTQU1QTEVBQ0NPVU5USUQwMDAwMDAwMDAwIiwiaXNzIjoiaHR0cHM6Ly9hY2NvdW50LmNvcnRleGtpdC5pbyIsImF1ZCI6ImNvcnRleGtpdC1mZWQiLCJzdWIiOiIwMVNBTVBMRUFDQ09VTlRJRDAwMDAwMDAwMDAiLCJpYXQiOjAsImV4cCI6NDEwMjQ0NDgwMCwianRpIjoic2FtcGxlLWVuZ3JhbS1yZXN0aW5nLWFjY291bnQtand0In0.boeGPjxmq69jlE4uNUPdhJ6u1N__lrwbRu_g_4nGNeQ-nD4bC0G6Y0CqtsUKJHzXAw1lun4JLxFCVbwHf4TYCg"
+  },
+  "binding_tuple": {
+    "wrapper_locator": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+    "wrapper_ct_hash": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI",
+    "genesis_hash": "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM"
+  },
+  "binding_tuple_raw_bytes": {
+    "wrapper_locator": "32 bytes of 0x01",
+    "wrapper_ct_hash": "32 bytes of 0x02",
+    "genesis_hash": "32 bytes of 0x03"
+  },
+  "jwks": {
+    "keys": [
+      {
+        "crv": "Ed25519",
+        "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+        "kty": "OKP",
+        "kid": "test-key-1",
+        "alg": "EdDSA",
+        "use": "sig"
+      }
+    ]
+  },
+  "claims_that_matter": {
+    "iss": "https://account.cortexkit.io",
+    "aud": "cortexkit-account:engram-enable",
+    "purpose": "engram-enable",
+    "sub": "01SAMPLEACCOUNTID0000000000",
+    "ttl_seconds": 300,
+    "alg": "EdDSA",
+    "kid": "test-key-1"
+  }
+}

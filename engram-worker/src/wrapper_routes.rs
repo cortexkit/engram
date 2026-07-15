@@ -20,6 +20,18 @@ fn locator_ok(l: &str) -> bool {
     l.len() == 64 && l.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Decode a 64-hex string to 32 bytes (the wrapper locator).
+fn hex_to_32(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
 pub async fn put_wrapper(mut req: Request, env: &Env, locator: &str) -> Result<Response> {
     let claims = match auth::verify_request_jwt(&req, env).await {
         Ok(c) => c,
@@ -43,9 +55,31 @@ pub async fn put_wrapper(mut req: Request, env: &Env, locator: &str) -> Result<R
         return Response::error("not a wrapper frame", 400);
     }
 
+    let digest = blake3::hash(&body);
+
+    // §2A.5a bootstrap authorization: when enforcement is active, the
+    // wrapper PUT requires an engram-enable attestation whose tuple
+    // binds THIS wrapper (locator == path, wrapper_ct_hash == BLAKE3 of
+    // the body). Off in the pre-prod fixture posture.
+    if auth::attestation_enforced(env) {
+        let att = match auth::verify_request_attestation(&req, env).await {
+            Ok(Some(a)) => a,
+            Ok(None) => {
+                return Response::error("wrapper PUT requires an engram-enable attestation", 401)
+            }
+            Err(resp) => return resp,
+        };
+        let locator_bytes = hex_to_32(locator);
+        if att.sub != claims.sub
+            || locator_bytes != Some(att.wrapper_locator)
+            || *digest.as_bytes() != att.wrapper_ct_hash
+        {
+            return Response::error("attestation does not bind this wrapper", 403);
+        }
+    }
+
     let bucket = env.bucket("ENGRAM_OBJECTS")?;
     let k = key(&claims.sub, locator);
-    let digest = blake3::hash(&body);
     if let Some(existing) = bucket.head(&k).await? {
         let existing_digest = existing
             .custom_metadata()?

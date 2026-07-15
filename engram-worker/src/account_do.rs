@@ -13,7 +13,9 @@
 //! contract carries through the model's own idempotency ledger, which
 //! persists WITH the state it guards).
 
-use engram_core::cloud::gateway::{Gateway, GatewayError, GatewayOk, GatewayState};
+use engram_core::cloud::gateway::{
+    BootstrapAuthz, Gateway, GatewayError, GatewayOk, GatewayState,
+};
 use worker::*;
 
 #[durable_object]
@@ -32,8 +34,21 @@ impl DurableObject for EngramAccountDo {
         let path = req.path();
         match (req.method(), path.as_str()) {
             (Method::Post, p) if p.ends_with("/op") => {
+                // §2A.5a: verify any engram-enable attestation at the
+                // edge (JWKS access lives here), pass the VERIFIED
+                // genesis_hash + enforcement flag to the gateway, which
+                // binds it to the genesis record. A present-but-invalid
+                // attestation is a hard 401 before any state touch.
+                let bootstrap = match crate::auth::verify_request_attestation(&req, &self.env).await
+                {
+                    Ok(att) => BootstrapAuthz {
+                        enforce: crate::auth::attestation_enforced(&self.env),
+                        verified_genesis_hash: att.map(|a| a.genesis_hash),
+                    },
+                    Err(resp) => return resp,
+                };
                 let body = req.bytes().await?;
-                self.handle_op(&body).await
+                self.handle_op(&body, bootstrap).await
             }
             (Method::Get, p) if p.ends_with("/state") => self.read_view().await,
             (Method::Delete, p) if p.ends_with("/purge") => {
@@ -268,10 +283,14 @@ impl EngramAccountDo {
     /// One signed mutating request (design §2A, engram-design-v3.md):
     /// load → verify-on-load → process → persist → respond. Any error
     /// leaves storage untouched.
-    async fn handle_op(&self, body: &[u8]) -> Result<Response> {
+    async fn handle_op(
+        &self,
+        body: &[u8],
+        bootstrap: BootstrapAuthz,
+    ) -> Result<Response> {
         let gs = self.load_state().await?;
         let mut gateway = match Gateway::load(gs) {
-            Ok(g) => g,
+            Ok(g) => g.with_bootstrap(bootstrap),
             Err(GatewayError::CorruptState) => {
                 // Refuse to serve corrupt state — loud, never a guess.
                 return Response::error("account state failed verification", 500);

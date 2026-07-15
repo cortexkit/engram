@@ -119,10 +119,34 @@ pub enum GatewayOk {
     PurgeAccepted,
 }
 
+/// Bootstrap authorization context (§2A.5a) supplied by the Worker
+/// BEFORE process(): the Worker verifies the engram-enable attestation
+/// JWT (signature, aud, purpose, exp — engram-core's verify_attestation)
+/// and hands the gateway the VERIFIED genesis_hash it carried, plus
+/// whether enforcement is active. The gateway is pure — it never touches
+/// JWKS; it only enforces tuple-EQUALITY (verified genesis_hash ==
+/// genesis record hash), which is the binding that stops a stolen
+/// resting JWT from squatting an account.
+#[derive(Default, Clone)]
+pub struct BootstrapAuthz {
+    /// When true, GENESIS_CREATE REQUIRES a matching verified
+    /// attestation. Flipped ON at the prod cutover (env-gated at the
+    /// Worker), the same gate as the JWKS swap — OFF during the
+    /// fixture-signed pre-prod posture so the module's own genesis path
+    /// still works before the enable-ceremony UX exists.
+    pub enforce: bool,
+    /// The genesis_hash the Worker extracted from a VERIFIED
+    /// engram-enable attestation on this request (None if none present).
+    pub verified_genesis_hash: Option<[u8; 32]>,
+}
+
 pub struct Gateway {
     pub state: GatewayState,
     /// Verified roster replayed from the chain at load.
     roster: Option<RosterState>,
+    /// Per-request bootstrap authorization (set by the Worker before
+    /// process; default = no enforcement, no attestation).
+    bootstrap: BootstrapAuthz,
 }
 
 impl Gateway {
@@ -140,7 +164,14 @@ impl Gateway {
                 .collect::<Result<_, _>>()?;
             Some(verify_chain(&records).map_err(|_| GatewayError::CorruptState)?)
         };
-        Ok(Self { state, roster })
+        Ok(Self { state, roster, bootstrap: BootstrapAuthz::default() })
+    }
+
+    /// Attach the Worker's per-request bootstrap authorization before
+    /// process(). Only GENESIS_CREATE consults it.
+    pub fn with_bootstrap(mut self, bootstrap: BootstrapAuthz) -> Self {
+        self.bootstrap = bootstrap;
+        self
     }
 
     /// Process one mutating request. `now_do_ms` is DO time (the
@@ -198,8 +229,11 @@ impl Gateway {
     /// GENESIS_CREATE (bootstrap predicate, REQ-2A-4b): valid only on
     /// an EMPTY account; op body = the genesis record; the envelope's
     /// signer must be the genesis device key itself. The step-up
-    /// attestation gate runs at the Worker edge (CKCRED contract);
-    /// this predicate is the DO-side half.
+    /// attestation JWT is verified by the Worker (§2A.5a, CKCRED
+    /// contract); this predicate enforces its BINDING — the attested
+    /// genesis_hash must equal this genesis record's hash, so a stolen
+    /// resting JWT (which can neither pass step-up nor bind this hash)
+    /// cannot squat an account.
     fn genesis_create(
         &mut self,
         req: &SignedReq,
@@ -214,6 +248,26 @@ impl Gateway {
         }
         if record.signer_pubkey != req.signer_pubkey {
             return Err(GatewayError::Precondition("envelope signer must be genesis device"));
+        }
+        // BOOTSTRAP ATTESTATION BINDING (§2A.5a): when enforcement is
+        // active, a verified engram-enable attestation must be present
+        // AND its genesis_hash must equal this record's hash. Mint-time
+        // binding means one attestation authorizes exactly ONE genesis.
+        if self.bootstrap.enforce {
+            let record_hash = crate::control::record_hash(&record);
+            match self.bootstrap.verified_genesis_hash {
+                Some(h) if h == record_hash => {}
+                Some(_) => {
+                    return Err(GatewayError::Precondition(
+                        "attestation genesis_hash does not bind this genesis",
+                    ))
+                }
+                None => {
+                    return Err(GatewayError::Precondition(
+                        "genesis requires an engram-enable attestation",
+                    ))
+                }
+            }
         }
         // Chain-of-one must verify (signature, structure, self-binding).
         let roster =
@@ -1022,6 +1076,53 @@ mod tests {
             panic!("genesis must create");
         };
         (gw, d, head)
+    }
+
+    /// §2A.5a: with enforcement ON, genesis requires an attestation
+    /// whose genesis_hash binds THIS record; without it (or with a
+    /// mismatched hash) genesis is refused, closing the squat.
+    #[test]
+    fn genesis_attestation_binding_enforced() {
+        let d = key(1);
+        let g = genesis_record(&d);
+        let g_wire = crate::control::record_to_bytes(&g);
+        let record_hash = crate::control::record_hash(&g);
+        let body = signed(&d, Operation::GenesisCreate, [0; 32], &g_wire, [0; 32], 1);
+
+        // Enforcement ON, NO attestation → refused.
+        let state = GatewayState { quota_bytes: 1 << 30, ..Default::default() };
+        let mut gw = Gateway::load(state).unwrap().with_bootstrap(BootstrapAuthz {
+            enforce: true,
+            verified_genesis_hash: None,
+        });
+        assert!(matches!(
+            gw.process(&body, 100),
+            Err(GatewayError::Precondition("genesis requires an engram-enable attestation"))
+        ));
+
+        // Enforcement ON, WRONG hash → refused.
+        let state = GatewayState { quota_bytes: 1 << 30, ..Default::default() };
+        let mut gw = Gateway::load(state).unwrap().with_bootstrap(BootstrapAuthz {
+            enforce: true,
+            verified_genesis_hash: Some([0x77; 32]),
+        });
+        assert!(matches!(
+            gw.process(&body, 100),
+            Err(GatewayError::Precondition("attestation genesis_hash does not bind this genesis"))
+        ));
+
+        // Enforcement ON, CORRECT hash → created.
+        let state = GatewayState { quota_bytes: 1 << 30, ..Default::default() };
+        let mut gw = Gateway::load(state).unwrap().with_bootstrap(BootstrapAuthz {
+            enforce: true,
+            verified_genesis_hash: Some(record_hash),
+        });
+        assert!(matches!(gw.process(&body, 100), Ok(GatewayOk::GenesisCreated { .. })));
+
+        // Enforcement OFF (pre-prod posture) → created without attestation.
+        let state = GatewayState { quota_bytes: 1 << 30, ..Default::default() };
+        let mut gw = Gateway::load(state).unwrap();
+        assert!(matches!(gw.process(&body, 100), Ok(GatewayOk::GenesisCreated { .. })));
     }
 
     /// Reserve op body: pub_id, attempt, intent, bytes, pins.

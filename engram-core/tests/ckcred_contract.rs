@@ -85,3 +85,56 @@ fn live_prod_jwks_snapshot_parses() {
     assert_eq!(keys.len(), 1);
     assert_eq!(keys[0].kid, "acct-2026-07-15");
 }
+
+// ---- engram-enable attestation contract (§2A.5a bootstrap authz) ----
+// CKCRED fixture engram-attestation-sample.json (cortexkit-account
+// 2888826). Proves the Worker's attestation gate against real key
+// material + the real claim shape before any live step-up ceremony.
+
+use engram_core::jwt::{verify_attestation, Attestation};
+
+fn attest_fixture() -> (Vec<engram_core::jwt::JwksKey>, serde_json::Value) {
+    let raw = include_str!("fixtures/engram-attestation-sample.json");
+    let v: serde_json::Value = serde_json::from_str(raw).expect("fixture parses");
+    let jwks = parse_jwks(&v["jwks"].to_string()).expect("jwks parses");
+    (jwks, v["attestation_samples"].clone())
+}
+
+#[test]
+fn valid_attestation_verifies_with_decoded_tuple() {
+    let (jwks, samples) = attest_fixture();
+    let att = verify_attestation(samples["valid"].as_str().unwrap(), &jwks, ISS, NOW_UNIX)
+        .expect("valid engram-enable attestation must verify");
+    assert_eq!(
+        att,
+        Attestation {
+            sub: "01SAMPLEACCOUNTID0000000000".into(),
+            // Documented tuple: 32 bytes of 0x01 / 0x02 / 0x03.
+            wrapper_locator: [0x01; 32],
+            wrapper_ct_hash: [0x02; 32],
+            genesis_hash: [0x03; 32],
+        },
+        "tuple must decode to the documented raw bytes"
+    );
+}
+
+#[test]
+fn expired_attestation_rejects() {
+    let (jwks, samples) = attest_fixture();
+    let err = verify_attestation(samples["expired"].as_str().unwrap(), &jwks, ISS, NOW_UNIX)
+        .expect_err("expired attestation must reject");
+    assert_eq!(err, JwtError::Expired);
+}
+
+/// THE SQUAT ATTACK IN FIXTURE FORM: a resting account JWT
+/// (aud=cortexkit-fed) presented as an engram-enable attestation MUST
+/// reject on audience — this is exactly the A2 stolen-JWT genesis-squat
+/// the bootstrap gate closes.
+#[test]
+fn resting_account_jwt_rejected_as_attestation() {
+    let (jwks, samples) = attest_fixture();
+    let err =
+        verify_attestation(samples["resting_account_jwt"].as_str().unwrap(), &jwks, ISS, NOW_UNIX)
+            .expect_err("a resting account JWT must never authorize genesis");
+    assert_eq!(err, JwtError::WrongAudience);
+}

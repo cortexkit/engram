@@ -28,6 +28,9 @@ pub enum JwtError {
     WrongAudience,
     /// No sub claim — no account identity, nothing to gate on.
     NoSubject,
+    /// An attestation's purpose/tuple claim is missing, malformed, or
+    /// not 32 bytes (§2A.5a bootstrap tuple).
+    BadBinding,
 }
 
 /// One JWKS key as published: OKP/Ed25519 with a key id.
@@ -68,6 +71,60 @@ pub struct Claims {
     /// Entitlement strings (absent today; the future `ent` check reads
     /// this — parsed now so the verifier needs no change later).
     pub ent: Vec<String>,
+}
+
+/// A verified engram-enable step-up attestation (§2A.5a). The bootstrap
+/// tuple is decoded to raw bytes so callers compare against the values
+/// their op carries (locator, BLAKE3(wrapper), genesis hash) directly —
+/// no base64 re-encoding on the hot path.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Attestation {
+    pub sub: String,
+    pub wrapper_locator: [u8; 32],
+    pub wrapper_ct_hash: [u8; 32],
+    pub genesis_hash: [u8; 32],
+}
+
+/// The audience + purpose that scope an engram-enable attestation. A
+/// resting account JWT (aud=cortexkit-fed) can never satisfy these.
+pub const ENGRAM_ENABLE_AUD: &str = "cortexkit-account:engram-enable";
+pub const ENGRAM_ENABLE_PURPOSE: &str = "engram-enable";
+
+/// Verify an engram-enable attestation (§2A.5a bootstrap authorization):
+/// full JWT verification (EdDSA, kid, exp, iss) with the audience pinned
+/// to ENGRAM_ENABLE_AUD, `purpose` = ENGRAM_ENABLE_PURPOSE, and the
+/// three bootstrap-tuple claims present and 32 bytes each. Returns the
+/// decoded tuple; the caller enforces tuple EQUALITY against the op it
+/// authorizes (that binding is what stops a stolen resting JWT).
+pub fn verify_attestation(
+    token: &str,
+    jwks: &[JwksKey],
+    expected_iss: &str,
+    now_unix: u64,
+) -> Result<Attestation, JwtError> {
+    // Signature + exp + iss + aud are exactly verify_jwt's checks with
+    // the engram-enable audience; reuse it, then read the extra claims.
+    let claims = verify_jwt(token, jwks, expected_iss, ENGRAM_ENABLE_AUD, now_unix)?;
+    // Re-parse the payload for purpose + tuple (verify_jwt already
+    // proved the signature, so re-decoding is safe).
+    let payload = token.split('.').nth(1).ok_or(JwtError::Malformed)?;
+    let body: serde_json::Value =
+        serde_json::from_slice(&b64url_decode(payload).ok_or(JwtError::Malformed)?)
+            .map_err(|_| JwtError::Malformed)?;
+    if body["purpose"].as_str() != Some(ENGRAM_ENABLE_PURPOSE) {
+        return Err(JwtError::BadBinding);
+    }
+    let tuple32 = |field: &str| -> Result<[u8; 32], JwtError> {
+        let s = body[field].as_str().ok_or(JwtError::BadBinding)?;
+        let raw = b64url_decode(s).ok_or(JwtError::BadBinding)?;
+        raw.try_into().map_err(|_| JwtError::BadBinding)
+    };
+    Ok(Attestation {
+        sub: claims.sub,
+        wrapper_locator: tuple32("wrapper_locator")?,
+        wrapper_ct_hash: tuple32("wrapper_ct_hash")?,
+        genesis_hash: tuple32("genesis_hash")?,
+    })
 }
 
 /// Verify a compact JWT: EdDSA only, kid-matched key, exp against

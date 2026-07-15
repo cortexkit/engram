@@ -7,10 +7,52 @@
 //! `ACCOUNT_JWKS_URL` is set, a fetch with cache. The verification
 //! itself is engram-core's (the same Rust the clients run).
 
-use engram_core::jwt::{parse_jwks, verify_jwt, Claims, JwksKey};
+use engram_core::jwt::{
+    parse_jwks, verify_attestation, verify_jwt, Attestation, Claims, JwksKey,
+};
 use worker::*;
 
 const EXPECTED_ISS: &str = "https://account.cortexkit.io";
+
+/// Header carrying the engram-enable step-up attestation (§2A.5a) on
+/// the two bootstrap operations (wrapper PUT, GENESIS_CREATE).
+pub const ATTESTATION_HEADER: &str = "x-engram-enable-attestation";
+
+/// Whether bootstrap-attestation enforcement is active. Flipped ON at
+/// the prod cutover via the ENGRAM_ENFORCE_ATTESTATION env var (same
+/// gate as the JWKS swap) — OFF in the pre-prod fixture posture so the
+/// module's own genesis path works before the enable-ceremony UX ships.
+pub fn attestation_enforced(env: &Env) -> bool {
+    env.var("ENGRAM_ENFORCE_ATTESTATION")
+        .map(|v| v.to_string() == "true")
+        .unwrap_or(false)
+}
+
+/// Verify an engram-enable attestation from the request header against
+/// the same JWKS as account JWTs. Returns the decoded bootstrap tuple
+/// (Ok(Some)) when a valid one is present, Ok(None) when the header is
+/// absent, or Err(response) when a present attestation is invalid
+/// (never silently ignored — a bad attestation is a hard 401).
+pub async fn verify_request_attestation(
+    req: &Request,
+    env: &Env,
+) -> std::result::Result<Option<Attestation>, Result<Response>> {
+    let Some(token) = req.headers().get(ATTESTATION_HEADER).ok().flatten() else {
+        return Ok(None);
+    };
+    let jwks = match load_jwks(env).await {
+        Ok(j) => j,
+        Err(why) => {
+            console_error!("JWKS unavailable: {why}");
+            return Err(Response::error("identity backend unavailable", 503));
+        }
+    };
+    let now = Date::now().as_millis() / 1000;
+    match verify_attestation(&token, &jwks, EXPECTED_ISS, now) {
+        Ok(att) => Ok(Some(att)),
+        Err(_) => Err(Response::error("invalid engram-enable attestation", 401)),
+    }
+}
 // The audience production jwt.ts issues (CKCRED contract fixture
 // account-jwt-sample.json proved the real value; "cortexkit" was our
 // pre-contract guess and would have rejected every real token).
