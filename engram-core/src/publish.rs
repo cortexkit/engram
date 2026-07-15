@@ -202,7 +202,7 @@ mod tests {
                 chunks: vec![ChunkRef { object_id: [2; 16], digest: [3; 32], raw_len: 10 }],
             }],
         );
-        Journal { module_id: "configs".into(), entries, complete: true }
+        Journal { module_id: "configs".into(), entries, complete: true, ..Default::default() }
     }
 
     fn head(fill: u8) -> CommitRef {

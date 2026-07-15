@@ -49,6 +49,12 @@ pub struct StagedItem {
 pub struct Journal {
     pub module_id: String,
     pub entries: BTreeMap<String, Vec<StagedItem>>,
+    /// Entries the walk could NOT capture, with the reason (entry_id →
+    /// reason). A backup that silently omits declared data is a lie in
+    /// a backup product — every skip is surfaced so backup.run reports
+    /// it and the generation is honestly labelled incomplete-for-these.
+    #[serde(default)]
+    pub skipped: BTreeMap<String, String>,
     /// Set only when every object is sealed and fsynced — the STAGED
     /// barrier. An unset flag on resume means CAPTURING crashed:
     /// discard and restart (§7 crash table).
@@ -155,8 +161,20 @@ impl Staging<'_> {
                 // module's engram.export op over the subc wire (module
                 // layer); LogStream capture (cursored WAL tails) ships
                 // with the session-resume feature. Neither is reachable
-                // from this walk.
-                CaptureMechanism::OwnerExport | CaptureMechanism::LogStream => continue,
+                // from this walk — record the skip VISIBLY (never a
+                // silent omission from a "complete" generation).
+                CaptureMechanism::OwnerExport => {
+                    journal.skipped.insert(
+                        entry.entry_id.clone(),
+                        "owner-export capture not wired to this walk (module-layer op)".into(),
+                    );
+                }
+                CaptureMechanism::LogStream => {
+                    journal.skipped.insert(
+                        entry.entry_id.clone(),
+                        "log-stream capture ships with session-resume".into(),
+                    );
+                }
             }
         }
 
@@ -563,5 +581,45 @@ mod sweep_tests {
         assert!(!crashed.exists(), "journal-less staging swept");
         assert!(foreign.join("journal.bin").exists(), "undecryptable journal KEPT");
         assert_eq!(removed.len(), 2);
+    }
+
+    /// §11 honesty: a declared owner-export entry the walk cannot
+    /// capture is RECORDED in journal.skipped, never silently omitted
+    /// from a "complete" generation. The filetree sibling still
+    /// captures — the skip is per-entry, not fatal.
+    #[test]
+    fn owner_export_entry_is_visibly_skipped_not_silently_dropped() {
+        let src = tempdir("oe-src");
+        fs::create_dir_all(src.join("tree")).unwrap();
+        fs::write(src.join("tree/a.toml"), b"x = 1\n").unwrap();
+        let descriptor = r#"{"schema_version":1,"module_id":"mixed","entries":[
+            {"entry_id":"mixed/tree","class":"portable","mechanism":"filetree","path":"tree"},
+            {"entry_id":"mixed/mid","class":"portable","mechanism":"owner-export","export_contract":{"op":"engram.export","version":1}}
+        ]}"#;
+        let plan = crate::catalog::plan(descriptor).unwrap();
+        let bmk = [0x42u8; 32];
+        let staging = Staging {
+            bmk: &bmk,
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            key_epoch: 0,
+            dir: tempdir("oe-stage"),
+        };
+        let mut n: u128 = 0;
+        let mut ids = move || {
+            n += 1;
+            n.to_le_bytes()
+        };
+        let journal = staging.capture_filetrees(&plan, &src, &mut ids).unwrap();
+
+        // The filetree entry captured; the owner-export entry is SKIPPED
+        // WITH A REASON, not absent-without-trace.
+        assert!(journal.entries.contains_key("mixed/tree"));
+        assert!(!journal.entries.contains_key("mixed/mid"));
+        assert!(
+            journal.skipped.contains_key("mixed/mid"),
+            "owner-export skip must be visible, got {:?}",
+            journal.skipped
+        );
     }
 }

@@ -976,6 +976,11 @@ impl EngramState {
             for (entry_id, items) in one.entries {
                 journal.entries.insert(entry_id, items);
             }
+            // Carry every module's skipped entries into the fleet
+            // journal so the honesty report is complete across modules.
+            for (entry_id, reason) in one.skipped {
+                journal.skipped.insert(entry_id, reason);
+            }
         }
         staging
             .write_journal(&journal, &mut mint)
@@ -1313,6 +1318,15 @@ impl EngramState {
             let _ = device_key; // signing happens inside publish_blocking
         }
 
+        // Surface every skipped entry (owner-export / log-stream not
+        // wired here) — a backup that silently omits declared data is
+        // dishonest; the caller sees exactly what was NOT captured.
+        let skipped: Vec<serde_json::Value> = journal
+            .skipped
+            .iter()
+            .map(|(entry_id, reason)| json!({ "entry": entry_id, "reason": reason }))
+            .collect();
+
         Ok(json!({
             "generation": seq,
             "commitHash": commit_hash.iter().map(|b| format!("{b:02x}")).collect::<String>(),
@@ -1324,6 +1338,7 @@ impl EngramState {
             "published": published,
             "cloud": cloud_detail,
             "fleet": fleet_status,
+            "skipped": skipped,
             "detail": if published {
                 "captured, committed, and published to the cloud plane"
             } else {

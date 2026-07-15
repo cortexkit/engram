@@ -150,6 +150,19 @@ impl RestoreRun<'_> {
                     } else {
                         #[cfg(unix)]
                         std::os::unix::fs::symlink(target, &dest)?;
+                        // Non-unix has no symlink primitive here — never
+                        // silently drop the item; materialize the target
+                        // as a visible placeholder and report it (§11
+                        // honesty; stage-1 fleet is unix, this is the
+                        // safe degradation if ever run elsewhere).
+                        #[cfg(not(unix))]
+                        {
+                            fs::write(&dest, target)?;
+                            report.push(format!(
+                                "{}: symlink '{}' materialized as placeholder (no symlink support on this platform)",
+                                entry.entry_id, item.path
+                            ));
+                        }
                     }
                     continue;
                 }

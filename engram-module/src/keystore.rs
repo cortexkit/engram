@@ -48,6 +48,20 @@ pub struct Keystore {
     pub roster_devices: Vec<([u8; 32], [u8; 16])>,
 }
 
+impl Drop for Keystore {
+    /// Scrub the secret key material (device seed + every epoch's BMK)
+    /// from memory on drop (audit #9 — defense in depth; the on-disk
+    /// 0600 file is the primary custody, this closes the residual
+    /// in-memory copy). Non-secret fields need no scrubbing.
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.device_seed.zeroize();
+        for (_, bmk) in self.bmks.iter_mut() {
+            bmk.zeroize();
+        }
+    }
+}
+
 impl Keystore {
     /// The (epoch, BMK) pair to SEAL new objects under: always the
     /// current (highest) epoch and ITS BMK. Returns the pair together
@@ -144,7 +158,7 @@ impl KeystoreFile {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let body = serde_json::to_vec_pretty(ks).expect("keystore serializes");
+        let mut body = serde_json::to_vec_pretty(ks).expect("keystore serializes");
         let tmp = self.path.with_extension("tmp");
         {
             let mut fh = fs::File::create(&tmp)?;
@@ -156,6 +170,9 @@ impl KeystoreFile {
             fh.write_all(&body)?;
             fh.sync_all()?;
         }
+        // The serialized buffer held plaintext secrets — scrub it (#9).
+        use zeroize::Zeroize;
+        body.zeroize();
         fs::rename(&tmp, &self.path)?;
         Ok(())
     }
@@ -174,8 +191,12 @@ impl KeystoreFile {
                 return Err(KeystoreError::BadMode(mode));
             }
         }
-        let body = fs::read(&self.path)?;
+        let mut body = fs::read(&self.path)?;
         let ks = serde_json::from_slice(&body).map_err(|_| KeystoreError::Malformed)?;
+        // The read buffer held the plaintext keystore (secrets) — scrub
+        // it before it drops (audit #9).
+        use zeroize::Zeroize;
+        body.zeroize();
         Ok(Some(ks))
     }
 
