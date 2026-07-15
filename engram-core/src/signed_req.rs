@@ -341,7 +341,11 @@ pub fn verify_req(
         if !roster.devices.contains_key(&req.signer_pubkey) {
             return Err(ReqError::UnauthorizedSigner);
         }
-        if req.account_generation < current_generation {
+        // EQUALITY, not >= (Oracle B3): accepting a FUTURE generation
+        // would let an envelope forged/replayed against a not-yet-
+        // reseeded state pass the fence a reseed depends on. The
+        // generation is a fence, not a floor.
+        if req.account_generation != current_generation {
             return Err(ReqError::StaleGeneration);
         }
     }
