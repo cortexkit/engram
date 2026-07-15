@@ -747,6 +747,22 @@ impl EngramAccountDo {
         body: &[u8],
         bootstrap: BootstrapAuthz,
     ) -> Result<Response> {
+        // The GC-plan preimage is a non-storage R2 write, which OPENS
+        // the DO input gate (input gates only fence storage I/O). It
+        // must happen BEFORE the state load so that the load → process →
+        // persist sequence below has no gate-opening await between the
+        // snapshot and its commit — otherwise a concurrent RESTORE_PIN
+        // (or rescue/head move) landing during this R2 write would be
+        // clobbered by the stale-snapshot overwrite, and the pinned
+        // object could be quarantined and deleted. The preimage is a
+        // write-once, self-keyed (digest = BLAKE3 of the body) read-only
+        // visibility artifact never consulted for authorization, so
+        // writing it before the request is signature-checked is inert:
+        // process() below still rejects an unauthorized or stale plan.
+        if let Some((digest, plan_body)) = gc_plan_body(body)? {
+            self.persist_plan_preimage(account, digest, plan_body)
+                .await?;
+        }
         let mut gateway = match Gateway::load(self.load_state().await?) {
             Ok(gateway) => gateway.with_bootstrap(bootstrap),
             Err(GatewayError::CorruptState) => {
@@ -754,10 +770,6 @@ impl EngramAccountDo {
             }
             Err(_) => return Response::error("gateway load failed", 500),
         };
-        if let Some((digest, plan_body)) = gc_plan_body(body)? {
-            self.persist_plan_preimage(account, digest, plan_body)
-                .await?;
-        }
         let now = Date::now().as_millis();
         match gateway.process(body, now) {
             Ok(ok) => {
