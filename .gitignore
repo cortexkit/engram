@@ -5,3 +5,4 @@
 # versioned in the nested repo at docs/.git and never pushed to GitHub.
 /docs
 .dev-secrets/
+.cortexkit/
