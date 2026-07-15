@@ -297,7 +297,7 @@ fn mint_jwt(key: &SigningKey, sub: &str) -> String {
         .as_secs();
     let header = r#"{"alg":"EdDSA","kid":"engram-test-1"}"#;
     let payload = format!(
-        "{{\"iss\":\"https://account.cortexkit.io\",\"aud\":\"cortexkit\",\"sub\":\"{sub}\",\"exp\":{}}}",
+        "{{\"iss\":\"https://account.cortexkit.io\",\"aud\":\"cortexkit-fed\",\"sub\":\"{sub}\",\"exp\":{}}}",
         now + 3600
     );
     let input = format!("{}.{}", b64(header.as_bytes()), b64(payload.as_bytes()));

@@ -1,0 +1,27 @@
+{
+  "note": "Static account-JWT contract fixture for consumers (ENGRAM/FED). Configure your verifier with issuer=https://account.cortexkit.io, audience=cortexkit-fed, and the jwks below (throwaway test key test-key-1, NEVER prod). Then: `valid` MUST verify; `expired` MUST reject (expiry); `wrong_aud` MUST reject (audience). Cutover to the live endpoint is a config swap — same key/claim shape, real signatures. NOTE: the `ent` entitlement claim is NOT present here — it is design-planned but unbuilt; gate on `sub` presence now and add the entitlement check as a one-line change on both sides when it ships.",
+  "account_jwt_samples": {
+    "valid": "eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFTQU1QTEVBQ0NPVU5USUQwMDAwMDAwMDAwIiwiaXNzIjoiaHR0cHM6Ly9hY2NvdW50LmNvcnRleGtpdC5pbyIsImF1ZCI6ImNvcnRleGtpdC1mZWQiLCJzdWIiOiIwMVNBTVBMRUFDQ09VTlRJRDAwMDAwMDAwMDAiLCJpYXQiOjAsImV4cCI6NDEwMjQ0NDgwMCwianRpIjoic2FtcGxlLWFjY291bnQtdmFsaWQifQ.ETxLypymiBJCDd7JteA9ziit58izWyTWGFUIiVPavi-wMK3MoG2cHUhN6WjGhGTv9y3GTf5l9MZnmouwodM6Aw",
+    "expired": "eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFTQU1QTEVBQ0NPVU5USUQwMDAwMDAwMDAwIiwiaXNzIjoiaHR0cHM6Ly9hY2NvdW50LmNvcnRleGtpdC5pbyIsImF1ZCI6ImNvcnRleGtpdC1mZWQiLCJzdWIiOiIwMVNBTVBMRUFDQ09VTlRJRDAwMDAwMDAwMDAiLCJpYXQiOjAsImV4cCI6MTAwMCwianRpIjoic2FtcGxlLWFjY291bnQtZXhwaXJlZCJ9.yKtw5qnQXHumK-TNIAHQk2iWKd6vqTCCzPF2e_dujNriY1-DA8m5SmM5I8YdmFiR287ZFXiYJ8cmOlg8YjoPDw",
+    "wrong_aud": "eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFTQU1QTEVBQ0NPVU5USUQwMDAwMDAwMDAwIiwiaXNzIjoiaHR0cHM6Ly9hY2NvdW50LmNvcnRleGtpdC5pbyIsImF1ZCI6ImNvcnRleGtpdC1hY2NvdW50OmxpbmsiLCJzdWIiOiIwMVNBTVBMRUFDQ09VTlRJRDAwMDAwMDAwMDAiLCJpYXQiOjAsImV4cCI6NDEwMjQ0NDgwMCwianRpIjoic2FtcGxlLWFjY291bnQtd3JvbmctYXVkIn0.h52XtIsKpajhoDSgB2Ge1ysg4e8uta-NmJFETgrKWE9SDJUhPDMU0rZI4fsS_4hS14V4Wnaptf55ZtTXKBgbCg"
+  },
+  "jwks": {
+    "keys": [
+      {
+        "crv": "Ed25519",
+        "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+        "kty": "OKP",
+        "kid": "test-key-1",
+        "alg": "EdDSA",
+        "use": "sig"
+      }
+    ]
+  },
+  "claims_that_matter": {
+    "iss": "https://account.cortexkit.io",
+    "aud": "cortexkit-fed",
+    "sub": "01SAMPLEACCOUNTID0000000000",
+    "alg": "EdDSA",
+    "kid": "test-key-1"
+  }
+}

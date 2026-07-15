@@ -30,7 +30,7 @@ fn b64url(data: &[u8]) -> String {
 
 const KID: &str = "engram-test-1";
 const ISS: &str = "https://account.cortexkit.io";
-const AUD: &str = "cortexkit";
+const AUD: &str = "cortexkit-fed";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

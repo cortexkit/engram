@@ -1,0 +1,131 @@
+# Architecture
+
+## Pattern Overview
+
+**Overall:** Deterministic core with state-machine-driven cloud and local storage layers
+
+**Key Characteristics:**
+- Pure-logic deterministic core (`engram-core`): Side-effect-free cryptographically sealed envelope DAG and state machines with zero I/O or transport dependencies.
+- Fleet-integrated subc daemon (`engram-module`): Serves as the fleet agent runner, parsing configuration, listening to OS signals, managing catalog discovery, and driving network/IO.
+- Lease-fenced local SQLite store (`engram-store`): Single-writer database utilizing migrations and storing encrypted journals and metadata.
+- Zero-knowledge cloud plane (`engram-worker`): Cloudflare Worker & Durable Objects managing encrypted object uploads, checking signed request authorization without holding decryption keys.
+
+## Layers
+
+**Core Engine (`engram-core`):**
+- Purpose: Implements pure, side-effect-free cryptographic framing, catalog specifications, client operations serialization, and cloud plane gateway state machines.
+- Location: `engram-core/`
+- Contains: Serialization primitives, cryptographic envelope formatting, CDC chunking, control-chain replay logic, and scheduling decision-logic.
+- Depends on: Crypto libraries (`blake3`, `chacha20poly1305`, `ed25519-dalek`, `hkdf`, `zeroize`), compression (`zstd`), serialization (`serde`).
+- Used by: `engram-module`, `engram-worker` (without client-side feature flags).
+
+**Local Store (`engram-store`):**
+- Purpose: Manages durable storage of the local state journals, ledger generations, deduplication caches, and lease states using a SQLite database.
+- Location: `engram-store/`
+- Contains: Sqlite migrations, queries, and store wrappers.
+- Depends on: `cortexkit-store`, `rusqlite`.
+- Used by: `engram-module`.
+
+**Module Daemon (`engram-module`):**
+- Purpose: Connects the core logic to OS filesystems, process control, config files, and the fleet control socket using `subc-protocol`.
+- Location: `engram-module/`
+- Contains: CLI entry points, subc event handlers, local key custodian (keystore), OS signals, cloud API clients.
+- Depends on: `engram-core`, `engram-store`, `subc-protocol`, `subc-transport`, `tokio`, `reqwest`.
+- Used by: CortexKit fleet environment.
+
+**Cloud Plane Worker (`engram-worker`):**
+- Purpose: Coordinates the cloud plane operations, JWT verification, object storage uploads/downloads, and Durable Object state persistence.
+- Location: `engram-worker/`
+- Contains: Cloudflare Worker fetch handlers, Durable Objects (`EngramAccountDo`), object storage route endpoints.
+- Depends on: `engram-core` (without client feature), `worker` (Cloudflare Worker framework).
+- Used by: `engram-module` (network requests).
+
+## Data Flow
+
+**Capture & Stage:**
+
+1. Discover capture plans by scanning `<data_home>/cortexkit/<module_id>/engram-catalog.json` — `engram-module/src/fleet.rs`
+2. Sample power state and network class to determine capture decisions (`Decision::RunFull` vs `RunIncrements`) and upload gates — `engram-core/src/scheduler.rs`
+3. Walk catalog file trees, perform CDC chunking, compress via Zstd, encrypt under derived keys, and write encrypted chunks to the staging folder — `engram-core/src/staging.rs`
+4. Encrypt and write staging metadata to the local staging journal — `engram-core/src/staging.rs`
+5. Move the staging journal from the staging folder to the SQLite `staging_journal` table — `engram-store/src/lib.rs`
+
+**Publish (Upload & Commit):**
+
+1. Initiate the publication request using the cloud HTTP client — `engram-module/src/cloud.rs`
+2. Create and sign reservation requests using device credentials — `engram-core/src/client_ops.rs`
+3. Forward the signed reservation to the Account DO for authorization and capacity checks — `engram-worker/src/account_do.rs`
+4. Execute DO storage transaction to reserve space and update client/attempt reservations — `engram-core/src/cloud/gateway.rs`
+5. Upload actual ciphertext object blocks to cloud object storage (R2) — `engram-worker/src/objects.rs`
+6. Finalize the publication using a signed `MANIFEST_HEAD_CAS` commit request to advance the device head cell — `engram-core/src/cloud/gateway.rs`
+7. Mark the generation as published in the local store — `engram-store/src/lib.rs`
+
+**Restore:**
+
+1. Verify manifest paths are relative and clean of traversal characters — `engram-core/src/restore.rs`
+2. Transition the restore job through state machine (Prepared -> Installed -> ValidatedOffline -> Committed) inside SQLite database — `engram-store/src/lib.rs`
+3. Fetch missing objects from local staging directory or cloud — `engram-module/src/main.rs` (via `StagingSource`)
+4. Verify chunk BLAKE3 digests and decrypt data into the temporary target directory — `engram-core/src/restore.rs`
+5. Perform final swap installation and run user offline verification before committing — `engram-core/src/restore.rs`
+
+**Account Genesis & Enrollment:**
+
+1. Generate BMK, device key, recovery key/code, and recovery wrapper locally — `engram-core/src/account.rs`
+2. Seal the recovery wrapper using the recovery key — `engram-core/src/wrapper.rs`
+3. Construct `GENESIS_CREATE` signed request and send it along with the wrapper — `engram-core/src/client_ops.rs` & `engram-module/src/cloud.rs`
+4. Account DO verifies the request and stores the genesis control record to establish the identity roster — `engram-worker/src/account_do.rs` & `engram-core/src/cloud/gateway.rs`
+5. Keystore file is written locally with 0600 permissions to persist enrollment — `engram-module/src/keystore.rs`
+
+## Key Abstractions
+
+**Cryptographic Envelope:**
+- Purpose: Enforces zero-knowledge encryption, formats headers, and derives role-specific subkeys (e.g. Chunk, Manifest, Index, Journal).
+- Location: `engram-core/src/envelope.rs`
+- Pattern: AEAD XChaCha20-Poly1305 with HKDF key derivation.
+
+**Control Chain:**
+- Purpose: Serves as a signed hash-chain ledger that tracks account membership, keyset epochs, recovery keys, and GC visibility.
+- Location: `engram-core/src/control.rs`
+- Pattern: Cryptographic signed append-only chain replayed into a Roster State Machine.
+
+**Gateway / Durable Object State:**
+- Purpose: Serves as the cloud-side linearization point enforcing signed mutations, CAS headers, quota verification, and idempotency.
+- Location: `engram-core/src/cloud/gateway.rs`, `engram-core/src/cloud/account.rs`, `engram-worker/src/account_do.rs`
+- Pattern: In-memory state machine wrapped with transactional Cloudflare DO persistence.
+
+**Restore Engine:**
+- Purpose: Orchestrates filesystem restoration, swap renames, undo-parks, and crash-resilient rollback journaling.
+- Location: `engram-core/src/restore.rs`
+- Pattern: State-machine-based transaction runner with rollback capability.
+
+**Staging Pipeline:**
+- Purpose: Handles local CDC chunking, encryption, and staging journal generation during the capture phase.
+- Location: `engram-core/src/staging.rs`
+- Pattern: CDC (Content Defined Chunking) using the Gear hashing algorithm, stream sealing.
+
+## Entry Points
+
+**ck-engram Daemon:**
+- Location: `engram-module/src/main.rs`
+- Triggers: Spawned by fleet process launcher (`subc`).
+- Responsibilities: Parses CLI arguments, authenticates with subc, handles Hello handshake, registers management status operations (`backup.status`, `backup.run`, `restore.run`), and loops TCP stream for inbound control messages.
+
+**Cloud Plane Worker Edge:**
+- Location: `engram-worker/src/lib.rs`
+- Triggers: Incoming HTTP requests (GET/PUT/POST/DELETE) from engram-module client.
+- Responsibilities: Performs JWT authentication, validates payload sizes, routes requests to R2 object storage or delegates mutations to the Account Durable Object.
+
+**Account Durable Object:**
+- Location: `engram-worker/src/account_do.rs`
+- Triggers: Forwarded POST/GET/DELETE requests from the Worker edge.
+- Responsibilities: Processes signed requests (`/op`), reads account state views (`/state`), returns the control chain (`/chain`), and flags account purges (`/purge`).
+
+## Error Handling
+
+**Strategy:** Fail closed. If a catalog is invalid, a schema version is unsupported, or an integrity check fails, the module fails loudly and skips processing (never fallback to defaults). All payloads retrieved from storage (local SQLite or cloud R2) are integrity-checked via BLAKE3 hashes or verified against signature scopes before decryption or installation. Restore operations write state to SQLite journals BEFORE performing mutating filesystem operations. If a crash occurs, recovery walks the journal and rolls back intermediate installations. Local SQLite transactions are lease-fenced (`with_conn_fenced`) to prevent parallel writers or split-brain scenarios.
+
+## Cross-Cutting Concerns
+
+**Logging:** Structured JSON error payloads are reported via the `backup.status` management interface under the `subc` protocol.
+**Caching:** Deduplication cache (`DedupMap`) mapped as a single-row sealed blob in SQLite, matching digest to object reference to prevent redundant cloud uploads.
+**Storage:** Local storage uses standard SQLite database file accessed through the lease-based `cortexkit-store` wrapper and the local filesystem staging directory. Cloud storage uses Cloudflare R2 for sealed encrypted objects, and Cloudflare Durable Objects for transaction logging and control state metadata.

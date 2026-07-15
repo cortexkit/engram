@@ -11,7 +11,10 @@ use engram_core::jwt::{parse_jwks, verify_jwt, Claims, JwksKey};
 use worker::*;
 
 const EXPECTED_ISS: &str = "https://account.cortexkit.io";
-const EXPECTED_AUD: &str = "cortexkit";
+// The audience production jwt.ts issues (CKCRED contract fixture
+// account-jwt-sample.json proved the real value; "cortexkit" was our
+// pre-contract guess and would have rejected every real token).
+const EXPECTED_AUD: &str = "cortexkit-fed";
 
 async fn load_jwks(env: &Env) -> std::result::Result<Vec<JwksKey>, String> {
     // Inline JWKS (fixture/dev posture) takes precedence. Checked in

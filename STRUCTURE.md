@@ -1,0 +1,81 @@
+# Codebase Structure
+
+## Directory Layout
+
+```
+[project-root]/
+├── engram-core/         # Pure-logic deterministic zero-knowledge core crate
+├── engram-module/       # Fleet integration daemon/CLI layer crate
+├── engram-store/        # SQLite local store interface crate
+└── engram-worker/       # Cloud plane worker and Durable Objects crate
+```
+
+## Directory Purposes
+
+**engram-core:**
+- Purpose: Defines deterministic state machines, envelope serialization formats, cryptography algorithms, scheduler cadences, and cloud models.
+- Contains: Pure Rust libraries and E2E simulation suites.
+- Key files: `engram-core/src/lib.rs`, `engram-core/src/envelope.rs`, `engram-core/src/control.rs`, `engram-core/src/restore.rs`.
+
+**engram-module:**
+- Purpose: Serves as the daemon process that coordinates local storage, network operations, subc message exchanges, and filesystem events.
+- Contains: CLI adapters, configuration managers, signal samplers, key custodians, and network drivers.
+- Key files: `engram-module/src/main.rs`, `engram-module/src/config.rs`, `engram-module/src/keystore.rs`, `engram-module/src/fleet.rs`.
+
+**engram-store:**
+- Purpose: Manages local persistence for generations, journals, maps, and database migrations.
+- Contains: SQLite schema definitions, parameter parameters, and transaction fences.
+- Key files: `engram-store/src/lib.rs`.
+
+**engram-worker:**
+- Purpose: Serves as the cloud backend, validating signed requests, tracking object uploads, and maintaining durable account state.
+- Contains: Cloudflare Worker fetch hooks and account Durable Object bindings.
+- Key files: `engram-worker/src/lib.rs`, `engram-worker/src/account_do.rs`.
+
+## Key File Locations
+
+**Entry Points:**
+- `engram-module/src/main.rs`: Daemon CLI runner for fleet commands and `subc` protocol socket listener.
+- `engram-worker/src/lib.rs`: Cloud plane HTTP router and Worker edge fetch entry point.
+
+**Configuration:**
+- `engram-module/src/config.rs`: Parser for comment-stripped module JSONC options (`workerUrl`, `jwtPath`, `meteredUploadOptin`).
+- `engram-worker/wrangler.toml`: Cloudflare Wrangler execution environments and bindings deployment.
+
+**Core Logic:**
+- `engram-core/src/envelope.rs`: AEAD XChaCha20-Poly1305 frame definitions and HKDF key derivation.
+- `engram-core/src/control.rs`: Control record serialization and Roster State Machine governance.
+- `engram-core/src/restore.rs`: State-based file restore transaction coordinator.
+- `engram-core/src/scheduler.rs`: Cadence and network-metering logic.
+
+**Tests:**
+- `engram-core/tests/golden_vectors.rs`: Vector assertions matching frozen schema states.
+- `engram-core/tests/local_loop_e2e.rs`: Simulation loops of client, scheduler, store, and cloud states.
+- `engram-module/tests/skeleton_e2e.rs`: Handshake loop integration verification.
+
+## Naming Conventions
+
+**Files:** Snake case for source files and test suites: `client_ops.rs`, `golden_vectors.rs`. Standard lowercase extension formats: `engram-catalog.json`, `engram.jsonc`.
+**Directories:** Kebab case for project workspaces and crates: `engram-core`, `engram-module`. Standard snake or kebab case elsewhere.
+
+## Where to Add New Code
+
+**New protocol operation/message type:**
+- Define variant in `Operation` in `engram-core/src/signed_req.rs`.
+- Add serialized schema to `client_ops.rs` and matching parser branch in `gateway.rs`.
+
+**New database table or query:**
+- Append a fresh schema block to the `MIGRATIONS` array in `engram-store/src/lib.rs`.
+- Add access and transaction methods to the `EngramStore` impl block.
+
+**New capture mechanism:**
+- Register mechanism class variant in `CaptureMechanism` in `engram-core/src/catalog.rs`.
+- Implement mechanism capture rules inside `engram-core/src/staging.rs` to feed stage files into the CDC pipeline.
+
+**New cloud routing action:**
+- Add request match branches in the Worker routing block in `engram-worker/src/lib.rs`.
+- Implement persistence or state mutation logic in Durable Object execution paths inside `engram-worker/src/account_do.rs`.
+
+**Tests:**
+- Co-locate unit tests as inline `mod tests` block at the bottom of the relevant file.
+- Place cross-module integration tests in the corresponding crate's `tests/` subdirectory.
