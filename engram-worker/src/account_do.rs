@@ -17,18 +17,34 @@ use engram_core::cloud::gateway::{
     GatewayState, ObjectState, PutClaimOk, UploadBinding,
 };
 use serde::Deserialize;
+use std::cell::RefCell;
 use worker::*;
+
+enum CacheState {
+    Cold,
+    Hydrating,
+    Ready(Box<Gateway>),
+    CheckedOut,
+    Reconstructing,
+}
 
 #[durable_object]
 pub struct EngramAccountDo {
     state: State,
     #[allow(dead_code)] // env carried for bindings future ops need
     env: Env,
+    cache: RefCell<CacheState>,
+    reconstruction_account: RefCell<Option<String>>,
 }
 
 impl DurableObject for EngramAccountDo {
     fn new(state: State, env: Env) -> Self {
-        Self { state, env }
+        Self {
+            state,
+            env,
+            cache: RefCell::new(CacheState::Cold),
+            reconstruction_account: RefCell::new(None),
+        }
     }
 
     async fn fetch(&self, mut req: Request) -> Result<Response> {
@@ -117,6 +133,44 @@ impl DurableObject for EngramAccountDo {
             _ => Response::error("not found", 404),
         }
     }
+
+    async fn alarm(&self) -> Result<Response> {
+        if !self.rebuilding() {
+            let pending = self.load_state().await?.snapshot().reseed_inventory_pending;
+            if !pending {
+                return Response::ok("no reconstruction pending");
+            }
+            *self.cache.borrow_mut() = CacheState::Reconstructing;
+        }
+        let account = self.reconstruction_account.borrow().clone();
+        let Some(account) = account else {
+            self.state.storage().set_alarm(1000i64).await?;
+            return Response::error(
+                "account rebuilding; coordinator awaiting account identity",
+                409,
+            );
+        };
+        let mut gateway = Gateway::load(self.load_state().await?)
+            .map_err(|_| Error::RustError("gateway hydrate failed".into()))?;
+        if !gateway.snapshot().reseed_inventory_pending {
+            self.ready_gateway(gateway);
+            return Response::ok("reconstruction complete");
+        }
+        if let Err(error) = self.reconstruct_r2_inventory(&account, &mut gateway).await {
+            self.drop_cache();
+            self.state.storage().set_alarm(1000i64).await?;
+            return Err(error);
+        }
+        if let Err(error) = self.persist_state(&mut gateway).await {
+            self.drop_cache();
+            self.state.storage().set_alarm(1000i64).await?;
+            return Err(error);
+        }
+        self.ready_gateway(gateway);
+        self.reconstruction_account.borrow_mut().take();
+        self.state.storage().delete_alarm().await?;
+        Response::ok("reconstruction complete")
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -144,11 +198,78 @@ struct DeleteMutation {
 }
 
 impl EngramAccountDo {
+    fn drop_cache(&self) {
+        *self.cache.borrow_mut() = CacheState::Cold;
+    }
+
+    fn rebuilding(&self) -> bool {
+        matches!(*self.cache.borrow(), CacheState::Reconstructing)
+    }
+
+    fn rebuilding_response(&self) -> Result<Response> {
+        Response::error("account rebuilding", 409)
+    }
+
+    async fn checkout_gateway(&self, bootstrap: BootstrapAuthz) -> Result<Gateway> {
+        let previous = std::mem::replace(&mut *self.cache.borrow_mut(), CacheState::CheckedOut);
+        let gateway = match previous {
+            CacheState::Ready(gateway) => *gateway,
+            CacheState::Cold => {
+                *self.cache.borrow_mut() = CacheState::Hydrating;
+                let state = match self.load_state().await {
+                    Ok(state) => state,
+                    Err(error) => {
+                        self.drop_cache();
+                        return Err(error);
+                    }
+                };
+                match Gateway::load(state) {
+                    Ok(gateway) => gateway,
+                    Err(error) => {
+                        self.drop_cache();
+                        return Err(Error::RustError(format!(
+                            "gateway hydrate failed: {error:?}"
+                        )));
+                    }
+                }
+            }
+            CacheState::Reconstructing => {
+                self.drop_cache();
+                return Err(Error::RustError("account is rebuilding".into()));
+            }
+            CacheState::Hydrating | CacheState::CheckedOut => {
+                self.drop_cache();
+                return Err(Error::RustError(
+                    "account cache re-entry during checkout".into(),
+                ));
+            }
+        };
+        if gateway.snapshot().reseed_inventory_pending {
+            *self.cache.borrow_mut() = CacheState::Reconstructing;
+            let _ = self.state.storage().set_alarm(1000i64).await;
+            return Err(Error::RustError("account rebuilding".into()));
+        }
+        Ok(gateway.with_bootstrap(bootstrap))
+    }
+
+    fn ready_gateway(&self, gateway: Gateway) {
+        *self.cache.borrow_mut() =
+            CacheState::Ready(Box::new(gateway.with_bootstrap(BootstrapAuthz::default())));
+    }
+
+    fn begin_reconstructing(&self) {
+        let previous = std::mem::replace(&mut *self.cache.borrow_mut(), CacheState::Reconstructing);
+        if !matches!(previous, CacheState::CheckedOut) {
+            self.drop_cache();
+            panic!("cache reconstruction transition requires CheckedOut");
+        }
+    }
+
     async fn load_state(&self) -> Result<GatewayState> {
         sql_state::load(&self.state).await
     }
 
-    async fn persist_state(&self, gateway: &Gateway) -> Result<()> {
+    async fn persist_state(&self, gateway: &mut Gateway) -> Result<()> {
         sql_state::persist(&self.state, gateway).await
     }
 
@@ -174,25 +295,38 @@ impl EngramAccountDo {
             self.persist_plan_preimage(account, digest, plan_body)
                 .await?;
         }
-        let mut gateway = match Gateway::load(self.load_state().await?) {
-            Ok(gateway) => gateway.with_bootstrap(bootstrap),
-            Err(GatewayError::CorruptState) => {
-                return Response::error("account state failed verification", 500)
-            }
+        let mut gateway = match self.checkout_gateway(bootstrap).await {
+            Ok(gateway) => gateway,
             Err(_) => return Response::error("gateway load failed", 500),
         };
         let now = Date::now().as_millis();
         match gateway.process(body, now) {
             Ok(ok) => {
                 if matches!(ok, GatewayOk::Reseeded { .. }) {
+                    *self.reconstruction_account.borrow_mut() = Some(account.to_string());
+                    self.begin_reconstructing();
                     // Persist the generation fence and reconstruction
                     // freeze before the first R2 await. A crash or a
                     // concurrent request can therefore never observe an
                     // unfenced, partially rebuilt account.
-                    self.persist_state(&gateway).await?;
-                    self.reconstruct_r2_inventory(account, &mut gateway).await?;
+                    if let Err(error) = self.persist_state(&mut gateway).await {
+                        self.drop_cache();
+                        return Err(error);
+                    }
+                    self.state.storage().set_alarm(1000i64).await?;
+                    if let Err(error) = self.reconstruct_r2_inventory(account, &mut gateway).await {
+                        self.drop_cache();
+                        return Err(error);
+                    }
                 }
-                self.persist_state(&gateway).await?;
+                if let Err(error) = self.persist_state(&mut gateway).await {
+                    self.drop_cache();
+                    return Err(error);
+                }
+                if matches!(ok, GatewayOk::Reseeded { .. }) {
+                    self.reconstruction_account.borrow_mut().take();
+                    self.state.storage().delete_alarm().await?;
+                }
                 let payload = match ok {
                     GatewayOk::GenesisCreated { head } => {
                         serde_json::json!({"ok":"genesis_created","head":hex(&head)})
@@ -247,9 +381,11 @@ impl EngramAccountDo {
                         serde_json::json!({"ok":"purge_accepted","status":"run DELETE /account/<id>/purge to execute; state is queryable until deletion completes"})
                     }
                 };
+                self.ready_gateway(gateway);
                 Response::from_json(&payload)
             }
             Err(error) => {
+                self.drop_cache();
                 let (message, status) = gateway_error(&error);
                 Response::error(message, status)
             }
@@ -257,6 +393,10 @@ impl EngramAccountDo {
     }
 
     async fn handle_put_mutation(&self, request: &mut Request, finalize: bool) -> Result<Response> {
+        if self.rebuilding() {
+            return self.rebuilding_response();
+        }
+        self.drop_cache();
         let mutation: PutMutation = request.json().await?;
         let object_id = required_hex::<16>(&mutation.object_id, "object id")?;
         let binding = UploadBinding {
@@ -270,8 +410,7 @@ impl EngramAccountDo {
             bytes: mutation.bytes,
             wire_b3: required_hex::<32>(&mutation.wire_b3, "wire digest")?,
         };
-        let mut gateway = Gateway::load(self.load_state().await?)
-            .map_err(|_| Error::RustError("gateway load failed".into()))?;
+        let mut gateway = self.checkout_gateway(BootstrapAuthz::default()).await?;
         // This path is client-facing (the object PUT), so gateway
         // rejections carry typed HTTP status (a write-once/binding
         // conflict is a 409, not an opaque 500).
@@ -280,6 +419,7 @@ impl EngramAccountDo {
                 Ok(upload_seq) => serde_json::json!({"ok":"registered","uploadSeq":upload_seq}),
                 Err(error) => {
                     let (message, status) = gateway_error(&error);
+                    self.drop_cache();
                     return Response::error(message, status);
                 }
             }
@@ -299,11 +439,16 @@ impl EngramAccountDo {
                 }),
                 Err(error) => {
                     let (message, status) = gateway_error(&error);
+                    self.drop_cache();
                     return Response::error(message, status);
                 }
             }
         };
-        self.persist_state(&gateway).await?;
+        if let Err(error) = self.persist_state(&mut gateway).await {
+            self.drop_cache();
+            return Err(error);
+        }
+        self.ready_gateway(gateway);
         Response::from_json(&payload)
     }
 
@@ -312,6 +457,10 @@ impl EngramAccountDo {
         request: &mut Request,
         confirm: bool,
     ) -> Result<Response> {
+        if self.rebuilding() {
+            return self.rebuilding_response();
+        }
+        self.drop_cache();
         let mutation: DeleteMutation = request.json().await?;
         let object_id = required_hex::<16>(&mutation.object_id, "object id")?;
         let entry = DeleteQueueEntry {
@@ -321,13 +470,20 @@ impl EngramAccountDo {
             bytes: mutation.bytes,
             wire_b3: required_hex::<32>(&mutation.wire_b3, "wire digest")?,
         };
-        let mut gateway = Gateway::load(self.load_state().await?)
-            .map_err(|_| Error::RustError("gateway load failed".into()))?;
+        let mut gateway = self.checkout_gateway(BootstrapAuthz::default()).await?;
         let payload = if confirm {
-            let result = gateway
-                .confirm_r2_delete(mutation.account_generation, object_id, &entry)
-                .map_err(internal_gateway_error)?;
-            self.persist_state(&gateway).await?;
+            let result =
+                match gateway.confirm_r2_delete(mutation.account_generation, object_id, &entry) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        self.drop_cache();
+                        return Err(internal_gateway_error(error));
+                    }
+                };
+            if let Err(error) = self.persist_state(&mut gateway).await {
+                self.drop_cache();
+                return Err(error);
+            }
             match result {
                 DeleteConfirmOk::Retired { freed_bytes } => {
                     serde_json::json!({"ok":"retired","freedBytes":freed_bytes})
@@ -335,11 +491,15 @@ impl EngramAccountDo {
                 DeleteConfirmOk::AlreadyRetired => serde_json::json!({"ok":"already_retired"}),
             }
         } else {
-            gateway
-                .validate_delete_token(mutation.account_generation, object_id, &entry)
-                .map_err(internal_gateway_error)?;
+            if let Err(error) =
+                gateway.validate_delete_token(mutation.account_generation, object_id, &entry)
+            {
+                self.drop_cache();
+                return Err(internal_gateway_error(error));
+            }
             serde_json::json!({"ok":"validated"})
         };
+        self.ready_gateway(gateway);
         Response::from_json(&payload)
     }
 
@@ -579,6 +739,10 @@ impl EngramAccountDo {
     }
 
     async fn execute_pending_deletes(&self, account: &str) -> Result<Response> {
+        if self.rebuilding() {
+            return self.rebuilding_response();
+        }
+        self.drop_cache();
         if account.len() != 32 || !account.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Response::error("malformed account id", 400);
         }
@@ -658,7 +822,7 @@ impl EngramAccountDo {
             gateway
                 .confirm_r2_delete(entry.account_generation, object_id, &entry)
                 .map_err(internal_gateway_error)?;
-            self.persist_state(&gateway).await?;
+            self.persist_state(&mut gateway).await?;
         }
         Response::from_json(
             &serde_json::json!({"ok":"gc_delete_complete","objectsDeleted":deleted}),
@@ -669,6 +833,10 @@ impl EngramAccountDo {
     /// publication-class PUT of this object? Loads state, asks the pure
     /// gateway, answers {authorized: bool}. Read-only (no persist).
     async fn authorize_upload(&self, object_id_hex: &str) -> Result<Response> {
+        if self.rebuilding() {
+            return self.rebuilding_response();
+        }
+        self.drop_cache();
         let Some(oid) = hex_to_array::<16>(object_id_hex) else {
             return Response::error("bad object id", 400);
         };
@@ -689,6 +857,10 @@ impl EngramAccountDo {
     /// Authorized by the purge flag itself: only ACCOUNT_PURGE_REQUEST
     /// (a signed op) sets it, so this route holds no extra authority.
     async fn execute_purge(&self, account: &str) -> Result<Response> {
+        if self.rebuilding() {
+            return self.rebuilding_response();
+        }
+        self.drop_cache();
         let storage = self.state.storage();
         if !self.load_state().await?.purging {
             return Response::error("account is not marked for purge", 412);
@@ -723,6 +895,10 @@ impl EngramAccountDo {
     }
 
     async fn read_inventory(&self, lease_hex: &str) -> Result<Response> {
+        if self.rebuilding() {
+            return self.rebuilding_response();
+        }
+        self.drop_cache();
         let lease_id = match hex_to_array::<16>(lease_hex) {
             Some(lease_id) => lease_id,
             None => return Response::error("lease must be 32 hex chars", 400),
@@ -757,6 +933,10 @@ impl EngramAccountDo {
     /// chain's current head/seq (clients verify records themselves;
     /// this is the sync anchor), and quota. JWT-gated at the edge.
     async fn read_view(&self) -> Result<Response> {
+        if self.rebuilding() {
+            return self.rebuilding_response();
+        }
+        self.drop_cache();
         let gs = self.load_state().await?.snapshot();
         let heads: std::collections::BTreeMap<String, serde_json::Value> = gs
             .heads
@@ -839,6 +1019,10 @@ impl EngramAccountDo {
     /// every record; the server cannot forge what it cannot sign. The
     /// chain is seq-ordered by construction, so `from_seq` is a skip.
     async fn read_chain(&self, from_seq: u64) -> Result<Response> {
+        if self.rebuilding() {
+            return self.rebuilding_response();
+        }
+        self.drop_cache();
         let gs = self.load_state().await?.snapshot();
         let mut out = Vec::new();
         for wire in gs.chain.iter().skip(from_seq as usize) {
