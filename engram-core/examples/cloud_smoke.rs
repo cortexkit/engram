@@ -280,6 +280,268 @@ fn main() {
     );
     println!("restore pin set + release OK");
 
+    // ---- 6b. GC sweep with a NON-EMPTY candidate set -----------------------
+    // The mutating GC arm must be exercised against real inventory: an
+    // empty-candidate sweep stays green even when plan staging is broken
+    // (that exact dormancy shipped once — the preimage endpoint 400'd
+    // every real plan while the smoke passed).
+    // Publish generation 2: a second chunk supersedes the first, so the
+    // head closure becomes {chunk2} and chunk1 turns into real garbage.
+    let mut object_id2 = [0u8; 16];
+    getrandom::getrandom(&mut object_id2).expect("rng");
+    let obj_ctx2 = ObjectContext {
+        object_id: object_id2,
+        ..obj_ctx
+    };
+    let wire2 = seal(&bmk, &obj_ctx2, &obj_nonce, b"generation two chunk").unwrap();
+    let pub_id2 = [0x11; 16];
+    let body = client_ops::object_reserve(
+        &device,
+        &ctx,
+        pub_id2,
+        0,
+        [0x78; 32],
+        wire2.len() as u64,
+        &[],
+        &[object_id2],
+        nonce(),
+    );
+    let (code, resp) = post(&format!("/account/{account_hex}/op"), &body);
+    assert_eq!(code, 200, "reserve gen2: {}", String::from_utf8_lossy(&resp));
+    let oid2_hex = hex(&object_id2);
+    let tmp2 = std::env::temp_dir().join(format!("engram-smoke-put2-{}", std::process::id()));
+    std::fs::write(&tmp2, &wire2).unwrap();
+    let (code, resp) = curl(&[
+        "-X",
+        "PUT",
+        "-H",
+        &auth,
+        "-H",
+        "x-engram-generation: 0",
+        "-H",
+        &format!("x-engram-pub-id: {}", hex(&pub_id2)),
+        "-H",
+        "x-engram-attempt: 0",
+        "--data-binary",
+        &format!("@{}", tmp2.display()),
+        &format!("{base}/o/{oid2_hex}"),
+    ]);
+    assert_eq!(code, 200, "put gen2: {}", String::from_utf8_lossy(&resp));
+    let new_head2 = WireRef {
+        object_id: object_id2,
+        commit_hash: [0x22; 32],
+        key_epoch: 0,
+        encoding_id: 1,
+    };
+    let body = client_ops::manifest_head_cas(
+        &device,
+        &ctx,
+        [0x01; 16],
+        pub_id2,
+        0,
+        Some(&new_head),
+        &new_head2,
+        nonce(),
+    );
+    let (code, resp) = post(&format!("/account/{account_hex}/op"), &body);
+    assert_eq!(code, 200, "head cas gen2: {}", String::from_utf8_lossy(&resp));
+    println!("gen2 publish OK (chunk1 is now unreferenced)");
+
+    // Q-pass: lease → snapshot → preimage → GC_PLAN record → submit.
+    let lease_id = [0x55; 16];
+    let body = client_ops::lease_acquire(&device, &ctx, lease_id, nonce());
+    let (code, resp) = post(&format!("/account/{account_hex}/op"), &body);
+    assert_eq!(code, 200, "lease: {}", String::from_utf8_lossy(&resp));
+    let lease_json: serde_json::Value =
+        serde_json::from_slice(&resp).expect("lease response is JSON");
+    let sweep_epoch = lease_json["sweepEpoch"].as_u64().unwrap();
+    let inventory_cutoff = lease_json["inventoryCutoff"].as_u64().unwrap();
+    let (code, resp) = curl(&[
+        "-H",
+        &auth,
+        &format!("{base}/account/{account_hex}/gc-snapshot?lease={}", hex(&lease_id)),
+    ]);
+    assert_eq!(code, 200, "snapshot: {}", String::from_utf8_lossy(&resp));
+    let snapshot: serde_json::Value =
+        serde_json::from_slice(&resp).expect("snapshot is JSON");
+    assert_eq!(snapshot["terminal"], true, "single-page snapshot expected");
+    let snapshot_digest: [u8; 32] = {
+        let mut out = [0u8; 32];
+        let digest = snapshot["snapshotDigest"].as_str().unwrap();
+        for (index, byte) in out.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&digest[index * 2..index * 2 + 2], 16).unwrap();
+        }
+        out
+    };
+    let rows = snapshot["rows"].as_array().unwrap();
+    let row1 = rows
+        .iter()
+        .find(|row| row["objectId"] == oid_hex.as_str())
+        .expect("chunk1 in snapshot");
+    let row2 = rows
+        .iter()
+        .find(|row| row["objectId"] == oid2_hex.as_str())
+        .expect("chunk2 in snapshot");
+    assert_eq!(row1["gcProtected"], false, "chunk1 must be unprotected garbage");
+    assert_eq!(row2["gcProtected"], true, "chunk2 must be head-closure protected");
+    let mut expected_heads = std::collections::BTreeMap::new();
+    expected_heads.insert(
+        [0x01; 16],
+        (object_id2, [0x22; 32], 0u32, 1u8),
+    );
+    let mut plan = engram_core::cloud::gateway::GcPlan {
+        snapshot_digest,
+        phase: 1,
+        lease_id,
+        sweep_epoch,
+        inventory_cutoff,
+        chain_seq: 1,
+        chain_parent: ctx.control_head,
+        gc_protection_generation: snapshot["gcProtectionGeneration"].as_u64().unwrap(),
+        expected_pin_generation: snapshot["pinGeneration"].as_u64().unwrap(),
+        expected_heads: expected_heads.clone(),
+        candidates: vec![engram_core::cloud::gateway::GcCandidate {
+            object_id,
+            object_type: ObjectType::Chunk as u8,
+            upload_seq: row1["uploadSeq"].as_u64().unwrap(),
+            quarantined_at_ms: None,
+            q_plan_digest: None,
+        }],
+        client_live_set_digest: [0; 32],
+        q_plan_digest: None,
+        plan_digest: [0; 32],
+    };
+    plan.plan_digest = plan
+        .compute_digest(account_id, 0, device.verifying_key().to_bytes())
+        .unwrap();
+    // Stage the preimage FIRST (WAL ordering) — this is the endpoint whose
+    // digest-contract bug once made every real sweep 400 silently.
+    let preimage = plan.to_body().unwrap();
+    let (code, resp) = send(
+        "PUT",
+        &format!("/account/{account_hex}/gc-plan-preimage/{}", hex(&plan.plan_digest)),
+        &preimage,
+    );
+    assert_eq!(code, 200, "preimage: {}", String::from_utf8_lossy(&resp));
+    let gc_record = sign_record(
+        ctx.control_head,
+        1,
+        &device,
+        RecordBody::GcPlan {
+            plan_digest: plan.plan_digest,
+            sweep_epoch,
+            ts: snapshot["serverNowMs"].as_u64().unwrap(),
+        },
+    );
+    let body = client_ops::control_append(&device, &ctx, record_to_bytes(&gc_record), nonce());
+    let (code, resp) = post(&format!("/account/{account_hex}/op"), &body);
+    assert_eq!(code, 200, "GC record: {}", String::from_utf8_lossy(&resp));
+    ctx.control_head = record_hash(&gc_record);
+    let body = client_ops::gc_plan(&device, &ctx, &plan, nonce()).unwrap();
+    let (code, resp) = post(&format!("/account/{account_hex}/op"), &body);
+    assert_eq!(code, 200, "Q plan: {}", String::from_utf8_lossy(&resp));
+    assert!(
+        String::from_utf8_lossy(&resp).contains("\"count\":1"),
+        "exactly chunk1 quarantined: {}",
+        String::from_utf8_lossy(&resp)
+    );
+    println!("GC Q-pass OK (non-empty candidate set quarantined)");
+
+    // Plan status readback (durable receipt).
+    let (code, resp) = curl(&[
+        "-H",
+        &auth,
+        &format!("{base}/account/{account_hex}/gc-plan-status/{}", hex(&plan.plan_digest)),
+    ]);
+    assert_eq!(code, 200);
+    assert!(
+        String::from_utf8_lossy(&resp).contains("\"applied\""),
+        "receipt: {}",
+        String::from_utf8_lossy(&resp)
+    );
+    println!("GC plan receipt OK");
+
+    // Sabotage probe: a plan naming the head-closure member must be
+    // REFUSED by the server (the structural guarantee, not client honesty).
+    let lease_id2 = [0x56; 16];
+    let body = client_ops::lease_acquire(&device, &ctx, lease_id2, nonce());
+    let (code, resp) = post(&format!("/account/{account_hex}/op"), &body);
+    assert_eq!(code, 200, "lease2: {}", String::from_utf8_lossy(&resp));
+    let lease2_json: serde_json::Value = serde_json::from_slice(&resp).unwrap();
+    let (code, resp) = curl(&[
+        "-H",
+        &auth,
+        &format!("{base}/account/{account_hex}/gc-snapshot?lease={}", hex(&lease_id2)),
+    ]);
+    assert_eq!(code, 200);
+    let snapshot2: serde_json::Value = serde_json::from_slice(&resp).unwrap();
+    let mut evil = engram_core::cloud::gateway::GcPlan {
+        snapshot_digest: {
+            let mut out = [0u8; 32];
+            let digest = snapshot2["snapshotDigest"].as_str().unwrap();
+            for (index, byte) in out.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&digest[index * 2..index * 2 + 2], 16).unwrap();
+            }
+            out
+        },
+        phase: 1,
+        lease_id: lease_id2,
+        sweep_epoch: lease2_json["sweepEpoch"].as_u64().unwrap(),
+        inventory_cutoff: lease2_json["inventoryCutoff"].as_u64().unwrap(),
+        chain_seq: 2,
+        chain_parent: ctx.control_head,
+        gc_protection_generation: snapshot2["gcProtectionGeneration"].as_u64().unwrap(),
+        expected_pin_generation: snapshot2["pinGeneration"].as_u64().unwrap(),
+        expected_heads,
+        candidates: vec![engram_core::cloud::gateway::GcCandidate {
+            object_id: object_id2,
+            object_type: ObjectType::Chunk as u8,
+            upload_seq: row2["uploadSeq"].as_u64().unwrap(),
+            quarantined_at_ms: None,
+            q_plan_digest: None,
+        }],
+        client_live_set_digest: [0; 32],
+        q_plan_digest: None,
+        plan_digest: [0; 32],
+    };
+    evil.plan_digest = evil
+        .compute_digest(account_id, 0, device.verifying_key().to_bytes())
+        .unwrap();
+    let evil_record = sign_record(
+        ctx.control_head,
+        2,
+        &device,
+        RecordBody::GcPlan {
+            plan_digest: evil.plan_digest,
+            sweep_epoch: evil.sweep_epoch,
+            ts: snapshot2["serverNowMs"].as_u64().unwrap(),
+        },
+    );
+    let body = client_ops::control_append(&device, &ctx, record_to_bytes(&evil_record), nonce());
+    let (code, _) = post(&format!("/account/{account_hex}/op"), &body);
+    assert_eq!(code, 200);
+    ctx.control_head = record_hash(&evil_record);
+    let body = client_ops::gc_plan(&device, &ctx, &evil, nonce()).unwrap();
+    let (code, resp) = post(&format!("/account/{account_hex}/op"), &body);
+    assert_eq!(
+        code,
+        409,
+        "closure member must be refused: {}",
+        String::from_utf8_lossy(&resp)
+    );
+    assert!(
+        String::from_utf8_lossy(&resp).contains("protected"),
+        "refusal names protection: {}",
+        String::from_utf8_lossy(&resp)
+    );
+    println!("GC sabotage probe OK (head-closure member refused)");
+
+    // Rescue chunk1 back to Live (exercises unquarantine live).
+    let body = client_ops::gc_unquarantine(&device, &ctx, &[object_id], nonce());
+    let (code, resp) = post(&format!("/account/{account_hex}/op"), &body);
+    assert_eq!(code, 200, "rescue: {}", String::from_utf8_lossy(&resp));
+    println!("GC rescue OK");
+
     // ---- 7. §13 purge: request → fence → execute → verify gone ------------
     let body = client_ops::account_purge_request(&device, &ctx, nonce());
     let (code, resp) = post(&format!("/account/{account_hex}/op"), &body);
