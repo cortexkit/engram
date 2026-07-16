@@ -23,6 +23,9 @@ use worker::*;
 /// Wire cap for a staged GC-plan preimage: 512 candidates plus heads and
 /// framing fit comfortably; anything larger is not a well-formed plan.
 const MAX_GC_PLAN_PREIMAGE_BYTES: u64 = 256 * 1024;
+const GC_PLAN_PREIMAGE_CAP: usize = 64;
+const GC_PLAN_PREIMAGE_SWEEP_AGE_MS: u64 = 90 * 24 * 60 * 60 * 1000;
+const GENERATION_MARKER_SUFFIX: &str = "generation";
 
 enum CacheState {
     Cold,
@@ -429,6 +432,53 @@ impl EngramAccountDo {
         sql_state::persist(&self.state, gateway).await
     }
 
+    async fn read_generation_marker(&self, account: &str) -> Result<Option<(u32, String)>> {
+        let key = format!("{account}/{GENERATION_MARKER_SUFFIX}");
+        let bucket = self.env.bucket("ENGRAM_OBJECTS")?;
+        let Some(object) = bucket.get(&key).execute().await? else {
+            return Ok(None);
+        };
+        let etag = object.etag().to_string();
+        let bytes = object
+            .body()
+            .ok_or_else(|| Error::RustError("generation marker has no body".into()))?
+            .bytes()
+            .await?;
+        let bytes: [u8; 4] = bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::RustError("generation marker is malformed".into()))?;
+        let generation = u32::from_be_bytes(bytes);
+        Ok(Some((generation, etag)))
+    }
+
+    async fn write_generation_marker(
+        &self,
+        account: &str,
+        generation: u32,
+        expected_etag: Option<&str>,
+    ) -> Result<bool> {
+        let key = format!("{account}/{GENERATION_MARKER_SUFFIX}");
+        let conditional = match expected_etag {
+            Some(etag) => Conditional {
+                etag_matches: Some(etag.to_string()),
+                ..Default::default()
+            },
+            None => Conditional {
+                etag_does_not_match: Some("*".to_string()),
+                ..Default::default()
+            },
+        };
+        Ok(self
+            .env
+            .bucket("ENGRAM_OBJECTS")?
+            .put(&key, generation.to_be_bytes().to_vec())
+            .only_if(conditional)
+            .execute()
+            .await?
+            .is_some())
+    }
+
     async fn handle_op(
         &self,
         account: &str,
@@ -451,102 +501,142 @@ impl EngramAccountDo {
             self.persist_plan_preimage(account, digest, plan_body)
                 .await?;
         }
-        let mut gateway = match self.checkout_gateway(bootstrap).await {
-            Ok(gateway) => gateway,
-            Err(_) => return Response::error("gateway load failed", 500),
-        };
-        let now = Date::now().as_millis().max(gateway.snapshot().last_do_ms);
-        match gateway.process(body, now) {
-            Ok(ok) => {
-                if matches!(ok, GatewayOk::Reseeded { .. }) {
-                    *self.reconstruction_account.borrow_mut() = Some(account.to_string());
-                    self.begin_reconstructing();
-                    // Persist the generation fence and reconstruction
-                    // freeze before the first R2 await. A crash or a
-                    // concurrent request can therefore never observe an
-                    // unfenced, partially rebuilt account.
+        let is_reseed = do_reseed_body(body)?;
+        let mut reseed_attempt = 0;
+        loop {
+            // The marker read is deliberately before checkout. The only
+            // await after checkout for a reseed is the CAS write below;
+            // persistence then stays inside the storage transaction.
+            let marker = if is_reseed {
+                self.read_generation_marker(account).await?
+            } else {
+                None
+            };
+            let mut gateway = match self
+                .checkout_gateway(bootstrap.clone())
+                .await
+            {
+                Ok(gateway) if is_reseed => gateway.with_generation_floor(
+                    marker.as_ref().map_or(0, |(generation, _)| *generation),
+                ),
+                Ok(gateway) => gateway,
+                Err(_) => return Response::error("gateway load failed", 500),
+            };
+            let now = Date::now().as_millis().max(gateway.snapshot().last_do_ms);
+            match gateway.process(body, now) {
+                Ok(ok) => {
+                    if let GatewayOk::Reseeded {
+                        account_generation,
+                        ..
+                    } = &ok
+                    {
+                        let marker_written = self
+                            .write_generation_marker(
+                                account,
+                                *account_generation,
+                                marker.as_ref().map(|(_, etag)| etag.as_str()),
+                            )
+                            .await?;
+                        if !marker_written {
+                            self.drop_cache();
+                            if reseed_attempt == 0 {
+                                reseed_attempt = 1;
+                                continue;
+                            }
+                            return Response::error(
+                                "generation marker changed concurrently; retry reseed",
+                                409,
+                            );
+                        }
+                        *self.reconstruction_account.borrow_mut() = Some(account.to_string());
+                        self.begin_reconstructing();
+                        // Persist the generation fence and reconstruction
+                        // freeze before the first R2 await. A crash or a
+                        // concurrent request can therefore never observe an
+                        // unfenced, partially rebuilt account.
+                        if let Err(error) = self.persist_state(&mut gateway).await {
+                            self.drop_cache();
+                            return Err(error);
+                        }
+                        self.state.storage().set_alarm(1000i64).await?;
+                        if let Err(error) = self.reconstruct_r2_inventory(account, &mut gateway).await {
+                            self.drop_cache();
+                            return Err(error);
+                        }
+                    }
                     if let Err(error) = self.persist_state(&mut gateway).await {
                         self.drop_cache();
                         return Err(error);
                     }
-                    self.state.storage().set_alarm(1000i64).await?;
-                    if let Err(error) = self.reconstruct_r2_inventory(account, &mut gateway).await {
-                        self.drop_cache();
-                        return Err(error);
+                    if matches!(ok, GatewayOk::Reseeded { .. }) {
+                        self.reconstruction_account.borrow_mut().take();
+                        self.state.storage().delete_alarm().await?;
                     }
+                    let payload = match ok {
+                        GatewayOk::GenesisCreated { head } => {
+                            serde_json::json!({"ok":"genesis_created","head":hex(&head)})
+                        }
+                        GatewayOk::ControlAppended { head, seq } => {
+                            serde_json::json!({"ok":"control_appended","head":hex(&head),"seq":seq})
+                        }
+                        GatewayOk::HeadCasOk => serde_json::json!({"ok":"head_cas"}),
+                        GatewayOk::Reserved => serde_json::json!({"ok":"reserved"}),
+                        GatewayOk::ReservationState(state) => {
+                            serde_json::json!({"ok":"reservation_state","state":state})
+                        }
+                        GatewayOk::PinSet {
+                            pin_id,
+                            pin_generation,
+                        } => {
+                            serde_json::json!({"ok":"pin_set","pinId":hex(&pin_id),"pinGeneration":pin_generation})
+                        }
+                        GatewayOk::PinReleased { pin_generation } => {
+                            serde_json::json!({"ok":"pin_released","pinGeneration":pin_generation})
+                        }
+                        GatewayOk::LeaseAcquired {
+                            sweep_epoch,
+                            inventory_cutoff,
+                        } => {
+                            serde_json::json!({"ok":"lease_acquired","sweepEpoch":sweep_epoch,"inventoryCutoff":inventory_cutoff})
+                        }
+                        GatewayOk::LeaseRenewed => serde_json::json!({"ok":"lease_renewed"}),
+                        GatewayOk::LeaseReleased => serde_json::json!({"ok":"lease_released"}),
+                        GatewayOk::Quarantined { count, plan_digest } => {
+                            serde_json::json!({"ok":"quarantined","count":count,"planDigest":hex(&plan_digest),"peerAlert":true})
+                        }
+                        GatewayOk::DeletePending { count, plan_digest } => {
+                            serde_json::json!({"ok":"delete_pending","count":count,"planDigest":hex(&plan_digest),"retry":"POST /account/<account-id>/gc-delete"})
+                        }
+                        GatewayOk::GcPlanAlreadyApplied { phase, affected_count } => {
+                            serde_json::json!({"ok":"gc_plan_already_applied","phase":phase,"count":affected_count})
+                        }
+                        GatewayOk::Unquarantined { count } => {
+                            serde_json::json!({"ok":"unquarantined","count":count})
+                        }
+                        GatewayOk::IntentRegistered { intent_seq } => {
+                            serde_json::json!({"ok":"intent_registered","intentSeq":intent_seq})
+                        }
+                        GatewayOk::Reseeded {
+                            account_generation,
+                            heads,
+                        } => {
+                            serde_json::json!({"ok":"reseeded","accountGeneration":account_generation,"heads":heads,"inventoryRebuilt":true})
+                        }
+                        GatewayOk::ReseedConfirmed { writes_open } => {
+                            serde_json::json!({"ok":"reseed_confirmed","writesOpen":writes_open})
+                        }
+                        GatewayOk::PurgeAccepted => {
+                            serde_json::json!({"ok":"purge_accepted","status":"run DELETE /account/<account-id>/purge to execute; state is queryable until deletion completes"})
+                        }
+                    };
+                    self.ready_gateway(gateway);
+                    return Response::from_json(&payload);
                 }
-                if let Err(error) = self.persist_state(&mut gateway).await {
+                Err(error) => {
                     self.drop_cache();
-                    return Err(error);
+                    let (message, status) = gateway_error(&error);
+                    return Response::error(message, status);
                 }
-                if matches!(ok, GatewayOk::Reseeded { .. }) {
-                    self.reconstruction_account.borrow_mut().take();
-                    self.state.storage().delete_alarm().await?;
-                }
-                let payload = match ok {
-                    GatewayOk::GenesisCreated { head } => {
-                        serde_json::json!({"ok":"genesis_created","head":hex(&head)})
-                    }
-                    GatewayOk::ControlAppended { head, seq } => {
-                        serde_json::json!({"ok":"control_appended","head":hex(&head),"seq":seq})
-                    }
-                    GatewayOk::HeadCasOk => serde_json::json!({"ok":"head_cas"}),
-                    GatewayOk::Reserved => serde_json::json!({"ok":"reserved"}),
-                    GatewayOk::ReservationState(state) => {
-                        serde_json::json!({"ok":"reservation_state","state":state})
-                    }
-                    GatewayOk::PinSet {
-                        pin_id,
-                        pin_generation,
-                    } => {
-                        serde_json::json!({"ok":"pin_set","pinId":hex(&pin_id),"pinGeneration":pin_generation})
-                    }
-                    GatewayOk::PinReleased { pin_generation } => {
-                        serde_json::json!({"ok":"pin_released","pinGeneration":pin_generation})
-                    }
-                    GatewayOk::LeaseAcquired {
-                        sweep_epoch,
-                        inventory_cutoff,
-                    } => {
-                        serde_json::json!({"ok":"lease_acquired","sweepEpoch":sweep_epoch,"inventoryCutoff":inventory_cutoff})
-                    }
-                    GatewayOk::LeaseRenewed => serde_json::json!({"ok":"lease_renewed"}),
-                    GatewayOk::LeaseReleased => serde_json::json!({"ok":"lease_released"}),
-                    GatewayOk::Quarantined { count, plan_digest } => {
-                        serde_json::json!({"ok":"quarantined","count":count,"planDigest":hex(&plan_digest),"peerAlert":true})
-                    }
-                    GatewayOk::DeletePending { count, plan_digest } => {
-                        serde_json::json!({"ok":"delete_pending","count":count,"planDigest":hex(&plan_digest),"retry":"POST /account/<id>/gc-delete"})
-                    }
-                    GatewayOk::GcPlanAlreadyApplied { phase, affected_count } => {
-                        serde_json::json!({"ok":"gc_plan_already_applied","phase":phase,"count":affected_count})
-                    }
-                    GatewayOk::Unquarantined { count } => {
-                        serde_json::json!({"ok":"unquarantined","count":count})
-                    }
-                    GatewayOk::IntentRegistered { intent_seq } => {
-                        serde_json::json!({"ok":"intent_registered","intentSeq":intent_seq})
-                    }
-                    GatewayOk::Reseeded {
-                        account_generation,
-                        heads,
-                    } => {
-                        serde_json::json!({"ok":"reseeded","accountGeneration":account_generation,"heads":heads,"inventoryRebuilt":true})
-                    }
-                    GatewayOk::ReseedConfirmed { writes_open } => {
-                        serde_json::json!({"ok":"reseed_confirmed","writesOpen":writes_open})
-                    }
-                    GatewayOk::PurgeAccepted => {
-                        serde_json::json!({"ok":"purge_accepted","status":"run DELETE /account/<id>/purge to execute; state is queryable until deletion completes"})
-                    }
-                };
-                self.ready_gateway(gateway);
-                Response::from_json(&payload)
-            }
-            Err(error) => {
-                self.drop_cache();
-                let (message, status) = gateway_error(&error);
-                Response::error(message, status)
             }
         }
     }
@@ -1046,6 +1136,8 @@ impl EngramAccountDo {
         }
         // Deletion completed: the flag is gone with the rest of the
         // state; a fresh GENESIS_CREATE can then re-create the account.
+        // The account prefix includes the generation marker as well as
+        // encrypted objects, GC plans, and retired-object markers.
         storage.delete_all().await?;
         Response::from_json(&serde_json::json!({
             "ok": "purged",
@@ -1219,6 +1311,19 @@ fn gateway_error(e: &GatewayError) -> (String, u16) {
         GatewayError::NotImplemented(_) => ("operation not yet available".into(), 501),
         GatewayError::CorruptState => ("account state failed verification".into(), 500),
     }
+}
+
+fn do_reseed_body(body: &[u8]) -> Result<bool> {
+    if body.len() < 4 {
+        return Ok(false);
+    }
+    let request_len = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
+    let request_wire = body
+        .get(4..4 + request_len)
+        .ok_or_else(|| Error::RustError("malformed signed request".into()))?;
+    let request = engram_core::signed_req::req_from_bytes(request_wire)
+        .ok_or_else(|| Error::RustError("malformed signed request".into()))?;
+    Ok(request.operation == engram_core::signed_req::Operation::DoReseed)
 }
 
 fn gc_plan_body(body: &[u8]) -> Result<Option<([u8; 32], &[u8])>> {

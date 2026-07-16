@@ -782,6 +782,9 @@ pub struct Gateway {
     /// Per-request bootstrap authorization (set by the Worker before
     /// process; default = no enforcement, no attestation).
     bootstrap: BootstrapAuthz,
+    /// A durable marker can impose a higher floor than the state recovered
+    /// from this DO. This is consumed only by DO_RESEED generation logic.
+    generation_floor: u32,
 }
 
 impl Gateway {
@@ -876,6 +879,7 @@ impl Gateway {
             state,
             roster,
             bootstrap: BootstrapAuthz::default(),
+            generation_floor: 0,
         })
     }
 
@@ -902,6 +906,14 @@ impl Gateway {
     /// process(). Only GENESIS_CREATE consults it.
     pub fn with_bootstrap(mut self, bootstrap: BootstrapAuthz) -> Self {
         self.bootstrap = bootstrap;
+        self
+    }
+
+    /// Set the minimum generation used by the next DO_RESEED. The Worker
+    /// obtains this floor from the account's external generation marker before
+    /// checking out the gateway, so a lost DO cannot reuse an old generation.
+    pub fn with_generation_floor(mut self, generation: u32) -> Self {
+        self.generation_floor = generation;
         self
     }
 
@@ -2856,6 +2868,7 @@ impl Gateway {
             .state
             .account_generation
             .max(req.account_generation)
+            .max(self.generation_floor)
             .checked_add(1)
             .ok_or(GatewayError::Precondition("account generation exhausted"))?;
         self.state.nonces.clear();
@@ -4122,6 +4135,22 @@ mod tests {
         );
         let body = wire_body(&req, &op2);
         assert_eq!(gw_new.process(&body, 100).unwrap(), GatewayOk::Reserved);
+
+        // A marker floor forces a fresh DO to skip every generation up to
+        // the externally recorded value, even when the request claims zero.
+        let gw_floored = Gateway::load(GatewayState::from_hydration(GatewayHydration {
+            quota_bytes: 1 << 30,
+            ..Default::default()
+        }))
+        .unwrap();
+        let body = signed(&d, Operation::DoReseed, [0; 32], &op, control_head, 85);
+        assert_eq!(
+            gw_floored.with_generation_floor(7).process(&body, 100).unwrap(),
+            GatewayOk::Reseeded {
+                account_generation: 8,
+                heads: 1
+            }
+        );
 
         // Tampered reseed bodies fail closed.
         let mut evil = op.clone();
