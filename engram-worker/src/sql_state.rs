@@ -2191,6 +2191,46 @@ mod tests {
     }
 
     #[test]
+    fn finalized_reservation_children_are_deleted_during_delta_hydration() {
+        let key = ([4; 16], 1);
+        let mut source = GatewayHydration::default();
+        source.reservations.insert(
+            key,
+            ReservationRow {
+                pub_id: key.0,
+                attempt: key.1,
+                intent_digest: [5; 32],
+                bytes: 1,
+                pins: Vec::new(),
+                upload_ids: Vec::new(),
+                state: 1,
+                expires_do_ms: 10,
+            },
+        );
+        source.head_closures.insert([3; 16], BTreeSet::from([[7; 16]]));
+        let mut hydrated = GatewayHydration::default();
+        hydrated.reservations.insert(
+            key,
+            ReservationRow {
+                pins: vec![[1; 16]],
+                upload_ids: vec![[2; 16]],
+                ..source.reservations[&key].clone()
+            },
+        );
+        let mut dirty = DirtySet::default();
+        dirty.reservation_parents.insert(key);
+        dirty.reservation_children.insert(key);
+        dirty.heads.insert([3; 16]);
+        let plan = super::generate_delta_plan(&source, &dirty);
+        let mut sim = SqlSim::new(hydrated);
+        sim.apply(&plan, &source);
+        let result = sim.hydrate();
+        assert!(result.reservations[&key].pins.is_empty());
+        assert!(result.reservations[&key].upload_ids.is_empty());
+        assert_eq!(result.head_closures, source.head_closures);
+    }
+
+    #[test]
     fn delta_plan_covers_every_journal_projection() {
         let mut view = engram_core::cloud::gateway::GatewayHydration::default();
         view.chain.push(vec![1]);

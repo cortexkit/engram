@@ -3213,12 +3213,17 @@ impl Gateway {
         let reservation = self.state.reservations.get_mut(&(pub_id, attempt)).unwrap();
         reservation.state = 1;
         let pins = reservation.pins.clone();
+        // The head closure now owns every id needed for GC protection. Keep
+        // the finalized parent for audit, but drop its large child lists;
+        // the child dirty mark makes the same transaction delete their rows.
+        reservation.pins.clear();
+        reservation.upload_ids.clear();
         for pin in &pins {
             self.state.objects.get_mut(pin).unwrap().pin_count -= 1;
         }
         self.state.pin_generation = next_pin_generation;
         self.state.gc_protection_generation = next_gc_generation;
-        self.mark_reservation((pub_id, attempt), false);
+        self.mark_reservation((pub_id, attempt), true);
         for id in &pins {
             self.mark_object(*id);
         }
@@ -3496,6 +3501,13 @@ mod tests {
             1,
             "finalized"
         );
+        assert!(gw.state.reservations[&([0x30; 16], 0)].pins.is_empty());
+        assert!(gw.state.reservations[&([0x30; 16], 0)].upload_ids.is_empty());
+        assert!(gw
+            .state
+            .dirty
+            .reservation_children
+            .contains(&([0x30; 16], 0)));
 
         // Same CAS again (absent-expected) fails twice over: the cell
         // moved AND the reservation is no longer admissible.
