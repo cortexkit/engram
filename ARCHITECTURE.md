@@ -53,27 +53,27 @@
 **Publish (Upload & Commit):**
 
 1. Initiate the publication request using the cloud HTTP client — `engram-module/src/cloud.rs`
-2. Create and sign reservation requests using device credentials — `engram-core/src/client_ops.rs`
-3. Forward the signed reservation to the Account DO for authorization and capacity checks — `engram-worker/src/account_do.rs`
-4. Execute DO storage transaction to reserve space and update client/attempt reservations — `engram-core/src/cloud/gateway.rs`
-5. Upload actual ciphertext object blocks to cloud object storage (R2) — `engram-worker/src/objects.rs`
-6. Finalize the publication using a signed `MANIFEST_HEAD_CAS` commit request to advance the device head cell — `engram-core/src/cloud/gateway.rs`
-7. Mark the generation as published in the local store — `engram-store/src/lib.rs`
+2. Request space reservation on the Account DO using device credentials — `engram-core/src/client_ops.rs` & `engram-worker/src/account_do.rs`
+3. Upload actual ciphertext blocks to R2, utilizing the two-step claim-finalize PUT handshake (`/put-claim` and `/put-finalize`) via the Worker edge to verify upload bindings — `engram-worker/src/objects.rs`
+4. Write a signed `PUB_INTENT` journal record (type `KIND_INTENT`) to the cloud journal before committing the manifest head — `engram-module/src/cloud.rs`
+5. Execute the `MANIFEST_HEAD_CAS` request to atomically advance the device's head cell and finalize the reservation — `engram-core/src/cloud/gateway.rs`
+6. Perform readback verification to reconcile the head state (Land vs Retry vs Equivocation) — `engram-module/src/cloud.rs`
+7. Write the `KIND_LANDED` journal record if the publish succeeded, and mark the generation as published in the local SQLite store — `engram-store/src/lib.rs`
 
 **Restore:**
 
 1. Verify manifest paths are relative and clean of traversal characters — `engram-core/src/restore.rs`
-2. Transition the restore job through state machine (Prepared -> Installed -> ValidatedOffline -> Committed) inside SQLite database — `engram-store/src/lib.rs`
+2. Transition the restore job through the state machine (Prepared -> Installing -> Installed -> ValidatedOffline -> Committed) inside the SQLite database — `engram-store/src/lib.rs`
 3. Fetch missing objects from local staging directory or cloud — `engram-module/src/main.rs` (via `StagingSource`)
 4. Verify chunk BLAKE3 digests and decrypt data into the temporary target directory — `engram-core/src/restore.rs`
-5. Perform final swap installation and run user offline verification before committing — `engram-core/src/restore.rs`
+5. Log the `Installing` state to the restore journal before mutational renames, perform final swap installation, and run user offline verification before committing — `engram-core/src/restore.rs`
 
 **Account Genesis & Enrollment:**
 
 1. Generate BMK, device key, recovery key/code, and recovery wrapper locally — `engram-core/src/account.rs`
 2. Seal the recovery wrapper using the recovery key — `engram-core/src/wrapper.rs`
 3. Construct `GENESIS_CREATE` signed request and send it along with the wrapper — `engram-core/src/client_ops.rs` & `engram-module/src/cloud.rs`
-4. Account DO verifies the request and stores the genesis control record to establish the identity roster — `engram-worker/src/account_do.rs` & `engram-core/src/cloud/gateway.rs`
+4. Verify the engram-enable attestation from the `x-engram-enable-attestation` request header at the Worker edge, forward the verified bootstrap authority details to the Account DO, and store the genesis control record to establish the identity roster — `engram-worker/src/account_do.rs`, `engram-worker/src/auth.rs`, and `engram-core/src/cloud/gateway.rs`
 5. Keystore file is written locally with 0600 permissions to persist enrollment — `engram-module/src/keystore.rs`
 
 ## Key Abstractions
@@ -91,7 +91,7 @@
 **Gateway / Durable Object State:**
 - Purpose: Serves as the cloud-side linearization point enforcing signed mutations, CAS headers, quota verification, and idempotency.
 - Location: `engram-core/src/cloud/gateway.rs`, `engram-core/src/cloud/account.rs`, `engram-worker/src/account_do.rs`
-- Pattern: In-memory state machine wrapped with transactional Cloudflare DO persistence.
+- Pattern: In-memory state machine wrapped with transactional Cloudflare DO persistence. All GC metadata (leases, sweep plans, quarantines, and delete queues) are serialized atomically under a single transactional `gc_state` key. Enforces the post-reseed freeze (§12.4 REOPEN RULE) where writes are frozen until other unrevoked devices confirm their head cell via `RESEED_CONFIRM` or are overridden by the recovery authority via `RESEED_OVERRIDE`.
 
 **Restore Engine:**
 - Purpose: Orchestrates filesystem restoration, swap renames, undo-parks, and crash-resilient rollback journaling.
@@ -122,7 +122,7 @@
 
 ## Error Handling
 
-**Strategy:** Fail closed. If a catalog is invalid, a schema version is unsupported, or an integrity check fails, the module fails loudly and skips processing (never fallback to defaults). All payloads retrieved from storage (local SQLite or cloud R2) are integrity-checked via BLAKE3 hashes or verified against signature scopes before decryption or installation. Restore operations write state to SQLite journals BEFORE performing mutating filesystem operations. If a crash occurs, recovery walks the journal and rolls back intermediate installations. Local SQLite transactions are lease-fenced (`with_conn_fenced`) to prevent parallel writers or split-brain scenarios.
+**Strategy:** Fail closed. If a catalog is invalid, a schema version is unsupported, or an integrity check fails, the module fails loudly and skips processing (never fallback to defaults). All payloads retrieved from storage (local SQLite or cloud R2) are integrity-checked via BLAKE3 hashes or verified against signature scopes before decryption or installation. Restore operations write the `Installing` state to SQLite/restore journals BEFORE performing mutating filesystem operations. If a crash occurs, recovery walks the journal, checks if the undo root exists (to avoid destroying pristine original files when no rename swap has run yet), and rolls back intermediate installations. Local SQLite transactions are lease-fenced (`with_conn_fenced`) to prevent parallel writers or split-brain scenarios.
 
 ## Cross-Cutting Concerns
 

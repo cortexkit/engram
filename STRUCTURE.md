@@ -47,10 +47,14 @@
 - `engram-core/src/control.rs`: Control record serialization and Roster State Machine governance.
 - `engram-core/src/restore.rs`: State-based file restore transaction coordinator.
 - `engram-core/src/scheduler.rs`: Cadence and network-metering logic.
+- `engram-core/src/jwt.rs`: JWKS validation, JWT token verification, and engram-enable attestation decoding.
 
 **Tests:**
 - `engram-core/tests/golden_vectors.rs`: Vector assertions matching frozen schema states.
 - `engram-core/tests/local_loop_e2e.rs`: Simulation loops of client, scheduler, store, and cloud states.
+- `engram-core/tests/ckcred_contract.rs`: CortexKit credentials contract validation.
+- `engram-core/tests/suite4_gc.rs`: Integration tests for transactional garbage collection.
+- `engram-core/tests/suite4_reseed_ancestry.rs`: Integration tests for post-reseed freeze, recovery, and ancestry tracking.
 - `engram-module/tests/skeleton_e2e.rs`: Handshake loop integration verification.
 
 ## Naming Conventions
