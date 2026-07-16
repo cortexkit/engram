@@ -1245,8 +1245,8 @@ fn persist_delta_rows(
 mod tests {
     use super::*;
     use engram_core::cloud::gateway::{
-        AppliedPlan, DeleteQueueEntry, DirtySet, ObjectRow, ObjectState, ReservationRow,
-        RestorePinRow,
+        AppliedPlan, DeleteQueueEntry, DirtySet, GatewayOk, ObjectRow, ObjectState, PutClaimOk,
+        ReservationRow, RestorePinRow,
     };
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -1449,6 +1449,369 @@ mod tests {
         assert_eq!(sim.hydrate(), gateway.snapshot());
         gateway.complete_reseed_inventory(7).unwrap();
         roundtrip(&mut gateway, &mut sim);
+    }
+
+    #[test]
+    fn real_process_command_prefix_roundtrip() {
+        use ed25519_dalek::SigningKey;
+        use engram_core::client_ops::{
+            control_append, gc_plan, genesis_create, journal_intent_append, lease_acquire,
+            manifest_head_cas, object_reserve, restore_pin_release, restore_pin_set, OpContext,
+            WireRef,
+        };
+        use engram_core::cloud::gateway::{GcCandidate, GcPlan, GC_GRACE_MS};
+        use engram_core::control::{record_to_bytes, sign_record, RecordBody};
+        use engram_core::envelope::ObjectType;
+
+        let device = SigningKey::from_bytes(&[1; 32]);
+        let recovery = SigningKey::from_bytes(&[9; 32]);
+        let genesis = sign_record(
+            [0; 32],
+            0,
+            &device,
+            RecordBody::Genesis {
+                account_id: [0xAA; 16],
+                keyset_id: [0xBB; 16],
+                device_pseudonym: [1; 16],
+                recovery_authority_pubkey: recovery.verifying_key().to_bytes(),
+                bmk_commitment: [0; 32],
+                wrapper_locator: [0xCC; 32],
+                ts: 1,
+            },
+        );
+        let mut initial = GatewayHydration {
+            quota_bytes: 1 << 30,
+            used_bytes: 256,
+            upload_seq_hi: 1,
+            ..Default::default()
+        };
+        initial.objects.insert(
+            [0x32; 16],
+            ObjectRow {
+                bytes: 256,
+                pin_count: 0,
+                object_type: ObjectType::Chunk as u8,
+                upload_seq: 1,
+                wire_b3: [6; 32],
+                state: ObjectState::Live,
+            },
+        );
+        let mut gateway = Gateway::load(GatewayState::from_hydration(initial)).unwrap();
+        let mut sim = SqlSim::new(gateway.snapshot());
+        let mut context = OpContext {
+            account_id: [0xAA; 16],
+            control_head: [0; 32],
+            account_generation: 0,
+            expiry_do_ms: 1 << 60,
+        };
+        let mut nonce = 0u8;
+        let mut next_nonce = || {
+            nonce = nonce.wrapping_add(1);
+            [nonce; 24]
+        };
+
+        let body = genesis_create(&device, &context, record_to_bytes(&genesis), next_nonce());
+        let GatewayOk::GenesisCreated { head } = gateway.process(&body, 100).unwrap() else {
+            panic!("genesis")
+        };
+        context.control_head = head;
+        roundtrip(&mut gateway, &mut sim);
+
+        let device2 = SigningKey::from_bytes(&[2; 32]);
+        let add = sign_record(
+            head,
+            1,
+            &device,
+            RecordBody::RosterAdd {
+                new_pubkey: device2.verifying_key().to_bytes(),
+                device_pseudonym: [2; 16],
+                ts: 2,
+            },
+        );
+        let body = control_append(&device, &context, record_to_bytes(&add), next_nonce());
+        let GatewayOk::ControlAppended { head, .. } = gateway.process(&body, 100).unwrap() else {
+            panic!("roster add")
+        };
+        context.control_head = head;
+        roundtrip(&mut gateway, &mut sim);
+
+        let body = object_reserve(
+            &device,
+            &context,
+            [0x10; 16],
+            0,
+            [0x77; 32],
+            4096,
+            &[],
+            &[[0x20; 16]],
+            next_nonce(),
+        );
+        assert_eq!(gateway.process(&body, 100).unwrap(), GatewayOk::Reserved);
+        roundtrip(&mut gateway, &mut sim);
+        let binding = UploadBinding {
+            pub_id: Some([0x10; 16]),
+            attempt: 0,
+            object_type: ObjectType::Manifest as u8,
+            bytes: 4096,
+            wire_b3: [3; 32],
+        };
+        assert_eq!(
+            gateway
+                .put_claim(0, [0x20; 16], binding.clone(), 100)
+                .unwrap(),
+            PutClaimOk::Claimed
+        );
+        roundtrip(&mut gateway, &mut sim);
+        gateway.put_finalize(0, [0x20; 16], &binding).unwrap();
+        roundtrip(&mut gateway, &mut sim);
+
+        let body = manifest_head_cas(
+            &device,
+            &context,
+            [1; 16],
+            [0x10; 16],
+            0,
+            None,
+            &WireRef {
+                object_id: [0x20; 16],
+                commit_hash: [0x21; 32],
+                key_epoch: 0,
+                encoding_id: 1,
+            },
+            next_nonce(),
+        );
+        assert_eq!(gateway.process(&body, 100).unwrap(), GatewayOk::HeadCasOk);
+        roundtrip(&mut gateway, &mut sim);
+        assert_eq!(
+            sim.hydrate().head_closures.get(&[1; 16]).unwrap(),
+            &BTreeSet::from([[0x20; 16]])
+        );
+
+        let body = object_reserve(
+            &device,
+            &context,
+            [0x11; 16],
+            0,
+            [0x78; 32],
+            128,
+            &[],
+            &[[0x30; 16]],
+            next_nonce(),
+        );
+        assert_eq!(gateway.process(&body, 100).unwrap(), GatewayOk::Reserved);
+        roundtrip(&mut gateway, &mut sim);
+        let journal_binding = UploadBinding {
+            pub_id: None,
+            attempt: 0,
+            object_type: ObjectType::JournalIntent as u8,
+            bytes: 128,
+            wire_b3: [4; 32],
+        };
+        assert_eq!(
+            gateway
+                .put_claim(0, [0x30; 16], journal_binding.clone(), 100)
+                .unwrap(),
+            PutClaimOk::Claimed
+        );
+        roundtrip(&mut gateway, &mut sim);
+        gateway
+            .put_finalize(0, [0x30; 16], &journal_binding)
+            .unwrap();
+        roundtrip(&mut gateway, &mut sim);
+        let body =
+            journal_intent_append(&device, &context, [1; 16], 0, [0x30; 16], 1, next_nonce());
+        assert!(matches!(
+            gateway.process(&body, 100),
+            Ok(GatewayOk::IntentRegistered { .. })
+        ));
+        roundtrip(&mut gateway, &mut sim);
+        let body = restore_pin_set(
+            &device,
+            &context,
+            [0x44; 16],
+            3_600_000,
+            &[[0x20; 16]],
+            next_nonce(),
+        );
+        assert!(matches!(
+            gateway.process(&body, 100),
+            Ok(GatewayOk::PinSet { .. })
+        ));
+        roundtrip(&mut gateway, &mut sim);
+        let body = restore_pin_release(&device, &context, [0x44; 16], next_nonce());
+        assert!(matches!(
+            gateway.process(&body, 100),
+            Ok(GatewayOk::PinReleased { .. })
+        ));
+        roundtrip(&mut gateway, &mut sim);
+        let body = lease_acquire(&device, &context, [0x55; 16], next_nonce());
+        assert!(matches!(
+            gateway.process(&body, 100),
+            Ok(GatewayOk::LeaseAcquired { .. })
+        ));
+        roundtrip(&mut gateway, &mut sim);
+        let current = sim.hydrate();
+        let lease = current.sweep.lease.clone().unwrap();
+        let mut quarantine = GcPlan {
+            phase: 1,
+            lease_id: lease.lease_id,
+            sweep_epoch: lease.sweep_epoch,
+            inventory_cutoff: lease.inventory_cutoff,
+            chain_seq: 2,
+            chain_parent: context.control_head,
+            gc_protection_generation: current.gc_protection_generation,
+            expected_pin_generation: current.pin_generation,
+            expected_heads: current.heads.clone(),
+            candidates: vec![GcCandidate {
+                object_id: [0x32; 16],
+                object_type: ObjectType::Chunk as u8,
+                upload_seq: current.objects[&[0x32; 16]].upload_seq,
+                quarantined_at_ms: None,
+                q_plan_digest: None,
+            }],
+            client_live_set_digest: [0; 32],
+            q_plan_digest: None,
+            plan_digest: [0; 32],
+        };
+        quarantine.plan_digest = quarantine
+            .compute_digest(
+                context.account_id,
+                context.account_generation,
+                device.verifying_key().to_bytes(),
+            )
+            .unwrap();
+        let gc_record = sign_record(
+            quarantine.chain_parent,
+            2,
+            &device,
+            RecordBody::GcPlan {
+                plan_digest: quarantine.plan_digest,
+                sweep_epoch: quarantine.sweep_epoch,
+                ts: 3,
+            },
+        );
+        let body = control_append(&device, &context, record_to_bytes(&gc_record), next_nonce());
+        let GatewayOk::ControlAppended { head, .. } = gateway.process(&body, 100).unwrap() else {
+            panic!("gc record")
+        };
+        context.control_head = head;
+        roundtrip(&mut gateway, &mut sim);
+        let body = gc_plan(&device, &context, &quarantine, next_nonce()).unwrap();
+        let quarantine_result = gateway.process(&body, 100);
+        assert!(
+            matches!(quarantine_result, Ok(GatewayOk::Quarantined { .. })),
+            "{quarantine_result:?}"
+        );
+        roundtrip(&mut gateway, &mut sim);
+        let body = object_reserve(
+            &device,
+            &context,
+            [0x13; 16],
+            0,
+            [0x80; 32],
+            1,
+            &[],
+            &[[0x40; 16]],
+            next_nonce(),
+        );
+        assert_eq!(gateway.process(&body, 100).unwrap(), GatewayOk::Reserved);
+        roundtrip(&mut gateway, &mut sim);
+        let future = 100 + GC_GRACE_MS + 100;
+        let body = lease_acquire(&device, &context, [0x56; 16], next_nonce());
+        assert!(matches!(
+            gateway.process(&body, future),
+            Ok(GatewayOk::LeaseAcquired { .. })
+        ));
+        roundtrip(&mut gateway, &mut sim);
+        let current = sim.hydrate();
+        let lease = current.sweep.lease.clone().unwrap();
+        let q_row = current.objects[&[0x32; 16]].state.clone();
+        let (quarantined_at_ms, q_plan_digest) = match q_row {
+            ObjectState::Quarantined {
+                quarantined_at_ms,
+                plan_digest,
+            } => (quarantined_at_ms, plan_digest),
+            _ => panic!("Q state"),
+        };
+        let mut deletion = GcPlan {
+            phase: 2,
+            lease_id: lease.lease_id,
+            sweep_epoch: lease.sweep_epoch,
+            inventory_cutoff: lease.inventory_cutoff,
+            chain_seq: 3,
+            chain_parent: context.control_head,
+            gc_protection_generation: current.gc_protection_generation,
+            expected_pin_generation: current.pin_generation,
+            expected_heads: current.heads.clone(),
+            candidates: vec![GcCandidate {
+                object_id: [0x32; 16],
+                object_type: ObjectType::Chunk as u8,
+                upload_seq: current.objects[&[0x32; 16]].upload_seq,
+                quarantined_at_ms: Some(quarantined_at_ms),
+                q_plan_digest: Some(q_plan_digest),
+            }],
+            client_live_set_digest: [0; 32],
+            q_plan_digest: Some(q_plan_digest),
+            plan_digest: [0; 32],
+        };
+        deletion.plan_digest = deletion
+            .compute_digest(
+                context.account_id,
+                context.account_generation,
+                device.verifying_key().to_bytes(),
+            )
+            .unwrap();
+        let gc_record = sign_record(
+            deletion.chain_parent,
+            3,
+            &device,
+            RecordBody::GcPlan {
+                plan_digest: deletion.plan_digest,
+                sweep_epoch: deletion.sweep_epoch,
+                ts: future,
+            },
+        );
+        let body = control_append(&device, &context, record_to_bytes(&gc_record), next_nonce());
+        let GatewayOk::ControlAppended { head, .. } = gateway.process(&body, future).unwrap()
+        else {
+            panic!("D gc record")
+        };
+        context.control_head = head;
+        roundtrip(&mut gateway, &mut sim);
+        let body = gc_plan(&device, &context, &deletion, next_nonce()).unwrap();
+        assert!(matches!(
+            gateway.process(&body, future),
+            Ok(GatewayOk::DeletePending { .. })
+        ));
+        roundtrip(&mut gateway, &mut sim);
+        let entry = sim.hydrate().pending_r2_delete[&[0x32; 16]].clone();
+        gateway
+            .validate_delete_token(context.account_generation, [0x32; 16], &entry)
+            .unwrap();
+        gateway
+            .confirm_r2_delete(context.account_generation, [0x32; 16], &entry)
+            .unwrap();
+        roundtrip(&mut gateway, &mut sim);
+
+        let bad_context = OpContext {
+            account_generation: 99,
+            ..context
+        };
+        let bad = object_reserve(
+            &device,
+            &bad_context,
+            [0x99; 16],
+            0,
+            [0x88; 32],
+            4096,
+            &[],
+            &[[0x30; 16]],
+            next_nonce(),
+        );
+        assert!(gateway.process(&bad, 100).is_err());
+        let committed = sim.hydrate();
+        gateway = Gateway::load(GatewayState::from_hydration(committed.clone())).unwrap();
+        assert_eq!(gateway.snapshot(), committed);
     }
 
     #[test]
