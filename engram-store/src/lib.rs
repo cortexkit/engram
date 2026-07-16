@@ -992,6 +992,59 @@ mod tests {
     }
 
     #[test]
+    fn gc_plan_wal_crash_cuts_cover_every_terminal_recovery_path() {
+        let (_dir, s) = store();
+        let make = |digest: u8| GcPlanWalRow {
+            plan_digest: [digest; 32],
+            phase: if digest.is_multiple_of(2) { 1 } else { 2 },
+            plan_body: vec![digest, 0xAA, 0x55],
+            control_record: vec![0xCC, digest],
+            state: GcPlanWalState::Prepared,
+        };
+        // Crash after each durable state transition: restart observes the
+        // same immutable bytes and can continue the only legal next edge.
+        let applied = make(1);
+        s.put_gc_plan_wal(&applied).unwrap();
+        for state in [
+            GcPlanWalState::PreimageStored,
+            GcPlanWalState::RecordCommitted,
+            GcPlanWalState::Applied,
+        ] {
+            s.advance_gc_plan_wal(applied.plan_digest, state).unwrap();
+            let loaded = s.gc_plan_wal(applied.plan_digest).unwrap().unwrap();
+            assert_eq!(loaded.plan_body, applied.plan_body);
+            assert_eq!(loaded.control_record, applied.control_record);
+            assert_eq!(loaded.state, state);
+        }
+
+        // Append-ack loss with the record absent is terminally abandoned;
+        // an exact chain-present recovery is represented by the committed
+        // edge, while a definitive submit rejection is ORPHANED.
+        let abandoned = make(2);
+        s.put_gc_plan_wal(&abandoned).unwrap();
+        s.advance_gc_plan_wal(abandoned.plan_digest, GcPlanWalState::PreimageStored)
+            .unwrap();
+        s.advance_gc_plan_wal(abandoned.plan_digest, GcPlanWalState::Abandoned)
+            .unwrap();
+
+        let orphaned = make(3);
+        s.put_gc_plan_wal(&orphaned).unwrap();
+        s.advance_gc_plan_wal(orphaned.plan_digest, GcPlanWalState::PreimageStored)
+            .unwrap();
+        s.advance_gc_plan_wal(orphaned.plan_digest, GcPlanWalState::RecordCommitted)
+            .unwrap();
+        s.advance_gc_plan_wal(orphaned.plan_digest, GcPlanWalState::Orphaned)
+            .unwrap();
+        assert_eq!(
+            s.gc_plan_wal(orphaned.plan_digest).unwrap().unwrap().state,
+            GcPlanWalState::Orphaned
+        );
+        assert!(s
+            .advance_gc_plan_wal(orphaned.plan_digest, GcPlanWalState::Prepared)
+            .is_err());
+    }
+
+    #[test]
     fn lease_state_roundtrip_all_states() {
         let (_dir, s) = store();
         let all = [

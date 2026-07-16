@@ -3408,6 +3408,32 @@ mod tests {
     }
 
     #[test]
+    fn run_guard_serializes_gc_and_restore_runs() {
+        let state = Arc::new(EngramState::default());
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let worker_state = Arc::clone(&state);
+        let worker_started = Arc::clone(&started);
+        let worker = std::thread::spawn(move || {
+            let _guard = RunGuard::acquire(&worker_state, RunKind::GarbageCollection).unwrap();
+            worker_started.wait();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        });
+        started.wait();
+        let acquired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let restore_state = Arc::clone(&state);
+        let restore_acquired = Arc::clone(&acquired);
+        let restore = std::thread::spawn(move || {
+            let _guard = RunGuard::acquire(&restore_state, RunKind::Restore).unwrap();
+            restore_acquired.store(true, std::sync::atomic::Ordering::Release);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert!(!acquired.load(std::sync::atomic::Ordering::Acquire));
+        worker.join().unwrap();
+        restore.join().unwrap();
+        assert!(acquired.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
     fn subc_arg_parsing() {
         let ok = parse_subc_arg(vec![OsString::from("--subc"), OsString::from("/tmp/c.json")]);
         assert_eq!(ok.unwrap(), PathBuf::from("/tmp/c.json"));

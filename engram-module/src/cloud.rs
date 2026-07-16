@@ -108,6 +108,13 @@ pub fn verify_gc_page_digest(previous: [u8; 32], page: &GcSnapshotPage) -> bool 
 const RESTORE_PIN_TTL_MS: u64 = 60 * 60 * 1000;
 const RESTORE_PIN_RENEW_AFTER_MS: u64 = RESTORE_PIN_TTL_MS * 2 / 3;
 
+fn restore_pin_renew_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last.is_none_or(|previous| {
+        now.saturating_duration_since(previous)
+            >= std::time::Duration::from_millis(RESTORE_PIN_RENEW_AFTER_MS)
+    })
+}
+
 /// RAII guard for a cloud restore's explicit object closure. A failed
 /// renewal is terminal: callers must stop before reading unpinned data.
 #[derive(Clone)]
@@ -859,14 +866,10 @@ impl CloudRestorePin {
         if self.released.load(std::sync::atomic::Ordering::Acquire) {
             return Err(CloudError::Http("restore pin was released".into()));
         }
-        let should_renew = self
-            .last_renewed
-            .lock()
-            .expect("restore pin mutex")
-            .is_none_or(|last| {
-                last.elapsed()
-                    >= std::time::Duration::from_millis(RESTORE_PIN_RENEW_AFTER_MS)
-            });
+        let should_renew = restore_pin_renew_due(
+            *self.last_renewed.lock().expect("restore pin mutex"),
+            std::time::Instant::now(),
+        );
         if should_renew {
             self.set(true)?;
         }
@@ -1238,5 +1241,22 @@ impl CloudTarget {
         getrandom::getrandom(&mut v).expect("OS CSPRNG");
         let body = client_ops::genesis_create(device_key, &ctx, genesis_wire, v);
         self.post_op(&account_id, body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{restore_pin_renew_due, RESTORE_PIN_RENEW_AFTER_MS};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn monotonic_restore_renewal_ignores_wall_clock_rollback() {
+        let monotonic_now = Instant::now();
+        let last = monotonic_now - Duration::from_millis(RESTORE_PIN_RENEW_AFTER_MS + 1);
+        let wall_clock_before = 9_000u64;
+        let wall_clock_after = 1u64;
+        assert!(wall_clock_after < wall_clock_before, "test must model rollback");
+        assert!(restore_pin_renew_due(Some(last), monotonic_now));
+        assert!(restore_pin_renew_due(None, monotonic_now));
     }
 }

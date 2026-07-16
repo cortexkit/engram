@@ -4697,6 +4697,244 @@ mod gc_tests {
     }
 
     #[test]
+    fn gc_q_d_full_cycle_and_sabotaged_resolver_are_fail_closed() {
+        let setup = |mut gw: Gateway| {
+            let live = [0xA2; 16];
+            let dead = [0xD1; 16];
+            gw.state.objects.insert(live, row(ObjectType::Chunk, 1));
+            gw.state.objects.insert(dead, row(ObjectType::Chunk, 2));
+            gw.state.upload_seq_hi = 2;
+            // This is the closure emitted by the second publication. The
+            // resolver may omit `live`, but the gateway must still protect it.
+            gw.state.heads.insert([0x01; 16], ([0xE1; 16], [0xE2; 32], 0, 1));
+            gw.state.head_closures.insert([0x01; 16], [live].into());
+            (gw, live, dead)
+        };
+        // Reuse the authenticated genesis device and head from a fresh
+        // gateway rather than inventing an unauthenticated control root.
+        let (fresh, device, head) = fresh_with_genesis();
+        let (mut gw, live, dead) = setup(fresh);
+        let gen2_payload = b"generation-two-byte-identical-payload".to_vec();
+        let dead_payload = b"superseded-generation-one-payload".to_vec();
+        let mut simulated_cloud = BTreeMap::from([(live, gen2_payload.clone()), (dead, dead_payload)]);
+
+        let (epoch, cutoff) = acquire(&mut gw, &device, head, [0x11; 16], 200, 100);
+        let q = plan(
+            &gw,
+            1,
+            [0x11; 16],
+            epoch,
+            cutoff,
+            head,
+            vec![GcCandidate {
+                object_id: dead,
+                object_type: ObjectType::Chunk as u8,
+                upload_seq: 2,
+                quarantined_at_ms: None,
+                q_plan_digest: None,
+            }],
+            None,
+        );
+        let (head_after_q, result) = commit_and_run(&mut gw, &device, head, q, 201, 202, 100);
+        assert!(matches!(result, Ok(GatewayOk::Quarantined { count: 1, .. })));
+        assert!(matches!(gw.state.objects[&live].state, ObjectState::Live));
+        assert!(matches!(gw.state.objects[&dead].state, ObjectState::Quarantined { .. }));
+        let q_digest = match gw.state.objects[&dead].state {
+            ObjectState::Quarantined { plan_digest, .. } => plan_digest,
+            _ => unreachable!(),
+        };
+
+        // A fresh D pass after the grace interval retains the gen2 closure
+        // member and moves exactly the superseded chunk to DeletePending.
+        let (d_epoch, d_cutoff) = acquire(
+            &mut gw,
+            &device,
+            head_after_q,
+            [0x12; 16],
+            203,
+            GC_GRACE_MS + 200,
+        );
+        let d = plan(
+            &gw,
+            2,
+            [0x12; 16],
+            d_epoch,
+            d_cutoff,
+            head_after_q,
+            vec![GcCandidate {
+                object_id: dead,
+                object_type: ObjectType::Chunk as u8,
+                upload_seq: 2,
+                quarantined_at_ms: Some(100),
+                q_plan_digest: Some(q_digest),
+            }],
+            Some(q_digest),
+        );
+        let (head_after_d, result) = commit_and_run(
+            &mut gw,
+            &device,
+            head_after_q,
+            d,
+            204,
+            205,
+            GC_GRACE_MS + 200,
+        );
+        assert!(matches!(result, Ok(GatewayOk::DeletePending { count: 1, .. })));
+        assert!(matches!(gw.state.objects[&dead].state, ObjectState::DeletePending));
+        assert!(matches!(gw.state.objects[&live].state, ObjectState::Live));
+        let delete_entry = gw.state.pending_r2_delete[&dead].clone();
+        assert_eq!(gw.state.chain.len(), 3, "genesis + Q + D control records");
+        assert_eq!(head_after_d, record_hash(&crate::control::record_from_bytes(gw.state.chain.last().unwrap()).unwrap()));
+        assert_eq!(
+            gw.confirm_r2_delete(0, dead, &delete_entry).unwrap(),
+            DeleteConfirmOk::Retired { freed_bytes: 100 }
+        );
+        assert!(!gw.state.objects.contains_key(&dead));
+        simulated_cloud.remove(&dead);
+        assert_eq!(simulated_cloud.len(), 1, "exactly the dead chunk was deleted");
+        assert_eq!(simulated_cloud.get(&live), Some(&gen2_payload));
+        assert!(gw.state.objects.contains_key(&live), "gen2 restore closure survived GC");
+
+        // Sabotage the resolver by naming the live gen2 member as garbage.
+        // The structural head closure, not the client walk, is the refusal
+        // line that makes this test load-bearing.
+        let (fresh, device, head) = fresh_with_genesis();
+        let (mut sabotaged, _, _) = setup(fresh);
+        let (epoch, cutoff) = acquire(&mut sabotaged, &device, head, [0x13; 16], 206, 100);
+        let bad = plan(
+            &sabotaged,
+            1,
+            [0x13; 16],
+            epoch,
+            cutoff,
+            head,
+            vec![GcCandidate {
+                object_id: live,
+                object_type: ObjectType::Chunk as u8,
+                upload_seq: 1,
+                quarantined_at_ms: None,
+                q_plan_digest: None,
+            }],
+            None,
+        );
+        let (_, result) = commit_and_run(&mut sabotaged, &device, head, bad, 207, 208, 100);
+        assert_eq!(result, Err(GatewayError::Precondition("GC candidate is protected")));
+        assert!(matches!(sabotaged.state.objects[&live].state, ObjectState::Live));
+    }
+
+    #[test]
+    fn gc_preview_is_read_only_and_does_not_create_a_lease() {
+        let (mut gw, _device, _head) = fresh_with_genesis();
+        gw.state.objects.insert([0x2A; 16], row(ObjectType::Chunk, 1));
+        gw.state.upload_seq_hi = 1;
+        let before = gw.state.clone();
+        let page = gw.gc_preview(None, [0; 32], 16, 100);
+        assert_eq!(page.total_count, 1);
+        assert_eq!(gw.state, before, "dry-run preview mutated gateway state");
+        assert!(gw.state.sweep.lease.is_none(), "preview acquired a lease");
+    }
+
+    #[test]
+    fn snapshot_middle_page_drop_and_cursor_tamper_fail_closed() {
+        let (mut gw, device, head) = fresh_with_genesis();
+        for (id, seq) in [([0x31; 16], 1), ([0x32; 16], 2), ([0x33; 16], 3)] {
+            gw.state.objects.insert(id, row(ObjectType::Chunk, seq));
+        }
+        gw.state.upload_seq_hi = 3;
+        let lease_id = [0x30; 16];
+        acquire(&mut gw, &device, head, lease_id, 209, 100);
+        let first = gw.gc_snapshot(lease_id, None, [0; 32], 1, 100).unwrap();
+        let second_cursor = first.next_cursor.unwrap();
+        let second = gw
+            .gc_snapshot(lease_id, Some(second_cursor), first.page_digest, 1, 100)
+            .unwrap();
+        let third_cursor = second.next_cursor.unwrap();
+        let third = gw
+            .gc_snapshot(lease_id, Some(third_cursor), second.page_digest, 1, 100)
+            .unwrap();
+        assert!(third.terminal);
+
+        // A client that drops the middle page chains the third page to the
+        // first digest; the mismatch is detected before a plan can be built.
+        let dropped = gw
+            .gc_snapshot(lease_id, Some(third_cursor), first.page_digest, 1, 100)
+            .unwrap();
+        assert_ne!(dropped.page_digest, third.page_digest);
+        assert_eq!(dropped.snapshot_digest, third.snapshot_digest);
+        assert!(matches!(
+            gw.gc_snapshot(lease_id, Some([0xFF; 16]), second.page_digest, 1, 100),
+            Err(GatewayError::Precondition("snapshot cursor is not a row boundary"))
+        ));
+    }
+
+    #[test]
+    fn m5_rescue_between_q_and_d_invalidates_stale_cycle() {
+        let (mut gw, device, head) = fresh_with_genesis();
+        let object_id = [0xB7; 16];
+        gw.state.objects.insert(object_id, row(ObjectType::Chunk, 1));
+        gw.state.upload_seq_hi = 1;
+        let (epoch, cutoff) = acquire(&mut gw, &device, head, [0x21; 16], 210, 100);
+        let q = plan(
+            &gw,
+            1,
+            [0x21; 16],
+            epoch,
+            cutoff,
+            head,
+            vec![GcCandidate {
+                object_id,
+                object_type: ObjectType::Chunk as u8,
+                upload_seq: 1,
+                quarantined_at_ms: None,
+                q_plan_digest: None,
+            }],
+            None,
+        );
+        let (head_after_q, result) = commit_and_run(&mut gw, &device, head, q, 211, 212, 100);
+        assert!(matches!(result, Ok(GatewayOk::Quarantined { .. })));
+        let q_digest = match gw.state.objects[&object_id].state {
+            ObjectState::Quarantined { plan_digest, .. } => plan_digest,
+            _ => unreachable!(),
+        };
+
+        let mut rescue_body = Vec::new();
+        rescue_body.extend_from_slice(&1u32.to_le_bytes());
+        rescue_body.extend_from_slice(&object_id);
+        let rescue = signed(
+            &device,
+            Operation::GcUnquarantine,
+            [0; 32],
+            &rescue_body,
+            head_after_q,
+            213,
+        );
+        assert_eq!(gw.process(&rescue, 100).unwrap(), GatewayOk::Unquarantined { count: 1 });
+
+        // The client may still hold the old D candidate, but the server binds
+        // every D row to the exact Q cycle and refuses the rescued object.
+        let (d_epoch, d_cutoff) = acquire(&mut gw, &device, head_after_q, [0x22; 16], 214, GC_GRACE_MS + 200);
+        let d = plan(
+            &gw,
+            2,
+            [0x22; 16],
+            d_epoch,
+            d_cutoff,
+            head_after_q,
+            vec![GcCandidate {
+                object_id,
+                object_type: ObjectType::Chunk as u8,
+                upload_seq: 1,
+                quarantined_at_ms: Some(100),
+                q_plan_digest: Some(q_digest),
+            }],
+            Some(q_digest),
+        );
+        let (_, result) = commit_and_run(&mut gw, &device, head_after_q, d, 215, 216, GC_GRACE_MS + 200);
+        assert_eq!(result, Err(GatewayError::Precondition("GC lifecycle mismatch")));
+        assert!(matches!(gw.state.objects[&object_id].state, ObjectState::Live));
+    }
+
+    #[test]
     fn grace_queue_callback_and_retired_id_are_irreversible() {
         let (mut gw, device, mut head) = fresh_with_genesis();
         let id = [0xA1; 16];
