@@ -1134,104 +1134,86 @@ fn persist_delta_rows(
     dirty: &engram_core::cloud::gateway::DirtySet,
     register_payload: &[u8],
 ) -> Result<()> {
-    let plan = generate_delta_plan(view, dirty);
-    debug_assert!(!plan.is_empty());
-    exec(
-        sql,
-        "INSERT OR REPLACE INTO registers(id,payload) VALUES(1,?)",
-        vec![register_payload.to_vec().into()],
-    )?;
-    for key in &dirty.objects {
-        emit_object(sql, view, key)?;
-    }
-    for key in &dirty.retired {
-        if view.retired_ids.contains(key) {
-            exec(
+    for operation in generate_delta_plan(view, dirty) {
+        match operation {
+            DeltaOp::Registers => exec(
                 sql,
-                "INSERT OR REPLACE INTO retired_ids(object_id) VALUES(?)",
-                vec![key.to_vec().into()],
-            )?;
-        } else {
-            exec(
-                sql,
-                "DELETE FROM retired_ids WHERE object_id=?",
-                vec![key.to_vec().into()],
-            )?;
-        }
-    }
-    for key in &dirty.heads {
-        emit_head(sql, view, key)?;
-    }
-    for key in &dirty.reservation_parents {
-        emit_reservation_parent(sql, view, key)?;
-    }
-    for key in &dirty.reservation_children {
-        emit_reservation_children(sql, view, key)?;
-    }
-    for key in &dirty.intents {
-        emit_intent(sql, view, key)?;
-    }
-    if let Some(from) = dirty.chain_appended_from {
-        for seq in from as usize..view.chain.len() {
-            exec(
+                "INSERT OR REPLACE INTO registers(id,payload) VALUES(1,?)",
+                vec![register_payload.to_vec().into()],
+            )?,
+            DeltaOp::Object(key) => emit_object(sql, view, &key)?,
+            DeltaOp::Retired(key) => {
+                if view.retired_ids.contains(&key) {
+                    exec(
+                        sql,
+                        "INSERT OR REPLACE INTO retired_ids(object_id) VALUES(?)",
+                        vec![key.to_vec().into()],
+                    )?;
+                } else {
+                    exec(
+                        sql,
+                        "DELETE FROM retired_ids WHERE object_id=?",
+                        vec![key.to_vec().into()],
+                    )?;
+                }
+            }
+            DeltaOp::Head(key) => emit_head(sql, view, &key)?,
+            DeltaOp::ReservationParent(key) => emit_reservation_parent(sql, view, &key)?,
+            DeltaOp::ReservationChildren(key) => emit_reservation_children(sql, view, &key)?,
+            DeltaOp::Intent(key) => emit_intent(sql, view, &key)?,
+            DeltaOp::Chain(seq) => exec(
                 sql,
                 "INSERT OR REPLACE INTO control_chain(seq,wire,committed_at_ms) VALUES(?,?,?)",
                 vec![
-                    be(seq as u64).into(),
-                    view.chain[seq].clone().into(),
-                    view.chain_committed_at
-                        .get(&(seq as u64))
-                        .copied()
-                        .map(be)
-                        .into(),
+                    be(seq).into(),
+                    view.chain[seq as usize].clone().into(),
+                    view.chain_committed_at.get(&seq).copied().map(be).into(),
                 ],
-            )?;
-        }
-    }
-    for key in &dirty.nonces_touched {
-        if let Some(expiry) = view.nonces.get(key) {
-            exec(
-                sql,
-                "INSERT OR REPLACE INTO nonces(nonce,expires_at_ms) VALUES(?,?)",
-                vec![key.to_vec().into(), be(*expiry).into()],
-            )?;
-        } else {
-            exec(
-                sql,
-                "DELETE FROM nonces WHERE nonce=?",
-                vec![key.to_vec().into()],
-            )?;
-        }
-    }
-    for key in &dirty.delete_queue {
-        if let Some(row) = view.pending_r2_delete.get(key) {
-            exec(sql, "INSERT OR REPLACE INTO pending_r2_delete(object_id,token,object_type,wire_b3,account_generation,wire_bytes) VALUES(?,?,?,?,?,?)", vec![key.to_vec().into(), row.delete_token.to_vec().into(), (row.object_type as i64).into(), row.wire_b3.to_vec().into(), (row.account_generation as i64).into(), be(row.bytes).into()])?;
-        } else {
-            exec(
-                sql,
-                "DELETE FROM pending_r2_delete WHERE object_id=?",
-                vec![key.to_vec().into()],
-            )?;
-        }
-    }
-    for pin in &dirty.pins {
-        emit_pin(sql, view, pin)?;
-    }
-    if dirty.reseed_unconfirmed_touched {
-        exec(sql, "DELETE FROM reseed_unconfirmed", vec![])?;
-        if let Some(set) = &view.reseed_unconfirmed {
-            for key in set {
-                exec(
-                    sql,
-                    "INSERT INTO reseed_unconfirmed(device_pseudonym) VALUES(?)",
-                    vec![key.to_vec().into()],
-                )?;
+            )?,
+            DeltaOp::Nonce(key) => {
+                if let Some(expiry) = view.nonces.get(&key) {
+                    exec(
+                        sql,
+                        "INSERT OR REPLACE INTO nonces(nonce,expires_at_ms) VALUES(?,?)",
+                        vec![key.to_vec().into(), be(*expiry).into()],
+                    )?;
+                } else {
+                    exec(
+                        sql,
+                        "DELETE FROM nonces WHERE nonce=?",
+                        vec![key.to_vec().into()],
+                    )?;
+                }
             }
-        }
-    }
-    for digest in &dirty.applied_plans {
-        if let Some(row) = view.applied_plans.get(digest) {
-            exec(sql, "INSERT OR REPLACE INTO applied_plans(plan_digest,phase,chain_seq,affected_count,applied_at_ms) VALUES(?,?,?,?,?)", vec![digest.to_vec().into(), (row.phase as i64).into(), be(row.chain_seq).into(), (row.affected_count as i64).into(), be(row.applied_at_ms).into()])?;
+            DeltaOp::DeleteQueue(key) => {
+                if let Some(row) = view.pending_r2_delete.get(&key) {
+                    exec(sql, "INSERT OR REPLACE INTO pending_r2_delete(object_id,token,object_type,wire_b3,account_generation,wire_bytes) VALUES(?,?,?,?,?,?)", vec![key.to_vec().into(), row.delete_token.to_vec().into(), (row.object_type as i64).into(), row.wire_b3.to_vec().into(), (row.account_generation as i64).into(), be(row.bytes).into()])?;
+                } else {
+                    exec(
+                        sql,
+                        "DELETE FROM pending_r2_delete WHERE object_id=?",
+                        vec![key.to_vec().into()],
+                    )?;
+                }
+            }
+            DeltaOp::Pin(key) => emit_pin(sql, view, &key)?,
+            DeltaOp::ReseedUnconfirmed => {
+                exec(sql, "DELETE FROM reseed_unconfirmed", vec![])?;
+                if let Some(set) = &view.reseed_unconfirmed {
+                    for key in set {
+                        exec(
+                            sql,
+                            "INSERT INTO reseed_unconfirmed(device_pseudonym) VALUES(?)",
+                            vec![key.to_vec().into()],
+                        )?;
+                    }
+                }
+            }
+            DeltaOp::AppliedPlan(digest) => {
+                if let Some(row) = view.applied_plans.get(&digest) {
+                    exec(sql, "INSERT OR REPLACE INTO applied_plans(plan_digest,phase,chain_seq,affected_count,applied_at_ms) VALUES(?,?,?,?,?)", vec![digest.to_vec().into(), (row.phase as i64).into(), be(row.chain_seq).into(), (row.affected_count as i64).into(), be(row.applied_at_ms).into()])?;
+                }
+            }
         }
     }
     exec(
@@ -1275,7 +1257,9 @@ mod tests {
         dirty.reseed_unconfirmed_touched = true;
         dirty.applied_plans.insert([9; 32]);
         let plan = super::generate_delta_plan(&view, &dirty);
-        assert!(plan.iter().any(|op| matches!(op, super::DeltaOp::ReseedUnconfirmed)));
+        assert!(plan
+            .iter()
+            .any(|op| matches!(op, super::DeltaOp::ReseedUnconfirmed)));
         assert!(plan.iter().any(|op| matches!(op, super::DeltaOp::Chain(0))));
         assert_eq!(plan.len(), 13);
     }
