@@ -3,6 +3,7 @@ use engram_core::cloud::gateway::{
     ObjectState, ReconstructionCursor, ReservationRow, RestorePinRow, SweepState, UploadBinding,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use worker::{Error, Result, SqlStorage, SqlStorageValue, State};
 
 pub const V3_SCHEMA: i64 = 3;
@@ -137,6 +138,22 @@ struct RegisterState {
     reconstruction_cursor: Option<ReconstructionCursor>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum MigrationDecision {
+    Fresh,
+    V2,
+    Unknown,
+}
+
+fn migration_decision(version: Option<u64>, has_gc_state: bool) -> MigrationDecision {
+    match (version, has_gc_state) {
+        (Some(2), true) => MigrationDecision::V2,
+        (Some(_), _) => MigrationDecision::Unknown,
+        (None, true) => MigrationDecision::Unknown,
+        (None, false) => MigrationDecision::Fresh,
+    }
+}
+
 fn err(message: impl Into<String>) -> Error {
     Error::RustError(message.into())
 }
@@ -166,6 +183,10 @@ fn ensure_schema(sql: &SqlStorage) -> Result<()> {
     }
     Ok(())
 }
+fn migrated_commitment(coverage: &BTreeMap<String, u64>, seq: u64) -> Option<u64> {
+    coverage.get(&seq.to_string()).copied()
+}
+
 fn hex_id<const N: usize>(value: &str, label: &str) -> Result<[u8; N]> {
     if value.len() != N * 2 {
         return Err(err(format!("bad {label}")));
@@ -201,20 +222,20 @@ pub async fn load(state: &State) -> Result<GatewayState> {
         .to_array()?;
     if marker.is_empty() {
         let legacy_version: Option<u64> = storage.get("SCHEMA_VERSION").await?;
-        if legacy_version.is_some() && legacy_version != Some(2) {
-            return Err(err("unknown account DO schema version"));
-        }
-        if storage
+        let has_gc_state = storage
             .get::<serde_json::Value>("gc_state")
             .await?
-            .is_some()
-        {
-            return migrate_v2(state).await;
+            .is_some();
+        match migration_decision(legacy_version, has_gc_state) {
+            MigrationDecision::V2 => return migrate_v2(state).await,
+            MigrationDecision::Unknown => return Err(err("unknown account DO schema version")),
+            MigrationDecision::Fresh => {
+                return Ok(GatewayState::from_hydration(GatewayHydration {
+                    quota_bytes: 10 << 30,
+                    ..Default::default()
+                }))
+            }
         }
-        return Ok(GatewayState::from_hydration(GatewayHydration {
-            quota_bytes: 10 << 30,
-            ..Default::default()
-        }));
     }
     if marker[0].0 != V3_SCHEMA {
         return Err(err("account DO schema version mismatch"));
@@ -501,15 +522,12 @@ async fn migrate_v2(state: &State) -> Result<GatewayState> {
     view.last_do_ms = stored.last_do_ms;
     view.purging = stored.purging;
     view.reseed_inventory_pending = stored.reseed_inventory_pending;
-    view.chain_committed_at = stored
-        .chain_committed_at
-        .into_iter()
-        .map(|(key, value)| {
-            key.parse::<u64>()
-                .map(|seq| (seq, value))
-                .map_err(|_| err("bad v2 chain sequence"))
-        })
-        .collect::<Result<_>>()?;
+    let coverage: BTreeMap<String, u64> = stored.chain_committed_at;
+    for seq in 0..chain_len {
+        if let Some(at) = migrated_commitment(&coverage, seq) {
+            view.chain_committed_at.insert(seq, at);
+        }
+    }
     for (key, (object, hash, epoch, encoding)) in stored.heads {
         view.heads.insert(
             hex_id(&key, "head")?,
@@ -1225,6 +1243,365 @@ fn persist_delta_rows(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use engram_core::cloud::gateway::{
+        AppliedPlan, DeleteQueueEntry, DirtySet, ObjectRow, ObjectState, ReservationRow,
+        RestorePinRow,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[derive(Clone)]
+    struct SqlSim {
+        view: GatewayHydration,
+    }
+
+    impl SqlSim {
+        fn new(view: GatewayHydration) -> Self {
+            Self { view }
+        }
+
+        fn apply(&mut self, plan: &[DeltaOp], source: &GatewayHydration) {
+            for operation in plan {
+                match operation {
+                    DeltaOp::Registers => {
+                        self.view.account_generation = source.account_generation;
+                        self.view.quota_bytes = source.quota_bytes;
+                        self.view.used_bytes = source.used_bytes;
+                        self.view.sweep = source.sweep.clone();
+                        self.view.upload_seq_hi = source.upload_seq_hi;
+                        self.view.pin_generation = source.pin_generation;
+                        self.view.gc_protection_generation = source.gc_protection_generation;
+                        self.view.last_do_ms = source.last_do_ms;
+                        self.view.purging = source.purging;
+                        self.view.reseed_inventory_pending = source.reseed_inventory_pending;
+                        self.view.reconstruction_cursor = source.reconstruction_cursor.clone();
+                    }
+                    DeltaOp::Object(key) => {
+                        match source.objects.get(key) {
+                            Some(row) => {
+                                self.view.objects.insert(*key, row.clone());
+                            }
+                            None => {
+                                self.view.objects.remove(key);
+                            }
+                        }
+                        match source.upload_bindings.get(key) {
+                            Some(row) => {
+                                self.view.upload_bindings.insert(*key, row.clone());
+                            }
+                            None => {
+                                self.view.upload_bindings.remove(key);
+                            }
+                        }
+                    }
+                    DeltaOp::Retired(key) => {
+                        if source.retired_ids.contains(key) {
+                            self.view.retired_ids.insert(*key);
+                        } else {
+                            self.view.retired_ids.remove(key);
+                        }
+                    }
+                    DeltaOp::Head(key) => {
+                        match source.heads.get(key) {
+                            Some(row) => {
+                                self.view.heads.insert(*key, *row);
+                            }
+                            None => {
+                                self.view.heads.remove(key);
+                            }
+                        }
+                        match source.head_closures.get(key) {
+                            Some(row) => {
+                                self.view.head_closures.insert(*key, row.clone());
+                            }
+                            None => {
+                                self.view.head_closures.remove(key);
+                            }
+                        }
+                        if source.closure_incomplete.contains(key) {
+                            self.view.closure_incomplete.insert(*key);
+                        } else {
+                            self.view.closure_incomplete.remove(key);
+                        }
+                    }
+                    DeltaOp::ReservationParent(key) => {
+                        if let Some(row) = source.reservations.get(key) {
+                            let mut row = row.clone();
+                            if let Some(old) = self.view.reservations.get(key) {
+                                row.pins = old.pins.clone();
+                                row.upload_ids = old.upload_ids.clone();
+                            } else {
+                                row.pins.clear();
+                                row.upload_ids.clear();
+                            }
+                            self.view.reservations.insert(*key, row);
+                        } else {
+                            self.view.reservations.remove(key);
+                        }
+                    }
+                    DeltaOp::ReservationChildren(key) => match source.reservations.get(key) {
+                        Some(row) => {
+                            if let Some(old) = self.view.reservations.get_mut(key) {
+                                old.pins = row.pins.clone();
+                                old.upload_ids = row.upload_ids.clone();
+                            }
+                        }
+                        None => {
+                            self.view.reservations.remove(key);
+                        }
+                    },
+                    DeltaOp::Intent((device, seq)) => {
+                        let rows = self.view.journal_intents.entry(*device).or_default();
+                        rows.retain(|(old, _, _)| old != seq);
+                        if let Some(row) = source
+                            .journal_intents
+                            .get(device)
+                            .and_then(|rows| rows.iter().find(|(old, _, _)| old == seq))
+                        {
+                            rows.push(*row);
+                            rows.sort_by_key(|(old, _, _)| *old);
+                        }
+                        if rows.is_empty() {
+                            self.view.journal_intents.remove(device);
+                        }
+                    }
+                    DeltaOp::Chain(seq) => {
+                        let index = *seq as usize;
+                        if let Some(wire) = source.chain.get(index) {
+                            if self.view.chain.len() <= index {
+                                self.view.chain.resize(index + 1, Vec::new());
+                            }
+                            self.view.chain[index] = wire.clone();
+                            if let Some(at) = source.chain_committed_at.get(seq) {
+                                self.view.chain_committed_at.insert(*seq, *at);
+                            }
+                        }
+                    }
+                    DeltaOp::Nonce(key) => match source.nonces.get(key) {
+                        Some(value) => {
+                            self.view.nonces.insert(*key, *value);
+                        }
+                        None => {
+                            self.view.nonces.remove(key);
+                        }
+                    },
+                    DeltaOp::DeleteQueue(key) => match source.pending_r2_delete.get(key) {
+                        Some(row) => {
+                            self.view.pending_r2_delete.insert(*key, row.clone());
+                        }
+                        None => {
+                            self.view.pending_r2_delete.remove(key);
+                        }
+                    },
+                    DeltaOp::Pin(key) => match source.restore_pins.get(key) {
+                        Some(row) => {
+                            self.view.restore_pins.insert(*key, row.clone());
+                        }
+                        None => {
+                            self.view.restore_pins.remove(key);
+                        }
+                    },
+                    DeltaOp::ReseedUnconfirmed => {
+                        self.view.reseed_unconfirmed = source.reseed_unconfirmed.clone();
+                    }
+                    DeltaOp::AppliedPlan(key) => {
+                        if let Some(row) = source.applied_plans.get(key) {
+                            self.view.applied_plans.insert(*key, row.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        fn hydrate(&self) -> GatewayHydration {
+            self.view.clone()
+        }
+    }
+
+    fn roundtrip(gateway: &mut Gateway, sim: &mut SqlSim) {
+        let prepared = gateway.prepared_drain();
+        sim.apply(
+            &super::generate_delta_plan(&prepared.snapshot, &prepared.dirty),
+            &prepared.snapshot,
+        );
+        gateway.drain_committed();
+        assert_eq!(sim.hydrate(), gateway.snapshot());
+    }
+
+    #[test]
+    fn command_prefix_roundtrip_and_rejected_drop() {
+        let mut gateway = Gateway::load(GatewayState::from_hydration(GatewayHydration {
+            account_generation: 7,
+            reseed_inventory_pending: true,
+            ..Default::default()
+        }))
+        .unwrap();
+        let mut sim = SqlSim::new(gateway.snapshot());
+        gateway
+            .reseed_register_object(7, [1; 16], None, 10, [2; 32], 1)
+            .unwrap();
+        roundtrip(&mut gateway, &mut sim);
+        gateway.reseed_register_retired(7, [3; 16]).unwrap();
+        roundtrip(&mut gateway, &mut sim);
+        assert!(gateway
+            .reseed_register_object(8, [4; 16], None, 1, [5; 32], 2)
+            .is_err());
+        assert_eq!(sim.hydrate(), gateway.snapshot());
+        gateway.complete_reseed_inventory(7).unwrap();
+        roundtrip(&mut gateway, &mut sim);
+    }
+
+    #[test]
+    fn suppressing_each_dirty_projection_is_detected() {
+        let object = ObjectRow {
+            bytes: 1,
+            pin_count: 0,
+            object_type: 1,
+            upload_seq: 1,
+            wire_b3: [2; 32],
+            state: ObjectState::Live,
+        };
+        let reservation = ReservationRow {
+            pub_id: [4; 16],
+            attempt: 1,
+            intent_digest: [5; 32],
+            bytes: 3,
+            pins: vec![[1; 16]],
+            upload_ids: vec![[2; 16]],
+            state: 0,
+            expires_do_ms: 9,
+        };
+        let mut target = GatewayHydration {
+            account_generation: 1,
+            chain: vec![vec![9]],
+            chain_committed_at: BTreeMap::from([(0, 10)]),
+            nonces: BTreeMap::from([([6; 24], 11)]),
+            heads: BTreeMap::from([([3; 16], ([1; 16], [7; 32], 1, 1))]),
+            reservations: BTreeMap::from([(([4; 16], 1), reservation)]),
+            objects: BTreeMap::from([([1; 16], object)]),
+            retired_ids: BTreeSet::from([[2; 16]]),
+            pending_r2_delete: BTreeMap::from([(
+                [7; 16],
+                DeleteQueueEntry {
+                    account_generation: 1,
+                    delete_token: [8; 16],
+                    object_type: 1,
+                    bytes: 1,
+                    wire_b3: [2; 32],
+                },
+            )]),
+            restore_pins: BTreeMap::from([(
+                [8; 16],
+                RestorePinRow {
+                    object_ids: BTreeSet::from([[1; 16]]),
+                    expires_do_ms: 12,
+                },
+            )]),
+            journal_intents: BTreeMap::from([([5; 16], vec![(0, [1; 16], 1)])]),
+            reseed_unconfirmed: Some(BTreeSet::from([[10; 16]])),
+            applied_plans: BTreeMap::from([(
+                [9; 32],
+                AppliedPlan {
+                    phase: 1,
+                    chain_seq: 0,
+                    affected_count: 1,
+                    applied_at_ms: 10,
+                },
+            )]),
+            ..Default::default()
+        };
+        target
+            .head_closures
+            .insert([3; 16], BTreeSet::from([[1; 16]]));
+        let base = GatewayHydration::default();
+        let mut dirty = DirtySet::default();
+        dirty.objects.insert([1; 16]);
+        dirty.retired.insert([2; 16]);
+        dirty.heads.insert([3; 16]);
+        dirty.reservation_parents.insert(([4; 16], 1));
+        dirty.reservation_children.insert(([4; 16], 1));
+        dirty.intents.insert(([5; 16], 0));
+        dirty.chain_appended_from = Some(0);
+        dirty.nonces_touched.insert([6; 24]);
+        dirty.delete_queue.insert([7; 16]);
+        dirty.pins.insert([8; 16]);
+        dirty.applied_plans.insert([9; 32]);
+        dirty.reseed_unconfirmed_touched = true;
+        dirty.registers = true;
+        let cases = [
+            "objects",
+            "retired",
+            "heads",
+            "reservation_parents",
+            "reservation_children",
+            "intents",
+            "chain",
+            "nonces",
+            "delete_queue",
+            "pins",
+            "applied_plans",
+            "reseed_unconfirmed",
+            "registers",
+        ];
+        for case in cases {
+            let mut omitted = dirty.clone();
+            match case {
+                "objects" => omitted.objects.clear(),
+                "retired" => omitted.retired.clear(),
+                "heads" => omitted.heads.clear(),
+                "reservation_parents" => omitted.reservation_parents.clear(),
+                "reservation_children" => omitted.reservation_children.clear(),
+                "intents" => omitted.intents.clear(),
+                "chain" => omitted.chain_appended_from = None,
+                "nonces" => omitted.nonces_touched.clear(),
+                "delete_queue" => omitted.delete_queue.clear(),
+                "pins" => omitted.pins.clear(),
+                "applied_plans" => omitted.applied_plans.clear(),
+                "reseed_unconfirmed" => omitted.reseed_unconfirmed_touched = false,
+                "registers" => omitted.registers = false,
+                _ => unreachable!(),
+            }
+            let mut sim = SqlSim::new(base.clone());
+            let mut plan = super::generate_delta_plan(&target, &omitted);
+            if case == "registers" {
+                plan.retain(|operation| !matches!(operation, super::DeltaOp::Registers));
+            }
+            sim.apply(&plan, &target);
+            assert_ne!(
+                sim.hydrate(),
+                target,
+                "journal omission {case} was not detected"
+            );
+        }
+    }
+
+    #[test]
+    fn migration_decision_table_is_fail_closed() {
+        assert_eq!(
+            super::migration_decision(None, false),
+            super::MigrationDecision::Fresh
+        );
+        assert_eq!(
+            super::migration_decision(Some(2), true),
+            super::MigrationDecision::V2
+        );
+        assert_eq!(
+            super::migration_decision(Some(4), true),
+            super::MigrationDecision::Unknown
+        );
+        assert_eq!(
+            super::migration_decision(None, true),
+            super::MigrationDecision::Unknown
+        );
+    }
+
+    #[test]
+    fn trailing_chain_keys_have_null_commitment() {
+        let coverage = BTreeMap::from([(String::from("0"), 10u64)]);
+        assert_eq!(super::migrated_commitment(&coverage, 0), Some(10));
+        assert_eq!(super::migrated_commitment(&coverage, 1), None);
+    }
+
     #[test]
     fn u64_storage_is_big_endian() {
         assert_eq!(super::be(0x0102), vec![0, 0, 0, 0, 0, 0, 1, 2]);
@@ -1237,6 +1614,70 @@ mod tests {
         dirty.objects.insert([7; 16]);
         dirty.nonces_touched.insert([8; 24]);
         assert_eq!(super::generate_delta_plan(&view, &dirty).len(), 3);
+    }
+
+    #[test]
+    fn scale_probe_keeps_delta_plan_small() {
+        let mut target = GatewayHydration::default();
+        for index in 0..50_000u32 {
+            let mut object_id = [0u8; 16];
+            object_id[..4].copy_from_slice(&index.to_be_bytes());
+            target.objects.insert(
+                object_id,
+                ObjectRow {
+                    bytes: 1,
+                    pin_count: 1,
+                    object_type: 1,
+                    upload_seq: index as u64,
+                    wire_b3: [index as u8; 32],
+                    state: ObjectState::Live,
+                },
+            );
+        }
+        let reservation_key = ([4; 16], 1);
+        let reservation = ReservationRow {
+            pub_id: reservation_key.0,
+            attempt: 1,
+            intent_digest: [5; 32],
+            bytes: 1 << 20,
+            pins: vec![[1; 16]],
+            upload_ids: (0..(1 << 20))
+                .map(|value| {
+                    let mut id = [0u8; 16];
+                    id[..4].copy_from_slice(&(value as u32).to_be_bytes());
+                    id
+                })
+                .collect(),
+            state: 0,
+            expires_do_ms: 10,
+        };
+        target.reservations.insert(reservation_key, reservation);
+        target.heads.insert([3; 16], ([1; 16], [7; 32], 1, 1));
+        target
+            .head_closures
+            .insert([3; 16], BTreeSet::from([[1; 16], [2; 16]]));
+        let mut dirty = DirtySet::default();
+        dirty.objects.insert([1; 16]);
+        dirty.reservation_parents.insert(reservation_key);
+        dirty.reservation_children.insert(reservation_key);
+        dirty.heads.insert([3; 16]);
+        let plan = super::generate_delta_plan(&target, &dirty);
+        assert!(
+            plan.len() < 10,
+            "delta plan unexpectedly scales with state: {}",
+            plan.len()
+        );
+        let mut sim = SqlSim::new(GatewayHydration::default());
+        sim.apply(&plan, &target);
+        assert_eq!(
+            sim.hydrate().objects.get(&[1; 16]),
+            target.objects.get(&[1; 16])
+        );
+        assert_eq!(
+            sim.hydrate().reservations.get(&reservation_key),
+            target.reservations.get(&reservation_key)
+        );
+        assert_eq!(sim.hydrate().head_closures, target.head_closures);
     }
 
     #[test]
