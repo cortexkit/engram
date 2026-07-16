@@ -74,6 +74,19 @@ impl ObjectType {
         })
     }
 
+    /// The only remotely reclaimable object classes. Keeping this predicate
+    /// beside the closed object-type decoder prevents a client and the
+    /// gateway from developing different GC allowlists.
+    pub const fn is_gc_collectible(self) -> bool {
+        matches!(self, Self::Chunk | Self::Slab)
+    }
+
+    /// Fail closed for persisted numeric object types. Unknown values are
+    /// deliberately not treated as collectible.
+    pub fn is_gc_collectible_u8(value: u8) -> bool {
+        Self::from_u8(value).is_some_and(Self::is_gc_collectible)
+    }
+
     /// Which role's subkey encrypts this object type.
     pub fn role(self) -> Role {
         match self {

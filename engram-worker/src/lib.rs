@@ -130,6 +130,18 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         (Method::Get, ["account", account_id, "inventory"]) => {
             forward_to_account_do(req, &env, account_id, "inventory").await
         }
+        (Method::Get, ["account", account_id, "gc-snapshot"]) => {
+            forward_to_account_do(req, &env, account_id, "gc-snapshot").await
+        }
+        (Method::Get, ["account", account_id, "gc-preview"]) => {
+            forward_to_account_do(req, &env, account_id, "gc-preview").await
+        }
+        (Method::Get, ["account", account_id, "gc-plan-status", _digest]) => {
+            forward_to_account_do(req, &env, account_id, "gc-plan-status").await
+        }
+        (Method::Put, ["account", account_id, "gc-plan-preimage", _digest]) => {
+            forward_to_account_do(req, &env, account_id, "gc-plan-preimage").await
+        }
         (Method::Get, ["account", account_id, "chain"]) => {
             forward_to_account_do(req, &env, account_id, "chain").await
         }

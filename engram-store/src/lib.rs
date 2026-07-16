@@ -96,6 +96,30 @@ Migration {
             prev_object_id BLOB NOT NULL             -- 16 bytes
         ) STRICT;
     "#,
+},
+Migration {
+    version: 3,
+    statements: r#"
+        CREATE TABLE gc_plan_wal (
+            plan_digest BLOB PRIMARY KEY,
+            phase INTEGER NOT NULL CHECK (phase IN (1, 2)),
+            plan_body BLOB NOT NULL,
+            control_record BLOB NOT NULL,
+            state TEXT NOT NULL CHECK (state IN (
+                'PREPARED','PREIMAGE_STORED','RECORD_COMMITTED',
+                'APPLIED','ORPHANED','ABANDONED'
+            )),
+            updated_at INTEGER NOT NULL
+        ) STRICT;
+
+        CREATE TABLE gc_sweeps (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            phase INTEGER NOT NULL CHECK (phase IN (1, 2)),
+            plan_digest BLOB NOT NULL,
+            wal_digest BLOB NOT NULL,
+            completed_at INTEGER NOT NULL
+        ) STRICT;
+    "#,
 }];
 
 #[derive(Debug, thiserror::Error)]
@@ -104,6 +128,8 @@ pub enum EngramStoreError {
     Store(#[from] StoreError),
     #[error("db: {0}")]
     Db(#[from] rusqlite::Error),
+    #[error("invalid stored data: {0}")]
+    InvalidData(String),
 }
 
 /// The ten §16.2 lease states as stored. Conversions are total in both
@@ -186,6 +212,71 @@ pub struct RestoreRow {
 /// A sealed blob plus the envelope object id it was sealed under (the
 /// id is the §4.2 key-derivation context, so both travel together).
 pub type SealedBlob = ([u8; 16], Vec<u8>);
+
+/// Durable local plan ordering. Bytes remain immutable for the lifetime of a
+/// digest; only this state column advances.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GcPlanWalState {
+    Prepared,
+    PreimageStored,
+    RecordCommitted,
+    Applied,
+    Orphaned,
+    Abandoned,
+}
+
+impl GcPlanWalState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Prepared => "PREPARED",
+            Self::PreimageStored => "PREIMAGE_STORED",
+            Self::RecordCommitted => "RECORD_COMMITTED",
+            Self::Applied => "APPLIED",
+            Self::Orphaned => "ORPHANED",
+            Self::Abandoned => "ABANDONED",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "PREPARED" => Self::Prepared,
+            "PREIMAGE_STORED" => Self::PreimageStored,
+            "RECORD_COMMITTED" => Self::RecordCommitted,
+            "APPLIED" => Self::Applied,
+            "ORPHANED" => Self::Orphaned,
+            "ABANDONED" => Self::Abandoned,
+            _ => return None,
+        })
+    }
+
+    fn can_advance(self, next: Self) -> bool {
+        matches!(
+            (self, next),
+            (Self::Prepared, Self::PreimageStored)
+                | (Self::PreimageStored, Self::RecordCommitted)
+                | (Self::PreimageStored, Self::Abandoned)
+                | (Self::RecordCommitted, Self::Applied)
+                | (Self::RecordCommitted, Self::Orphaned)
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GcPlanWalRow {
+    pub plan_digest: [u8; 32],
+    pub phase: u8,
+    pub plan_body: Vec<u8>,
+    pub control_record: Vec<u8>,
+    pub state: GcPlanWalState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GcSweepRow {
+    pub phase: u8,
+    pub plan_digest: [u8; 32],
+    pub wal_digest: [u8; 32],
+    pub completed_at: i64,
+}
 
 pub struct EngramStore {
     inner: SqliteStore,
@@ -488,6 +579,52 @@ impl EngramStore {
         }))
     }
 
+    pub fn record_gc_sweep(
+        &self,
+        phase: u8,
+        plan_digest: [u8; 32],
+        wal_digest: [u8; 32],
+    ) -> Result<(), EngramStoreError> {
+        if !matches!(phase, 1 | 2) {
+            return Err(EngramStoreError::InvalidData("invalid GC sweep phase".into()));
+        }
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO gc_sweeps(phase,plan_digest,wal_digest,completed_at) VALUES(?1,?2,?3,unixepoch())",
+                params![phase as i64, plan_digest, wal_digest],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn latest_gc_sweep(&self, phase: u8) -> Result<Option<GcSweepRow>, EngramStoreError> {
+        let row = self.inner.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT phase,plan_digest,wal_digest,completed_at FROM gc_sweeps WHERE phase=?1 ORDER BY id DESC LIMIT 1",
+                    params![phase as i64],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?, row.get::<_, Vec<u8>>(2)?, row.get::<_, i64>(3)?)),
+                )
+                .ok())
+        })?;
+        row.map(|(phase, plan, wal, completed_at)| {
+            let plan_digest: [u8; 32] = plan
+                .try_into()
+                .map_err(|_| EngramStoreError::InvalidData("invalid sweep plan digest".into()))?;
+            let wal_digest: [u8; 32] = wal
+                .try_into()
+                .map_err(|_| EngramStoreError::InvalidData("invalid sweep WAL digest".into()))?;
+            Ok(GcSweepRow {
+                phase: u8::try_from(phase).map_err(|_| EngramStoreError::InvalidData("invalid sweep phase".into()))?,
+                plan_digest,
+                wal_digest,
+                completed_at,
+            })
+        })
+        .transpose()
+    }
+
     // ---- restore journal (§9) -------------------------------------------
 
     /// Record an entry's restore state. States only advance through the
@@ -558,6 +695,122 @@ impl EngramStore {
             Ok(())
         })?;
         Ok(())
+    }
+
+    pub fn put_gc_plan_wal(&self, row: &GcPlanWalRow) -> Result<(), EngramStoreError> {
+        if !matches!(row.phase, 1 | 2) {
+            return Err(EngramStoreError::InvalidData("GC WAL phase must be Q or D".into()));
+        }
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO gc_plan_wal
+                 (plan_digest, phase, plan_body, control_record, state, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, unixepoch())",
+                params![
+                    row.plan_digest,
+                    row.phase,
+                    row.plan_body,
+                    row.control_record,
+                    row.state.as_str(),
+                ],
+            )?;
+            Ok(())
+        })?;
+        let stored = self.gc_plan_wal(row.plan_digest)?;
+        match stored {
+            Some(existing)
+                if existing.phase == row.phase
+                    && existing.plan_body == row.plan_body
+                    && existing.control_record == row.control_record
+                    && existing.state == row.state => Ok(()),
+            Some(_) => Err(EngramStoreError::InvalidData(
+                "GC WAL digest is already bound to different bytes or state".into(),
+            )),
+            None => Err(EngramStoreError::InvalidData(
+                "GC WAL insert disappeared".into(),
+            )),
+        }
+    }
+
+    pub fn advance_gc_plan_wal(
+        &self,
+        digest: [u8; 32],
+        next: GcPlanWalState,
+    ) -> Result<(), EngramStoreError> {
+        let current = self
+            .gc_plan_wal(digest)?
+            .ok_or_else(|| EngramStoreError::InvalidData("unknown GC WAL digest".into()))?;
+        if !current.state.can_advance(next) {
+            return Err(EngramStoreError::InvalidData(format!(
+                "invalid GC WAL transition {} -> {}",
+                current.state.as_str(),
+                next.as_str()
+            )));
+        }
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "UPDATE gc_plan_wal SET state = ?2, updated_at = unixepoch()
+                 WHERE plan_digest = ?1 AND state = ?3",
+                params![digest, next.as_str(), current.state.as_str()],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn gc_plan_wal(&self, digest: [u8; 32]) -> Result<Option<GcPlanWalRow>, EngramStoreError> {
+        let raw = self.inner.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT phase, plan_body, control_record, state
+                     FROM gc_plan_wal WHERE plan_digest = ?1",
+                    params![digest],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, Vec<u8>>(1)?,
+                            row.get::<_, Vec<u8>>(2)?,
+                            row.get::<_, String>(3)?,
+                        ))
+                    },
+                )
+                .ok())
+        })?;
+        raw.map(|(phase, plan_body, control_record, state)| {
+            let phase = u8::try_from(phase)
+                .map_err(|_| EngramStoreError::InvalidData("invalid GC WAL phase".into()))?;
+            let state = GcPlanWalState::parse(&state)
+                .ok_or_else(|| EngramStoreError::InvalidData("invalid GC WAL state".into()))?;
+            Ok(GcPlanWalRow {
+                plan_digest: digest,
+                phase,
+                plan_body,
+                control_record,
+                state,
+            })
+        })
+        .transpose()
+    }
+
+    pub fn gc_plan_wal_rows(&self) -> Result<Vec<GcPlanWalRow>, EngramStoreError> {
+        let digests = self.inner.with_conn(|conn| {
+            let mut statement = conn.prepare("SELECT plan_digest FROM gc_plan_wal ORDER BY updated_at, plan_digest")?;
+            let rows = statement
+                .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })?;
+        digests
+            .into_iter()
+            .map(|digest| {
+                let digest: [u8; 32] = digest
+                    .try_into()
+                    .map_err(|_| EngramStoreError::InvalidData("invalid GC WAL digest".into()))?;
+                self.gc_plan_wal(digest)?.ok_or_else(|| {
+                    EngramStoreError::InvalidData("GC WAL row disappeared during read".into())
+                })
+            })
+            .collect()
     }
 
     pub fn get_lease_state(
@@ -705,6 +958,37 @@ mod tests {
             detail_blob: None,
         });
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn gc_plan_wal_preserves_exact_bytes_and_enforces_order() {
+        let (_dir, s) = store();
+        let row = GcPlanWalRow {
+            plan_digest: [0xD1; 32],
+            phase: 1,
+            plan_body: vec![0, 1, 2, 3],
+            control_record: vec![9, 8, 7],
+            state: GcPlanWalState::Prepared,
+        };
+        s.put_gc_plan_wal(&row).unwrap();
+        s.put_gc_plan_wal(&row).unwrap();
+        assert_eq!(s.gc_plan_wal(row.plan_digest).unwrap(), Some(row.clone()));
+        assert!(s
+            .advance_gc_plan_wal(row.plan_digest, GcPlanWalState::Applied)
+            .is_err());
+        s.advance_gc_plan_wal(row.plan_digest, GcPlanWalState::PreimageStored)
+            .unwrap();
+        s.advance_gc_plan_wal(row.plan_digest, GcPlanWalState::Abandoned)
+            .unwrap();
+        assert_eq!(
+            s.gc_plan_wal(row.plan_digest).unwrap().unwrap().state,
+            GcPlanWalState::Abandoned
+        );
+        let changed = GcPlanWalRow {
+            plan_body: vec![4],
+            ..row
+        };
+        assert!(s.put_gc_plan_wal(&changed).is_err());
     }
 
     #[test]

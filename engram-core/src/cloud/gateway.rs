@@ -326,6 +326,9 @@ pub struct GcCandidate {
 /// hash would be circular: that hash already covers `plan_digest`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GcPlan {
+    /// Digest of the complete lease-bound inventory snapshot used to author
+    /// this plan. A plan without a complete snapshot is not admissible.
+    pub snapshot_digest: [u8; 32],
     pub phase: u8,
     pub lease_id: [u8; 16],
     pub sweep_epoch: u64,
@@ -343,6 +346,38 @@ pub struct GcPlan {
 
 pub const GC_GRACE_MS: u64 = 21 * 24 * 60 * 60 * 1000;
 pub const MAX_GC_CANDIDATES: usize = 512;
+pub const MAX_CLOSURE_IDS: usize = 1_000_000;
+pub const GC_SNAPSHOT_PAGE_SIZE: usize = 256;
+
+/// A row exposed by the lease-bound snapshot and the read-only preview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GcSnapshotRow {
+    pub object_id: [u8; 16],
+    pub object_type: u8,
+    pub state: ObjectState,
+    pub wire_bytes: u64,
+    pub upload_seq: u64,
+    pub gc_protected: bool,
+    pub q_plan_digest: Option<[u8; 32]>,
+    pub quarantined_at_ms: Option<u64>,
+    pub delete_not_before_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GcSnapshotPage {
+    pub pin_generation: u64,
+    pub gc_protection_generation: u64,
+    pub sweep_epoch: u64,
+    pub inventory_cutoff: u64,
+    pub server_now_ms: u64,
+    pub heads: BTreeMap<[u8; 16], HeadRef>,
+    pub rows: Vec<GcSnapshotRow>,
+    pub next_cursor: Option<[u8; 16]>,
+    pub terminal: bool,
+    pub total_count: u64,
+    pub page_digest: [u8; 32],
+    pub snapshot_digest: [u8; 32],
+}
 const GC_LEASE_TTL_MS: u64 = 15 * 60 * 1000;
 const GC_PLAN_VERSION: u8 = 1;
 const PROTECTED_UNKNOWN: u8 = u8::MAX;
@@ -381,6 +416,7 @@ impl GcPlan {
         let mut out = Vec::new();
         out.extend_from_slice(b"engram/gc-plan");
         out.push(GC_PLAN_VERSION);
+        out.extend_from_slice(&self.snapshot_digest);
         out.extend_from_slice(&account_id);
         out.extend_from_slice(&account_generation.to_le_bytes());
         out.push(self.phase);
@@ -437,7 +473,9 @@ impl GcPlan {
     }
 
     pub fn to_body(&self) -> Result<Vec<u8>, GatewayError> {
-        let mut out = vec![GC_PLAN_VERSION, self.phase];
+        let mut out = vec![GC_PLAN_VERSION];
+        out.extend_from_slice(&self.snapshot_digest);
+        out.push(self.phase);
         out.extend_from_slice(&self.lease_id);
         out.extend_from_slice(&self.sweep_epoch.to_le_bytes());
         out.extend_from_slice(&self.inventory_cutoff.to_le_bytes());
@@ -483,6 +521,7 @@ impl GcPlan {
         if *take(&mut at, 1)?.first().unwrap() != GC_PLAN_VERSION {
             return Err(GatewayError::Malformed);
         }
+        let snapshot_digest = take(&mut at, 32)?.try_into().unwrap();
         let phase = *take(&mut at, 1)?.first().unwrap();
         if !matches!(phase, 1 | 2) {
             return Err(GatewayError::Malformed);
@@ -542,6 +581,7 @@ impl GcPlan {
             return Err(GatewayError::Malformed);
         }
         let plan = Self {
+            snapshot_digest,
             phase,
             lease_id,
             sweep_epoch,
@@ -665,6 +705,13 @@ pub enum GatewayOk {
     DeletePending {
         count: u64,
         plan_digest: [u8; 32],
+    },
+    /// Exact resubmission of a durable plan receipt. The receipt is checked
+    /// before lease validation, so a lost response can be reconciled after
+    /// the lease has been consumed.
+    GcPlanAlreadyApplied {
+        phase: u8,
+        affected_count: u32,
     },
     Unquarantined {
         count: u64,
@@ -1506,6 +1553,252 @@ impl Gateway {
             .collect())
     }
 
+    fn snapshot_protected_ids(&self) -> BTreeSet<[u8; 16]> {
+        let mut protected = self
+            .state
+            .head_closures
+            .values()
+            .flat_map(|ids| ids.iter().copied())
+            .collect::<BTreeSet<_>>();
+        protected.extend(
+            self.state
+                .restore_pins
+                .values()
+                .flat_map(|pin| pin.object_ids.iter().copied()),
+        );
+        protected.extend(
+            self.state
+                .reservations
+                .values()
+                .filter(|reservation| reservation.state == 0)
+                .flat_map(|reservation| {
+                    reservation
+                        .pins
+                        .iter()
+                        .chain(reservation.upload_ids.iter())
+                        .copied()
+                }),
+        );
+        protected.extend(
+            self.state
+                .journal_intents
+                .values()
+                .flat_map(|intents| intents.iter().map(|(_, object_id, _)| *object_id)),
+        );
+        protected.extend(
+            self.state
+                .objects
+                .iter()
+                .filter(|(_, row)| row.pin_count != 0)
+                .map(|(object_id, _)| *object_id),
+        );
+        protected
+    }
+
+    fn snapshot_rows(&self, cutoff: u64) -> Vec<GcSnapshotRow> {
+        let protected = self.snapshot_protected_ids();
+        self.state
+            .objects
+            .iter()
+            .filter(|(_, row)| row.upload_seq != 0 && row.upload_seq <= cutoff)
+            .map(|(object_id, row)| {
+                let (q_plan_digest, quarantined_at_ms) = match &row.state {
+                    ObjectState::Quarantined {
+                        plan_digest,
+                        quarantined_at_ms,
+                    } => (Some(*plan_digest), Some(*quarantined_at_ms)),
+                    ObjectState::DeletePending | ObjectState::UploadPending | ObjectState::Live =>
+                        (None, None),
+                };
+                GcSnapshotRow {
+                    object_id: *object_id,
+                    object_type: row.object_type,
+                    state: row.state.clone(),
+                    wire_bytes: row.bytes,
+                    upload_seq: row.upload_seq,
+                    gc_protected: protected.contains(object_id),
+                    q_plan_digest,
+                    quarantined_at_ms,
+                    delete_not_before_ms: quarantined_at_ms
+                        .map(|at| at.saturating_add(GC_GRACE_MS)),
+                }
+            })
+            .collect()
+    }
+
+    fn snapshot_digest_material(
+        &self,
+        sweep_epoch: u64,
+        cutoff: u64,
+        pin_generation: u64,
+        gc_protection_generation: u64,
+    ) -> Vec<u8> {
+        let rows = self.snapshot_rows(cutoff);
+        let mut out = Vec::new();
+        out.extend_from_slice(b"engram/gc-snapshot");
+        out.push(1);
+        out.extend_from_slice(&sweep_epoch.to_le_bytes());
+        out.extend_from_slice(&cutoff.to_le_bytes());
+        out.extend_from_slice(&pin_generation.to_le_bytes());
+        out.extend_from_slice(&gc_protection_generation.to_le_bytes());
+        out.extend_from_slice(&(self.state.heads.len() as u32).to_le_bytes());
+        for (device, head) in &self.state.heads {
+            out.extend_from_slice(device);
+            push_head_ref(&mut out, head);
+        }
+        out.extend_from_slice(&(rows.len() as u64).to_le_bytes());
+        for row in rows {
+            out.extend_from_slice(&row.object_id);
+            out.push(row.object_type);
+            out.extend_from_slice(&row.wire_bytes.to_le_bytes());
+            out.extend_from_slice(&row.upload_seq.to_le_bytes());
+            out.push(u8::from(row.gc_protected));
+            match row.state {
+                ObjectState::UploadPending => out.push(0),
+                ObjectState::Live => out.push(1),
+                ObjectState::Quarantined {
+                    plan_digest,
+                    quarantined_at_ms,
+                } => {
+                    out.push(2);
+                    out.extend_from_slice(&plan_digest);
+                    out.extend_from_slice(&quarantined_at_ms.to_le_bytes());
+                }
+                ObjectState::DeletePending => out.push(3),
+            }
+        }
+        out
+    }
+
+    /// Digest of the complete inventory for a lease. It deliberately covers
+    /// all rows, not just the current page, so a dropped page cannot yield an
+    /// admissible plan.
+    pub fn snapshot_digest(
+        &self,
+        lease_id: [u8; 16],
+    ) -> Result<[u8; 32], GatewayError> {
+        let lease = self
+            .state
+            .sweep
+            .lease
+            .as_ref()
+            .filter(|lease| lease.lease_id == lease_id)
+            .ok_or(GatewayError::Precondition("no matching GC lease"))?;
+        Ok(*blake3::hash(&self.snapshot_digest_material(
+            lease.sweep_epoch,
+            lease.inventory_cutoff,
+            self.state.pin_generation,
+            self.state.gc_protection_generation,
+        ))
+        .as_bytes())
+    }
+
+    fn snapshot_page_inner(
+        &self,
+        lease: Option<[u8; 16]>,
+        cursor: Option<[u8; 16]>,
+        previous_page_digest: [u8; 32],
+        page_size: usize,
+        server_now_ms: u64,
+    ) -> Result<GcSnapshotPage, GatewayError> {
+        let (sweep_epoch, cutoff) = match lease {
+            Some(lease_id) => {
+                let lease = self
+                    .state
+                    .sweep
+                    .lease
+                    .as_ref()
+                    .filter(|lease| {
+                        lease.lease_id == lease_id && lease.expires_do_ms > server_now_ms
+                    })
+                    .ok_or(GatewayError::Precondition("no matching active GC lease"))?;
+                (lease.sweep_epoch, lease.inventory_cutoff)
+            }
+            None => (self.state.sweep.sweep_epoch, self.state.upload_seq_hi),
+        };
+        let rows = self.snapshot_rows(cutoff);
+        let page_size = page_size.clamp(1, GC_SNAPSHOT_PAGE_SIZE);
+        let start = cursor
+            .map(|cursor| {
+                let Some(position) = rows.iter().position(|row| row.object_id == cursor) else {
+                    return Err(GatewayError::Precondition("snapshot cursor is not a row boundary"));
+                };
+                Ok(position + 1)
+            })
+            .transpose()?
+            .unwrap_or(0);
+        let end = (start + page_size).min(rows.len());
+        let page_rows = rows[start..end].to_vec();
+        let next_cursor = (end < rows.len()).then(|| rows[end - 1].object_id);
+        let terminal = next_cursor.is_none();
+        let mut page_material = Vec::new();
+        page_material.extend_from_slice(b"engram/gc-snapshot-page");
+        page_material.extend_from_slice(&previous_page_digest);
+        for row in &page_rows {
+            page_material.extend_from_slice(&row.object_id);
+            page_material.push(row.object_type);
+            page_material.extend_from_slice(&row.wire_bytes.to_le_bytes());
+            page_material.extend_from_slice(&row.upload_seq.to_le_bytes());
+            page_material.push(u8::from(row.gc_protected));
+        }
+        let page_digest = *blake3::hash(&page_material).as_bytes();
+        let snapshot_digest = match lease {
+            Some(lease_id) => self.snapshot_digest(lease_id)?,
+            None => *blake3::hash(&self.snapshot_digest_material(
+                sweep_epoch,
+                cutoff,
+                self.state.pin_generation,
+                self.state.gc_protection_generation,
+            ))
+            .as_bytes(),
+        };
+        Ok(GcSnapshotPage {
+            pin_generation: self.state.pin_generation,
+            gc_protection_generation: self.state.gc_protection_generation,
+            sweep_epoch,
+            inventory_cutoff: cutoff,
+            server_now_ms,
+            heads: self.state.heads.clone(),
+            rows: page_rows,
+            next_cursor,
+            terminal,
+            total_count: rows.len() as u64,
+            page_digest,
+            snapshot_digest,
+        })
+    }
+
+    /// Lease-bound paged snapshot. `previous_page_digest` is supplied by the
+    /// client and is chained into the returned page digest.
+    pub fn gc_snapshot(
+        &self,
+        lease_id: [u8; 16],
+        cursor: Option<[u8; 16]>,
+        previous_page_digest: [u8; 32],
+        page_size: usize,
+        server_now_ms: u64,
+    ) -> Result<GcSnapshotPage, GatewayError> {
+        self.snapshot_page_inner(
+            Some(lease_id),
+            cursor,
+            previous_page_digest,
+            page_size,
+            server_now_ms,
+        )
+    }
+
+    /// Read-only snapshot source for `gc.run { dryRun: true }`.
+    pub fn gc_preview(
+        &self,
+        cursor: Option<[u8; 16]>,
+        previous_page_digest: [u8; 32],
+        page_size: usize,
+        server_now_ms: u64,
+    ) -> GcSnapshotPage {
+        self.snapshot_page_inner(None, cursor, previous_page_digest, page_size, server_now_ms)
+            .expect("preview does not require a lease")
+    }
+
     /// Reconstruct one R2-backed row while the post-reseed freeze is
     /// active. The Worker supplies the type parsed from the actual
     /// header; an unknown label is retained as ProtectedUnknown.
@@ -1994,8 +2287,6 @@ impl Gateway {
             .ok_or(GatewayError::Precondition("no account"))?;
         verify_req(req, op_body, roster, self.state.account_generation)
             .map_err(GatewayError::Req)?;
-        self.expire_restore_pins(now_do_ms)?;
-        self.expire_reservations(now_do_ms)?;
         let plan = GcPlan::from_body(op_body)?;
         let recomputed = plan.compute_digest(
             req.account_id,
@@ -2005,6 +2296,14 @@ impl Gateway {
         if recomputed != plan.plan_digest || req.resource_id != plan.plan_digest {
             return Err(GatewayError::Precondition("GC plan digest mismatch"));
         }
+        if let Some(receipt) = self.state.applied_plans.get(&plan.plan_digest) {
+            return Ok(GatewayOk::GcPlanAlreadyApplied {
+                phase: receipt.phase,
+                affected_count: receipt.affected_count,
+            });
+        }
+        self.expire_restore_pins(now_do_ms)?;
+        self.expire_reservations(now_do_ms)?;
         let lease = self
             .state
             .sweep
@@ -2024,6 +2323,9 @@ impl Gateway {
             || plan.gc_protection_generation != self.state.gc_protection_generation
         {
             return Err(GatewayError::Precondition("GC protection snapshot moved"));
+        }
+        if plan.snapshot_digest != self.snapshot_digest(plan.lease_id)? {
+            return Err(GatewayError::Precondition("GC snapshot digest mismatch"));
         }
 
         let wire = self
@@ -2091,7 +2393,7 @@ impl Gateway {
                 .objects
                 .get(&candidate.object_id)
                 .ok_or(GatewayError::Precondition("GC candidate missing"))?;
-            if !matches!(row.object_type, x if x == ObjectType::Chunk as u8 || x == ObjectType::Slab as u8)
+            if !ObjectType::is_gc_collectible_u8(row.object_type)
                 || row.object_type == PROTECTED_UNKNOWN
                 || row.object_type != candidate.object_type
                 || row.upload_seq != candidate.upload_seq
@@ -2879,6 +3181,9 @@ impl Gateway {
         let mut closure = BTreeSet::new();
         closure.extend(reservation.pins.iter().copied());
         closure.extend(reservation.upload_ids.iter().copied());
+        if closure.len() > MAX_CLOSURE_IDS {
+            return Err(GatewayError::Precondition("publication closure exceeds configured cap"));
+        }
         self.state.heads.insert(pseudonym, new_ref);
         self.state.head_closures.insert(pseudonym, closure);
         self.state.closure_incomplete.remove(&pseudonym);
@@ -4313,6 +4618,7 @@ mod gc_tests {
         q_plan_digest: Option<[u8; 32]>,
     ) -> GcPlan {
         GcPlan {
+            snapshot_digest: gw.snapshot_digest(lease_id).unwrap_or([0; 32]),
             phase,
             lease_id,
             sweep_epoch,

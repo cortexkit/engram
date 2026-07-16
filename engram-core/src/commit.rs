@@ -16,6 +16,7 @@
 //! encoding is forward-stable).
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use std::collections::BTreeMap;
 
 pub const CTX_COMMIT: &str = "engram/v1/commit";
 pub const CTX_ENTRIES: &str = "engram/v1/entries";
@@ -554,6 +555,268 @@ pub fn decode_manifest_plaintext(bytes: &[u8]) -> Option<(SignedCommit, Vec<Entr
     Some((SignedCommit { header, sig }, entries))
 }
 
+/// The format-feature bits understood by this version of the manifest
+/// walker. A resolver must reject a future format rather than walking only
+/// the fields it happens to know about.
+pub const KNOWN_MANIFEST_FEATURE_BITS: u64 = 0;
+
+/// A reference emitted by the authenticated manifest walker. The object type
+/// is part of the reference's semantic position: a `Whole` ref is a Chunk,
+/// while a `Slice` ref is a Slab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestRef {
+    pub object_id: [u8; 16],
+    pub object_type: crate::envelope::ObjectType,
+    pub digest: [u8; 32],
+    pub encoding_id: u8,
+    pub key_epoch: u32,
+    pub raw_len: u64,
+}
+
+impl DataRef {
+    /// Visit every payload reference in this data-ref variant. The match is
+    /// intentionally exhaustive so adding a new reference-bearing variant
+    /// requires updating the walker.
+    pub fn visit_refs(&self, visit: &mut impl FnMut(ManifestRef)) {
+        match self {
+            Self::Whole { obj } => visit(ManifestRef {
+                object_id: obj.object_id,
+                object_type: crate::envelope::ObjectType::Chunk,
+                digest: obj.digest,
+                encoding_id: obj.encoding_id,
+                key_epoch: obj.key_epoch,
+                raw_len: obj.raw_len,
+            }),
+            Self::Slice { slab, offset: _, len: _ } => visit(ManifestRef {
+                object_id: slab.object_id,
+                object_type: crate::envelope::ObjectType::Slab,
+                digest: slab.digest,
+                encoding_id: slab.encoding_id,
+                key_epoch: slab.key_epoch,
+                raw_len: slab.raw_len,
+            }),
+        }
+    }
+}
+
+impl Item {
+    /// Visit all reference-bearing fields of an item. Every field is named in
+    /// the destructuring pattern so a new field cannot silently be skipped.
+    pub fn visit_refs(&self, visit: &mut impl FnMut(ManifestRef)) {
+        let Self {
+            path: _,
+            kind: _,
+            mode: _,
+            raw_len: _,
+            digest: _,
+            data,
+            symlink_target: _,
+        } = self;
+        for data_ref in data {
+            data_ref.visit_refs(visit);
+        }
+    }
+}
+
+impl Entry {
+    /// Visit every reference in a versioned entry body.
+    pub fn visit_refs(&self, visit: &mut impl FnMut(ManifestRef)) {
+        let Self {
+            entry_id: _,
+            adapter_version: _,
+            class: _,
+            capture_stamp: _,
+            cursor_authority: _,
+            items,
+        } = self;
+        for item in items {
+            item.visit_refs(visit);
+        }
+    }
+}
+
+impl CommitHeader {
+    /// Visit header archive objects. Commit parents are commit references,
+    /// not Chunk/Slab payloads, and are intentionally not returned here.
+    pub fn visit_refs(&self, visit: &mut impl FnMut(ManifestRef)) {
+        let Self {
+            fmt_features: _,
+            writer_device_id: _,
+            writer_device_seq: _,
+            control_head: _,
+            parents: _,
+            key_epoch: _,
+            entries_hash: _,
+            state_root: _,
+            checkpoint: _,
+            checkpoint_anchors: _,
+            header_archives,
+        } = self;
+        for archive in header_archives {
+            let (obj, _, _, _) = archive;
+            visit(ManifestRef {
+                object_id: obj.object_id,
+                object_type: crate::envelope::ObjectType::HeaderArchive,
+                digest: obj.digest,
+                encoding_id: obj.encoding_id,
+                key_epoch: obj.key_epoch,
+                raw_len: obj.raw_len,
+            });
+        }
+    }
+}
+
+/// Visit references in the complete manifest body and header.
+pub fn visit_refs(
+    commit: &SignedCommit,
+    entries: &[Entry],
+    mut visit: impl FnMut(ManifestRef),
+) -> Result<(), ManifestResolveError> {
+    if commit.header.fmt_features & !KNOWN_MANIFEST_FEATURE_BITS != 0 {
+        return Err(ManifestResolveError::UnknownFeatureBits(
+            commit.header.fmt_features,
+        ));
+    }
+    commit.header.visit_refs(&mut visit);
+    for entry in entries {
+        entry.visit_refs(&mut visit);
+    }
+    Ok(())
+}
+
+/// The resolver's typed fail-closed outcomes. Callers should treat every
+/// variant as an aborted sweep and create no plan.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ManifestResolveError {
+    #[error("manifest is malformed")]
+    Malformed,
+    #[error("manifest uses unknown feature bits: {0:#x}")]
+    UnknownFeatureBits(u64),
+    #[error("manifest body is not canonical")]
+    NonCanonicalBody,
+    #[error("manifest body hash does not match its header")]
+    BodyHashMismatch,
+    #[error("manifest signature is not authorized")]
+    UnauthorizedSignature,
+    #[error("manifest object id does not match the expected CommitRef")]
+    ObjectIdMismatch,
+    #[error("manifest commit hash does not match the expected CommitRef")]
+    CommitHashMismatch,
+    #[error("manifest key epoch does not match the expected CommitRef")]
+    KeyEpochMismatch,
+    #[error("manifest control head does not match the expected control head")]
+    ControlHeadMismatch,
+    #[error("manifest contains conflicting metadata for object {0:02x?}")]
+    ConflictingReference([u8; 16]),
+}
+
+/// Verify an authenticated manifest when the caller has the object id from
+/// the envelope key context. Keeping this check adjacent to the plaintext
+/// verifier makes the CommitRef/object-id binding hard to omit at call sites.
+pub fn verify_manifest_object(
+    object_id: [u8; 16],
+    plaintext: &[u8],
+    expected: &CommitRef,
+    expected_control_head: Option<[u8; 32]>,
+    authorized_keys: &[VerifyingKey],
+) -> Result<VerifiedManifest, ManifestResolveError> {
+    if object_id != expected.object_id {
+        return Err(ManifestResolveError::ObjectIdMismatch);
+    }
+    verify_manifest_plaintext(plaintext, expected, expected_control_head, authorized_keys)
+}
+
+/// Result of authenticating and exhaustively walking one manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedManifest {
+    pub commit: SignedCommit,
+    pub entries: Vec<Entry>,
+    pub references: Vec<ManifestRef>,
+}
+
+/// Authenticate a decoded manifest against its expected object reference and
+/// the roster keys authorized at the supplied control head. The body is
+/// re-encoded and compared byte-for-byte before references are exposed.
+pub fn verify_manifest_plaintext(
+    plaintext: &[u8],
+    expected: &CommitRef,
+    expected_control_head: Option<[u8; 32]>,
+    authorized_keys: &[VerifyingKey],
+) -> Result<VerifiedManifest, ManifestResolveError> {
+    let header_len = u32::from_le_bytes(
+        plaintext
+            .get(..4)
+            .ok_or(ManifestResolveError::Malformed)?
+            .try_into()
+            .map_err(|_| ManifestResolveError::Malformed)?,
+    ) as usize;
+    if header_len > 1 << 20 {
+        return Err(ManifestResolveError::Malformed);
+    }
+    let header_bytes = plaintext
+        .get(4..4 + header_len)
+        .ok_or(ManifestResolveError::Malformed)?;
+    let header = decode_header(header_bytes).ok_or(ManifestResolveError::Malformed)?;
+    let sig_at = 4 + header_len;
+    let sig: [u8; 64] = plaintext
+        .get(sig_at..sig_at + 64)
+        .ok_or(ManifestResolveError::Malformed)?
+        .try_into()
+        .map_err(|_| ManifestResolveError::Malformed)?;
+    let body_len_at = sig_at + 64;
+    let body_len = u32::from_le_bytes(
+        plaintext
+            .get(body_len_at..body_len_at + 4)
+            .ok_or(ManifestResolveError::Malformed)?
+            .try_into()
+            .map_err(|_| ManifestResolveError::Malformed)?,
+    ) as usize;
+    let body_at = body_len_at + 4;
+    let body = plaintext
+        .get(body_at..body_at + body_len)
+        .filter(|_| plaintext.len() == body_at + body_len)
+        .ok_or(ManifestResolveError::Malformed)?;
+    let entries = decode_body(body).ok_or(ManifestResolveError::Malformed)?;
+    if encode_header(&header) != header_bytes || encode_body(&entries) != body {
+        return Err(ManifestResolveError::NonCanonicalBody);
+    }
+    let commit = SignedCommit { header, sig };
+    if !commit.body_matches(&entries) {
+        return Err(ManifestResolveError::BodyHashMismatch);
+    }
+    if commit.commit_hash() != expected.commit_hash {
+        return Err(ManifestResolveError::CommitHashMismatch);
+    }
+    if commit.header.key_epoch != expected.key_epoch {
+        return Err(ManifestResolveError::KeyEpochMismatch);
+    }
+    if let Some(control_head) = expected_control_head {
+        if commit.header.control_head != control_head {
+            return Err(ManifestResolveError::ControlHeadMismatch);
+        }
+    }
+    if !authorized_keys.iter().any(|key| commit.verify(key)) {
+        return Err(ManifestResolveError::UnauthorizedSignature);
+    }
+    let mut references = Vec::new();
+    visit_refs(&commit, &entries, |reference| references.push(reference))?;
+    let mut by_id: BTreeMap<[u8; 16], ManifestRef> = BTreeMap::new();
+    for reference in &references {
+        if let Some(previous) = by_id.insert(reference.object_id, reference.clone()) {
+            if previous != *reference {
+                return Err(ManifestResolveError::ConflictingReference(
+                    reference.object_id,
+                ));
+            }
+        }
+    }
+    Ok(VerifiedManifest {
+        commit,
+        entries,
+        references,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -817,6 +1080,53 @@ mod decode_tests {
     }
 
     /// Body decode enforces the reserved-variant and bound rules.
+    #[test]
+    fn authenticated_resolver_visits_every_reference_and_rejects_unknown_bits() {
+        let (mut sc, entries) = full_commit();
+        sc.header.fmt_features = 0;
+        sc = SignedCommit::build(sc.header, &entries, &SigningKey::from_bytes(&[0x42; 32]));
+        let plaintext = sc.to_manifest_plaintext(&entries);
+        let expected = CommitRef {
+            object_id: [0x99; 16],
+            commit_hash: sc.commit_hash(),
+            key_epoch: 0,
+            encoding_id: 1,
+        };
+        let key = SigningKey::from_bytes(&[0x42; 32]);
+        let verified = verify_manifest_object(
+            expected.object_id,
+            &plaintext,
+            &expected,
+            None,
+            &[key.verifying_key()],
+        )
+        .unwrap();
+        let ids: std::collections::BTreeSet<_> = verified
+            .references
+            .iter()
+            .map(|reference| reference.object_id)
+            .collect();
+        assert_eq!(ids, [[2; 16], [4; 16], [6; 16]].into_iter().collect());
+
+        let mut unknown_header = sc.header.clone();
+        unknown_header.fmt_features = 1;
+        let unknown = SignedCommit::build(unknown_header, &entries, &key);
+        let unknown_plaintext = unknown.to_manifest_plaintext(&entries);
+        let unknown_expected = CommitRef {
+            commit_hash: unknown.commit_hash(),
+            ..expected
+        };
+        assert!(matches!(
+            verify_manifest_plaintext(
+                &unknown_plaintext,
+                &unknown_expected,
+                None,
+                &[key.verifying_key()]
+            ),
+            Err(ManifestResolveError::UnknownFeatureBits(1))
+        ));
+    }
+
     #[test]
     fn decode_body_strictness() {
         let (sc, entries) = full_commit();

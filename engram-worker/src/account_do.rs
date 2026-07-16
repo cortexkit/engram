@@ -100,6 +100,14 @@ impl DurableObject for EngramAccountDo {
                 self.authorize_upload(oid).await
             }
             (Method::Get, p) if p.ends_with("/state") => self.read_view().await,
+            (Method::Get, p) if p.ends_with("/gc-snapshot") => self.read_gc_snapshot(&req, true).await,
+            (Method::Get, p) if p.ends_with("/gc-preview") => self.read_gc_snapshot(&req, false).await,
+            (Method::Get, p) if p.contains("/gc-plan-status/") => self.read_gc_plan_status(&req).await,
+            (Method::Put, p) if p.contains("/gc-plan-preimage/") => {
+                let account = p.trim_matches('/').split('/').nth(1).unwrap_or_default();
+                let digest = p.trim_matches('/').split('/').nth(3).unwrap_or_default();
+                self.put_gc_plan_preimage(account, digest, &mut req).await
+            }
             (Method::Get, p) if p.ends_with("/inventory") => {
                 let lease = req
                     .url()?
@@ -133,6 +141,7 @@ impl DurableObject for EngramAccountDo {
             _ => Response::error("not found", 404),
         }
     }
+
 
     async fn alarm(&self) -> Result<Response> {
         if !self.rebuilding() {
@@ -170,6 +179,89 @@ impl DurableObject for EngramAccountDo {
         self.reconstruction_account.borrow_mut().take();
         self.state.storage().delete_alarm().await?;
         Response::ok("reconstruction complete")
+    }
+}
+
+impl EngramAccountDo {
+    async fn read_gc_snapshot(&self, request: &Request, lease_bound: bool) -> Result<Response> {
+        let url = request.url()?;
+        let query = url.query_pairs();
+        let get = |name: &str| {
+            query
+                .clone()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.into_owned())
+        };
+        let cursor = get("cursor")
+            .as_deref()
+            .map(|value| required_hex::<16>(value, "snapshot cursor"))
+            .transpose()?;
+        let previous_digest = get("previousDigest")
+            .or_else(|| get("prevDigest"))
+            .as_deref()
+            .map(|value| required_hex::<32>(value, "snapshot digest"))
+            .transpose()?
+            .unwrap_or([0; 32]);
+        let page_size = get("pageSize")
+            .as_deref()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(engram_core::cloud::gateway::GC_SNAPSHOT_PAGE_SIZE);
+        let gateway = self.checkout_gateway(BootstrapAuthz::default()).await?;
+        let server_now_ms = Date::now()
+            .as_millis()
+            .max(gateway.snapshot().last_do_ms);
+        let page = if lease_bound {
+            let lease = get("lease")
+                .as_deref()
+                .map(|value| required_hex::<16>(value, "GC lease"))
+                .transpose()?
+                .ok_or_else(|| Error::RustError("GC snapshot requires lease".into()))?;
+            gateway
+                .gc_snapshot(lease, cursor, previous_digest, page_size, server_now_ms)
+                .map_err(internal_gateway_error)?
+        } else {
+            gateway.gc_preview(cursor, previous_digest, page_size, server_now_ms)
+        };
+        self.drop_cache();
+        Response::from_json(&gc_snapshot_json(&page))
+    }
+
+    async fn read_gc_plan_status(&self, request: &Request) -> Result<Response> {
+        let path = request.path();
+        let digest = path
+            .trim_matches('/')
+            .split('/')
+            .nth(3)
+            .ok_or_else(|| Error::RustError("missing plan digest".into()))?
+            .to_string();
+        let digest = required_hex::<32>(&digest, "plan digest")?;
+        let state = self.load_state().await?;
+        let payload = match state.applied_plans.get(&digest) {
+            Some(plan) => serde_json::json!({
+                "status": "applied",
+                "phase": plan.phase,
+                "affectedCount": plan.affected_count,
+                "appliedAtMs": plan.applied_at_ms,
+                "chainSeq": plan.chain_seq,
+            }),
+            None => serde_json::json!({"status": "unknown"}),
+        };
+        Response::from_json(&payload)
+    }
+
+    async fn put_gc_plan_preimage(
+        &self,
+        account: &str,
+        digest: &str,
+        request: &mut Request,
+    ) -> Result<Response> {
+        let digest = required_hex::<32>(digest, "plan digest")?;
+        let body = request.bytes().await?;
+        if *blake3::hash(&body).as_bytes() != digest {
+            return Response::error("plan digest does not match body", 400);
+        }
+        self.persist_plan_preimage(account, digest, &body).await?;
+        Response::from_json(&serde_json::json!({"ok":"preimage_stored","digest":hex(&digest)}))
     }
 }
 
@@ -299,7 +391,7 @@ impl EngramAccountDo {
             Ok(gateway) => gateway,
             Err(_) => return Response::error("gateway load failed", 500),
         };
-        let now = Date::now().as_millis();
+        let now = Date::now().as_millis().max(gateway.snapshot().last_do_ms);
         match gateway.process(body, now) {
             Ok(ok) => {
                 if matches!(ok, GatewayOk::Reseeded { .. }) {
@@ -361,6 +453,9 @@ impl EngramAccountDo {
                     }
                     GatewayOk::DeletePending { count, plan_digest } => {
                         serde_json::json!({"ok":"delete_pending","count":count,"planDigest":hex(&plan_digest),"retry":"POST /account/<id>/gc-delete"})
+                    }
+                    GatewayOk::GcPlanAlreadyApplied { phase, affected_count } => {
+                        serde_json::json!({"ok":"gc_plan_already_applied","phase":phase,"count":affected_count})
                     }
                     GatewayOk::Unquarantined { count } => {
                         serde_json::json!({"ok":"unquarantined","count":count})
@@ -1093,6 +1188,67 @@ fn required_hex<const N: usize>(value: &str, label: &str) -> Result<[u8; N]> {
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn gc_snapshot_json(page: &engram_core::cloud::gateway::GcSnapshotPage) -> serde_json::Value {
+    let heads = page
+        .heads
+        .iter()
+        .map(|(device, head)| {
+            (
+                hex(device),
+                serde_json::json!({
+                    "objectId": hex(&head.0),
+                    "commitHash": hex(&head.1),
+                    "keyEpoch": head.2,
+                    "encodingId": head.3,
+                }),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
+    let rows = page
+        .rows
+        .iter()
+        .map(|row| {
+            let (q_plan_digest, quarantined_at_ms) = match &row.state {
+                ObjectState::Quarantined {
+                    plan_digest,
+                    quarantined_at_ms,
+                } => (Some(hex(plan_digest)), Some(*quarantined_at_ms)),
+                _ => (None, None),
+            };
+            serde_json::json!({
+                "objectId": hex(&row.object_id),
+                "type": row.object_type,
+                "state": match row.state {
+                    ObjectState::UploadPending => "upload_pending",
+                    ObjectState::Live => "live",
+                    ObjectState::Quarantined { .. } => "quarantined",
+                    ObjectState::DeletePending => "delete_pending",
+                },
+                "wireBytes": row.wire_bytes,
+                "uploadSeq": row.upload_seq,
+                "gcProtected": row.gc_protected,
+                "qPlanDigest": q_plan_digest,
+                "quarantinedAtMs": quarantined_at_ms,
+                "deleteNotBefore": row.delete_not_before_ms,
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::json!({
+        "pinGeneration": page.pin_generation,
+        "gcProtectionGeneration": page.gc_protection_generation,
+        "sweepEpoch": page.sweep_epoch,
+        "inventoryCutoff": page.inventory_cutoff,
+        "serverNowMs": page.server_now_ms,
+        "heads": heads,
+        "rows": rows,
+        "nextCursor": page.next_cursor.map(|cursor| hex(&cursor)),
+        "terminal": page.terminal,
+        "totalCount": page.total_count,
+        "pageDigest": hex(&page.page_digest),
+        "snapshotDigest": hex(&page.snapshot_digest),
+    })
 }
 
 fn hex_to_array<const N: usize>(s: &str) -> Option<[u8; N]> {

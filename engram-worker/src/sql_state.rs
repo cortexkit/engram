@@ -1089,26 +1089,45 @@ fn emit_object(sql: &SqlStorage, view: &GatewayHydration, key: &[u8; 16]) -> Res
 }
 
 fn emit_head(sql: &SqlStorage, view: &GatewayHydration, key: &[u8; 16]) -> Result<()> {
-    exec(
-        sql,
-        "DELETE FROM head_closures WHERE device_pseudonym=?",
-        vec![key.to_vec().into()],
-    )?;
+    // Keep unchanged closure rows in place. This makes head publication a
+    // bounded SET-DIFF in SQL instead of briefly removing every protection
+    // row during a large-head replacement.
+    let existing: Vec<ClosureSqlRow> = sql
+        .exec(
+            "SELECT device_pseudonym,object_id FROM head_closures WHERE device_pseudonym=?",
+            vec![key.to_vec().into()],
+        )?
+        .to_array()?;
+    let existing = existing
+        .into_iter()
+        .map(|row| id(row.object_id, "head closure object"))
+        .collect::<Result<std::collections::BTreeSet<_>>>()?;
+    let desired = view.head_closures.get(key).cloned().unwrap_or_default();
+    for object in existing.difference(&desired) {
+        exec(
+            sql,
+            "DELETE FROM head_closures WHERE device_pseudonym=? AND object_id=?",
+            vec![key.to_vec().into(), object.to_vec().into()],
+        )?;
+    }
+    for object in desired.difference(&existing) {
+        exec(
+            sql,
+            "INSERT OR REPLACE INTO head_closures(device_pseudonym,object_id) VALUES(?,?)",
+            vec![key.to_vec().into(), object.to_vec().into()],
+        )?;
+    }
     if let Some(head) = view.heads.get(key) {
         exec(sql, "INSERT OR REPLACE INTO heads(device_pseudonym,object_id,commit_hash,key_epoch,encoding_id,closure_complete) VALUES(?,?,?,?,?,?)", vec![key.to_vec().into(), head.0.to_vec().into(), head.1.to_vec().into(), (head.2 as i64).into(), (head.3 as i64).into(), (!view.closure_incomplete.contains(key) as i64).into()])?;
-        if let Some(closure) = view.head_closures.get(key) {
-            for object in closure {
-                exec(
-                    sql,
-                    "INSERT OR REPLACE INTO head_closures(device_pseudonym,object_id) VALUES(?,?)",
-                    vec![key.to_vec().into(), object.to_vec().into()],
-                )?;
-            }
-        }
     } else {
         exec(
             sql,
             "DELETE FROM heads WHERE device_pseudonym=?",
+            vec![key.to_vec().into()],
+        )?;
+        exec(
+            sql,
+            "DELETE FROM head_closures WHERE device_pseudonym=?",
             vec![key.to_vec().into()],
         )?;
     }
@@ -1779,6 +1798,7 @@ mod tests {
         let current = sim.hydrate();
         let lease = current.sweep.lease.clone().unwrap();
         let mut quarantine = GcPlan {
+            snapshot_digest: gateway.snapshot_digest(lease.lease_id).unwrap(),
             phase: 1,
             lease_id: lease.lease_id,
             sweep_epoch: lease.sweep_epoch,
@@ -1860,6 +1880,7 @@ mod tests {
             _ => panic!("Q state"),
         };
         let mut deletion = GcPlan {
+            snapshot_digest: gateway.snapshot_digest(lease.lease_id).unwrap(),
             phase: 2,
             lease_id: lease.lease_id,
             sweep_epoch: lease.sweep_epoch,

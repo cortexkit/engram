@@ -51,6 +51,7 @@ const BACKUP_STATUS_OP: &str = "backup.status";
 const BACKUP_RUN_OP: &str = "backup.run";
 const RESTORE_RUN_OP: &str = "restore.run";
 const GC_UNQUARANTINE_OP: &str = "gc.unquarantine";
+const GC_RUN_OP: &str = "gc.run";
 const ENROLL_OP: &str = "engram.enroll";
 const VERIFY_OP: &str = "backup.verify";
 const RECOVER_OP: &str = "engram.recover";
@@ -214,14 +215,84 @@ impl ModuleConfig {
 /// persistence (still honest — store presence is itself reported).
 /// The keystore holds enrollment (device keys, BMKs) in a 0600 file
 /// outside every catalog root.
+/// The recovery variant is reserved for boot-time replay before a normal
+/// request can be admitted.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunKind {
+    Backup,
+    Restore,
+    GarbageCollection,
+    Rescue,
+    WalRecovery,
+}
+
+/// One module-level guard covers every flow that can change the local or
+/// remote restore surface. Holding the mutex for the whole synchronous run
+/// prevents scheduler work from interleaving with a manual restore.
+struct RunGuard<'a> {
+    slot: std::sync::MutexGuard<'a, Option<RunKind>>,
+}
+
+impl<'a> RunGuard<'a> {
+    fn acquire(state: &'a EngramState, kind: RunKind) -> Result<Self, (String, String)> {
+        let mut slot = state
+            .run_slot
+            .lock()
+            .map_err(|_| ("busy".into(), "run guard is poisoned".into()))?;
+        if slot.is_some() {
+            return Err(("busy".into(), "another engram run is already active".into()));
+        }
+        *slot = Some(kind);
+        Ok(Self { slot })
+    }
+
+    fn set_kind(&mut self, kind: RunKind) {
+        *self.slot = Some(kind);
+    }
+}
+
+impl Drop for RunGuard<'_> {
+    fn drop(&mut self) {
+        *self.slot = None;
+    }
+}
+
+/// Releases an unconsumed GC lease on every aborted path. Once the plan is
+/// applied the guard is disarmed because the server has already consumed it.
+struct GcLeaseGuard<'a> {
+    target: &'a cloud::CloudTarget,
+    account_id: [u8; 16],
+    device_seed: [u8; 32],
+    control_head: [u8; 32],
+    lease_id: [u8; 16],
+    armed: bool,
+}
+
+impl GcLeaseGuard<'_> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for GcLeaseGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.target.gc_lease_release(
+                self.account_id,
+                self.device_seed,
+                self.control_head,
+                self.lease_id,
+            );
+        }
+    }
+}
+
 #[derive(Default)]
 struct EngramState {
     store: Option<engram_store::EngramStore>,
     keystore: Option<keystore::KeystoreFile>,
-    /// One capture at a time — manual backup.run and the §14 scheduler
-    /// serialize here (design §7: one publication per device; the
-    /// loser reports `busy`, never queues silently).
-    capture_busy: std::sync::atomic::AtomicBool,
+    run_slot: std::sync::Mutex<Option<RunKind>>,
 }
 
 impl EngramState {
@@ -300,6 +371,22 @@ impl EngramState {
             }
         }
 
+        let wal = self
+            .store
+            .as_ref()
+            .and_then(|store| store.gc_plan_wal_rows().ok())
+            .map(|rows| {
+                json!({
+                    "rows": rows.len(),
+                    "orphaned": rows.iter().filter(|row| row.state == engram_store::GcPlanWalState::Orphaned).count(),
+                    "abandoned": rows.iter().filter(|row| row.state == engram_store::GcPlanWalState::Abandoned).count(),
+                })
+            })
+            .unwrap_or_else(|| json!({"rows": 0, "orphaned": 0, "abandoned": 0}));
+        let last_sweeps = json!({
+            "q": self.store.as_ref().and_then(|store| store.latest_gc_sweep(1).ok().flatten()).map(|row| row.completed_at),
+            "d": self.store.as_ref().and_then(|store| store.latest_gc_sweep(2).ok().flatten()).map(|row| row.completed_at),
+        });
         let gc = match (enrollment.as_ref(), cloud_target(params)) {
             (Some(keystore), Some(target)) => match target.gc_status() {
                 Ok(status) => json!({
@@ -307,14 +394,18 @@ impl EngramState {
                     "alert": status.gc_alert,
                     "pendingR2Deletes": status.pending_r2_deletes,
                     "quarantines": status.quarantines,
+                    "wal": wal.clone(),
+                    "lastSweeps": last_sweeps.clone(),
                 }),
                 Err(error) => json!({
                     "configured": true,
                     "error": format!("{error:?}"),
                     "account": hex16(&keystore.account_id),
+                    "wal": wal.clone(),
+                    "lastSweeps": last_sweeps.clone(),
                 }),
             },
-            _ => json!({"configured": false}),
+            _ => json!({"configured": false, "wal": wal.clone(), "lastSweeps": last_sweeps}),
         };
 
         json!({
@@ -491,6 +582,216 @@ fn hex_to_16(s: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
+fn hex_to_32(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn gc_snapshot_pages(
+    target: &cloud::CloudTarget,
+    account_id: [u8; 16],
+    lease_id: [u8; 16],
+) -> Result<(Vec<cloud::GcSnapshotRow>, cloud::GcSnapshotPage), String> {
+    let mut cursor = None;
+    let mut previous = [0u8; 32];
+    let mut previous_cursor = None;
+    let mut rows = Vec::new();
+    let mut first = None;
+    let mut snapshot_digest = None;
+    loop {
+        let page = target
+            .gc_snapshot(account_id, lease_id, cursor, previous)
+            .map_err(|error| format!("{error:?}"))?;
+        if !cloud::verify_gc_page_digest(previous, &page) {
+            return Err("GC snapshot page digest mismatch".into());
+        }
+        if snapshot_digest.get_or_insert_with(|| page.snapshot_digest.clone()) != &page.snapshot_digest {
+            return Err("GC snapshot digest changed between pages".into());
+        }
+        if first.is_none() {
+            first = Some(page.clone());
+        }
+        rows.extend(page.rows.clone());
+        previous = hex_to_32(&page.page_digest).ok_or("invalid snapshot page digest")?;
+        let next = match page.next_cursor.as_deref() {
+            Some(value) => Some(hex_to_16(value).ok_or("invalid snapshot cursor")?),
+            None => None,
+        };
+        if let Some(next) = next {
+            if previous_cursor.is_some_and(|old| next <= old) {
+                return Err("snapshot cursor is not strictly monotone".into());
+            }
+            previous_cursor = Some(next);
+        }
+        if page.terminal {
+            if next.is_some() || rows.len() as u64 != page.total_count {
+                return Err("GC snapshot terminated before all rows arrived".into());
+            }
+            return Ok((rows, first.unwrap_or(page)));
+        }
+        if next.is_none() {
+            return Err("GC snapshot page omitted terminal cursor".into());
+        }
+        cursor = next;
+    }
+}
+
+fn gc_preview_pages(
+    target: &cloud::CloudTarget,
+    account_id: [u8; 16],
+) -> Result<(Vec<cloud::GcSnapshotRow>, cloud::GcSnapshotPage), String> {
+    let mut cursor = None;
+    let mut previous = [0u8; 32];
+    let mut rows = Vec::new();
+    let mut first = None;
+    let mut snapshot_digest = None;
+    loop {
+        let page = target
+            .gc_preview(account_id, cursor, previous)
+            .map_err(|error| format!("{error:?}"))?;
+        if !cloud::verify_gc_page_digest(previous, &page) {
+            return Err("GC preview page digest mismatch".into());
+        }
+        if snapshot_digest.get_or_insert_with(|| page.snapshot_digest.clone()) != &page.snapshot_digest {
+            return Err("GC preview digest changed between pages".into());
+        }
+        rows.extend(page.rows.clone());
+        if first.is_none() {
+            first = Some(page.clone());
+        }
+        let next = match page.next_cursor.as_deref() {
+            Some(value) => Some(hex_to_16(value).ok_or("invalid preview cursor")?),
+            None => None,
+        };
+        previous = hex_to_32(&page.page_digest).ok_or("invalid preview page digest")?;
+        if page.terminal {
+            if next.is_some() || rows.len() as u64 != page.total_count {
+                return Err("incomplete GC preview".into());
+            }
+            return Ok((rows, first.unwrap_or(page)));
+        }
+        cursor = Some(next.ok_or("non-terminal GC preview omitted cursor")?);
+    }
+}
+
+fn resolve_live_set(
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    page: &cloud::GcSnapshotPage,
+) -> Result<std::collections::BTreeSet<[u8; 16]>, String> {
+    let own = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+    let mut roster = vec![own.verifying_key()];
+    roster.extend(
+        ks.roster_devices
+            .iter()
+            .filter_map(|(pk, _)| ed25519_dalek::VerifyingKey::from_bytes(pk).ok()),
+    );
+    let mut live = std::collections::BTreeSet::new();
+    let mut metadata = std::collections::BTreeMap::new();
+    for head in page.heads.values() {
+        let object_id = hex_to_16(&head.object_id).ok_or("invalid manifest object id")?;
+        let commit_hash = hex_to_32(&head.commit_hash).ok_or("invalid manifest commit hash")?;
+        let wire = target
+            .get_object(&object_id)
+            .map_err(|error| format!("manifest fetch failed: {error:?}"))?
+            .ok_or("manifest object is unavailable")?;
+        let header = engram_core::envelope::parse_header(&wire)
+            .map_err(|_| "manifest envelope header is invalid")?;
+        if header.object_type != engram_core::envelope::ObjectType::Manifest
+            || header.key_epoch != head.key_epoch
+            || header.encoding as u8 != head.encoding_id
+        {
+            return Err("head CommitRef does not bind the manifest envelope".into());
+        }
+        let bmk = ks
+            .bmk_for_epoch(header.key_epoch)
+            .ok_or("manifest key epoch is not present in the keystore")?;
+        let context = engram_core::envelope::ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            key_epoch: header.key_epoch,
+            object_type: header.object_type,
+            object_id,
+            encoding: header.encoding,
+        };
+        let plaintext = engram_core::envelope::open(&bmk, &context, &wire)
+            .map_err(|_| "manifest failed authenticated open")?;
+        let expected = engram_core::commit::CommitRef {
+            object_id,
+            commit_hash,
+            key_epoch: head.key_epoch,
+            encoding_id: head.encoding_id,
+        };
+        let verified = engram_core::commit::verify_manifest_object(
+            object_id,
+            &plaintext,
+            &expected,
+            None,
+            &roster,
+        )
+        .map_err(|error| format!("manifest resolver rejected head: {error}"))?;
+        live.insert(object_id);
+        for reference in verified.references {
+            if let Some(previous) = metadata.insert(reference.object_id, reference.clone()) {
+                if previous != reference {
+                    return Err("conflicting metadata for one manifest reference".into());
+                }
+            }
+            let referenced_wire = target
+                .get_object(&reference.object_id)
+                .map_err(|error| format!("referenced object fetch failed: {error:?}"))?
+                .ok_or("referenced object is unavailable")?;
+            let referenced_header = engram_core::envelope::parse_header(&referenced_wire)
+                .map_err(|_| "referenced object envelope is invalid")?;
+            if referenced_header.object_type != reference.object_type
+                || referenced_header.key_epoch != reference.key_epoch
+                || referenced_header.encoding as u8 != reference.encoding_id
+            {
+                return Err("manifest reference metadata does not bind its object".into());
+            }
+            let referenced_bmk = ks
+                .bmk_for_epoch(reference.key_epoch)
+                .ok_or("referenced object key epoch is not present")?;
+            let referenced_context = engram_core::envelope::ObjectContext {
+                account_id: ks.account_id,
+                keyset_id: ks.keyset_id,
+                key_epoch: reference.key_epoch,
+                object_type: reference.object_type,
+                object_id: reference.object_id,
+                encoding: referenced_header.encoding,
+            };
+            let referenced_plaintext = engram_core::envelope::open(
+                &referenced_bmk,
+                &referenced_context,
+                &referenced_wire,
+            )
+            .map_err(|_| "referenced object failed authenticated open")?;
+            if referenced_plaintext.len() as u64 != reference.raw_len
+                || *blake3::hash(&referenced_plaintext).as_bytes() != reference.digest
+            {
+                return Err("referenced object digest or length mismatch".into());
+            }
+            live.insert(reference.object_id);
+        }
+    }
+    Ok(live)
+}
+
+fn live_set_digest(live: &std::collections::BTreeSet<[u8; 16]>) -> [u8; 32] {
+    let mut material = Vec::with_capacity(16 * live.len() + 24);
+    material.extend_from_slice(b"engram/gc-live-set");
+    for object_id in live {
+        material.extend_from_slice(object_id);
+    }
+    *blake3::hash(&material).as_bytes()
+}
+
 /// The genesis record's wire bytes for keystore retention (the cloud
 /// half publishes them at first contact).
 fn keystore_genesis_wire(out: &engram_core::account::GenesisOutput) -> Vec<u8> {
@@ -530,6 +831,44 @@ fn cloud_target(params: &serde_json::Value) -> Option<cloud::CloudTarget> {
     let base_url = cfg.worker_url?;
     let jwt = config::read_jwt(&cfg.jwt_path?).ok()?;
     Some(cloud::CloudTarget { base_url, jwt })
+}
+
+/// Build and submit a normal signed operation from a verified current chain
+/// and generation. Only a HeadStale response is retried, and only once;
+/// chain-position-bound GC-plan records intentionally do not use this helper.
+fn signed_op_fresh<T, F>(
+    state: &EngramState,
+    target: &cloud::CloudTarget,
+    kf: &keystore::KeystoreFile,
+    mut build: F,
+) -> Result<T, (String, String)>
+where
+    F: FnMut(&cloud::CloudTarget, &keystore::Keystore) -> Result<T, cloud::CloudError>,
+{
+    for attempt in 0..=1 {
+        let ks = state.enrollment().ok_or((
+            "not_enrolled".into(),
+            "run engram.enroll first".into(),
+        ))?;
+        sync_chain(target, &ks, kf)?;
+        let current = state.enrollment().ok_or((
+            "keystore_failed".into(),
+            "keystore disappeared during signed operation".into(),
+        ))?;
+        match build(target, &current) {
+            Ok(value) => return Ok(value),
+            Err(cloud::CloudError::Rejected(status, detail))
+                if attempt == 0
+                    && status == 409
+                    && (detail.to_ascii_lowercase().contains("head")
+                        || detail.to_ascii_lowercase().contains("stale")) => {}
+            Err(error) => return Err(("signed_operation_failed".into(), format!("{error:?}"))),
+        }
+    }
+    Err((
+        "signed_operation_stale".into(),
+        "operation remained stale after one fresh-head retry".into(),
+    ))
 }
 
 /// The §7 COMPLETE-intent digest (V18) over the real wire publication:
@@ -866,22 +1205,8 @@ impl EngramState {
     /// rule (engram-design-v3.md §9) forbids path guessing:
     /// { "descriptorPath": "...", "sourceRoot": "..." }.
     fn backup_run(&self, params: &serde_json::Value) -> Result<serde_json::Value, (String, String)> {
-        // Serialize captures (manual vs scheduler vs double-send).
-        if self
-            .capture_busy
-            .compare_exchange(
-                false,
-                true,
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-            )
-            .is_err()
-        {
-            return Err(("busy".into(), "a capture is already running".into()));
-        }
-        let result = self.backup_run_inner(params);
-        self.capture_busy.store(false, std::sync::atomic::Ordering::Release);
-        result
+        let _guard = RunGuard::acquire(self, RunKind::Backup)?;
+        self.backup_run_inner(params)
     }
 
     fn backup_run_inner(
@@ -1380,6 +1705,7 @@ impl EngramState {
     /// Params: { "generation": u64 (optional, default latest),
     /// "targetRoot": "...", "entry": "..." (optional filter) }.
     fn restore_run(&self, params: &serde_json::Value) -> Result<serde_json::Value, (String, String)> {
+        let _guard = RunGuard::acquire(self, RunKind::Restore)?;
         let Some(ks) = self.enrollment() else {
             return Err(("not_enrolled".into(), "run engram.enroll first".into()));
         };
@@ -1506,39 +1832,34 @@ impl EngramState {
         };
         let manifest_plaintext = engram_core::envelope::open(&bmk0, &manifest_ctx, &manifest_wire)
             .map_err(|_| ("object_corrupt".to_string(), "manifest failed to open".to_string()))?;
-        let (commit, entries) =
-            engram_core::commit::decode_manifest_plaintext(&manifest_plaintext)
-                .ok_or(("object_corrupt".to_string(), "manifest failed to decode".to_string()))?;
-        // Signature verifies against ANY roster device (a recovered
-        // machine restores generations signed by the LOST device — the
-        // keystore's roster snapshot carries every member's pubkey).
+        // Restore and GC share the same authenticated, exhaustive resolver:
+        // the pin must cover every reference the format can carry, not only
+        // today's file-data fields.
         let own_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
-        let mut roster_keys: Vec<[u8; 32]> = vec![own_key.verifying_key().to_bytes()];
-        roster_keys.extend(ks.roster_devices.iter().map(|(pk, _)| *pk));
-        let verified = roster_keys.iter().any(|pk| {
-            ed25519_dalek::VerifyingKey::from_bytes(pk)
-                .map(|vk| commit.verify(&vk))
-                .unwrap_or(false)
-        });
-        if !verified {
-            return Err(("object_corrupt".to_string(), "manifest signature matches no roster device".to_string()));
-        }
-        if !commit.body_matches(&entries) {
-            return Err(("object_corrupt".to_string(), "manifest body mismatch".to_string()));
-        }
-        if commit.commit_hash() != expected_commit_hash {
-            return Err(("object_corrupt".to_string(), "manifest is not the expected generation".to_string()));
-        }
+        let mut roster_keys = vec![own_key.verifying_key()];
+        roster_keys.extend(
+            ks.roster_devices
+                .iter()
+                .filter_map(|(pk, _)| ed25519_dalek::VerifyingKey::from_bytes(pk).ok()),
+        );
+        let expected = engram_core::commit::CommitRef {
+            object_id: manifest_object_id,
+            commit_hash: expected_commit_hash,
+            key_epoch,
+            encoding_id: manifest_ctx.encoding as u8,
+        };
+        let verified = engram_core::commit::verify_manifest_object(
+            manifest_object_id,
+            &manifest_plaintext,
+            &expected,
+            None,
+            &roster_keys,
+        )
+        .map_err(|error| ("object_corrupt".to_string(), format!("manifest resolver: {error}")))?;
+        let entries = verified.entries;
         if let Some(pin) = restore_pin.as_mut() {
             let closure = std::iter::once(manifest_object_id)
-                .chain(entries.iter().flat_map(|entry| {
-                    entry.items.iter().flat_map(|item| {
-                        item.data.iter().map(|data| match data {
-                            engram_core::commit::DataRef::Whole { obj } => obj.object_id,
-                            engram_core::commit::DataRef::Slice { slab, .. } => slab.object_id,
-                        })
-                    })
-                }))
+                .chain(verified.references.into_iter().map(|reference| reference.object_id))
                 .collect::<std::collections::BTreeSet<_>>();
             pin.extend_to_closure(&closure)
                 .map_err(|error| ("restore_pin_failed".to_string(), format!("{error:?}")))?;
@@ -1670,6 +1991,7 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
+        let _guard = RunGuard::acquire(self, RunKind::Rescue)?;
         let Some(keystore) = self.enrollment() else {
             return Err(("not_enrolled".into(), "run engram.enroll first".into()));
         };
@@ -1677,6 +1999,14 @@ impl EngramState {
             "cloud_unconfigured".to_string(),
             "workerUrl and accountJwt are required".to_string(),
         ))?;
+        if params["objectIds"].is_null() {
+            let kf = self.keystore.as_ref().ok_or((
+                "no_storage".into(),
+                "no keystore home".into(),
+            ))?;
+            let rescued = self.gc_rescue_account_wide(&target, &keystore, kf)?;
+            return Ok(json!({"rescued": rescued, "scope": "account"}));
+        }
         let ids = params["objectIds"].as_array().ok_or((
             "invalid_request".to_string(),
             "objectIds must be an array".to_string(),
@@ -1699,6 +2029,546 @@ impl EngramState {
             )
             .map_err(|error| ("gc_rescue_failed".to_string(), format!("{error:?}")))?;
         Ok(json!({"rescued": object_ids.len()}))
+    }
+
+    fn gc_run(&self, params: &serde_json::Value) -> Result<serde_json::Value, (String, String)> {
+        let mut guard = RunGuard::acquire(self, RunKind::GarbageCollection)?;
+        let Some(ks) = self.enrollment() else {
+            return Err(("not_enrolled".into(), "run engram.enroll first".into()));
+        };
+        let target = cloud_target(params).ok_or((
+            "cloud_unconfigured".to_string(),
+            "workerUrl and accountJwt are required".to_string(),
+        ))?;
+        let dry_run = params["dryRun"].as_bool().unwrap_or(false);
+        let phase = match params["phase"].as_str().unwrap_or("auto") {
+            "auto" => "auto",
+            "q" => "q",
+            "d" => "d",
+            _ => return Err(("invalid_request".into(), "phase must be auto, q, or d".into())),
+        };
+        let preflight = if phase == "d" || phase == "auto" {
+            Some(
+                gc_preview_pages(&target, ks.account_id)
+                    .map_err(|error| ("gc_preview_failed".into(), error))?,
+            )
+        } else {
+            None
+        };
+        let d_eligible = preflight.as_ref().is_some_and(|(rows, page)| {
+            rows.iter().any(|row| {
+                row.state == "quarantined"
+                    && row.delete_not_before_ms.is_some_and(|at| page.server_now_ms >= at)
+            })
+        });
+        if phase == "d" && !d_eligible {
+            let drained = (!dry_run)
+                .then(|| target.gc_delete_drain(ks.account_id).ok())
+                .flatten();
+            return Ok(json!({"phase":"d", "planned": 0, "eligible": false, "drain": drained}));
+        }
+        if dry_run {
+            // Preview is deliberately the only source for dryRun. In
+            // particular, do not sync the chain, touch the keystore, acquire
+            // a lease, or create a local WAL row on this path.
+            let (rows, page) = gc_preview_pages(&target, ks.account_id)
+                .map_err(|error| ("gc_preview_failed".into(), error))?;
+            let live_set = resolve_live_set(&target, &ks, &page)
+                .map_err(|error| ("gc_resolver_failed".into(), error))?;
+            let candidates = rows
+                .iter()
+                .filter(|row| {
+                    row.state == "live"
+                        && !row.gc_protected
+                        && engram_core::envelope::ObjectType::is_gc_collectible_u8(row.object_type)
+                        && hex_to_16(&row.object_id).is_some_and(|id| !live_set.contains(&id))
+                })
+                .count();
+            return Ok(json!({
+                "dryRun": true,
+                "phase": phase,
+                "serverNowMs": page.server_now_ms,
+                "sweepEpoch": page.sweep_epoch,
+                "inventoryCutoff": page.inventory_cutoff,
+                "snapshotDigest": page.snapshot_digest,
+                "rows": rows.len(),
+                "candidates": candidates,
+            }));
+        }
+        let Some(kf) = self.keystore.as_ref() else {
+            return Err(("no_storage".into(), "no keystore home".into()));
+        };
+        let _ = sync_chain(&target, &ks, kf)?;
+        let mut ks = self.enrollment().ok_or((
+            "keystore_failed".into(),
+            "keystore disappeared after chain sync".into(),
+        ))?;
+        let alert = target
+            .gc_status()
+            .map_err(|error| ("gc_status_failed".into(), format!("{error:?}")))?;
+        if !alert.quarantines.is_empty() {
+            guard.set_kind(RunKind::Rescue);
+            let rescued = self.gc_rescue_account_wide(&target, &ks, kf)?;
+            guard.set_kind(RunKind::GarbageCollection);
+            if rescued != 0 {
+                let _ = sync_chain(&target, &ks, kf)?;
+                ks = self.enrollment().ok_or((
+                    "keystore_failed".into(),
+                    "keystore disappeared after rescue".into(),
+                ))?;
+            }
+        }
+        guard.set_kind(RunKind::WalRecovery);
+        self.gc_recover_wal(&target, &ks)?;
+        guard.set_kind(RunKind::GarbageCollection);
+        let run_phase = match phase {
+            "q" => 1,
+            "d" => 2,
+            _ if d_eligible => 2,
+            _ => 1,
+        };
+        let mut total_planned = 0u64;
+        let mut last = serde_json::json!({"phase": if run_phase == 1 { "q" } else { "d" }});
+        loop {
+            last = self.gc_run_phase(&target, &ks, kf, run_phase)?;
+            let planned = last["planned"].as_u64().unwrap_or(0);
+            total_planned = total_planned.saturating_add(planned);
+            if planned < engram_core::cloud::gateway::MAX_GC_CANDIDATES as u64 {
+                break;
+            }
+            let _ = sync_chain(&target, &ks, kf)?;
+            ks = self.enrollment().ok_or((
+                "keystore_failed".into(),
+                "keystore disappeared between GC cycles".into(),
+            ))?;
+        }
+        if let Some(object) = last.as_object_mut() {
+            object.insert("plannedTotal".into(), json!(total_planned));
+        }
+        Ok(last)
+    }
+
+
+    fn gc_rescue_account_wide(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        kf: &keystore::KeystoreFile,
+    ) -> Result<usize, (String, String)> {
+        let (rows, page) = gc_preview_pages(target, ks.account_id)
+            .map_err(|error| ("gc_rescue_failed".into(), error))?;
+        let live = resolve_live_set(target, ks, &page);
+        let ids = match live {
+            Ok(live) => rows
+                .iter()
+                .filter(|row| row.state == "quarantined")
+                .filter_map(|row| {
+                    let id = hex_to_16(&row.object_id)?;
+                    live.contains(&id).then_some(id)
+                })
+                .collect::<Vec<_>>(),
+            Err(_) => rows
+                .iter()
+                .filter(|row| row.state == "quarantined")
+                .filter_map(|row| hex_to_16(&row.object_id))
+                .collect::<Vec<_>>(),
+        };
+        let mut rescued = 0;
+        for batch in ids.chunks(engram_core::cloud::gateway::MAX_GC_CANDIDATES) {
+            signed_op_fresh(self, target, kf, |target, current| {
+                target.gc_unquarantine_head(
+                    current.account_id,
+                    current.device_seed,
+                    current.control_head,
+                    batch,
+                )
+            })
+            .map_err(|(code, message)| ("gc_rescue_failed".into(), format!("{code}: {message}")))?;
+            rescued += batch.len();
+        }
+        Ok(rescued)
+    }
+
+    fn gc_recover_wal(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+    ) -> Result<(), (String, String)> {
+        let Some(store) = self.store.as_ref() else {
+            return Err(("no_storage".into(), "no managed storage".into()));
+        };
+        for row in store
+            .gc_plan_wal_rows()
+            .map_err(|error| ("gc_wal_failed".into(), format!("{error:?}")))?
+        {
+            match row.state {
+                engram_store::GcPlanWalState::Prepared => {
+                    target
+                        .gc_plan_preimage(ks.account_id, row.plan_digest, &row.plan_body)
+                        .map_err(|error| ("gc_preimage_failed".into(), format!("recovery: {error:?}")))?;
+                    store
+                        .advance_gc_plan_wal(
+                            row.plan_digest,
+                            engram_store::GcPlanWalState::PreimageStored,
+                        )
+                        .map_err(|error| ("gc_wal_failed".into(), format!("{error:?}")))?;
+                }
+                engram_store::GcPlanWalState::PreimageStored => {
+                    let plan = engram_core::cloud::gateway::GcPlan::from_body(&row.plan_body)
+                        .map_err(|error| ("gc_wal_failed".into(), format!("bad plan: {error:?}")))?;
+                    let chain = target
+                        .get_chain(&ks.account_id, 0)
+                        .map_err(|error| ("chain_unreachable".into(), format!("{error:?}")))?;
+                    if chain
+                        .get(plan.chain_seq as usize)
+                        .is_some_and(|wire| wire == &row.control_record)
+                    {
+                        store
+                            .advance_gc_plan_wal(
+                                row.plan_digest,
+                                engram_store::GcPlanWalState::RecordCommitted,
+                            )
+                            .map_err(|error| ("gc_wal_failed".into(), format!("{error:?}")))?;
+                    } else if chain.len() as u64 == plan.chain_seq {
+                        let current_head = chain
+                            .last()
+                            .and_then(|wire| engram_core::control::record_from_bytes(wire))
+                            .map(|record| engram_core::control::record_hash(&record))
+                            .unwrap_or([0; 32]);
+                        if current_head != plan.chain_parent {
+                            store
+                                .advance_gc_plan_wal(
+                                    row.plan_digest,
+                                    engram_store::GcPlanWalState::Abandoned,
+                                )
+                                .map_err(|error| ("gc_wal_failed".into(), format!("{error:?}")))?;
+                        } else {
+                            target
+                                .gc_append_control_record(
+                                    ks.account_id,
+                                    ks.device_seed,
+                                    current_head,
+                                    row.control_record.clone(),
+                                )
+                                .map_err(|error| ("gc_record_failed".into(), format!("recovery: {error:?}")))?;
+                            store
+                                .advance_gc_plan_wal(
+                                    row.plan_digest,
+                                    engram_store::GcPlanWalState::RecordCommitted,
+                                )
+                                .map_err(|error| ("gc_wal_failed".into(), format!("{error:?}")))?;
+                        }
+                    } else {
+                        store
+                            .advance_gc_plan_wal(
+                                row.plan_digest,
+                                engram_store::GcPlanWalState::Abandoned,
+                            )
+                            .map_err(|error| ("gc_wal_failed".into(), format!("{error:?}")))?;
+                    }
+                }
+                engram_store::GcPlanWalState::RecordCommitted => {
+                    let status = target
+                        .gc_plan_status(ks.account_id, row.plan_digest)
+                        .map_err(|error| ("gc_status_failed".into(), format!("{error:?}")))?;
+                    if status["status"] == "applied" {
+                        store
+                            .advance_gc_plan_wal(
+                                row.plan_digest,
+                                engram_store::GcPlanWalState::Applied,
+                            )
+                            .map_err(|error| ("gc_wal_failed".into(), format!("{error:?}")))?;
+                        continue;
+                    }
+                    let plan = engram_core::cloud::gateway::GcPlan::from_body(&row.plan_body)
+                        .map_err(|error| ("gc_wal_failed".into(), format!("bad plan: {error:?}")))?;
+                    let chain = target
+                        .get_chain(&ks.account_id, 0)
+                        .map_err(|error| ("chain_unreachable".into(), format!("{error:?}")))?;
+                    let current_head = chain
+                        .last()
+                        .and_then(|wire| engram_core::control::record_from_bytes(wire))
+                        .map(|record| engram_core::control::record_hash(&record))
+                        .unwrap_or([0; 32]);
+                    match target.gc_plan_submit(ks.account_id, ks.device_seed, current_head, &plan) {
+                        Ok(_) => {
+                            store
+                                .advance_gc_plan_wal(
+                                    row.plan_digest,
+                                    engram_store::GcPlanWalState::Applied,
+                                )
+                                .map_err(|error| ("gc_wal_failed".into(), format!("{error:?}")))?;
+                        }
+                        Err(cloud::CloudError::Rejected(status, _))
+                            if (400..500).contains(&status) && status != 429 => {
+                            store
+                                .advance_gc_plan_wal(
+                                    row.plan_digest,
+                                    engram_store::GcPlanWalState::Orphaned,
+                                )
+                                .map_err(|error| ("gc_wal_failed".into(), format!("{error:?}")))?;
+                        }
+                        Err(_) => {}
+                    }
+                }
+                engram_store::GcPlanWalState::Applied
+                | engram_store::GcPlanWalState::Orphaned
+                | engram_store::GcPlanWalState::Abandoned => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn gc_run_phase(
+        &self,
+        target: &cloud::CloudTarget,
+        _ks: &keystore::Keystore,
+        kf: &keystore::KeystoreFile,
+        phase: u8,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let Some(store) = self.store.as_ref() else {
+            return Err(("no_storage".into(), "no managed storage".into()));
+        };
+        let mut lease_id = [0u8; 16];
+        getrandom::getrandom(&mut lease_id).expect("OS CSPRNG");
+        let (sweep_epoch, cutoff) = signed_op_fresh(self, target, kf, |target, current| {
+            target.gc_lease_acquire(
+                current.account_id,
+                current.device_seed,
+                current.control_head,
+                lease_id,
+            )
+        })
+        .map_err(|(code, message)| ("gc_lease_failed".into(), format!("{code}: {message}")))?;
+        let ks = self.enrollment().ok_or((
+            "keystore_failed".into(),
+            "keystore disappeared after lease acquisition".into(),
+        ))?;
+        let mut lease_guard = GcLeaseGuard {
+            target,
+            account_id: ks.account_id,
+            device_seed: ks.device_seed,
+            control_head: ks.control_head,
+            lease_id,
+            armed: true,
+        };
+        let snapshot = match gc_snapshot_pages(target, ks.account_id, lease_id) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                return Err(("gc_snapshot_failed".into(), error));
+            }
+        };
+        let live_set = match resolve_live_set(target, &ks, &snapshot.1) {
+            Ok(set) => set,
+            Err(error) => {
+                return Err(("gc_resolver_failed".into(), error));
+            }
+        };
+        let d_cycle = if phase == 2 {
+            snapshot.0.iter().find_map(|row| {
+                if row.state == "quarantined"
+                    && !row.gc_protected
+                    && row.delete_not_before_ms.is_some_and(|at| snapshot.1.server_now_ms >= at)
+                {
+                    Some((row.q_plan_digest.as_deref().and_then(hex_to_32)?, row.quarantined_at_ms?))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        let candidates = snapshot
+            .0
+            .iter()
+            .filter_map(|row| {
+                let id = hex_to_16(&row.object_id)?;
+                if phase == 1 {
+                    (row.state == "live"
+                        && engram_core::envelope::ObjectType::is_gc_collectible_u8(row.object_type)
+                        && !row.gc_protected
+                        && !live_set.contains(&id)
+                        && row.upload_seq <= cutoff)
+                        .then_some(engram_core::cloud::gateway::GcCandidate {
+                            object_id: id,
+                            object_type: row.object_type,
+                            upload_seq: row.upload_seq,
+                            quarantined_at_ms: None,
+                            q_plan_digest: None,
+                        })
+                } else {
+                    let eligible = row.state == "quarantined"
+                        && !row.gc_protected
+                        && !live_set.contains(&id)
+                        && row.delete_not_before_ms.is_some_and(|at| snapshot.1.server_now_ms >= at)
+                        && d_cycle.as_ref().is_some_and(|(digest, at)| {
+                            row.q_plan_digest.as_deref().and_then(hex_to_32) == Some(*digest)
+                                && row.quarantined_at_ms == Some(*at)
+                        });
+                    eligible.then_some(engram_core::cloud::gateway::GcCandidate {
+                        object_id: id,
+                        object_type: row.object_type,
+                        upload_seq: row.upload_seq,
+                        quarantined_at_ms: row.quarantined_at_ms,
+                        q_plan_digest: row.q_plan_digest.as_deref().and_then(hex_to_32),
+                    })
+                }
+            })
+            .take(engram_core::cloud::gateway::MAX_GC_CANDIDATES)
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            if phase == 2 {
+                let _ = target.gc_delete_drain(ks.account_id);
+            }
+            lease_guard.disarm();
+            let _ = target.gc_lease_release(
+                ks.account_id,
+                ks.device_seed,
+                ks.control_head,
+                lease_id,
+            );
+            return Ok(json!({"phase": if phase == 1 { "q" } else { "d" }, "planned": 0}));
+        }
+        signed_op_fresh(self, target, kf, |target, current| {
+            target.gc_lease_renew(
+                current.account_id,
+                current.device_seed,
+                current.control_head,
+                lease_id,
+            )
+        })
+        .map_err(|(code, message)| ("gc_lease_failed".into(), format!("{code}: {message}")))?;
+        let ks = self.enrollment().ok_or((
+            "keystore_failed".into(),
+            "keystore disappeared after lease renewal".into(),
+        ))?;
+        lease_guard.control_head = ks.control_head;
+        lease_guard.device_seed = ks.device_seed;
+        let chain = target
+            .get_chain(&ks.account_id, 0)
+            .map_err(|error| ("chain_unreachable".into(), format!("{error:?}")))?;
+        let records = chain
+            .iter()
+            .map(|wire| engram_core::control::record_from_bytes(wire))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(("chain_invalid".into(), "undecodable control record".into()))?;
+        let chain_seq = records.len() as u64;
+        let chain_parent = records
+            .last()
+            .map(engram_core::control::record_hash)
+            .unwrap_or([0; 32]);
+        let mut expected_heads = std::collections::BTreeMap::new();
+        for (device, head) in &snapshot.1.heads {
+            let device = hex_to_16(device).ok_or((
+                "gc_snapshot_invalid".into(),
+                "invalid snapshot head device id".into(),
+            ))?;
+            expected_heads.insert(
+                device,
+                (
+                    hex_to_16(&head.object_id).ok_or(("gc_snapshot_invalid".into(), "invalid head object id".into()))?,
+                    hex_to_32(&head.commit_hash).ok_or(("gc_snapshot_invalid".into(), "invalid head hash".into()))?,
+                    head.key_epoch,
+                    head.encoding_id,
+                ),
+            );
+        }
+        let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+        let mut plan = engram_core::cloud::gateway::GcPlan {
+            snapshot_digest: hex_to_32(&snapshot.1.snapshot_digest).ok_or((
+                "gc_snapshot_invalid".into(),
+                "invalid snapshot digest".into(),
+            ))?,
+            phase,
+            lease_id,
+            sweep_epoch,
+            inventory_cutoff: cutoff,
+            chain_seq,
+            chain_parent,
+            gc_protection_generation: snapshot.1.gc_protection_generation,
+            expected_pin_generation: snapshot.1.pin_generation,
+            expected_heads,
+            candidates,
+            client_live_set_digest: live_set_digest(&live_set),
+            q_plan_digest: d_cycle.map(|(digest, _)| digest),
+            plan_digest: [0; 32],
+        };
+        let generation = target
+            .current_generation(&ks.account_id)
+            .map_err(|error| ("generation_unavailable".into(), format!("{error:?}")))?;
+        plan.plan_digest = plan
+            .compute_digest(ks.account_id, generation, signer.verifying_key().to_bytes())
+            .map_err(|error| ("gc_plan_invalid".into(), format!("{error:?}")))?;
+        let body = plan
+            .to_body()
+            .map_err(|error| ("gc_plan_invalid".into(), format!("{error:?}")))?;
+        let record = engram_core::control::sign_record(
+            chain_parent,
+            chain_seq,
+            &signer,
+            engram_core::control::RecordBody::GcPlan {
+                plan_digest: plan.plan_digest,
+                sweep_epoch,
+                ts: snapshot.1.server_now_ms,
+            },
+        );
+        let control_wire = engram_core::control::record_to_bytes(&record);
+        store
+            .put_gc_plan_wal(&engram_store::GcPlanWalRow {
+                plan_digest: plan.plan_digest,
+                phase,
+                plan_body: body.clone(),
+                control_record: control_wire.clone(),
+                state: engram_store::GcPlanWalState::Prepared,
+            })
+            .map_err(|error| ("gc_wal_failed".into(), format!("{error:?}")))?;
+        target
+            .gc_plan_preimage(ks.account_id, plan.plan_digest, &body)
+            .map_err(|error| ("gc_preimage_failed".into(), format!("{error:?}")))?;
+        store
+            .advance_gc_plan_wal(plan.plan_digest, engram_store::GcPlanWalState::PreimageStored)
+            .map_err(|error| ("gc_wal_failed".into(), format!("{error:?}")))?;
+        let append = target
+            .gc_append_control_record(
+                ks.account_id,
+                ks.device_seed,
+                ks.control_head,
+                control_wire,
+            )
+            .map_err(|error| ("gc_record_failed".into(), format!("{error:?}")))?;
+        store
+            .advance_gc_plan_wal(plan.plan_digest, engram_store::GcPlanWalState::RecordCommitted)
+            .map_err(|error| ("gc_wal_failed".into(), format!("{error:?}")))?;
+        let new_head = append["head"]
+            .as_str()
+            .and_then(hex_to_32)
+            .ok_or(("gc_record_failed".into(), "append response has no head".into()))?;
+        lease_guard.control_head = new_head;
+        target
+            .gc_plan_submit(ks.account_id, ks.device_seed, new_head, &plan)
+            .map_err(|error| ("gc_submit_failed".into(), format!("{error:?}")))?;
+        let receipt = target
+            .gc_plan_status(ks.account_id, plan.plan_digest)
+            .map_err(|error| ("gc_status_failed".into(), format!("{error:?}")))?;
+        if receipt["status"] != "applied" {
+            return Err(("gc_submit_failed".into(), "server did not return an applied receipt".into()));
+        }
+        store
+            .advance_gc_plan_wal(plan.plan_digest, engram_store::GcPlanWalState::Applied)
+            .map_err(|error| ("gc_wal_failed".into(), format!("{error:?}")))?;
+        store
+            .record_gc_sweep(phase, plan.plan_digest, plan.plan_digest)
+            .map_err(|error| ("gc_sweep_failed".into(), format!("{error:?}")))?;
+        lease_guard.disarm();
+        if phase == 2 {
+            let _ = target.gc_delete_drain(ks.account_id);
+        }
+        Ok(json!({
+            "phase": if phase == 1 { "q" } else { "d" },
+            "planned": plan.candidates.len(),
+            "planDigest": plan.plan_digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+            "snapshotDigest": snapshot.1.snapshot_digest,
+        }))
     }
 }
 
@@ -1774,7 +2644,7 @@ where
         }
         None => (None, None),
     };
-    let state = Arc::new(EngramState { store, keystore, capture_busy: Default::default() });
+    let state = Arc::new(EngramState { store, keystore, run_slot: Default::default() });
 
     // Boot-time plaintext hygiene sweep (§7): stranded WholeDb
     // snapshots and definite-incomplete staging dirs from a crashed
@@ -1852,6 +2722,12 @@ async fn scheduler_loop(state: Arc<EngramState>) {
             signals::sample_network(),
             optin,
         );
+        let q_due = state
+            .store
+            .as_ref()
+            .and_then(|store| store.latest_gc_sweep(1).ok().flatten())
+            .map(|row| now_unix.saturating_mul(1000).saturating_sub(row.completed_at as u64) >= 7 * 24 * 60 * 60 * 1000)
+            .unwrap_or(true);
         let inputs = engram_core::scheduler::SchedulerInputs {
             now_ms: now_unix * 1000,
             on_ac,
@@ -1861,13 +2737,29 @@ async fn scheduler_loop(state: Arc<EngramState>) {
             last_any_capture_ms: last_full_unix * 1000,
             event_trigger_pending: false,
         };
+        // Phase D (the garbage collection delete phase) is intentionally
+        // checked on every scheduler tick, independently of capture cadence.
+        // It still rides the normal upload/network gate.
+        if matches!(
+            engram_core::scheduler::upload_gate(&inputs),
+            engram_core::scheduler::UploadGate::Upload
+        ) && cloud_target(&json!({"phase":"d"})).is_some()
+        {
+            let state = Arc::clone(&state);
+            let outcome = tokio::task::spawn_blocking(move || state.gc_run(&json!({"phase":"d"}))).await;
+            if let Ok(Err((code, message))) = outcome {
+                if code != "gc_snapshot_failed" && code != "gc_resolver_failed" {
+                    eprintln!("engram scheduler: D pass failed [{code}]: {message}");
+                }
+            }
+        }
         match engram_core::scheduler::decide(&inputs) {
             engram_core::scheduler::Decision::RunFull => {
                 let upload = matches!(
                     engram_core::scheduler::upload_gate(&inputs),
                     engram_core::scheduler::UploadGate::Upload
                 );
-                let state = Arc::clone(&state);
+                let run_state = Arc::clone(&state);
                 // Blocking pool — same as the wire-driven path.
                 let outcome = tokio::task::spawn_blocking(move || {
                     // Fleet discovery params; the metered gate drops the
@@ -1878,7 +2770,7 @@ async fn scheduler_loop(state: Arc<EngramState>) {
                     } else {
                         serde_json::json!({"stageOnly": true})
                     };
-                    state.backup_run(&params)
+                    run_state.backup_run(&params)
                 })
                 .await;
                 match outcome {
@@ -1887,6 +2779,17 @@ async fn scheduler_loop(state: Arc<EngramState>) {
                             "engram scheduler: capture ok (generation {}, published {})",
                             r["generation"], r["published"]
                         );
+                        if q_due
+                            && r["published"] == true
+                            && upload
+                            && cloud_target(&json!({"phase":"q"})).is_some()
+                        {
+                            let state = Arc::clone(&state);
+                            let _ = tokio::task::spawn_blocking(move || {
+                                state.gc_run(&json!({"phase":"q"}))
+                            })
+                            .await;
+                        }
                     }
                     Ok(Err((code, msg))) if code == "busy" => {
                         let _ = msg; // manual run in flight — next tick retries
@@ -2195,14 +3098,17 @@ async fn handle_management_request(
                 }
             }
         }
-        RESTORE_RUN_OP | GC_UNQUARANTINE_OP => {
+        RESTORE_RUN_OP | GC_UNQUARANTINE_OP | GC_RUN_OP => {
             let result = {
                 let state = Arc::clone(state);
                 let params = request.params.clone();
                 let rescue = request.method == GC_UNQUARANTINE_OP;
+                let gc = request.method == GC_RUN_OP;
                 tokio::task::spawn_blocking(move || {
                     if rescue {
                         state.gc_unquarantine(&params)
+                    } else if gc {
+                        state.gc_run(&params)
                     } else {
                         state.restore_run(&params)
                     }
@@ -2242,7 +3148,7 @@ async fn handle_management_request(
                 &format!(
                     "unknown method '{other}', expected one of \
                      '{BACKUP_STATUS_OP}', '{BACKUP_RUN_OP}', '{RESTORE_RUN_OP}', \
-                     '{GC_UNQUARANTINE_OP}', '{ENROLL_OP}', '{RECOVER_OP}', '{VERIFY_OP}'"
+                     '{GC_UNQUARANTINE_OP}', '{GC_RUN_OP}', '{ENROLL_OP}', '{RECOVER_OP}', '{VERIFY_OP}'"
                 ),
             )
             .await
@@ -2312,6 +3218,10 @@ fn manifest(module_id: &str) -> ModuleManifest {
                 },
                 ManagementOperation {
                     name: GC_UNQUARANTINE_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: GC_RUN_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
@@ -2525,6 +3435,7 @@ mod tests {
                 BACKUP_RUN_OP,
                 RESTORE_RUN_OP,
                 GC_UNQUARANTINE_OP,
+                GC_RUN_OP,
                 ENROLL_OP,
                 RECOVER_OP,
                 VERIFY_OP,

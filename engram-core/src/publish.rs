@@ -161,6 +161,8 @@ pub fn build_publication(
 ) -> (SignedCommit, DedupSplit, PublicationIntent) {
     let split = journal_to_entries(journal, dedup, key_epoch, capture_stamp);
     let commit = SignedCommit::build(header, &split.entries, signing_key);
+    validate_reference_inventory(&commit, &split.entries, &split.upload_ids, &split.pin_ids)
+        .expect("publication reference inventory diverged from manifest resolver");
     let manifest = CommitRef {
         object_id: manifest_object_id,
         commit_hash: commit.commit_hash(),
@@ -183,6 +185,34 @@ pub fn build_publication(
         object_count,
     };
     (commit, split, intent)
+}
+
+/// Cross-check the independent construction inventory against the manifest
+/// resolver before a publication can be acknowledged. A mismatch is a
+/// builder bug and must abort publication rather than produce an underclosed
+/// head.
+pub fn validate_reference_inventory(
+    commit: &SignedCommit,
+    entries: &[Entry],
+    upload_ids: &[[u8; 16]],
+    pin_ids: &[[u8; 16]],
+) -> Result<(), String> {
+    let mut expected = std::collections::BTreeSet::new();
+    expected.extend(upload_ids.iter().copied());
+    expected.extend(pin_ids.iter().copied());
+    let mut visited = std::collections::BTreeSet::new();
+    crate::commit::visit_refs(commit, entries, |reference| {
+        visited.insert(reference.object_id);
+    })
+    .map_err(|error| error.to_string())?;
+    if expected != visited {
+        return Err(format!(
+            "publication inventory mismatch: builder={}, resolver={}",
+            expected.len(),
+            visited.len()
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

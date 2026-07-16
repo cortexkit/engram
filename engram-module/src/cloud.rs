@@ -30,6 +30,81 @@ pub struct GcStatus {
     pub pending_r2_deletes: u64,
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct GcSnapshotHead {
+    #[serde(rename = "objectId")]
+    pub object_id: String,
+    #[serde(rename = "commitHash")]
+    pub commit_hash: String,
+    #[serde(rename = "keyEpoch")]
+    pub key_epoch: u32,
+    #[serde(rename = "encodingId")]
+    pub encoding_id: u8,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct GcSnapshotRow {
+    #[serde(rename = "objectId")]
+    pub object_id: String,
+    #[serde(rename = "type")]
+    pub object_type: u8,
+    pub state: String,
+    #[serde(rename = "wireBytes")]
+    pub wire_bytes: u64,
+    #[serde(rename = "uploadSeq")]
+    pub upload_seq: u64,
+    #[serde(rename = "gcProtected")]
+    pub gc_protected: bool,
+    #[serde(rename = "qPlanDigest")]
+    pub q_plan_digest: Option<String>,
+    #[serde(rename = "quarantinedAtMs")]
+    pub quarantined_at_ms: Option<u64>,
+    #[serde(rename = "deleteNotBefore")]
+    pub delete_not_before_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct GcSnapshotPage {
+    #[serde(rename = "pinGeneration")]
+    pub pin_generation: u64,
+    #[serde(rename = "gcProtectionGeneration")]
+    pub gc_protection_generation: u64,
+    #[serde(rename = "sweepEpoch")]
+    pub sweep_epoch: u64,
+    #[serde(rename = "inventoryCutoff")]
+    pub inventory_cutoff: u64,
+    #[serde(rename = "serverNowMs")]
+    pub server_now_ms: u64,
+    pub heads: std::collections::BTreeMap<String, GcSnapshotHead>,
+    pub rows: Vec<GcSnapshotRow>,
+    #[serde(rename = "nextCursor")]
+    pub next_cursor: Option<String>,
+    pub terminal: bool,
+    #[serde(rename = "totalCount")]
+    pub total_count: u64,
+    #[serde(rename = "pageDigest")]
+    pub page_digest: String,
+    #[serde(rename = "snapshotDigest")]
+    pub snapshot_digest: String,
+}
+
+pub fn verify_gc_page_digest(previous: [u8; 32], page: &GcSnapshotPage) -> bool {
+    let mut material = Vec::new();
+    material.extend_from_slice(b"engram/gc-snapshot-page");
+    material.extend_from_slice(&previous);
+    for row in &page.rows {
+        let Some(object_id) = hex_to_array(&row.object_id) else {
+            return false;
+        };
+        material.extend_from_slice(&object_id);
+        material.push(row.object_type);
+        material.extend_from_slice(&row.wire_bytes.to_le_bytes());
+        material.extend_from_slice(&row.upload_seq.to_le_bytes());
+        material.push(u8::from(row.gc_protected));
+    }
+    hex(blake3::hash(&material).as_bytes()) == page.page_digest
+}
+
 const RESTORE_PIN_TTL_MS: u64 = 60 * 60 * 1000;
 const RESTORE_PIN_RENEW_AFTER_MS: u64 = RESTORE_PIN_TTL_MS * 2 / 3;
 
@@ -43,7 +118,9 @@ pub struct CloudRestorePin {
     control_head: [u8; 32],
     pin_id: [u8; 16],
     object_ids: Vec<[u8; 16]>,
-    last_renewed_ms: std::sync::Arc<std::sync::Mutex<u64>>,
+    /// Monotonic renewal bookkeeping; wall-clock rollback must not delay
+    /// renewal of an active restore pin.
+    last_renewed: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
     released: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -251,6 +328,229 @@ impl CloudTarget {
         serde_json::from_value(value).map_err(|error| CloudError::Http(format!("bad GC status: {error}")))
     }
 
+    pub fn gc_snapshot(
+        &self,
+        account_id: [u8; 16],
+        lease_id: [u8; 16],
+        cursor: Option<[u8; 16]>,
+        previous_page_digest: [u8; 32],
+    ) -> Result<GcSnapshotPage, CloudError> {
+        self.gc_snapshot_request(account_id, Some(lease_id), cursor, previous_page_digest)
+    }
+
+    pub fn gc_preview(
+        &self,
+        account_id: [u8; 16],
+        cursor: Option<[u8; 16]>,
+        previous_page_digest: [u8; 32],
+    ) -> Result<GcSnapshotPage, CloudError> {
+        self.gc_snapshot_request(account_id, None, cursor, previous_page_digest)
+    }
+
+    fn gc_snapshot_request(
+        &self,
+        account_id: [u8; 16],
+        lease_id: Option<[u8; 16]>,
+        cursor: Option<[u8; 16]>,
+        previous_page_digest: [u8; 32],
+    ) -> Result<GcSnapshotPage, CloudError> {
+        let mut url = format!(
+            "{}/account/{}/{}?previousDigest={}",
+            self.base_url,
+            hex(&account_id),
+            if lease_id.is_some() { "gc-snapshot" } else { "gc-preview" },
+            hex(&previous_page_digest),
+        );
+        if let Some(lease_id) = lease_id {
+            url.push_str(&format!("&lease={}", hex(&lease_id)));
+        }
+        if let Some(cursor) = cursor {
+            url.push_str(&format!("&cursor={}", hex(&cursor)));
+        }
+        let response = self
+            .client()
+            .get(url)
+            .bearer_auth(&self.jwt)
+            .send()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let status = response.status().as_u16();
+        let text = response.text().unwrap_or_default();
+        if status != 200 {
+            return Err(CloudError::Rejected(status, text));
+        }
+        serde_json::from_str(&text).map_err(|error| CloudError::Http(format!("bad GC snapshot: {error}")))
+    }
+
+    pub fn gc_plan_status(
+        &self,
+        account_id: [u8; 16],
+        digest: [u8; 32],
+    ) -> Result<serde_json::Value, CloudError> {
+        let url = format!(
+            "{}/account/{}/gc-plan-status/{}",
+            self.base_url,
+            hex(&account_id),
+            hex(&digest)
+        );
+        let response = self
+            .client()
+            .get(url)
+            .bearer_auth(&self.jwt)
+            .send()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let status = response.status().as_u16();
+        let text = response.text().unwrap_or_default();
+        if status != 200 {
+            return Err(CloudError::Rejected(status, text));
+        }
+        serde_json::from_str(&text).map_err(|error| CloudError::Http(format!("bad GC plan status: {error}")))
+    }
+
+    pub fn gc_plan_preimage(
+        &self,
+        account_id: [u8; 16],
+        digest: [u8; 32],
+        body: &[u8],
+    ) -> Result<(), CloudError> {
+        let url = format!(
+            "{}/account/{}/gc-plan-preimage/{}",
+            self.base_url,
+            hex(&account_id),
+            hex(&digest)
+        );
+        let response = self
+            .client()
+            .put(url)
+            .bearer_auth(&self.jwt)
+            .body(body.to_vec())
+            .send()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(CloudError::Rejected(status, response.text().unwrap_or_default()));
+        }
+        Ok(())
+    }
+
+    pub fn gc_delete_drain(&self, account_id: [u8; 16]) -> Result<serde_json::Value, CloudError> {
+        let url = format!("{}/account/{}/gc-delete", self.base_url, hex(&account_id));
+        let response = self
+            .client()
+            .post(url)
+            .bearer_auth(&self.jwt)
+            .send()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let status = response.status().as_u16();
+        let text = response.text().unwrap_or_default();
+        if status != 200 {
+            return Err(CloudError::Rejected(status, text));
+        }
+        serde_json::from_str(&text).map_err(|error| CloudError::Http(format!("bad GC delete response: {error}")))
+    }
+
+    fn gc_context(
+        &self,
+        account_id: [u8; 16],
+        control_head: [u8; 32],
+    ) -> Result<OpContext, CloudError> {
+        Ok(OpContext {
+            account_id,
+            control_head,
+            account_generation: self.current_generation(&account_id)?,
+            expiry_do_ms: now_ms().saturating_add(120_000),
+        })
+    }
+
+    fn nonce() -> [u8; 24] {
+        let mut nonce = [0u8; 24];
+        getrandom::getrandom(&mut nonce).expect("OS CSPRNG");
+        nonce
+    }
+
+    pub fn gc_lease_acquire(
+        &self,
+        account_id: [u8; 16],
+        device_seed: [u8; 32],
+        control_head: [u8; 32],
+        lease_id: [u8; 16],
+    ) -> Result<(u64, u64), CloudError> {
+        let context = self.gc_context(account_id, control_head)?;
+        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
+        let body = client_ops::lease_acquire(&key, &context, lease_id, Self::nonce());
+        let response = self.post_op(&account_id, body)?;
+        Ok((
+            response["sweepEpoch"]
+                .as_u64()
+                .ok_or_else(|| CloudError::Http("lease response has no sweep epoch".into()))?,
+            response["inventoryCutoff"].as_u64().ok_or_else(|| {
+                CloudError::Http("lease response has no inventory cutoff".into())
+            })?,
+        ))
+    }
+
+    pub fn gc_lease_renew(
+        &self,
+        account_id: [u8; 16],
+        device_seed: [u8; 32],
+        control_head: [u8; 32],
+        lease_id: [u8; 16],
+    ) -> Result<(), CloudError> {
+        let context = self.gc_context(account_id, control_head)?;
+        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
+        self.post_op(
+            &account_id,
+            client_ops::lease_renew(&key, &context, lease_id, Self::nonce()),
+        )?;
+        Ok(())
+    }
+
+    pub fn gc_lease_release(
+        &self,
+        account_id: [u8; 16],
+        device_seed: [u8; 32],
+        control_head: [u8; 32],
+        lease_id: [u8; 16],
+    ) -> Result<(), CloudError> {
+        let context = self.gc_context(account_id, control_head)?;
+        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
+        self.post_op(
+            &account_id,
+            client_ops::lease_release(&key, &context, lease_id, Self::nonce()),
+        )?;
+        Ok(())
+    }
+
+    pub fn gc_append_control_record(
+        &self,
+        account_id: [u8; 16],
+        device_seed: [u8; 32],
+        control_head: [u8; 32],
+        record_wire: Vec<u8>,
+    ) -> Result<serde_json::Value, CloudError> {
+        let context = self.gc_context(account_id, control_head)?;
+        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
+        self.post_op(
+            &account_id,
+            client_ops::control_append(&key, &context, record_wire, Self::nonce()),
+        )
+    }
+
+    pub fn gc_plan_submit(
+        &self,
+        account_id: [u8; 16],
+        device_seed: [u8; 32],
+        control_head: [u8; 32],
+        plan: &engram_core::cloud::gateway::GcPlan,
+    ) -> Result<serde_json::Value, CloudError> {
+        let context = self.gc_context(account_id, control_head)?;
+        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
+        self.post_op(
+            &account_id,
+            client_ops::gc_plan(&key, &context, plan, Self::nonce())
+                .map_err(|error| CloudError::Http(format!("invalid GC plan: {error:?}")))?,
+        )
+    }
+
     fn jwt_account_id(&self) -> Result<[u8; 16], CloudError> {
         let payload = self
             .jwt
@@ -455,22 +755,27 @@ impl CloudTarget {
         control_head: [u8; 32],
         object_ids: &[[u8; 16]],
     ) -> Result<(), CloudError> {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        let context = OpContext {
-            account_id,
-            control_head,
-            account_generation: self.current_generation(&account_id)?,
-            expiry_do_ms: now_ms + 120_000,
-        };
+        self.gc_unquarantine_head(account_id, device_seed, control_head, object_ids)
+            .map(|_| ())
+    }
+
+    pub fn gc_unquarantine_head(
+        &self,
+        account_id: [u8; 16],
+        device_seed: [u8; 32],
+        control_head: [u8; 32],
+        object_ids: &[[u8; 16]],
+    ) -> Result<[u8; 32], CloudError> {
+        let context = self.gc_context(account_id, control_head)?;
         let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-        let mut nonce = [0u8; 24];
-        getrandom::getrandom(&mut nonce).expect("OS CSPRNG");
-        let body = client_ops::gc_unquarantine(&key, &context, object_ids, nonce);
-        self.post_op(&account_id, body)?;
-        Ok(())
+        let response = self.post_op(
+            &account_id,
+            client_ops::gc_unquarantine(&key, &context, object_ids, Self::nonce()),
+        )?;
+        response["head"]
+            .as_str()
+            .and_then(hex_to_32)
+            .ok_or_else(|| CloudError::Http("rescue response has no current head".into()))
     }
 
     /// GET one object's wire bytes (restore path). 404 → None so the
@@ -523,7 +828,7 @@ impl CloudRestorePin {
             control_head,
             pin_id,
             object_ids: vec![manifest_id],
-            last_renewed_ms: std::sync::Arc::new(std::sync::Mutex::new(0)),
+            last_renewed: std::sync::Arc::new(std::sync::Mutex::new(None)),
             released: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         pin.set(false)?;
@@ -541,7 +846,7 @@ impl CloudRestorePin {
         let mut replacement = self.clone();
         getrandom::getrandom(&mut replacement.pin_id).expect("OS CSPRNG");
         replacement.object_ids = object_ids.iter().copied().collect();
-        replacement.last_renewed_ms = std::sync::Arc::new(std::sync::Mutex::new(0));
+        replacement.last_renewed = std::sync::Arc::new(std::sync::Mutex::new(None));
         replacement.released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         replacement.set(false)?;
         self.release_id(old_pin_id)?;
@@ -554,9 +859,15 @@ impl CloudRestorePin {
         if self.released.load(std::sync::atomic::Ordering::Acquire) {
             return Err(CloudError::Http("restore pin was released".into()));
         }
-        let now = now_ms();
-        let renewed = *self.last_renewed_ms.lock().expect("restore pin mutex");
-        if now.saturating_sub(renewed) >= RESTORE_PIN_RENEW_AFTER_MS {
+        let should_renew = self
+            .last_renewed
+            .lock()
+            .expect("restore pin mutex")
+            .is_none_or(|last| {
+                last.elapsed()
+                    >= std::time::Duration::from_millis(RESTORE_PIN_RENEW_AFTER_MS)
+            });
+        if should_renew {
             self.set(true)?;
         }
         Ok(())
@@ -582,7 +893,7 @@ impl CloudRestorePin {
                 &self.object_ids,
             )?;
         }
-        *self.last_renewed_ms.lock().expect("restore pin mutex") = now_ms();
+        *self.last_renewed.lock().expect("restore pin mutex") = Some(std::time::Instant::now());
         Ok(())
     }
 
@@ -637,6 +948,17 @@ fn hex_to_array(s: &str) -> Option<[u8; 16]> {
         return None;
     }
     let mut result = [0u8; 16];
+    for (index, byte) in result.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&s[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(result)
+}
+
+fn hex_to_32(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 {
+        return None;
+    }
+    let mut result = [0u8; 32];
     for (index, byte) in result.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&s[index * 2..index * 2 + 2], 16).ok()?;
     }
