@@ -79,24 +79,147 @@ struct StoredPlan {
     q_plan_digest: Option<String>,
 }
 
-type ObjectSqlRow = (
-    Vec<u8>,
-    i64,
-    i64,
-    Vec<u8>,
-    Vec<u8>,
-    Vec<u8>,
-    i64,
-    Option<Vec<u8>>,
-    Option<Vec<u8>>,
-    Option<Vec<u8>>,
-);
-type HeadSqlRow = (Vec<u8>, Vec<u8>, Vec<u8>, i64, i64, i64);
-type ChainSqlRow = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
-type IntentSqlRow = (Vec<u8>, Vec<u8>, Vec<u8>, i64);
-type PlanSqlRow = (Vec<u8>, i64, Vec<u8>, i64, Vec<u8>);
-type ReservationSqlRow = (Vec<u8>, i64, Vec<u8>, Vec<u8>, i64, Vec<u8>);
-type QueueSqlRow = (Vec<u8>, Vec<u8>, i64, Vec<u8>, i64, Vec<u8>);
+// SqlCursor::to_array deserializes each row as a JS OBJECT keyed by
+// column name (never a positional tuple), so every row type is a struct
+// whose field names match the SELECT column list exactly.
+#[derive(Deserialize)]
+struct MarkerSqlRow {
+    version: i64,
+}
+#[derive(Deserialize)]
+struct RegisterSqlRow {
+    #[serde(with = "serde_bytes")]
+    payload: Vec<u8>,
+}
+#[derive(Deserialize)]
+struct ObjectSqlRow {
+    #[serde(with = "serde_bytes")]
+    object_id: Vec<u8>,
+    object_type: i64,
+    state: i64,
+    #[serde(with = "serde_bytes")]
+    wire_bytes: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    wire_b3: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    upload_seq: Vec<u8>,
+    pin_count: i64,
+    #[serde(with = "serde_bytes")]
+    quarantined_at_ms: Option<Vec<u8>>,
+    #[serde(with = "serde_bytes")]
+    q_plan_digest: Option<Vec<u8>>,
+    #[serde(with = "serde_bytes")]
+    binding: Option<Vec<u8>>,
+}
+#[derive(Deserialize)]
+struct IdSqlRow {
+    #[serde(with = "serde_bytes")]
+    object_id: Vec<u8>,
+}
+#[derive(Deserialize)]
+struct HeadSqlRow {
+    #[serde(with = "serde_bytes")]
+    device_pseudonym: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    object_id: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    commit_hash: Vec<u8>,
+    key_epoch: i64,
+    encoding_id: i64,
+    closure_complete: i64,
+}
+#[derive(Deserialize)]
+struct ClosureSqlRow {
+    #[serde(with = "serde_bytes")]
+    device_pseudonym: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    object_id: Vec<u8>,
+}
+#[derive(Deserialize)]
+struct ChainSqlRow {
+    #[serde(with = "serde_bytes")]
+    seq: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    wire: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    committed_at_ms: Option<Vec<u8>>,
+}
+#[derive(Deserialize)]
+struct NonceSqlRow {
+    #[serde(with = "serde_bytes")]
+    nonce: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    expires_at_ms: Vec<u8>,
+}
+#[derive(Deserialize)]
+struct IntentSqlRow {
+    #[serde(with = "serde_bytes")]
+    device_id: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    intent_seq: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    object_id: Vec<u8>,
+    kind: i64,
+}
+#[derive(Deserialize)]
+struct PlanSqlRow {
+    #[serde(with = "serde_bytes")]
+    plan_digest: Vec<u8>,
+    phase: i64,
+    #[serde(with = "serde_bytes")]
+    chain_seq: Vec<u8>,
+    affected_count: i64,
+    #[serde(with = "serde_bytes")]
+    applied_at_ms: Vec<u8>,
+}
+#[derive(Deserialize)]
+struct ReservationSqlRow {
+    #[serde(with = "serde_bytes")]
+    pub_id: Vec<u8>,
+    attempt: i64,
+    #[serde(with = "serde_bytes")]
+    intent_digest: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    reserved_bytes: Vec<u8>,
+    state: i64,
+    #[serde(with = "serde_bytes")]
+    expires_at_ms: Vec<u8>,
+}
+#[derive(Deserialize)]
+struct ReservationChildSqlRow {
+    #[serde(with = "serde_bytes")]
+    pub_id: Vec<u8>,
+    attempt: i64,
+    #[serde(with = "serde_bytes")]
+    object_id: Vec<u8>,
+}
+#[derive(Deserialize)]
+struct QueueSqlRow {
+    #[serde(with = "serde_bytes")]
+    object_id: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    token: Vec<u8>,
+    object_type: i64,
+    #[serde(with = "serde_bytes")]
+    wire_b3: Vec<u8>,
+    account_generation: i64,
+    #[serde(with = "serde_bytes")]
+    wire_bytes: Vec<u8>,
+}
+#[derive(Deserialize)]
+struct RestorePinSqlRow {
+    #[serde(with = "serde_bytes")]
+    pin_id: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    object_id: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    expires_at_ms: Vec<u8>,
+}
+#[derive(Deserialize)]
+struct DeviceSqlRow {
+    #[serde(with = "serde_bytes")]
+    device_pseudonym: Vec<u8>,
+}
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_marker (version INTEGER PRIMARY KEY CHECK (version = 3));
@@ -217,7 +340,7 @@ pub async fn load(state: &State) -> Result<GatewayState> {
     let storage = state.storage();
     let sql = storage.sql();
     ensure_schema(&sql)?;
-    let marker: Vec<(i64,)> = sql
+    let marker: Vec<MarkerSqlRow> = sql
         .exec("SELECT version FROM schema_marker LIMIT 1", None)?
         .to_array()?;
     if marker.is_empty() {
@@ -237,16 +360,16 @@ pub async fn load(state: &State) -> Result<GatewayState> {
             }
         }
     }
-    if marker[0].0 != V3_SCHEMA {
+    if marker[0].version != V3_SCHEMA {
         return Err(err("account DO schema version mismatch"));
     }
-    let rows: Vec<(Vec<u8>,)> = sql
+    let rows: Vec<RegisterSqlRow> = sql
         .exec("SELECT payload FROM registers WHERE id=1", None)?
         .to_array()?;
     let register: RegisterState = decode(
         rows.first()
             .ok_or_else(|| err("v3 registers row is missing"))?
-            .0
+            .payload
             .as_slice(),
     )?;
     let mut view = GatewayHydration {
@@ -268,55 +391,45 @@ pub async fn load(state: &State) -> Result<GatewayState> {
         .to_array()?;
     view.objects.clear();
     view.upload_bindings.clear();
-    for (
-        key,
-        object_type,
-        state_tag,
-        bytes,
-        wire_b3,
-        upload_seq,
-        pin_count,
-        q_at,
-        q_digest,
-        binding,
-    ) in object_rows
-    {
-        let key = id(key, "object id")?;
-        let object_type = u8_sql(object_type, "object type")?;
-        let state = match state_tag {
+    for row in object_rows {
+        let key = id(row.object_id, "object id")?;
+        let object_type = u8_sql(row.object_type, "object type")?;
+        let state = match row.state {
             0 => ObjectState::UploadPending,
             1 => ObjectState::Live,
             2 => ObjectState::Quarantined {
                 plan_digest: id(
-                    q_digest.ok_or_else(|| err("missing quarantine digest"))?,
+                    row.q_plan_digest
+                        .ok_or_else(|| err("missing quarantine digest"))?,
                     "quarantine digest",
                 )?,
                 quarantined_at_ms: u64be(
-                    &q_at.ok_or_else(|| err("missing quarantine timestamp"))?,
+                    &row.quarantined_at_ms
+                        .ok_or_else(|| err("missing quarantine timestamp"))?,
                 )?,
             },
             3 => ObjectState::DeletePending,
             _ => return Err(err("unknown object lifecycle")),
         };
-        let row = engram_core::cloud::gateway::ObjectRow {
-            bytes: u64be(&bytes)?,
-            pin_count: u32_sql(pin_count, "pin count")?,
+        let object = engram_core::cloud::gateway::ObjectRow {
+            bytes: u64be(&row.wire_bytes)?,
+            pin_count: u32_sql(row.pin_count, "pin count")?,
             object_type,
-            upload_seq: u64be(&upload_seq)?,
-            wire_b3: id(wire_b3, "object digest")?,
+            upload_seq: u64be(&row.upload_seq)?,
+            wire_b3: id(row.wire_b3, "object digest")?,
             state,
         };
-        view.objects.insert(key, row);
-        if let Some(binding) = binding {
+        view.objects.insert(key, object);
+        if let Some(binding) = row.binding {
             view.upload_bindings.insert(key, decode(&binding)?);
         }
     }
-    let retired: Vec<(Vec<u8>,)> = sql
+    let retired: Vec<IdSqlRow> = sql
         .exec("SELECT object_id FROM retired_ids", None)?
         .to_array()?;
     view.retired_ids.clear();
-    for (key,) in retired {
-        view.retired_ids.insert(id(key, "retired id")?);
+    for row in retired {
+        view.retired_ids.insert(id(row.object_id, "retired id")?);
     }
     let chain: Vec<ChainSqlRow> = sql
         .exec(
@@ -326,133 +439,140 @@ pub async fn load(state: &State) -> Result<GatewayState> {
         .to_array()?;
     view.chain.clear();
     view.chain_committed_at.clear();
-    for (seq, wire, at) in chain {
-        let seq = u64be(&seq)?;
-        view.chain.push(wire);
-        if let Some(at) = at {
+    for row in chain {
+        let seq = u64be(&row.seq)?;
+        view.chain.push(row.wire);
+        if let Some(at) = row.committed_at_ms {
             view.chain_committed_at.insert(seq, u64be(&at)?);
         }
     }
-    let nonces: Vec<(Vec<u8>, Vec<u8>)> = sql
+    let nonces: Vec<NonceSqlRow> = sql
         .exec("SELECT nonce,expires_at_ms FROM nonces", None)?
         .to_array()?;
     view.nonces.clear();
-    for (key, at) in nonces {
-        view.nonces.insert(id(key, "nonce")?, u64be(&at)?);
+    for row in nonces {
+        view.nonces
+            .insert(id(row.nonce, "nonce")?, u64be(&row.expires_at_ms)?);
     }
     let heads: Vec<HeadSqlRow> = sql
         .exec("SELECT device_pseudonym,object_id,commit_hash,key_epoch,encoding_id,closure_complete FROM heads", None)?
         .to_array()?;
     view.heads.clear();
     view.closure_incomplete.clear();
-    for (key, object, hash, epoch, encoding, complete) in heads {
-        let key = id(key, "head")?;
+    for row in heads {
+        let key = id(row.device_pseudonym, "head")?;
         view.heads.insert(
             key,
             (
-                id(object, "head object")?,
-                id(hash, "head hash")?,
-                u32_sql(epoch, "head epoch")?,
-                u8_sql(encoding, "head encoding")?,
+                id(row.object_id, "head object")?,
+                id(row.commit_hash, "head hash")?,
+                u32_sql(row.key_epoch, "head epoch")?,
+                u8_sql(row.encoding_id, "head encoding")?,
             ),
         );
-        if complete == 0 {
+        if row.closure_complete == 0 {
             view.closure_incomplete.insert(key);
         }
     }
-    let closures: Vec<(Vec<u8>, Vec<u8>)> = sql
+    let closures: Vec<ClosureSqlRow> = sql
         .exec("SELECT device_pseudonym,object_id FROM head_closures", None)?
         .to_array()?;
     view.head_closures.clear();
-    for (device, object) in closures {
+    for row in closures {
         view.head_closures
-            .entry(id(device, "closure device")?)
+            .entry(id(row.device_pseudonym, "closure device")?)
             .or_default()
-            .insert(id(object, "closure object")?);
+            .insert(id(row.object_id, "closure object")?);
     }
     let reservations: Vec<ReservationSqlRow> = sql
         .exec("SELECT pub_id,attempt,intent_digest,reserved_bytes,state,expires_at_ms FROM reservations", None)?
         .to_array()?;
     view.reservations.clear();
-    for (key, attempt, intent, bytes, state, expires) in reservations {
-        let pub_id = id(key, "reservation")?;
-        let attempt = u32_sql(attempt, "reservation attempt")?;
+    for row in reservations {
+        let pub_id = id(row.pub_id, "reservation")?;
+        let attempt = u32_sql(row.attempt, "reservation attempt")?;
         view.reservations.insert(
             (pub_id, attempt),
             ReservationRow {
                 pub_id,
                 attempt,
-                intent_digest: id(intent, "reservation digest")?,
-                bytes: u64be(&bytes)?,
+                intent_digest: id(row.intent_digest, "reservation digest")?,
+                bytes: u64be(&row.reserved_bytes)?,
                 pins: Vec::new(),
                 upload_ids: Vec::new(),
-                state: u8_sql(state, "reservation state")?,
-                expires_do_ms: u64be(&expires)?,
+                state: u8_sql(row.state, "reservation state")?,
+                expires_do_ms: u64be(&row.expires_at_ms)?,
             },
         );
     }
-    let pin_rows: Vec<(Vec<u8>, i64, i64, Vec<u8>)> = sql.exec("SELECT pub_id,attempt,ordinal,object_id FROM reservation_pins ORDER BY pub_id,attempt,ordinal", None)?.to_array()?;
-    for (pub_id, attempt, _ordinal, object_id) in pin_rows {
-        if let Some(row) = view
-            .reservations
-            .get_mut(&(id(pub_id, "reservation")?, attempt as u32))
-        {
-            row.pins.push(id(object_id, "reservation pin")?);
+    let pin_rows: Vec<ReservationChildSqlRow> = sql.exec("SELECT pub_id,attempt,ordinal,object_id FROM reservation_pins ORDER BY pub_id,attempt,ordinal", None)?.to_array()?;
+    for child in pin_rows {
+        if let Some(row) = view.reservations.get_mut(&(
+            id(child.pub_id, "reservation")?,
+            u32_sql(child.attempt, "reservation attempt")?,
+        )) {
+            row.pins.push(id(child.object_id, "reservation pin")?);
         }
     }
-    let upload_rows: Vec<(Vec<u8>, i64, i64, Vec<u8>)> = sql.exec("SELECT pub_id,attempt,ordinal,object_id FROM reservation_uploads ORDER BY pub_id,attempt,ordinal", None)?.to_array()?;
-    for (pub_id, attempt, _ordinal, object_id) in upload_rows {
-        if let Some(row) = view
-            .reservations
-            .get_mut(&(id(pub_id, "reservation")?, attempt as u32))
-        {
-            row.upload_ids.push(id(object_id, "reservation upload")?);
+    let upload_rows: Vec<ReservationChildSqlRow> = sql.exec("SELECT pub_id,attempt,ordinal,object_id FROM reservation_uploads ORDER BY pub_id,attempt,ordinal", None)?.to_array()?;
+    for child in upload_rows {
+        if let Some(row) = view.reservations.get_mut(&(
+            id(child.pub_id, "reservation")?,
+            u32_sql(child.attempt, "reservation attempt")?,
+        )) {
+            row.upload_ids
+                .push(id(child.object_id, "reservation upload")?);
         }
     }
     let queues: Vec<QueueSqlRow> = sql
         .exec("SELECT object_id,token,object_type,wire_b3,account_generation,wire_bytes FROM pending_r2_delete", None)?
         .to_array()?;
     view.pending_r2_delete.clear();
-    for (key, token, object_type, wire_b3, generation, bytes) in queues {
+    for row in queues {
         view.pending_r2_delete.insert(
-            id(key, "delete queue")?,
+            id(row.object_id, "delete queue")?,
             DeleteQueueEntry {
-                account_generation: u32_sql(generation, "delete generation")?,
-                delete_token: id(token, "delete token")?,
-                object_type: u8_sql(object_type, "delete object type")?,
-                bytes: u64be(&bytes)?,
-                wire_b3: id(wire_b3, "delete digest")?,
+                account_generation: u32_sql(row.account_generation, "delete generation")?,
+                delete_token: id(row.token, "delete token")?,
+                object_type: u8_sql(row.object_type, "delete object type")?,
+                bytes: u64be(&row.wire_bytes)?,
+                wire_b3: id(row.wire_b3, "delete digest")?,
             },
         );
     }
-    let pins: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = sql
+    let pins: Vec<RestorePinSqlRow> = sql
         .exec(
             "SELECT pin_id,object_id,expires_at_ms FROM restore_pins",
             None,
         )?
         .to_array()?;
     view.restore_pins.clear();
-    for (pin, key, at) in pins {
-        let pin = id(pin, "restore pin")?;
-        let key = id(key, "restore object")?;
+    for row in pins {
+        let pin = id(row.pin_id, "restore pin")?;
+        let key = id(row.object_id, "restore object")?;
+        let expires = u64be(&row.expires_at_ms)?;
         view.restore_pins
             .entry(pin)
             .or_insert(RestorePinRow {
                 object_ids: Default::default(),
-                expires_do_ms: u64be(&at)?,
+                expires_do_ms: expires,
             })
             .object_ids
             .insert(key);
     }
     let intents: Vec<IntentSqlRow> = sql.exec("SELECT device_id,intent_seq,object_id,kind FROM journal_intents ORDER BY device_id,intent_seq", None)?.to_array()?;
     view.journal_intents.clear();
-    for (device, seq, key, kind) in intents {
+    for row in intents {
         view.journal_intents
-            .entry(id(device, "intent device")?)
+            .entry(id(row.device_id, "intent device")?)
             .or_default()
-            .push((u64be(&seq)?, id(key, "intent object")?, kind as u8));
+            .push((
+                u64be(&row.intent_seq)?,
+                id(row.object_id, "intent object")?,
+                u8_sql(row.kind, "intent kind")?,
+            ));
     }
-    let unconfirmed: Vec<(Vec<u8>,)> = sql
+    let unconfirmed: Vec<DeviceSqlRow> = sql
         .exec("SELECT device_pseudonym FROM reseed_unconfirmed", None)?
         .to_array()?;
     view.reseed_unconfirmed = if unconfirmed.is_empty() {
@@ -461,7 +581,7 @@ pub async fn load(state: &State) -> Result<GatewayState> {
         Some(
             unconfirmed
                 .into_iter()
-                .map(|(key,)| id(key, "reseed device"))
+                .map(|row| id(row.device_pseudonym, "reseed device"))
                 .collect::<Result<_>>()?,
         )
     };
@@ -472,14 +592,14 @@ pub async fn load(state: &State) -> Result<GatewayState> {
         )?
         .to_array()?;
     view.applied_plans.clear();
-    for (digest, phase, seq, count, at) in plans {
+    for row in plans {
         view.applied_plans.insert(
-            id(digest, "plan digest")?,
+            id(row.plan_digest, "plan digest")?,
             AppliedPlan {
-                phase: phase as u8,
-                chain_seq: u64be(&seq)?,
-                affected_count: count as u32,
-                applied_at_ms: u64be(&at)?,
+                phase: u8_sql(row.phase, "plan phase")?,
+                chain_seq: u64be(&row.chain_seq)?,
+                affected_count: u32_sql(row.affected_count, "plan count")?,
+                applied_at_ms: u64be(&row.applied_at_ms)?,
             },
         );
     }
@@ -731,7 +851,7 @@ pub async fn persist(state: &State, gateway: &mut Gateway) -> Result<()> {
     }
     let view = prepared.snapshot;
     let mut dirty = prepared.dirty;
-    let marker: Vec<(i64,)> = state
+    let marker: Vec<MarkerSqlRow> = state
         .storage()
         .sql()
         .exec("SELECT version FROM schema_marker LIMIT 1", None)?
@@ -753,19 +873,25 @@ pub async fn persist(state: &State, gateway: &mut Gateway) -> Result<()> {
         reconstruction_cursor: view.reconstruction_cursor.clone(),
     };
     let register_payload = encode(&register)?;
+    // Raw SQL BEGIN/COMMIT is rejected by the DO runtime; the blessed
+    // bracket is storage.transaction(), which rolls back everything the
+    // callback wrote (SQL shares the DO's SQLite backing) when it
+    // returns an error. It is a STORAGE await, so the input gate stays
+    // closed across it. All row data is pre-serialized before entering;
+    // the callback performs no fallible encoding.
     let sql = state.storage().sql();
-    exec(&sql, "BEGIN IMMEDIATE", vec![])?;
-    let result = persist_rows(&sql, &view, &dirty, &register_payload);
+    let result = state
+        .storage()
+        .transaction(move |_txn| async move {
+            persist_rows(&sql, &view, &dirty, &register_payload)
+        })
+        .await;
     match result {
         Ok(()) => {
-            exec(&sql, "COMMIT", vec![])?;
             gateway.drain_committed();
             Ok(())
         }
-        Err(e) => {
-            let _ = exec(&sql, "ROLLBACK", vec![]);
-            Err(e)
-        }
+        Err(e) => Err(e),
     }
 }
 
