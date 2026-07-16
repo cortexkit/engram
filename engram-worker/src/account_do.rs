@@ -27,6 +27,23 @@ const GC_PLAN_PREIMAGE_CAP: usize = 64;
 const GC_PLAN_PREIMAGE_SWEEP_AGE_MS: u64 = 90 * 24 * 60 * 60 * 1000;
 const GENERATION_MARKER_SUFFIX: &str = "generation";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    Allowed,
+    Exempt,
+    RejectQuota,
+}
+
+fn preimage_admission(count: usize, is_active_or_applied: bool) -> Admission {
+    if is_active_or_applied {
+        Admission::Exempt
+    } else if count >= GC_PLAN_PREIMAGE_CAP {
+        Admission::RejectQuota
+    } else {
+        Admission::Allowed
+    }
+}
+
 enum CacheState {
     Cold,
     Hydrating,
@@ -326,6 +343,44 @@ impl EngramAccountDo {
         }
         if engram_core::cloud::gateway::GcPlan::from_body(&body).is_err() {
             return Response::error("malformed plan preimage", 400);
+        }
+        let view = self.load_state().await?.snapshot();
+        let is_active_or_applied = view
+            .sweep
+            .current_plan
+            .as_ref()
+            .is_some_and(|plan| plan.plan_digest == digest)
+            || view.applied_plans.contains_key(&digest);
+        let bucket = self.env.bucket("ENGRAM_OBJECTS")?;
+        let prefix = format!("{account}/gc-plan/");
+        // 64 × 256 KiB = 16 MiB worst-case staged preimages per account.
+        // Listing one extra object is enough to reject at the cap without
+        // allowing an attacker to force an unbounded R2 listing.
+        let listed = bucket
+            .list()
+            .prefix(prefix)
+            .limit((GC_PLAN_PREIMAGE_CAP + 1) as u32)
+            .execute()
+            .await?;
+        let objects = listed.objects();
+        let mut count = objects.len();
+        if count > GC_PLAN_PREIMAGE_CAP / 2 {
+            let cutoff = Date::now()
+                .as_millis()
+                .saturating_sub(GC_PLAN_PREIMAGE_SWEEP_AGE_MS);
+            for object in objects.iter().take(GC_PLAN_PREIMAGE_CAP + 1) {
+                if object.uploaded().as_millis() <= cutoff {
+                    // Cleanup is opportunistic: a transient delete failure
+                    // must never turn an otherwise admissible plan upload
+                    // into a failed request.
+                    if bucket.delete(object.key()).await.is_ok() {
+                        count = count.saturating_sub(1);
+                    }
+                }
+            }
+        }
+        if matches!(preimage_admission(count, is_active_or_applied), Admission::RejectQuota) {
+            return Response::error("GC plan preimage quota exceeded", 429);
         }
         self.persist_plan_preimage(account, digest, &body).await?;
         Response::from_json(&serde_json::json!({"ok":"preimage_stored","digest":hex(&digest)}))
@@ -1429,4 +1484,19 @@ fn hex_to_array<const N: usize>(s: &str) -> Option<[u8; N]> {
         out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
     }
     Some(out)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::{preimage_admission, Admission};
+
+    #[test]
+    fn preimage_admission_enforces_count_cap_but_exempts_live_receipts() {
+        assert_eq!(preimage_admission(0, false), Admission::Allowed);
+        assert_eq!(preimage_admission(63, false), Admission::Allowed);
+        assert_eq!(preimage_admission(64, false), Admission::RejectQuota);
+        assert_eq!(preimage_admission(128, false), Admission::RejectQuota);
+        assert_eq!(preimage_admission(64, true), Admission::Exempt);
+    }
 }
