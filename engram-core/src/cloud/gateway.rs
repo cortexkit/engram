@@ -190,6 +190,10 @@ pub mod state {
                 audit_ran: true,
             }
         }
+
+        pub(super) fn clear_dirty(&mut self) {
+            self.dirty = DirtySet::default();
+        }
     }
 
     fn put_u64(out: &mut Vec<u8>, value: u64) {
@@ -839,6 +843,12 @@ impl Gateway {
     /// payload before entering a storage transaction.
     pub fn prepared_drain(&self) -> PreparedDrain {
         self.state.prepared_drain()
+    }
+
+    /// Mark the prepared drain as durably committed and forget its journal.
+    /// This is called only after the SQL commit succeeds.
+    pub fn drain_committed(&mut self) {
+        self.state.clear_dirty();
     }
 
     /// Attach the Worker's per-request bootstrap authorization before

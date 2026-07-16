@@ -78,22 +78,36 @@ struct StoredPlan {
     q_plan_digest: Option<String>,
 }
 
-type ObjectSqlRow = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+type ObjectSqlRow = (
+    Vec<u8>,
+    i64,
+    i64,
+    Vec<u8>,
+    Vec<u8>,
+    Vec<u8>,
+    i64,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+);
+type HeadSqlRow = (Vec<u8>, Vec<u8>, Vec<u8>, i64, i64, i64);
 type ChainSqlRow = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
 type IntentSqlRow = (Vec<u8>, Vec<u8>, Vec<u8>, i64);
 type PlanSqlRow = (Vec<u8>, i64, Vec<u8>, i64, Vec<u8>);
+type ReservationSqlRow = (Vec<u8>, i64, Vec<u8>, Vec<u8>, i64, Vec<u8>);
+type QueueSqlRow = (Vec<u8>, Vec<u8>, i64, Vec<u8>, i64, Vec<u8>);
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_marker (version INTEGER PRIMARY KEY CHECK (version = 3));
 CREATE TABLE IF NOT EXISTS registers (id INTEGER PRIMARY KEY CHECK (id = 1), payload BLOB NOT NULL);
-CREATE TABLE IF NOT EXISTS objects (object_id BLOB PRIMARY KEY, object_type INTEGER NOT NULL, state INTEGER NOT NULL CHECK (state IN (0,1,2,3)), wire_bytes BLOB NOT NULL, wire_b3 BLOB NOT NULL, upload_seq BLOB NOT NULL, pin_count INTEGER NOT NULL DEFAULT 0, quarantined_at_ms BLOB, q_plan_digest BLOB, binding BLOB, payload BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS objects (object_id BLOB PRIMARY KEY, object_type INTEGER NOT NULL, state INTEGER NOT NULL CHECK (state IN (0,1,2,3)), wire_bytes BLOB NOT NULL, wire_b3 BLOB NOT NULL, upload_seq BLOB NOT NULL, pin_count INTEGER NOT NULL DEFAULT 0, quarantined_at_ms BLOB, q_plan_digest BLOB, binding BLOB);
 CREATE INDEX IF NOT EXISTS objects_by_state ON objects(state);
 CREATE TABLE IF NOT EXISTS retired_ids (object_id BLOB PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS control_chain (seq BLOB PRIMARY KEY, wire BLOB NOT NULL, committed_at_ms BLOB);
 CREATE TABLE IF NOT EXISTS nonces (nonce BLOB PRIMARY KEY, expires_at_ms BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS nonces_by_expiry ON nonces(expires_at_ms);
-CREATE TABLE IF NOT EXISTS heads (device_pseudonym BLOB PRIMARY KEY, object_id BLOB NOT NULL, commit_hash BLOB NOT NULL, key_epoch INTEGER NOT NULL, encoding_id INTEGER NOT NULL, closure_complete INTEGER NOT NULL DEFAULT 1, payload BLOB NOT NULL);
-CREATE TABLE IF NOT EXISTS reservations (pub_id BLOB NOT NULL, attempt INTEGER NOT NULL, intent_digest BLOB NOT NULL, reserved_bytes BLOB NOT NULL, state INTEGER NOT NULL, expires_at_ms BLOB NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (pub_id, attempt));
+CREATE TABLE IF NOT EXISTS heads (device_pseudonym BLOB PRIMARY KEY, object_id BLOB NOT NULL, commit_hash BLOB NOT NULL, key_epoch INTEGER NOT NULL, encoding_id INTEGER NOT NULL, closure_complete INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS reservations (pub_id BLOB NOT NULL, attempt INTEGER NOT NULL, intent_digest BLOB NOT NULL, reserved_bytes BLOB NOT NULL, state INTEGER NOT NULL, expires_at_ms BLOB NOT NULL, PRIMARY KEY (pub_id, attempt));
 CREATE TABLE IF NOT EXISTS reservation_pins (pub_id BLOB NOT NULL, attempt INTEGER NOT NULL, ordinal INTEGER NOT NULL, object_id BLOB NOT NULL, PRIMARY KEY (pub_id, attempt, ordinal));
 CREATE INDEX IF NOT EXISTS reservation_pins_by_object ON reservation_pins(object_id);
 CREATE TABLE IF NOT EXISTS reservation_uploads (pub_id BLOB NOT NULL, attempt INTEGER NOT NULL, ordinal INTEGER NOT NULL, object_id BLOB NOT NULL, PRIMARY KEY (pub_id, attempt, ordinal));
@@ -101,20 +115,12 @@ CREATE INDEX IF NOT EXISTS reservation_uploads_by_object ON reservation_uploads(
 CREATE TABLE IF NOT EXISTS head_closures (device_pseudonym BLOB NOT NULL, object_id BLOB NOT NULL, PRIMARY KEY (device_pseudonym, object_id));
 CREATE INDEX IF NOT EXISTS head_closures_by_object ON head_closures(object_id);
 CREATE TABLE IF NOT EXISTS journal_intents (device_id BLOB NOT NULL, intent_seq BLOB NOT NULL, object_id BLOB NOT NULL, kind INTEGER NOT NULL, PRIMARY KEY (device_id, intent_seq));
-CREATE TABLE IF NOT EXISTS pending_r2_delete (object_id BLOB PRIMARY KEY, token BLOB NOT NULL, object_type INTEGER NOT NULL, wire_b3 BLOB NOT NULL, account_generation INTEGER NOT NULL, wire_bytes BLOB NOT NULL, payload BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS pending_r2_delete (object_id BLOB PRIMARY KEY, token BLOB NOT NULL, object_type INTEGER NOT NULL, wire_b3 BLOB NOT NULL, account_generation INTEGER NOT NULL, wire_bytes BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS restore_pins (pin_id BLOB NOT NULL, object_id BLOB NOT NULL, expires_at_ms BLOB NOT NULL, PRIMARY KEY (pin_id, object_id));
 CREATE INDEX IF NOT EXISTS restore_pins_by_object ON restore_pins(object_id);
 CREATE TABLE IF NOT EXISTS reseed_unconfirmed (device_pseudonym BLOB PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS applied_plans (plan_digest BLOB PRIMARY KEY, phase INTEGER NOT NULL, chain_seq BLOB NOT NULL, affected_count INTEGER NOT NULL, applied_at_ms BLOB NOT NULL);
 "#;
-
-#[derive(Debug, Serialize, Deserialize)]
-struct ReservationParent {
-    intent_digest: [u8; 32],
-    bytes: u64,
-    state: u8,
-    expires_do_ms: u64,
-}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct RegisterState {
@@ -179,6 +185,12 @@ fn hex_id<const N: usize>(value: &str, label: &str) -> Result<[u8; N]> {
 fn id<const N: usize>(value: Vec<u8>, label: &str) -> Result<[u8; N]> {
     value.try_into().map_err(|_| err(format!("bad {label}")))
 }
+fn u8_sql(value: i64, label: &str) -> Result<u8> {
+    u8::try_from(value).map_err(|_| err(format!("invalid {label}")))
+}
+fn u32_sql(value: i64, label: &str) -> Result<u32> {
+    u32::try_from(value).map_err(|_| err(format!("invalid {label}")))
+}
 
 pub async fn load(state: &State) -> Result<GatewayState> {
     let storage = state.storage();
@@ -188,6 +200,10 @@ pub async fn load(state: &State) -> Result<GatewayState> {
         .exec("SELECT version FROM schema_marker LIMIT 1", None)?
         .to_array()?;
     if marker.is_empty() {
+        let legacy_version: Option<u64> = storage.get("SCHEMA_VERSION").await?;
+        if legacy_version.is_some() && legacy_version != Some(2) {
+            return Err(err("unknown account DO schema version"));
+        }
         if storage
             .get::<serde_json::Value>("gc_state")
             .await?
@@ -227,13 +243,49 @@ pub async fn load(state: &State) -> Result<GatewayState> {
         ..Default::default()
     };
     let object_rows: Vec<ObjectSqlRow> = sql
-        .exec("SELECT object_id,payload,binding FROM objects", None)?
+        .exec("SELECT object_id,object_type,state,wire_bytes,wire_b3,upload_seq,pin_count,quarantined_at_ms,q_plan_digest,binding FROM objects", None)?
         .to_array()?;
     view.objects.clear();
     view.upload_bindings.clear();
-    for (key, payload, binding) in object_rows {
+    for (
+        key,
+        object_type,
+        state_tag,
+        bytes,
+        wire_b3,
+        upload_seq,
+        pin_count,
+        q_at,
+        q_digest,
+        binding,
+    ) in object_rows
+    {
         let key = id(key, "object id")?;
-        view.objects.insert(key, decode(&payload)?);
+        let object_type = u8_sql(object_type, "object type")?;
+        let state = match state_tag {
+            0 => ObjectState::UploadPending,
+            1 => ObjectState::Live,
+            2 => ObjectState::Quarantined {
+                plan_digest: id(
+                    q_digest.ok_or_else(|| err("missing quarantine digest"))?,
+                    "quarantine digest",
+                )?,
+                quarantined_at_ms: u64be(
+                    &q_at.ok_or_else(|| err("missing quarantine timestamp"))?,
+                )?,
+            },
+            3 => ObjectState::DeletePending,
+            _ => return Err(err("unknown object lifecycle")),
+        };
+        let row = engram_core::cloud::gateway::ObjectRow {
+            bytes: u64be(&bytes)?,
+            pin_count: u32_sql(pin_count, "pin count")?,
+            object_type,
+            upload_seq: u64be(&upload_seq)?,
+            wire_b3: id(wire_b3, "object digest")?,
+            state,
+        };
+        view.objects.insert(key, row);
         if let Some(binding) = binding {
             view.upload_bindings.insert(key, decode(&binding)?);
         }
@@ -267,17 +319,22 @@ pub async fn load(state: &State) -> Result<GatewayState> {
     for (key, at) in nonces {
         view.nonces.insert(id(key, "nonce")?, u64be(&at)?);
     }
-    let heads: Vec<(Vec<u8>, Vec<u8>, i64)> = sql
-        .exec(
-            "SELECT device_pseudonym,payload,closure_complete FROM heads",
-            None,
-        )?
+    let heads: Vec<HeadSqlRow> = sql
+        .exec("SELECT device_pseudonym,object_id,commit_hash,key_epoch,encoding_id,closure_complete FROM heads", None)?
         .to_array()?;
     view.heads.clear();
     view.closure_incomplete.clear();
-    for (key, payload, complete) in heads {
+    for (key, object, hash, epoch, encoding, complete) in heads {
         let key = id(key, "head")?;
-        view.heads.insert(key, decode(&payload)?);
+        view.heads.insert(
+            key,
+            (
+                id(object, "head object")?,
+                id(hash, "head hash")?,
+                u32_sql(epoch, "head epoch")?,
+                u8_sql(encoding, "head encoding")?,
+            ),
+        );
         if complete == 0 {
             view.closure_incomplete.insert(key);
         }
@@ -292,24 +349,24 @@ pub async fn load(state: &State) -> Result<GatewayState> {
             .or_default()
             .insert(id(object, "closure object")?);
     }
-    let reservations: Vec<(Vec<u8>, i64, Vec<u8>)> = sql
-        .exec("SELECT pub_id,attempt,payload FROM reservations", None)?
+    let reservations: Vec<ReservationSqlRow> = sql
+        .exec("SELECT pub_id,attempt,intent_digest,reserved_bytes,state,expires_at_ms FROM reservations", None)?
         .to_array()?;
     view.reservations.clear();
-    for (key, attempt, payload) in reservations {
+    for (key, attempt, intent, bytes, state, expires) in reservations {
         let pub_id = id(key, "reservation")?;
-        let parent: ReservationParent = decode(&payload)?;
+        let attempt = u32_sql(attempt, "reservation attempt")?;
         view.reservations.insert(
-            (pub_id, attempt as u32),
+            (pub_id, attempt),
             ReservationRow {
                 pub_id,
-                attempt: attempt as u32,
-                intent_digest: parent.intent_digest,
-                bytes: parent.bytes,
+                attempt,
+                intent_digest: id(intent, "reservation digest")?,
+                bytes: u64be(&bytes)?,
                 pins: Vec::new(),
                 upload_ids: Vec::new(),
-                state: parent.state,
-                expires_do_ms: parent.expires_do_ms,
+                state: u8_sql(state, "reservation state")?,
+                expires_do_ms: u64be(&expires)?,
             },
         );
     }
@@ -331,13 +388,21 @@ pub async fn load(state: &State) -> Result<GatewayState> {
             row.upload_ids.push(id(object_id, "reservation upload")?);
         }
     }
-    let queues: Vec<(Vec<u8>, Vec<u8>)> = sql
-        .exec("SELECT object_id,payload FROM pending_r2_delete", None)?
+    let queues: Vec<QueueSqlRow> = sql
+        .exec("SELECT object_id,token,object_type,wire_b3,account_generation,wire_bytes FROM pending_r2_delete", None)?
         .to_array()?;
     view.pending_r2_delete.clear();
-    for (key, payload) in queues {
-        view.pending_r2_delete
-            .insert(id(key, "delete queue")?, decode(&payload)?);
+    for (key, token, object_type, wire_b3, generation, bytes) in queues {
+        view.pending_r2_delete.insert(
+            id(key, "delete queue")?,
+            DeleteQueueEntry {
+                account_generation: u32_sql(generation, "delete generation")?,
+                delete_token: id(token, "delete token")?,
+                object_type: u8_sql(object_type, "delete object type")?,
+                bytes: u64be(&bytes)?,
+                wire_b3: id(wire_b3, "delete digest")?,
+            },
+        );
     }
     let pins: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = sql
         .exec(
@@ -612,13 +677,14 @@ async fn migrate_v2(state: &State) -> Result<GatewayState> {
                 .collect::<Result<_>>()
         })
         .transpose()?;
-    // v2 has no applied-plan receipts and no reliable closure rows. Mark
-    // every migrated head incomplete so GC stays fail-closed until CAS.
+    // v2 has no applied-plan receipts and no reliable closure rows. Every
+    // migrated head is closure-incomplete by design; GC stays frozen until
+    // each device republishes its closure through head CAS.
     view.closure_incomplete.extend(view.heads.keys().copied());
     let migrated = GatewayState::from_hydration(view);
-    let gateway = Gateway::load(migrated.clone())
+    let mut gateway = Gateway::load(migrated.clone())
         .map_err(|e| err(format!("v2 state failed validation: {e:?}")))?;
-    persist(state, &gateway).await?;
+    persist(state, &mut gateway).await?;
     for key in [
         "gc_state",
         "chain_len",
@@ -640,12 +706,21 @@ async fn migrate_v2(state: &State) -> Result<GatewayState> {
     Ok(migrated)
 }
 
-pub async fn persist(state: &State, gateway: &Gateway) -> Result<()> {
+pub async fn persist(state: &State, gateway: &mut Gateway) -> Result<()> {
     let prepared = gateway.prepared_drain();
     if !prepared.audit_ran {
         return Err(err("gateway drain audit did not run"));
     }
     let view = prepared.snapshot;
+    let mut dirty = prepared.dirty;
+    let marker: Vec<(i64,)> = state
+        .storage()
+        .sql()
+        .exec("SELECT version FROM schema_marker LIMIT 1", None)?
+        .to_array()?;
+    if marker.is_empty() {
+        dirty.bulk_reset = true;
+    }
     let register = RegisterState {
         account_generation: view.account_generation,
         quota_bytes: view.quota_bytes,
@@ -662,9 +737,13 @@ pub async fn persist(state: &State, gateway: &Gateway) -> Result<()> {
     let register_payload = encode(&register)?;
     let sql = state.storage().sql();
     exec(&sql, "BEGIN IMMEDIATE", vec![])?;
-    let result = persist_rows(&sql, &view, &register_payload);
+    let result = persist_rows(&sql, &view, &dirty, &register_payload);
     match result {
-        Ok(()) => exec(&sql, "COMMIT", vec![]),
+        Ok(()) => {
+            exec(&sql, "COMMIT", vec![])?;
+            gateway.drain_committed();
+            Ok(())
+        }
         Err(e) => {
             let _ = exec(&sql, "ROLLBACK", vec![]);
             Err(e)
@@ -672,7 +751,24 @@ pub async fn persist(state: &State, gateway: &Gateway) -> Result<()> {
     }
 }
 
-fn persist_rows(sql: &SqlStorage, view: &GatewayHydration, register_payload: &[u8]) -> Result<()> {
+fn persist_rows(
+    sql: &SqlStorage,
+    view: &GatewayHydration,
+    dirty: &engram_core::cloud::gateway::DirtySet,
+    register_payload: &[u8],
+) -> Result<()> {
+    ensure_schema(sql)?;
+    if dirty.bulk_reset {
+        return persist_full_rows(sql, view, register_payload);
+    }
+    persist_delta_rows(sql, view, dirty, register_payload)
+}
+
+fn persist_full_rows(
+    sql: &SqlStorage,
+    view: &GatewayHydration,
+    register_payload: &[u8],
+) -> Result<()> {
     ensure_schema(sql)?;
     for table in [
         "registers",
@@ -708,7 +804,7 @@ fn persist_rows(sql: &SqlStorage, view: &GatewayHydration, register_payload: &[u
             } => (2, Some(be(quarantined_at_ms)), Some(plan_digest.to_vec())),
             ObjectState::DeletePending => (3, None, None),
         };
-        exec(sql,"INSERT INTO objects(object_id,object_type,state,wire_bytes,wire_b3,upload_seq,pin_count,quarantined_at_ms,q_plan_digest,binding,payload) VALUES(?,?,?,?,?,?,?,?,?,?,?)",vec![key.to_vec().into(),(row.object_type as i64).into(),(state as i64).into(),be(row.bytes).into(),row.wire_b3.to_vec().into(),be(row.upload_seq).into(),(row.pin_count as i64).into(),q_at.into(),q_digest.into(),view.upload_bindings.get(key).map(encode).transpose()?.into(),encode(row)?.into()])?;
+        exec(sql,"INSERT OR REPLACE INTO objects(object_id,object_type,state,wire_bytes,wire_b3,upload_seq,pin_count,quarantined_at_ms,q_plan_digest,binding) VALUES(?,?,?,?,?,?,?,?,?,?)",vec![key.to_vec().into(),(row.object_type as i64).into(),(state as i64).into(),be(row.bytes).into(),row.wire_b3.to_vec().into(),be(row.upload_seq).into(),(row.pin_count as i64).into(),q_at.into(),q_digest.into(),view.upload_bindings.get(key).map(encode).transpose()?.into()])?;
     }
     for key in &view.retired_ids {
         exec(
@@ -740,16 +836,10 @@ fn persist_rows(sql: &SqlStorage, view: &GatewayHydration, register_payload: &[u
         )?;
     }
     for (key, head) in &view.heads {
-        exec(sql,"INSERT INTO heads(device_pseudonym,object_id,commit_hash,key_epoch,encoding_id,closure_complete,payload) VALUES(?,?,?,?,?,?,?)",vec![key.to_vec().into(),head.0.to_vec().into(),head.1.to_vec().into(),(head.2 as i64).into(),(head.3 as i64).into(),(!view.closure_incomplete.contains(key) as i64).into(),encode(head)?.into()])?;
+        exec(sql,"INSERT OR REPLACE INTO heads(device_pseudonym,object_id,commit_hash,key_epoch,encoding_id,closure_complete) VALUES(?,?,?,?,?,?)",vec![key.to_vec().into(),head.0.to_vec().into(),head.1.to_vec().into(),(head.2 as i64).into(),(head.3 as i64).into(),(!view.closure_incomplete.contains(key) as i64).into()])?;
     }
     for ((pub_id, attempt), row) in &view.reservations {
-        let parent = ReservationParent {
-            intent_digest: row.intent_digest,
-            bytes: row.bytes,
-            state: row.state,
-            expires_do_ms: row.expires_do_ms,
-        };
-        exec(sql,"INSERT INTO reservations(pub_id,attempt,intent_digest,reserved_bytes,state,expires_at_ms,payload) VALUES(?,?,?,?,?,?,?)",vec![pub_id.to_vec().into(),(*attempt as i64).into(),row.intent_digest.to_vec().into(),be(row.bytes).into(),(row.state as i64).into(),be(row.expires_do_ms).into(),encode(&parent)?.into()])?;
+        exec(sql,"INSERT OR REPLACE INTO reservations(pub_id,attempt,intent_digest,reserved_bytes,state,expires_at_ms) VALUES(?,?,?,?,?,?)",vec![pub_id.to_vec().into(),(*attempt as i64).into(),row.intent_digest.to_vec().into(),be(row.bytes).into(),(row.state as i64).into(),be(row.expires_do_ms).into()])?;
         for (ordinal, key) in row.pins.iter().enumerate() {
             exec(
                 sql,
@@ -799,7 +889,7 @@ fn persist_rows(sql: &SqlStorage, view: &GatewayHydration, register_payload: &[u
         }
     }
     for (key, row) in &view.pending_r2_delete {
-        exec(sql,"INSERT INTO pending_r2_delete(object_id,token,object_type,wire_b3,account_generation,wire_bytes,payload) VALUES(?,?,?,?,?,?,?)",vec![key.to_vec().into(),row.delete_token.to_vec().into(),(row.object_type as i64).into(),row.wire_b3.to_vec().into(),(row.account_generation as i64).into(),be(row.bytes).into(),encode(row)?.into()])?;
+        exec(sql,"INSERT OR REPLACE INTO pending_r2_delete(object_id,token,object_type,wire_b3,account_generation,wire_bytes) VALUES(?,?,?,?,?,?)",vec![key.to_vec().into(),row.delete_token.to_vec().into(),(row.object_type as i64).into(),row.wire_b3.to_vec().into(),(row.account_generation as i64).into(),be(row.bytes).into()])?;
     }
     for (pin, row) in &view.restore_pins {
         for key in &row.object_ids {
@@ -833,10 +923,360 @@ fn persist_rows(sql: &SqlStorage, view: &GatewayHydration, register_payload: &[u
     )
 }
 
+fn emit_object(sql: &SqlStorage, view: &GatewayHydration, key: &[u8; 16]) -> Result<()> {
+    if let Some(row) = view.objects.get(key) {
+        let (state, q_at, q_digest) = match row.state {
+            ObjectState::UploadPending => (0, None, None),
+            ObjectState::Live => (1, None, None),
+            ObjectState::Quarantined {
+                plan_digest,
+                quarantined_at_ms,
+            } => (2, Some(be(quarantined_at_ms)), Some(plan_digest.to_vec())),
+            ObjectState::DeletePending => (3, None, None),
+        };
+        exec(sql, "INSERT OR REPLACE INTO objects(object_id,object_type,state,wire_bytes,wire_b3,upload_seq,pin_count,quarantined_at_ms,q_plan_digest,binding) VALUES(?,?,?,?,?,?,?,?,?,?)", vec![key.to_vec().into(), (row.object_type as i64).into(), (state as i64).into(), be(row.bytes).into(), row.wire_b3.to_vec().into(), be(row.upload_seq).into(), (row.pin_count as i64).into(), q_at.into(), q_digest.into(), view.upload_bindings.get(key).map(encode).transpose()?.into()])
+    } else {
+        exec(
+            sql,
+            "DELETE FROM objects WHERE object_id=?",
+            vec![key.to_vec().into()],
+        )
+    }
+}
+
+fn emit_head(sql: &SqlStorage, view: &GatewayHydration, key: &[u8; 16]) -> Result<()> {
+    exec(
+        sql,
+        "DELETE FROM head_closures WHERE device_pseudonym=?",
+        vec![key.to_vec().into()],
+    )?;
+    if let Some(head) = view.heads.get(key) {
+        exec(sql, "INSERT OR REPLACE INTO heads(device_pseudonym,object_id,commit_hash,key_epoch,encoding_id,closure_complete) VALUES(?,?,?,?,?,?)", vec![key.to_vec().into(), head.0.to_vec().into(), head.1.to_vec().into(), (head.2 as i64).into(), (head.3 as i64).into(), (!view.closure_incomplete.contains(key) as i64).into()])?;
+        if let Some(closure) = view.head_closures.get(key) {
+            for object in closure {
+                exec(
+                    sql,
+                    "INSERT OR REPLACE INTO head_closures(device_pseudonym,object_id) VALUES(?,?)",
+                    vec![key.to_vec().into(), object.to_vec().into()],
+                )?;
+            }
+        }
+    } else {
+        exec(
+            sql,
+            "DELETE FROM heads WHERE device_pseudonym=?",
+            vec![key.to_vec().into()],
+        )?;
+    }
+    Ok(())
+}
+
+fn emit_reservation_parent(
+    sql: &SqlStorage,
+    view: &GatewayHydration,
+    key: &([u8; 16], u32),
+) -> Result<()> {
+    if let Some(row) = view.reservations.get(key) {
+        exec(sql, "INSERT OR REPLACE INTO reservations(pub_id,attempt,intent_digest,reserved_bytes,state,expires_at_ms) VALUES(?,?,?,?,?,?)", vec![key.0.to_vec().into(), (key.1 as i64).into(), row.intent_digest.to_vec().into(), be(row.bytes).into(), (row.state as i64).into(), be(row.expires_do_ms).into()])
+    } else {
+        exec(
+            sql,
+            "DELETE FROM reservations WHERE pub_id=? AND attempt=?",
+            vec![key.0.to_vec().into(), (key.1 as i64).into()],
+        )
+    }
+}
+
+fn emit_reservation_children(
+    sql: &SqlStorage,
+    view: &GatewayHydration,
+    key: &([u8; 16], u32),
+) -> Result<()> {
+    exec(
+        sql,
+        "DELETE FROM reservation_pins WHERE pub_id=? AND attempt=?",
+        vec![key.0.to_vec().into(), (key.1 as i64).into()],
+    )?;
+    exec(
+        sql,
+        "DELETE FROM reservation_uploads WHERE pub_id=? AND attempt=?",
+        vec![key.0.to_vec().into(), (key.1 as i64).into()],
+    )?;
+    if let Some(row) = view.reservations.get(key) {
+        for (ordinal, object) in row.pins.iter().enumerate() {
+            exec(
+                sql,
+                "INSERT INTO reservation_pins(pub_id,attempt,ordinal,object_id) VALUES(?,?,?,?)",
+                vec![
+                    key.0.to_vec().into(),
+                    (key.1 as i64).into(),
+                    (ordinal as i64).into(),
+                    object.to_vec().into(),
+                ],
+            )?;
+        }
+        for (ordinal, object) in row.upload_ids.iter().enumerate() {
+            exec(
+                sql,
+                "INSERT INTO reservation_uploads(pub_id,attempt,ordinal,object_id) VALUES(?,?,?,?)",
+                vec![
+                    key.0.to_vec().into(),
+                    (key.1 as i64).into(),
+                    (ordinal as i64).into(),
+                    object.to_vec().into(),
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn emit_intent(sql: &SqlStorage, view: &GatewayHydration, key: &([u8; 16], u64)) -> Result<()> {
+    let row = view
+        .journal_intents
+        .get(&key.0)
+        .and_then(|rows| rows.iter().find(|(seq, _, _)| *seq == key.1));
+    if let Some((_, object, kind)) = row {
+        exec(sql, "INSERT OR REPLACE INTO journal_intents(device_id,intent_seq,object_id,kind) VALUES(?,?,?,?)", vec![key.0.to_vec().into(), be(key.1).into(), object.to_vec().into(), (*kind as i64).into()])
+    } else {
+        exec(
+            sql,
+            "DELETE FROM journal_intents WHERE device_id=? AND intent_seq=?",
+            vec![key.0.to_vec().into(), be(key.1).into()],
+        )
+    }
+}
+
+fn emit_pin(sql: &SqlStorage, view: &GatewayHydration, pin: &[u8; 16]) -> Result<()> {
+    exec(
+        sql,
+        "DELETE FROM restore_pins WHERE pin_id=?",
+        vec![pin.to_vec().into()],
+    )?;
+    if let Some(row) = view.restore_pins.get(pin) {
+        for object in &row.object_ids {
+            exec(
+                sql,
+                "INSERT OR REPLACE INTO restore_pins(pin_id,object_id,expires_at_ms) VALUES(?,?,?)",
+                vec![
+                    pin.to_vec().into(),
+                    object.to_vec().into(),
+                    be(row.expires_do_ms).into(),
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DeltaOp {
+    Registers,
+    Object([u8; 16]),
+    Retired([u8; 16]),
+    Head([u8; 16]),
+    ReservationParent(([u8; 16], u32)),
+    ReservationChildren(([u8; 16], u32)),
+    Intent(([u8; 16], u64)),
+    Chain(u64),
+    Nonce([u8; 24]),
+    DeleteQueue([u8; 16]),
+    Pin([u8; 16]),
+    ReseedUnconfirmed,
+    AppliedPlan([u8; 32]),
+}
+
+fn generate_delta_plan(
+    view: &GatewayHydration,
+    dirty: &engram_core::cloud::gateway::DirtySet,
+) -> Vec<DeltaOp> {
+    let mut plan = vec![DeltaOp::Registers];
+    plan.extend(dirty.objects.iter().copied().map(DeltaOp::Object));
+    plan.extend(dirty.retired.iter().copied().map(DeltaOp::Retired));
+    plan.extend(dirty.heads.iter().copied().map(DeltaOp::Head));
+    plan.extend(
+        dirty
+            .reservation_parents
+            .iter()
+            .copied()
+            .map(DeltaOp::ReservationParent),
+    );
+    plan.extend(
+        dirty
+            .reservation_children
+            .iter()
+            .copied()
+            .map(DeltaOp::ReservationChildren),
+    );
+    plan.extend(dirty.intents.iter().copied().map(DeltaOp::Intent));
+    if let Some(from) = dirty.chain_appended_from {
+        plan.extend((from as usize..view.chain.len()).map(|seq| DeltaOp::Chain(seq as u64)));
+    }
+    plan.extend(dirty.nonces_touched.iter().copied().map(DeltaOp::Nonce));
+    plan.extend(dirty.delete_queue.iter().copied().map(DeltaOp::DeleteQueue));
+    plan.extend(dirty.pins.iter().copied().map(DeltaOp::Pin));
+    if dirty.reseed_unconfirmed_touched {
+        plan.push(DeltaOp::ReseedUnconfirmed);
+    }
+    plan.extend(
+        dirty
+            .applied_plans
+            .iter()
+            .copied()
+            .map(DeltaOp::AppliedPlan),
+    );
+    plan
+}
+
+fn persist_delta_rows(
+    sql: &SqlStorage,
+    view: &GatewayHydration,
+    dirty: &engram_core::cloud::gateway::DirtySet,
+    register_payload: &[u8],
+) -> Result<()> {
+    let plan = generate_delta_plan(view, dirty);
+    debug_assert!(!plan.is_empty());
+    exec(
+        sql,
+        "INSERT OR REPLACE INTO registers(id,payload) VALUES(1,?)",
+        vec![register_payload.to_vec().into()],
+    )?;
+    for key in &dirty.objects {
+        emit_object(sql, view, key)?;
+    }
+    for key in &dirty.retired {
+        if view.retired_ids.contains(key) {
+            exec(
+                sql,
+                "INSERT OR REPLACE INTO retired_ids(object_id) VALUES(?)",
+                vec![key.to_vec().into()],
+            )?;
+        } else {
+            exec(
+                sql,
+                "DELETE FROM retired_ids WHERE object_id=?",
+                vec![key.to_vec().into()],
+            )?;
+        }
+    }
+    for key in &dirty.heads {
+        emit_head(sql, view, key)?;
+    }
+    for key in &dirty.reservation_parents {
+        emit_reservation_parent(sql, view, key)?;
+    }
+    for key in &dirty.reservation_children {
+        emit_reservation_children(sql, view, key)?;
+    }
+    for key in &dirty.intents {
+        emit_intent(sql, view, key)?;
+    }
+    if let Some(from) = dirty.chain_appended_from {
+        for seq in from as usize..view.chain.len() {
+            exec(
+                sql,
+                "INSERT OR REPLACE INTO control_chain(seq,wire,committed_at_ms) VALUES(?,?,?)",
+                vec![
+                    be(seq as u64).into(),
+                    view.chain[seq].clone().into(),
+                    view.chain_committed_at
+                        .get(&(seq as u64))
+                        .copied()
+                        .map(be)
+                        .into(),
+                ],
+            )?;
+        }
+    }
+    for key in &dirty.nonces_touched {
+        if let Some(expiry) = view.nonces.get(key) {
+            exec(
+                sql,
+                "INSERT OR REPLACE INTO nonces(nonce,expires_at_ms) VALUES(?,?)",
+                vec![key.to_vec().into(), be(*expiry).into()],
+            )?;
+        } else {
+            exec(
+                sql,
+                "DELETE FROM nonces WHERE nonce=?",
+                vec![key.to_vec().into()],
+            )?;
+        }
+    }
+    for key in &dirty.delete_queue {
+        if let Some(row) = view.pending_r2_delete.get(key) {
+            exec(sql, "INSERT OR REPLACE INTO pending_r2_delete(object_id,token,object_type,wire_b3,account_generation,wire_bytes) VALUES(?,?,?,?,?,?)", vec![key.to_vec().into(), row.delete_token.to_vec().into(), (row.object_type as i64).into(), row.wire_b3.to_vec().into(), (row.account_generation as i64).into(), be(row.bytes).into()])?;
+        } else {
+            exec(
+                sql,
+                "DELETE FROM pending_r2_delete WHERE object_id=?",
+                vec![key.to_vec().into()],
+            )?;
+        }
+    }
+    for pin in &dirty.pins {
+        emit_pin(sql, view, pin)?;
+    }
+    if dirty.reseed_unconfirmed_touched {
+        exec(sql, "DELETE FROM reseed_unconfirmed", vec![])?;
+        if let Some(set) = &view.reseed_unconfirmed {
+            for key in set {
+                exec(
+                    sql,
+                    "INSERT INTO reseed_unconfirmed(device_pseudonym) VALUES(?)",
+                    vec![key.to_vec().into()],
+                )?;
+            }
+        }
+    }
+    for digest in &dirty.applied_plans {
+        if let Some(row) = view.applied_plans.get(digest) {
+            exec(sql, "INSERT OR REPLACE INTO applied_plans(plan_digest,phase,chain_seq,affected_count,applied_at_ms) VALUES(?,?,?,?,?)", vec![digest.to_vec().into(), (row.phase as i64).into(), be(row.chain_seq).into(), (row.affected_count as i64).into(), be(row.applied_at_ms).into()])?;
+        }
+    }
+    exec(
+        sql,
+        "INSERT OR REPLACE INTO schema_marker(version) VALUES(3)",
+        vec![],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
     fn u64_storage_is_big_endian() {
         assert_eq!(super::be(0x0102), vec![0, 0, 0, 0, 0, 0, 1, 2]);
+    }
+
+    #[test]
+    fn delta_plan_is_proportional_to_dirty_keys() {
+        let view = engram_core::cloud::gateway::GatewayHydration::default();
+        let mut dirty = engram_core::cloud::gateway::DirtySet::default();
+        dirty.objects.insert([7; 16]);
+        dirty.nonces_touched.insert([8; 24]);
+        assert_eq!(super::generate_delta_plan(&view, &dirty).len(), 3);
+    }
+
+    #[test]
+    fn delta_plan_covers_every_journal_projection() {
+        let mut view = engram_core::cloud::gateway::GatewayHydration::default();
+        view.chain.push(vec![1]);
+        let mut dirty = engram_core::cloud::gateway::DirtySet::default();
+        dirty.objects.insert([1; 16]);
+        dirty.retired.insert([2; 16]);
+        dirty.heads.insert([3; 16]);
+        dirty.reservation_parents.insert(([4; 16], 1));
+        dirty.reservation_children.insert(([4; 16], 1));
+        dirty.intents.insert(([5; 16], 2));
+        dirty.chain_appended_from = Some(0);
+        dirty.nonces_touched.insert([6; 24]);
+        dirty.delete_queue.insert([7; 16]);
+        dirty.pins.insert([8; 16]);
+        dirty.reseed_unconfirmed_touched = true;
+        dirty.applied_plans.insert([9; 32]);
+        let plan = super::generate_delta_plan(&view, &dirty);
+        assert!(plan.iter().any(|op| matches!(op, super::DeltaOp::ReseedUnconfirmed)));
+        assert!(plan.iter().any(|op| matches!(op, super::DeltaOp::Chain(0))));
+        assert_eq!(plan.len(), 13);
     }
 }
