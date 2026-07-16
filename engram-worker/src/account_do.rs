@@ -6,19 +6,17 @@
 //! of the model state across DO restarts, (b) the §2A signed-request
 //! decode + roster verification in front of it, (c) the read view.
 //!
-//! Persistence discipline: the model state serializes to DO storage
-//! AFTER every effect, in the same await chain the response rides —
-//! Cloudflare's DO storage writes are transactional per invocation, so
-//! effect+ledger land together (the REQ-2A-7a executor exactly-once
-//! contract carries through the model's own idempotency ledger, which
-//! persists WITH the state it guards).
+//! Persistence discipline: the model produces a coalesced semantic drain
+//! after every successful effect. The SQL adapter commits all table rows and
+//! the schema marker together; rejected requests drop the checked-out model
+//! instead of trying to infer validity from an empty journal.
 
+use crate::sql_state;
 use engram_core::cloud::gateway::{
-    ActiveGcPlan, BootstrapAuthz, DeleteConfirmOk, DeleteQueueEntry, Gateway, GatewayError,
-    GatewayOk, GatewayState, GcLease, ObjectRow, ObjectState, PutClaimOk, RestorePinRow,
-    SweepState, UploadBinding,
+    BootstrapAuthz, DeleteConfirmOk, DeleteQueueEntry, Gateway, GatewayError, GatewayOk,
+    GatewayState, ObjectState, PutClaimOk, UploadBinding,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use worker::*;
 
 #[durable_object]
@@ -121,110 +119,6 @@ impl DurableObject for EngramAccountDo {
     }
 }
 
-/// Storage keys for the gateway state. The chain is stored as one
-/// value per record (append-mostly, bounded record size); nonces and
-/// heads as JSON maps (small, rewritten per mutation — DO storage
-/// writes within one invocation are transactional, so effect + ledger
-/// land together, REQ-2A-7a).
-const SCHEMA_VERSION: u64 = 2;
-const KEY_SCHEMA_VERSION: &str = "SCHEMA_VERSION";
-const KEY_CHAIN_LEN: &str = "chain_len";
-const KEY_NONCES: &str = "nonces";
-const KEY_HEADS: &str = "heads";
-const KEY_GENERATION: &str = "generation";
-const KEY_RESERVATIONS: &str = "reservations";
-
-/// Storage row for one reservation: (intent_digest bytes, bytes,
-/// pin hex ids, state, expires_do_ms) keyed "hex_pub_id:attempt".
-// (intent, bytes, pin_hex, state, expires, upload_hex) keyed
-// "hex_pub_id:attempt".
-type StoredReservations =
-    std::collections::BTreeMap<String, (Vec<u8>, u64, Vec<String>, u8, u64, Vec<String>)>;
-const KEY_GC_STATE: &str = "gc_state";
-const KEY_QUOTA: &str = "quota";
-
-const KEY_INTENTS: &str = "journal_intents";
-const KEY_PURGING: &str = "purging";
-const KEY_RESEED_UNCONFIRMED: &str = "reseed_unconfirmed";
-
-/// Storage rows: pin generation → (hex root ids, expires_do_ms) and
-/// hex pseudonym → [(seq, hex object id, kind)].
-type StoredIntents = std::collections::BTreeMap<String, Vec<(u64, String, u8)>>;
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct StoredGcState {
-    chain_committed_at: std::collections::BTreeMap<String, u64>,
-    heads: std::collections::BTreeMap<String, (Vec<u8>, Vec<u8>, u32, u8)>,
-    account_generation: u32,
-    reservations: StoredReservations,
-    quota: (u64, u64),
-    journal_intents: StoredIntents,
-    purging: bool,
-    reseed_unconfirmed: Option<Vec<String>>,
-    objects: std::collections::BTreeMap<String, StoredObject>,
-    upload_bindings: std::collections::BTreeMap<String, StoredUploadBinding>,
-    upload_seq_hi: u64,
-    retired_ids: Vec<String>,
-    pending_r2_delete: std::collections::BTreeMap<String, StoredDeleteEntry>,
-    sweep_epoch: u64,
-    lease: Option<StoredLease>,
-    current_plan: Option<StoredPlan>,
-    pin_generation: u64,
-    gc_protection_generation: u64,
-    restore_pins: std::collections::BTreeMap<String, (Vec<String>, u64)>,
-    last_do_ms: u64,
-    reseed_inventory_pending: bool,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct StoredObject {
-    bytes: u64,
-    pin_count: u32,
-    object_type: u8,
-    upload_seq: u64,
-    wire_b3: String,
-    state: u8,
-    plan_digest: Option<String>,
-    quarantined_at_ms: Option<u64>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct StoredUploadBinding {
-    pub_id: Option<String>,
-    attempt: u32,
-    object_type: u8,
-    bytes: u64,
-    wire_b3: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct StoredDeleteEntry {
-    account_generation: u32,
-    delete_token: String,
-    object_type: u8,
-    bytes: u64,
-    wire_b3: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct StoredLease {
-    lease_id: String,
-    owner: String,
-    sweep_epoch: u64,
-    inventory_cutoff: u64,
-    expires_do_ms: u64,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct StoredPlan {
-    phase: u8,
-    plan_digest: String,
-    signer: String,
-    chain_seq: u64,
-    chain_parent: String,
-    q_plan_digest: Option<String>,
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PutMutation {
@@ -251,494 +145,11 @@ struct DeleteMutation {
 
 impl EngramAccountDo {
     async fn load_state(&self) -> Result<GatewayState> {
-        let storage = self.state.storage();
-        let stored_schema: Option<u64> = storage.get(KEY_SCHEMA_VERSION).await?;
-        let chain_len_value: Option<u64> = storage.get(KEY_CHAIN_LEN).await?;
-        match (stored_schema, chain_len_value) {
-            (None, None) => {
-                return Ok(GatewayState {
-                    quota_bytes: 10 << 30,
-                    ..Default::default()
-                })
-            }
-            (Some(SCHEMA_VERSION), _) => {}
-            (Some(_), _) => {
-                return Err(Error::RustError(
-                    "account DO schema version mismatch; purge and re-genesis required".into(),
-                ))
-            }
-            (None, Some(_)) => {
-                return Err(Error::RustError(
-                    "unversioned account DO state refused; purge and re-genesis required".into(),
-                ))
-            }
-        }
-        let chain_len = chain_len_value.unwrap_or(0);
-        let mut chain = Vec::with_capacity(chain_len as usize);
-        for i in 0..chain_len {
-            let record: Vec<u8> = storage
-                .get(&format!("chain_{i}"))
-                .await?
-                .ok_or_else(|| Error::RustError("chain record missing".into()))?;
-            chain.push(record);
-        }
-        let nonces: std::collections::BTreeMap<String, u64> =
-            storage.get(KEY_NONCES).await?.unwrap_or_default();
-        let stored_gc: StoredGcState = storage.get(KEY_GC_STATE).await?.ok_or_else(|| {
-            Error::RustError("versioned account state is missing its atomic state".into())
-        })?;
-        let heads = stored_gc.heads;
-        let account_generation = stored_gc.account_generation;
-        let reservations = stored_gc.reservations;
-        let (quota_bytes, used_bytes) = stored_gc.quota;
-        let purging = stored_gc.purging;
-        let reseed_unconfirmed = stored_gc
-            .reseed_unconfirmed
-            .as_ref()
-            .map(|values| {
-                values
-                    .iter()
-                    .map(|value| {
-                        hex_to_array::<16>(value)
-                            .ok_or_else(|| Error::RustError("bad reseed pseudonym".into()))
-                    })
-                    .collect::<Result<std::collections::BTreeSet<_>>>()
-            })
-            .transpose()?;
-
-        let mut state = GatewayState {
-            chain,
-            account_generation,
-            quota_bytes,
-            used_bytes,
-            purging,
-            reseed_unconfirmed,
-            upload_seq_hi: stored_gc.upload_seq_hi,
-            pin_generation: stored_gc.pin_generation,
-            gc_protection_generation: stored_gc.gc_protection_generation,
-            last_do_ms: stored_gc.last_do_ms,
-            reseed_inventory_pending: stored_gc.reseed_inventory_pending,
-            ..Default::default()
-        };
-        for (seq, committed_at) in stored_gc.chain_committed_at {
-            let seq = seq
-                .parse::<u64>()
-                .map_err(|_| Error::RustError("bad chain commit sequence".into()))?;
-            state.chain_committed_at.insert(seq, committed_at);
-        }
-        for (object_id, stored) in stored_gc.objects {
-            let object_id = required_hex::<16>(&object_id, "object id")?;
-            let wire_b3 = required_hex::<32>(&stored.wire_b3, "object digest")?;
-            let state_value = match stored.state {
-                0 => ObjectState::UploadPending,
-                1 => ObjectState::Live,
-                2 => ObjectState::Quarantined {
-                    plan_digest: required_hex::<32>(
-                        stored.plan_digest.as_deref().unwrap_or_default(),
-                        "quarantine digest",
-                    )?,
-                    quarantined_at_ms: stored
-                        .quarantined_at_ms
-                        .ok_or_else(|| Error::RustError("quarantine timestamp missing".into()))?,
-                },
-                3 => ObjectState::DeletePending,
-                _ => return Err(Error::RustError("unknown object lifecycle".into())),
-            };
-            state.objects.insert(
-                object_id,
-                ObjectRow {
-                    bytes: stored.bytes,
-                    pin_count: stored.pin_count,
-                    object_type: stored.object_type,
-                    upload_seq: stored.upload_seq,
-                    wire_b3,
-                    state: state_value,
-                },
-            );
-        }
-        for (object_id, stored) in stored_gc.upload_bindings {
-            state.upload_bindings.insert(
-                required_hex::<16>(&object_id, "binding object id")?,
-                UploadBinding {
-                    pub_id: stored
-                        .pub_id
-                        .as_deref()
-                        .map(|value| required_hex::<16>(value, "publication id"))
-                        .transpose()?,
-                    attempt: stored.attempt,
-                    object_type: stored.object_type,
-                    bytes: stored.bytes,
-                    wire_b3: required_hex::<32>(&stored.wire_b3, "binding digest")?,
-                },
-            );
-        }
-        for object_id in stored_gc.retired_ids {
-            state
-                .retired_ids
-                .insert(required_hex::<16>(&object_id, "retired id")?);
-        }
-        for (object_id, stored) in stored_gc.pending_r2_delete {
-            state.pending_r2_delete.insert(
-                required_hex::<16>(&object_id, "pending object id")?,
-                DeleteQueueEntry {
-                    account_generation: stored.account_generation,
-                    delete_token: required_hex::<16>(&stored.delete_token, "delete token")?,
-                    object_type: stored.object_type,
-                    bytes: stored.bytes,
-                    wire_b3: required_hex::<32>(&stored.wire_b3, "pending digest")?,
-                },
-            );
-        }
-        state.sweep = SweepState {
-            sweep_epoch: stored_gc.sweep_epoch,
-            lease: stored_gc
-                .lease
-                .map(|lease| {
-                    Ok::<GcLease, Error>(GcLease {
-                        lease_id: required_hex::<16>(&lease.lease_id, "lease id")?,
-                        owner: required_hex::<32>(&lease.owner, "lease owner")?,
-                        sweep_epoch: lease.sweep_epoch,
-                        inventory_cutoff: lease.inventory_cutoff,
-                        expires_do_ms: lease.expires_do_ms,
-                    })
-                })
-                .transpose()?,
-            current_plan: stored_gc
-                .current_plan
-                .map(|plan| {
-                    Ok::<ActiveGcPlan, Error>(ActiveGcPlan {
-                        phase: plan.phase,
-                        plan_digest: required_hex::<32>(&plan.plan_digest, "plan digest")?,
-                        signer: required_hex::<32>(&plan.signer, "plan signer")?,
-                        chain_seq: plan.chain_seq,
-                        chain_parent: required_hex::<32>(&plan.chain_parent, "plan parent")?,
-                        q_plan_digest: plan
-                            .q_plan_digest
-                            .as_deref()
-                            .map(|value| required_hex::<32>(value, "Q plan digest"))
-                            .transpose()?,
-                    })
-                })
-                .transpose()?,
-        };
-        for (pin_id, (object_ids, expires_do_ms)) in stored_gc.restore_pins {
-            let object_ids = object_ids
-                .iter()
-                .map(|value| required_hex::<16>(value, "restore pin object"))
-                .collect::<Result<std::collections::BTreeSet<_>>>()?;
-            state.restore_pins.insert(
-                required_hex::<16>(&pin_id, "restore pin id")?,
-                RestorePinRow {
-                    object_ids,
-                    expires_do_ms,
-                },
-            );
-        }
-        for (key, (intent, bytes, pin_hex, row_state, expires, upload_hex)) in reservations {
-            let (publication, attempt) = key
-                .split_once(':')
-                .ok_or_else(|| Error::RustError("bad reservation key".into()))?;
-            let pub_id = required_hex::<16>(publication, "reservation publication")?;
-            let attempt = attempt
-                .parse::<u32>()
-                .map_err(|_| Error::RustError("bad reservation attempt".into()))?;
-            let intent_digest = <[u8; 32]>::try_from(intent.as_slice())
-                .map_err(|_| Error::RustError("bad reservation digest".into()))?;
-            let pins = pin_hex
-                .iter()
-                .map(|value| required_hex::<16>(value, "reservation pin"))
-                .collect::<Result<Vec<_>>>()?;
-            let upload_ids = upload_hex
-                .iter()
-                .map(|value| required_hex::<16>(value, "reservation upload"))
-                .collect::<Result<Vec<_>>>()?;
-            state.reservations.insert(
-                (pub_id, attempt),
-                engram_core::cloud::gateway::ReservationRow {
-                    pub_id,
-                    attempt,
-                    intent_digest,
-                    bytes,
-                    pins,
-                    upload_ids,
-                    state: row_state,
-                    expires_do_ms: expires,
-                },
-            );
-        }
-        for (nonce, expires) in nonces {
-            state
-                .nonces
-                .insert(required_hex::<24>(&nonce, "nonce")?, expires);
-        }
-        for (pseudonym, (object_id, hash, epoch, encoding)) in heads {
-            state.heads.insert(
-                required_hex::<16>(&pseudonym, "head pseudonym")?,
-                (
-                    <[u8; 16]>::try_from(object_id.as_slice())
-                        .map_err(|_| Error::RustError("bad head object id".into()))?,
-                    <[u8; 32]>::try_from(hash.as_slice())
-                        .map_err(|_| Error::RustError("bad head hash".into()))?,
-                    epoch,
-                    encoding,
-                ),
-            );
-        }
-        let intents = stored_gc.journal_intents;
-        for (pseudonym, rows) in intents {
-            let pseudonym = required_hex::<16>(&pseudonym, "intent pseudonym")?;
-            let rows = rows
-                .into_iter()
-                .map(|(seq, object_id, kind)| {
-                    Ok((seq, required_hex::<16>(&object_id, "intent object")?, kind))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            state.journal_intents.insert(pseudonym, rows);
-        }
-        Ok(state)
+        sql_state::load(&self.state).await
     }
 
-    async fn persist_state(&self, state: &GatewayState) -> Result<()> {
-        let storage = self.state.storage();
-        let stored_len: u64 = storage.get(KEY_CHAIN_LEN).await?.unwrap_or(0);
-        for (index, record) in state.chain.iter().enumerate().skip(stored_len as usize) {
-            storage.put(&format!("chain_{index}"), record).await?;
-        }
-        storage.put(KEY_CHAIN_LEN, state.chain.len() as u64).await?;
-        let nonces: std::collections::BTreeMap<String, u64> = state
-            .nonces
-            .iter()
-            .map(|(nonce, expires)| (hex(nonce), *expires))
-            .collect();
-        storage.put(KEY_NONCES, nonces).await?;
-        let heads: std::collections::BTreeMap<String, (Vec<u8>, Vec<u8>, u32, u8)> = state
-            .heads
-            .iter()
-            .map(|(pseudonym, (object_id, hash, epoch, encoding))| {
-                (
-                    hex(pseudonym),
-                    (object_id.to_vec(), hash.to_vec(), *epoch, *encoding),
-                )
-            })
-            .collect();
-        storage.put(KEY_HEADS, heads).await?;
-        storage
-            .put(KEY_GENERATION, state.account_generation)
-            .await?;
-        let reservations: StoredReservations = state
-            .reservations
-            .iter()
-            .map(|((publication, attempt), reservation)| {
-                (
-                    format!("{}:{attempt}", hex(publication)),
-                    (
-                        reservation.intent_digest.to_vec(),
-                        reservation.bytes,
-                        reservation.pins.iter().map(|id| hex(id)).collect(),
-                        reservation.state,
-                        reservation.expires_do_ms,
-                        reservation.upload_ids.iter().map(|id| hex(id)).collect(),
-                    ),
-                )
-            })
-            .collect();
-        storage.put(KEY_RESERVATIONS, reservations).await?;
-        storage
-            .put(KEY_QUOTA, (state.quota_bytes, state.used_bytes))
-            .await?;
-        let intents: StoredIntents = state
-            .journal_intents
-            .iter()
-            .map(|(pseudonym, rows)| {
-                (
-                    hex(pseudonym),
-                    rows.iter()
-                        .map(|(seq, object_id, kind)| (*seq, hex(object_id), *kind))
-                        .collect(),
-                )
-            })
-            .collect();
-        storage.put(KEY_INTENTS, intents).await?;
-        storage.put(KEY_PURGING, state.purging).await?;
-        match state.reseed_unconfirmed.as_ref() {
-            Some(set) => {
-                storage
-                    .put(
-                        KEY_RESEED_UNCONFIRMED,
-                        set.iter()
-                            .map(|pseudonym| hex(pseudonym))
-                            .collect::<Vec<_>>(),
-                    )
-                    .await?;
-            }
-            None => {
-                storage.delete(KEY_RESEED_UNCONFIRMED).await.ok();
-            }
-        }
-
-        // Object rows, lifecycle state, queue tokens, and sweep state are
-        // one value. A single DO-storage write is the atomic commit for a
-        // whole bounded DeletePending batch.
-        let objects = state
-            .objects
-            .iter()
-            .map(|(object_id, row)| {
-                let (state_tag, plan_digest, quarantined_at_ms) = match row.state {
-                    ObjectState::UploadPending => (0, None, None),
-                    ObjectState::Live => (1, None, None),
-                    ObjectState::Quarantined {
-                        plan_digest,
-                        quarantined_at_ms,
-                    } => (2, Some(hex(&plan_digest)), Some(quarantined_at_ms)),
-                    ObjectState::DeletePending => (3, None, None),
-                };
-                (
-                    hex(object_id),
-                    StoredObject {
-                        bytes: row.bytes,
-                        pin_count: row.pin_count,
-                        object_type: row.object_type,
-                        upload_seq: row.upload_seq,
-                        wire_b3: hex(&row.wire_b3),
-                        state: state_tag,
-                        plan_digest,
-                        quarantined_at_ms,
-                    },
-                )
-            })
-            .collect();
-        let upload_bindings = state
-            .upload_bindings
-            .iter()
-            .map(|(object_id, binding)| {
-                (
-                    hex(object_id),
-                    StoredUploadBinding {
-                        pub_id: binding.pub_id.map(|id| hex(&id)),
-                        attempt: binding.attempt,
-                        object_type: binding.object_type,
-                        bytes: binding.bytes,
-                        wire_b3: hex(&binding.wire_b3),
-                    },
-                )
-            })
-            .collect();
-        let pending_r2_delete = state
-            .pending_r2_delete
-            .iter()
-            .map(|(object_id, entry)| {
-                (
-                    hex(object_id),
-                    StoredDeleteEntry {
-                        account_generation: entry.account_generation,
-                        delete_token: hex(&entry.delete_token),
-                        object_type: entry.object_type,
-                        bytes: entry.bytes,
-                        wire_b3: hex(&entry.wire_b3),
-                    },
-                )
-            })
-            .collect();
-        let lease = state.sweep.lease.as_ref().map(|lease| StoredLease {
-            lease_id: hex(&lease.lease_id),
-            owner: hex(&lease.owner),
-            sweep_epoch: lease.sweep_epoch,
-            inventory_cutoff: lease.inventory_cutoff,
-            expires_do_ms: lease.expires_do_ms,
-        });
-        let current_plan = state.sweep.current_plan.as_ref().map(|plan| StoredPlan {
-            phase: plan.phase,
-            plan_digest: hex(&plan.plan_digest),
-            signer: hex(&plan.signer),
-            chain_seq: plan.chain_seq,
-            chain_parent: hex(&plan.chain_parent),
-            q_plan_digest: plan.q_plan_digest.map(|digest| hex(&digest)),
-        });
-        let restore_pins = state
-            .restore_pins
-            .iter()
-            .map(|(pin_id, pin)| {
-                (
-                    hex(pin_id),
-                    (
-                        pin.object_ids
-                            .iter()
-                            .map(|object_id| hex(object_id))
-                            .collect(),
-                        pin.expires_do_ms,
-                    ),
-                )
-            })
-            .collect();
-        let gc_state = StoredGcState {
-            chain_committed_at: state
-                .chain_committed_at
-                .iter()
-                .map(|(seq, committed_at)| (seq.to_string(), *committed_at))
-                .collect(),
-            heads: state
-                .heads
-                .iter()
-                .map(|(pseudonym, (object_id, hash, epoch, encoding))| {
-                    (
-                        hex(pseudonym),
-                        (object_id.to_vec(), hash.to_vec(), *epoch, *encoding),
-                    )
-                })
-                .collect(),
-            account_generation: state.account_generation,
-            reservations: state
-                .reservations
-                .iter()
-                .map(|((publication, attempt), reservation)| {
-                    (
-                        format!("{}:{attempt}", hex(publication)),
-                        (
-                            reservation.intent_digest.to_vec(),
-                            reservation.bytes,
-                            reservation.pins.iter().map(|id| hex(id)).collect(),
-                            reservation.state,
-                            reservation.expires_do_ms,
-                            reservation.upload_ids.iter().map(|id| hex(id)).collect(),
-                        ),
-                    )
-                })
-                .collect(),
-            quota: (state.quota_bytes, state.used_bytes),
-            journal_intents: state
-                .journal_intents
-                .iter()
-                .map(|(pseudonym, rows)| {
-                    (
-                        hex(pseudonym),
-                        rows.iter()
-                            .map(|(seq, object_id, kind)| (*seq, hex(object_id), *kind))
-                            .collect(),
-                    )
-                })
-                .collect(),
-            purging: state.purging,
-            reseed_unconfirmed: state
-                .reseed_unconfirmed
-                .as_ref()
-                .map(|set| set.iter().map(|pseudonym| hex(pseudonym)).collect()),
-            objects,
-            upload_bindings,
-            upload_seq_hi: state.upload_seq_hi,
-            retired_ids: state.retired_ids.iter().map(|id| hex(id)).collect(),
-            pending_r2_delete,
-            sweep_epoch: state.sweep.sweep_epoch,
-            lease,
-            current_plan,
-            pin_generation: state.pin_generation,
-            gc_protection_generation: state.gc_protection_generation,
-            restore_pins,
-            last_do_ms: state.last_do_ms,
-            reseed_inventory_pending: state.reseed_inventory_pending,
-        };
-        storage.put(KEY_GC_STATE, gc_state).await?;
-        storage.put(KEY_SCHEMA_VERSION, SCHEMA_VERSION).await?;
-        Ok(())
+    async fn persist_state(&self, gateway: &Gateway) -> Result<()> {
+        sql_state::persist(&self.state, gateway).await
     }
 
     async fn handle_op(
@@ -778,10 +189,10 @@ impl EngramAccountDo {
                     // freeze before the first R2 await. A crash or a
                     // concurrent request can therefore never observe an
                     // unfenced, partially rebuilt account.
-                    self.persist_state(&gateway.state).await?;
+                    self.persist_state(&gateway).await?;
                     self.reconstruct_r2_inventory(account, &mut gateway).await?;
                 }
-                self.persist_state(&gateway.state).await?;
+                self.persist_state(&gateway).await?;
                 let payload = match ok {
                     GatewayOk::GenesisCreated { head } => {
                         serde_json::json!({"ok":"genesis_created","head":hex(&head)})
@@ -892,7 +303,7 @@ impl EngramAccountDo {
                 }
             }
         };
-        self.persist_state(&gateway.state).await?;
+        self.persist_state(&gateway).await?;
         Response::from_json(&payload)
     }
 
@@ -916,7 +327,7 @@ impl EngramAccountDo {
             let result = gateway
                 .confirm_r2_delete(mutation.account_generation, object_id, &entry)
                 .map_err(internal_gateway_error)?;
-            self.persist_state(&gateway.state).await?;
+            self.persist_state(&gateway).await?;
             match result {
                 DeleteConfirmOk::Retired { freed_bytes } => {
                     serde_json::json!({"ok":"retired","freedBytes":freed_bytes})
@@ -1021,7 +432,14 @@ impl EngramAccountDo {
             .cloned()
             .collect();
         object_keys.sort();
-        let generation = gateway.state.account_generation;
+        let initial_view = gateway.snapshot();
+        let generation = initial_view.account_generation;
+        let reconstruction = initial_view
+            .reconstruction_cursor
+            .clone()
+            .ok_or_else(|| Error::RustError("reconstruction cursor is missing".into()))?;
+        let resume_after = reconstruction.last_key;
+        let session = reconstruction.session;
         let account_id = required_hex::<16>(account, "account id")?;
         let object_ids: std::collections::BTreeSet<[u8; 16]> = object_keys
             .iter()
@@ -1032,13 +450,17 @@ impl EngramAccountDo {
                 )
             })
             .collect::<Result<_>>()?;
-        let mut sequence = 0u64;
-        let mut used_bytes = 0u64;
+        let mut sequence = initial_view.upload_seq_hi;
+        let mut used_bytes = initial_view.used_bytes;
+        let mut processed = 0usize;
         for key in object_keys {
             let object_id = required_hex::<16>(
                 key.strip_prefix(&prefix).unwrap_or_default(),
                 "inventory object id",
             )?;
+            if resume_after.is_some_and(|last| object_id <= last) {
+                continue;
+            }
             let bytes = bucket
                 .get(&key)
                 .execute()
@@ -1072,6 +494,16 @@ impl EngramAccountDo {
                     sequence,
                 )
                 .map_err(internal_gateway_error)?;
+            processed += 1;
+            if processed.is_multiple_of(128) {
+                gateway
+                    .set_reconstruction_cursor(generation, session, 0, Some(object_id))
+                    .map_err(internal_gateway_error)?;
+                gateway
+                    .set_reconstruction_used_bytes(generation, used_bytes)
+                    .map_err(internal_gateway_error)?;
+                self.persist_state(gateway).await?;
+            }
         }
         // A committed D-plan is durable outside the DO. If one of its
         // candidates is already absent from R2, retain its id forever
@@ -1096,7 +528,8 @@ impl EngramAccountDo {
                 .await?;
             let plan = engram_core::cloud::gateway::GcPlan::from_body(&body)
                 .map_err(internal_gateway_error)?;
-            let Some(record_wire) = gateway.state.chain.get(plan.chain_seq as usize) else {
+            let snapshot = gateway.snapshot();
+            let Some(record_wire) = snapshot.chain.get(plan.chain_seq as usize) else {
                 continue;
             };
             let Some(record) = engram_core::control::record_from_bytes(record_wire) else {
@@ -1136,7 +569,9 @@ impl EngramAccountDo {
                     .map_err(internal_gateway_error)?;
             }
         }
-        gateway.state.used_bytes = used_bytes;
+        gateway
+            .set_reconstruction_used_bytes(generation, used_bytes)
+            .map_err(internal_gateway_error)?;
         gateway
             .complete_reseed_inventory(generation)
             .map_err(internal_gateway_error)?;
@@ -1151,6 +586,7 @@ impl EngramAccountDo {
         let pending: Vec<([u8; 16], DeleteQueueEntry)> = self
             .load_state()
             .await?
+            .snapshot()
             .pending_r2_delete
             .into_iter()
             .collect();
@@ -1222,7 +658,7 @@ impl EngramAccountDo {
             gateway
                 .confirm_r2_delete(entry.account_generation, object_id, &entry)
                 .map_err(internal_gateway_error)?;
-            self.persist_state(&gateway.state).await?;
+            self.persist_state(&gateway).await?;
         }
         Response::from_json(
             &serde_json::json!({"ok":"gc_delete_complete","objectsDeleted":deleted}),
@@ -1321,7 +757,7 @@ impl EngramAccountDo {
     /// chain's current head/seq (clients verify records themselves;
     /// this is the sync anchor), and quota. JWT-gated at the edge.
     async fn read_view(&self) -> Result<Response> {
-        let gs = self.load_state().await?;
+        let gs = self.load_state().await?.snapshot();
         let heads: std::collections::BTreeMap<String, serde_json::Value> = gs
             .heads
             .iter()
@@ -1347,10 +783,10 @@ impl EngramAccountDo {
                 "seq": r.seq,
             }))
         });
-        let gateway =
-            Gateway::load(gs).map_err(|_| Error::RustError("gateway load failed".into()))?;
-        let plan_signers: std::collections::BTreeMap<[u8; 32], [u8; 32]> = gateway
-            .state
+        let gateway = Gateway::load(GatewayState::from_hydration(gs))
+            .map_err(|_| Error::RustError("gateway load failed".into()))?;
+        let gateway_view = gateway.snapshot();
+        let plan_signers: std::collections::BTreeMap<[u8; 32], [u8; 32]> = gateway_view
             .chain
             .iter()
             .filter_map(|wire| {
@@ -1379,23 +815,22 @@ impl EngramAccountDo {
                 })
             })
             .collect();
-        let signer = gateway
-            .state
+        let signer = gateway_view
             .sweep
             .current_plan
             .as_ref()
             .map(|plan| hex(&plan.signer));
         Response::from_json(&serde_json::json!({
-            "chainLen": gateway.state.chain.len(),
+            "chainLen": gateway.snapshot().chain.len(),
             "control": control,
             "heads": heads,
-            "generation": gateway.state.account_generation,
-            "quotaBytes": gateway.state.quota_bytes,
-            "usedBytes": gateway.state.used_bytes,
+            "generation": gateway.snapshot().account_generation,
+            "quotaBytes": gateway.snapshot().quota_bytes,
+            "usedBytes": gateway.snapshot().used_bytes,
             "gcAlert": !quarantines.is_empty(),
             "gcPlanSigner": signer,
             "quarantines": quarantines,
-            "pendingR2Deletes": gateway.state.pending_r2_delete.len(),
+            "pendingR2Deletes": gateway.snapshot().pending_r2_delete.len(),
         }))
     }
 
@@ -1404,14 +839,14 @@ impl EngramAccountDo {
     /// every record; the server cannot forge what it cannot sign. The
     /// chain is seq-ordered by construction, so `from_seq` is a skip.
     async fn read_chain(&self, from_seq: u64) -> Result<Response> {
-        let gs = self.load_state().await?;
+        let gs = self.load_state().await?.snapshot();
         let mut out = Vec::new();
         for wire in gs.chain.iter().skip(from_seq as usize) {
             out.extend_from_slice(&(wire.len() as u32).to_le_bytes());
             out.extend_from_slice(wire);
         }
         let mut response = Response::from_bytes(out)?;
-        let quarantine_count = Gateway::load(gs)
+        let quarantine_count = Gateway::load(GatewayState::from_hydration(gs))
             .map_err(|_| Error::RustError("gateway load failed".into()))?
             .active_quarantines()
             .len();

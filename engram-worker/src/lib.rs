@@ -35,6 +35,7 @@ use worker::*;
 mod account_do;
 mod auth;
 mod objects;
+mod sql_state;
 mod wrapper_routes;
 
 pub use account_do::EngramAccountDo;
