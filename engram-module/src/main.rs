@@ -127,6 +127,7 @@ struct StagingSource {
     account_id: [u8; 16],
     keyset_id: [u8; 16],
     key_epoch: u32,
+    missing_cloud_objects: Arc<std::sync::Mutex<std::collections::BTreeSet<[u8; 16]>>>,
 }
 
 impl StagingSource {
@@ -144,7 +145,16 @@ impl StagingSource {
         // Cloud fallback — the AEAD open below authenticates; a
         // malicious/corrupt response cannot slip past it (the object
         // key binds account/keyset/object_id/type, design §4.2).
-        self.cloud.as_ref()?.get_object(object_id).ok().flatten()
+        match self.cloud.as_ref()?.get_object(object_id) {
+            Ok(Some(wire)) => Some(wire),
+            Ok(None) => {
+                if let Ok(mut missing) = self.missing_cloud_objects.lock() {
+                    missing.insert(*object_id);
+                }
+                None
+            }
+            Err(_) => None,
+        }
     }
 }
 
@@ -582,6 +592,37 @@ fn hex_to_16(s: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RestoreDurabilityLabel {
+    historical_restore: bool,
+    durability: &'static str,
+}
+
+fn restore_durability_label(
+    requested: ([u8; 16], [u8; 32]),
+    heads: &[cloud::GcSnapshotHead],
+) -> Option<RestoreDurabilityLabel> {
+    let is_current_head = heads.iter().any(|head| {
+        hex_to_16(&head.object_id) == Some(requested.0)
+            && hex_to_32(&head.commit_hash) == Some(requested.1)
+    });
+    (!is_current_head).then_some(RestoreDurabilityLabel {
+        historical_restore: true,
+        durability: "best-effort: non-head generations may be partially garbage-collected",
+    })
+}
+
+fn label_restore_result(
+    mut result: serde_json::Value,
+    label: Option<RestoreDurabilityLabel>,
+) -> serde_json::Value {
+    if let Some(label) = label {
+        result["historicalRestore"] = json!(label.historical_restore);
+        result["durability"] = json!(label.durability);
+    }
+    result
+}
+
 fn hex_to_32(s: &str) -> Option<[u8; 32]> {
     if s.len() != 64 {
         return None;
@@ -977,6 +1018,9 @@ impl EngramState {
             account_id: ks.account_id,
             keyset_id: ks.keyset_id,
             key_epoch,
+            missing_cloud_objects: Arc::new(std::sync::Mutex::new(
+                std::collections::BTreeSet::new(),
+            )),
         };
 
         // Manifest: fetch, open, verify signature + body + identity.
@@ -1726,7 +1770,7 @@ impl EngramState {
             .ok_or(("invalid_request".to_string(), "targetRoot required".to_string()))?;
         let seq = params["generation"].as_u64();
         let cloud = cloud_target(params);
-        let control_chain = if let Some(target) = cloud.as_ref() {
+        let (control_chain, cloud_heads, cloud_state) = if let Some(target) = cloud.as_ref() {
             let wires = target
                 .get_chain(&ks.account_id, 0)
                 .map_err(|error| ("cloud_unreachable".to_string(), format!("{error:?}")))?;
@@ -1740,9 +1784,19 @@ impl EngramState {
                 ))?;
             engram_core::control::verify_chain(&chain)
                 .map_err(|error| ("chain_invalid".to_string(), format!("{error:?}")))?;
-            Some(chain)
+            let state = target
+                .get_state(&ks.account_id)
+                .map_err(|error| ("cloud_unreachable".to_string(), format!("{error:?}")))?;
+            let heads = state["heads"].as_object().cloned().unwrap_or_default();
+            let cloud_heads = heads
+                .values()
+                .cloned()
+                .map(serde_json::from_value)
+                .collect::<Result<Vec<cloud::GcSnapshotHead>, _>>()
+                .map_err(|error| ("cloud_unreachable".to_string(), format!("bad head cell: {error}")))?;
+            (Some(chain), cloud_heads, Some(state))
         } else {
-            None
+            (None, Vec::new(), None)
         };
 
         // Generation source: the local ledger, else the CLOUD HEAD
@@ -1759,7 +1813,7 @@ impl EngramState {
                 g.pub_id.iter().map(|b| format!("{b:02x}")).collect::<String>(),
             ),
             None => {
-                let Some(c) = cloud.as_ref() else {
+                let Some(_c) = cloud.as_ref() else {
                     return Err(("not_found".to_string(), "no such generation".to_string()));
                 };
                 if seq.is_some() {
@@ -1770,9 +1824,10 @@ impl EngramState {
                         "no local ledger for that generation; omit 'generation' to restore the cloud head".to_string(),
                     ));
                 }
-                let state = c
-                    .get_state(&ks.account_id)
-                    .map_err(|e| ("cloud_unreachable".to_string(), format!("{e:?}")))?;
+                let state = cloud_state.as_ref().ok_or((
+                    "cloud_unreachable".to_string(),
+                    "cloud head state is unavailable".to_string(),
+                ))?;
                 let heads = state["heads"].as_object().cloned().unwrap_or_default();
                 let (oid, hash) = match params["device"].as_str() {
                     Some(p) => head_cell(&heads, p).ok_or((
@@ -1800,6 +1855,10 @@ impl EngramState {
                 (oid, hash, "cloud-head".to_string())
             }
         };
+        let durability_label = restore_durability_label(
+            (manifest_object_id, expected_commit_hash),
+            &cloud_heads,
+        );
         let staging_dir = kf.data_dir().join("staging").join(&pub_hex);
         if !staging_dir.exists() && cloud.is_none() {
             return Err((
@@ -1922,6 +1981,9 @@ impl EngramState {
             account_id: ks.account_id,
             keyset_id: ks.keyset_id,
             key_epoch,
+            missing_cloud_objects: Arc::new(std::sync::Mutex::new(
+                std::collections::BTreeSet::new(),
+            )),
         };
         let mut targets = std::collections::BTreeMap::new();
         for entry in &entries {
@@ -1950,9 +2012,29 @@ impl EngramState {
         };
         let mut journal = StoreJournal { store, restore_id };
 
-        let report = run
-            .prepare(&entries, &mut journal)
-            .map_err(|e| ("restore_failed".to_string(), format!("prepare: {e:?}")))?;
+        let report = match run.prepare(&entries, &mut journal) {
+            Ok(report) => report,
+            Err(error) => {
+                let missing_count = source
+                    .missing_cloud_objects
+                    .lock()
+                    .map(|objects| objects.len())
+                    .unwrap_or(0);
+                if let Some(label) = durability_label.filter(|_| missing_count > 0) {
+                    return Err((
+                        "historical_chunks_collected".to_string(),
+                        format!(
+                            "{missing_count} chunk object(s) were collected by GC; {}",
+                            serde_json::json!({
+                                "historicalRestore": label.historical_restore,
+                                "durability": label.durability,
+                            })
+                        ),
+                    ));
+                }
+                return Err(("restore_failed".to_string(), format!("prepare: {error:?}")));
+            }
+        };
 
         // The plan is always computed — it is the dry-run output AND
         // the overwrite gate's evidence.
@@ -1981,13 +2063,16 @@ impl EngramState {
 
         let generation_label = local.as_ref().map(|g| g.device_seq).unwrap_or(0);
         if dry_run {
-            return Ok(json!({
-                "generation": generation_label,
-                "dryRun": true,
-                "plan": plan_json,
-                "report": report,
-                "detail": "dry run: nothing was written outside engram's work dir",
-            }));
+            return Ok(label_restore_result(
+                json!({
+                    "generation": generation_label,
+                    "dryRun": true,
+                    "plan": plan_json,
+                    "report": report,
+                    "detail": "dry run: nothing was written outside engram's work dir",
+                }),
+                durability_label,
+            ));
         }
 
         let conflicts: Vec<&engram_core::restore::PlannedChange> = plan
@@ -2014,14 +2099,17 @@ impl EngramState {
             installed.push(entry.entry_id.clone());
         }
 
-        Ok(json!({
-            "generation": generation_label,
-            "restored": installed,
-            "plan": plan_json,
-            "report": report,
-            "preRestoreBackup": keep_backup.then(|| backup_dir.to_string_lossy().into_owned()),
-            "detail": "restored; §9 journal in the module store",
-        }))
+        Ok(label_restore_result(
+            json!({
+                "generation": generation_label,
+                "restored": installed,
+                "plan": plan_json,
+                "report": report,
+                "preRestoreBackup": keep_backup.then(|| backup_dir.to_string_lossy().into_owned()),
+                "detail": "restored; §9 journal in the module store",
+            }),
+            durability_label,
+        ))
     }
 
     fn gc_unquarantine(
@@ -3494,6 +3582,27 @@ mod tests {
         assert_eq!(eq.unwrap(), PathBuf::from("/tmp/d.json"));
         assert!(parse_subc_arg(vec![OsString::from("--other")]).is_err());
         assert!(parse_subc_arg(vec![]).is_err());
+    }
+
+    #[test]
+    fn restore_durability_label_marks_only_non_head_generations() {
+        let heads = vec![cloud::GcSnapshotHead {
+            object_id: "01".repeat(16),
+            commit_hash: "02".repeat(32),
+            key_epoch: 0,
+            encoding_id: 1,
+        }];
+        assert_eq!(
+            restore_durability_label(([1; 16], [2; 32]), &heads),
+            None
+        );
+        assert_eq!(
+            restore_durability_label(([3; 16], [4; 32]), &heads),
+            Some(RestoreDurabilityLabel {
+                historical_restore: true,
+                durability: "best-effort: non-head generations may be partially garbage-collected",
+            })
+        );
     }
 
     /// The manifest declares the complete management surface with the
