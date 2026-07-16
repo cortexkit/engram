@@ -355,13 +355,20 @@ pub enum ChainError {
     BadRekey { seq: u64 },
     /// Structural rule violations (epoch regression, duplicate key...).
     Invalid { seq: u64, why: &'static str },
+    /// The requested historical control head is not present in the chain.
+    HeadNotFound { head: [u8; 32] },
 }
 
-/// Verify a full chain from GENESIS; returns the resulting roster
-/// state. Every rule is evaluated at its seq (REQ-2A-2).
-pub fn verify_chain(records: &[ControlRecord]) -> Result<RosterState, ChainError> {
+/// Replay a chain once, optionally retaining the roster at one record hash.
+/// Both full-chain verification and historical authorization use this path so
+/// their state-machine rules cannot drift apart.
+fn replay_chain(
+    records: &[ControlRecord],
+    target_head: Option<[u8; 32]>,
+) -> Result<(RosterState, Option<RosterState>), ChainError> {
     let mut state = RosterState::default();
     let mut expected_parent = [0u8; 32];
+    let mut target_state = None;
 
     for (i, r) in records.iter().enumerate() {
         let seq = i as u64;
@@ -498,12 +505,33 @@ pub fn verify_chain(records: &[ControlRecord]) -> Result<RosterState, ChainError
         expected_parent = record_digest(&canonical);
         state.head = expected_parent;
         state.head_seq = seq;
+        if target_head == Some(state.head) {
+            target_state = Some(state.clone());
+        }
     }
 
     if records.is_empty() {
         return Err(ChainError::BadGenesis);
     }
-    Ok(state)
+    Ok((state, target_state))
+}
+
+/// Verify a full chain from GENESIS; returns the resulting roster state.
+/// Every rule is evaluated at its sequence number so historical authorization
+/// remains valid.
+pub fn verify_chain(records: &[ControlRecord]) -> Result<RosterState, ChainError> {
+    replay_chain(records, None).map(|(state, _)| state)
+}
+
+/// Return the roster state at the record identified by `head_hash`.
+/// Historical authorization is fail-closed when the claimed control head is
+/// not part of the verified chain.
+pub fn roster_at(
+    records: &[ControlRecord],
+    head_hash: [u8; 32],
+) -> Result<RosterState, ChainError> {
+    let (_, target_state) = replay_chain(records, Some(head_hash))?;
+    target_state.ok_or(ChainError::HeadNotFound { head: head_hash })
 }
 
 #[cfg(test)]
@@ -597,6 +625,32 @@ mod tests {
         assert_eq!(state.devices[&pk(&d3)], [0x03; 16]);
         assert_eq!(state.head_seq, 6);
         assert_eq!(state.bmk_commitments.len(), 2);
+    }
+
+    #[test]
+    fn roster_at_preserves_historical_membership_and_rejects_unknown_heads() {
+        let d1 = key(1);
+        let d2 = key(2);
+        let recovery = key(9);
+        let mut chain = vec![genesis(&d1, &recovery)];
+        let h1 = record_hash(&chain[0]);
+        extend(&mut chain, &d1, RecordBody::RosterAdd {
+            new_pubkey: pk(&d2),
+            device_pseudonym: [0x02; 16],
+            ts: 2,
+        });
+        extend(&mut chain, &d2, RecordBody::RosterRevoke {
+            revoked_pubkey: pk(&d1),
+            reason_class: 1,
+            ts: 3,
+        });
+        let historical = roster_at(&chain, h1).unwrap();
+        assert!(historical.devices.contains_key(&pk(&d1)));
+        assert!(!verify_chain(&chain).unwrap().devices.contains_key(&pk(&d1)));
+        assert_eq!(
+            roster_at(&chain, [0xFF; 32]),
+            Err(ChainError::HeadNotFound { head: [0xFF; 32] })
+        );
     }
 
     /// Rekey preserves the pseudonym; the old key is out from that seq.

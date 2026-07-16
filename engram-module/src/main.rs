@@ -685,13 +685,16 @@ fn resolve_live_set(
     ks: &keystore::Keystore,
     page: &cloud::GcSnapshotPage,
 ) -> Result<std::collections::BTreeSet<[u8; 16]>, String> {
-    let own = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
-    let mut roster = vec![own.verifying_key()];
-    roster.extend(
-        ks.roster_devices
-            .iter()
-            .filter_map(|(pk, _)| ed25519_dalek::VerifyingKey::from_bytes(pk).ok()),
-    );
+    let wires = target
+        .get_chain(&ks.account_id, 0)
+        .map_err(|error| format!("control chain fetch failed: {error:?}"))?;
+    let chain: Vec<engram_core::control::ControlRecord> = wires
+        .iter()
+        .map(|wire| engram_core::control::record_from_bytes(wire))
+        .collect::<Option<_>>()
+        .ok_or("control chain contains an undecodable record")?;
+    engram_core::control::verify_chain(&chain)
+        .map_err(|error| format!("control chain verification failed: {error:?}"))?;
     let mut live = std::collections::BTreeSet::new();
     let mut metadata = std::collections::BTreeMap::new();
     for head in page.heads.values() {
@@ -728,12 +731,15 @@ fn resolve_live_set(
             key_epoch: head.key_epoch,
             encoding_id: head.encoding_id,
         };
-        let verified = engram_core::commit::verify_manifest_object(
+        // The DO head cell remains the primary authority; this signature
+        // check is defense-in-depth against bad ciphertext or a maliciously
+        // served object.
+        let verified = engram_core::commit::verify_manifest_object_at_chain(
             object_id,
             &plaintext,
             &expected,
             None,
-            &roster,
+            &chain,
         )
         .map_err(|error| format!("manifest resolver rejected head: {error}"))?;
         live.insert(object_id);
@@ -1720,6 +1726,24 @@ impl EngramState {
             .ok_or(("invalid_request".to_string(), "targetRoot required".to_string()))?;
         let seq = params["generation"].as_u64();
         let cloud = cloud_target(params);
+        let control_chain = if let Some(target) = cloud.as_ref() {
+            let wires = target
+                .get_chain(&ks.account_id, 0)
+                .map_err(|error| ("cloud_unreachable".to_string(), format!("{error:?}")))?;
+            let chain: Vec<engram_core::control::ControlRecord> = wires
+                .iter()
+                .map(|wire| engram_core::control::record_from_bytes(wire))
+                .collect::<Option<_>>()
+                .ok_or((
+                    "chain_invalid".to_string(),
+                    "undecodable control record".to_string(),
+                ))?;
+            engram_core::control::verify_chain(&chain)
+                .map_err(|error| ("chain_invalid".to_string(), format!("{error:?}")))?;
+            Some(chain)
+        } else {
+            None
+        };
 
         // Generation source: the local ledger, else the CLOUD HEAD
         // CELL — recovered machines have no ledger, which is exactly
@@ -1848,13 +1872,26 @@ impl EngramState {
             key_epoch,
             encoding_id: manifest_ctx.encoding as u8,
         };
-        let verified = engram_core::commit::verify_manifest_object(
-            manifest_object_id,
-            &manifest_plaintext,
-            &expected,
-            None,
-            &roster_keys,
-        )
+        // A cloud restore has the full verified chain, so historical
+        // signatures are authorized at the header's control position rather
+        // than against today's roster. Local-only restores retain the
+        // keystore snapshot because no cloud chain is available.
+        let verified = match control_chain.as_deref() {
+            Some(chain) => engram_core::commit::verify_manifest_object_at_chain(
+                manifest_object_id,
+                &manifest_plaintext,
+                &expected,
+                None,
+                chain,
+            ),
+            None => engram_core::commit::verify_manifest_object(
+                manifest_object_id,
+                &manifest_plaintext,
+                &expected,
+                None,
+                &roster_keys,
+            ),
+        }
         .map_err(|error| ("object_corrupt".to_string(), format!("manifest resolver: {error}")))?;
         let entries = verified.entries;
         if let Some(pin) = restore_pin.as_mut() {

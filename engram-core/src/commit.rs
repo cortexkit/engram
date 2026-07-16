@@ -18,6 +18,8 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use std::collections::BTreeMap;
 
+use crate::control::{roster_at, ControlRecord};
+
 pub const CTX_COMMIT: &str = "engram/v1/commit";
 pub const CTX_ENTRIES: &str = "engram/v1/entries";
 pub const CTX_ROOT_LEAF: &str = "engram/v1/state-root/leaf";
@@ -706,6 +708,8 @@ pub enum ManifestResolveError {
     KeyEpochMismatch,
     #[error("manifest control head does not match the expected control head")]
     ControlHeadMismatch,
+    #[error("manifest control head is not present in the verified control chain")]
+    ControlHeadNotFound,
     #[error("manifest contains conflicting metadata for object {0:02x?}")]
     ConflictingReference([u8; 16]),
 }
@@ -724,6 +728,62 @@ pub fn verify_manifest_object(
         return Err(ManifestResolveError::ObjectIdMismatch);
     }
     verify_manifest_plaintext(plaintext, expected, expected_control_head, authorized_keys)
+}
+
+fn manifest_control_head(plaintext: &[u8]) -> Result<[u8; 32], ManifestResolveError> {
+    let header_len = u32::from_le_bytes(
+        plaintext
+            .get(..4)
+            .ok_or(ManifestResolveError::Malformed)?
+            .try_into()
+            .map_err(|_| ManifestResolveError::Malformed)?,
+    ) as usize;
+    let header_bytes = plaintext
+        .get(4..4 + header_len)
+        .ok_or(ManifestResolveError::Malformed)?;
+    Ok(decode_header(header_bytes)
+        .ok_or(ManifestResolveError::Malformed)?
+        .control_head)
+}
+
+/// Authenticate a manifest with the roster that existed at its own control
+/// head. Revocation and later key epochs are not retroactive to old commits.
+pub fn verify_manifest_plaintext_at_chain(
+    plaintext: &[u8],
+    expected: &CommitRef,
+    expected_control_head: Option<[u8; 32]>,
+    chain: &[ControlRecord],
+) -> Result<VerifiedManifest, ManifestResolveError> {
+    let control_head = manifest_control_head(plaintext)?;
+    let roster = roster_at(chain, control_head)
+        .map_err(|_| ManifestResolveError::ControlHeadNotFound)?;
+    let authorized_keys: Vec<VerifyingKey> = roster
+        .devices
+        .keys()
+        .map(|key| VerifyingKey::from_bytes(key).map_err(|_| ManifestResolveError::UnauthorizedSignature))
+        .collect::<Result<_, _>>()?;
+    verify_manifest_plaintext(
+        plaintext,
+        expected,
+        expected_control_head,
+        &authorized_keys,
+    )
+}
+
+/// Object-id-bound historical variant of [`verify_manifest_object`].
+/// The control chain is supplied by the caller after its own transport and
+/// full-chain verification.
+pub fn verify_manifest_object_at_chain(
+    object_id: [u8; 16],
+    plaintext: &[u8],
+    expected: &CommitRef,
+    expected_control_head: Option<[u8; 32]>,
+    chain: &[ControlRecord],
+) -> Result<VerifiedManifest, ManifestResolveError> {
+    if object_id != expected.object_id {
+        return Err(ManifestResolveError::ObjectIdMismatch);
+    }
+    verify_manifest_plaintext_at_chain(plaintext, expected, expected_control_head, chain)
 }
 
 /// Result of authenticating and exhaustively walking one manifest.
