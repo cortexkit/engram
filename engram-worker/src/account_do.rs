@@ -20,6 +20,10 @@ use serde::Deserialize;
 use std::cell::RefCell;
 use worker::*;
 
+/// Wire cap for a staged GC-plan preimage: 512 candidates plus heads and
+/// framing fit comfortably; anything larger is not a well-formed plan.
+const MAX_GC_PLAN_PREIMAGE_BYTES: u64 = 256 * 1024;
+
 enum CacheState {
     Cold,
     Hydrating,
@@ -151,16 +155,40 @@ impl DurableObject for EngramAccountDo {
             }
             *self.cache.borrow_mut() = CacheState::Reconstructing;
         }
-        let account = self.reconstruction_account.borrow().clone();
-        let Some(account) = account else {
-            self.state.storage().set_alarm(1000i64).await?;
-            return Response::error(
-                "account rebuilding; coordinator awaiting account identity",
-                409,
-            );
-        };
         let mut gateway = Gateway::load(self.load_state().await?)
             .map_err(|_| Error::RustError("gateway hydrate failed".into()))?;
+        // The account identity must survive DO eviction mid-rebuild, so it
+        // is derived from durable state (the verified chain's genesis
+        // record), never from a memory-only cell: a fresh instance whose
+        // alarm fires with no request context would otherwise re-arm
+        // forever and brick the account.
+        let account = match self.reconstruction_account.borrow().clone() {
+            Some(account) => account,
+            None => {
+                let genesis_account = gateway
+                    .snapshot()
+                    .chain
+                    .first()
+                    .and_then(|wire| engram_core::control::record_from_bytes(wire))
+                    .and_then(|record| match record.body {
+                        engram_core::control::RecordBody::Genesis { account_id, .. } => {
+                            Some(hex(&account_id))
+                        }
+                        _ => None,
+                    });
+                match genesis_account {
+                    Some(account) => {
+                        *self.reconstruction_account.borrow_mut() = Some(account.clone());
+                        account
+                    }
+                    None => {
+                        // No verified genesis: nothing to rebuild from.
+                        self.drop_cache();
+                        return Response::error("account rebuilding: no verified genesis", 500);
+                    }
+                }
+            }
+        };
         if !gateway.snapshot().reseed_inventory_pending {
             self.ready_gateway(gateway);
             return Response::ok("reconstruction complete");
@@ -206,24 +234,40 @@ impl EngramAccountDo {
             .as_deref()
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or(engram_core::cloud::gateway::GC_SNAPSHOT_PAGE_SIZE);
+        // Parse everything fallible BEFORE checkout so no early return can
+        // strand the cache in CheckedOut.
+        let lease = if lease_bound {
+            Some(
+                get("lease")
+                    .as_deref()
+                    .map(|value| required_hex::<16>(value, "GC lease"))
+                    .transpose()?
+                    .ok_or_else(|| Error::RustError("GC snapshot requires lease".into()))?,
+            )
+        } else {
+            None
+        };
         let gateway = self.checkout_gateway(BootstrapAuthz::default()).await?;
         let server_now_ms = Date::now()
             .as_millis()
             .max(gateway.snapshot().last_do_ms);
-        let page = if lease_bound {
-            let lease = get("lease")
-                .as_deref()
-                .map(|value| required_hex::<16>(value, "GC lease"))
-                .transpose()?
-                .ok_or_else(|| Error::RustError("GC snapshot requires lease".into()))?;
-            gateway
-                .gc_snapshot(lease, cursor, previous_digest, page_size, server_now_ms)
-                .map_err(internal_gateway_error)?
-        } else {
-            gateway.gc_preview(cursor, previous_digest, page_size, server_now_ms)
+        let result = match lease {
+            Some(lease) => {
+                gateway.gc_snapshot(lease, cursor, previous_digest, page_size, server_now_ms)
+            }
+            None => gateway.gc_preview(cursor, previous_digest, page_size, server_now_ms),
         };
-        self.drop_cache();
-        Response::from_json(&gc_snapshot_json(&page))
+        // Reads never mutate the gateway: put it back Ready on BOTH paths
+        // (dropping it would force a full rehydrate on the next request;
+        // returning early would strand CheckedOut).
+        self.ready_gateway(gateway);
+        match result {
+            Ok(page) => Response::from_json(&gc_snapshot_json(&page)),
+            Err(error) => {
+                let (message, status) = gateway_error(&error);
+                Response::error(message, status)
+            }
+        }
     }
 
     async fn read_gc_plan_status(&self, request: &Request) -> Result<Response> {
@@ -256,9 +300,29 @@ impl EngramAccountDo {
         request: &mut Request,
     ) -> Result<Response> {
         let digest = required_hex::<32>(digest, "plan digest")?;
+        // The path digest is the plan digest, which is contextual
+        // (BLAKE3 over account + generation + signer + preimage), so the
+        // edge cannot recompute it from the body alone. The staging
+        // contract is therefore: bounded well-formed plan wire, stored
+        // write-once under the CLAIMED digest. The binding is verified
+        // authoritatively at GcPlanSubmit (recomputed digest must equal
+        // the signed resource id) and the DO-internal re-persist rejects
+        // byte-divergent rewrites of the same key. Squatting a future
+        // plan's key would require predicting its digest.
+        if request
+            .headers()
+            .get("content-length")?
+            .and_then(|value| value.parse::<u64>().ok())
+            .is_none_or(|length| length > MAX_GC_PLAN_PREIMAGE_BYTES)
+        {
+            return Response::error("plan preimage exceeds size cap", 413);
+        }
         let body = request.bytes().await?;
-        if *blake3::hash(&body).as_bytes() != digest {
-            return Response::error("plan digest does not match body", 400);
+        if body.len() as u64 > MAX_GC_PLAN_PREIMAGE_BYTES {
+            return Response::error("plan preimage exceeds size cap", 413);
+        }
+        if engram_core::cloud::gateway::GcPlan::from_body(&body).is_err() {
+            return Response::error("malformed plan preimage", 400);
         }
         self.persist_plan_preimage(account, digest, &body).await?;
         Response::from_json(&serde_json::json!({"ok":"preimage_stored","digest":hex(&digest)}))

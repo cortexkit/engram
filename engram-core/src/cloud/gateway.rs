@@ -1787,16 +1787,17 @@ impl Gateway {
         )
     }
 
-    /// Read-only snapshot source for `gc.run { dryRun: true }`.
+    /// Read-only snapshot source for `gc.run { dryRun: true }`. Fallible:
+    /// a caller-supplied cursor that is not a row boundary is a typed
+    /// rejection, never a panic.
     pub fn gc_preview(
         &self,
         cursor: Option<[u8; 16]>,
         previous_page_digest: [u8; 32],
         page_size: usize,
         server_now_ms: u64,
-    ) -> GcSnapshotPage {
+    ) -> Result<GcSnapshotPage, GatewayError> {
         self.snapshot_page_inner(None, cursor, previous_page_digest, page_size, server_now_ms)
-            .expect("preview does not require a lease")
     }
 
     /// Reconstruct one R2-backed row while the post-reseed freeze is
@@ -4828,8 +4829,11 @@ mod gc_tests {
         gw.state.objects.insert([0x2A; 16], row(ObjectType::Chunk, 1));
         gw.state.upload_seq_hi = 1;
         let before = gw.state.clone();
-        let page = gw.gc_preview(None, [0; 32], 16, 100);
+        let page = gw.gc_preview(None, [0; 32], 16, 100).unwrap();
         assert_eq!(page.total_count, 1);
+        // A cursor that is not a row boundary is a typed rejection, not a
+        // panic (the route feeds caller-controlled cursors through here).
+        assert!(gw.gc_preview(Some([0xEE; 16]), [0; 32], 16, 100).is_err());
         assert_eq!(gw.state, before, "dry-run preview mutated gateway state");
         assert!(gw.state.sweep.lease.is_none(), "preview acquired a lease");
     }

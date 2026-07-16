@@ -2299,8 +2299,16 @@ impl EngramState {
                                 )
                                 .map_err(|error| ("gc_wal_failed".into(), format!("{error:?}")))?;
                         }
+                        // Only a DEFINITIVE gateway rejection orphans the
+                        // plan: 400 (malformed wire) and 409 (typed
+                        // precondition: lease dead, epoch moved, snapshot
+                        // mismatch — the plan can never apply). Auth
+                        // failures, routing errors, 429s, 5xx, and
+                        // transport errors are all transient: the row
+                        // stays RECORD_COMMITTED and the run ABORTS so no
+                        // new plan is built beside a non-terminal one.
                         Err(cloud::CloudError::Rejected(status, _))
-                            if (400..500).contains(&status) && status != 429 => {
+                            if status == 400 || status == 409 => {
                             store
                                 .advance_gc_plan_wal(
                                     row.plan_digest,
@@ -2308,7 +2316,15 @@ impl EngramState {
                                 )
                                 .map_err(|error| ("gc_wal_failed".into(), format!("{error:?}")))?;
                         }
-                        Err(_) => {}
+                        Err(error) => {
+                            return Err((
+                                "gc_wal_blocked".into(),
+                                format!(
+                                    "plan {} submit is transiently failing; retry later: {error:?}",
+                                    row.plan_digest.map(|byte| format!("{byte:02x}")).join("")
+                                ),
+                            ));
+                        }
                     }
                 }
                 engram_store::GcPlanWalState::Applied
