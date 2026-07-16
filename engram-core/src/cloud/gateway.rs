@@ -2870,6 +2870,14 @@ impl Gateway {
         self.state.restore_pins.clear();
         self.state.pending_r2_delete.clear();
         self.state.retired_ids.clear();
+        // §10 fail-closed posture: reconstruction cannot recover closures
+        // from ciphertext, so every replayed head starts closure-INCOMPLETE
+        // and gc_plan refuses ALL candidates account-wide until each device
+        // republishes (head_cas re-establishes its closure). This is the
+        // structural fence; ProtectedUnknown typing on reconstructed rows
+        // is only defense-in-depth on top of it.
+        self.state.head_closures.clear();
+        self.state.closure_incomplete = self.state.heads.keys().copied().collect();
         self.state.sweep.lease = None;
         self.state.sweep.current_plan = None;
         self.state.sweep.sweep_epoch = next_sweep_epoch;
@@ -4075,6 +4083,11 @@ mod tests {
         );
         assert_eq!(gw_new.state.heads[&pseudonym], head_ref);
         assert_eq!(gw_new.state.journal_intents[&pseudonym].len(), 2);
+        // §10: reconstruction cannot recover closures, so every replayed
+        // head must come back closure-incomplete (GC frozen until the
+        // device republishes through head_cas).
+        assert!(gw_new.state.head_closures.is_empty());
+        assert!(gw_new.state.closure_incomplete.contains(&pseudonym));
         gw_new.complete_reseed_inventory(1).unwrap();
 
         // The fence: a pre-reseed envelope (generation 0 — what the
