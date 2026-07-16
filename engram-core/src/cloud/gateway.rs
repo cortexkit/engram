@@ -1,7 +1,7 @@
 //! The account-DO request gateway: pure state-in/state-out processing
 //! of §2A mutating requests. The Cloudflare DO shell persists the
-//! state blob and forwards request bytes; every decision lives here,
-//! natively testable, same Rust as the clients.
+//! sealed state through its SQL adapter and forwards request bytes;
+//! every authorization decision remains here and is natively testable.
 //!
 //! Wire contract (POST /account/:id/op body):
 //!   req_len u32 | signed_req wire | op body bytes
@@ -22,6 +22,7 @@
 //! slices land; unknown-but-valid ops answer NotImplemented — typed,
 //! never silent.
 
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::envelope::ObjectType;
@@ -29,45 +30,214 @@ use crate::envelope::ObjectType;
 use crate::control::{record_from_bytes, verify_chain, ControlRecord, RecordBody, RosterState};
 use crate::signed_req::{req_from_bytes, verify_req, Operation, ReqError, SignedReq};
 
-/// Durable gateway state. Serialization is a strict custom encoding
-/// (same discipline as every other wire format in the system).
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct GatewayState {
-    /// Raw control records, verified on every load.
-    pub chain: Vec<Vec<u8>>,
-    /// DO-clock commit time for each verified control-chain sequence.
-    pub chain_committed_at: BTreeMap<u64, u64>,
-    /// Seen nonces with their expiry (pruned by expiry sweep).
-    pub nonces: BTreeMap<[u8; 24], u64>,
-    /// Device head cells: pseudonym → full CommitRef.
-    pub heads: BTreeMap<[u8; 16], HeadRef>,
-    pub account_generation: u32,
-    pub reservations: BTreeMap<([u8; 16], u32), ReservationRow>,
-    pub objects: BTreeMap<[u8; 16], ObjectRow>,
-    /// Immutable claim binding retained after finalize so a retry cannot
-    /// silently adopt an object written by another publication.
-    pub upload_bindings: BTreeMap<[u8; 16], UploadBinding>,
-    pub upload_seq_hi: u64,
-    pub retired_ids: BTreeSet<[u8; 16]>,
-    pub pending_r2_delete: BTreeMap<[u8; 16], DeleteQueueEntry>,
-    pub sweep: SweepState,
-    pub quota_bytes: u64,
-    pub used_bytes: u64,
-    pub pin_generation: u64,
-    pub gc_protection_generation: u64,
-    pub restore_pins: BTreeMap<[u8; 16], RestorePinRow>,
-    pub journal_intents: BTreeMap<[u8; 16], Vec<IntentRow>>,
-    pub last_do_ms: u64,
-    pub purging: bool,
-    pub reseed_unconfirmed: Option<BTreeSet<[u8; 16]>>,
-    /// Worker inventory reconstruction must complete before any write or
-    /// GC operation can reopen after DO loss.
-    pub reseed_inventory_pending: bool,
+/// Sealed durable state and its passive persistence journal.
+///
+/// The gateway module is the only code allowed to mutate the live
+/// collections. Workers receive a snapshot and a prepared drain instead of
+/// reaching through the gateway into its maps.
+pub mod state {
+    use super::{
+        DeleteQueueEntry, HeadRef, IntentRow, ObjectRow, ReservationRow, RestorePinRow, SweepState,
+        UploadBinding,
+    };
+    use serde::{Deserialize, Serialize};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct DirtySet {
+        pub objects: BTreeSet<[u8; 16]>,
+        pub retired: BTreeSet<[u8; 16]>,
+        pub heads: BTreeSet<[u8; 16]>,
+        pub reservation_parents: BTreeSet<([u8; 16], u32)>,
+        pub reservation_children: BTreeSet<([u8; 16], u32)>,
+        pub intents: BTreeSet<([u8; 16], u64)>,
+        pub chain_appended_from: Option<u64>,
+        pub nonces_touched: BTreeSet<[u8; 24]>,
+        pub delete_queue: BTreeSet<[u8; 16]>,
+        pub pins: BTreeSet<[u8; 16]>,
+        pub applied_plans: BTreeSet<[u8; 32]>,
+        pub reseed_unconfirmed_touched: bool,
+        pub bulk_reset: bool,
+        pub registers: bool,
+    }
+
+    impl DirtySet {
+        pub fn is_empty(&self) -> bool {
+            !self.bulk_reset
+                && !self.registers
+                && self.objects.is_empty()
+                && self.retired.is_empty()
+                && self.heads.is_empty()
+                && self.reservation_parents.is_empty()
+                && self.reservation_children.is_empty()
+                && self.intents.is_empty()
+                && self.chain_appended_from.is_none()
+                && self.nonces_touched.is_empty()
+                && self.delete_queue.is_empty()
+                && self.pins.is_empty()
+                && self.applied_plans.is_empty()
+                && !self.reseed_unconfirmed_touched
+        }
+
+        pub fn mark_chain(&mut self, seq: u64) {
+            self.chain_appended_from =
+                Some(self.chain_appended_from.map_or(seq, |old| old.min(seq)));
+        }
+    }
+
+    /// Durable acknowledgement for an applied GC phase.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ReconstructionCursor {
+        pub generation: u32,
+        pub session: [u8; 16],
+        pub phase: u8,
+        pub last_key: Option<[u8; 16]>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct AppliedPlan {
+        pub phase: u8,
+        pub chain_seq: u64,
+        pub affected_count: u32,
+        pub applied_at_ms: u64,
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Hydration {
+        pub chain: Vec<Vec<u8>>,
+        pub chain_committed_at: BTreeMap<u64, u64>,
+        pub nonces: BTreeMap<[u8; 24], u64>,
+        pub heads: BTreeMap<[u8; 16], HeadRef>,
+        pub head_closures: BTreeMap<[u8; 16], BTreeSet<[u8; 16]>>,
+        pub closure_incomplete: BTreeSet<[u8; 16]>,
+        pub applied_plans: BTreeMap<[u8; 32], AppliedPlan>,
+        pub reconstruction_cursor: Option<ReconstructionCursor>,
+        pub account_generation: u32,
+        pub reservations: BTreeMap<([u8; 16], u32), ReservationRow>,
+        pub objects: BTreeMap<[u8; 16], ObjectRow>,
+        pub upload_bindings: BTreeMap<[u8; 16], UploadBinding>,
+        pub upload_seq_hi: u64,
+        pub retired_ids: BTreeSet<[u8; 16]>,
+        pub pending_r2_delete: BTreeMap<[u8; 16], DeleteQueueEntry>,
+        pub sweep: SweepState,
+        pub quota_bytes: u64,
+        pub used_bytes: u64,
+        pub pin_generation: u64,
+        pub gc_protection_generation: u64,
+        pub restore_pins: BTreeMap<[u8; 16], RestorePinRow>,
+        pub journal_intents: BTreeMap<[u8; 16], Vec<IntentRow>>,
+        pub last_do_ms: u64,
+        pub purging: bool,
+        pub reseed_unconfirmed: Option<BTreeSet<[u8; 16]>>,
+        pub reseed_inventory_pending: bool,
+    }
+
+    /// A snapshot plus its coalesced write intent. The worker consumes this
+    /// value synchronously while constructing SQL statements.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct PreparedDrain {
+        pub snapshot: Hydration,
+        pub dirty: DirtySet,
+        pub register_payload: Vec<u8>,
+        pub audit_ran: bool,
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct GatewayState {
+        pub(super) snapshot: Hydration,
+        pub(super) dirty: DirtySet,
+    }
+
+    impl std::ops::Deref for GatewayState {
+        type Target = Hydration;
+
+        fn deref(&self) -> &Self::Target {
+            &self.snapshot
+        }
+    }
+
+    impl std::ops::DerefMut for GatewayState {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.snapshot
+        }
+    }
+
+    impl GatewayState {
+        pub fn from_hydration(snapshot: Hydration) -> Self {
+            Self {
+                snapshot,
+                dirty: DirtySet::default(),
+            }
+        }
+
+        pub fn snapshot(&self) -> Hydration {
+            self.snapshot.clone()
+        }
+
+        pub fn dirty(&self) -> &DirtySet {
+            &self.dirty
+        }
+
+        pub(super) fn mark_registers(&mut self) {
+            self.dirty.registers = true;
+        }
+
+        pub(super) fn prepared_drain(&self) -> PreparedDrain {
+            PreparedDrain {
+                snapshot: self.snapshot.clone(),
+                dirty: self.dirty.clone(),
+                register_payload: encode_registers(&self.snapshot),
+                audit_ran: true,
+            }
+        }
+    }
+
+    fn put_u64(out: &mut Vec<u8>, value: u64) {
+        out.extend_from_slice(&value.to_be_bytes());
+    }
+
+    // Registers are deliberately bounded and contain only scalar/control
+    // values. Cardinality-bearing collections are emitted as table rows.
+    fn encode_registers(value: &Hydration) -> Vec<u8> {
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(b"engram-registers-v3\0");
+        out.extend_from_slice(&value.account_generation.to_be_bytes());
+        put_u64(&mut out, value.quota_bytes);
+        put_u64(&mut out, value.used_bytes);
+        put_u64(&mut out, value.sweep.sweep_epoch);
+        put_u64(&mut out, value.upload_seq_hi);
+        put_u64(&mut out, value.pin_generation);
+        put_u64(&mut out, value.gc_protection_generation);
+        put_u64(&mut out, value.last_do_ms);
+        out.push(u8::from(value.purging));
+        out.push(u8::from(value.reseed_inventory_pending));
+        // The roster-sized reseed set is a table projection, never part of
+        // the bounded singleton register payload.
+        out.push(u8::from(value.reseed_unconfirmed.is_some()));
+        if let Some(cursor) = &value.reconstruction_cursor {
+            out.push(1);
+            out.extend_from_slice(&cursor.generation.to_be_bytes());
+            out.extend_from_slice(&cursor.session);
+            out.push(cursor.phase);
+            out.push(u8::from(cursor.last_key.is_some()));
+            if let Some(key) = cursor.last_key {
+                out.extend_from_slice(&key);
+            }
+        } else {
+            out.push(0);
+        }
+        out
+    }
 }
+
+pub use state::{
+    AppliedPlan, DirtySet, GatewayState, Hydration as GatewayHydration, PreparedDrain,
+    ReconstructionCursor,
+};
 
 /// Server-attested object lifecycle. `UploadPending` is visible only
 /// between a Worker claim and registration; every GC pass refuses it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ObjectState {
     UploadPending,
     Live,
@@ -78,7 +248,7 @@ pub enum ObjectState {
     DeletePending,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjectRow {
     pub bytes: u64,
     pub pin_count: u32,
@@ -88,7 +258,7 @@ pub struct ObjectRow {
     pub state: ObjectState,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UploadBinding {
     pub pub_id: Option<[u8; 16]>,
     pub attempt: u32,
@@ -97,7 +267,7 @@ pub struct UploadBinding {
     pub wire_b3: [u8; 32],
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeleteQueueEntry {
     pub account_generation: u32,
     pub delete_token: [u8; 16],
@@ -106,13 +276,13 @@ pub struct DeleteQueueEntry {
     pub wire_b3: [u8; 32],
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestorePinRow {
     pub object_ids: BTreeSet<[u8; 16]>,
     pub expires_do_ms: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GcLease {
     pub lease_id: [u8; 16],
     pub owner: [u8; 32],
@@ -121,7 +291,7 @@ pub struct GcLease {
     pub expires_do_ms: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveGcPlan {
     pub phase: u8,
     pub plan_digest: [u8; 32],
@@ -131,7 +301,7 @@ pub struct ActiveGcPlan {
     pub q_plan_digest: Option<[u8; 32]>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SweepState {
     pub sweep_epoch: u64,
     pub lease: Option<GcLease>,
@@ -423,7 +593,7 @@ pub type IntentRow = (u64, [u8; 16], u8);
 pub type HeadRef = ([u8; 16], [u8; 32], u32, u8);
 
 /// One reservation row (design §7 RESERVED; V18 lifecycle).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReservationRow {
     pub pub_id: [u8; 16],
     pub attempt: u32,
@@ -555,7 +725,7 @@ pub struct BootstrapAuthz {
 }
 
 pub struct Gateway {
-    pub state: GatewayState,
+    state: GatewayState,
     /// Verified roster replayed from the chain at load.
     roster: Option<RosterState>,
     /// Per-request bootstrap authorization (set by the Worker before
@@ -564,6 +734,33 @@ pub struct Gateway {
 }
 
 impl Gateway {
+    fn mark_registers(&mut self) {
+        self.state.mark_registers();
+    }
+
+    fn mark_object(&mut self, id: [u8; 16]) {
+        self.state.dirty.objects.insert(id);
+    }
+
+    fn mark_retired(&mut self, id: [u8; 16]) {
+        self.state.dirty.retired.insert(id);
+    }
+
+    fn mark_delete_queue(&mut self, id: [u8; 16]) {
+        self.state.dirty.delete_queue.insert(id);
+    }
+
+    fn mark_reservation(&mut self, key: ([u8; 16], u32), children: bool) {
+        self.state.dirty.reservation_parents.insert(key);
+        if children {
+            self.state.dirty.reservation_children.insert(key);
+        }
+    }
+
+    fn mark_head(&mut self, pseudonym: [u8; 16]) {
+        self.state.dirty.heads.insert(pseudonym);
+    }
+
     /// Load from the persisted state; an empty state is a fresh DO
     /// awaiting GENESIS_CREATE. A chain that fails verification is
     /// CorruptState — the DO refuses rather than guesses.
@@ -607,9 +804,10 @@ impl Gateway {
         if expected_pin_counts
             .keys()
             .any(|id| !state.objects.contains_key(id))
-            || state.objects.iter().any(|(id, row)| {
-                row.pin_count != expected_pin_counts.get(id).copied().unwrap_or(0)
-            })
+            || state
+                .objects
+                .iter()
+                .any(|(id, row)| row.pin_count != expected_pin_counts.get(id).copied().unwrap_or(0))
         {
             return Err(GatewayError::CorruptState);
         }
@@ -628,6 +826,19 @@ impl Gateway {
             roster,
             bootstrap: BootstrapAuthz::default(),
         })
+    }
+
+    /// Return an immutable storage view. The live maps remain private to the
+    /// gateway so persistence code cannot accidentally mutate a checked-out
+    /// instance.
+    pub fn snapshot(&self) -> GatewayHydration {
+        self.state.snapshot()
+    }
+
+    /// Prepare the coalesced semantic change journal and bounded register
+    /// payload before entering a storage transaction.
+    pub fn prepared_drain(&self) -> PreparedDrain {
+        self.state.prepared_drain()
     }
 
     /// Attach the Worker's per-request bootstrap authorization before
@@ -659,7 +870,11 @@ impl Gateway {
         body: &[u8],
         platform_now_ms: u64,
     ) -> Result<GatewayOk, GatewayError> {
+        let previous_now = self.state.last_do_ms;
         self.state.last_do_ms = self.state.last_do_ms.max(platform_now_ms);
+        if self.state.last_do_ms != previous_now {
+            self.mark_registers();
+        }
         let now_do_ms = self.state.last_do_ms;
         if body.len() < 4 {
             return Err(GatewayError::Malformed);
@@ -719,7 +934,17 @@ impl Gateway {
         }?;
 
         self.state.nonces.insert(req.nonce, req.expiry_do_ms);
+        self.state.dirty.nonces_touched.insert(req.nonce);
+        let expired_nonces: Vec<[u8; 24]> = self
+            .state
+            .nonces
+            .iter()
+            .filter(|(_, exp)| **exp <= now_do_ms)
+            .map(|(nonce, _)| *nonce)
+            .collect();
         self.state.nonces.retain(|_, exp| *exp > now_do_ms);
+        self.state.dirty.nonces_touched.extend(expired_nonces);
+        self.mark_registers();
         Ok(result)
     }
 
@@ -785,6 +1010,8 @@ impl Gateway {
         let head = roster.head;
         self.state.chain.push(op_body.to_vec());
         self.state.chain_committed_at.insert(0, now_do_ms);
+        self.state.dirty.mark_chain(0);
+        self.mark_registers();
         self.roster = Some(roster);
         Ok(GatewayOk::GenesisCreated { head })
     }
@@ -841,6 +1068,8 @@ impl Gateway {
         let seq = new_roster.head_seq;
         self.state.chain.push(op_body.to_vec());
         self.state.chain_committed_at.insert(seq, now_do_ms);
+        self.state.dirty.mark_chain(seq);
+        self.mark_registers();
         self.roster = Some(new_roster);
         Ok(GatewayOk::ControlAppended { head, seq })
     }
@@ -1013,6 +1242,13 @@ impl Gateway {
                 expires_do_ms: now_do_ms + 24 * 3600 * 1000,
             },
         );
+        self.mark_reservation((pub_id, attempt), true);
+        let reservation_pins = self.state.reservations[&(pub_id, attempt)].pins.clone();
+        for id in reservation_pins {
+            self.state.dirty.pins.insert(id);
+            self.mark_object(id);
+        }
+        self.mark_registers();
         Ok(GatewayOk::Reserved)
     }
 
@@ -1097,7 +1333,9 @@ impl Gateway {
                             claimed.pub_id == Some(pub_id) && claimed.attempt == binding.attempt
                         })
                         .try_fold(0u64, |total, claimed| total.checked_add(claimed.bytes))
-                        .ok_or(GatewayError::Precondition("publication byte total overflow"))?;
+                        .ok_or(GatewayError::Precondition(
+                            "publication byte total overflow",
+                        ))?;
                     if already_claimed
                         .checked_add(binding.bytes)
                         .is_none_or(|total| total > res.bytes)
@@ -1143,6 +1381,8 @@ impl Gateway {
                 state: ObjectState::UploadPending,
             },
         );
+        self.mark_object(object_id);
+        self.mark_registers();
         Ok(PutClaimOk::Claimed)
     }
 
@@ -1161,28 +1401,41 @@ impl Gateway {
         if self.state.upload_bindings.get(&object_id) != Some(binding) {
             return Err(GatewayError::Precondition("upload claim binding mismatch"));
         }
-        let row = self
-            .state
-            .objects
-            .get_mut(&object_id)
-            .ok_or(GatewayError::CorruptState)?;
-        match row.state {
-            ObjectState::UploadPending => {
-                self.state.upload_seq_hi = self
+        let (was_pending, upload_seq) = {
+            let current = self
+                .state
+                .objects
+                .get(&object_id)
+                .ok_or(GatewayError::CorruptState)?;
+            let upload_seq = match current.state {
+                ObjectState::UploadPending => self
                     .state
                     .upload_seq_hi
                     .checked_add(1)
-                    .ok_or(GatewayError::Precondition("upload sequence exhausted"))?;
-                row.upload_seq = self.state.upload_seq_hi;
-                row.state = ObjectState::Live;
-            }
-            ObjectState::Live
-                if row.bytes == binding.bytes
-                    && row.object_type == binding.object_type
-                    && row.wire_b3 == binding.wire_b3 => {}
-            _ => return Err(GatewayError::Precondition("upload cannot be finalized")),
+                    .ok_or(GatewayError::Precondition("upload sequence exhausted"))?,
+                ObjectState::Live
+                    if current.bytes == binding.bytes
+                        && current.object_type == binding.object_type
+                        && current.wire_b3 == binding.wire_b3 =>
+                {
+                    current.upload_seq
+                }
+                _ => return Err(GatewayError::Precondition("upload cannot be finalized")),
+            };
+            (
+                matches!(current.state, ObjectState::UploadPending),
+                upload_seq,
+            )
+        };
+        if was_pending {
+            self.state.upload_seq_hi = upload_seq;
+            let row = self.state.objects.get_mut(&object_id).unwrap();
+            row.upload_seq = upload_seq;
+            row.state = ObjectState::Live;
         }
-        Ok(row.upload_seq)
+        self.mark_object(object_id);
+        self.mark_registers();
+        Ok(upload_seq)
     }
 
     pub fn active_quarantines(&self) -> Vec<QuarantineView> {
@@ -1280,6 +1533,8 @@ impl Gateway {
                 state: ObjectState::Live,
             },
         );
+        self.mark_object(object_id);
+        self.mark_registers();
         Ok(())
     }
 
@@ -1297,6 +1552,60 @@ impl Gateway {
             ));
         }
         self.state.retired_ids.insert(object_id);
+        self.mark_retired(object_id);
+        self.mark_registers();
+        Ok(())
+    }
+
+    pub fn set_reconstruction_cursor(
+        &mut self,
+        account_generation: u32,
+        session: [u8; 16],
+        phase: u8,
+        last_key: Option<[u8; 16]>,
+    ) -> Result<(), GatewayError> {
+        if account_generation != self.state.account_generation
+            || !self.state.reseed_inventory_pending
+        {
+            return Err(GatewayError::Precondition(
+                "reseed inventory is not admissible",
+            ));
+        }
+        let cursor = self
+            .state
+            .reconstruction_cursor
+            .as_ref()
+            .ok_or(GatewayError::CorruptState)?;
+        if cursor.generation != account_generation
+            || cursor.session != session
+            || phase < cursor.phase
+        {
+            return Err(GatewayError::Precondition("reconstruction cursor mismatch"));
+        }
+        self.state.reconstruction_cursor = Some(state::ReconstructionCursor {
+            generation: account_generation,
+            session,
+            phase,
+            last_key,
+        });
+        self.mark_registers();
+        Ok(())
+    }
+
+    pub fn set_reconstruction_used_bytes(
+        &mut self,
+        account_generation: u32,
+        used_bytes: u64,
+    ) -> Result<(), GatewayError> {
+        if account_generation != self.state.account_generation
+            || !self.state.reseed_inventory_pending
+        {
+            return Err(GatewayError::Precondition(
+                "reseed inventory is not admissible",
+            ));
+        }
+        self.state.used_bytes = used_bytes;
+        self.mark_registers();
         Ok(())
     }
 
@@ -1312,6 +1621,8 @@ impl Gateway {
             ));
         }
         self.state.reseed_inventory_pending = false;
+        self.state.reconstruction_cursor = None;
+        self.mark_registers();
         Ok(())
     }
 
@@ -1355,6 +1666,10 @@ impl Gateway {
         self.state.upload_bindings.remove(&object_id);
         self.state.retired_ids.insert(object_id);
         self.state.used_bytes = self.state.used_bytes.saturating_sub(row.bytes);
+        self.mark_object(object_id);
+        self.mark_delete_queue(object_id);
+        self.mark_retired(object_id);
+        self.mark_registers();
         Ok(DeleteConfirmOk::Retired {
             freed_bytes: row.bytes,
         })
@@ -1457,7 +1772,13 @@ impl Gateway {
             }
             _ => return Err(GatewayError::Malformed),
         }
+        let pinned_objects = self.state.restore_pins[&pin_id].object_ids.clone();
+        self.state.dirty.pins.insert(pin_id);
+        for id in pinned_objects {
+            self.mark_object(id);
+        }
         self.bump_pin_protection_generation()?;
+        self.mark_registers();
         Ok(GatewayOk::PinSet {
             pin_id,
             pin_generation: self.state.pin_generation,
@@ -1487,7 +1808,12 @@ impl Gateway {
             .remove(&pin_id)
             .ok_or(GatewayError::Precondition("pin does not exist"))?;
         self.release_pin_counts(&pin.object_ids);
+        self.state.dirty.pins.insert(pin_id);
+        for id in pin.object_ids {
+            self.mark_object(id);
+        }
         self.bump_pin_protection_generation()?;
+        self.mark_registers();
         Ok(GatewayOk::PinReleased {
             pin_generation: self.state.pin_generation,
         })
@@ -1498,6 +1824,7 @@ impl Gateway {
             if let Some(row) = self.state.objects.get_mut(id) {
                 row.pin_count = row.pin_count.saturating_sub(1);
             }
+            self.mark_object(*id);
         }
     }
 
@@ -1533,9 +1860,11 @@ impl Gateway {
         for pin_id in &expired {
             let pin = self.state.restore_pins.remove(pin_id).unwrap();
             self.release_pin_counts(&pin.object_ids);
+            self.state.dirty.pins.insert(*pin_id);
         }
         if !expired.is_empty() {
             self.bump_pin_protection_generation()?;
+            self.mark_registers();
         }
         Ok(())
     }
@@ -1717,7 +2046,15 @@ impl Gateway {
             .get(&plan.chain_seq)
             .ok_or(GatewayError::CorruptState)?;
 
-        let head_ids: BTreeSet<[u8; 16]> = self.state.heads.values().map(|head| head.0).collect();
+        if !self.state.closure_incomplete.is_empty() {
+            return Err(GatewayError::Precondition("head closure is incomplete"));
+        }
+        let head_ids: BTreeSet<[u8; 16]> = self
+            .state
+            .head_closures
+            .values()
+            .flat_map(|closure| closure.iter().copied())
+            .collect();
         let intent_ids: BTreeSet<[u8; 16]> = self
             .state
             .journal_intents
@@ -1801,6 +2138,23 @@ impl Gateway {
             chain_parent: plan.chain_parent,
             q_plan_digest: plan.q_plan_digest,
         });
+        self.state.dirty.applied_plans.insert(plan.plan_digest);
+        self.state.applied_plans.insert(
+            plan.plan_digest,
+            state::AppliedPlan {
+                phase: plan.phase,
+                chain_seq: plan.chain_seq,
+                affected_count: plan.candidates.len() as u32,
+                applied_at_ms: now_do_ms,
+            },
+        );
+        for candidate in &plan.candidates {
+            self.mark_object(candidate.object_id);
+            if plan.phase == 2 {
+                self.mark_delete_queue(candidate.object_id);
+            }
+        }
+        self.mark_registers();
         match plan.phase {
             1 => {
                 for candidate in &plan.candidates {
@@ -1820,12 +2174,20 @@ impl Gateway {
                 })
             }
             2 => {
+                let account_generation = self.state.account_generation;
                 for candidate in &plan.candidates {
-                    let row = self.state.objects.get_mut(&candidate.object_id).unwrap();
-                    row.state = ObjectState::DeletePending;
+                    let (object_type, bytes, wire_b3) = {
+                        let row = self.state.objects.get(&candidate.object_id).unwrap();
+                        (row.object_type, row.bytes, row.wire_b3)
+                    };
+                    self.state
+                        .objects
+                        .get_mut(&candidate.object_id)
+                        .unwrap()
+                        .state = ObjectState::DeletePending;
                     let mut material = Vec::with_capacity(84);
                     material.extend_from_slice(b"engram/delete-token");
-                    material.extend_from_slice(&self.state.account_generation.to_le_bytes());
+                    material.extend_from_slice(&account_generation.to_le_bytes());
                     material.extend_from_slice(&plan.plan_digest);
                     material.extend_from_slice(&candidate.object_id);
                     let hash = blake3::hash(&material);
@@ -1833,11 +2195,11 @@ impl Gateway {
                     self.state.pending_r2_delete.insert(
                         candidate.object_id,
                         DeleteQueueEntry {
-                            account_generation: self.state.account_generation,
+                            account_generation,
                             delete_token,
-                            object_type: row.object_type,
-                            bytes: row.bytes,
-                            wire_b3: row.wire_b3,
+                            object_type,
+                            bytes,
+                            wire_b3,
                         },
                     );
                 }
@@ -1894,8 +2256,10 @@ impl Gateway {
         }
         for id in &ids {
             self.state.objects.get_mut(id).unwrap().state = ObjectState::Live;
+            self.mark_object(*id);
         }
         self.bump_gc_protection_generation()?;
+        self.mark_registers();
         Ok(GatewayOk::Unquarantined {
             count: ids.len() as u64,
         })
@@ -1957,6 +2321,9 @@ impl Gateway {
         match intent_seq.cmp(&next) {
             std::cmp::Ordering::Equal => {
                 chain.push((intent_seq, object_id, kind));
+                let _ = chain;
+                self.state.dirty.intents.insert((pseudonym, intent_seq));
+                self.mark_registers();
                 Ok(GatewayOk::IntentRegistered { intent_seq })
             }
             std::cmp::Ordering::Less => {
@@ -1999,6 +2366,7 @@ impl Gateway {
             return Err(GatewayError::Malformed);
         }
         self.state.purging = true;
+        self.mark_registers();
         Ok(GatewayOk::PurgeAccepted)
     }
 
@@ -2182,6 +2550,7 @@ impl Gateway {
         // parsed R2 headers before writes reopen. Old generation delete
         // authority is discarded immediately.
         self.state.objects.clear();
+        self.state.used_bytes = 0;
         self.state.upload_bindings.clear();
         self.state.upload_seq_hi = 0;
         self.state.reservations.clear();
@@ -2192,8 +2561,16 @@ impl Gateway {
         self.state.sweep.current_plan = None;
         self.state.sweep.sweep_epoch = next_sweep_epoch;
         self.state.reseed_inventory_pending = true;
+        self.state.reconstruction_cursor = Some(state::ReconstructionCursor {
+            generation: self.state.account_generation,
+            session: req.nonce[..16].try_into().unwrap(),
+            phase: 0,
+            last_key: None,
+        });
         self.state.pin_generation = next_pin_generation;
         self.state.gc_protection_generation = next_gc_generation;
+        self.state.dirty.bulk_reset = true;
+        self.state.dirty.registers = true;
 
         // §12.4 REOPEN RULE (audit #6): writes FREEZE until every
         // unrevoked roster device confirms its own head cell. The
@@ -2256,6 +2633,7 @@ impl Gateway {
         );
         // The device owns its cell — set it to the confirmed value.
         self.state.heads.insert(pseudonym, cell);
+        self.mark_head(pseudonym);
         let reopened = match self.state.reseed_unconfirmed.as_mut() {
             Some(set) => {
                 set.remove(&pseudonym);
@@ -2268,6 +2646,7 @@ impl Gateway {
             }
             None => true, // already open — a redundant confirm is harmless
         };
+        self.state.dirty.reseed_unconfirmed_touched = true;
         self.bump_gc_protection_generation()?;
         Ok(GatewayOk::ReseedConfirmed {
             writes_open: reopened && !self.state.reseed_inventory_pending,
@@ -2325,6 +2704,7 @@ impl Gateway {
             }
             None => true,
         };
+        self.state.dirty.reseed_unconfirmed_touched = true;
         self.bump_gc_protection_generation()?;
         Ok(GatewayOk::ReseedConfirmed {
             writes_open: reopened && !self.state.reseed_inventory_pending,
@@ -2334,11 +2714,13 @@ impl Gateway {
     fn expire_reservations(&mut self, now_do_ms: u64) -> Result<(), GatewayError> {
         let mut freed = 0u64;
         let mut released = Vec::new();
-        for reservation in self.state.reservations.values_mut() {
+        let mut expired_keys = Vec::new();
+        for (key, reservation) in self.state.reservations.iter_mut() {
             if reservation.state == 0 && reservation.expires_do_ms <= now_do_ms {
                 reservation.state = 3;
                 freed = freed.saturating_add(reservation.bytes);
                 released.extend(reservation.pins.iter().copied());
+                expired_keys.push(*key);
             }
         }
         self.state.used_bytes = self.state.used_bytes.saturating_sub(freed);
@@ -2347,8 +2729,18 @@ impl Gateway {
                 row.pin_count = row.pin_count.saturating_sub(1);
             }
         }
+        for key in expired_keys {
+            self.mark_reservation(key, false);
+        }
+        for id in &released {
+            self.state.dirty.pins.insert(*id);
+            self.mark_object(*id);
+        }
         if !released.is_empty() {
             self.bump_pin_protection_generation()?;
+        }
+        if freed != 0 || !released.is_empty() {
+            self.mark_registers();
         }
         Ok(())
     }
@@ -2474,15 +2866,26 @@ impl Gateway {
                 "protection generation exhausted",
             ))?;
 
+        let mut closure = BTreeSet::new();
+        closure.extend(reservation.pins.iter().copied());
+        closure.extend(reservation.upload_ids.iter().copied());
         self.state.heads.insert(pseudonym, new_ref);
+        self.state.head_closures.insert(pseudonym, closure);
+        self.state.closure_incomplete.remove(&pseudonym);
+        self.mark_head(pseudonym);
         let reservation = self.state.reservations.get_mut(&(pub_id, attempt)).unwrap();
         reservation.state = 1;
         let pins = reservation.pins.clone();
-        for pin in pins {
-            self.state.objects.get_mut(&pin).unwrap().pin_count -= 1;
+        for pin in &pins {
+            self.state.objects.get_mut(pin).unwrap().pin_count -= 1;
         }
         self.state.pin_generation = next_pin_generation;
         self.state.gc_protection_generation = next_gc_generation;
+        self.mark_reservation((pub_id, attempt), false);
+        for id in &pins {
+            self.mark_object(*id);
+        }
+        self.mark_registers();
         Ok(GatewayOk::HeadCasOk)
     }
 }
@@ -2550,10 +2953,10 @@ mod tests {
         let d = key(1);
         let g = genesis_record(&d);
         let g_wire = crate::control::record_to_bytes(&g);
-        let state = GatewayState {
+        let state = GatewayState::from_hydration(GatewayHydration {
             quota_bytes: 1 << 30,
             ..Default::default()
-        };
+        });
         let mut gw = Gateway::load(state).unwrap();
         let body = signed(&d, Operation::GenesisCreate, [0; 32], &g_wire, [0; 32], 1);
         let GatewayOk::GenesisCreated { head } = gw.process(&body, 100).unwrap() else {
@@ -2574,10 +2977,10 @@ mod tests {
         let body = signed(&d, Operation::GenesisCreate, [0; 32], &g_wire, [0; 32], 1);
 
         // Enforcement ON, NO attestation → refused.
-        let state = GatewayState {
+        let state = GatewayState::from_hydration(GatewayHydration {
             quota_bytes: 1 << 30,
             ..Default::default()
-        };
+        });
         let mut gw = Gateway::load(state)
             .unwrap()
             .with_bootstrap(BootstrapAuthz {
@@ -2592,10 +2995,10 @@ mod tests {
         ));
 
         // Enforcement ON, WRONG hash → refused.
-        let state = GatewayState {
+        let state = GatewayState::from_hydration(GatewayHydration {
             quota_bytes: 1 << 30,
             ..Default::default()
-        };
+        });
         let mut gw = Gateway::load(state)
             .unwrap()
             .with_bootstrap(BootstrapAuthz {
@@ -2610,10 +3013,10 @@ mod tests {
         ));
 
         // Enforcement ON, CORRECT hash → created.
-        let state = GatewayState {
+        let state = GatewayState::from_hydration(GatewayHydration {
             quota_bytes: 1 << 30,
             ..Default::default()
-        };
+        });
         let mut gw = Gateway::load(state)
             .unwrap()
             .with_bootstrap(BootstrapAuthz {
@@ -2626,10 +3029,10 @@ mod tests {
         ));
 
         // Enforcement OFF (pre-prod posture) → created without attestation.
-        let state = GatewayState {
+        let state = GatewayState::from_hydration(GatewayHydration {
             quota_bytes: 1 << 30,
             ..Default::default()
-        };
+        });
         let mut gw = Gateway::load(state).unwrap();
         assert!(matches!(
             gw.process(&body, 100),
@@ -3153,7 +3556,10 @@ mod tests {
             },
         );
         state.upload_seq_hi = 1;
-        assert!(matches!(Gateway::load(state), Err(GatewayError::CorruptState)));
+        assert!(matches!(
+            Gateway::load(state),
+            Err(GatewayError::CorruptState)
+        ));
 
         let mut state = GatewayState::default();
         state.objects.insert(
@@ -3168,7 +3574,10 @@ mod tests {
             },
         );
         state.upload_seq_hi = 1;
-        assert!(matches!(Gateway::load(state), Err(GatewayError::CorruptState)));
+        assert!(matches!(
+            Gateway::load(state),
+            Err(GatewayError::CorruptState)
+        ));
     }
 
     #[test]
@@ -3335,10 +3744,10 @@ mod tests {
 
         // An EMPTY DO rebuilds. The envelope claims the pre-loss
         // generation (0 here) via account_generation.
-        let mut gw_new = Gateway::load(GatewayState {
+        let mut gw_new = Gateway::load(GatewayState::from_hydration(GatewayHydration {
             quota_bytes: 1 << 30,
             ..Default::default()
-        })
+        }))
         .unwrap();
         let body = signed(&d, Operation::DoReseed, [0; 32], &op, control_head, 81);
         assert_eq!(
@@ -3440,10 +3849,10 @@ mod tests {
         op.extend_from_slice(&0u32.to_le_bytes()); // no intents
 
         // Reseed into an empty DO, signed by d1 (names the replayed head).
-        let mut gw = Gateway::load(GatewayState {
+        let mut gw = Gateway::load(GatewayState::from_hydration(GatewayHydration {
             quota_bytes: 1 << 30,
             ..Default::default()
-        })
+        }))
         .unwrap();
         let req = sign_req(
             &d1,
@@ -3663,6 +4072,27 @@ mod tests {
                 "reseed head names an unknown device"
             ))
         );
+    }
+
+    #[test]
+    fn prepared_drain_exposes_audited_semantic_journal() {
+        let (mut gateway, device, head) = fresh_with_genesis();
+        let drain = gateway.prepared_drain();
+        assert!(drain.audit_ran);
+        assert!(drain.dirty.registers);
+        assert_eq!(drain.dirty.chain_appended_from, Some(0));
+        assert!(!drain.snapshot.chain.is_empty());
+        let body = signed(
+            &device,
+            Operation::LeaseAcquire,
+            [7; 32],
+            &[8; 16],
+            head,
+            93,
+        );
+        gateway.process(&body, 100).unwrap();
+        let drain = gateway.prepared_drain();
+        assert!(drain.dirty.registers);
     }
 }
 

@@ -380,7 +380,9 @@ pub fn gc_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cloud::gateway::{Gateway, GatewayOk, GatewayState, PutClaimOk, UploadBinding};
+    use crate::cloud::gateway::{
+        Gateway, GatewayHydration, GatewayOk, GatewayState, PutClaimOk, UploadBinding,
+    };
     use crate::control::{record_to_bytes, sign_record, RecordBody};
     use crate::envelope::ObjectType;
 
@@ -410,10 +412,10 @@ mod tests {
             },
         );
 
-        let state = GatewayState {
+        let state = GatewayState::from_hydration(GatewayHydration {
             quota_bytes: 1 << 30,
             ..Default::default()
-        };
+        });
         let mut gw = Gateway::load(state).unwrap();
         let mut ctx = OpContext {
             account_id: [0xAA; 16],
