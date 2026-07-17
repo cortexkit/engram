@@ -57,8 +57,9 @@ pub struct SessionRegisters {
     pub cumulative_archive_index: Vec<[u8; 16]>,
     pub last_cas_was_fold: bool,
     pub retired: bool,
-    /// Highest account-issued claim sequence known to this session DO.  The
-    /// settlement cutoff is conservative until this push lands.
+    /// Highest account-issued claim sequence known to this session DO. The
+    /// settlement cutoff remains conservative until the account's
+    /// claim-watermark push arrives.
     #[serde(default)]
     pub covered_claim_seq: u64,
 }

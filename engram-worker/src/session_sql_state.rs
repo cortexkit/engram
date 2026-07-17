@@ -1,8 +1,9 @@
 //! SQLite adapter for the session Durable Object.
 //!
-//! The session gateway owns all state transitions.  This module only hydrates
-//! rows and drains the gateway's sealed snapshot; no request or network await
-//! is performed while a storage transaction is committing.
+//! The session gateway owns all state transitions. This module only hydrates
+//! rows and drains the immutable state snapshot the gateway prepares for
+//! persistence; no request or network await is performed while a storage
+//! transaction is committing.
 
 use engram_core::cloud::session_gateway::{
     AcquireLedgerRow, BurnedHandle, DirtySet, ExecutionLedgerRow, GatewayState,
