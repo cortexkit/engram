@@ -16,6 +16,7 @@
 //! encoding is forward-stable).
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use crate::control::{roster_at, ControlRecord};
@@ -26,7 +27,7 @@ pub const CTX_ROOT_LEAF: &str = "engram/v1/state-root/leaf";
 pub const CTX_ROOT_NODE: &str = "engram/v1/state-root/node";
 
 /// §6.0: the universal commit reference.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitRef {
     pub object_id: [u8; 16],
     pub commit_hash: [u8; 32],
@@ -35,7 +36,7 @@ pub struct CommitRef {
 }
 
 /// §6.0: chunk/slab object reference.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjRef {
     pub object_id: [u8; 16],
     pub digest: [u8; 32],

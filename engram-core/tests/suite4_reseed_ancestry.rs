@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 
 use engram_core::cloud::account::{AccountDo, OpResult, ReservationState};
 use engram_core::cloud::explore::{explore, Delivery, Schedule};
-use engram_core::cloud::session::{SessionDo, Token};
+use engram_core::cloud::session_gateway::{SessionDo, Token};
 use engram_core::cloud::types::{CommitRef, Envelope};
 
 const DEV_A: u64 = 1;
@@ -148,13 +148,13 @@ fn ancestry_verifies_prefold_k_to_k_plus_3() {
     sdo.expiry = 100;
 
     let k = t(1, 0, 0xA1);
-    assert!(matches!(sdo.token_cas(DEV_A, 1, None, k), engram_core::cloud::session::CasResult::Ok));
+    assert!(matches!(sdo.token_cas(DEV_A, 1, None, k), engram_core::cloud::session_gateway::CasResult::Ok));
     let k1 = t(2, 0xA1, 0xA2);
-    assert!(matches!(sdo.token_cas(DEV_A, 1, Some(0xA1), k1), engram_core::cloud::session::CasResult::Ok));
+    assert!(matches!(sdo.token_cas(DEV_A, 1, Some(0xA1), k1), engram_core::cloud::session_gateway::CasResult::Ok));
     let k2 = t(3, 0xA2, 0xA3);
-    assert!(matches!(sdo.token_cas(DEV_A, 1, Some(0xA2), k2), engram_core::cloud::session::CasResult::Ok));
+    assert!(matches!(sdo.token_cas(DEV_A, 1, Some(0xA2), k2), engram_core::cloud::session_gateway::CasResult::Ok));
     let k3 = t(4, 0xA3, 0xA4);
-    assert!(matches!(sdo.token_cas(DEV_A, 1, Some(0xA3), k3), engram_core::cloud::session::CasResult::Ok));
+    assert!(matches!(sdo.token_cas(DEV_A, 1, Some(0xA3), k3), engram_core::cloud::session_gateway::CasResult::Ok));
 
     // Device anchored at k (hash 0xA1), now at k+3: NO archives exist.
     assert!(sdo.verify_descent(0xA1, &[]), "pre-fold k->k+3 must verify from interval");
@@ -180,16 +180,16 @@ fn ancestry_across_fold_and_withheld_archive_refuses() {
     sdo.holder = Some(DEV_A);
     sdo.expiry = 100;
 
-    assert!(matches!(sdo.token_cas(DEV_A, 1, None, t(1, 0, 0xA1)), engram_core::cloud::session::CasResult::Ok));
-    assert!(matches!(sdo.token_cas(DEV_A, 1, Some(0xA1), t(2, 0xA1, 0xA2)), engram_core::cloud::session::CasResult::Ok));
-    assert!(matches!(sdo.token_cas(DEV_A, 1, Some(0xA2), t(3, 0xA2, 0xA3)), engram_core::cloud::session::CasResult::Ok));
+    assert!(matches!(sdo.token_cas(DEV_A, 1, None, t(1, 0, 0xA1)), engram_core::cloud::session_gateway::CasResult::Ok));
+    assert!(matches!(sdo.token_cas(DEV_A, 1, Some(0xA1), t(2, 0xA1, 0xA2)), engram_core::cloud::session_gateway::CasResult::Ok));
+    assert!(matches!(sdo.token_cas(DEV_A, 1, Some(0xA2), t(3, 0xA2, 0xA3)), engram_core::cloud::session_gateway::CasResult::Ok));
 
     // FOLD: interval [A1, A2] archives; DO keeps predecessor+current.
     let archive = sdo.fold(DEV_A, 1).expect("holder folds");
     assert_eq!(archive.len(), 2);
 
     // More advances post-fold.
-    assert!(matches!(sdo.token_cas(DEV_A, 1, Some(0xA3), t(4, 0xA3, 0xA4)), engram_core::cloud::session::CasResult::Ok));
+    assert!(matches!(sdo.token_cas(DEV_A, 1, Some(0xA3), t(4, 0xA3, 0xA4)), engram_core::cloud::session_gateway::CasResult::Ok));
 
     // Returning device anchored at A1: WITH the archive, descent holds.
     assert!(sdo.verify_descent(0xA1, std::slice::from_ref(&archive)), "descent across fold");

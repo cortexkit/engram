@@ -48,6 +48,99 @@ pub enum Operation {
     RestorePinRelease = 18,
 }
 
+/// The Operation enum defines the account mutation kinds. TokenHeadCas is
+/// the fixed token-head operation, so its register and retirement lifecycle
+/// variants are encoded in the body rather than added as new enum values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TokenHeadCasSubtype {
+    TokenCas = 1,
+    Register = 2,
+    VoluntaryRetire = 3,
+    ForcedRetire = 4,
+}
+
+impl TokenHeadCasSubtype {
+    pub fn from_u8(value: u8) -> Option<Self> {
+        Some(match value {
+            1 => Self::TokenCas,
+            2 => Self::Register,
+            3 => Self::VoluntaryRetire,
+            4 => Self::ForcedRetire,
+            _ => return None,
+        })
+    }
+}
+
+/// Raw, subtype-validated operation body.  The subtype parser intentionally
+/// leaves fields to the session gateway: this keeps one canonical framing
+/// layer while allowing the gateway to enforce its state-dependent rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenHeadCasBody {
+    pub subtype: TokenHeadCasSubtype,
+    pub payload: Vec<u8>,
+}
+
+impl TokenHeadCasBody {
+    pub fn decode(body: &[u8]) -> Result<Self, ReqError> {
+        if body.len() > 128 * 1024 {
+            return Err(ReqError::MalformedTokenBody);
+        }
+        let subtype = *body.first().ok_or(ReqError::MalformedTokenBody)?;
+        let subtype = TokenHeadCasSubtype::from_u8(subtype).ok_or(ReqError::UnknownTokenSubtype)?;
+        if body.len() == 1 && subtype != TokenHeadCasSubtype::ForcedRetire {
+            return Err(ReqError::MalformedTokenBody);
+        }
+        Ok(Self {
+            subtype,
+            payload: body[1..].to_vec(),
+        })
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1 + self.payload.len());
+        out.push(self.subtype as u8);
+        out.extend_from_slice(&self.payload);
+        out
+    }
+}
+
+pub fn parse_token_head_cas_body(body: &[u8]) -> Result<TokenHeadCasBody, ReqError> {
+    TokenHeadCasBody::decode(body)
+}
+
+impl TokenHeadCasBody {
+    pub fn from_bytes(body: &[u8]) -> Result<Self, ReqError> {
+        Self::decode(body)
+    }
+}
+
+impl Operation {
+    pub fn parse_body(self, body: &[u8]) -> Result<Option<TokenHeadCasBody>, ReqError> {
+        match self {
+            Self::TokenHeadCas => Ok(Some(TokenHeadCasBody::decode(body)?)),
+            Self::GenesisCreate
+            | Self::ControlHeadCas
+            | Self::ManifestHeadCas
+            | Self::ObjectReserve
+            | Self::ObjectCommit
+            | Self::GcPlanSubmit
+            | Self::GcUnquarantine
+            | Self::LeaseAcquire
+            | Self::LeaseRenew
+            | Self::LeaseRelease
+            | Self::QuotaReserve
+            | Self::JournalIntentAppend
+            | Self::DoReseed
+            | Self::AccountPurgeRequest
+            | Self::RestorePin
+            | Self::ReseedConfirm
+            | Self::ReseedOverride
+            | Self::RestorePinRelease => Ok(None),
+        }
+    }
+}
+
 impl Operation {
     pub fn from_u8(v: u8) -> Option<Self> {
         Some(match v {
@@ -249,6 +342,8 @@ pub enum ReqError {
     /// Body bytes don't hash to body_digest.
     BodyMismatch,
     WrongAccount,
+    UnknownTokenSubtype,
+    MalformedTokenBody,
 }
 
 /// Stateless verification (REQ-2A-4 a–c): signature, authorization

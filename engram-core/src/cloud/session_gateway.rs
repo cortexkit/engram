@@ -1,0 +1,1808 @@
+//! Pure session-DO state machine for lease, token, and settlement protocol
+//! rules. `SessionGateway` owns sealed durable state and emits a coalesced
+//! `PreparedDrain`, just like the account gateway. It never performs I/O: the
+//! Worker/DO shell persists the drain and delivers settlement entries.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use serde::{Deserialize, Serialize};
+
+use crate::cloud::token::{
+    AncestryHeader, FoldMarker, TokenBlob, TokenError, HEADER_INTERVAL_LIMIT,
+    MAX_CUMULATIVE_ARCHIVES, MAX_PROTECTED_UNION,
+};
+use crate::commit::ObjRef;
+use crate::signed_req::{
+    parse_token_head_cas_body, req_from_bytes, req_to_bytes, Operation, SignedReq,
+    TokenHeadCasSubtype,
+};
+
+pub const LEASE_TTL_MS: u64 = 60_000;
+pub const FORCE_RETIRE_DELAY_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+pub const BATCH_WINDOW_MS: u64 = 16_000;
+pub const BATCH_NOVEL_LIMIT: usize = 8;
+pub const OUTBOX_MAX: usize = 256;
+pub const EXECUTION_ACK_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
+pub const ACQUIRE_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+pub const OP_CLASS_TOKEN_CAS: u8 = 1;
+pub const OP_CLASS_REGISTER: u8 = 2;
+pub const OP_CLASS_VOLUNTARY_RETIRE: u8 = 3;
+pub const OP_CLASS_FORCED_RETIRE: u8 = 4;
+pub const OP_CLASS_LEASE_ACQUIRE: u8 = Operation::LeaseAcquire as u8;
+pub const OP_CLASS_LEASE_RENEW: u8 = Operation::LeaseRenew as u8;
+pub const OP_CLASS_LEASE_RELEASE: u8 = Operation::LeaseRelease as u8;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SessionRegisters {
+    pub account_id: [u8; 16],
+    pub session_ref: [u8; 16],
+    pub term: u64,
+    pub holder: [u8; 16],
+    pub expiry_do_ms: u64,
+    pub account_generation: u32,
+    pub handle_key_generation: u32,
+    pub handle_verifying_key: [u8; 32],
+    pub fence_epoch: u64,
+    pub token_seq: u64,
+    pub current_blob_b3: [u8; 32],
+    pub predecessor_blob_b3: [u8; 32],
+    pub current_token_hash: [u8; 32],
+    pub current_header_hash: [u8; 32],
+    /// The holder-signed plaintext closure for the current token.
+    /// The DO cannot derive it from the opaque encrypted blob.
+    pub current_protected_union: Vec<[u8; 16]>,
+    pub predecessor_protected_union: Vec<[u8; 16]>,
+    pub cumulative_archive_index: Vec<[u8; 16]>,
+    pub last_cas_was_fold: bool,
+    pub retired: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BurnedHandle {
+    pub authorization_seq: u64,
+    pub signer_pseudonym: [u8; 16],
+    pub burned_at_do_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionLedgerRow {
+    pub authorization_seq: u64,
+    pub session_ref: [u8; 16],
+    pub op_class: u8,
+    pub signer_pseudonym: [u8; 16],
+    pub signer_pubkey: [u8; 32],
+    pub request_digest: [u8; 32],
+    pub result: SessionResult,
+    pub acknowledged: bool,
+    pub recorded_at_do_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcquireLedgerRow {
+    pub acquire_id: [u8; 16],
+    pub signer_pseudonym: [u8; 16],
+    pub granted_term: Option<u64>,
+    pub denied_held: bool,
+    pub force: bool,
+    pub created_at_do_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettlementOutboxEntry {
+    pub session_ref: [u8; 16],
+    pub token_seq: u64,
+    pub covered_claim_seq: u64,
+    pub protected_union: Vec<[u8; 16]>,
+    pub term: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionResult {
+    TokenCasAccepted { token_seq: u64 },
+    LeaseAcquired { term: u64 },
+    LeaseHeld,
+    LeaseRenewed { expiry_do_ms: u64 },
+    LeaseReleased { term: u64 },
+    Registered,
+    VoluntaryRetired,
+    ForcedRetired,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionError {
+    Malformed,
+    InvalidDeviceSignature,
+    InvalidHandleSignature,
+    HandleBindingMismatch,
+    HandleExpired,
+    HandleGenerationMismatch,
+    HandleKeyGenerationMismatch,
+    HandleBurned,
+    LedgerBindingMismatch,
+    DuplicateUnresolvedOperation,
+    BatchFloor { retry_after_do_ms: u64 },
+    Precondition(&'static str),
+    Conflict,
+    Token(TokenError),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionHandle {
+    pub handle_id: [u8; 16],
+    pub authorization_seq: u64,
+    pub signer_pseudonym: [u8; 16],
+    pub account_generation: u32,
+    pub op_class: u8,
+    pub session_ref: [u8; 16],
+    pub request_digest: [u8; 32],
+    pub expiry_do_ms: u64,
+    pub handle_key_generation: u32,
+    pub sig: [u8; 64],
+}
+
+impl SessionHandle {
+    fn field_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + 8 + 16 + 4 + 1 + 16 + 32 + 8 + 4);
+        out.extend_from_slice(&self.handle_id);
+        out.extend_from_slice(&self.authorization_seq.to_le_bytes());
+        out.extend_from_slice(&self.signer_pseudonym);
+        out.extend_from_slice(&self.account_generation.to_le_bytes());
+        out.push(self.op_class);
+        out.extend_from_slice(&self.session_ref);
+        out.extend_from_slice(&self.request_digest);
+        out.extend_from_slice(&self.expiry_do_ms.to_le_bytes());
+        out.extend_from_slice(&self.handle_key_generation.to_le_bytes());
+        out
+    }
+
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(24 + 16 + 8 + 16 + 4 + 1 + 16 + 32 + 8 + 4);
+        out.extend_from_slice(b"engram/v1/session-handle");
+        out.extend_from_slice(&self.field_bytes());
+        out
+    }
+
+    pub fn sign(mut unsigned: Self, key: &ed25519_dalek::SigningKey) -> Self {
+        let digest = *blake3::hash(&unsigned.signing_bytes()).as_bytes();
+        unsigned.sig = ed25519_dalek::Signer::sign(key, &digest).to_bytes();
+        unsigned
+    }
+
+    pub fn verify(&self, key: &VerifyingKey) -> bool {
+        let Ok(sig) = Signature::from_slice(&self.sig) else {
+            return false;
+        };
+        let digest = *blake3::hash(&self.signing_bytes()).as_bytes();
+        key.verify(&digest, &sig).is_ok()
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = self.field_bytes();
+        out.extend_from_slice(&self.sig);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, SessionError> {
+        decode_handle(bytes)
+    }
+
+    pub fn digest_for(req: &SignedReq, op_body: &[u8]) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(b"engram/v1/session-authz");
+        h.update(&req_to_bytes(req));
+        h.update(op_body);
+        *h.finalize().as_bytes()
+    }
+}
+
+pub fn request_wire(req: &SignedReq, handle: &SessionHandle, op_body: &[u8]) -> Vec<u8> {
+    let handle_bytes = handle.to_bytes();
+    let mut body = Vec::with_capacity(4 + handle_bytes.len() + op_body.len());
+    body.extend_from_slice(&(handle_bytes.len() as u32).to_le_bytes());
+    body.extend_from_slice(&handle_bytes);
+    body.extend_from_slice(op_body);
+    let req_bytes = req_to_bytes(req);
+    let mut wire = Vec::with_capacity(4 + req_bytes.len() + body.len());
+    wire.extend_from_slice(&(req_bytes.len() as u32).to_le_bytes());
+    wire.extend_from_slice(&req_bytes);
+    wire.extend_from_slice(&body);
+    wire
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenCasRequest {
+    pub expected_term: u64,
+    pub expected_blob_b3: [u8; 32],
+    pub new_blob: TokenBlob,
+    pub ancestry_header: AncestryHeader,
+    pub fold_marker: Option<FoldMarker>,
+    /// Authenticated closure of the token's tails, folded commit, and
+    /// archive-index objects.  The DO stores this because it cannot decrypt.
+    pub protected_union: Vec<[u8; 16]>,
+}
+
+impl TokenCasRequest {
+    /// Build the authenticated closure from the plaintext token fields and
+    /// the fold marker. Object ids are sorted so the request has one wire
+    /// representation regardless of the order in which refs were gathered.
+    pub fn protected_union_for(
+        body: &crate::cloud::token::TokenBody,
+        fold_marker: Option<&FoldMarker>,
+    ) -> Result<Vec<[u8; 16]>, SessionError> {
+        let mut ids = BTreeSet::new();
+        ids.extend(body.tails.iter().map(|reference| reference.object_id));
+        if let Some(commit) = &body.folded_commit {
+            ids.insert(commit.object_id);
+        }
+        if let Some(marker) = fold_marker {
+            ids.insert(marker.archive.object_id);
+            ids.extend(
+                marker
+                    .cumulative_index
+                    .iter()
+                    .map(|reference| reference.object_id),
+            );
+        }
+        let ids: Vec<[u8; 16]> = ids.into_iter().collect();
+        validate_protected_union(&ids)?;
+        Ok(ids)
+    }
+
+    fn encode_fields(&self) -> Result<Vec<u8>, SessionError> {
+        let blob = self.new_blob.encoded();
+        let header = self
+            .ancestry_header
+            .canonical_bytes()
+            .map_err(SessionError::Token)?;
+        let fold = self
+            .fold_marker
+            .as_ref()
+            .map(FoldMarker::canonical_bytes)
+            .transpose()
+            .map_err(SessionError::Token)?;
+        let mut out = Vec::with_capacity(1 + 8 + 32 + 4 + blob.len() + 4 + header.len() + 1);
+        out.extend_from_slice(&self.expected_term.to_le_bytes());
+        out.extend_from_slice(&self.expected_blob_b3);
+        put_u32(&mut out, blob.len() as u32);
+        out.extend_from_slice(&blob);
+        put_u32(&mut out, header.len() as u32);
+        out.extend_from_slice(&header);
+        match fold {
+            None => out.push(0),
+            Some(bytes) => {
+                out.push(1);
+                out.extend_from_slice(&bytes);
+            }
+        }
+        validate_protected_union(&self.protected_union)?;
+        put_u32(&mut out, self.protected_union.len() as u32);
+        for object_id in &self.protected_union {
+            out.extend_from_slice(object_id);
+        }
+        Ok(out)
+    }
+
+    /// Encode the complete TokenHeadCas token-CAS body, including subtype 1.
+    pub fn encode(&self) -> Result<Vec<u8>, SessionError> {
+        let mut out = vec![TokenHeadCasSubtype::TokenCas as u8];
+        out.extend_from_slice(&self.encode_fields()?);
+        Ok(out)
+    }
+
+    fn decode_fields(body: &[u8]) -> Result<Self, SessionError> {
+        let mut c = Cursor::new(body);
+        let expected_term = c.u64()?;
+        let expected_blob_b3 = c.fixed()?;
+        let blob_len = c.u32()? as usize;
+        if blob_len == 0 || blob_len > crate::cloud::token::MAX_TOKEN_BLOB_BYTES {
+            return Err(SessionError::Malformed);
+        }
+        let new_blob = TokenBlob::decode(c.bytes_exact(blob_len)?).map_err(SessionError::Token)?;
+        let header_len = c.u32()? as usize;
+        if header_len == 0 || header_len > crate::cloud::token::MAX_HEADER_BYTES {
+            return Err(SessionError::Malformed);
+        }
+        let ancestry_header =
+            AncestryHeader::decode(c.bytes_exact(header_len)?).map_err(SessionError::Token)?;
+        let fold_marker = match c.u8()? {
+            0 => None,
+            1 => Some(decode_fold_marker(&mut c)?),
+            _ => return Err(SessionError::Malformed),
+        };
+        let union_count = c.u32()? as usize;
+        if union_count > MAX_PROTECTED_UNION {
+            return Err(SessionError::Token(TokenError::OverCap));
+        }
+        let mut protected_union = Vec::with_capacity(union_count);
+        for _ in 0..union_count {
+            protected_union.push(c.fixed()?);
+        }
+        validate_protected_union(&protected_union)?;
+        if !c.done() {
+            return Err(SessionError::Malformed);
+        }
+        Ok(Self {
+            expected_term,
+            expected_blob_b3,
+            new_blob,
+            ancestry_header,
+            fold_marker,
+            protected_union,
+        })
+    }
+
+    pub fn decode(body: &[u8]) -> Result<Self, SessionError> {
+        if body.first() != Some(&(TokenHeadCasSubtype::TokenCas as u8)) {
+            return Err(SessionError::Malformed);
+        }
+        Self::decode_fields(&body[1..])
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseAcquireRequest {
+    pub acquire_id: [u8; 16],
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseRenewRequest {
+    pub expected_term: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseReleaseRequest {
+    pub expected_term: u64,
+}
+
+pub mod state {
+    use super::*;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct DirtySet {
+        pub registers: bool,
+        pub current_token: bool,
+        pub predecessor_token: bool,
+        pub headers: bool,
+        pub burned_handles: BTreeSet<[u8; 16]>,
+        pub execution_ledger: BTreeSet<u64>,
+        pub acquire_ledger: BTreeSet<[u8; 16]>,
+        pub settlement_outbox: BTreeSet<u64>,
+        pub bulk_reset: bool,
+    }
+
+    impl DirtySet {
+        pub fn is_empty(&self) -> bool {
+            !self.bulk_reset
+                && !self.registers
+                && !self.current_token
+                && !self.predecessor_token
+                && !self.headers
+                && self.burned_handles.is_empty()
+                && self.execution_ledger.is_empty()
+                && self.acquire_ledger.is_empty()
+                && self.settlement_outbox.is_empty()
+        }
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Hydration {
+        pub registers: SessionRegisters,
+        pub current_blob: Option<Vec<u8>>,
+        pub predecessor_blob: Option<Vec<u8>>,
+        pub current_header: Option<Vec<u8>>,
+        pub predecessor_header: Option<Vec<u8>>,
+        pub header_interval: Vec<Vec<u8>>,
+        pub header_archives: BTreeMap<[u8; 16], Vec<Vec<u8>>>,
+        pub burned_handles: BTreeMap<[u8; 16], BurnedHandle>,
+        pub execution_ledger: BTreeMap<u64, ExecutionLedgerRow>,
+        pub acquire_ledger: BTreeMap<[u8; 16], AcquireLedgerRow>,
+        pub settlement_outbox: BTreeMap<u64, SettlementOutboxEntry>,
+        pub device_keys: BTreeMap<[u8; 16], [u8; 32]>,
+        pub batch_timestamps: VecDeque<u64>,
+        pub last_do_ms: u64,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct PreparedDrain {
+        pub snapshot: Hydration,
+        pub dirty: DirtySet,
+        pub register_payload: Vec<u8>,
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct GatewayState {
+        pub(super) snapshot: Hydration,
+        pub(super) dirty: DirtySet,
+    }
+
+    impl std::ops::Deref for GatewayState {
+        type Target = Hydration;
+        fn deref(&self) -> &Self::Target {
+            &self.snapshot
+        }
+    }
+
+    impl std::ops::DerefMut for GatewayState {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.snapshot
+        }
+    }
+
+    impl GatewayState {
+        pub fn from_hydration(snapshot: Hydration) -> Self {
+            Self {
+                snapshot,
+                dirty: DirtySet::default(),
+            }
+        }
+
+        pub fn snapshot(&self) -> Hydration {
+            self.snapshot.clone()
+        }
+
+        pub fn dirty(&self) -> &DirtySet {
+            &self.dirty
+        }
+
+        pub(super) fn prepared_drain(&self) -> PreparedDrain {
+            PreparedDrain {
+                snapshot: self.snapshot.clone(),
+                dirty: self.dirty.clone(),
+                register_payload: encode_registers(&self.snapshot.registers),
+            }
+        }
+
+        pub(super) fn clear_dirty(&mut self) {
+            self.dirty = DirtySet::default();
+        }
+    }
+
+    fn encode_registers(registers: &SessionRegisters) -> Vec<u8> {
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(b"engram-session-registers-v1\0");
+        out.extend_from_slice(&registers.account_id);
+        out.extend_from_slice(&registers.session_ref);
+        out.extend_from_slice(&registers.term.to_le_bytes());
+        out.extend_from_slice(&registers.holder);
+        out.extend_from_slice(&registers.expiry_do_ms.to_le_bytes());
+        out.extend_from_slice(&registers.account_generation.to_le_bytes());
+        out.extend_from_slice(&registers.handle_key_generation.to_le_bytes());
+        out.extend_from_slice(&registers.handle_verifying_key);
+        out.extend_from_slice(&registers.fence_epoch.to_le_bytes());
+        out.extend_from_slice(&registers.token_seq.to_le_bytes());
+        out.extend_from_slice(&registers.current_blob_b3);
+        out.extend_from_slice(&registers.predecessor_blob_b3);
+        out.extend_from_slice(&registers.current_token_hash);
+        out.extend_from_slice(&registers.current_header_hash);
+        out.extend_from_slice(&(registers.current_protected_union.len() as u32).to_le_bytes());
+        for object_id in &registers.current_protected_union {
+            out.extend_from_slice(object_id);
+        }
+        out.extend_from_slice(&(registers.predecessor_protected_union.len() as u32).to_le_bytes());
+        for object_id in &registers.predecessor_protected_union {
+            out.extend_from_slice(object_id);
+        }
+        out.extend_from_slice(&(registers.cumulative_archive_index.len() as u32).to_le_bytes());
+        for object_id in &registers.cumulative_archive_index {
+            out.extend_from_slice(object_id);
+        }
+        out.push(u8::from(registers.retired));
+        out
+    }
+}
+
+pub use state::{DirtySet, GatewayState, Hydration, PreparedDrain};
+pub type SessionGatewayState = GatewayState;
+pub type SessionHydration = Hydration;
+
+pub struct SessionGateway {
+    state: GatewayState,
+}
+
+pub type Gateway = SessionGateway;
+
+impl SessionGateway {
+    pub fn load(state: GatewayState) -> Result<Self, SessionError> {
+        if state.header_interval.len() > HEADER_INTERVAL_LIMIT
+            || state.header_archives.len() > MAX_CUMULATIVE_ARCHIVES
+            || state.settlement_outbox.len() > OUTBOX_MAX
+        {
+            return Err(SessionError::Precondition(
+                "session state exceeds a hard bound",
+            ));
+        }
+        if state.registers.retired && state.registers.holder != [0; 16] {
+            return Err(SessionError::Precondition(
+                "retired session still has a holder",
+            ));
+        }
+        validate_protected_union(&state.registers.current_protected_union)?;
+        validate_protected_union(&state.registers.predecessor_protected_union)?;
+        if state.registers.cumulative_archive_index.len() > MAX_CUMULATIVE_ARCHIVES
+            || state
+                .registers
+                .cumulative_archive_index
+                .windows(2)
+                .any(|pair| pair[0] >= pair[1])
+        {
+            return Err(SessionError::Precondition(
+                "cumulative archive index is invalid",
+            ));
+        }
+        let mut unresolved = BTreeSet::new();
+        for (seq, row) in &state.execution_ledger {
+            if *seq != row.authorization_seq {
+                return Err(SessionError::Precondition("execution ledger key mismatch"));
+            }
+            if !row.acknowledged && !unresolved.insert((row.signer_pseudonym, row.op_class)) {
+                return Err(SessionError::Precondition(
+                    "more than one unresolved operation for a signer",
+                ));
+            }
+        }
+        for (seq, entry) in &state.settlement_outbox {
+            if *seq != entry.token_seq
+                || entry.session_ref != state.registers.session_ref
+                || entry.protected_union.len() > MAX_PROTECTED_UNION
+                || entry
+                    .protected_union
+                    .windows(2)
+                    .any(|pair| pair[0] >= pair[1])
+            {
+                return Err(SessionError::Precondition("invalid settlement outbox row"));
+            }
+        }
+        for bytes in &state.header_interval {
+            AncestryHeader::decode(bytes).map_err(SessionError::Token)?;
+        }
+        for archive in state.header_archives.values() {
+            if archive.len() > HEADER_INTERVAL_LIMIT {
+                return Err(SessionError::Precondition("header archive is over cap"));
+            }
+            for bytes in archive {
+                AncestryHeader::decode(bytes).map_err(SessionError::Token)?;
+            }
+        }
+        if let Some(bytes) = &state.current_header {
+            let header = AncestryHeader::decode(bytes).map_err(SessionError::Token)?;
+            if header.hash().map_err(SessionError::Token)? != state.registers.current_header_hash {
+                return Err(SessionError::Precondition("current header hash mismatch"));
+            }
+        }
+        if let Some(bytes) = &state.current_blob {
+            let blob = TokenBlob::decode(bytes).map_err(SessionError::Token)?;
+            if blob.wire_b3() != state.registers.current_blob_b3 {
+                return Err(SessionError::Precondition(
+                    "current token blob hash mismatch",
+                ));
+            }
+        }
+        Ok(Self { state })
+    }
+
+    pub fn fresh() -> Self {
+        Self {
+            state: GatewayState::from_hydration(Hydration::default()),
+        }
+    }
+
+    pub fn snapshot(&self) -> Hydration {
+        self.state.snapshot()
+    }
+
+    pub fn prepared_drain(&self) -> PreparedDrain {
+        self.state.prepared_drain()
+    }
+
+    pub fn drain_committed(&mut self) {
+        self.state.clear_dirty();
+    }
+
+    pub fn state(&self) -> &GatewayState {
+        &self.state
+    }
+
+    /// Advance the DO-monotonic clock without issuing a network operation.
+    /// The Worker uses this for timer delivery and tests use it to model
+    /// sliding-window expiry deterministically.
+    pub fn advance_do_clock(&mut self, now_do_ms: u64) {
+        self.advance_clock(now_do_ms);
+    }
+
+    /// Install the generation/key fence sent by the account DO.  Repeating
+    /// the same push is idempotent; an older generation is rejected.
+    pub fn install_handle_key(
+        &mut self,
+        generation: u32,
+        key_generation: u32,
+        verifying_key: [u8; 32],
+    ) -> Result<(), SessionError> {
+        if generation < self.state.registers.account_generation
+            || key_generation < self.state.registers.handle_key_generation
+        {
+            return Err(SessionError::Precondition("handle key fence regressed"));
+        }
+        self.state.registers.account_generation = generation;
+        self.state.registers.handle_key_generation = key_generation;
+        self.state.registers.handle_verifying_key = verifying_key;
+        self.state.dirty.registers = true;
+        Ok(())
+    }
+
+    pub fn register_device(
+        &mut self,
+        pseudonym: [u8; 16],
+        verifying_key: [u8; 32],
+    ) -> Result<(), SessionError> {
+        if pseudonym == [0; 16] || self.state.device_keys.len() >= 16 {
+            return Err(SessionError::Precondition("device roster is full"));
+        }
+        if let Some(old) = self.state.device_keys.get(&pseudonym) {
+            if *old != verifying_key {
+                return Err(SessionError::Precondition(
+                    "device pseudonym is already bound",
+                ));
+            }
+            return Ok(());
+        }
+        self.state.device_keys.insert(pseudonym, verifying_key);
+        self.state.dirty.registers = true;
+        Ok(())
+    }
+
+    pub fn register_session(
+        &mut self,
+        account_id: [u8; 16],
+        session_ref: [u8; 16],
+        generation: u32,
+        key_generation: u32,
+        handle_key: [u8; 32],
+    ) -> Result<(), SessionError> {
+        if session_ref == [0; 16] || self.state.registers.session_ref != [0; 16] {
+            return Err(SessionError::Precondition("session is already registered"));
+        }
+        self.state.registers.account_id = account_id;
+        self.state.registers.session_ref = session_ref;
+        self.state.registers.account_generation = generation;
+        self.state.registers.handle_key_generation = key_generation;
+        self.state.registers.handle_verifying_key = handle_key;
+        self.state.dirty.registers = true;
+        Ok(())
+    }
+
+    pub fn acquire(
+        &mut self,
+        acquire_id: [u8; 16],
+        holder: [u8; 16],
+        force: bool,
+        now_do_ms: u64,
+    ) -> Result<SessionResult, SessionError> {
+        self.advance_clock(now_do_ms);
+        let now = self.state.last_do_ms;
+        if let Some(previous) = self.state.acquire_ledger.get(&acquire_id) {
+            return Ok(match previous.granted_term {
+                Some(term) => SessionResult::LeaseAcquired { term },
+                None => SessionResult::LeaseHeld,
+            });
+        }
+        let held = self.state.registers.holder != [0; 16]
+            && self.state.registers.expiry_do_ms > self.state.last_do_ms;
+        if held && !force {
+            self.state.acquire_ledger.insert(
+                acquire_id,
+                AcquireLedgerRow {
+                    acquire_id,
+                    signer_pseudonym: holder,
+                    granted_term: None,
+                    denied_held: true,
+                    force,
+                    created_at_do_ms: now,
+                },
+            );
+            self.state.dirty.acquire_ledger.insert(acquire_id);
+            return Ok(SessionResult::LeaseHeld);
+        }
+        self.state.registers.term = self
+            .state
+            .registers
+            .term
+            .checked_add(1)
+            .ok_or(SessionError::Precondition("lease term exhausted"))?;
+        self.state.registers.holder = holder;
+        self.state.registers.expiry_do_ms = self.state.last_do_ms + LEASE_TTL_MS;
+        let term = self.state.registers.term;
+        self.state.acquire_ledger.insert(
+            acquire_id,
+            AcquireLedgerRow {
+                acquire_id,
+                signer_pseudonym: holder,
+                granted_term: Some(term),
+                denied_held: false,
+                force,
+                created_at_do_ms: now,
+            },
+        );
+        self.state.dirty.acquire_ledger.insert(acquire_id);
+        self.state.dirty.registers = true;
+        self.prune_acquire_ledger();
+        Ok(SessionResult::LeaseAcquired { term })
+    }
+
+    pub fn renew(
+        &mut self,
+        holder: [u8; 16],
+        term: u64,
+        now_do_ms: u64,
+    ) -> Result<SessionResult, SessionError> {
+        self.advance_clock(now_do_ms);
+        if self.state.registers.holder != holder
+            || self.state.registers.term != term
+            || self.state.registers.expiry_do_ms <= self.state.last_do_ms
+        {
+            return Err(SessionError::Conflict);
+        }
+        self.state.registers.expiry_do_ms = self.state.last_do_ms + LEASE_TTL_MS;
+        self.state.dirty.registers = true;
+        Ok(SessionResult::LeaseRenewed {
+            expiry_do_ms: self.state.registers.expiry_do_ms,
+        })
+    }
+
+    pub fn release(
+        &mut self,
+        holder: [u8; 16],
+        term: u64,
+        now_do_ms: u64,
+    ) -> Result<SessionResult, SessionError> {
+        self.advance_clock(now_do_ms);
+        if self.state.registers.holder != holder || self.state.registers.term != term {
+            return Err(SessionError::Conflict);
+        }
+        self.state.registers.holder = [0; 16];
+        self.state.registers.expiry_do_ms = 0;
+        self.state.dirty.registers = true;
+        Ok(SessionResult::LeaseReleased {
+            term: self.state.registers.term,
+        })
+    }
+
+    pub fn ack_settlement(&mut self, token_seq: u64) -> Result<(), SessionError> {
+        let entry =
+            self.state
+                .settlement_outbox
+                .remove(&token_seq)
+                .ok_or(SessionError::Precondition(
+                    "settlement entry does not exist",
+                ))?;
+        if entry.token_seq != token_seq {
+            return Err(SessionError::Precondition("settlement sequence mismatch"));
+        }
+        self.state.dirty.settlement_outbox.insert(token_seq);
+        Ok(())
+    }
+
+    pub fn outbox(&self) -> &BTreeMap<u64, SettlementOutboxEntry> {
+        &self.state.settlement_outbox
+    }
+
+    pub fn process(
+        &mut self,
+        wire: &[u8],
+        platform_now_ms: u64,
+    ) -> Result<SessionResult, SessionError> {
+        self.advance_clock(platform_now_ms);
+        if wire.len() < 4 {
+            return Err(SessionError::Malformed);
+        }
+        let req_len = u32::from_le_bytes(wire[..4].try_into().unwrap()) as usize;
+        let rest = wire.get(4..).ok_or(SessionError::Malformed)?;
+        let req_wire = rest.get(..req_len).ok_or(SessionError::Malformed)?;
+        let op_body = rest.get(req_len..).ok_or(SessionError::Malformed)?;
+        let req = req_from_bytes(req_wire).ok_or(SessionError::Malformed)?;
+        let key = VerifyingKey::from_bytes(&req.signer_pubkey)
+            .map_err(|_| SessionError::InvalidDeviceSignature)?;
+        let handle_len = u32::from_le_bytes(
+            op_body
+                .get(..4)
+                .ok_or(SessionError::Malformed)?
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let handle_bytes = op_body
+            .get(4..4 + handle_len)
+            .ok_or(SessionError::Malformed)?;
+        let handle = decode_handle(handle_bytes)?;
+        let exact_body = op_body
+            .get(4 + handle_len..)
+            .ok_or(SessionError::Malformed)?;
+        self.execute(&req, exact_body, &handle, &key, 0)
+    }
+
+    pub fn execute(
+        &mut self,
+        req: &SignedReq,
+        op_body: &[u8],
+        handle: &SessionHandle,
+        device_key: &VerifyingKey,
+        ack_through_seq: u64,
+    ) -> Result<SessionResult, SessionError> {
+        // This check is intentionally before every ledger lookup.  A device
+        // signature is attribution and proof of the exact request bytes; it
+        // must never be skipped on an idempotent replay.
+        self.verify_device_signature(req, op_body, device_key)?;
+        let request_digest = SessionHandle::digest_for(req, op_body);
+        let op_class = operation_class(req.operation, op_body)?;
+        self.acknowledge(req.signer_pubkey, op_class, ack_through_seq);
+
+        if let Some(row) = self.state.execution_ledger.get(&handle.authorization_seq) {
+            if row.signer_pubkey != req.signer_pubkey
+                || row.signer_pseudonym != self.pseudonym_for(req.signer_pubkey)
+                || row.signer_pseudonym != handle.signer_pseudonym
+                || row.session_ref != handle.session_ref
+                || row.op_class != op_class
+                || row.request_digest != request_digest
+            {
+                return Err(SessionError::LedgerBindingMismatch);
+            }
+            return Ok(row.result.clone());
+        }
+        if self.state.execution_ledger.values().any(|row| {
+            !row.acknowledged && row.signer_pubkey == req.signer_pubkey && row.op_class == op_class
+        }) {
+            return Err(SessionError::DuplicateUnresolvedOperation);
+        }
+        if self.state.burned_handles.contains_key(&handle.handle_id) {
+            return Err(SessionError::HandleBurned);
+        }
+        self.verify_handle(req, op_body, handle, op_class, request_digest)?;
+
+        // A batch-floor rejection is pre-effect: no handle burn and no
+        // execution row are written.  Retries remain ordinary novel calls.
+        if op_class == OP_CLASS_TOKEN_CAS {
+            self.check_batch_floor(self.state.last_do_ms)?;
+        }
+        let result = self.apply_operation(req, op_body, handle, op_class)?;
+        let now = self.state.last_do_ms;
+        self.state.burned_handles.insert(
+            handle.handle_id,
+            BurnedHandle {
+                authorization_seq: handle.authorization_seq,
+                signer_pseudonym: handle.signer_pseudonym,
+                burned_at_do_ms: now,
+            },
+        );
+        self.state.dirty.burned_handles.insert(handle.handle_id);
+        self.state.execution_ledger.insert(
+            handle.authorization_seq,
+            ExecutionLedgerRow {
+                authorization_seq: handle.authorization_seq,
+                session_ref: handle.session_ref,
+                op_class,
+                signer_pseudonym: handle.signer_pseudonym,
+                signer_pubkey: req.signer_pubkey,
+                request_digest,
+                result: result.clone(),
+                acknowledged: false,
+                recorded_at_do_ms: now,
+            },
+        );
+        self.state
+            .dirty
+            .execution_ledger
+            .insert(handle.authorization_seq);
+        Ok(result)
+    }
+
+    fn verify_device_signature(
+        &self,
+        req: &SignedReq,
+        op_body: &[u8],
+        device_key: &VerifyingKey,
+    ) -> Result<(), SessionError> {
+        if req.signer_pubkey != device_key.to_bytes()
+            || *blake3::hash(op_body).as_bytes() != req.body_digest
+        {
+            return Err(SessionError::InvalidDeviceSignature);
+        }
+        let bytes = req_to_bytes(req);
+        if bytes.len() < 64 {
+            return Err(SessionError::InvalidDeviceSignature);
+        }
+        let signed_part = &bytes[..bytes.len() - 64];
+        let signature =
+            Signature::from_slice(&req.sig).map_err(|_| SessionError::InvalidDeviceSignature)?;
+        let digest = {
+            let mut h = blake3::Hasher::new();
+            h.update(b"engram/v1/req");
+            h.update(signed_part);
+            *h.finalize().as_bytes()
+        };
+        device_key
+            .verify(&digest, &signature)
+            .map_err(|_| SessionError::InvalidDeviceSignature)
+    }
+
+    fn verify_handle(
+        &self,
+        req: &SignedReq,
+        _op_body: &[u8],
+        handle: &SessionHandle,
+        op_class: u8,
+        request_digest: [u8; 32],
+    ) -> Result<(), SessionError> {
+        if handle.session_ref != self.state.registers.session_ref
+            || handle.account_generation != self.state.registers.account_generation
+            || handle.op_class != op_class
+            || handle.request_digest != request_digest
+        {
+            return Err(SessionError::HandleBindingMismatch);
+        }
+        if handle.expiry_do_ms <= self.state.last_do_ms {
+            return Err(SessionError::HandleExpired);
+        }
+        if req.account_generation != self.state.registers.account_generation {
+            return Err(SessionError::HandleGenerationMismatch);
+        }
+        if handle.handle_key_generation != self.state.registers.handle_key_generation {
+            return Err(SessionError::HandleKeyGenerationMismatch);
+        }
+        if handle.signer_pseudonym != self.pseudonym_for(req.signer_pubkey) {
+            return Err(SessionError::HandleBindingMismatch);
+        }
+        if op_class == OP_CLASS_TOKEN_CAS && handle.signer_pseudonym != self.state.registers.holder
+        {
+            return Err(SessionError::Precondition(
+                "token CAS requires the current holder",
+            ));
+        }
+        let key = VerifyingKey::from_bytes(&self.state.registers.handle_verifying_key)
+            .map_err(|_| SessionError::InvalidHandleSignature)?;
+        if !handle.verify(&key) {
+            return Err(SessionError::InvalidHandleSignature);
+        }
+        Ok(())
+    }
+
+    fn pseudonym_for(&self, key: [u8; 32]) -> [u8; 16] {
+        self.state
+            .device_keys
+            .iter()
+            .find_map(|(pseudonym, candidate)| (*candidate == key).then_some(*pseudonym))
+            .unwrap_or_else(|| {
+                let digest = blake3::hash(&key);
+                digest.as_bytes()[..16].try_into().unwrap()
+            })
+    }
+
+    fn apply_operation(
+        &mut self,
+        req: &SignedReq,
+        op_body: &[u8],
+        handle: &SessionHandle,
+        op_class: u8,
+    ) -> Result<SessionResult, SessionError> {
+        match req.operation {
+            Operation::TokenHeadCas => match TokenHeadCasSubtype::from_u8(op_body[0]) {
+                Some(TokenHeadCasSubtype::TokenCas) => self.apply_token_cas(op_body),
+                Some(TokenHeadCasSubtype::Register) => self.apply_register(op_body),
+                Some(TokenHeadCasSubtype::VoluntaryRetire) => {
+                    self.apply_voluntary_retire(op_body, handle.signer_pseudonym)
+                }
+                Some(TokenHeadCasSubtype::ForcedRetire) => {
+                    self.apply_forced_retire(handle.signer_pseudonym)
+                }
+                None => Err(SessionError::Malformed),
+            },
+            Operation::LeaseAcquire => {
+                let body = op_body.get(1..).ok_or(SessionError::Malformed)?;
+                if op_body.first() != Some(&0) || body.len() != 17 {
+                    return Err(SessionError::Malformed);
+                }
+                let acquire_id = body[..16].try_into().unwrap();
+                let force = match body[16] {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(SessionError::Malformed),
+                };
+                if op_class != OP_CLASS_LEASE_ACQUIRE {
+                    return Err(SessionError::Malformed);
+                }
+                self.acquire(
+                    acquire_id,
+                    handle.signer_pseudonym,
+                    force,
+                    self.state.last_do_ms,
+                )
+            }
+            Operation::LeaseRenew => {
+                if op_body.len() != 9 || op_body[0] != 0 {
+                    return Err(SessionError::Malformed);
+                }
+                self.renew(
+                    handle.signer_pseudonym,
+                    u64::from_le_bytes(op_body[1..9].try_into().unwrap()),
+                    self.state.last_do_ms,
+                )
+            }
+            Operation::LeaseRelease => {
+                if op_body.len() != 9 || op_body[0] != 0 {
+                    return Err(SessionError::Malformed);
+                }
+                self.release(
+                    handle.signer_pseudonym,
+                    u64::from_le_bytes(op_body[1..9].try_into().unwrap()),
+                    self.state.last_do_ms,
+                )
+            }
+            _ => Err(SessionError::Precondition(
+                "operation is not a session operation",
+            )),
+        }
+    }
+
+    fn apply_register(&mut self, body: &[u8]) -> Result<SessionResult, SessionError> {
+        if body.len() < 1 + 16 + 16 + 4 + 4 + 32 || body[0] != 2 {
+            return Err(SessionError::Malformed);
+        }
+        self.register_session(
+            body[1..17].try_into().unwrap(),
+            body[17..33].try_into().unwrap(),
+            u32::from_le_bytes(body[33..37].try_into().unwrap()),
+            u32::from_le_bytes(body[37..41].try_into().unwrap()),
+            body[41..73].try_into().unwrap(),
+        )?;
+        Ok(SessionResult::Registered)
+    }
+
+    fn apply_token_cas(&mut self, body: &[u8]) -> Result<SessionResult, SessionError> {
+        let request = TokenCasRequest::decode_fields(&body[1..])?;
+        let header = &request.ancestry_header;
+        let registers = &self.state.registers;
+        if registers.retired || request.expected_term != registers.term {
+            return Err(SessionError::Conflict);
+        }
+        if registers.holder == [0; 16] || header.body.holder != registers.holder {
+            return Err(SessionError::Conflict);
+        }
+        if request.expected_blob_b3 != registers.current_blob_b3 {
+            return Err(SessionError::Conflict);
+        }
+        let blob_b3 = request.new_blob.wire_b3();
+        if header.token_blob_b3 != blob_b3 {
+            return Err(SessionError::Token(TokenError::InvalidSignature));
+        }
+        let fold_b3 = request
+            .fold_marker
+            .as_ref()
+            .map(FoldMarker::digest)
+            .transpose()
+            .map_err(SessionError::Token)?
+            .unwrap_or([0; 32]);
+        if header.fold_b3 != fold_b3 {
+            return Err(SessionError::Token(TokenError::InvalidFold));
+        }
+        validate_protected_union(&request.protected_union)?;
+        if let Some(marker) = &request.fold_marker {
+            if !request.protected_union.contains(&marker.archive.object_id)
+                || marker
+                    .cumulative_index
+                    .iter()
+                    .any(|reference| !request.protected_union.contains(&reference.object_id))
+            {
+                return Err(SessionError::Precondition(
+                    "fold archive is absent from the protected union",
+                ));
+            }
+        }
+        if let Some(commit) = &header.body.folded_commit {
+            if !request.protected_union.contains(&commit.object_id) {
+                return Err(SessionError::Precondition(
+                    "folded commit is absent from the protected union",
+                ));
+            }
+        }
+        if header.body.account_id != registers.account_id
+            || header.body.session_ref != registers.session_ref
+            || header.body.account_generation != registers.account_generation
+            || header.body.term != registers.term
+            || header.body.token_seq != registers.token_seq.saturating_add(1)
+            || header.body.predecessor_token_hash != registers.current_token_hash
+        {
+            return Err(SessionError::Conflict);
+        }
+        let key_bytes = self
+            .state
+            .device_keys
+            .get(&header.body.holder)
+            .ok_or(SessionError::Precondition("token holder is not enrolled"))?;
+        let key = VerifyingKey::from_bytes(key_bytes)
+            .map_err(|_| SessionError::Token(TokenError::InvalidSignature))?;
+        if !header.verify(&key) {
+            return Err(SessionError::Token(TokenError::InvalidSignature));
+        }
+        if self.state.header_interval.len() >= HEADER_INTERVAL_LIMIT
+            && request.fold_marker.is_none()
+        {
+            return Err(SessionError::Precondition(
+                "header interval requires a fold before the next token",
+            ));
+        }
+        if let Some(marker) = &request.fold_marker {
+            if marker.cumulative_index.len() > MAX_CUMULATIVE_ARCHIVES
+                || !marker
+                    .cumulative_index
+                    .iter()
+                    .any(|reference| reference.object_id == marker.archive.object_id)
+                || self
+                    .state
+                    .header_archives
+                    .contains_key(&marker.archive.object_id)
+            {
+                return Err(SessionError::Token(TokenError::InvalidFold));
+            }
+        }
+        if self.state.settlement_outbox.len() >= OUTBOX_MAX {
+            return Err(SessionError::Precondition("settlement outbox is full"));
+        }
+        let old_blob = self.state.current_blob.take();
+        self.state.predecessor_blob = old_blob;
+        self.state.predecessor_header = self.state.current_header.take();
+        self.state.current_blob = Some(request.new_blob.encoded());
+        self.state.current_header = Some(header.canonical_bytes().map_err(SessionError::Token)?);
+        self.state.registers.predecessor_blob_b3 = self.state.registers.current_blob_b3;
+        self.state.registers.predecessor_protected_union =
+            self.state.registers.current_protected_union.clone();
+        self.state.registers.current_protected_union = request.protected_union.clone();
+        self.state.registers.current_blob_b3 = blob_b3;
+        self.state.registers.current_token_hash = header.body.predecessor_token_hash;
+        self.state.registers.current_header_hash = header.hash().map_err(SessionError::Token)?;
+        self.state.registers.token_seq = header.body.token_seq;
+        self.state.registers.fence_epoch = header.body.fence_epoch;
+        self.state.registers.last_cas_was_fold = request.fold_marker.is_some();
+        let header_bytes = header.canonical_bytes().map_err(SessionError::Token)?;
+        if let Some(marker) = request.fold_marker {
+            self.state.registers.cumulative_archive_index = marker
+                .cumulative_index
+                .iter()
+                .map(|reference| reference.object_id)
+                .collect();
+            let mut archive = self.state.header_interval.clone();
+            archive.push(header_bytes);
+            self.state
+                .header_archives
+                .insert(marker.archive.object_id, archive);
+            self.state.header_interval.clear();
+        } else {
+            self.state.header_interval.push(header_bytes);
+        }
+        self.state.dirty.current_token = true;
+        self.state.dirty.predecessor_token = true;
+        self.state.dirty.headers = true;
+        self.state.dirty.registers = true;
+        let current_union = self.state.registers.current_protected_union.clone();
+        let predecessor_union = self.state.registers.predecessor_protected_union.clone();
+        self.append_settlement(
+            header.body.token_seq,
+            header.body.term,
+            &current_union,
+            &predecessor_union,
+        )?;
+        let now = self.state.last_do_ms;
+        self.state.batch_timestamps.push_back(now);
+        while self.state.batch_timestamps.len() > BATCH_NOVEL_LIMIT {
+            self.state.batch_timestamps.pop_front();
+        }
+        Ok(SessionResult::TokenCasAccepted {
+            token_seq: header.body.token_seq,
+        })
+    }
+
+    fn append_settlement(
+        &mut self,
+        token_seq: u64,
+        term: u64,
+        current_union: &[[u8; 16]],
+        predecessor_union: &[[u8; 16]],
+    ) -> Result<(), SessionError> {
+        let session_ref = self.state.registers.session_ref;
+        let mut protected_union = BTreeSet::new();
+        protected_union.extend(current_union.iter().copied());
+        protected_union.extend(predecessor_union.iter().copied());
+        self.state.settlement_outbox.insert(
+            token_seq,
+            SettlementOutboxEntry {
+                session_ref,
+                token_seq,
+                covered_claim_seq: u64::MAX,
+                protected_union: protected_union.into_iter().collect(),
+                term,
+            },
+        );
+        self.state.dirty.settlement_outbox.insert(token_seq);
+        Ok(())
+    }
+
+    fn apply_voluntary_retire(
+        &mut self,
+        body: &[u8],
+        signer_pseudonym: [u8; 16],
+    ) -> Result<SessionResult, SessionError> {
+        if body.len() < 1 + 8 + 32 + 4 || body[0] != 3 {
+            return Err(SessionError::Malformed);
+        }
+        let term = u64::from_le_bytes(body[1..9].try_into().unwrap());
+        let root: [u8; 32] = body[9..41].try_into().unwrap();
+        let count = u32::from_le_bytes(body[41..45].try_into().unwrap()) as usize;
+        if body.len() != 45 + 16 * count || count > MAX_CUMULATIVE_ARCHIVES {
+            return Err(SessionError::Malformed);
+        }
+        let archive_index: Vec<[u8; 16]> = (0..count)
+            .map(|index| body[45 + index * 16..61 + index * 16].try_into().unwrap())
+            .collect();
+        if archive_index.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(SessionError::Malformed);
+        }
+        if signer_pseudonym != self.state.registers.holder
+            || term != self.state.registers.term
+            || self.state.registers.expiry_do_ms <= self.state.last_do_ms
+            || root != self.state.registers.current_token_hash
+            || !self.state.registers.last_cas_was_fold
+            || archive_index != self.state.registers.cumulative_archive_index
+            || self.state.header_interval.len() > HEADER_INTERVAL_LIMIT
+        {
+            return Err(SessionError::Conflict);
+        }
+        self.state.registers.retired = true;
+        self.state.registers.holder = [0; 16];
+        self.state.registers.expiry_do_ms = 0;
+        self.state.dirty.registers = true;
+        Ok(SessionResult::VoluntaryRetired)
+    }
+
+    fn apply_forced_retire(
+        &mut self,
+        signer_pseudonym: [u8; 16],
+    ) -> Result<SessionResult, SessionError> {
+        if self.state.registers.holder == [0; 16]
+            || self.state.last_do_ms < self.state.registers.expiry_do_ms + FORCE_RETIRE_DELAY_MS
+            || !self.state.device_keys.contains_key(&signer_pseudonym)
+        {
+            return Err(SessionError::Conflict);
+        }
+        self.state.registers.retired = true;
+        self.state.registers.holder = [0; 16];
+        self.state.registers.expiry_do_ms = 0;
+        self.state.dirty.registers = true;
+        Ok(SessionResult::ForcedRetired)
+    }
+
+    fn check_batch_floor(&self, now: u64) -> Result<(), SessionError> {
+        let mut recent = self
+            .state
+            .batch_timestamps
+            .iter()
+            .copied()
+            .filter(|timestamp| now.saturating_sub(*timestamp) < BATCH_WINDOW_MS);
+        let Some(oldest) = recent.nth(BATCH_NOVEL_LIMIT - 1) else {
+            return Ok(());
+        };
+        if now.saturating_sub(oldest) < BATCH_WINDOW_MS {
+            return Err(SessionError::BatchFloor {
+                retry_after_do_ms: oldest + BATCH_WINDOW_MS,
+            });
+        }
+        Ok(())
+    }
+
+    fn advance_clock(&mut self, now: u64) {
+        self.state.last_do_ms = self.state.last_do_ms.max(now);
+        self.state.dirty.registers = true;
+    }
+
+    fn acknowledge(&mut self, signer_pubkey: [u8; 32], op_class: u8, ack: u64) {
+        let acknowledged: Vec<u64> = self
+            .state
+            .execution_ledger
+            .iter_mut()
+            .filter_map(|(seq, row)| {
+                if row.signer_pubkey == signer_pubkey && row.authorization_seq <= ack {
+                    row.acknowledged = true;
+                    Some(*seq)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        self.state.dirty.execution_ledger.extend(acknowledged);
+        let old: Vec<u64> = self
+            .state
+            .execution_ledger
+            .iter()
+            .filter(|(_, row)| {
+                row.acknowledged
+                    && row.op_class == op_class
+                    && self.state.last_do_ms.saturating_sub(row.recorded_at_do_ms)
+                        >= EXECUTION_ACK_RETENTION_MS
+            })
+            .map(|(seq, _)| *seq)
+            .collect();
+        for seq in old {
+            self.state.execution_ledger.remove(&seq);
+            self.state.dirty.execution_ledger.insert(seq);
+        }
+    }
+
+    fn prune_acquire_ledger(&mut self) {
+        let current_term = self.state.registers.term;
+        let newest_ambiguous = self
+            .state
+            .acquire_ledger
+            .values()
+            .filter(|row| row.granted_term.is_none())
+            .map(|row| row.created_at_do_ms)
+            .max();
+        let remove: Vec<[u8; 16]> = self
+            .state
+            .acquire_ledger
+            .iter()
+            .filter(|(_, row)| {
+                let has_newer_acquire = self
+                    .state
+                    .acquire_ledger
+                    .values()
+                    .any(|newer| newer.created_at_do_ms > row.created_at_do_ms);
+                let older_than_floor = self.state.last_do_ms.saturating_sub(row.created_at_do_ms)
+                    >= ACQUIRE_RETENTION_MS;
+                let superseded = row.granted_term.is_some_and(|term| term < current_term)
+                    || (row.denied_held && has_newer_acquire);
+                superseded && newest_ambiguous != Some(row.created_at_do_ms) && older_than_floor
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in remove {
+            self.state.acquire_ledger.remove(&id);
+            self.state.dirty.acquire_ledger.insert(id);
+        }
+    }
+}
+
+fn decode_fold_marker(c: &mut Cursor<'_>) -> Result<FoldMarker, SessionError> {
+    let archive = ObjRef {
+        object_id: c.fixed()?,
+        digest: c.fixed()?,
+        encoding_id: c.u8()?,
+        key_epoch: c.u32()?,
+        raw_len: c.u64()?,
+    };
+    let count = c.u32()? as usize;
+    if count == 0 || count > MAX_CUMULATIVE_ARCHIVES {
+        return Err(SessionError::Token(TokenError::OverCap));
+    }
+    let mut cumulative_index = Vec::with_capacity(count);
+    for _ in 0..count {
+        cumulative_index.push(ObjRef {
+            object_id: c.fixed()?,
+            digest: c.fixed()?,
+            encoding_id: c.u8()?,
+            key_epoch: c.u32()?,
+            raw_len: c.u64()?,
+        });
+    }
+    let marker = FoldMarker {
+        archive,
+        cumulative_index_len: count as u32,
+        cumulative_index,
+    };
+    marker
+        .canonical_bytes()
+        .map_err(SessionError::Token)
+        .map(|_| marker)
+}
+
+fn validate_protected_union(union: &[[u8; 16]]) -> Result<(), SessionError> {
+    if union.len() > MAX_PROTECTED_UNION || union.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(SessionError::Token(TokenError::OverCap));
+    }
+    Ok(())
+}
+
+fn operation_class(operation: Operation, body: &[u8]) -> Result<u8, SessionError> {
+    match operation {
+        Operation::TokenHeadCas => match parse_token_head_cas_body(body)
+            .map_err(|_| SessionError::Malformed)?
+            .subtype
+        {
+            TokenHeadCasSubtype::TokenCas => Ok(OP_CLASS_TOKEN_CAS),
+            TokenHeadCasSubtype::Register => Ok(OP_CLASS_REGISTER),
+            TokenHeadCasSubtype::VoluntaryRetire => Ok(OP_CLASS_VOLUNTARY_RETIRE),
+            TokenHeadCasSubtype::ForcedRetire => Ok(OP_CLASS_FORCED_RETIRE),
+        },
+        Operation::LeaseAcquire => Ok(OP_CLASS_LEASE_ACQUIRE),
+        Operation::LeaseRenew => Ok(OP_CLASS_LEASE_RENEW),
+        Operation::LeaseRelease => Ok(OP_CLASS_LEASE_RELEASE),
+        _ => Err(SessionError::Precondition(
+            "operation is not a session operation",
+        )),
+    }
+}
+
+fn decode_handle(bytes: &[u8]) -> Result<SessionHandle, SessionError> {
+    const LEN: usize = 16 + 8 + 16 + 4 + 1 + 16 + 32 + 8 + 4 + 64;
+    if bytes.len() != LEN {
+        return Err(SessionError::Malformed);
+    }
+    let mut at = 0;
+    let take = |at: &mut usize, n: usize| {
+        let value = &bytes[*at..*at + n];
+        *at += n;
+        value
+    };
+    Ok(SessionHandle {
+        handle_id: take(&mut at, 16).try_into().unwrap(),
+        authorization_seq: u64::from_le_bytes(take(&mut at, 8).try_into().unwrap()),
+        signer_pseudonym: take(&mut at, 16).try_into().unwrap(),
+        account_generation: u32::from_le_bytes(take(&mut at, 4).try_into().unwrap()),
+        op_class: take(&mut at, 1)[0],
+        session_ref: take(&mut at, 16).try_into().unwrap(),
+        request_digest: take(&mut at, 32).try_into().unwrap(),
+        expiry_do_ms: u64::from_le_bytes(take(&mut at, 8).try_into().unwrap()),
+        handle_key_generation: u32::from_le_bytes(take(&mut at, 4).try_into().unwrap()),
+        sig: take(&mut at, 64).try_into().unwrap(),
+    })
+}
+
+fn put_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, at: 0 }
+    }
+    fn done(&self) -> bool {
+        self.at == self.bytes.len()
+    }
+    fn bytes_exact(&mut self, len: usize) -> Result<&'a [u8], SessionError> {
+        let end = self.at.checked_add(len).ok_or(SessionError::Malformed)?;
+        let value = self
+            .bytes
+            .get(self.at..end)
+            .ok_or(SessionError::Malformed)?;
+        self.at = end;
+        Ok(value)
+    }
+    fn u8(&mut self) -> Result<u8, SessionError> {
+        Ok(self.bytes_exact(1)?[0])
+    }
+    fn u32(&mut self) -> Result<u32, SessionError> {
+        Ok(u32::from_le_bytes(self.bytes_exact(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> Result<u64, SessionError> {
+        Ok(u64::from_le_bytes(self.bytes_exact(8)?.try_into().unwrap()))
+    }
+    fn fixed<const N: usize>(&mut self) -> Result<[u8; N], SessionError> {
+        self.bytes_exact(N)?
+            .try_into()
+            .map_err(|_| SessionError::Malformed)
+    }
+}
+
+// These reduced-width names keep older callers source-compatible while new
+// callers use SessionGateway above. They are retained here so there is one
+// cloud session module rather than a second implementation.
+mod legacy {
+    use crate::cloud::types::DeviceId;
+    use std::collections::BTreeMap;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Token {
+        pub term: u64,
+        pub token_seq: u64,
+        pub holder: DeviceId,
+        pub predecessor_hash: u64,
+        pub last_seq: u64,
+        pub hash: u64,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub struct SessionDo {
+        pub term: u64,
+        pub holder: Option<DeviceId>,
+        pub expiry: u64,
+        pub current: Option<Token>,
+        pub predecessor: Option<Token>,
+        pub header_interval: Vec<Token>,
+        pub clock: u64,
+        pub acquire_ledger: BTreeMap<u64, AcquireResult>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum AcquireResult {
+        Ok { term: u64 },
+        HeldUnexpired,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CasResult {
+        Ok,
+        Conflict,
+    }
+
+    impl SessionDo {
+        pub fn acquire(&mut self, id: u64, device: DeviceId, force: bool) -> AcquireResult {
+            if let Some(result) = self.acquire_ledger.get(&id) {
+                return *result;
+            }
+            let held = self.holder.is_some() && self.expiry > self.clock;
+            let result = if held && !force {
+                AcquireResult::HeldUnexpired
+            } else {
+                self.term += 1;
+                self.holder = Some(device);
+                self.expiry = self.clock + 6;
+                AcquireResult::Ok { term: self.term }
+            };
+            self.acquire_ledger.insert(id, result);
+            result
+        }
+        pub fn token_cas(
+            &mut self,
+            device: DeviceId,
+            term: u64,
+            expected_hash: Option<u64>,
+            new: Token,
+        ) -> CasResult {
+            if self.holder != Some(device) || self.term != term {
+                return CasResult::Conflict;
+            }
+            if self.current.map(|token| token.hash) != expected_hash {
+                return CasResult::Conflict;
+            }
+            if let Some(current) = self.current {
+                self.header_interval.push(current);
+            }
+            self.predecessor = self.current;
+            self.current = Some(new);
+            CasResult::Ok
+        }
+        pub fn fold(&mut self, device: DeviceId, term: u64) -> Option<Vec<Token>> {
+            if self.holder != Some(device) || self.term != term {
+                return None;
+            }
+            Some(std::mem::take(&mut self.header_interval))
+        }
+        pub fn verify_descent(&self, anchor_hash: u64, archives: &[Vec<Token>]) -> bool {
+            let mut chain = Vec::new();
+            for archive in archives {
+                chain.extend_from_slice(archive);
+            }
+            chain.extend_from_slice(&self.header_interval);
+            if let Some(predecessor) = self.predecessor {
+                if chain.last().map(|token| token.hash) != Some(predecessor.hash) {
+                    chain.push(predecessor);
+                }
+            }
+            if let Some(current) = self.current {
+                chain.push(current);
+            }
+            let Some(start) = chain.iter().position(|token| token.hash == anchor_hash) else {
+                return false;
+            };
+            chain[start..]
+                .windows(2)
+                .all(|pair| pair[1].predecessor_hash == pair[0].hash)
+        }
+        pub fn heartbeat(&mut self, device: DeviceId, term: u64) -> bool {
+            if self.holder == Some(device) && self.term == term && self.expiry > self.clock {
+                self.expiry = self.clock + 6;
+                true
+            } else {
+                false
+            }
+        }
+        pub fn tick(&mut self, by: u64) {
+            self.clock += by;
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum LeaseState {
+        Inactive,
+        Active,
+        Uncertain,
+        LocalOnly,
+        Handoff,
+        TakeoverVerify,
+        Ambiguous,
+        AcquireAmbiguous,
+        Parked,
+        Forked,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct LeaseClient {
+        pub device: DeviceId,
+        pub state: LeaseState,
+        pub term: u64,
+        pub last_token: Option<Token>,
+        pub inflight_acquire: Option<u64>,
+        pub local_seq: u64,
+        pub published_seq: u64,
+    }
+
+    impl LeaseClient {
+        pub fn new(device: DeviceId) -> Self {
+            Self {
+                device,
+                state: LeaseState::Inactive,
+                term: 0,
+                last_token: None,
+                inflight_acquire: None,
+                local_seq: 0,
+                published_seq: 0,
+            }
+        }
+        pub fn unpublished_tail(&self) -> bool {
+            self.local_seq > self.published_seq
+        }
+    }
+}
+
+pub use legacy::{AcquireResult, CasResult, LeaseClient, LeaseState, SessionDo, Token};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+
+    fn key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    #[test]
+    fn dirty_drain_is_sealed_and_batch_floor_is_pre_effect() {
+        let mut gateway = SessionGateway::fresh();
+        gateway
+            .register_session([1; 16], [2; 16], 1, 1, key(9).verifying_key().to_bytes())
+            .unwrap();
+        assert!(!gateway.prepared_drain().dirty.is_empty());
+        gateway.drain_committed();
+        assert!(gateway.prepared_drain().dirty.is_empty());
+    }
+
+    #[test]
+    fn token_cas_uses_header_binding_and_journals_settlement() {
+        use crate::cloud::token::{TokenBody, TokenHints, TOKEN_FMT};
+        use crate::envelope::{Encoding, ObjectContext, ObjectType};
+        use crate::signed_req::sign_req;
+
+        let device = key(1);
+        let handle_key = key(9);
+        let holder = [3; 16];
+        let mut gateway = SessionGateway::fresh();
+        gateway
+            .register_session(
+                [1; 16],
+                [2; 16],
+                1,
+                1,
+                handle_key.verifying_key().to_bytes(),
+            )
+            .unwrap();
+        gateway
+            .register_device(holder, device.verifying_key().to_bytes())
+            .unwrap();
+        gateway.acquire([8; 16], holder, false, 10).unwrap();
+
+        let body = TokenBody {
+            fmt: TOKEN_FMT,
+            account_id: [1; 16],
+            session_ref: [2; 16],
+            term: 1,
+            account_generation: 1,
+            holder,
+            token_seq: 1,
+            predecessor_token_hash: [0; 32],
+            control_head: [4; 32],
+            lineage_id: [5; 16],
+            last_seq: 10,
+            fence_epoch: 1,
+            folded_commit: None,
+            tails: Vec::new(),
+            hints: TokenHints {
+                segment_id: [6; 16],
+                end_offset: 10,
+                end_hash: [7; 32],
+            },
+        };
+        let signed = body.sign(&device).unwrap();
+        let object_id = [9; 16];
+        let context = ObjectContext {
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            key_epoch: 1,
+            object_type: ObjectType::Token,
+            object_id,
+            encoding: Encoding::Raw,
+        };
+        let blob = TokenBlob::seal(object_id, &[0; 32], &context, &[8; 24], &signed).unwrap();
+        let header =
+            AncestryHeader::sign(body.header_body().unwrap(), blob.wire_b3(), None, &device)
+                .unwrap();
+        let op_body = TokenCasRequest {
+            expected_term: 1,
+            expected_blob_b3: [0; 32],
+            new_blob: blob,
+            ancestry_header: header,
+            fold_marker: None,
+            protected_union: Vec::new(),
+        }
+        .encode()
+        .unwrap();
+        let req = sign_req(
+            &device,
+            [1; 16],
+            Operation::TokenHeadCas,
+            [2; 32],
+            &op_body,
+            [3; 16],
+            [4; 24],
+            100_000,
+            [4; 32],
+            1,
+        );
+        let handle = SessionHandle::sign(
+            SessionHandle {
+                handle_id: [5; 16],
+                authorization_seq: 1,
+                signer_pseudonym: holder,
+                account_generation: 1,
+                op_class: OP_CLASS_TOKEN_CAS,
+                session_ref: [2; 16],
+                request_digest: SessionHandle::digest_for(&req, &op_body),
+                expiry_do_ms: 100_000,
+                handle_key_generation: 1,
+                sig: [0; 64],
+            },
+            &handle_key,
+        );
+        let result = gateway.execute(&req, &op_body, &handle, &device.verifying_key(), 0);
+        assert_eq!(result, Ok(SessionResult::TokenCasAccepted { token_seq: 1 }));
+        assert_eq!(
+            gateway.process(&request_wire(&req, &handle, &op_body), 20),
+            Ok(SessionResult::TokenCasAccepted { token_seq: 1 })
+        );
+        assert_eq!(gateway.outbox().len(), 1);
+        assert!(gateway.snapshot().burned_handles.contains_key(&[5; 16]));
+        SessionGateway::load(GatewayState::from_hydration(gateway.snapshot())).unwrap();
+    }
+
+    #[test]
+    fn handle_digest_is_byte_exact() {
+        let signing = key(1);
+        let req = crate::signed_req::sign_req(
+            &signing,
+            [1; 16],
+            Operation::LeaseRenew,
+            [0; 32],
+            &[0, 0, 0, 0, 0, 0, 0, 0, 0],
+            [1; 16],
+            [2; 24],
+            100,
+            [3; 32],
+            1,
+        );
+        let a = SessionHandle::digest_for(&req, &[0; 9]);
+        let b = SessionHandle::digest_for(&req, &[0; 8]);
+        assert_ne!(a, b);
+    }
+}

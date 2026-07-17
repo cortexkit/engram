@@ -12,7 +12,7 @@
 //!   equals our candidate; an unexpected readback stays AMBIGUOUS.
 
 use engram_core::cloud::explore::{explore, Delivery, Schedule};
-use engram_core::cloud::session::{AcquireResult, CasResult, LeaseClient, LeaseState, SessionDo, Token};
+use engram_core::cloud::session_gateway::{AcquireResult, CasResult, LeaseClient, LeaseState, SessionDo, Token};
 
 const DEV_A: u64 = 1;
 const DEV_B: u64 = 2;
