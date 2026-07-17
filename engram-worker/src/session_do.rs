@@ -203,12 +203,21 @@ impl EngramSessionDo {
                 );
             }
         };
+        // workers-rs does not expose set_alarm from inside a storage
+        // transaction. Arm before the commit, then re-check after it: a
+        // failed transaction leaves a harmless early alarm, while a crash
+        // cannot strand a newly appended settlement or retirement entry.
+        if !gateway.outbox().is_empty() || !gateway.retirement_outbox().is_empty() {
+            self.state.storage().set_alarm(1000i64).await?;
+        }
         if let Err(error) = session_sql_state::persist(&self.state, &mut gateway).await {
             self.drop_cache();
             return Err(error);
         }
-        if !gateway.outbox().is_empty() {
+        if !gateway.outbox().is_empty() || !gateway.retirement_outbox().is_empty() {
             self.state.storage().set_alarm(1000i64).await?;
+        } else {
+            self.state.storage().delete_alarm().await?;
         }
         let payload = serde_json::json!({"ok": format!("{result:?}")});
         self.ready_gateway(gateway);
@@ -395,6 +404,7 @@ fn session_error_status(error: &engram_core::cloud::session_gateway::SessionErro
     match error {
         SessionError::Malformed | SessionError::InvalidDeviceSignature => 400,
         SessionError::HandleExpired => 401,
+        SessionError::NotRegistered => 409,
         SessionError::BatchFloor { .. } => 429,
         SessionError::Conflict | SessionError::Precondition(_) => 409,
         _ => 403,

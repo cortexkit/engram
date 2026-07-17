@@ -121,8 +121,8 @@ Migration {
         ) STRICT;
     "#,
 },
-    Migration {
-        version: 4,
+Migration {
+    version: 4,
         statements: r#"
         ALTER TABLE lease_state ADD COLUMN classification_term INTEGER;
         ALTER TABLE lease_state ADD COLUMN classification_token_hash BLOB;
@@ -161,6 +161,24 @@ Migration {
         ) STRICT;
     "#,
     },
+    Migration {
+        version: 5,
+        statements: r#"
+        ALTER TABLE lease_state ADD COLUMN pub_ok TEXT NOT NULL DEFAULT 'ok'
+            CHECK (pub_ok IN ('ok','quota_blocked','entitlement_blocked','corrupt_parked'));
+        UPDATE lease_state SET pub_ok = 'quota_blocked'
+            WHERE classification_cloud_durable = 0;
+        "#,
+    },
+    Migration {
+        version: 6,
+        statements: r#"
+        CREATE TABLE writer_claim_watermarks (
+            session_ref BLOB PRIMARY KEY,
+            claim_seq INTEGER NOT NULL
+        ) STRICT;
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -187,6 +205,37 @@ pub enum LeaseState {
     AcquireAmbiguous,
     Parked,
     Forked,
+}
+
+/// Durable representation of the publication axis. It is separate from the
+/// lease state because a healthy lease may be unable to publish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeasePubOk {
+    Ok,
+    QuotaBlocked,
+    EntitlementBlocked,
+    CorruptParked,
+}
+
+impl LeasePubOk {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::QuotaBlocked => "quota_blocked",
+            Self::EntitlementBlocked => "entitlement_blocked",
+            Self::CorruptParked => "corrupt_parked",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "ok" => Self::Ok,
+            "quota_blocked" => Self::QuotaBlocked,
+            "entitlement_blocked" => Self::EntitlementBlocked,
+            "corrupt_parked" => Self::CorruptParked,
+            _ => return None,
+        })
+    }
 }
 
 impl LeaseState {
@@ -233,6 +282,7 @@ pub struct LeaseRow {
     pub classification_term: Option<u64>,
     pub classification_token_hash: Option<[u8; 32]>,
     pub classification_cloud_durable: Option<bool>,
+    pub pub_ok: LeasePubOk,
     pub last_token_hash: Option<[u8; 32]>,
     pub acquire_id: Option<[u8; 16]>,
     pub ack_through_seq: u64,
@@ -739,8 +789,8 @@ impl EngramStore {
                 "INSERT INTO lease_state
                    (session_ref, state, classification_blob, classification_term,
                     classification_token_hash, classification_cloud_durable,
-                    last_token_hash, acquire_id, ack_through_seq, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, unixepoch())
+                    last_token_hash, acquire_id, ack_through_seq, pub_ok, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, unixepoch())
                  ON CONFLICT(session_ref) DO UPDATE SET
                    state = excluded.state,
                    classification_blob = excluded.classification_blob,
@@ -750,6 +800,7 @@ impl EngramStore {
                    last_token_hash = excluded.last_token_hash,
                    acquire_id = excluded.acquire_id,
                    ack_through_seq = excluded.ack_through_seq,
+                   pub_ok = excluded.pub_ok,
                    updated_at = excluded.updated_at",
                 params![
                     row.session_ref,
@@ -760,7 +811,8 @@ impl EngramStore {
                     row.classification_cloud_durable.map(i64::from),
                     row.last_token_hash,
                     row.acquire_id,
-                    row.ack_through_seq as i64
+                    row.ack_through_seq as i64,
+                    row.pub_ok.as_str()
                 ],
             )?;
             Ok(())
@@ -964,9 +1016,21 @@ impl EngramStore {
 
     pub fn put_retired_root(&self, row: &RetiredRootRow) -> Result<(), EngramStoreError> {
         self.inner.with_conn_fenced(|conn| {
+            if let Ok((hash, seq)) = conn.query_row(
+                "SELECT terminal_token_hash, terminal_token_seq FROM retired_roots WHERE session_ref = ?1",
+                params![row.session_ref],
+                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)),
+            ) {
+                if hash != row.terminal_header_hash || seq as u64 != row.terminal_token_seq {
+                    return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                        std::io::Error::other("retired root is immutable"),
+                    )));
+                }
+                return Ok(());
+            }
             conn.execute(
                 "INSERT INTO retired_roots(session_ref,terminal_token_hash,terminal_token_seq) VALUES(?1,?2,?3)
-                 ON CONFLICT(session_ref) DO UPDATE SET terminal_token_hash=CASE WHEN excluded.terminal_token_seq >= retired_roots.terminal_token_seq THEN excluded.terminal_token_hash ELSE retired_roots.terminal_token_hash END,terminal_token_seq=MAX(retired_roots.terminal_token_seq,excluded.terminal_token_seq)",
+                 ON CONFLICT(session_ref) DO NOTHING",
                 params![row.session_ref, row.terminal_header_hash, row.terminal_token_seq as i64],
             )?;
             Ok(())
@@ -987,6 +1051,21 @@ impl EngramStore {
     pub fn put_classification(&self, session_ref: [u8; 16], term: u64, base_token_hash: [u8; 32], cloud_durable: bool) -> Result<(), EngramStoreError> {
         self.inner.with_conn_fenced(|conn| {
             conn.execute("UPDATE lease_state SET classification_term = ?2, classification_token_hash = ?3, classification_cloud_durable = ?4, updated_at = unixepoch() WHERE session_ref = ?1", params![session_ref, term as i64, base_token_hash, i64::from(cloud_durable)])?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn put_classification_axis(
+        &self,
+        session_ref: [u8; 16],
+        term: u64,
+        base_token_hash: [u8; 32],
+        pub_ok: LeasePubOk,
+        cloud_durable: bool,
+    ) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute("UPDATE lease_state SET classification_term = ?2, classification_token_hash = ?3, classification_cloud_durable = ?4, pub_ok = ?5, updated_at = unixepoch() WHERE session_ref = ?1", params![session_ref, term as i64, base_token_hash, i64::from(cloud_durable), pub_ok.as_str()])?;
             Ok(())
         })?;
         Ok(())
@@ -1026,6 +1105,40 @@ impl EngramStore {
         Ok(())
     }
 
+    pub fn put_writer_claim_seq(
+        &self,
+        session_ref: [u8; 16],
+        claim_seq: u64,
+    ) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO writer_claim_watermarks(session_ref,claim_seq) VALUES(?1,?2)
+                 ON CONFLICT(session_ref) DO UPDATE SET claim_seq=MAX(claim_seq,excluded.claim_seq)",
+                params![session_ref, claim_seq as i64],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn writer_claim_seq(
+        &self,
+        session_ref: [u8; 16],
+    ) -> Result<Option<u64>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT claim_seq FROM writer_claim_watermarks WHERE session_ref=?1",
+                        params![session_ref],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .ok()
+                    .map(|value| value as u64))
+            })
+            .map_err(Into::into)
+    }
+
     pub fn get_lease_state(
         &self,
         session_ref: [u8; 16],
@@ -1036,7 +1149,7 @@ impl EngramStore {
                     .query_row(
                         "SELECT state, classification_blob, classification_term,
                             classification_token_hash, classification_cloud_durable,
-                            last_token_hash, acquire_id, ack_through_seq
+                            last_token_hash, acquire_id, ack_through_seq, pub_ok
                      FROM lease_state WHERE session_ref = ?1",
                         params![session_ref],
                         |r| {
@@ -1044,6 +1157,7 @@ impl EngramStore {
                             let hash: Option<Vec<u8>> = r.get(5)?;
                             let acq: Option<Vec<u8>> = r.get(6)?;
                             let classification_hash: Option<Vec<u8>> = r.get(3)?;
+                            let pub_ok: String = r.get(8)?;
                             Ok(LeaseRow {
                                 session_ref,
                                 state: LeaseState::parse(&state_s)
@@ -1058,6 +1172,8 @@ impl EngramStore {
                                 classification_cloud_durable: r
                                     .get::<_, Option<i64>>(4)?
                                     .map(|v| v != 0),
+                                pub_ok: LeasePubOk::parse(&pub_ok)
+                                    .ok_or(rusqlite::Error::InvalidQuery)?,
                                 last_token_hash: hash.map(|h| {
                                     let mut a = [0u8; 32];
                                     a.copy_from_slice(&h);
@@ -1294,6 +1410,12 @@ mod tests {
                 classification_term: Some(7),
                 classification_token_hash: Some([8; 32]),
                 classification_cloud_durable: Some(true),
+                pub_ok: match i % 4 {
+                    0 => LeasePubOk::Ok,
+                    1 => LeasePubOk::QuotaBlocked,
+                    2 => LeasePubOk::EntitlementBlocked,
+                    _ => LeasePubOk::CorruptParked,
+                },
                 last_token_hash: Some([9; 32]),
                 acquire_id: (state == LeaseState::AcquireAmbiguous).then_some([4; 16]),
                 ack_through_seq: 11,

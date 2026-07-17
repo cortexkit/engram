@@ -11,6 +11,7 @@ pub const V3_SCHEMA: i64 = 3;
 type StoredReservations =
     std::collections::BTreeMap<String, (Vec<u8>, u64, Vec<String>, u8, u64, Vec<String>)>;
 type StoredIntents = std::collections::BTreeMap<String, Vec<(u64, String, u8)>>;
+type StoredUnresolvedAuthorizations = Vec<(Vec<u8>, u8, u64)>;
 #[derive(Debug, Default, Deserialize)]
 struct StoredGcState {
     chain_committed_at: std::collections::BTreeMap<String, u64>,
@@ -312,6 +313,8 @@ struct RegisterState {
     authorization_seq_hi: u64,
     #[serde(default)]
     session_protection_generation: u64,
+    #[serde(default)]
+    unresolved_authorizations: StoredUnresolvedAuthorizations,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -446,6 +449,16 @@ pub async fn load(state: &State) -> Result<GatewayState> {
         handle_key_generation: register.handle_key_generation,
         authorization_seq_hi: register.authorization_seq_hi,
         session_protection_generation: register.session_protection_generation,
+        unresolved_authorizations: register
+            .unresolved_authorizations
+            .into_iter()
+            .map(|(signer, op_class, seq)| {
+                Ok((
+                    (id(signer, "unresolved authorization signer")?, op_class),
+                    seq,
+                ))
+            })
+            .collect::<Result<_>>()?,
         ..Default::default()
     };
     let object_rows: Vec<ObjectSqlRow> = sql
@@ -998,6 +1011,11 @@ pub async fn persist(state: &State, gateway: &mut Gateway) -> Result<()> {
         handle_key_generation: view.handle_key_generation,
         authorization_seq_hi: view.authorization_seq_hi,
         session_protection_generation: view.session_protection_generation,
+        unresolved_authorizations: view
+            .unresolved_authorizations
+            .iter()
+            .map(|((signer, op_class), seq)| (signer.to_vec(), *op_class, *seq))
+            .collect(),
     };
     let register_payload = encode(&register)?;
     // Raw SQL BEGIN/COMMIT is rejected by the DO runtime; the blessed

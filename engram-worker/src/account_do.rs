@@ -333,7 +333,7 @@ impl EngramAccountDo {
         let body = request.bytes().await?;
         let (req, op_body) = split_signed_wire(&body)?;
         let mut gateway = self.checkout_gateway(BootstrapAuthz::default()).await?;
-        let result = match gateway.session_register(&req, op_body, Date::now().as_millis()) {
+        let result = match gateway.session_register_retry(&req, op_body, Date::now().as_millis()) {
             Ok(result) => result,
             Err(error) => {
                 self.drop_cache();
@@ -415,8 +415,6 @@ impl EngramAccountDo {
         let account_id = self.account_id_from_state().await?;
         let name = format!("{}:{}", hex(&account_id), hex(&session_ref));
         let stub = ns.id_from_name(&name)?.get_stub()?;
-        let mut init = RequestInit::new();
-        init.with_method(Method::Post);
         let body = {
             let mut out = Vec::with_capacity(72);
             out.extend_from_slice(&account_id);
@@ -426,35 +424,63 @@ impl EngramAccountDo {
             out.extend_from_slice(&verifying_key);
             out
         };
-        init.with_body(Some(body.into()));
-        let request = Request::new_with_init("https://do/session/register", &init)?;
-        let response = stub.fetch_with_request(request).await?;
-        if response.status_code() != 200 {
-            return Err(Error::RustError(format!("session registration push returned {}", response.status_code())));
-        }
         let roster = Gateway::load(self.load_state().await?)
             .map_err(|e| Error::RustError(format!("account hydrate failed: {e:?}")))?
             .roster_devices();
-        for (pseudonym, device_key) in roster {
-            let mut device_init = RequestInit::new();
-            device_init.with_method(Method::Post);
-            device_init.with_body(Some(serde_json::to_string(&serde_json::json!({
-                "pseudonym": hex(&pseudonym),
-                "verifyingKey": hex(&device_key),
-            }))?.into()));
-            let device_request = Request::new_with_init(
-                "https://do/session/register-device",
-                &device_init,
+        // Account registration is committed before this cross-DO request.
+        // Repeat the idempotent installation until a signed-read-shaped
+        // status response confirms that the session DO has the same fence.
+        for _attempt in 0..3 {
+            let mut init = RequestInit::new();
+            init.with_method(Method::Post);
+            init.with_body(Some(body.clone().into()));
+            let request = Request::new_with_init("https://do/session/register", &init)?;
+            let response = stub.fetch_with_request(request).await?;
+            if response.status_code() != 200 {
+                continue;
+            }
+            let mut installed = true;
+            for (pseudonym, device_key) in &roster {
+                let mut device_init = RequestInit::new();
+                device_init.with_method(Method::Post);
+                device_init.with_body(Some(serde_json::to_string(&serde_json::json!({
+                    "pseudonym": hex(pseudonym),
+                    "verifyingKey": hex(device_key),
+                }))?.into()));
+                let device_request = Request::new_with_init(
+                    "https://do/session/register-device",
+                    &device_init,
+                )?;
+                if stub.fetch_with_request(device_request).await?.status_code() != 200 {
+                    installed = false;
+                    break;
+                }
+            }
+            if !installed {
+                continue;
+            }
+            let status_request = Request::new_with_init(
+                "https://do/session/status",
+                &RequestInit::new(),
             )?;
-            let device_response = stub.fetch_with_request(device_request).await?;
-            if device_response.status_code() != 200 {
-                return Err(Error::RustError(format!(
-                    "session device push returned {}",
-                    device_response.status_code()
-                )));
+            let mut status = stub.fetch_with_request(status_request).await?;
+            if status.status_code() != 200 {
+                continue;
+            }
+            let status: serde_json::Value = status.json().await?;
+            let expected_account = hex(&account_id);
+            let expected_session = hex(&session_ref);
+            if status["accountId"].as_str() == Some(expected_account.as_str())
+                && status["sessionRef"].as_str() == Some(expected_session.as_str())
+                && status["accountGeneration"].as_u64() == Some(generation as u64)
+                && status["handleKeyGeneration"].as_u64() == Some(key_generation as u64)
+            {
+                return Ok(());
             }
         }
-        Ok(())
+        Err(Error::RustError(
+            "session registration was not verified after retries".into(),
+        ))
     }
 
     async fn account_id_from_state(&self) -> Result<[u8; 16]> {
@@ -534,7 +560,7 @@ impl EngramAccountDo {
         if view.session_reseed_unacked.is_empty() {
             return Ok(());
         }
-        let gateway = Gateway::load(GatewayState::from_hydration(view.clone()))
+        let mut gateway = Gateway::load(GatewayState::from_hydration(view.clone()))
             .map_err(|e| Error::RustError(format!("account hydrate failed: {e:?}")))?;
         let account_id = view
             .chain
@@ -546,8 +572,13 @@ impl EngramAccountDo {
             })
             .ok_or_else(|| Error::RustError("account genesis is missing".into()))?;
         let ns = self.env.durable_object("ENGRAM_SESSION")?;
-        for session_ref in gateway.pending_session_reseed() {
-            let name = format!("{}:{}", hex(&account_id), hex(session_ref));
+        let pending_sessions: Vec<[u8; 16]> = gateway
+            .pending_session_reseed()
+            .iter()
+            .copied()
+            .collect();
+        for session_ref in pending_sessions {
+            let name = format!("{}:{}", hex(&account_id), hex(&session_ref));
             let stub = ns.id_from_name(&name)?.get_stub()?;
             let mut init = RequestInit::new();
             init.with_method(Method::Post);
@@ -564,7 +595,19 @@ impl EngramAccountDo {
                     response.status_code()
                 )));
             }
+            // The session DO durably installed the generation/key before
+            // acknowledging this push. Clear the account-side freeze only
+            // after that positive response; an interrupted loop leaves the
+            // remaining references pending for the next alarm.
+            gateway
+                .acknowledge_session_reseed(
+                    session_ref,
+                    view.account_generation,
+                    view.handle_key_generation,
+                )
+                .map_err(internal_gateway_error)?;
         }
+        self.persist_state(&mut gateway).await?;
         Ok(())
     }
 
@@ -1683,6 +1726,21 @@ impl EngramAccountDo {
             .current_plan
             .as_ref()
             .map(|plan| hex(&plan.signer));
+        let pending_ack_sessions = gateway
+            .pending_session_reseed()
+            .iter()
+            .map(|session| hex(session))
+            .collect::<Vec<_>>();
+        let session_last_settled = gateway
+            .session_index()
+            .values()
+            .map(|session| {
+                serde_json::json!({
+                    "sessionRef": hex(&session.session_ref),
+                    "lastSettledTokenSeq": session.last_settled_token_seq,
+                })
+            })
+            .collect::<Vec<_>>();
         Response::from_json(&serde_json::json!({
             "chainLen": gateway.snapshot().chain.len(),
             "control": control,
@@ -1694,11 +1752,9 @@ impl EngramAccountDo {
             "gcPlanSigner": signer,
             "quarantines": quarantines,
             "pendingR2Deletes": gateway.snapshot().pending_r2_delete.len(),
-            "sessionReseedUnacked": gateway
-                .pending_session_reseed()
-                .iter()
-                .map(|session| hex(session))
-                .collect::<Vec<_>>(),
+            "sessionReseedUnacked": pending_ack_sessions.clone(),
+            "pendingReseedAckSessions": pending_ack_sessions.clone(),
+            "pendingAckSessions": pending_ack_sessions,
             "gcBlockers": gateway
                 .pending_session_reseed()
                 .iter()
@@ -1715,6 +1771,7 @@ impl EngramAccountDo {
                     "lastSettledTokenSeq": session.last_settled_token_seq,
                 }))
                 .collect::<Vec<_>>(),
+            "sessionLastSettled": session_last_settled,
         }))
     }
 

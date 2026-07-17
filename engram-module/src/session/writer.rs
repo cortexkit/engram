@@ -29,6 +29,7 @@ pub struct BarrierResult {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TailUpload {
+    pub object_id: [u8; 16],
     pub session_ref: [u8; 16],
     pub claim_seq: u64,
     pub first_seq: u64,
@@ -98,6 +99,18 @@ pub struct WriterLoop<W, U> {
 
 impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
     pub fn new(session_ref: [u8; 16], wal: W, uploader: U, now: Instant) -> Self {
+        Self::new_with_claim_seq(session_ref, wal, uploader, now, 0)
+    }
+
+    /// Construct a writer after loading its last account-issued claim
+    /// sequence. Claims are never reused after a process restart.
+    pub fn new_with_claim_seq(
+        session_ref: [u8; 16],
+        wal: W,
+        uploader: U,
+        now: Instant,
+        last_claim_seq: u64,
+    ) -> Self {
         Self {
             wal,
             uploader,
@@ -105,13 +118,35 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
             next_upload_seq: 1,
             durable_watermark: 0,
             pending: VecDeque::new(),
-            next_claim_seq: 1,
+            next_claim_seq: last_claim_seq.saturating_add(1),
             barrier_count_since_fold: 0,
             tail_bytes_since_fold: 0,
             last_fold: now,
             debounce: Duration::from_millis(250),
             retry_after: None,
         }
+    }
+
+    pub fn next_claim_seq(&self) -> u64 {
+        self.next_claim_seq
+    }
+
+    pub fn last_claim_seq(&self) -> u64 {
+        self.next_claim_seq.saturating_sub(1)
+    }
+
+    pub fn load_claim_seq(
+        store: &engram_store::EngramStore,
+        session_ref: [u8; 16],
+    ) -> Result<u64, engram_store::EngramStoreError> {
+        Ok(store.writer_claim_seq(session_ref)?.unwrap_or(0))
+    }
+
+    pub fn persist_claim_seq(
+        &self,
+        store: &engram_store::EngramStore,
+    ) -> Result<(), engram_store::EngramStoreError> {
+        store.put_writer_claim_seq(self.session_ref, self.last_claim_seq())
     }
 
     pub fn durable_watermark(&self) -> u64 {
@@ -172,6 +207,7 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
         while let Some(increment) = self.pending.front().cloned() {
             let claim_seq = self.next_claim_seq;
             let upload = TailUpload {
+                object_id: tail_object_id(self.session_ref, claim_seq, &increment),
                 session_ref: self.session_ref,
                 claim_seq,
                 first_seq: increment.first_seq,
@@ -250,6 +286,21 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
         self.tail_bytes_since_fold = 0;
         self.last_fold = now;
     }
+}
+
+fn tail_object_id(
+    session_ref: [u8; 16],
+    claim_seq: u64,
+    increment: &SealedIncrement,
+) -> [u8; 16] {
+    let mut material = Vec::with_capacity(16 + 8 + 16);
+    material.extend_from_slice(b"engram/v1/tail");
+    material.extend_from_slice(&session_ref);
+    material.extend_from_slice(&claim_seq.to_le_bytes());
+    material.extend_from_slice(&increment.first_seq.to_le_bytes());
+    material.extend_from_slice(&increment.last_seq.to_le_bytes());
+    let digest = blake3::hash(&material);
+    digest.as_bytes()[..16].try_into().unwrap()
 }
 
 #[derive(Debug, Clone, Copy)]

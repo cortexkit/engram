@@ -149,6 +149,10 @@ pub mod state {
         pub session_protection_generation: u64,
         pub session_reseed_unacked: BTreeSet<[u8; 16]>,
         pub session_recovery_records: Vec<SessionIndexRow>,
+        /// At most one account-issued authorization may remain unresolved for
+        /// each signer and operation class. The next signed request must
+        /// acknowledge it before another handle is minted.
+        pub unresolved_authorizations: BTreeMap<([u8; 16], u8), u64>,
     }
 
     /// A snapshot plus its coalesced write intent. The worker consumes this
@@ -1155,6 +1159,35 @@ impl Gateway {
         })
     }
 
+    /// Retry the account-side delivery of a registration result after a
+    /// response was lost. The signed request is still verified; only an
+    /// already-live identical reference takes the idempotent result path.
+    pub fn session_register_retry(
+        &mut self,
+        req: &SignedReq,
+        op_body: &[u8],
+        now_do_ms: u64,
+    ) -> Result<GatewayOk, GatewayError> {
+        let roster = self
+            .roster
+            .as_ref()
+            .ok_or(GatewayError::Precondition("no account"))?;
+        verify_req(req, op_body, roster, self.state.account_generation)
+            .map_err(GatewayError::Req)?;
+        let session_ref = parse_session_ref(op_body).ok_or(GatewayError::Malformed)?;
+        if let Some(existing) = self.state.session_index.get(&session_ref) {
+            if existing.state == 0 {
+                return Ok(GatewayOk::SessionRegistered {
+                    session_ref,
+                    account_generation: self.state.account_generation,
+                    handle_key_generation: self.state.handle_key_generation,
+                    handle_verifying_key: self.handle_verifying_key(),
+                });
+            }
+        }
+        self.session_register(req, op_body, now_do_ms)
+    }
+
     /// Client account operations may request lifecycle work, but retirement is
     /// only authoritative after the session DO proves the holder/expiry
     /// predicate and emits its derived terminal root. Rejecting this legacy
@@ -1258,11 +1291,32 @@ impl Gateway {
         {
             return Err(GatewayError::Precondition("session is not live"));
         }
+        if !self.state.session_reseed_unacked.is_empty() {
+            return Err(GatewayError::Precondition(
+                "account writes are frozen pending session reseed acknowledgements",
+            ));
+        }
         let pseudonym = *roster
             .devices
             .get(&req.signer_pubkey)
             .ok_or(GatewayError::Req(ReqError::UnauthorizedSigner))?;
         let op_class = session_op_class(req.operation, op_body)?;
+        let ack_through_seq = if op_class == crate::cloud::session_gateway::OP_CLASS_TOKEN_CAS {
+            crate::cloud::session_gateway::TokenCasRequest::ack_through_seq(op_body)
+                .map_err(|_| GatewayError::Malformed)?
+        } else {
+            0
+        };
+        let key = (pseudonym, op_class);
+        if let Some(unresolved) = self.state.unresolved_authorizations.get(&key).copied() {
+            if ack_through_seq < unresolved {
+                return Err(GatewayError::Precondition(
+                    "unresolved session authorization must be acknowledged first",
+                ));
+            }
+            self.state.unresolved_authorizations.remove(&key);
+            self.mark_registers();
+        }
         self.consume_authorization_nonce(req, now_do_ms)?;
         if self.state.handle_signing_key == [0; 32] {
             self.mint_handle_key()?;
@@ -1272,6 +1326,10 @@ impl Gateway {
             .authorization_seq_hi
             .checked_add(1)
             .ok_or(GatewayError::Precondition("authorization sequence exhausted"))?;
+        let authorization_seq = self.state.authorization_seq_hi;
+        self.state
+            .unresolved_authorizations
+            .insert(key, authorization_seq);
         let mut handle_id = [0u8; 16];
         OsRng.fill_bytes(&mut handle_id);
         let handle = crate::cloud::session_gateway::SessionHandle::sign(
@@ -1301,7 +1359,7 @@ impl Gateway {
         &mut self,
         entry: &crate::cloud::session_gateway::SettlementOutboxEntry,
     ) -> Result<(), GatewayError> {
-        if entry.protected_union.len() > crate::cloud::token::MAX_PROTECTED_UNION
+        if entry.protected_union.len() > 2 * crate::cloud::token::MAX_PROTECTED_UNION
             || entry
                 .protected_union
                 .windows(2)
@@ -1726,7 +1784,10 @@ impl Gateway {
                 .try_into()
                 .unwrap(),
         ) as usize;
-        if pin_count > 1 << 20 {
+        // Pin sets travel on signed operations; keep them small enough that
+        // one request cannot turn the account transaction into an unbounded
+        // fan-out.
+        if pin_count > 64 {
             return Err(GatewayError::Malformed);
         }
         let mut pins = Vec::with_capacity(pin_count);
@@ -3485,46 +3546,18 @@ impl Gateway {
                 .or_default()
                 .push((seq, object_id, kind));
         }
-        // Newer reseed callers append the account-owned session recovery
-        // index. The suffix is optional so older reseed records remain valid.
-        let mut recovered_sessions = Vec::new();
+        // The old optional suffix accepted a client-asserted session index.
+        // Session registration and retirement records do not yet have a
+        // signed recovery-record codec in this wire, so accepting that suffix
+        // would let a valid reseed signer erase or replace the live set.
+        // Refuse it until the index is reconstructed from authenticated
+        // account-owned recovery records instead.
         if at < op_body.len() {
-            let session_count = u32::from_le_bytes(take(&mut at, 4)?.try_into().unwrap()) as usize;
-            if session_count > 1 << 12 {
-                return Err(GatewayError::Malformed);
-            }
-            for _ in 0..session_count {
-                let session_ref: [u8; 16] = take(&mut at, 16)?.try_into().unwrap();
-                let registered_at_generation =
-                    u32::from_le_bytes(take(&mut at, 4)?.try_into().unwrap());
-                let state = *take(&mut at, 1)?.first().unwrap();
-                if state > 1 {
-                    return Err(GatewayError::Malformed);
-                }
-                let terminal_root = match *take(&mut at, 1)?.first().unwrap() {
-                    0 => None,
-                    1 => Some(take(&mut at, 48)?.to_vec()),
-                    _ => return Err(GatewayError::Malformed),
-                };
-                let last_settled_token_seq =
-                    u64::from_le_bytes(take(&mut at, 8)?.try_into().unwrap());
-                recovered_sessions.push(SessionIndexRow {
-                    session_ref,
-                    registered_at_generation,
-                    state,
-                    terminal_root,
-                    last_settled_token_seq,
-                });
-            }
-            let live = recovered_sessions.iter().filter(|row| row.state == 0).count();
-            if live > SESSION_LIVE_CAP
-                || recovered_sessions
-                    .windows(2)
-                    .any(|pair| pair[0].session_ref >= pair[1].session_ref)
-            {
-                return Err(GatewayError::Precondition("reseed session index is invalid"));
-            }
+            return Err(GatewayError::Precondition(
+                "reseed session index is not corroborated by signed recovery records",
+            ));
         }
+        let recovered_sessions: Vec<SessionIndexRow> = Vec::new();
         if at != op_body.len() {
             return Err(GatewayError::Malformed);
         }
@@ -5345,6 +5378,21 @@ mod tests {
             gw.process(&body, 100),
             Err(GatewayError::Precondition(
                 "reseed head names an unknown device"
+            ))
+        );
+
+        // A caller cannot replace the reconstructed session set with an
+        // unsigned/client-asserted suffix; only authenticated recovery
+        // records may eventually populate it.
+        let mut op = build(&[], &[]);
+        op.extend_from_slice(&1u32.to_le_bytes());
+        op.extend_from_slice(&[0xAB; 16]);
+        let body = signed(&d, Operation::DoReseed, [0; 32], &op, control_head, 93);
+        let mut gw = Gateway::load(GatewayState::default()).unwrap();
+        assert_eq!(
+            gw.process(&body, 100),
+            Err(GatewayError::Precondition(
+                "reseed session index is not corroborated by signed recovery records"
             ))
         );
     }

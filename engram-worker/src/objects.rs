@@ -83,6 +83,20 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
     if pub_id.is_some() != attempt.is_some() {
         return Response::error("publication id and attempt must be supplied together", 400);
     }
+    let session_ref = req
+        .headers()
+        .get("x-engram-session-ref")?
+        .map(|value| parse_hex::<16>(&value))
+        .transpose()?;
+    let claim_seq = req
+        .headers()
+        .get("x-engram-claim-seq")?
+        .map(|value| value.parse::<u64>())
+        .transpose()
+        .map_err(|_| Error::RustError("x-engram-claim-seq is malformed".into()))?;
+    if session_ref.is_some() != claim_seq.is_some() || (session_ref.is_some() && pub_id.is_some()) {
+        return Response::error("session tail binding is malformed", 400);
+    }
 
     let body = req.bytes().await?;
     let header = match engram_core::envelope::parse_header(&body) {
@@ -105,7 +119,7 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
         header.object_type,
         ObjectType::Chunk | ObjectType::Slab | ObjectType::Manifest | ObjectType::HeaderArchive
     );
-    if publication_class && pub_id.is_none() {
+    if publication_class && pub_id.is_none() && session_ref.is_none() {
         return Response::error("publication upload requires reservation binding", 403);
     }
     if !publication_class && pub_id.is_some() {
@@ -122,6 +136,8 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
         "bytes": body.len() as u64,
         "wireB3": hex(&digest),
         "nowDoMs": worker::Date::now().as_millis(),
+        "sessionRef": session_ref.map(|value| hex(&value)),
+        "claimSeq": claim_seq,
     });
     let claim = match do_mutation(env, &claims.sub, "put-claim", &binding).await? {
         Ok(value) => value,
@@ -217,4 +233,21 @@ pub async fn get_object(req: Request, env: &Env, object_id: &str) -> Result<Resp
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn parse_hex<const N: usize>(value: &str) -> Result<[u8; N]> {
+    if value.len() != N * 2 {
+        return Err(Error::RustError("hex value has the wrong length".into()));
+    }
+    let mut out = [0u8; N];
+    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+        let high = (pair[0] as char)
+            .to_digit(16)
+            .ok_or_else(|| Error::RustError("hex value is malformed".into()))?;
+        let low = (pair[1] as char)
+            .to_digit(16)
+            .ok_or_else(|| Error::RustError("hex value is malformed".into()))?;
+        out[index] = ((high << 4) | low) as u8;
+    }
+    Ok(out)
 }

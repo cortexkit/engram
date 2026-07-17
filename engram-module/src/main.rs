@@ -501,18 +501,65 @@ impl EngramState {
             "q": self.store.as_ref().and_then(|store| store.latest_gc_sweep(1).ok().flatten()).map(|row| row.completed_at),
             "d": self.store.as_ref().and_then(|store| store.latest_gc_sweep(2).ok().flatten()).map(|row| row.completed_at),
         });
-        let settlement_blockers = enrollment
+        let account_state = enrollment
             .as_ref()
             .and_then(|ks| {
                 cloud_target(params).and_then(|target| target.account_state(ks.account_id).ok())
-            })
-            .and_then(|state| {
-                state
-                    .get("pendingAckSessions")
-                    .or_else(|| state.get("pendingAckSet"))
-                    .cloned()
-            })
+            });
+        let settlement_blockers = account_state
+            .as_ref()
+            .and_then(|state| state.get("pendingAckSessions").or_else(|| state.get("pendingAckSet")))
+            .cloned()
             .unwrap_or_else(|| json!([]));
+        let mut session_blockers = json!({
+            "pendingReseedAck": settlement_blockers.clone(),
+            "undrainedOutbox": [],
+            "forcedRetireEligibility": [],
+        });
+        if let Some(state) = account_state.as_ref() {
+            if let Some(blockers) = state.get("outboxBlockers") {
+                session_blockers["undrainedOutbox"] = blockers.clone();
+            }
+            if let (Some(ks), Some(target), Some(sessions)) = (
+                enrollment.as_ref(),
+                cloud_target(params),
+                state["sessions"].as_array(),
+            ) {
+                let forced = sessions
+                    .iter()
+                    .filter(|session| session["state"].as_str() == Some("live"))
+                    .filter_map(|session| {
+                        let session_ref = session["sessionRef"].as_str()?.to_owned();
+                        let status = target.session_status(ks.account_id, hex_to_16(&session_ref)?).ok()?;
+                        let lease_state = status["leaseState"].as_str().unwrap_or_default();
+                        let expiry = status["expiryDoMs"].as_u64()?;
+                        (lease_state != "active" && expiry != 0).then(|| {
+                            json!({
+                                "sessionRef": session_ref,
+                                "eligibleAtDoMs": expiry.saturating_add(engram_core::cloud::session_gateway::FORCE_RETIRE_DELAY_MS),
+                            })
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                session_blockers["forcedRetireEligibility"] = json!(forced);
+                let undrained = sessions
+                    .iter()
+                    .filter(|session| session["state"].as_str() == Some("live"))
+                    .filter_map(|session| {
+                        let session_ref = session["sessionRef"].as_str()?.to_owned();
+                        let last_settled = session["lastSettledTokenSeq"].as_u64().unwrap_or(0);
+                        let status = target.session_status(ks.account_id, hex_to_16(&session_ref)?).ok()?;
+                        let token_seq = status["tokenSeq"].as_u64()?;
+                        (token_seq > last_settled).then(|| json!({
+                            "sessionRef": session_ref,
+                            "lastSettledTokenSeq": last_settled,
+                            "tokenSeq": token_seq,
+                        }))
+                    })
+                    .collect::<Vec<_>>();
+                session_blockers["undrainedOutbox"] = json!(undrained);
+            }
+        }
 
         let gc = match (enrollment.as_ref(), cloud_target(params)) {
             (Some(keystore), Some(target)) => match target.gc_status() {
@@ -548,7 +595,8 @@ impl EngramState {
             "fleet": fleet,
             "excludedEntries": excluded,
             "gc": gc,
-            "settlementBlockers": settlement_blockers,
+                  "settlementBlockers": settlement_blockers,
+                  "sessionBlockers": session_blockers,
             "storeReady": self.store.is_some(),
             "stage": {
                 "backup": match (&enrollment, &latest) {
@@ -651,6 +699,7 @@ impl EngramState {
                     classification_term: Some(0),
                     classification_token_hash: Some([0; 32]),
                     classification_cloud_durable: Some(false),
+                    pub_ok: engram_store::LeasePubOk::QuotaBlocked,
                     last_token_hash: Some([0; 32]),
                     acquire_id: None,
                     ack_through_seq: 0,
@@ -665,26 +714,68 @@ impl EngramState {
             .map(|root| root.token_seq)
             .unwrap_or(0);
         let watermark = store.durable_watermark(session_ref).map_err(store_error)?;
-        let covered = watermark.is_some_and(|value| token_seq >= value);
-        let entitlement_blocked = self.enrollment().is_some_and(|ks| {
-            cloud_target(params)
-                .and_then(|target| target.account_state(ks.account_id).ok())
-                .is_some_and(|view| {
-                    view["entitlementBlocked"].as_bool() == Some(true)
-                        || view["entitlement"]["blocked"].as_bool() == Some(true)
-                })
-        });
+        let token_last_seq = self
+            .enrollment()
+            .zip(cloud_target(params))
+            .and_then(|(ks, target)| read_session_token_fields(&target, &ks, session_ref).ok())
+            .map(|(_, last_seq)| last_seq);
+        // token_seq is a chain counter and is not comparable to the local
+        // write-ahead log's sequence. Only the decrypted token's last_seq is
+        // in that domain.
+        let covered = match (watermark, token_last_seq) {
+            (None, _) => true,
+            (Some(watermark), Some(last_seq)) => last_seq >= watermark,
+            (Some(_), None) => false,
+        };
+        let (entitlement_blocked, wall_clock_expired) = self
+            .enrollment()
+            .zip(cloud_target(params))
+            .map(|(ks, target)| {
+                let entitlement_blocked = target
+                    .account_state(ks.account_id)
+                    .ok()
+                    .is_some_and(|view| {
+                        view["entitlementBlocked"].as_bool() == Some(true)
+                            || view["entitlement"]["blocked"].as_bool() == Some(true)
+                    });
+                // Instant drives the renewal cadence. This one admission-only
+                // wall-clock check prevents a suspended process from claiming
+                // ACTIVE after the cloud lease has already expired.
+                let wall_clock_expired = target
+                    .session_status(ks.account_id, session_ref)
+                    .ok()
+                    .and_then(|view| view["expiryDoMs"].as_u64())
+                    .is_some_and(|expiry| expiry != 0 && expiry <= session_wall_now_ms());
+                (entitlement_blocked, wall_clock_expired)
+            })
+            .unwrap_or((false, false));
         let cloud_durable = row.state == engram_store::LeaseState::Active
-            && row.classification_cloud_durable == Some(true)
+            && row.pub_ok == engram_store::LeasePubOk::Ok
             && covered
-            && !entitlement_blocked;
+            && !entitlement_blocked
+            && !wall_clock_expired;
         let term = row.classification_term.unwrap_or(0);
         let base_token_hash = row
             .classification_token_hash
             .or(row.last_token_hash)
             .unwrap_or([0; 32]);
+        let pub_ok = if entitlement_blocked {
+            engram_store::LeasePubOk::EntitlementBlocked
+        } else if row.pub_ok == engram_store::LeasePubOk::EntitlementBlocked {
+            // A successful renewal clears an entitlement lapse; quota and
+            // corruption blocks remain durable until their own repair path.
+            engram_store::LeasePubOk::Ok
+        } else {
+            row.pub_ok
+        };
         store
-            .put_classification(session_ref, term, base_token_hash, cloud_durable)
+            .put_classification_axis(
+                session_ref,
+                term,
+                base_token_hash,
+                pub_ok,
+                cloud_durable,
+            )
             .map_err(store_error)?;
         Ok(json!({
             "sessionRef": hex16(&session_ref),
@@ -707,9 +798,41 @@ impl EngramState {
             .get_lease_state(session_ref)
             .map_err(store_error)?
             .ok_or(("not_found".into(), "session has not been registered".into()))?;
-        Ok(
-            json!({ "sessionRef": hex16(&session_ref), "evaluated": true, "leaseState": row.state.as_str() }),
-        )
+        let classification = if let (Some(ks), Some(target)) = (self.enrollment(), cloud_target(params)) {
+            let generation = target
+                .current_generation(&ks.account_id)
+                .map_err(|error| ("generation_unavailable".into(), format!("{error:?}")))?;
+            let transport = session::lease_driver::CloudLeaseTransport {
+                target,
+                account_id: ks.account_id,
+                session_ref,
+                device_seed: ks.device_seed,
+                holder: ks.device_pseudonym,
+                control_head: ks.control_head,
+                account_generation: generation,
+            };
+            let mut driver = session::lease_driver::LeaseDriver::load(store, session_ref, transport)
+                .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+            Some(driver.stop_eval().map_err(|error| {
+                ("stop_eval_failed".into(), format!("{error:?}"))
+            })?)
+        } else {
+            None
+        };
+        let state = store
+            .get_lease_state(session_ref)
+            .map_err(store_error)?
+            .unwrap_or(row);
+        Ok(json!({
+            "sessionRef": hex16(&session_ref),
+            "evaluated": true,
+            "leaseState": state.state.as_str(),
+            "classification": classification.map(|value| json!({
+                "term": value.term,
+                "baseTokenHash": hex32(&value.base_token_hash),
+                "cloudDurable": value.cloud_durable,
+            })),
+        }))
     }
 
     fn session_seed_fence(
@@ -725,14 +848,16 @@ impl EngramState {
             .get_lease_state(session_ref)
             .map_err(store_error)?
             .ok_or(("not_found".into(), "session has not been registered".into()))?;
-        let fence_epoch = params
-            .get("tokenFenceEpoch")
-            .and_then(serde_json::Value::as_u64)
-            .ok_or((
-                "missing_token".into(),
-                "tokenFenceEpoch must come from the verified token".into(),
-            ))?
-            .saturating_add(1);
+        let (ks, target) = match (self.enrollment(), cloud_target(params)) {
+            (Some(ks), Some(target)) => (ks, target),
+            _ => return Err((
+                "cloud_target_required".into(),
+                "session.seed_fence requires the current cloud token".into(),
+            )),
+        };
+        let token_fence_epoch = read_session_fence_epoch(&target, &ks, session_ref)
+            .map_err(|error| ("token_read_failed".into(), error))?;
+        let fence_epoch = token_fence_epoch.saturating_add(1);
         Ok(
             json!({ "sessionRef": hex16(&session_ref), "fenceEpoch": fence_epoch, "cloudTerm": row.classification_term.unwrap_or(0) }),
         )
@@ -763,7 +888,7 @@ impl EngramState {
             sessions.push(json!({
                 "sessionRef": hex16(&row.session_ref),
                 "leaseState": row.state.as_str(),
-                "pubOk": if row.classification_cloud_durable == Some(true) { "ok" } else { "blocked" },
+                "pubOk": row.pub_ok.as_str(),
                 "term": row.classification_term.unwrap_or(0),
                 "tokenLastSeq": root.as_ref().map(|root| root.token_seq).unwrap_or(0),
                 "tokenLastHash": root.as_ref().map(|root| hex32(&root.last_verified_token_hash)),
@@ -827,6 +952,7 @@ impl EngramState {
                 classification_term: Some(0),
                 classification_token_hash: Some([0; 32]),
                 classification_cloud_durable: Some(false),
+                pub_ok: engram_store::LeasePubOk::QuotaBlocked,
                 last_token_hash: Some([0; 32]),
                 acquire_id: None,
                 ack_through_seq: 0,
@@ -846,7 +972,7 @@ impl EngramState {
             "no_storage".into(),
             "session handoff requires the module store".into(),
         ))?;
-        let mut row = store
+        let row = store
             .get_lease_state(session_ref)
             .map_err(store_error)?
             .ok_or(("not_found".into(), "session has not been registered".into()))?;
@@ -856,11 +982,50 @@ impl EngramState {
                 "only an active holder may hand off".into(),
             ));
         }
-        row.state = engram_store::LeaseState::Handoff;
-        store.put_lease_state(&row).map_err(store_error)?;
-        Ok(
-            json!({ "sessionRef": hex16(&session_ref), "leaseState": row.state.as_str(), "finalFoldRequired": true }),
-        )
+        let (ks, target) = match (self.enrollment(), cloud_target(params)) {
+            (Some(ks), Some(target)) => (ks, target),
+            _ => {
+                return Err((
+                    "cloud_target_required".into(),
+                    "session handoff must complete the cloud lease protocol".into(),
+                ))
+            }
+        };
+        let status = target
+            .session_status(ks.account_id, session_ref)
+            .map_err(|error| ("session_status_failed".into(), format!("{error:?}")))?;
+        if status["lastCasWasFold"] != serde_json::Value::Bool(true) {
+            return Err((
+                "final_fold_required".into(),
+                "session handoff requires a final token fold".into(),
+            ));
+        }
+        let generation = target
+            .current_generation(&ks.account_id)
+            .map_err(|error| ("generation_unavailable".into(), format!("{error:?}")))?;
+        let transport = session::lease_driver::CloudLeaseTransport {
+            target,
+            account_id: ks.account_id,
+            session_ref,
+            device_seed: ks.device_seed,
+            holder: ks.device_pseudonym,
+            control_head: ks.control_head,
+            account_generation: generation,
+        };
+        let mut driver = session::lease_driver::LeaseDriver::load(store, session_ref, transport)
+            .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+        driver
+            .release()
+            .map_err(|error| ("handoff_failed".into(), format!("{error:?}")))?;
+        let state = store
+            .get_lease_state(session_ref)
+            .map_err(store_error)?
+            .ok_or(("not_found".into(), "session disappeared during handoff".into()))?;
+        Ok(json!({
+            "sessionRef": hex16(&session_ref),
+            "leaseState": state.state.as_str(),
+            "finalFoldRequired": true,
+        }))
     }
 
     fn session_force_take(
@@ -886,9 +1051,6 @@ impl EngramState {
             // The explicit operator confirmation is the only path that sets
             // FORCE. The driver persists the takeover state and acquire id
             // before the signed account/session request is issued.
-            row.state = engram_store::LeaseState::Inactive;
-            row.acquire_id = None;
-            store.put_lease_state(&row).map_err(store_error)?;
             let generation = target
                 .current_generation(&ks.account_id)
                 .map_err(|error| ("generation_unavailable".into(), format!("{error:?}")))?;
@@ -958,13 +1120,45 @@ impl EngramState {
                 "only PARKED sessions accept repair commands".into(),
             ));
         }
-        row.state = if retry.is_some() {
-            engram_store::LeaseState::TakeoverVerify
-        } else {
-            engram_store::LeaseState::Inactive
+        let (ks, target) = match (self.enrollment(), cloud_target(params)) {
+            (Some(ks), Some(target)) => (ks, target),
+            _ => {
+                return Err((
+                    "cloud_target_required".into(),
+                    "park repair must drive the session lease protocol".into(),
+                ))
+            }
         };
-        row.acquire_id = None;
-        store.put_lease_state(&row).map_err(store_error)?;
+        let generation = retry
+            .map(|_| target.current_generation(&ks.account_id))
+            .transpose()
+            .map_err(|error| ("generation_unavailable".into(), format!("{error:?}")))?
+            .unwrap_or(0);
+        let transport = session::lease_driver::CloudLeaseTransport {
+            target,
+            account_id: ks.account_id,
+            session_ref,
+            device_seed: ks.device_seed,
+            holder: ks.device_pseudonym,
+            control_head: ks.control_head,
+            account_generation: generation,
+        };
+        let mut driver = session::lease_driver::LeaseDriver::load(store, session_ref, transport)
+            .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+        if retry.is_some() {
+            driver
+                .operator_retry()
+                .and_then(|_| driver.acquire_takeover(false).map(|_| ()))
+                .map_err(|error| ("park_retry_failed".into(), format!("{error:?}")))?;
+        } else {
+            driver
+                .operator_abandon()
+                .map_err(|error| ("park_abandon_failed".into(), format!("{error:?}")))?;
+        }
+        row = store
+            .get_lease_state(session_ref)
+            .map_err(store_error)?
+            .ok_or(("not_found".into(), "session disappeared during repair".into()))?;
         Ok(
             json!({ "sessionRef": hex16(&session_ref), "leaseState": row.state.as_str(), "retryGeneration": retry, "abandoned": abandon }),
         )
@@ -1041,6 +1235,7 @@ impl EngramState {
                 classification_term: Some(0),
                 classification_token_hash: Some(base),
                 classification_cloud_durable: Some(false),
+                pub_ok: engram_store::LeasePubOk::QuotaBlocked,
                 last_token_hash: Some(base),
                 acquire_id: None,
                 ack_through_seq: 0,
@@ -1174,6 +1369,21 @@ impl EngramState {
             )
             .map_err(|error| ("session_retire_failed".into(), format!("{error:?}")))?;
 
+        let transport = session::lease_driver::CloudLeaseTransport {
+            target,
+            account_id: ks.account_id,
+            session_ref,
+            device_seed: ks.device_seed,
+            holder: ks.device_pseudonym,
+            control_head: ks.control_head,
+            account_generation: generation,
+        };
+        let mut driver = session::lease_driver::LeaseDriver::load(store, session_ref, transport)
+            .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+        driver
+            .release()
+            .map_err(|error| ("session_retire_release_failed".into(), format!("{error:?}")))?;
+
         let mut updated = row;
         updated.state = engram_store::LeaseState::Inactive;
         updated.acquire_id = None;
@@ -1220,6 +1430,9 @@ impl EngramState {
             base_url: worker_url,
             jwt,
         };
+        let Ok(account_generation) = target.current_generation(&ks.account_id) else {
+            return;
+        };
         for row in rows
             .into_iter()
             .filter(|row| row.state == engram_store::LeaseState::Active)
@@ -1231,7 +1444,7 @@ impl EngramState {
                 device_seed: ks.device_seed,
                 holder: ks.device_pseudonym,
                 control_head: ks.control_head,
-                account_generation: row.classification_term.unwrap_or(0) as u32,
+                account_generation,
             };
             if let Ok(mut driver) =
                 session::lease_driver::LeaseDriver::load(store, row.session_ref, transport)
@@ -1661,8 +1874,168 @@ fn resolve_live_set(
             live.insert(reference.object_id);
         }
     }
-    Ok(live)
-}
+          // The account ledger is conservative for the server, but the
+          // decrypted token closure is the authoritative client superset.
+          // Enumerate it from the account's reconstructed session index so a
+          // GC pass cannot sweep an object referenced only by a session token.
+          let account_state = target
+              .account_state(ks.account_id)
+              .map_err(|error| format!("account session index fetch failed: {error:?}"))?;
+          if let Some(sessions) = account_state["sessions"].as_array() {
+              for session in sessions {
+                  let Some(session_ref) = session["sessionRef"].as_str().and_then(hex_to_16) else {
+                      return Err("account session index contains an invalid session_ref".into());
+                  };
+                  let retired = session["state"].as_str() == Some("retired");
+                   let mut last_error = String::from("unknown session read failure");
+                   let mut resolved = false;
+                   for _attempt in 0..3 {
+                       let token_value = match target.session_token(ks.account_id, session_ref) {
+                           Ok(value) => value,
+                           Err(error) => {
+                               last_error = format!("session token read failed: {error:?}");
+                               continue;
+                           }
+                       };
+                       let status = match target.session_status(ks.account_id, session_ref) {
+                           Ok(value) => value,
+                           Err(error) => {
+                               last_error = format!("session status read failed: {error:?}");
+                               continue;
+                           }
+                       };
+                       let mut candidate = live.clone();
+                       let closure_result = add_session_token_closure(
+                           &mut candidate,
+                           ks,
+                           &token_value,
+                           &session_ref,
+                       );
+                       let archive_result = status["cumulativeArchiveIndex"]
+                           .as_array()
+                           .ok_or_else(|| "session status has no archive index".to_string())
+                           .and_then(|index| {
+                               index.iter().try_for_each(|value| {
+                                   value
+                                       .as_str()
+                                       .and_then(hex_to_16)
+                                       .map(|id| {
+                                           candidate.insert(id);
+                                       })
+                                       .ok_or_else(|| "session status contains an invalid archive id".to_string())
+                               })
+                           });
+                       match closure_result.and(archive_result) {
+                           Ok(()) => {
+                               live = candidate;
+                               resolved = true;
+                               break;
+                           }
+                           Err(error) => last_error = error,
+                       }
+                   }
+                   if !resolved && !retired {
+                       return Err(format!(
+                           "live session {} could not be read/decrypted after 3 retries: {}",
+                           hex16(&session_ref),
+                           last_error
+                       ));
+                   }
+                   // Retired terminal archives are protected by the account
+                   // ledger, so an unreadable retired DO does not make this
+                   // sweep unsafe. A live DO has no such server-side root and
+                   // was rejected above instead of being swept around.
+              }
+          }
+          Ok(live)
+      }
+
+      fn add_session_token_closure(
+          live: &mut std::collections::BTreeSet<[u8; 16]>,
+          ks: &keystore::Keystore,
+          value: &serde_json::Value,
+          session_ref: &[u8; 16],
+      ) -> Result<(), String> {
+          for key in ["current", "predecessor"] {
+              let Some(encoded) = value[key].as_str() else {
+                  continue;
+              };
+              let bytes = cloud::hex_decode_public(encoded)
+                  .ok_or_else(|| format!("{key} token blob is not valid hex"))?;
+              let blob = engram_core::cloud::token::TokenBlob::decode(&bytes)
+                  .map_err(|error| format!("{key} token blob is malformed: {error:?}"))?;
+              let header = engram_core::envelope::parse_header(&blob.wire)
+                  .map_err(|_| format!("{key} token envelope header is malformed"))?;
+              let bmk = ks
+                  .bmk_for_epoch(header.key_epoch)
+                  .ok_or_else(|| format!("{key} token key epoch is unavailable"))?;
+              let context = engram_core::envelope::ObjectContext {
+                  account_id: ks.account_id,
+                  keyset_id: ks.keyset_id,
+                  object_id: blob.object_id,
+                  object_type: header.object_type,
+                  key_epoch: header.key_epoch,
+                  encoding: header.encoding,
+              };
+              let signed = blob
+                  .open(&bmk, &context)
+                  .map_err(|error| format!("{key} token authenticated open failed: {error:?}"))?;
+              if signed.body.session_ref != *session_ref {
+                  return Err(format!("{key} token names a different session"));
+              }
+              live.insert(blob.object_id);
+              live.extend(signed.body.tails.iter().map(|reference| reference.object_id));
+              if let Some(commit) = signed.body.folded_commit {
+                  live.insert(commit.object_id);
+              }
+          }
+          Ok(())
+      }
+
+      fn read_session_fence_epoch(
+          target: &cloud::CloudTarget,
+          ks: &keystore::Keystore,
+          session_ref: [u8; 16],
+      ) -> Result<u64, String> {
+          Ok(read_session_token_fields(target, ks, session_ref)?.0)
+      }
+
+      fn read_session_token_fields(
+          target: &cloud::CloudTarget,
+          ks: &keystore::Keystore,
+          session_ref: [u8; 16],
+      ) -> Result<(u64, u64), String> {
+          let value = target
+              .session_token(ks.account_id, session_ref)
+              .map_err(|error| format!("session token read failed: {error:?}"))?;
+          let encoded = value["current"]
+              .as_str()
+              .ok_or_else(|| "session has no current token".to_string())?;
+          let bytes = cloud::hex_decode_public(encoded)
+              .ok_or_else(|| "current token blob is not valid hex".to_string())?;
+          let blob = engram_core::cloud::token::TokenBlob::decode(&bytes)
+              .map_err(|error| format!("current token is malformed: {error:?}"))?;
+          let header = engram_core::envelope::parse_header(&blob.wire)
+              .map_err(|_| "current token envelope header is malformed".to_string())?;
+          let bmk = ks
+              .bmk_for_epoch(header.key_epoch)
+              .ok_or_else(|| "current token key epoch is unavailable".to_string())?;
+          let context = engram_core::envelope::ObjectContext {
+              account_id: ks.account_id,
+              keyset_id: ks.keyset_id,
+              object_id: blob.object_id,
+              object_type: header.object_type,
+              key_epoch: header.key_epoch,
+              encoding: header.encoding,
+          };
+          let token = blob
+              .open(&bmk, &context)
+              .map_err(|error| format!("current token authenticated open failed: {error:?}"))?;
+          if token.body.session_ref != session_ref {
+              return Err("current token names a different session".into());
+          }
+          Ok((token.body.fence_epoch, token.body.last_seq))
+      }
 
 fn live_set_digest(live: &std::collections::BTreeSet<[u8; 16]>) -> [u8; 32] {
     let mut material = Vec::with_capacity(16 * live.len() + 24);

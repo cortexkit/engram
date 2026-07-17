@@ -148,10 +148,13 @@ impl RootSet {
         }
         for root in &peer.retired {
             if let Some(previous) = current_retired.get(&root.session_ref) {
-                if root.terminal_token_seq < previous.terminal_token_seq
-                    || (root.terminal_token_seq == previous.terminal_token_seq
-                        && root.terminal_header_hash != previous.terminal_header_hash)
-                {
+                if root.terminal_token_seq > previous.terminal_token_seq {
+                    return Err(RootError::TerminalContinuation);
+                }
+                if root.terminal_token_seq < previous.terminal_token_seq {
+                    return Err(RootError::Regression);
+                }
+                if root.terminal_header_hash != previous.terminal_header_hash {
                     return Err(RootError::Regression);
                 }
             }
@@ -248,5 +251,38 @@ mod tests {
             retired: vec![],
         };
         assert_eq!(base.compare_monotonic(&peer), Err(RootError::Regression));
+    }
+
+    #[test]
+    fn retired_root_cannot_change_or_continue() {
+        let base = RootSet {
+            retired: vec![RetiredTokenRoot {
+                session_ref: [1; 16],
+                terminal_header_hash: [2; 32],
+                terminal_token_seq: 3,
+            }],
+            ..RootSet::default()
+        };
+        let changed = RootSet {
+            retired: vec![RetiredTokenRoot {
+                session_ref: [1; 16],
+                terminal_header_hash: [9; 32],
+                terminal_token_seq: 3,
+            }],
+            ..RootSet::default()
+        };
+        assert_eq!(base.compare_monotonic(&changed), Err(RootError::Regression));
+        let continued = RootSet {
+            retired: vec![RetiredTokenRoot {
+                session_ref: [1; 16],
+                terminal_header_hash: [2; 32],
+                terminal_token_seq: 4,
+            }],
+            ..RootSet::default()
+        };
+        assert_eq!(
+            base.compare_monotonic(&continued),
+            Err(RootError::TerminalContinuation)
+        );
     }
 }

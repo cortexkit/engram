@@ -1246,6 +1246,36 @@ impl CloudTarget {
         Ok(())
     }
 
+    /// Upload one claimed session tail through the same claim/finalize
+    /// Worker path as ordinary objects. The claim sequence and session binding
+    /// are sent together so the account DO can protect the object at birth.
+    pub fn put_session_tail(
+        &self,
+        account_id: [u8; 16],
+        account_generation: u32,
+        upload: &crate::session::writer::TailUpload,
+    ) -> Result<(), CloudError> {
+        let url = format!("{}/o/{}", self.base_url, hex(&upload.object_id));
+        let response = self
+            .client()
+            .put(url)
+            .bearer_auth(&self.jwt)
+            .header("x-engram-generation", account_generation.to_string())
+            .header("x-engram-session-ref", hex(&upload.session_ref))
+            .header("x-engram-claim-seq", upload.claim_seq.to_string())
+            .body(upload.bytes.clone())
+            .send()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        if response.status().as_u16() != 200 {
+            return Err(CloudError::Rejected(
+                response.status().as_u16(),
+                response.text().unwrap_or_default(),
+            ));
+        }
+        let _ = account_id;
+        Ok(())
+    }
+
     /// Drive the §7 cloud half. Returns the DO's head-CAS response
     /// plus the advanced journal cursor. Every step is resumable:
     /// reserve is idempotent by (pub_id, attempt, intent), PUTs are

@@ -1106,6 +1106,15 @@ fn gateway_batch_floor_counts_only_novel_successes_and_burns_nothing_on_429() {
     );
 }
 
+proptest::proptest! {
+    #[test]
+    fn token_ack_probe_never_panics(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..512)) {
+        let mut body = vec![TokenHeadCasSubtype::TokenCas as u8];
+        body.extend(bytes);
+        let _ = TokenCasRequest::ack_through_seq(&body);
+    }
+}
+
 #[test]
 fn lease_machine_property_and_admission_table() {
     let states = [

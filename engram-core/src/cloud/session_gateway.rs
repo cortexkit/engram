@@ -135,6 +135,7 @@ pub enum SessionError {
     HandleGenerationMismatch,
     HandleKeyGenerationMismatch,
     HandleBurned,
+    NotRegistered,
     LedgerBindingMismatch,
     DuplicateUnresolvedOperation,
     /// Relative milliseconds until the oldest token leaves the batch window.
@@ -318,10 +319,18 @@ impl TokenCasRequest {
         if body.first() != Some(&(TokenHeadCasSubtype::TokenCas as u8)) {
             return Err(SessionError::Malformed);
         }
+        if body.len() < 1 + std::mem::size_of::<u64>() {
+            return Self::decode_fields(&body[1..]).map(|_| 0);
+        }
         // The canonical request length is found by decoding without a
         // trailer; the only accepted trailer is the final eight bytes.
-        let without = &body[1..body.len().saturating_sub(8)];
-        if Self::decode_fields(without).is_ok() {
+        let without = &body[1..body.len() - 8];
+        let trailer = Self::decode_fields(without).is_ok();
+        let complete = Self::decode_fields(&body[1..]).is_ok();
+        if trailer && complete {
+            return Err(SessionError::Malformed);
+        }
+        if trailer {
             return Ok(u64::from_le_bytes(
                 body[body.len() - 8..].try_into().unwrap(),
             ));
@@ -359,16 +368,6 @@ impl TokenCasRequest {
         }
         validate_protected_union(&protected_union)?;
         if !c.done() {
-            // A trailing eight-byte acknowledgement is accepted by the
-            // parser, but kept out of TokenCasRequest so the frozen request
-            // struct remains source-compatible with callers that expect the
-            // original request format.
-            if c.bytes.len().saturating_sub(c.at) != 8 {
-                return Err(SessionError::Malformed);
-            }
-            let _ = c.u64()?;
-        }
-        if !c.done() {
             return Err(SessionError::Malformed);
         }
         Ok(Self {
@@ -384,6 +383,24 @@ impl TokenCasRequest {
     pub fn decode(body: &[u8]) -> Result<Self, SessionError> {
         if body.first() != Some(&(TokenHeadCasSubtype::TokenCas as u8)) {
             return Err(SessionError::Malformed);
+        }
+        Self::decode_fields(&body[1..])
+    }
+
+    fn decode_with_optional_ack(body: &[u8]) -> Result<Self, SessionError> {
+        if body.first() != Some(&(TokenHeadCasSubtype::TokenCas as u8)) {
+            return Err(SessionError::Malformed);
+        }
+        if body.len() > std::mem::size_of::<u64>() {
+            let without = &body[1..body.len() - 8];
+            let trailer = Self::decode_fields(without).is_ok();
+            let complete = Self::decode_fields(&body[1..]).is_ok();
+            if trailer && complete {
+                return Err(SessionError::Malformed);
+            }
+            if trailer {
+                return Self::decode_fields(without);
+            }
         }
         Self::decode_fields(&body[1..])
     }
@@ -738,7 +755,19 @@ impl SessionGateway {
     ) -> Result<(), SessionError> {
         VerifyingKey::from_bytes(&handle_key)
             .map_err(|_| SessionError::Precondition("invalid handle verifying key"))?;
-        if session_ref == [0; 16] || self.state.registers.session_ref != [0; 16] {
+        if session_ref == [0; 16] {
+            return Err(SessionError::Precondition("session is already registered"));
+        }
+        if self.state.registers.session_ref != [0; 16] {
+            if self.state.registers.account_id == account_id
+                && self.state.registers.session_ref == session_ref
+                && self.state.registers.account_generation == generation
+                && self.state.registers.handle_key_generation == key_generation
+                && self.state.registers.handle_verifying_key == handle_key
+                && !self.state.registers.retired
+            {
+                return Ok(());
+            }
             return Err(SessionError::Precondition("session is already registered"));
         }
         self.state.registers.account_id = account_id;
@@ -928,12 +957,15 @@ impl SessionGateway {
         device_key: &VerifyingKey,
         ack_through_seq: u64,
     ) -> Result<SessionResult, SessionError> {
+        let op_class = operation_class(req.operation, op_body)?;
+        if self.state.registers.session_ref == [0; 16] && op_class != OP_CLASS_REGISTER {
+            return Err(SessionError::NotRegistered);
+        }
         // This check is intentionally before every ledger lookup.  A device
         // signature is attribution and proof of the exact request bytes; it
         // must never be skipped on an idempotent replay.
         self.verify_device_signature(req, op_body, device_key)?;
         let request_digest = SessionHandle::digest_for(req, op_body);
-        let op_class = operation_class(req.operation, op_body)?;
         self.acknowledge(req.signer_pubkey, op_class, ack_through_seq);
 
         if let Some(row) = self.state.execution_ledger.get(&handle.authorization_seq) {
@@ -1157,7 +1189,7 @@ impl SessionGateway {
     }
 
     fn apply_token_cas(&mut self, body: &[u8]) -> Result<SessionResult, SessionError> {
-        let request = TokenCasRequest::decode_fields(&body[1..])?;
+        let request = TokenCasRequest::decode_with_optional_ack(body)?;
         let header = &request.ancestry_header;
         let registers = &self.state.registers;
         if registers.retired || request.expected_term != registers.term {
@@ -1310,6 +1342,15 @@ impl SessionGateway {
         let mut protected_union = BTreeSet::new();
         protected_union.extend(current_union.iter().copied());
         protected_union.extend(predecessor_union.iter().copied());
+        // Each authenticated token union is capped at MAX_PROTECTED_UNION;
+        // merging current and predecessor can therefore transiently reach
+        // twice that size, but never beyond it. Keep the account-side bound
+        // explicit so a future parser cannot turn this into an unbounded set.
+        if protected_union.len() > 2 * MAX_PROTECTED_UNION {
+            return Err(SessionError::Precondition(
+                "settlement protected union exceeds merged bound",
+            ));
+        }
         self.state.settlement_outbox.insert(
             token_seq,
             SettlementOutboxEntry {

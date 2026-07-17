@@ -15,7 +15,7 @@ use engram_core::cloud::session_lease::{
 use engram_store::{EngramStore, LeaseRow};
 
 use crate::cloud::CloudTarget;
-use crate::session::writer::{TokenCasPublisher, UploadError};
+use crate::session::writer::{TailUpload, TailUploader, TokenCasPublisher, UploadError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportError {
@@ -110,16 +110,7 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
             Some(row) => (
                 ClientState {
                     lease: from_store_state(row.state),
-                    pub_ok: row
-                        .classification_cloud_durable
-                        .map(|durable| {
-                            if durable {
-                                PubOk::Ok
-                            } else {
-                                PubOk::QuotaBlocked
-                            }
-                        })
-                        .unwrap_or(PubOk::Ok),
+                    pub_ok: from_store_pub_ok(row.pub_ok),
                     term: row.classification_term.unwrap_or(0),
                     base_token_hash: row
                         .classification_token_hash
@@ -210,6 +201,37 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
                     session_lease::transition(self.state, LeaseEvent::AcquireTimedOut).state;
                 self.persist()?;
                 self.reconcile_acquire_inner(acquire_id, error)
+            }
+        }
+    }
+
+    pub fn acquire_takeover(&mut self, force: bool) -> Result<AcquireReply, DriverError> {
+        if self.state.lease != LeaseState::TakeoverVerify {
+            return Err(DriverError::AdmissionRefused);
+        }
+        let mut acquire_id = [0u8; 16];
+        getrandom::getrandom(&mut acquire_id).expect("OS CSPRNG");
+        self.acquire_id = Some(acquire_id);
+        self.persist()?;
+        match self.transport.acquire(self.session_ref, acquire_id, force) {
+            Ok(reply) => {
+                self.state = session_lease::transition(
+                    self.state,
+                    LeaseEvent::AcquireSucceeded { term: reply.term },
+                )
+                .state;
+                self.acquire_id = None;
+                self.persist()?;
+                Ok(reply)
+            }
+            Err(error) => {
+                self.state = session_lease::transition(
+                    self.state,
+                    LeaseEvent::AcquireTimedOut,
+                )
+                .state;
+                self.persist()?;
+                Err(DriverError::Transport(error))
             }
         }
     }
@@ -367,10 +389,11 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
         let TurnAdmission::Admit(classification) = session_lease::classify_turn(self.state) else {
             return Err(DriverError::AdmissionRefused);
         };
-        self.store.put_classification(
+        self.store.put_classification_axis(
             self.session_ref,
             classification.term,
             classification.base_token_hash,
+            to_store_pub_ok(self.state.pub_ok),
             classification.cloud_durable,
         )?;
         Ok(AdmissionClassification {
@@ -391,6 +414,21 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
     pub fn acknowledge(&self, seq: u64) -> Result<(), DriverError> {
         self.store.ack_through_seq(self.session_ref, seq)?;
         Ok(())
+    }
+
+    /// Turn-boundary evaluation is deliberately a durable read/classification
+    /// point, not a second clock. Persisting here makes the next admission
+    /// observe the same lease/publication axes after a crash.
+    pub fn stop_eval(&mut self) -> Result<AdmissionClassification, DriverError> {
+        self.admission()
+    }
+
+    pub fn operator_retry(&mut self) -> Result<(), DriverError> {
+        self.apply(LeaseEvent::OperatorRetry)
+    }
+
+    pub fn operator_abandon(&mut self) -> Result<(), DriverError> {
+        self.apply(LeaseEvent::OperatorAbandon)
     }
 }
 
@@ -437,9 +475,28 @@ fn to_row(
         classification_term: Some(state.term),
         classification_token_hash: Some(state.base_token_hash),
         classification_cloud_durable: Some(matches!(state.pub_ok, PubOk::Ok)),
+        pub_ok: to_store_pub_ok(state.pub_ok),
         last_token_hash: Some(state.base_token_hash),
         acquire_id,
         ack_through_seq,
+    }
+}
+
+fn from_store_pub_ok(value: engram_store::LeasePubOk) -> PubOk {
+    match value {
+        engram_store::LeasePubOk::Ok => PubOk::Ok,
+        engram_store::LeasePubOk::QuotaBlocked => PubOk::QuotaBlocked,
+        engram_store::LeasePubOk::EntitlementBlocked => PubOk::EntitlementBlocked,
+        engram_store::LeasePubOk::CorruptParked => PubOk::CorruptParked,
+    }
+}
+
+fn to_store_pub_ok(value: PubOk) -> engram_store::LeasePubOk {
+    match value {
+        PubOk::Ok => engram_store::LeasePubOk::Ok,
+        PubOk::QuotaBlocked => engram_store::LeasePubOk::QuotaBlocked,
+        PubOk::EntitlementBlocked => engram_store::LeasePubOk::EntitlementBlocked,
+        PubOk::CorruptParked => engram_store::LeasePubOk::CorruptParked,
     }
 }
 
@@ -578,6 +635,23 @@ pub struct CloudTokenCasPublisher {
     pub device_seed: [u8; 32],
     pub control_head: [u8; 32],
     pub account_generation: u32,
+}
+
+/// Production tail uploader. The Worker endpoint performs the account claim,
+/// R2 write, and finalize as one idempotent HTTP operation; retries therefore
+/// reuse the writer's persisted session claim sequence and object id.
+pub struct CloudTailUploader {
+    pub target: CloudTarget,
+    pub account_id: [u8; 16],
+    pub account_generation: u32,
+}
+
+impl TailUploader for CloudTailUploader {
+    fn put_tail(&mut self, upload: TailUpload) -> Result<(), UploadError> {
+        self.target
+            .put_session_tail(self.account_id, self.account_generation, &upload)
+            .map_err(|error| upload_cloud_error(error, false))
+    }
 }
 
 impl TokenCasPublisher for CloudTokenCasPublisher {
