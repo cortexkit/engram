@@ -30,7 +30,7 @@
 **engram-worker:**
 - Purpose: Serves as the cloud backend, validating signed requests, tracking object uploads, and maintaining durable account state.
 - Contains: Cloudflare Worker fetch hooks and account Durable Object bindings.
-- Key files: `engram-worker/src/lib.rs`, `engram-worker/src/account_do.rs`.
+- Key files: `engram-worker/src/lib.rs`, `engram-worker/src/account_do.rs`, `engram-worker/src/sql_state.rs`.
 
 ## Key File Locations
 
@@ -48,6 +48,7 @@
 - `engram-core/src/restore.rs`: State-based file restore transaction coordinator.
 - `engram-core/src/scheduler.rs`: Cadence and network-metering logic.
 - `engram-core/src/jwt.rs`: JWKS validation, JWT token verification, and engram-enable attestation decoding.
+- `engram-worker/src/sql_state.rs`: SQLite persistence layout for Account Durable Object state.
 
 **Tests:**
 - `engram-core/tests/golden_vectors.rs`: Vector assertions matching frozen schema states.

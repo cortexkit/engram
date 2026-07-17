@@ -56,17 +56,18 @@
 2. Request space reservation on the Account DO using device credentials — `engram-core/src/client_ops.rs` & `engram-worker/src/account_do.rs`
 3. Upload actual ciphertext blocks to R2, utilizing the two-step claim-finalize PUT handshake (`/put-claim` and `/put-finalize`) via the Worker edge to verify upload bindings — `engram-worker/src/objects.rs`
 4. Write a signed `PUB_INTENT` journal record (type `KIND_INTENT`) to the cloud journal before committing the manifest head — `engram-module/src/cloud.rs`
-5. Execute the `MANIFEST_HEAD_CAS` request to atomically advance the device's head cell and finalize the reservation — `engram-core/src/cloud/gateway.rs`
+5. Execute the `MANIFEST_HEAD_CAS` request to atomically advance the device's head cell, finalize the reservation, and prune the finalized reservation children — `engram-core/src/cloud/gateway.rs`
 6. Perform readback verification to reconcile the head state (Land vs Retry vs Equivocation) — `engram-module/src/cloud.rs`
 7. Write the `KIND_LANDED` journal record if the publish succeeded, and mark the generation as published in the local SQLite store — `engram-store/src/lib.rs`
 
 **Restore:**
 
 1. Verify manifest paths are relative and clean of traversal characters — `engram-core/src/restore.rs`
-2. Transition the restore job through the state machine (Prepared -> Installing -> Installed -> ValidatedOffline -> Committed) inside the SQLite database — `engram-store/src/lib.rs`
-3. Fetch missing objects from local staging directory or cloud — `engram-module/src/main.rs` (via `StagingSource`)
-4. Verify chunk BLAKE3 digests and decrypt data into the temporary target directory — `engram-core/src/restore.rs`
-5. Log the `Installing` state to the restore journal before mutational renames, perform final swap installation, and run user offline verification before committing — `engram-core/src/restore.rs`
+2. If the requested generation is a non-head (historical) generation, label the restore as historical with best-effort durability — `engram-module/src/main.rs`
+3. Transition the restore job through the state machine (Prepared -> Installing -> Installed -> ValidatedOffline -> Committed) inside the SQLite database — `engram-store/src/lib.rs`
+4. Fetch missing objects from local staging directory or cloud — `engram-module/src/main.rs` (via `StagingSource`). If objects are missing during preparation of an historical restore, abort with a `historical_chunks_collected` error.
+5. Verify chunk BLAKE3 digests and decrypt data into the temporary target directory — `engram-core/src/restore.rs`
+6. Log the `Installing` state to the restore journal before mutational renames, perform final swap installation, and run user offline verification before committing — `engram-core/src/restore.rs`
 
 **Account Genesis & Enrollment:**
 
@@ -75,6 +76,28 @@
 3. Construct `GENESIS_CREATE` signed request and send it along with the wrapper — `engram-core/src/client_ops.rs` & `engram-module/src/cloud.rs`
 4. Verify the engram-enable attestation from the `x-engram-enable-attestation` request header at the Worker edge, forward the verified bootstrap authority details to the Account DO, and store the genesis control record to establish the identity roster — `engram-worker/src/account_do.rs`, `engram-worker/src/auth.rs`, and `engram-core/src/cloud/gateway.rs`
 5. Keystore file is written locally with 0600 permissions to persist enrollment — `engram-module/src/keystore.rs`
+
+**Garbage Collection:**
+
+1. Retrieve the lease-bound inventory snapshot from the cloud plane Worker (using `gc_snapshot` if a lease is held, or `gc_preview` for preview) — `engram-module/src/cloud.rs`
+2. Resolve the active live set of objects by downloading and parsing current manifests — `engram-module/src/main.rs`
+3. Identify candidate dead chunk objects (present in cloud snapshot but absent in the live set) and ensure they are not protected or pinned — `engram-module/src/main.rs`
+4. Stage the GC sweep plan locally by writing to the Write-Ahead Log (`gc_plan_wal` table in `engram-store/src/lib.rs`) with state `PREPARED`.
+5. Upload the plan preimage to R2 under `{account}/gc-plan/{digest}` (capped at 64 preimages per account, with a 90-day sweep age) and transition WAL to `PreimageStored` — `engram-module/src/main.rs`
+6. Append a `GC_PLAN_SUBMIT` record to the control chain, and transition WAL to `RecordCommitted` — `engram-module/src/main.rs`
+7. Submit the plan to the Account DO, which validates it against the uploaded preimage, moves the candidates to `Quarantined` state (Phase 1) or `DeletePending` queue (Phase 2), and transitions WAL to `Applied` — `engram-core/src/cloud/gateway.rs` & `engram-module/src/main.rs`
+8. In Phase 2, quarantined candidates older than the grace period (`GC_GRACE_MS` = 21 days) are added to R2 delete queue (`pending_r2_delete`) and deleted in batches via `/gc-delete` edge endpoint — `engram-worker/src/account_do.rs`
+9. Write-Ahead recovery is performed at startup: WAL rows in non-terminal states are replayed/drained to completion or marked `Abandoned` / `Orphaned` — `engram-module/src/main.rs`
+
+**Reseed & Reconstruction:**
+
+1. Initiate the account recovery or device replacement reseed locally. The new device generates a signed `DoReseed` record.
+2. Read the external generation marker `{account}/generation` from R2 to get the minimum generation floor before checking out the gateway — `engram-worker/src/account_do.rs`
+3. Load the gateway state and apply `with_generation_floor` to ensure the reseed generation is strictly greater than the recorded floor — `engram-core/src/cloud/gateway.rs`
+4. Apply the `DoReseed` record to advance the account generation, insert provisional head cells for all devices, and write the new generation marker to R2 using conditional CAS headers to prevent concurrent reseed races — `engram-worker/src/account_do.rs`
+5. Freeze writes until other unrevoked devices confirm their head cell via `RESEED_CONFIRM` (§12.4 REOPEN RULE) or are overridden — `engram-core/src/cloud/gateway.rs`
+6. Evict the memory cache and transition the Durable Object to `Reconstructing` state, scheduling alarms to fetch and reconstruct the R2 object inventory — `engram-worker/src/account_do.rs`
+7. Reconstruction marks replayed heads as closure-incomplete (erasing old closures to freeze GC on those heads until they are closed by device republishing) — `engram-core/src/cloud/gateway.rs`
 
 ## Key Abstractions
 
@@ -90,8 +113,13 @@
 
 **Gateway / Durable Object State:**
 - Purpose: Serves as the cloud-side linearization point enforcing signed mutations, CAS headers, quota verification, and idempotency.
-- Location: `engram-core/src/cloud/gateway.rs`, `engram-core/src/cloud/account.rs`, `engram-worker/src/account_do.rs`
-- Pattern: In-memory state machine wrapped with transactional Cloudflare DO persistence. All GC metadata (leases, sweep plans, quarantines, and delete queues) are serialized atomically under a single transactional `gc_state` key. Enforces the post-reseed freeze (§12.4 REOPEN RULE) where writes are frozen until other unrevoked devices confirm their head cell via `RESEED_CONFIRM` or are overridden by the recovery authority via `RESEED_OVERRIDE`.
+- Location: `engram-core/src/cloud/gateway.rs`, `engram-core/src/cloud/account.rs`, `engram-worker/src/account_do.rs`, `engram-worker/src/sql_state.rs`
+- Pattern: State machine utilizing SQLite database storage inside the Cloudflare Durable Object. The gateway generates a typed database statement drain after processing a mutation, which is committed transactionally. Enforces the post-reseed freeze (§12.4 REOPEN RULE) where writes are frozen until other unrevoked devices confirm their head cell via `RESEED_CONFIRM`, are overridden by the recovery authority via `RESEED_OVERRIDE`, or the account reconstruction is pending.
+
+**Garbage Collection WAL:**
+- Purpose: Ensures atomicity and durability of garbage collection phases across local and cloud state transitions.
+- Location: `engram-store/src/lib.rs`, `engram-module/src/main.rs`
+- Pattern: Write-Ahead Log (WAL) tracking GC plan states (`Prepared` -> `PreimageStored` -> `RecordCommitted` -> `Applied` / `Abandoned` / `Orphaned`).
 
 **Restore Engine:**
 - Purpose: Orchestrates filesystem restoration, swap renames, undo-parks, and crash-resilient rollback journaling.
@@ -108,7 +136,7 @@
 **ck-engram Daemon:**
 - Location: `engram-module/src/main.rs`
 - Triggers: Spawned by fleet process launcher (`subc`).
-- Responsibilities: Parses CLI arguments, authenticates with subc, handles Hello handshake, registers management status operations (`backup.status`, `backup.run`, `restore.run`), and loops TCP stream for inbound control messages.
+- Responsibilities: Parses CLI arguments, authenticates with subc, handles Hello handshake, registers management status operations (`backup.status`, `backup.run`, `restore.run`, `gc.run`), and loops TCP stream for inbound control messages.
 
 **Cloud Plane Worker Edge:**
 - Location: `engram-worker/src/lib.rs`
