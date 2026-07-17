@@ -69,6 +69,8 @@ pub struct GcSnapshotPage {
     pub pin_generation: u64,
     #[serde(rename = "gcProtectionGeneration")]
     pub gc_protection_generation: u64,
+    #[serde(rename = "sessionProtectionGeneration", default)]
+    pub session_protection_generation: u64,
     #[serde(rename = "sweepEpoch")]
     pub sweep_epoch: u64,
     #[serde(rename = "inventoryCutoff")]

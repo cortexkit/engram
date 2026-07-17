@@ -57,6 +57,10 @@ pub struct SessionRegisters {
     pub cumulative_archive_index: Vec<[u8; 16]>,
     pub last_cas_was_fold: bool,
     pub retired: bool,
+    /// Highest account-issued claim sequence known to this session DO.  The
+    /// settlement cutoff is conservative until this push lands.
+    #[serde(default)]
+    pub covered_claim_seq: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -491,6 +495,7 @@ pub mod state {
             out.extend_from_slice(object_id);
         }
         out.push(u8::from(registers.retired));
+        out.extend_from_slice(&registers.covered_claim_seq.to_le_bytes());
         out
     }
 }
@@ -621,6 +626,8 @@ impl SessionGateway {
         key_generation: u32,
         verifying_key: [u8; 32],
     ) -> Result<(), SessionError> {
+        VerifyingKey::from_bytes(&verifying_key)
+            .map_err(|_| SessionError::Precondition("invalid handle verifying key"))?;
         if generation < self.state.registers.account_generation
             || key_generation < self.state.registers.handle_key_generation
         {
@@ -630,6 +637,16 @@ impl SessionGateway {
         self.state.registers.handle_key_generation = key_generation;
         self.state.registers.handle_verifying_key = verifying_key;
         self.state.dirty.registers = true;
+        Ok(())
+    }
+
+    /// Record the account's monotonic claim watermark.  Replayed or delayed
+    /// pushes cannot move it backwards, which keeps settlement conservative.
+    pub fn note_claim_seq(&mut self, claim_seq: u64) -> Result<(), SessionError> {
+        if claim_seq > self.state.registers.covered_claim_seq {
+            self.state.registers.covered_claim_seq = claim_seq;
+            self.state.dirty.registers = true;
+        }
         Ok(())
     }
 
@@ -662,6 +679,8 @@ impl SessionGateway {
         key_generation: u32,
         handle_key: [u8; 32],
     ) -> Result<(), SessionError> {
+        VerifyingKey::from_bytes(&handle_key)
+            .map_err(|_| SessionError::Precondition("invalid handle verifying key"))?;
         if session_ref == [0; 16] || self.state.registers.session_ref != [0; 16] {
             return Err(SessionError::Precondition("session is already registered"));
         }
@@ -1209,6 +1228,7 @@ impl SessionGateway {
         predecessor_union: &[[u8; 16]],
     ) -> Result<(), SessionError> {
         let session_ref = self.state.registers.session_ref;
+        let covered_claim_seq = self.state.registers.covered_claim_seq;
         let mut protected_union = BTreeSet::new();
         protected_union.extend(current_union.iter().copied());
         protected_union.extend(predecessor_union.iter().copied());
@@ -1217,7 +1237,7 @@ impl SessionGateway {
             SettlementOutboxEntry {
                 session_ref,
                 token_seq,
-                covered_claim_seq: u64::MAX,
+            covered_claim_seq,
                 protected_union: protected_union.into_iter().collect(),
                 term,
             },

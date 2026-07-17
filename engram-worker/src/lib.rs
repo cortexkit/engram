@@ -36,9 +36,12 @@ mod account_do;
 mod auth;
 mod objects;
 mod sql_state;
+mod session_do;
+mod session_sql_state;
 mod wrapper_routes;
 
 pub use account_do::EngramAccountDo;
+pub use session_do::EngramSessionDo;
 
 /// Wire caps re-exported for the fetch handler's early body-size
 /// rejection (before any buffering) — same constants the clients pin.
@@ -124,6 +127,27 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         (Method::Post, ["account", account_id, "op"]) => {
             forward_to_account_do(req, &env, account_id, "op").await
         }
+        (Method::Post, ["account", account_id, "authorize-session-op"]) => {
+            forward_to_account_do(req, &env, account_id, "authorize-session-op").await
+        }
+        (Method::Post, ["account", account_id, "session-register"]) => {
+            forward_to_account_do(req, &env, account_id, "session-register").await
+        }
+        (Method::Post, ["account", account_id, "session-retire"]) => {
+            forward_to_account_do(req, &env, account_id, "session-retire").await
+        }
+        (Method::Post, ["account", account_id, "put-abort"]) => {
+            forward_to_account_do(req, &env, account_id, "put-abort").await
+        }
+        (Method::Post, ["session", account_id, session_ref, "op"]) => {
+            forward_to_session_do(req, &env, account_id, session_ref, "op").await
+        }
+        (Method::Get, ["session", account_id, session_ref, "status"]) => {
+            forward_to_session_do(req, &env, account_id, session_ref, "status").await
+        }
+        (Method::Get, ["session", account_id, session_ref, "token"]) => {
+            forward_to_session_do(req, &env, account_id, session_ref, "token").await
+        }
         (Method::Get, ["account", account_id, "state"]) => {
             forward_to_account_do(req, &env, account_id, "state").await
         }
@@ -182,5 +206,28 @@ async fn forward_to_account_do(
 
     let ns = env.durable_object("ENGRAM_ACCOUNT")?;
     let stub = ns.id_from_name(account_id)?.get_stub()?;
+    stub.fetch_with_request(req).await
+}
+
+async fn forward_to_session_do(
+    req: Request,
+    env: &Env,
+    account_id: &str,
+    session_ref: &str,
+    _route: &str,
+) -> Result<Response> {
+    let claims = match auth::verify_request_jwt(&req, env).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if claims.sub != account_id {
+        return Response::error("account mismatch", 403);
+    }
+    if session_ref.len() != 32 || !session_ref.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Response::error("malformed session reference", 400);
+    }
+    let ns = env.durable_object("ENGRAM_SESSION")?;
+    let name = format!("{account_id}:{session_ref}");
+    let stub = ns.id_from_name(&name)?.get_stub()?;
     stub.fetch_with_request(req).await
 }

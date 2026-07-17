@@ -2732,6 +2732,7 @@ impl EngramState {
             chain_seq,
             chain_parent,
             gc_protection_generation: snapshot.1.gc_protection_generation,
+            session_protection_generation: snapshot.1.session_protection_generation,
             expected_pin_generation: snapshot.1.pin_generation,
             expected_heads,
             candidates,

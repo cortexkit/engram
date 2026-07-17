@@ -16,6 +16,7 @@ use engram_core::cloud::gateway::{
     BootstrapAuthz, DeleteConfirmOk, DeleteQueueEntry, Gateway, GatewayError, GatewayOk,
     GatewayState, ObjectState, PutClaimOk, UploadBinding,
 };
+use engram_core::cloud::session_gateway::SettlementOutboxEntry;
 use serde::Deserialize;
 use std::cell::RefCell;
 use worker::*;
@@ -80,6 +81,9 @@ impl DurableObject for EngramAccountDo {
             (Method::Post, p) if p.ends_with("/put-finalize") => {
                 self.handle_put_mutation(&mut req, true).await
             }
+            (Method::Post, p) if p.ends_with("/put-abort") => {
+                self.handle_put_abort(&mut req).await
+            }
             (Method::Post, p) if p.ends_with("/delete-validate") => {
                 self.handle_delete_mutation(&mut req, false).await
             }
@@ -112,6 +116,21 @@ impl DurableObject for EngramAccountDo {
                     .to_string();
                 let body = req.bytes().await?;
                 self.handle_op(&account, &body, bootstrap).await
+            }
+            (Method::Post, p) if p.ends_with("/authorize-session-op") => {
+                self.authorize_session_op(&mut req).await
+            }
+            (Method::Post, p) if p.ends_with("/session-settlement") => {
+                self.apply_session_settlement(&mut req).await
+            }
+            (Method::Post, p) if p.ends_with("/session-register") => {
+                self.handle_session_register(&mut req).await
+            }
+            (Method::Post, p) if p.ends_with("/session-retire") => {
+                self.handle_session_retire(&mut req).await
+            }
+            (Method::Post, p) if p.ends_with("/session-reseed-ack") => {
+                self.handle_session_reseed_ack(&mut req).await
             }
             (Method::Get, p) if p.contains("/authorize-upload/") => {
                 // §2b: is this publication-class object authorized by an
@@ -225,12 +244,209 @@ impl DurableObject for EngramAccountDo {
         }
         self.ready_gateway(gateway);
         self.reconstruction_account.borrow_mut().take();
+        if let Err(error) = self.push_reseed_sessions().await {
+            self.state.storage().set_alarm(1000i64).await?;
+            return Err(error);
+        }
         self.state.storage().delete_alarm().await?;
         Response::ok("reconstruction complete")
     }
 }
 
 impl EngramAccountDo {
+    async fn authorize_session_op(&self, request: &mut Request) -> Result<Response> {
+        let session_ref = request
+            .url()?
+            .query_pairs()
+            .find(|(key, _)| key == "sessionRef")
+            .map(|(_, value)| value.into_owned())
+            .ok_or_else(|| Error::RustError("sessionRef is required".into()))?;
+        let session_ref = required_hex::<16>(&session_ref, "session reference")?;
+        let body = request.bytes().await?;
+        let (req, op_body) = split_signed_wire(&body)?;
+        let now = Date::now().as_millis();
+        let mut gateway = self.checkout_gateway(BootstrapAuthz::default()).await?;
+        let handle = match gateway.authorize_session_op(&req, op_body, session_ref, now) {
+            Ok(handle) => handle,
+            Err(error) => {
+                self.drop_cache();
+                let (message, status) = gateway_error(&error);
+                return Response::error(message, status);
+            }
+        };
+        if let Err(error) = self.persist_state(&mut gateway).await {
+            self.drop_cache();
+            return Err(error);
+        }
+        self.ready_gateway(gateway);
+        Response::from_json(&serde_json::json!({
+            "handle": hex(&handle.to_bytes()),
+            "authorizationSeq": handle.authorization_seq,
+            "requestDigest": hex(&handle.request_digest),
+        }))
+    }
+
+    async fn apply_session_settlement(&self, request: &mut Request) -> Result<Response> {
+        let entry: SettlementOutboxEntry = request.json().await?;
+        let mut gateway = self.checkout_gateway(BootstrapAuthz::default()).await?;
+        if let Err(error) = gateway.apply_session_settlement(&entry) {
+            self.drop_cache();
+            let (message, status) = gateway_error(&error);
+            return Response::error(message, status);
+        }
+        if let Err(error) = self.persist_state(&mut gateway).await {
+            self.drop_cache();
+            return Err(error);
+        }
+        self.ready_gateway(gateway);
+        Response::from_json(&serde_json::json!({
+            "ok":"settlement_applied",
+            "sessionRef":hex(&entry.session_ref),
+            "tokenSeq":entry.token_seq,
+        }))
+    }
+
+    async fn handle_session_register(&self, request: &mut Request) -> Result<Response> {
+        let body = request.bytes().await?;
+        let (req, op_body) = split_signed_wire(&body)?;
+        let mut gateway = self.checkout_gateway(BootstrapAuthz::default()).await?;
+        let result = match gateway.session_register(&req, op_body, Date::now().as_millis()) {
+            Ok(result) => result,
+            Err(error) => {
+                self.drop_cache();
+                let (message, status) = gateway_error(&error);
+                return Response::error(message, status);
+            }
+        };
+        let GatewayOk::SessionRegistered {
+            session_ref,
+            account_generation,
+            handle_key_generation,
+            handle_verifying_key,
+        } = result else {
+            self.drop_cache();
+            return Response::error("session registration failed", 500);
+        };
+        if let Err(error) = self.persist_state(&mut gateway).await {
+            self.drop_cache();
+            return Err(error);
+        }
+        self.ready_gateway(gateway);
+        self.push_session_registration(
+            session_ref,
+            account_generation,
+            handle_key_generation,
+            handle_verifying_key,
+        )
+        .await?;
+        Response::from_json(&serde_json::json!({"ok":"session_registered","sessionRef":hex(&session_ref)}))
+    }
+
+    async fn handle_session_retire(&self, request: &mut Request) -> Result<Response> {
+        let body = request.bytes().await?;
+        let (req, op_body) = split_signed_wire(&body)?;
+        let mut gateway = self.checkout_gateway(BootstrapAuthz::default()).await?;
+        let result = match gateway.session_retire(&req, op_body, Date::now().as_millis()) {
+            Ok(result) => result,
+            Err(error) => {
+                self.drop_cache();
+                let (message, status) = gateway_error(&error);
+                return Response::error(message, status);
+            }
+        };
+        if let Err(error) = self.persist_state(&mut gateway).await {
+            self.drop_cache();
+            return Err(error);
+        }
+        self.ready_gateway(gateway);
+        Response::from_json(&serde_json::json!({"ok":format!("{result:?}")}))
+    }
+
+    async fn handle_session_reseed_ack(&self, request: &mut Request) -> Result<Response> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Ack {
+            session_ref: String,
+            generation: u32,
+            key_generation: u32,
+        }
+        let ack: Ack = request.json().await?;
+        let session_ref = required_hex::<16>(&ack.session_ref, "session reference")?;
+        let mut gateway = self.checkout_gateway(BootstrapAuthz::default()).await?;
+        gateway
+            .acknowledge_session_reseed(session_ref, ack.generation, ack.key_generation)
+            .map_err(internal_gateway_error)?;
+        self.persist_state(&mut gateway).await?;
+        self.ready_gateway(gateway);
+        Response::from_json(&serde_json::json!({"ok":"session_reseed_acknowledged"}))
+    }
+
+    async fn push_session_registration(
+        &self,
+        session_ref: [u8; 16],
+        generation: u32,
+        key_generation: u32,
+        verifying_key: [u8; 32],
+    ) -> Result<()> {
+        let ns = self.env.durable_object("ENGRAM_SESSION")?;
+        let account_id = self.account_id_from_state().await?;
+        let name = format!("{}:{}", hex(&account_id), hex(&session_ref));
+        let stub = ns.id_from_name(&name)?.get_stub()?;
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post);
+        let body = {
+            let mut out = Vec::with_capacity(72);
+            out.extend_from_slice(&account_id);
+            out.extend_from_slice(&session_ref);
+            out.extend_from_slice(&generation.to_le_bytes());
+            out.extend_from_slice(&key_generation.to_le_bytes());
+            out.extend_from_slice(&verifying_key);
+            out
+        };
+        init.with_body(Some(body.into()));
+        let request = Request::new_with_init("https://do/session/register", &init)?;
+        let response = stub.fetch_with_request(request).await?;
+        if response.status_code() != 200 {
+            return Err(Error::RustError(format!("session registration push returned {}", response.status_code())));
+        }
+        let roster = Gateway::load(self.load_state().await?)
+            .map_err(|e| Error::RustError(format!("account hydrate failed: {e:?}")))?
+            .roster_devices();
+        for (pseudonym, device_key) in roster {
+            let mut device_init = RequestInit::new();
+            device_init.with_method(Method::Post);
+            device_init.with_body(Some(serde_json::to_string(&serde_json::json!({
+                "pseudonym": hex(&pseudonym),
+                "verifyingKey": hex(&device_key),
+            }))?.into()));
+            let device_request = Request::new_with_init(
+                "https://do/session/register-device",
+                &device_init,
+            )?;
+            let device_response = stub.fetch_with_request(device_request).await?;
+            if device_response.status_code() != 200 {
+                return Err(Error::RustError(format!(
+                    "session device push returned {}",
+                    device_response.status_code()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    async fn account_id_from_state(&self) -> Result<[u8; 16]> {
+        let view = self.load_state().await?.snapshot();
+        let record = view
+            .chain
+            .first()
+            .and_then(|wire| engram_core::control::record_from_bytes(wire))
+            .ok_or_else(|| Error::RustError("account genesis is missing".into()))?;
+        match record.body {
+            engram_core::control::RecordBody::Genesis { account_id, .. } => Ok(account_id),
+            _ => Err(Error::RustError("account genesis is malformed".into())),
+        }
+    }
+
     async fn read_gc_snapshot(&self, request: &Request, lease_bound: bool) -> Result<Response> {
         let url = request.url()?;
         let query = url.query_pairs();
@@ -288,6 +504,45 @@ impl EngramAccountDo {
                 Response::error(message, status)
             }
         }
+    }
+
+    async fn push_reseed_sessions(&self) -> Result<()> {
+        let view = self.load_state().await?.snapshot();
+        if view.session_reseed_unacked.is_empty() {
+            return Ok(());
+        }
+        let gateway = Gateway::load(GatewayState::from_hydration(view.clone()))
+            .map_err(|e| Error::RustError(format!("account hydrate failed: {e:?}")))?;
+        let account_id = view
+            .chain
+            .first()
+            .and_then(|wire| engram_core::control::record_from_bytes(wire))
+            .and_then(|record| match record.body {
+                engram_core::control::RecordBody::Genesis { account_id, .. } => Some(account_id),
+                _ => None,
+            })
+            .ok_or_else(|| Error::RustError("account genesis is missing".into()))?;
+        let ns = self.env.durable_object("ENGRAM_SESSION")?;
+        for session_ref in gateway.pending_session_reseed() {
+            let name = format!("{}:{}", hex(&account_id), hex(session_ref));
+            let stub = ns.id_from_name(&name)?.get_stub()?;
+            let mut init = RequestInit::new();
+            init.with_method(Method::Post);
+            init.with_body(Some(serde_json::to_string(&serde_json::json!({
+                "generation": view.account_generation,
+                "keyGeneration": view.handle_key_generation,
+                "verifyingKey": hex(&gateway.handle_verifying_key()),
+            }))?.into()));
+            let request = Request::new_with_init("https://do/session/install-key", &init)?;
+            let response = stub.fetch_with_request(request).await?;
+            if response.status_code() != 200 {
+                return Err(Error::RustError(format!(
+                    "session reseed push returned {}",
+                    response.status_code()
+                )));
+            }
+        }
+        Ok(())
     }
 
     async fn read_gc_plan_status(&self, request: &Request) -> Result<Response> {
@@ -398,6 +653,10 @@ struct PutMutation {
     bytes: u64,
     wire_b3: String,
     now_do_ms: u64,
+    /// Both fields are required for a session-tail claim and both are absent
+    /// for ordinary publication uploads.
+    session_ref: Option<String>,
+    claim_seq: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -409,6 +668,13 @@ struct DeleteMutation {
     object_type: u8,
     bytes: u64,
     wire_b3: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PutAbortMutation {
+    session_ref: String,
+    object_id: String,
 }
 
 impl EngramAccountDo {
@@ -627,6 +893,20 @@ impl EngramAccountDo {
                         self.reconstruction_account.borrow_mut().take();
                         self.state.storage().delete_alarm().await?;
                     }
+                    let registration = match &ok {
+                        GatewayOk::SessionRegistered {
+                            session_ref,
+                            account_generation,
+                            handle_key_generation,
+                            handle_verifying_key,
+                        } => Some((
+                            *session_ref,
+                            *account_generation,
+                            *handle_key_generation,
+                            *handle_verifying_key,
+                        )),
+                        _ => None,
+                    };
                     let payload = match ok {
                         GatewayOk::GenesisCreated { head } => {
                             serde_json::json!({"ok":"genesis_created","head":hex(&head)})
@@ -683,8 +963,33 @@ impl EngramAccountDo {
                         GatewayOk::PurgeAccepted => {
                             serde_json::json!({"ok":"purge_accepted","status":"run DELETE /account/<account-id>/purge to execute; state is queryable until deletion completes"})
                         }
+                        GatewayOk::SessionRegistered {
+                            session_ref,
+                            account_generation,
+                            handle_key_generation,
+                            handle_verifying_key,
+                        } => serde_json::json!({
+                            "ok":"session_registered",
+                            "sessionRef":hex(&session_ref),
+                            "accountGeneration":account_generation,
+                            "handleKeyGeneration":handle_key_generation,
+                            "handleVerifyingKey":hex(&handle_verifying_key),
+                        }),
+                        GatewayOk::SessionRetired { session_ref } => serde_json::json!({
+                            "ok":"session_retired",
+                            "sessionRef":hex(&session_ref),
+                        }),
                     };
                     self.ready_gateway(gateway);
+                    if let Some((session_ref, generation, key_generation, verifying_key)) = registration {
+                        self.push_session_registration(
+                            session_ref,
+                            generation,
+                            key_generation,
+                            verifying_key,
+                        )
+                        .await?;
+                    }
                     return Response::from_json(&payload);
                 }
                 Err(error) => {
@@ -714,6 +1019,14 @@ impl EngramAccountDo {
             bytes: mutation.bytes,
             wire_b3: required_hex::<32>(&mutation.wire_b3, "wire digest")?,
         };
+        if mutation.session_ref.is_some() != mutation.claim_seq.is_some() {
+            return Response::error("session reference and claim sequence must be supplied together", 400);
+        }
+        let session_ref = mutation
+            .session_ref
+            .as_deref()
+            .map(|value| required_hex::<16>(value, "session reference"))
+            .transpose()?;
         let mut gateway = self.checkout_gateway(BootstrapAuthz::default()).await?;
         // This path is client-facing (the object PUT), so gateway
         // rejections carry typed HTTP status (a write-once/binding
@@ -728,11 +1041,13 @@ impl EngramAccountDo {
                 }
             }
         } else {
-            match gateway.put_claim(
+            match gateway.put_claim_with_session(
                 mutation.account_generation,
                 object_id,
                 binding,
                 mutation.now_do_ms,
+                session_ref,
+                mutation.claim_seq,
             ) {
                 Ok(result) => serde_json::json!({
                     "ok": match result {
@@ -753,7 +1068,46 @@ impl EngramAccountDo {
             return Err(error);
         }
         self.ready_gateway(gateway);
+        if let (Some(session_ref), Some(claim_seq)) = (session_ref, mutation.claim_seq) {
+            self.push_claim_watermark(session_ref, claim_seq).await?;
+        }
         Response::from_json(&payload)
+    }
+
+    async fn handle_put_abort(&self, request: &mut Request) -> Result<Response> {
+        let mutation: PutAbortMutation = request.json().await?;
+        let session_ref = required_hex::<16>(&mutation.session_ref, "session reference")?;
+        let object_id = required_hex::<16>(&mutation.object_id, "object id")?;
+        let mut gateway = self.checkout_gateway(BootstrapAuthz::default()).await?;
+        if let Err(error) = gateway.abort_session_claim(session_ref, object_id) {
+            self.drop_cache();
+            let (message, status) = gateway_error(&error);
+            return Response::error(message, status);
+        }
+        self.persist_state(&mut gateway).await?;
+        self.ready_gateway(gateway);
+        Response::from_json(&serde_json::json!({"ok":"session_claim_aborted"}))
+    }
+
+    async fn push_claim_watermark(&self, session_ref: [u8; 16], claim_seq: u64) -> Result<()> {
+        let account_id = self.account_id_from_state().await?;
+        let ns = self.env.durable_object("ENGRAM_SESSION")?;
+        let name = format!("{}:{}", hex(&account_id), hex(&session_ref));
+        let stub = ns.id_from_name(&name)?.get_stub()?;
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post);
+        init.with_body(Some(serde_json::to_string(&serde_json::json!({
+            "claimSeq": claim_seq,
+        }))?.into()));
+        let request = Request::new_with_init("https://do/session/claim-seq", &init)?;
+        let response = stub.fetch_with_request(request).await?;
+        if response.status_code() != 200 {
+            return Err(Error::RustError(format!(
+                "session claim watermark push returned {}",
+                response.status_code()
+            )));
+        }
+        Ok(())
     }
 
     async fn handle_delete_mutation(
@@ -1317,6 +1671,27 @@ impl EngramAccountDo {
             "gcPlanSigner": signer,
             "quarantines": quarantines,
             "pendingR2Deletes": gateway.snapshot().pending_r2_delete.len(),
+            "sessionReseedUnacked": gateway
+                .pending_session_reseed()
+                .iter()
+                .map(|session| hex(session))
+                .collect::<Vec<_>>(),
+            "gcBlockers": gateway
+                .pending_session_reseed()
+                .iter()
+                .map(|session| format!("session reseed acknowledgement pending: {}", hex(session)))
+                .collect::<Vec<_>>(),
+            "sessions": gateway
+                .session_index()
+                .values()
+                .map(|session| serde_json::json!({
+                    "sessionRef": hex(&session.session_ref),
+                    "registeredAtGeneration": session.registered_at_generation,
+                    "state": if session.state == 0 { "live" } else { "retired" },
+                    "terminalRoot": session.terminal_root.as_deref().map(hex),
+                    "lastSettledTokenSeq": session.last_settled_token_seq,
+                }))
+                .collect::<Vec<_>>(),
         }))
     }
 
@@ -1379,6 +1754,22 @@ fn do_reseed_body(body: &[u8]) -> Result<bool> {
     let request = engram_core::signed_req::req_from_bytes(request_wire)
         .ok_or_else(|| Error::RustError("malformed signed request".into()))?;
     Ok(request.operation == engram_core::signed_req::Operation::DoReseed)
+}
+
+fn split_signed_wire(body: &[u8]) -> Result<(engram_core::signed_req::SignedReq, &[u8])> {
+    if body.len() < 4 {
+        return Err(Error::RustError("malformed signed request".into()));
+    }
+    let request_len = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
+    let request_wire = body
+        .get(4..4 + request_len)
+        .ok_or_else(|| Error::RustError("malformed signed request".into()))?;
+    let request = engram_core::signed_req::req_from_bytes(request_wire)
+        .ok_or_else(|| Error::RustError("malformed signed request".into()))?;
+    let op_body = body
+        .get(4 + request_len..)
+        .ok_or_else(|| Error::RustError("missing operation body".into()))?;
+    Ok((request, op_body))
 }
 
 fn gc_plan_body(body: &[u8]) -> Result<Option<([u8; 32], &[u8])>> {
@@ -1460,8 +1851,9 @@ fn gc_snapshot_json(page: &engram_core::cloud::gateway::GcSnapshotPage) -> serde
         })
         .collect::<Vec<_>>();
     serde_json::json!({
-        "pinGeneration": page.pin_generation,
-        "gcProtectionGeneration": page.gc_protection_generation,
+            "pinGeneration": page.pin_generation,
+            "gcProtectionGeneration": page.gc_protection_generation,
+            "sessionProtectionGeneration": page.session_protection_generation,
         "sweepEpoch": page.sweep_epoch,
         "inventoryCutoff": page.inventory_cutoff,
         "serverNowMs": page.server_now_ms,

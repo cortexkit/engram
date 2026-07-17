@@ -1,6 +1,7 @@
 use engram_core::cloud::gateway::{
     ActiveGcPlan, AppliedPlan, DeleteQueueEntry, Gateway, GatewayHydration, GatewayState, GcLease,
-    ObjectState, ReconstructionCursor, ReservationRow, RestorePinRow, SweepState, UploadBinding,
+    ObjectState, ReconstructionCursor, ReservationRow, RestorePinRow, SessionIndexRow,
+    SessionTailLedgerRow, SweepState, UploadBinding,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -220,6 +221,44 @@ struct DeviceSqlRow {
     #[serde(with = "serde_bytes")]
     device_pseudonym: Vec<u8>,
 }
+#[derive(Deserialize)]
+struct SessionIndexSqlRow {
+    #[serde(with = "serde_bytes")]
+    session_ref: Vec<u8>,
+    registered_at_generation: i64,
+    state: i64,
+    #[serde(with = "serde_bytes")]
+    terminal_root: Option<Vec<u8>>,
+    #[serde(with = "serde_bytes")]
+    last_settled_token_seq: Vec<u8>,
+}
+#[derive(Deserialize)]
+struct SessionTailSqlRow {
+    #[serde(with = "serde_bytes")]
+    object_id: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    session_ref: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    claim_seq: Vec<u8>,
+    upload: i64,
+    protection: i64,
+}
+#[derive(Deserialize)]
+struct SessionReseedSqlRow {
+    #[serde(with = "serde_bytes")]
+    session_ref: Vec<u8>,
+}
+#[derive(Deserialize)]
+struct SessionRecoverySqlRow {
+    #[serde(with = "serde_bytes")]
+    session_ref: Vec<u8>,
+    registered_at_generation: i64,
+    state: i64,
+    #[serde(with = "serde_bytes")]
+    terminal_root: Option<Vec<u8>>,
+    #[serde(with = "serde_bytes")]
+    last_settled_token_seq: Vec<u8>,
+}
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_marker (version INTEGER PRIMARY KEY CHECK (version = 3));
@@ -244,6 +283,10 @@ CREATE TABLE IF NOT EXISTS restore_pins (pin_id BLOB NOT NULL, object_id BLOB NO
 CREATE INDEX IF NOT EXISTS restore_pins_by_object ON restore_pins(object_id);
 CREATE TABLE IF NOT EXISTS reseed_unconfirmed (device_pseudonym BLOB PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS applied_plans (plan_digest BLOB PRIMARY KEY, phase INTEGER NOT NULL, chain_seq BLOB NOT NULL, affected_count INTEGER NOT NULL, applied_at_ms BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS session_index (session_ref BLOB PRIMARY KEY, registered_at_generation INTEGER NOT NULL, state INTEGER NOT NULL, terminal_root BLOB, last_settled_token_seq BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS session_tail_ledger (object_id BLOB PRIMARY KEY, session_ref BLOB NOT NULL, claim_seq BLOB NOT NULL, upload INTEGER NOT NULL, protection INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS session_reseed_unacked (session_ref BLOB PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS session_recovery_records (ordinal INTEGER PRIMARY KEY, session_ref BLOB NOT NULL, registered_at_generation INTEGER NOT NULL, state INTEGER NOT NULL, terminal_root BLOB, last_settled_token_seq BLOB NOT NULL);
 "#;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -259,6 +302,16 @@ struct RegisterState {
     purging: bool,
     reseed_inventory_pending: bool,
     reconstruction_cursor: Option<ReconstructionCursor>,
+    #[serde(default)]
+    session_claim_seq_hi: Vec<(Vec<u8>, u64)>,
+    #[serde(default)]
+    handle_signing_key: [u8; 32],
+    #[serde(default)]
+    handle_key_generation: u32,
+    #[serde(default)]
+    authorization_seq_hi: u64,
+    #[serde(default)]
+    session_protection_generation: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -384,6 +437,15 @@ pub async fn load(state: &State) -> Result<GatewayState> {
         purging: register.purging,
         reseed_inventory_pending: register.reseed_inventory_pending,
         reconstruction_cursor: register.reconstruction_cursor,
+        session_claim_seq_hi: register
+            .session_claim_seq_hi
+            .into_iter()
+            .map(|(key, value)| Ok((id(key, "session claim watermark")?, value)))
+            .collect::<Result<_>>()?,
+        handle_signing_key: register.handle_signing_key,
+        handle_key_generation: register.handle_key_generation,
+        authorization_seq_hi: register.authorization_seq_hi,
+        session_protection_generation: register.session_protection_generation,
         ..Default::default()
     };
     let object_rows: Vec<ObjectSqlRow> = sql
@@ -602,6 +664,62 @@ pub async fn load(state: &State) -> Result<GatewayState> {
                 applied_at_ms: u64be(&row.applied_at_ms)?,
             },
         );
+    }
+    let sessions: Vec<SessionIndexSqlRow> = sql
+        .exec("SELECT session_ref,registered_at_generation,state,terminal_root,last_settled_token_seq FROM session_index", None)?
+        .to_array()?;
+    for row in sessions {
+        let session_ref = id(row.session_ref, "session reference")?;
+        let state = u8_sql(row.state, "session state")?;
+        if state > 1 {
+            return Err(err("invalid session index state"));
+        }
+        let terminal_root = row.terminal_root.map(|root| {
+            if root.len() != 48 {
+                Err(err("invalid terminal session root"))
+            } else {
+                Ok(root)
+            }
+        }).transpose()?;
+        view.session_index.insert(session_ref, SessionIndexRow {
+            session_ref,
+            registered_at_generation: u32_sql(row.registered_at_generation, "session generation")?,
+            state,
+            terminal_root,
+            last_settled_token_seq: u64be(&row.last_settled_token_seq)?,
+        });
+    }
+    let tails: Vec<SessionTailSqlRow> = sql
+        .exec("SELECT object_id,session_ref,claim_seq,upload,protection FROM session_tail_ledger", None)?
+        .to_array()?;
+    for row in tails {
+        let object_id = id(row.object_id, "session tail object")?;
+        view.session_tail_ledger.insert(object_id, SessionTailLedgerRow {
+            object_id,
+            session_ref: id(row.session_ref, "session tail session")?,
+            claim_seq: u64be(&row.claim_seq)?,
+            upload: u8_sql(row.upload, "session upload state")?,
+            protection: u8_sql(row.protection, "session protection state")?,
+        });
+    }
+    let pending: Vec<SessionReseedSqlRow> = sql
+        .exec("SELECT session_ref FROM session_reseed_unacked", None)?
+        .to_array()?;
+    view.session_reseed_unacked = pending
+        .into_iter()
+        .map(|row| id(row.session_ref, "pending session reference"))
+        .collect::<Result<_>>()?;
+    let recovery: Vec<SessionRecoverySqlRow> = sql
+        .exec("SELECT session_ref,registered_at_generation,state,terminal_root,last_settled_token_seq FROM session_recovery_records ORDER BY ordinal", None)?
+        .to_array()?;
+    for row in recovery {
+        view.session_recovery_records.push(SessionIndexRow {
+            session_ref: id(row.session_ref, "recovery session reference")?,
+            registered_at_generation: u32_sql(row.registered_at_generation, "recovery generation")?,
+            state: u8_sql(row.state, "recovery session state")?,
+            terminal_root: row.terminal_root,
+            last_settled_token_seq: u64be(&row.last_settled_token_seq)?,
+        });
     }
     let state = GatewayState::from_hydration(view);
     Gateway::load(state.clone()).map_err(|e| err(format!("gateway hydrate failed: {e:?}")))?;
@@ -871,6 +989,15 @@ pub async fn persist(state: &State, gateway: &mut Gateway) -> Result<()> {
         purging: view.purging,
         reseed_inventory_pending: view.reseed_inventory_pending,
         reconstruction_cursor: view.reconstruction_cursor.clone(),
+        session_claim_seq_hi: view
+            .session_claim_seq_hi
+            .iter()
+            .map(|(key, value)| (key.to_vec(), *value))
+            .collect(),
+        handle_signing_key: view.handle_signing_key,
+        handle_key_generation: view.handle_key_generation,
+        authorization_seq_hi: view.authorization_seq_hi,
+        session_protection_generation: view.session_protection_generation,
     };
     let register_payload = encode(&register)?;
     // Raw SQL BEGIN/COMMIT is rejected by the DO runtime; the blessed
@@ -930,6 +1057,10 @@ fn persist_full_rows(
         "restore_pins",
         "reseed_unconfirmed",
         "applied_plans",
+        "session_index",
+        "session_tail_ledger",
+        "session_reseed_unacked",
+        "session_recovery_records",
     ] {
         exec(sql, &format!("DELETE FROM {table}"), vec![])?;
     }
@@ -1059,6 +1190,18 @@ fn persist_full_rows(
     }
     for (digest, row) in &view.applied_plans {
         exec(sql,"INSERT INTO applied_plans(plan_digest,phase,chain_seq,affected_count,applied_at_ms) VALUES(?,?,?,?,?)",vec![digest.to_vec().into(),(row.phase as i64).into(),be(row.chain_seq).into(),(row.affected_count as i64).into(),be(row.applied_at_ms).into()])?;
+    }
+    for (session_ref, row) in &view.session_index {
+        exec(sql, "INSERT INTO session_index(session_ref,registered_at_generation,state,terminal_root,last_settled_token_seq) VALUES(?,?,?,?,?)", vec![session_ref.to_vec().into(), (row.registered_at_generation as i64).into(), (row.state as i64).into(), row.terminal_root.clone().into(), be(row.last_settled_token_seq).into()])?;
+    }
+    for (object_id, row) in &view.session_tail_ledger {
+        exec(sql, "INSERT INTO session_tail_ledger(object_id,session_ref,claim_seq,upload,protection) VALUES(?,?,?,?,?)", vec![object_id.to_vec().into(), row.session_ref.to_vec().into(), be(row.claim_seq).into(), (row.upload as i64).into(), (row.protection as i64).into()])?;
+    }
+    for session_ref in &view.session_reseed_unacked {
+        exec(sql, "INSERT INTO session_reseed_unacked(session_ref) VALUES(?)", vec![session_ref.to_vec().into()])?;
+    }
+    for (ordinal, row) in view.session_recovery_records.iter().enumerate() {
+        exec(sql, "INSERT INTO session_recovery_records(ordinal,session_ref,registered_at_generation,state,terminal_root,last_settled_token_seq) VALUES(?,?,?,?,?,?)", vec![(ordinal as i64).into(), row.session_ref.to_vec().into(), (row.registered_at_generation as i64).into(), (row.state as i64).into(), row.terminal_root.clone().into(), be(row.last_settled_token_seq).into()])?;
     }
     exec(
         sql,
@@ -1247,6 +1390,10 @@ enum DeltaOp {
     Pin([u8; 16]),
     ReseedUnconfirmed,
     AppliedPlan([u8; 32]),
+    SessionIndex([u8; 16]),
+    SessionTail([u8; 16]),
+    SessionReseed,
+    SessionRecovery,
 }
 
 fn generate_delta_plan(
@@ -1264,6 +1411,14 @@ fn generate_delta_plan(
             .copied()
             .map(DeltaOp::ReservationParent),
     );
+    plan.extend(dirty.session_index.iter().copied().map(DeltaOp::SessionIndex));
+    plan.extend(dirty.session_tail_ledger.iter().copied().map(DeltaOp::SessionTail));
+    if dirty.session_reseed_touched {
+        plan.push(DeltaOp::SessionReseed);
+    }
+    if dirty.session_recovery_touched {
+        plan.push(DeltaOp::SessionRecovery);
+    }
     plan.extend(
         dirty
             .reservation_children
@@ -1377,6 +1532,32 @@ fn persist_delta_rows(
                     exec(sql, "INSERT OR REPLACE INTO applied_plans(plan_digest,phase,chain_seq,affected_count,applied_at_ms) VALUES(?,?,?,?,?)", vec![digest.to_vec().into(), (row.phase as i64).into(), be(row.chain_seq).into(), (row.affected_count as i64).into(), be(row.applied_at_ms).into()])?;
                 }
             }
+            DeltaOp::SessionIndex(session_ref) => {
+                if let Some(row) = view.session_index.get(&session_ref) {
+                    exec(sql, "INSERT OR REPLACE INTO session_index(session_ref,registered_at_generation,state,terminal_root,last_settled_token_seq) VALUES(?,?,?,?,?)", vec![session_ref.to_vec().into(), (row.registered_at_generation as i64).into(), (row.state as i64).into(), row.terminal_root.clone().into(), be(row.last_settled_token_seq).into()])?;
+                } else {
+                    exec(sql, "DELETE FROM session_index WHERE session_ref=?", vec![session_ref.to_vec().into()])?;
+                }
+            }
+            DeltaOp::SessionTail(object_id) => {
+                if let Some(row) = view.session_tail_ledger.get(&object_id) {
+                    exec(sql, "INSERT OR REPLACE INTO session_tail_ledger(object_id,session_ref,claim_seq,upload,protection) VALUES(?,?,?,?,?)", vec![object_id.to_vec().into(), row.session_ref.to_vec().into(), be(row.claim_seq).into(), (row.upload as i64).into(), (row.protection as i64).into()])?;
+                } else {
+                    exec(sql, "DELETE FROM session_tail_ledger WHERE object_id=?", vec![object_id.to_vec().into()])?;
+                }
+            }
+            DeltaOp::SessionReseed => {
+                exec(sql, "DELETE FROM session_reseed_unacked", vec![])?;
+                for session_ref in &view.session_reseed_unacked {
+                    exec(sql, "INSERT INTO session_reseed_unacked(session_ref) VALUES(?)", vec![session_ref.to_vec().into()])?;
+                }
+            }
+            DeltaOp::SessionRecovery => {
+                exec(sql, "DELETE FROM session_recovery_records", vec![])?;
+                for (ordinal, row) in view.session_recovery_records.iter().enumerate() {
+                    exec(sql, "INSERT INTO session_recovery_records(ordinal,session_ref,registered_at_generation,state,terminal_root,last_settled_token_seq) VALUES(?,?,?,?,?,?)", vec![(ordinal as i64).into(), row.session_ref.to_vec().into(), (row.registered_at_generation as i64).into(), (row.state as i64).into(), row.terminal_root.clone().into(), be(row.last_settled_token_seq).into()])?;
+                }
+            }
         }
     }
     exec(
@@ -1420,6 +1601,11 @@ mod tests {
                         self.view.purging = source.purging;
                         self.view.reseed_inventory_pending = source.reseed_inventory_pending;
                         self.view.reconstruction_cursor = source.reconstruction_cursor.clone();
+                        self.view.session_claim_seq_hi = source.session_claim_seq_hi.clone();
+                        self.view.handle_signing_key = source.handle_signing_key;
+                        self.view.handle_key_generation = source.handle_key_generation;
+                        self.view.authorization_seq_hi = source.authorization_seq_hi;
+                        self.view.session_protection_generation = source.session_protection_generation;
                     }
                     DeltaOp::Object(key) => {
                         match source.objects.get(key) {
@@ -1553,6 +1739,26 @@ mod tests {
                         if let Some(row) = source.applied_plans.get(key) {
                             self.view.applied_plans.insert(*key, row.clone());
                         }
+                    }
+                    DeltaOp::SessionIndex(key) => {
+                        if let Some(row) = source.session_index.get(key) {
+                            self.view.session_index.insert(*key, row.clone());
+                        } else {
+                            self.view.session_index.remove(key);
+                        }
+                    }
+                    DeltaOp::SessionTail(key) => {
+                        if let Some(row) = source.session_tail_ledger.get(key) {
+                            self.view.session_tail_ledger.insert(*key, row.clone());
+                        } else {
+                            self.view.session_tail_ledger.remove(key);
+                        }
+                    }
+                    DeltaOp::SessionReseed => {
+                        self.view.session_reseed_unacked = source.session_reseed_unacked.clone();
+                    }
+                    DeltaOp::SessionRecovery => {
+                        self.view.session_recovery_records = source.session_recovery_records.clone();
                     }
                 }
             }
@@ -1806,6 +2012,7 @@ mod tests {
             chain_seq: 2,
             chain_parent: context.control_head,
             gc_protection_generation: current.gc_protection_generation,
+            session_protection_generation: current.session_protection_generation,
             expected_pin_generation: current.pin_generation,
             expected_heads: current.heads.clone(),
             candidates: vec![GcCandidate {
@@ -1888,6 +2095,7 @@ mod tests {
             chain_seq: 3,
             chain_parent: context.control_head,
             gc_protection_generation: current.gc_protection_generation,
+            session_protection_generation: current.session_protection_generation,
             expected_pin_generation: current.pin_generation,
             expected_heads: current.heads.clone(),
             candidates: vec![GcCandidate {

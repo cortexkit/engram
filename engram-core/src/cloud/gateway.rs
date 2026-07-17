@@ -24,6 +24,8 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use ed25519_dalek::SigningKey;
+use rand_core::{OsRng, RngCore};
 
 use crate::envelope::ObjectType;
 
@@ -38,7 +40,7 @@ use crate::signed_req::{req_from_bytes, verify_req, Operation, ReqError, SignedR
 pub mod state {
     use super::{
         DeleteQueueEntry, HeadRef, IntentRow, ObjectRow, ReservationRow, RestorePinRow, SweepState,
-        UploadBinding,
+        SessionIndexRow, SessionTailLedgerRow, UploadBinding,
     };
     use serde::{Deserialize, Serialize};
     use std::collections::{BTreeMap, BTreeSet};
@@ -59,6 +61,10 @@ pub mod state {
         pub reseed_unconfirmed_touched: bool,
         pub bulk_reset: bool,
         pub registers: bool,
+        pub session_index: BTreeSet<[u8; 16]>,
+        pub session_tail_ledger: BTreeSet<[u8; 16]>,
+        pub session_reseed_touched: bool,
+        pub session_recovery_touched: bool,
     }
 
     impl DirtySet {
@@ -77,6 +83,10 @@ pub mod state {
                 && self.pins.is_empty()
                 && self.applied_plans.is_empty()
                 && !self.reseed_unconfirmed_touched
+                && self.session_index.is_empty()
+                && self.session_tail_ledger.is_empty()
+                && !self.session_reseed_touched
+                && !self.session_recovery_touched
         }
 
         pub fn mark_chain(&mut self, seq: u64) {
@@ -130,6 +140,15 @@ pub mod state {
         pub purging: bool,
         pub reseed_unconfirmed: Option<BTreeSet<[u8; 16]>>,
         pub reseed_inventory_pending: bool,
+        pub session_index: BTreeMap<[u8; 16], SessionIndexRow>,
+        pub session_tail_ledger: BTreeMap<[u8; 16], SessionTailLedgerRow>,
+        pub session_claim_seq_hi: BTreeMap<[u8; 16], u64>,
+        pub handle_signing_key: [u8; 32],
+        pub handle_key_generation: u32,
+        pub authorization_seq_hi: u64,
+        pub session_protection_generation: u64,
+        pub session_reseed_unacked: BTreeSet<[u8; 16]>,
+        pub session_recovery_records: Vec<SessionIndexRow>,
     }
 
     /// A snapshot plus its coalesced write intent. The worker consumes this
@@ -239,6 +258,42 @@ pub use state::{
     ReconstructionCursor,
 };
 
+/// The account's durable view of a session identity.  Retired rows remain
+/// forever so a new session can never reuse an old reference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionIndexRow {
+    pub session_ref: [u8; 16],
+    pub registered_at_generation: u32,
+    /// 0 = live, 1 = retired.
+    pub state: u8,
+    /// Stored as bytes because serde's portable array support stops at 32.
+    /// The gateway validates this is exactly 48 bytes before accepting it.
+    pub terminal_root: Option<Vec<u8>>,
+    pub last_settled_token_seq: u64,
+}
+
+/// Birth-time protection for a session tail object.  Upload and protection
+/// state are separate because an upload can finish before a token references
+/// it, and settlement can only narrow protection after its cutoff is known.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionTailLedgerRow {
+    pub object_id: [u8; 16],
+    pub session_ref: [u8; 16],
+    pub claim_seq: u64,
+    /// 0 = claimed, 1 = finalized, 2 = aborted.
+    pub upload: u8,
+    /// 0 = provisional, 1 = token-referenced, 2 = released.
+    pub protection: u8,
+}
+
+pub const SESSION_LIVE_CAP: usize = 16;
+pub const SESSION_UPLOAD_CLAIMED: u8 = 0;
+pub const SESSION_UPLOAD_FINALIZED: u8 = 1;
+pub const SESSION_UPLOAD_ABORTED: u8 = 2;
+pub const SESSION_PROTECTION_PROVISIONAL: u8 = 0;
+pub const SESSION_PROTECTION_TOKEN_REFERENCED: u8 = 1;
+pub const SESSION_PROTECTION_RELEASED: u8 = 2;
+
 /// Server-attested object lifecycle. `UploadPending` is visible only
 /// between a Worker claim and registration; every GC pass refuses it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -336,6 +391,7 @@ pub struct GcPlan {
     pub chain_seq: u64,
     pub chain_parent: [u8; 32],
     pub gc_protection_generation: u64,
+    pub session_protection_generation: u64,
     pub expected_pin_generation: u64,
     pub expected_heads: BTreeMap<[u8; 16], HeadRef>,
     pub candidates: Vec<GcCandidate>,
@@ -367,6 +423,7 @@ pub struct GcSnapshotRow {
 pub struct GcSnapshotPage {
     pub pin_generation: u64,
     pub gc_protection_generation: u64,
+    pub session_protection_generation: u64,
     pub sweep_epoch: u64,
     pub inventory_cutoff: u64,
     pub server_now_ms: u64,
@@ -427,6 +484,7 @@ impl GcPlan {
         out.extend_from_slice(&self.chain_parent);
         out.extend_from_slice(&signer);
         out.extend_from_slice(&self.gc_protection_generation.to_le_bytes());
+        out.extend_from_slice(&self.session_protection_generation.to_le_bytes());
         out.extend_from_slice(&self.expected_pin_generation.to_le_bytes());
         Self::push_len(&mut out, self.expected_heads.len());
         for (pseudonym, head) in &self.expected_heads {
@@ -482,6 +540,7 @@ impl GcPlan {
         out.extend_from_slice(&self.chain_seq.to_le_bytes());
         out.extend_from_slice(&self.chain_parent);
         out.extend_from_slice(&self.gc_protection_generation.to_le_bytes());
+        out.extend_from_slice(&self.session_protection_generation.to_le_bytes());
         out.extend_from_slice(&self.expected_pin_generation.to_le_bytes());
         Self::push_len(&mut out, self.expected_heads.len());
         for (pseudonym, head) in &self.expected_heads {
@@ -532,6 +591,7 @@ impl GcPlan {
         let chain_seq = u64::from_le_bytes(take(&mut at, 8)?.try_into().unwrap());
         let chain_parent = take(&mut at, 32)?.try_into().unwrap();
         let gc_protection_generation = u64::from_le_bytes(take(&mut at, 8)?.try_into().unwrap());
+        let session_protection_generation = u64::from_le_bytes(take(&mut at, 8)?.try_into().unwrap());
         let expected_pin_generation = u64::from_le_bytes(take(&mut at, 8)?.try_into().unwrap());
         let head_count = u32::from_le_bytes(take(&mut at, 4)?.try_into().unwrap()) as usize;
         if head_count > 4096 {
@@ -589,6 +649,7 @@ impl GcPlan {
             chain_seq,
             chain_parent,
             gc_protection_generation,
+            session_protection_generation,
             expected_pin_generation,
             expected_heads,
             candidates,
@@ -626,6 +687,66 @@ fn parse_head_ref(body: &[u8]) -> Result<HeadRef, GatewayError> {
         u32::from_le_bytes(body[48..52].try_into().unwrap()),
         body[52],
     ))
+}
+
+fn parse_session_ref(body: &[u8]) -> Option<[u8; 16]> {
+    match body.len() {
+        16 => body.try_into().ok(),
+        17 if body[0] == crate::signed_req::TokenHeadCasSubtype::Register as u8 => {
+            body[1..].try_into().ok()
+        }
+        // SessionGateway's register payload starts with its account id and
+        // then the session reference.  Accepting it here keeps the signed
+        // account op and the DO-to-DO register push byte-compatible.
+        73 if body[0] == crate::signed_req::TokenHeadCasSubtype::Register as u8 => {
+            body[17..33].try_into().ok()
+        }
+        _ => None,
+    }
+}
+
+fn parse_session_retire(body: &[u8]) -> Option<([u8; 16], [u8; 48])> {
+    if body.len() == 65 && body[0] == 3 {
+        return Some((body[1..17].try_into().ok()?, body[17..].try_into().ok()?));
+    }
+    if body.len() == 64 {
+        return Some((body[..16].try_into().ok()?, body[16..].try_into().ok()?));
+    }
+    // Lifecycle callers may use the TokenHeadCas voluntary-retire framing:
+    // subtype, term, token root, archive-count, archive ids.  The terminal
+    // root stored by the account is the token root plus the latest archive id.
+    if body.len() >= 1 + 8 + 32 + 4 && body[0] == 3 {
+        let count = u32::from_le_bytes(body[41..45].try_into().ok()?) as usize;
+        if body.len() != 45 + 16 * count || count == 0 {
+            return None;
+        }
+        let mut root = [0u8; 48];
+        root[..32].copy_from_slice(&body[9..41]);
+        root[32..].copy_from_slice(&body[45 + (count - 1) * 16..61 + (count - 1) * 16]);
+        return Some(([0; 16], root));
+    }
+    None
+}
+
+fn session_op_class(
+    operation: Operation,
+    body: &[u8],
+) -> Result<u8, GatewayError> {
+    match operation {
+        Operation::TokenHeadCas => match crate::signed_req::parse_token_head_cas_body(body)
+            .map_err(GatewayError::Req)?
+            .subtype
+        {
+            crate::signed_req::TokenHeadCasSubtype::TokenCas => Ok(1),
+            crate::signed_req::TokenHeadCasSubtype::Register => Ok(2),
+            crate::signed_req::TokenHeadCasSubtype::VoluntaryRetire => Ok(3),
+            crate::signed_req::TokenHeadCasSubtype::ForcedRetire => Ok(4),
+        },
+        Operation::LeaseAcquire => Ok(Operation::LeaseAcquire as u8),
+        Operation::LeaseRenew => Ok(Operation::LeaseRenew as u8),
+        Operation::LeaseRelease => Ok(Operation::LeaseRelease as u8),
+        _ => Err(GatewayError::Precondition("operation is not a session operation")),
+    }
 }
 
 /// One journal-intent registration: (intent_seq, object_id, kind)
@@ -729,6 +850,15 @@ pub enum GatewayOk {
         writes_open: bool,
     },
     PurgeAccepted,
+    SessionRegistered {
+        session_ref: [u8; 16],
+        account_generation: u32,
+        handle_key_generation: u32,
+        handle_verifying_key: [u8; 32],
+    },
+    SessionRetired {
+        session_ref: [u8; 16],
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -819,6 +949,58 @@ impl Gateway {
     /// awaiting GENESIS_CREATE. A chain that fails verification is
     /// CorruptState — the DO refuses rather than guesses.
     pub fn load(state: GatewayState) -> Result<Self, GatewayError> {
+        let live_sessions = state
+            .session_index
+            .iter()
+            .filter(|(key, row)| {
+                **key == row.session_ref
+                    && row.state == 0
+                    && row.terminal_root.is_none()
+            })
+            .count();
+        if live_sessions > SESSION_LIVE_CAP
+            || state.session_index.iter().any(|(key, row)| {
+                *key != row.session_ref
+                    || row.state > 1
+                    || row.terminal_root.as_ref().is_some_and(|root| root.len() != 48)
+                    || (row.state == 0 && row.terminal_root.is_some())
+            })
+            || state.session_reseed_unacked.iter().any(|session| {
+                !state
+                    .session_index
+                    .get(session)
+                    .is_some_and(|row| row.state == 0)
+            })
+        {
+            return Err(GatewayError::CorruptState);
+        }
+        if state.session_tail_ledger.iter().any(|(object_id, row)| {
+            *object_id != row.object_id
+                || row.upload > SESSION_UPLOAD_ABORTED
+                || row.protection > SESSION_PROTECTION_RELEASED
+                || !state.session_index.contains_key(&row.session_ref)
+        }) {
+            return Err(GatewayError::CorruptState);
+        }
+        let mut recovery_refs = BTreeSet::new();
+        if state.session_recovery_records.iter().any(|row| {
+            !recovery_refs.insert(row.session_ref)
+                || row.state > 1
+                || row.terminal_root.as_ref().is_some_and(|root| root.len() != 48)
+                || (row.state == 0 && row.terminal_root.is_some())
+        }) {
+            return Err(GatewayError::CorruptState);
+        }
+        if !state.session_recovery_records.is_empty()
+            && state.session_recovery_records.iter().any(|row| {
+                state.session_index.get(&row.session_ref) != Some(row)
+            })
+        {
+            return Err(GatewayError::CorruptState);
+        }
+        // A signing key is a uniformly random 32-byte seed, so every byte
+        // string is a valid key seed; its verifying key is derived only when
+        // a handle is minted or checked.
         for (id, row) in &state.objects {
             if row.upload_seq > state.upload_seq_hi
                 || state.retired_ids.contains(id)
@@ -931,6 +1113,335 @@ impl Gateway {
             .any(|r| r.state == 0 && r.upload_ids.contains(object_id))
     }
 
+    fn mint_handle_key(&mut self) -> Result<(), GatewayError> {
+        let key = SigningKey::generate(&mut OsRng);
+        self.state.handle_signing_key = key.to_bytes();
+        self.state.handle_key_generation = self.state.account_generation;
+        self.mark_registers();
+        Ok(())
+    }
+
+    /// Register a session identity in the account's durable index.  The
+    /// caller supplies the signed request bytes that authorized the action;
+    /// the session reference itself is parsed from the small lifecycle body.
+    /// A retired reference is deliberately treated as occupied forever.
+    pub fn session_register(
+        &mut self,
+        req: &SignedReq,
+        op_body: &[u8],
+        now_do_ms: u64,
+    ) -> Result<GatewayOk, GatewayError> {
+        let roster = self
+            .roster
+            .as_ref()
+            .ok_or(GatewayError::Precondition("no account"))?;
+        verify_req(req, op_body, roster, self.state.account_generation)
+            .map_err(GatewayError::Req)?;
+        let session_ref = parse_session_ref(op_body).ok_or(GatewayError::Malformed)?;
+        self.consume_authorization_nonce(req, now_do_ms)?;
+        if self.state.session_index.contains_key(&session_ref) {
+            return Err(GatewayError::Precondition(
+                "session reference has already been used",
+            ));
+        }
+        let live = self
+            .state
+            .session_index
+            .values()
+            .filter(|row| row.state == 0)
+            .count();
+        if live >= SESSION_LIVE_CAP {
+            return Err(GatewayError::Precondition("live session cap reached"));
+        }
+        let generation = self.state.account_generation;
+        let row = SessionIndexRow {
+                session_ref,
+                registered_at_generation: generation,
+                state: 0,
+                terminal_root: None,
+                last_settled_token_seq: 0,
+            };
+        self.state.session_index.insert(session_ref, row.clone());
+        self.state
+            .session_recovery_records
+            .push(row);
+        self.state.dirty.session_index.insert(session_ref);
+        self.state.dirty.session_recovery_touched = true;
+        self.mark_registers();
+        Ok(GatewayOk::SessionRegistered {
+            session_ref,
+            account_generation: self.state.account_generation,
+            handle_key_generation: self.state.handle_key_generation,
+            handle_verifying_key: self.handle_verifying_key(),
+        })
+    }
+
+    /// Retire a live session while preserving its terminal token root.  The
+    /// account index is append-only with respect to session references.
+    pub fn session_retire(
+        &mut self,
+        req: &SignedReq,
+        op_body: &[u8],
+        now_do_ms: u64,
+    ) -> Result<GatewayOk, GatewayError> {
+        let roster = self
+            .roster
+            .as_ref()
+            .ok_or(GatewayError::Precondition("no account"))?;
+        verify_req(req, op_body, roster, self.state.account_generation)
+            .map_err(GatewayError::Req)?;
+        let (session_ref, terminal_root) = parse_session_retire(op_body)
+            .ok_or(GatewayError::Malformed)?;
+        self.consume_authorization_nonce(req, now_do_ms)?;
+        let updated = {
+            let row = self
+                .state
+                .session_index
+                .get_mut(&session_ref)
+                .ok_or(GatewayError::Precondition("session is not registered"))?;
+            if row.state != 0 {
+                return Err(GatewayError::Precondition("session is already retired"));
+            }
+            row.state = 1;
+            row.terminal_root = Some(terminal_root.to_vec());
+            row.clone()
+        };
+        if let Some(recovery) = self
+            .state
+            .session_recovery_records
+            .iter_mut()
+            .find(|entry| entry.session_ref == session_ref)
+        {
+            *recovery = updated;
+        } else {
+            return Err(GatewayError::CorruptState);
+        }
+        self.state.dirty.session_index.insert(session_ref);
+        self.state.dirty.session_recovery_touched = true;
+        if self.state.session_reseed_unacked.remove(&session_ref) {
+            self.state.dirty.session_reseed_touched = true;
+        }
+        self.mark_registers();
+        Ok(GatewayOk::SessionRetired { session_ref })
+    }
+
+    /// Mint one account assertion for one exact signed session operation.
+    /// The returned handle is never reused for another request or effect.
+    pub fn authorize_session_op(
+        &mut self,
+        req: &SignedReq,
+        op_body: &[u8],
+        session_ref: [u8; 16],
+        now_do_ms: u64,
+    ) -> Result<crate::cloud::session_gateway::SessionHandle, GatewayError> {
+        let roster = self
+            .roster
+            .as_ref()
+            .ok_or(GatewayError::Precondition("no account"))?;
+        verify_req(req, op_body, roster, self.state.account_generation)
+            .map_err(GatewayError::Req)?;
+        if req.expiry_do_ms <= now_do_ms {
+            return Err(GatewayError::Expired);
+        }
+        if !self
+            .state
+            .session_index
+            .get(&session_ref)
+            .is_some_and(|row| row.state == 0)
+        {
+            return Err(GatewayError::Precondition("session is not live"));
+        }
+        let pseudonym = *roster
+            .devices
+            .get(&req.signer_pubkey)
+            .ok_or(GatewayError::Req(ReqError::UnauthorizedSigner))?;
+        let op_class = session_op_class(req.operation, op_body)?;
+        self.consume_authorization_nonce(req, now_do_ms)?;
+        if self.state.handle_signing_key == [0; 32] {
+            self.mint_handle_key()?;
+        }
+        self.state.authorization_seq_hi = self
+            .state
+            .authorization_seq_hi
+            .checked_add(1)
+            .ok_or(GatewayError::Precondition("authorization sequence exhausted"))?;
+        let mut handle_id = [0u8; 16];
+        OsRng.fill_bytes(&mut handle_id);
+        let handle = crate::cloud::session_gateway::SessionHandle::sign(
+            crate::cloud::session_gateway::SessionHandle {
+                handle_id,
+                authorization_seq: self.state.authorization_seq_hi,
+                signer_pseudonym: pseudonym,
+                account_generation: self.state.account_generation,
+                op_class,
+                session_ref,
+                request_digest: crate::cloud::session_gateway::SessionHandle::digest_for(
+                    req, op_body,
+                ),
+                expiry_do_ms: now_do_ms.saturating_add(60_000),
+                handle_key_generation: self.state.handle_key_generation,
+                sig: [0; 64],
+            },
+            &SigningKey::from_bytes(&self.state.handle_signing_key),
+        );
+        self.mark_registers();
+        Ok(handle)
+    }
+
+    /// Apply a self-contained settlement outbox entry.  Token sequences are
+    /// monotonic per session; an older delivery is a harmless no-op.
+    pub fn apply_session_settlement(
+        &mut self,
+        entry: &crate::cloud::session_gateway::SettlementOutboxEntry,
+    ) -> Result<(), GatewayError> {
+        if entry.protected_union.len() > crate::cloud::token::MAX_PROTECTED_UNION
+            || entry
+                .protected_union
+                .windows(2)
+                .any(|pair| pair[0] >= pair[1])
+        {
+            return Err(GatewayError::Malformed);
+        }
+        let last_settled = self
+            .state
+            .session_index
+            .get(&entry.session_ref)
+            .ok_or(GatewayError::Precondition("session is not registered"))?
+            .last_settled_token_seq;
+        if entry.token_seq <= last_settled {
+            return Ok(());
+        }
+        let union: BTreeSet<[u8; 16]> = entry.protected_union.iter().copied().collect();
+        let ids: Vec<[u8; 16]> = self
+            .state
+            .session_tail_ledger
+            .iter()
+            .filter_map(|(id, item)| (item.session_ref == entry.session_ref).then_some(*id))
+            .collect();
+        let mut changed = false;
+        for id in ids {
+            let item = self.state.session_tail_ledger.get_mut(&id).unwrap();
+            let next = if union.contains(&id) {
+                SESSION_PROTECTION_TOKEN_REFERENCED
+            } else if item.upload == SESSION_UPLOAD_FINALIZED
+                && item.claim_seq <= entry.covered_claim_seq
+            {
+                SESSION_PROTECTION_RELEASED
+            } else {
+                item.protection
+            };
+            if next != item.protection {
+                item.protection = next;
+                self.state.dirty.session_tail_ledger.insert(id);
+                changed = true;
+            }
+        }
+        self.state
+            .session_index
+            .get_mut(&entry.session_ref)
+            .expect("session index checked above")
+            .last_settled_token_seq = entry.token_seq;
+        self.state.dirty.session_index.insert(entry.session_ref);
+        if changed {
+            self.state.session_protection_generation = self
+                .state
+                .session_protection_generation
+                .checked_add(1)
+                .ok_or(GatewayError::Precondition(
+                    "session protection generation exhausted",
+                ))?;
+            self.mark_registers();
+        }
+        Ok(())
+    }
+
+    pub fn handle_verifying_key(&self) -> [u8; 32] {
+        SigningKey::from_bytes(&self.state.handle_signing_key)
+            .verifying_key()
+            .to_bytes()
+    }
+
+    pub fn session_index(&self) -> &BTreeMap<[u8; 16], SessionIndexRow> {
+        &self.state.session_index
+    }
+
+    pub fn pending_session_reseed(&self) -> &BTreeSet<[u8; 16]> {
+        &self.state.session_reseed_unacked
+    }
+
+    /// A session DO durably acknowledges installation of the current handle
+    /// key. Replayed acknowledgements are harmless; an acknowledgement for an
+    /// older account or key generation cannot clear the current-generation
+    /// pending-acknowledgement marker.
+    pub fn acknowledge_session_reseed(
+        &mut self,
+        session_ref: [u8; 16],
+        generation: u32,
+        key_generation: u32,
+    ) -> Result<(), GatewayError> {
+        if generation != self.state.account_generation
+            || key_generation != self.state.handle_key_generation
+        {
+            return Err(GatewayError::Precondition("session reseed ack is stale"));
+        }
+        self.state.session_reseed_unacked.remove(&session_ref);
+        self.state.dirty.session_reseed_touched = true;
+        self.mark_registers();
+        Ok(())
+    }
+
+    pub fn roster_devices(&self) -> Vec<([u8; 16], [u8; 32])> {
+        self.roster
+            .as_ref()
+            .map(|roster| {
+                roster
+                    .devices
+                    .iter()
+                    .map(|(key, pseudonym)| (*pseudonym, *key))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Canonical optional suffix for DO_RESEED requests.  Callers append it
+    /// after the legacy intent list when rebuilding the session index.
+    pub fn session_recovery_wire(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + self.state.session_recovery_records.len() * 78);
+        out.extend_from_slice(&(self.state.session_recovery_records.len() as u32).to_le_bytes());
+        for row in &self.state.session_recovery_records {
+            out.extend_from_slice(&row.session_ref);
+            out.extend_from_slice(&row.registered_at_generation.to_le_bytes());
+            out.push(row.state);
+            match &row.terminal_root {
+                None => out.push(0),
+                Some(root) if root.len() == 48 => {
+                    out.push(1);
+                    out.extend_from_slice(root);
+                }
+                Some(_) => return Vec::new(),
+            }
+            out.extend_from_slice(&row.last_settled_token_seq.to_le_bytes());
+        }
+        out
+    }
+
+    fn consume_authorization_nonce(
+        &mut self,
+        req: &SignedReq,
+        now_do_ms: u64,
+    ) -> Result<(), GatewayError> {
+        if now_do_ms >= req.expiry_do_ms {
+            return Err(GatewayError::Expired);
+        }
+        if self.state.nonces.contains_key(&req.nonce) {
+            return Err(GatewayError::NonceReplayed);
+        }
+        self.state.nonces.insert(req.nonce, req.expiry_do_ms);
+        self.state.dirty.nonces_touched.insert(req.nonce);
+        self.mark_registers();
+        Ok(())
+    }
+
     /// Process one signed mutating request. `platform_now_ms` is the
     /// Worker clock; the persisted high-water makes expiry and GC grace
     /// monotonic across platform clock rollback.
@@ -968,7 +1479,9 @@ impl Gateway {
         if self.state.purging && req.operation != Operation::AccountPurgeRequest {
             return Err(GatewayError::Precondition("account is being purged"));
         }
-        if (self.state.reseed_inventory_pending || self.state.reseed_unconfirmed.is_some())
+        if (self.state.reseed_inventory_pending
+            || self.state.reseed_unconfirmed.is_some()
+            || !self.state.session_reseed_unacked.is_empty())
             && !matches!(
                 req.operation,
                 Operation::ReseedConfirm | Operation::ReseedOverride | Operation::DoReseed
@@ -991,6 +1504,16 @@ impl Gateway {
             )),
             Operation::RestorePin => self.restore_pin(&req, op_body, now_do_ms),
             Operation::RestorePinRelease => self.restore_pin_release(&req, op_body, now_do_ms),
+            Operation::TokenHeadCas
+                if matches!(op_body.first(), Some(2)) && matches!(op_body.len(), 17 | 73) =>
+            {
+                self.session_register(&req, op_body, now_do_ms)
+            }
+            Operation::TokenHeadCas
+                if matches!(op_body.first(), Some(3)) && matches!(op_body.len(), 64 | 65) =>
+            {
+                self.session_retire(&req, op_body, now_do_ms)
+            }
             Operation::LeaseAcquire => self.lease_acquire(&req, op_body, now_do_ms),
             Operation::LeaseRenew => self.lease_renew(&req, op_body, now_do_ms),
             Operation::LeaseRelease => self.lease_release(&req, op_body),
@@ -1082,6 +1605,7 @@ impl Gateway {
         self.state.dirty.mark_chain(0);
         self.mark_registers();
         self.roster = Some(roster);
+        self.mint_handle_key()?;
         Ok(GatewayOk::GenesisCreated { head })
     }
 
@@ -1331,6 +1855,62 @@ impl Gateway {
         binding: UploadBinding,
         platform_now_ms: u64,
     ) -> Result<PutClaimOk, GatewayError> {
+        self.put_claim_with_session(
+            account_generation,
+            object_id,
+            binding,
+            platform_now_ms,
+            None,
+            None,
+        )
+    }
+
+    /// Claim a tail object and its per-session sequence in one account-DO
+    /// mutation. The optional session fields must be supplied together or
+    /// omitted together, and are kept separate from the fields that identify
+    /// and authorize the upload itself.
+    pub fn put_claim_with_session(
+        &mut self,
+        account_generation: u32,
+        object_id: [u8; 16],
+        binding: UploadBinding,
+        platform_now_ms: u64,
+        session_ref: Option<[u8; 16]>,
+        claim_seq: Option<u64>,
+    ) -> Result<PutClaimOk, GatewayError> {
+        if session_ref.is_some() != claim_seq.is_some() {
+            return Err(GatewayError::Malformed);
+        }
+        if let Some(session_ref) = session_ref {
+            let Some(row) = self
+                .state
+                .session_index
+                .get(&session_ref)
+                .filter(|row| row.state == 0)
+            else {
+                return Err(GatewayError::Precondition("session is not live"));
+            };
+            let expected = self
+                .state
+                .session_claim_seq_hi
+                .get(&session_ref)
+                .copied()
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or(GatewayError::Precondition("session claim sequence exhausted"))?;
+            let existing_claim_seq = self
+                .state
+                .session_tail_ledger
+                .get(&object_id)
+                .filter(|claim| claim.session_ref == session_ref)
+                .map(|claim| claim.claim_seq);
+            let _ = row;
+            if claim_seq != Some(existing_claim_seq.unwrap_or(expected)) {
+                return Err(GatewayError::Precondition(
+                    "session claim sequence is not monotonic",
+                ));
+            }
+        }
         self.state.last_do_ms = self.state.last_do_ms.max(platform_now_ms);
         self.expire_reservations(self.state.last_do_ms)?;
         if self.roster.is_none() {
@@ -1450,6 +2030,27 @@ impl Gateway {
                 state: ObjectState::UploadPending,
             },
         );
+        if let (Some(session_ref), Some(claim_seq)) = (session_ref, claim_seq) {
+            self.state.session_claim_seq_hi.insert(session_ref, claim_seq);
+            self.state.session_tail_ledger.insert(
+                object_id,
+                SessionTailLedgerRow {
+                    object_id,
+                    session_ref,
+                    claim_seq,
+                    upload: SESSION_UPLOAD_CLAIMED,
+                    protection: SESSION_PROTECTION_PROVISIONAL,
+                },
+            );
+            self.state.dirty.session_tail_ledger.insert(object_id);
+            self.state.session_protection_generation = self
+                .state
+                .session_protection_generation
+                .checked_add(1)
+                .ok_or(GatewayError::Precondition(
+                    "session protection generation exhausted",
+                ))?;
+        }
         self.mark_object(object_id);
         self.mark_registers();
         Ok(PutClaimOk::Claimed)
@@ -1501,10 +2102,64 @@ impl Gateway {
             let row = self.state.objects.get_mut(&object_id).unwrap();
             row.upload_seq = upload_seq;
             row.state = ObjectState::Live;
+            let mut session_transitioned = false;
+            if let Some(ledger) = self.state.session_tail_ledger.get_mut(&object_id) {
+                if ledger.upload == SESSION_UPLOAD_CLAIMED {
+                    ledger.upload = SESSION_UPLOAD_FINALIZED;
+                    session_transitioned = true;
+                }
+            }
+            if session_transitioned {
+                self.state.dirty.session_tail_ledger.insert(object_id);
+                self.state.session_protection_generation = self
+                    .state
+                    .session_protection_generation
+                    .checked_add(1)
+                    .ok_or(GatewayError::Precondition(
+                        "session protection generation exhausted",
+                    ))?;
+                self.mark_registers();
+            }
         }
         self.mark_object(object_id);
         self.mark_registers();
         Ok(upload_seq)
+    }
+
+    /// Abort a session claim that has never been referenced by a token.
+    /// Finalized or token-referenced rows cannot be reclaimed by expiry; only
+    /// only a caller-confirmed check that no token references this claim may
+    /// mark its provisional row safe for garbage collection.
+    pub fn abort_session_claim(
+        &mut self,
+        session_ref: [u8; 16],
+        object_id: [u8; 16],
+    ) -> Result<(), GatewayError> {
+        let row = self
+            .state
+            .session_tail_ledger
+            .get_mut(&object_id)
+            .filter(|row| row.session_ref == session_ref)
+            .ok_or(GatewayError::Precondition("session claim is missing"))?;
+        if row.protection == SESSION_PROTECTION_TOKEN_REFERENCED
+            || row.upload == SESSION_UPLOAD_FINALIZED
+        {
+            return Err(GatewayError::Precondition(
+                "finalized or referenced session claim cannot be aborted",
+            ));
+        }
+        row.upload = SESSION_UPLOAD_ABORTED;
+        row.protection = SESSION_PROTECTION_RELEASED;
+        self.state.dirty.session_tail_ledger.insert(object_id);
+        self.state.session_protection_generation = self
+            .state
+            .session_protection_generation
+            .checked_add(1)
+            .ok_or(GatewayError::Precondition(
+                "session protection generation exhausted",
+            ))?;
+        self.mark_registers();
+        Ok(())
     }
 
     pub fn active_quarantines(&self) -> Vec<QuarantineView> {
@@ -1604,6 +2259,13 @@ impl Gateway {
                 .filter(|(_, row)| row.pin_count != 0)
                 .map(|(object_id, _)| *object_id),
         );
+        protected.extend(
+            self.state
+                .session_tail_ledger
+                .iter()
+                .filter(|(_, row)| row.protection != SESSION_PROTECTION_RELEASED)
+                .map(|(object_id, _)| *object_id),
+        );
         protected
     }
 
@@ -1644,6 +2306,7 @@ impl Gateway {
         cutoff: u64,
         pin_generation: u64,
         gc_protection_generation: u64,
+        session_protection_generation: u64,
     ) -> Vec<u8> {
         let rows = self.snapshot_rows(cutoff);
         let mut out = Vec::new();
@@ -1653,6 +2316,7 @@ impl Gateway {
         out.extend_from_slice(&cutoff.to_le_bytes());
         out.extend_from_slice(&pin_generation.to_le_bytes());
         out.extend_from_slice(&gc_protection_generation.to_le_bytes());
+        out.extend_from_slice(&session_protection_generation.to_le_bytes());
         out.extend_from_slice(&(self.state.heads.len() as u32).to_le_bytes());
         for (device, head) in &self.state.heads {
             out.extend_from_slice(device);
@@ -1701,6 +2365,7 @@ impl Gateway {
             lease.inventory_cutoff,
             self.state.pin_generation,
             self.state.gc_protection_generation,
+            self.state.session_protection_generation,
         ))
         .as_bytes())
     }
@@ -1761,12 +2426,14 @@ impl Gateway {
                 cutoff,
                 self.state.pin_generation,
                 self.state.gc_protection_generation,
+                self.state.session_protection_generation,
             ))
             .as_bytes(),
         };
         Ok(GcSnapshotPage {
             pin_generation: self.state.pin_generation,
             gc_protection_generation: self.state.gc_protection_generation,
+            session_protection_generation: self.state.session_protection_generation,
             sweep_epoch,
             inventory_cutoff: cutoff,
             server_now_ms,
@@ -2334,6 +3001,7 @@ impl Gateway {
         if plan.expected_heads != self.state.heads
             || plan.expected_pin_generation != self.state.pin_generation
             || plan.gc_protection_generation != self.state.gc_protection_generation
+            || plan.session_protection_generation != self.state.session_protection_generation
         {
             return Err(GatewayError::Precondition("GC protection snapshot moved"));
         }
@@ -2417,6 +3085,11 @@ impl Gateway {
                 || intent_ids.contains(&candidate.object_id)
                 || open_upload_ids.contains(&candidate.object_id)
                 || restore_ids.contains(&candidate.object_id)
+                || self
+                    .state
+                    .session_tail_ledger
+                    .get(&candidate.object_id)
+                    .is_some_and(|tail| tail.protection != SESSION_PROTECTION_RELEASED)
             {
                 return Err(GatewayError::Precondition("GC candidate is protected"));
             }
@@ -2805,6 +3478,46 @@ impl Gateway {
                 .or_default()
                 .push((seq, object_id, kind));
         }
+        // Newer reseed callers append the account-owned session recovery
+        // index. The suffix is optional so older reseed records remain valid.
+        let mut recovered_sessions = Vec::new();
+        if at < op_body.len() {
+            let session_count = u32::from_le_bytes(take(&mut at, 4)?.try_into().unwrap()) as usize;
+            if session_count > 1 << 12 {
+                return Err(GatewayError::Malformed);
+            }
+            for _ in 0..session_count {
+                let session_ref: [u8; 16] = take(&mut at, 16)?.try_into().unwrap();
+                let registered_at_generation =
+                    u32::from_le_bytes(take(&mut at, 4)?.try_into().unwrap());
+                let state = *take(&mut at, 1)?.first().unwrap();
+                if state > 1 {
+                    return Err(GatewayError::Malformed);
+                }
+                let terminal_root = match *take(&mut at, 1)?.first().unwrap() {
+                    0 => None,
+                    1 => Some(take(&mut at, 48)?.to_vec()),
+                    _ => return Err(GatewayError::Malformed),
+                };
+                let last_settled_token_seq =
+                    u64::from_le_bytes(take(&mut at, 8)?.try_into().unwrap());
+                recovered_sessions.push(SessionIndexRow {
+                    session_ref,
+                    registered_at_generation,
+                    state,
+                    terminal_root,
+                    last_settled_token_seq,
+                });
+            }
+            let live = recovered_sessions.iter().filter(|row| row.state == 0).count();
+            if live > SESSION_LIVE_CAP
+                || recovered_sessions
+                    .windows(2)
+                    .any(|pair| pair[0].session_ref >= pair[1].session_ref)
+            {
+                return Err(GatewayError::Precondition("reseed session index is invalid"));
+            }
+        }
         if at != op_body.len() {
             return Err(GatewayError::Malformed);
         }
@@ -2871,6 +3584,7 @@ impl Gateway {
             .max(self.generation_floor)
             .checked_add(1)
             .ok_or(GatewayError::Precondition("account generation exhausted"))?;
+        self.mint_handle_key()?;
         self.state.nonces.clear();
         // Lost-DO reconstruction repopulates object rows from Worker-
         // parsed R2 headers before writes reopen. Old generation delete
@@ -2883,6 +3597,12 @@ impl Gateway {
         self.state.restore_pins.clear();
         self.state.pending_r2_delete.clear();
         self.state.retired_ids.clear();
+        self.state.session_index = recovered_sessions
+            .iter()
+            .cloned()
+            .map(|row| (row.session_ref, row))
+            .collect();
+        self.state.session_recovery_records = recovered_sessions;
         // §10 fail-closed posture: reconstruction cannot recover closures
         // from ciphertext, so every replayed head starts closure-INCOMPLETE
         // and gc_plan refuses ALL candidates account-wide until each device
@@ -2905,6 +3625,8 @@ impl Gateway {
         self.state.gc_protection_generation = next_gc_generation;
         self.state.dirty.bulk_reset = true;
         self.state.dirty.registers = true;
+        self.state.dirty.session_recovery_touched = true;
+        self.state.dirty.session_index = self.state.session_index.keys().copied().collect();
 
         // §12.4 REOPEN RULE (audit #6): writes FREEZE until every
         // unrevoked roster device confirms its own head cell. The
@@ -2924,6 +3646,14 @@ impl Gateway {
         } else {
             Some(unconfirmed)
         };
+        self.state.session_reseed_unacked = self
+            .state
+            .session_index
+            .values()
+            .filter(|row| row.state == 0)
+            .map(|row| row.session_ref)
+            .collect();
+        self.state.dirty.session_reseed_touched = true;
 
         self.roster = Some(roster);
         Ok(GatewayOk::Reseeded {
@@ -2983,7 +3713,9 @@ impl Gateway {
         self.state.dirty.reseed_unconfirmed_touched = true;
         self.bump_gc_protection_generation()?;
         Ok(GatewayOk::ReseedConfirmed {
-            writes_open: reopened && !self.state.reseed_inventory_pending,
+            writes_open: reopened
+                && !self.state.reseed_inventory_pending
+                && self.state.session_reseed_unacked.is_empty(),
         })
     }
 
@@ -3041,7 +3773,9 @@ impl Gateway {
         self.state.dirty.reseed_unconfirmed_touched = true;
         self.bump_gc_protection_generation()?;
         Ok(GatewayOk::ReseedConfirmed {
-            writes_open: reopened && !self.state.reseed_inventory_pending,
+            writes_open: reopened
+                && !self.state.reseed_inventory_pending
+                && self.state.session_reseed_unacked.is_empty(),
         })
     }
 
@@ -3735,6 +4469,121 @@ mod tests {
         assert_eq!(
             gw.put_claim(0, object_id, binding, 100).unwrap(),
             PutClaimOk::AlreadyLive
+        );
+    }
+
+    #[test]
+    fn session_index_cap_retirement_and_non_reuse_are_atomic() {
+        let (mut gateway, device, head) = fresh_with_genesis();
+        for index in 0..SESSION_LIVE_CAP {
+            let mut body = vec![2u8];
+            body.extend_from_slice(&[(index + 1) as u8; 16]);
+            let wire = signed(
+                &device,
+                Operation::TokenHeadCas,
+                [0; 32],
+                &body,
+                head,
+                (index + 2) as u8,
+            );
+            let result = gateway.process(&wire, 100);
+            assert!(matches!(&result, Ok(GatewayOk::SessionRegistered { .. })), "{result:?}");
+        }
+        let mut cap_body = vec![2u8];
+        cap_body.extend_from_slice(&[0xF0; 16]);
+        let cap = signed(&device, Operation::TokenHeadCas, [0; 32], &cap_body, head, 40);
+        assert_eq!(
+            gateway.process(&cap, 100),
+            Err(GatewayError::Precondition("live session cap reached"))
+        );
+
+        let mut retire = vec![3u8];
+        retire.extend_from_slice(&[1; 16]);
+        retire.extend_from_slice(&[7; 48]);
+        let retire_wire = signed(&device, Operation::TokenHeadCas, [0; 32], &retire, head, 41);
+        assert!(matches!(
+            gateway.process(&retire_wire, 100),
+            Ok(GatewayOk::SessionRetired { .. })
+        ));
+        assert_eq!(gateway.snapshot().session_index[&[1; 16]].state, 1);
+        let mut reuse_body = vec![2u8];
+        reuse_body.extend_from_slice(&[1; 16]);
+        let reuse = signed(&device, Operation::TokenHeadCas, [0; 32], &reuse_body, head, 42);
+        assert_eq!(
+            gateway.process(&reuse, 100),
+            Err(GatewayError::Precondition(
+                "session reference has already been used"
+            ))
+        );
+    }
+
+    #[test]
+    fn session_handle_authorization_and_tail_settlement_use_exact_cutoffs() {
+        use crate::cloud::session_gateway::SettlementOutboxEntry;
+        let (mut gateway, device, head) = fresh_with_genesis();
+        let session_ref = [0xA1; 16];
+        let mut register = vec![2u8];
+        register.extend_from_slice(&session_ref);
+        let wire = signed(&device, Operation::TokenHeadCas, [0; 32], &register, head, 50);
+        assert!(matches!(gateway.process(&wire, 100), Ok(GatewayOk::SessionRegistered { .. })));
+
+        let op_body = vec![0u8; 9];
+        let wire = signed(
+            &device,
+            Operation::LeaseRenew,
+            [0; 32],
+            &op_body,
+            head,
+            51,
+        );
+        let req_len = u32::from_le_bytes(wire[..4].try_into().unwrap()) as usize;
+        let req = crate::signed_req::req_from_bytes(&wire[4..4 + req_len]).unwrap();
+        let handle = gateway
+            .authorize_session_op(&req, &op_body, session_ref, 100)
+            .unwrap();
+        assert!(handle.verify(&ed25519_dalek::VerifyingKey::from_bytes(&gateway.handle_verifying_key()).unwrap()));
+
+        let binding = UploadBinding {
+            pub_id: None,
+            attempt: 0,
+            object_type: ObjectType::Token as u8,
+            bytes: 10,
+            wire_b3: [4; 32],
+        };
+        gateway
+            .put_claim_with_session(0, [0xB1; 16], binding.clone(), 100, Some(session_ref), Some(1))
+            .unwrap();
+        gateway.put_finalize(0, [0xB1; 16], &binding).unwrap();
+        gateway
+            .apply_session_settlement(&SettlementOutboxEntry {
+                session_ref,
+                token_seq: 1,
+                covered_claim_seq: 1,
+                protected_union: Vec::new(),
+                term: 1,
+            })
+            .unwrap();
+        assert_eq!(
+            gateway.snapshot().session_tail_ledger[&[0xB1; 16]].protection,
+            SESSION_PROTECTION_RELEASED
+        );
+
+        gateway
+            .put_claim_with_session(0, [0xB2; 16], binding.clone(), 100, Some(session_ref), Some(2))
+            .unwrap();
+        gateway.put_finalize(0, [0xB2; 16], &binding).unwrap();
+        gateway
+            .apply_session_settlement(&SettlementOutboxEntry {
+                session_ref,
+                token_seq: 2,
+                covered_claim_seq: 1,
+                protected_union: Vec::new(),
+                term: 1,
+            })
+            .unwrap();
+        assert_eq!(
+            gateway.snapshot().session_tail_ledger[&[0xB2; 16]].protection,
+            SESSION_PROTECTION_PROVISIONAL
         );
     }
 
@@ -4681,6 +5530,7 @@ mod gc_tests {
             chain_seq: gw.state.chain.len() as u64,
             chain_parent,
             gc_protection_generation: gw.state.gc_protection_generation,
+            session_protection_generation: gw.state.session_protection_generation,
             expected_pin_generation: gw.state.pin_generation,
             expected_heads: gw.state.heads.clone(),
             candidates,

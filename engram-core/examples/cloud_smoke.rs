@@ -398,6 +398,7 @@ fn main() {
         chain_seq: 1,
         chain_parent: ctx.control_head,
         gc_protection_generation: snapshot["gcProtectionGeneration"].as_u64().unwrap(),
+        session_protection_generation: snapshot["sessionProtectionGeneration"].as_u64().unwrap_or(0),
         expected_pin_generation: snapshot["pinGeneration"].as_u64().unwrap(),
         expected_heads: expected_heads.clone(),
         candidates: vec![engram_core::cloud::gateway::GcCandidate {
@@ -491,6 +492,7 @@ fn main() {
         chain_seq: 2,
         chain_parent: ctx.control_head,
         gc_protection_generation: snapshot2["gcProtectionGeneration"].as_u64().unwrap(),
+        session_protection_generation: snapshot2["sessionProtectionGeneration"].as_u64().unwrap_or(0),
         expected_pin_generation: snapshot2["pinGeneration"].as_u64().unwrap(),
         expected_heads,
         candidates: vec![engram_core::cloud::gateway::GcCandidate {
