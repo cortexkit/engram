@@ -61,6 +61,7 @@ const RECOVER_OP: &str = "engram.recover";
 struct StoreJournal<'a> {
     store: &'a engram_store::EngramStore,
     restore_id: [u8; 16],
+    filter_paths: Option<Vec<String>>,
 }
 
 impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
@@ -81,7 +82,10 @@ impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
                 restore_id: self.restore_id,
                 entry_id: entry_id.to_string(),
                 state: state_str.to_string(),
-                detail_blob: None,
+                detail_blob: self.filter_paths.as_ref().map(|paths| {
+                    serde_json::to_vec(&json!({ "paths": paths }))
+                        .expect("restore filter metadata must serialize")
+                }),
             })
             .expect("restore journal write must be durable");
     }
@@ -156,6 +160,94 @@ impl StagingSource {
             Err(_) => None,
         }
     }
+}
+
+fn parse_restore_paths(
+    params: &serde_json::Value,
+) -> Result<Option<Vec<String>>, (String, String)> {
+    let Some(value) = params.get("paths") else {
+        return Ok(None);
+    };
+    let paths = value.as_array().ok_or((
+        "invalid_request".to_string(),
+        "paths must be an array of strings".to_string(),
+    ))?;
+    paths
+        .iter()
+        .map(|path| {
+            path.as_str().map(ToOwned::to_owned).ok_or((
+                "invalid_request".to_string(),
+                "paths must be an array of strings".to_string(),
+            ))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
+fn select_restore_entries(
+    entries: Vec<engram_core::commit::Entry>,
+    requested_paths: Option<&[String]>,
+    entry_filter: Option<&str>,
+) -> Result<Vec<engram_core::commit::Entry>, (String, String)> {
+    let mut entries = entries;
+    if let Some(paths) = requested_paths {
+        let unmatched: Vec<&String> = paths
+            .iter()
+            .filter(|path| !entries.iter().any(|entry| entry.entry_id == **path))
+            .collect();
+        if paths.is_empty() || !unmatched.is_empty() {
+            return Err((
+                "restore_paths_unmatched".to_string(),
+                format!(
+                    "requested paths matched no manifest entries: {}",
+                    serde_json::to_string(&unmatched).expect("path list must serialize")
+                ),
+            ));
+        }
+        entries.retain(|entry| paths.iter().any(|path| path == &entry.entry_id));
+    }
+    if let Some(filter) = entry_filter {
+        entries.retain(|entry| entry.entry_id == filter);
+    }
+    if entries.is_empty() {
+        return Err(("not_found".to_string(), "no entries match".to_string()));
+    }
+    Ok(entries)
+}
+
+fn restore_pin_closure(
+    manifest_object_id: [u8; 16],
+    verified_references: &[engram_core::commit::ManifestRef],
+    entries: &[engram_core::commit::Entry],
+    filtered: bool,
+) -> std::collections::BTreeSet<[u8; 16]> {
+    if !filtered {
+        return std::iter::once(manifest_object_id)
+            .chain(
+                verified_references
+                    .iter()
+                    .map(|reference| reference.object_id),
+            )
+            .collect();
+    }
+
+    let mut closure = std::collections::BTreeSet::from([manifest_object_id]);
+    for entry in entries {
+        entry.visit_refs(&mut |reference| {
+            closure.insert(reference.object_id);
+        });
+    }
+    closure
+}
+
+fn echo_restore_paths(
+    mut result: serde_json::Value,
+    requested_paths: Option<&[String]>,
+) -> serde_json::Value {
+    if let Some(paths) = requested_paths {
+        result["paths"] = json!(paths);
+    }
+    result
 }
 
 impl engram_core::restore::ChunkSource for StagingSource {
@@ -1753,7 +1845,8 @@ impl EngramState {
     /// (digest-verified temp tree) → install with undo → offline
     /// validate → commit; every state durable in the store journal.
     /// Params: { "generation": u64 (optional, default latest),
-    /// "targetRoot": "...", "entry": "..." (optional filter) }.
+    /// "targetRoot": "...", "paths": ["..."] (optional exact entry filter),
+    /// "entry": "..." (legacy optional filter) }.
     fn restore_run(&self, params: &serde_json::Value) -> Result<serde_json::Value, (String, String)> {
         let _guard = RunGuard::acquire(self, RunKind::Restore)?;
         let Some(ks) = self.enrollment() else {
@@ -1768,6 +1861,7 @@ impl EngramState {
         let target_root = params["targetRoot"]
             .as_str()
             .ok_or(("invalid_request".to_string(), "targetRoot required".to_string()))?;
+        let requested_paths = parse_restore_paths(params)?;
         let seq = params["generation"].as_u64();
         let cloud = cloud_target(params);
         let (control_chain, cloud_heads, cloud_state) = if let Some(target) = cloud.as_ref() {
@@ -1952,22 +2046,23 @@ impl EngramState {
             ),
         }
         .map_err(|error| ("object_corrupt".to_string(), format!("manifest resolver: {error}")))?;
-        let entries = verified.entries;
+        let verified_entries = verified.entries;
+        let verified_references = verified.references;
+        let entry_filter = params["entry"].as_str();
+        let entries = select_restore_entries(
+            verified_entries,
+            requested_paths.as_deref(),
+            entry_filter,
+        )?;
         if let Some(pin) = restore_pin.as_mut() {
-            let closure = std::iter::once(manifest_object_id)
-                .chain(verified.references.into_iter().map(|reference| reference.object_id))
-                .collect::<std::collections::BTreeSet<_>>();
+            let closure = restore_pin_closure(
+                manifest_object_id,
+                &verified_references,
+                &entries,
+                requested_paths.is_some() || entry_filter.is_some(),
+            );
             pin.extend_to_closure(&closure)
                 .map_err(|error| ("restore_pin_failed".to_string(), format!("{error:?}")))?;
-        }
-
-        // Optional single-entry filter.
-        let entries: Vec<engram_core::commit::Entry> = match params["entry"].as_str() {
-            Some(filter) => entries.into_iter().filter(|e| e.entry_id == filter).collect(),
-            None => entries,
-        };
-        if entries.is_empty() {
-            return Err(("not_found".to_string(), "no entries match".to_string()));
         }
 
         let mut restore_id = [0u8; 16];
@@ -2010,7 +2105,11 @@ impl EngramState {
             source: &source,
             retain_backup_dir: keep_backup.then(|| backup_dir.clone()),
         };
-        let mut journal = StoreJournal { store, restore_id };
+        let mut journal = StoreJournal {
+            store,
+            restore_id,
+            filter_paths: requested_paths.clone(),
+        };
 
         let report = match run.prepare(&entries, &mut journal) {
             Ok(report) => report,
@@ -2064,13 +2163,16 @@ impl EngramState {
         let generation_label = local.as_ref().map(|g| g.device_seq).unwrap_or(0);
         if dry_run {
             return Ok(label_restore_result(
-                json!({
-                    "generation": generation_label,
-                    "dryRun": true,
-                    "plan": plan_json,
-                    "report": report,
-                    "detail": "dry run: nothing was written outside engram's work dir",
-                }),
+                echo_restore_paths(
+                    json!({
+                        "generation": generation_label,
+                        "dryRun": true,
+                        "plan": plan_json,
+                        "report": report,
+                        "detail": "dry run: nothing was written outside engram's work dir",
+                    }),
+                    requested_paths.as_deref(),
+                ),
                 durability_label,
             ));
         }
@@ -2100,14 +2202,17 @@ impl EngramState {
         }
 
         Ok(label_restore_result(
-            json!({
-                "generation": generation_label,
-                "restored": installed,
-                "plan": plan_json,
-                "report": report,
-                "preRestoreBackup": keep_backup.then(|| backup_dir.to_string_lossy().into_owned()),
-                "detail": "restored; §9 journal in the module store",
-            }),
+            echo_restore_paths(
+                json!({
+                    "generation": generation_label,
+                    "restored": installed,
+                    "plan": plan_json,
+                    "report": report,
+                    "preRestoreBackup": keep_backup.then(|| backup_dir.to_string_lossy().into_owned()),
+                    "detail": "restored; §9 journal in the module store",
+                }),
+                requested_paths.as_deref(),
+            ),
             durability_label,
         ))
     }
@@ -3603,6 +3708,90 @@ mod tests {
                 durability: "best-effort: non-head generations may be partially garbage-collected",
             })
         );
+    }
+
+    fn restore_test_entry(entry_id: &str, object_id: [u8; 16]) -> engram_core::commit::Entry {
+        engram_core::commit::Entry {
+            entry_id: entry_id.to_string(),
+            adapter_version: 1,
+            class: 2,
+            capture_stamp: 1,
+            cursor_authority: 0,
+            items: vec![engram_core::commit::Item {
+                path: "payload".to_string(),
+                kind: engram_core::commit::ItemKind::File,
+                mode: 0o644,
+                raw_len: 1,
+                digest: [0; 32],
+                data: vec![engram_core::commit::DataRef::Whole {
+                    obj: engram_core::commit::ObjRef {
+                        object_id,
+                        digest: [0; 32],
+                        encoding_id: 1,
+                        key_epoch: 0,
+                        raw_len: 1,
+                    },
+                }],
+                symlink_target: String::new(),
+            }],
+        }
+    }
+
+    #[test]
+    fn restore_paths_select_exact_entries_and_pin_refs() {
+        let entries = vec![
+            restore_test_entry("wal/one.wal", [1; 16]),
+            restore_test_entry("wal/two.wal", [2; 16]),
+        ];
+        let requested = vec!["wal/one.wal".to_string()];
+        let selected = select_restore_entries(entries, Some(&requested), None).unwrap();
+        assert_eq!(
+            selected.iter().map(|entry| entry.entry_id.as_str()).collect::<Vec<_>>(),
+            vec!["wal/one.wal"]
+        );
+
+        let verified_refs = vec![
+            engram_core::commit::ManifestRef {
+                object_id: [2; 16],
+                object_type: engram_core::envelope::ObjectType::Chunk,
+                digest: [0; 32],
+                encoding_id: 1,
+                key_epoch: 0,
+                raw_len: 1,
+            },
+            engram_core::commit::ManifestRef {
+                object_id: [9; 16],
+                object_type: engram_core::envelope::ObjectType::HeaderArchive,
+                digest: [0; 32],
+                encoding_id: 1,
+                key_epoch: 0,
+                raw_len: 1,
+            },
+        ];
+        let closure = restore_pin_closure([0; 16], &verified_refs, &selected, true);
+        assert_eq!(closure, std::collections::BTreeSet::from([[0; 16], [1; 16]]));
+    }
+
+    #[test]
+    fn restore_paths_fail_closed_for_unmatched_and_empty_requests() {
+        let entries = vec![restore_test_entry("wal/one.wal", [1; 16])];
+        let unmatched = vec!["wal/missing.wal".to_string()];
+        let error = select_restore_entries(entries.clone(), Some(&unmatched), None).unwrap_err();
+        assert_eq!(error.0, "restore_paths_unmatched");
+        assert!(error.1.contains("wal/missing.wal"));
+
+        let empty = Vec::new();
+        let error = select_restore_entries(entries, Some(&empty), None).unwrap_err();
+        assert_eq!(error.0, "restore_paths_unmatched");
+        assert!(error.1.contains("[]"));
+    }
+
+    #[test]
+    fn restore_paths_are_echoed_only_when_requested() {
+        let requested = vec!["wal/one.wal".to_string()];
+        let result = echo_restore_paths(json!({ "restored": ["wal/one.wal"] }), Some(&requested));
+        assert_eq!(result["paths"], json!(requested));
+        assert!(echo_restore_paths(json!({}), None).get("paths").is_none());
     }
 
     /// The manifest declares the complete management surface with the

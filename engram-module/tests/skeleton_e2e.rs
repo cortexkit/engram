@@ -590,6 +590,166 @@ async fn enroll_and_backup_over_the_wire() {
     );
 }
 
+/// A paths-filtered restore only reads and materializes the selected
+/// manifest entry. Removing the other entry's staged chunks makes an
+/// accidental over-fetch fail, while the selected entry still restores.
+#[tokio::test]
+async fn selective_restore_filters_entries_and_fails_closed() {
+    let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
+
+    let frame = route_request(
+        &mut consumer,
+        route,
+        70,
+        serde_json::json!({ "method": "engram.enroll", "params": {} }),
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Response);
+
+    let src = daemon.temp_dir.join("selective-src");
+    std::fs::create_dir_all(src.join("selected")).unwrap();
+    std::fs::create_dir_all(src.join("unselected")).unwrap();
+    std::fs::write(src.join("selected/selected.wal"), b"selected wal\n").unwrap();
+    let mut unselected = Vec::with_capacity(100_000);
+    let mut x: u64 = 0x9E3779B97F4A7C15;
+    while unselected.len() < 100_000 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        unselected.extend_from_slice(&x.to_le_bytes());
+    }
+    std::fs::write(src.join("unselected/unselected.wal"), &unselected).unwrap();
+    let descriptor_path = daemon.temp_dir.join("selective-catalog.json");
+    std::fs::write(
+        &descriptor_path,
+        r#"{"schema_version":1,"module_id":"broca","entries":[
+            {"entry_id":"wal/selected.wal","class":"portable","mechanism":"filetree","path":"selected"},
+            {"entry_id":"wal/unselected.wal","class":"portable","mechanism":"filetree","path":"unselected"}
+        ]}"#,
+    )
+    .unwrap();
+
+    let frame = route_request(
+        &mut consumer,
+        route,
+        71,
+        serde_json::json!({ "method": "backup.run", "params": {
+            "descriptorPath": descriptor_path.to_string_lossy(),
+            "sourceRoot": src.to_string_lossy(),
+        }}),
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Response, "{}", String::from_utf8_lossy(&frame.body));
+
+    // Remove the large unselected payload from local staging. A selective
+    // restore must not ask StagingSource for it.
+    let staging_root = daemon.temp_dir.join("data/cortexkit/engram/staging");
+    let publication_dir = std::fs::read_dir(&staging_root)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let removed = std::fs::read_dir(&publication_dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().len() == 32)
+                && std::fs::metadata(path).unwrap().len() > 20_000
+        })
+        .map(|path| std::fs::remove_file(path).unwrap())
+        .count();
+    assert!(removed > 0, "the unselected random WAL should have staged chunks");
+
+    let selected_root = daemon.temp_dir.join("selected-restore");
+    let frame = route_request(
+        &mut consumer,
+        route,
+        72,
+        serde_json::json!({ "method": "restore.run", "params": {
+            "generation": 1,
+            "targetRoot": selected_root.to_string_lossy(),
+            "paths": ["wal/selected.wal"],
+        }}),
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Response, "{}", String::from_utf8_lossy(&frame.body));
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["result"]["paths"], serde_json::json!(["wal/selected.wal"]));
+    assert_eq!(body["result"]["restored"], serde_json::json!(["wal/selected.wal"]));
+    assert_eq!(
+        std::fs::read(selected_root.join("wal_selected.wal/selected.wal")).unwrap(),
+        b"selected wal\n"
+    );
+    assert_eq!(std::fs::read_dir(&selected_root).unwrap().count(), 1);
+
+    let dry_root = daemon.temp_dir.join("selective-dry-run");
+    let frame = route_request(
+        &mut consumer,
+        route,
+        73,
+        serde_json::json!({ "method": "restore.run", "params": {
+            "generation": 1,
+            "targetRoot": dry_root.to_string_lossy(),
+            "paths": ["wal/selected.wal"],
+            "dryRun": true,
+        }}),
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Response, "{}", String::from_utf8_lossy(&frame.body));
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["result"]["dryRun"], serde_json::json!(true));
+    assert_eq!(body["result"]["paths"], serde_json::json!(["wal/selected.wal"]));
+    assert!(body["result"]["plan"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|change| change["entry"] == "wal/selected.wal"));
+    assert!(!dry_root.exists(), "dry run must not mutate the target");
+
+    let unmatched_root = daemon.temp_dir.join("unmatched-restore");
+    std::fs::create_dir_all(&unmatched_root).unwrap();
+    std::fs::write(unmatched_root.join("sentinel"), b"keep").unwrap();
+    let frame = route_request(
+        &mut consumer,
+        route,
+        74,
+        serde_json::json!({ "method": "restore.run", "params": {
+            "generation": 1,
+            "targetRoot": unmatched_root.to_string_lossy(),
+            "paths": ["wal/missing.wal"],
+        }}),
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Error);
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["code"], serde_json::json!("restore_paths_unmatched"));
+    assert!(body["message"].as_str().unwrap().contains("wal/missing.wal"));
+    assert_eq!(std::fs::read(unmatched_root.join("sentinel")).unwrap(), b"keep");
+
+    let empty_root = daemon.temp_dir.join("empty-restore");
+    std::fs::create_dir_all(&empty_root).unwrap();
+    std::fs::write(empty_root.join("sentinel"), b"keep").unwrap();
+    let frame = route_request(
+        &mut consumer,
+        route,
+        75,
+        serde_json::json!({ "method": "restore.run", "params": {
+            "generation": 1,
+            "targetRoot": empty_root.to_string_lossy(),
+            "paths": [],
+        }}),
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Error);
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["code"], serde_json::json!("restore_paths_unmatched"));
+    assert!(body["message"].as_str().unwrap().contains("[]"));
+    assert_eq!(std::fs::read(empty_root.join("sentinel")).unwrap(), b"keep");
+}
+
 /// LIVE cloud publication: the full backup.run with a real deployed
 /// Worker — enroll, publish genesis, capture + publish to the cloud,
 /// verify the account state advanced. `#[ignore]` because it needs a
