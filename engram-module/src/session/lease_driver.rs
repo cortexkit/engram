@@ -698,18 +698,22 @@ mod tests {
         }
     }
     fn store() -> (std::path::PathBuf, EngramStore) {
-        let dir = std::env::temp_dir().join(format!(
-            "engram-driver-{}-{}",
+        // The store lease is keyed on (module, backend, scope) process-wide,
+        // so parallel tests need distinct module ids or the second open
+        // fails with the lease held.
+        let unique = format!(
+            "driver-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
-        ));
+        );
+        let dir = std::env::temp_dir().join(format!("engram-{unique}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let store = EngramStore::open(&StorageDescriptor {
-            module_id: "driver".into(),
+            module_id: unique,
             storage_namespace: "engram".into(),
             isolation: Isolation::Module,
             backend: StorageBackend::Sqlite {
