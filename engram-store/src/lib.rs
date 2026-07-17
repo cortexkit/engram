@@ -120,7 +120,48 @@ Migration {
             completed_at INTEGER NOT NULL
         ) STRICT;
     "#,
-}];
+},
+    Migration {
+        version: 4,
+        statements: r#"
+        ALTER TABLE lease_state ADD COLUMN classification_term INTEGER;
+        ALTER TABLE lease_state ADD COLUMN classification_token_hash BLOB;
+        ALTER TABLE lease_state ADD COLUMN classification_cloud_durable INTEGER;
+        ALTER TABLE lease_state ADD COLUMN ack_through_seq INTEGER NOT NULL DEFAULT 0;
+
+        CREATE TABLE session_roots (
+            session_ref BLOB PRIMARY KEY,
+            last_verified_token_hash BLOB NOT NULL,
+            token_seq INTEGER NOT NULL
+        ) STRICT;
+
+        CREATE TABLE fork_nonces (
+            session_ref BLOB NOT NULL,
+            base_token_hash BLOB NOT NULL,
+            nonce BLOB NOT NULL,
+            PRIMARY KEY (session_ref, base_token_hash)
+        ) STRICT;
+
+        CREATE TABLE root_store (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            roots_blob BLOB NOT NULL,
+            updated_at INTEGER NOT NULL
+        ) STRICT;
+
+        CREATE TABLE session_watermarks (
+            session_ref BLOB PRIMARY KEY,
+            durable_watermark INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        ) STRICT;
+
+        CREATE TABLE retired_roots (
+            session_ref BLOB PRIMARY KEY,
+            terminal_token_hash BLOB NOT NULL,
+            terminal_token_seq INTEGER NOT NULL
+        ) STRICT;
+    "#,
+    },
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngramStoreError {
@@ -186,9 +227,29 @@ impl LeaseState {
 pub struct LeaseRow {
     pub session_ref: [u8; 16],
     pub state: LeaseState,
+    /// Legacy sealed classification bytes retained for compatibility with
+    /// older stores; the explicit columns below are the queryable contract.
     pub classification_blob: Option<Vec<u8>>,
+    pub classification_term: Option<u64>,
+    pub classification_token_hash: Option<[u8; 32]>,
+    pub classification_cloud_durable: Option<bool>,
     pub last_token_hash: Option<[u8; 32]>,
     pub acquire_id: Option<[u8; 16]>,
+    pub ack_through_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRootRow {
+    pub session_ref: [u8; 16],
+    pub last_verified_token_hash: [u8; 32],
+    pub token_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetiredRootRow {
+    pub session_ref: [u8; 16],
+    pub terminal_token_hash: [u8; 32],
+    pub terminal_token_seq: u64,
 }
 
 /// One generation-ledger row.
@@ -676,20 +737,30 @@ impl EngramStore {
         self.inner.with_conn_fenced(|conn| {
             conn.execute(
                 "INSERT INTO lease_state
-                   (session_ref, state, classification_blob, last_token_hash, acquire_id, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, unixepoch())
+                   (session_ref, state, classification_blob, classification_term,
+                    classification_token_hash, classification_cloud_durable,
+                    last_token_hash, acquire_id, ack_through_seq, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, unixepoch())
                  ON CONFLICT(session_ref) DO UPDATE SET
                    state = excluded.state,
                    classification_blob = excluded.classification_blob,
+                   classification_term = excluded.classification_term,
+                   classification_token_hash = excluded.classification_token_hash,
+                   classification_cloud_durable = excluded.classification_cloud_durable,
                    last_token_hash = excluded.last_token_hash,
                    acquire_id = excluded.acquire_id,
+                   ack_through_seq = excluded.ack_through_seq,
                    updated_at = excluded.updated_at",
                 params![
                     row.session_ref,
                     row.state.as_str(),
                     row.classification_blob,
+                    row.classification_term.map(|v| v as i64),
+                    row.classification_token_hash,
+                    row.classification_cloud_durable.map(i64::from),
                     row.last_token_hash,
-                    row.acquire_id
+                    row.acquire_id,
+                    row.ack_through_seq as i64
                 ],
             )?;
             Ok(())
@@ -813,41 +884,197 @@ impl EngramStore {
             .collect()
     }
 
+    pub fn lease_states(&self) -> Result<Vec<LeaseRow>, EngramStoreError> {
+        let refs = self.inner.with_conn(|conn| {
+            let mut statement =
+                conn.prepare("SELECT session_ref FROM lease_state ORDER BY session_ref")?;
+            let rows = statement
+                .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })?;
+        refs.into_iter()
+            .map(|value| {
+                let session_ref: [u8; 16] = value.try_into().map_err(|_| {
+                    EngramStoreError::InvalidData("invalid session reference".into())
+                })?;
+                self.get_lease_state(session_ref)?
+                    .ok_or_else(|| EngramStoreError::InvalidData("lease row disappeared".into()))
+            })
+            .collect()
+    }
+
+    pub fn put_root_set(&self, roots_blob: &[u8]) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO root_store(id,roots_blob,updated_at) VALUES(1,?1,unixepoch())
+                 ON CONFLICT(id) DO UPDATE SET roots_blob=excluded.roots_blob,updated_at=excluded.updated_at",
+                params![roots_blob],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn root_set(&self) -> Result<Option<Vec<u8>>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                Ok(conn
+                    .query_row("SELECT roots_blob FROM root_store WHERE id=1", [], |r| {
+                        r.get(0)
+                    })
+                    .ok())
+            })
+            .map_err(Into::into)
+    }
+
+    pub fn put_durable_watermark(
+        &self,
+        session_ref: [u8; 16],
+        watermark: u64,
+    ) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO session_watermarks(session_ref,durable_watermark,updated_at) VALUES(?1,?2,unixepoch())
+                 ON CONFLICT(session_ref) DO UPDATE SET durable_watermark=MAX(durable_watermark,excluded.durable_watermark),updated_at=excluded.updated_at",
+                params![session_ref, watermark as i64],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn durable_watermark(
+        &self,
+        session_ref: [u8; 16],
+    ) -> Result<Option<u64>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT durable_watermark FROM session_watermarks WHERE session_ref=?1",
+                        params![session_ref],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .ok()
+                    .map(|value| value as u64))
+            })
+            .map_err(Into::into)
+    }
+
+    pub fn put_retired_root(&self, row: &RetiredRootRow) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO retired_roots(session_ref,terminal_token_hash,terminal_token_seq) VALUES(?1,?2,?3)
+                 ON CONFLICT(session_ref) DO UPDATE SET terminal_token_hash=excluded.terminal_token_hash,terminal_token_seq=MAX(terminal_token_seq,excluded.terminal_token_seq)",
+                params![row.session_ref, row.terminal_token_hash, row.terminal_token_seq as i64],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn retired_roots(&self) -> Result<Vec<RetiredRootRow>, EngramStoreError> {
+        self.inner.with_conn(|conn| {
+            let mut statement = conn.prepare("SELECT session_ref,terminal_token_hash,terminal_token_seq FROM retired_roots ORDER BY session_ref")?;
+            let rows = statement.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?)))?.collect::<Result<Vec<_>, _>>()?;
+            rows.into_iter().map(|(session, hash, seq)| {
+                Ok(RetiredRootRow { session_ref: session.try_into().map_err(|_| rusqlite::Error::InvalidQuery)?, terminal_token_hash: hash.try_into().map_err(|_| rusqlite::Error::InvalidQuery)?, terminal_token_seq: seq as u64 })
+            }).collect::<Result<Vec<_>, rusqlite::Error>>()
+        }).map_err(Into::into)
+    }
+
+    pub fn put_classification(&self, session_ref: [u8; 16], term: u64, base_token_hash: [u8; 32], cloud_durable: bool) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute("UPDATE lease_state SET classification_term = ?2, classification_token_hash = ?3, classification_cloud_durable = ?4, updated_at = unixepoch() WHERE session_ref = ?1", params![session_ref, term as i64, base_token_hash, i64::from(cloud_durable)])?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn put_session_root(&self, row: &SessionRootRow) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            let current = conn.query_row("SELECT last_verified_token_hash, token_seq FROM session_roots WHERE session_ref = ?1", params![row.session_ref], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?))).ok();
+            if let Some((hash, seq)) = current {
+                if row.token_seq < seq as u64 || (row.token_seq == seq as u64 && hash != row.last_verified_token_hash) {
+                    return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other("session root regression"))));
+                }
+            }
+            conn.execute("INSERT INTO session_roots(session_ref,last_verified_token_hash,token_seq) VALUES(?1,?2,?3) ON CONFLICT(session_ref) DO UPDATE SET last_verified_token_hash=excluded.last_verified_token_hash, token_seq=excluded.token_seq", params![row.session_ref, row.last_verified_token_hash, row.token_seq as i64])?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn session_root(&self, session_ref: [u8; 16]) -> Result<Option<SessionRootRow>, EngramStoreError> {
+        self.inner.with_conn(|conn| Ok(conn.query_row("SELECT last_verified_token_hash, token_seq FROM session_roots WHERE session_ref = ?1", params![session_ref], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?))).ok().map(|(hash, seq)| SessionRootRow { session_ref, last_verified_token_hash: hash.try_into().unwrap_or([0; 32]), token_seq: seq as u64 }))).map_err(Into::into)
+    }
+
+    pub fn fork_nonce(&self, session_ref: [u8; 16], base_token_hash: [u8; 32]) -> Result<[u8; 16], EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute("INSERT OR IGNORE INTO fork_nonces(session_ref,base_token_hash,nonce) VALUES(?1,?2,randomblob(16))", params![session_ref, base_token_hash])?;
+            let nonce: Vec<u8> = conn.query_row("SELECT nonce FROM fork_nonces WHERE session_ref = ?1 AND base_token_hash = ?2", params![session_ref, base_token_hash], |r| r.get(0))?;
+            nonce.try_into().map_err(|_| rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other("invalid fork nonce"))))
+        }).map_err(Into::into)
+    }
+
+    pub fn ack_through_seq(&self, session_ref: [u8; 16], ack: u64) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute("UPDATE lease_state SET ack_through_seq = MAX(ack_through_seq, ?2), updated_at = unixepoch() WHERE session_ref = ?1", params![session_ref, ack as i64])?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     pub fn get_lease_state(
         &self,
         session_ref: [u8; 16],
     ) -> Result<Option<LeaseRow>, EngramStoreError> {
-        self.inner.with_conn(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT state, classification_blob, last_token_hash, acquire_id
+        self.inner
+            .with_conn(|conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT state, classification_blob, classification_term,
+                            classification_token_hash, classification_cloud_durable,
+                            last_token_hash, acquire_id, ack_through_seq
                      FROM lease_state WHERE session_ref = ?1",
-                    params![session_ref],
-                    |r| {
-                        let state_s: String = r.get(0)?;
-                        let hash: Option<Vec<u8>> = r.get(2)?;
-                        let acq: Option<Vec<u8>> = r.get(3)?;
-                        Ok(LeaseRow {
-                            session_ref,
-                            state: LeaseState::parse(&state_s)
-                                .expect("CHECK constraint guarantees a known state"),
-                            classification_blob: r.get(1)?,
-                            last_token_hash: hash.map(|h| {
-                                let mut a = [0u8; 32];
-                                a.copy_from_slice(&h);
-                                a
-                            }),
-                            acquire_id: acq.map(|h| {
-                                let mut a = [0u8; 16];
-                                a.copy_from_slice(&h);
-                                a
-                            }),
-                        })
-                    },
-                )
-                .ok())
-        })
-        .map_err(Into::into)
+                        params![session_ref],
+                        |r| {
+                            let state_s: String = r.get(0)?;
+                            let hash: Option<Vec<u8>> = r.get(5)?;
+                            let acq: Option<Vec<u8>> = r.get(6)?;
+                            let classification_hash: Option<Vec<u8>> = r.get(3)?;
+                            Ok(LeaseRow {
+                                session_ref,
+                                state: LeaseState::parse(&state_s)
+                                    .expect("CHECK constraint guarantees a known state"),
+                                classification_blob: r.get(1)?,
+                                classification_term: r.get::<_, Option<i64>>(2)?.map(|v| v as u64),
+                                classification_token_hash: classification_hash.map(|h| {
+                                    let mut a = [0u8; 32];
+                                    a.copy_from_slice(&h);
+                                    a
+                                }),
+                                classification_cloud_durable: r
+                                    .get::<_, Option<i64>>(4)?
+                                    .map(|v| v != 0),
+                                last_token_hash: hash.map(|h| {
+                                    let mut a = [0u8; 32];
+                                    a.copy_from_slice(&h);
+                                    a
+                                }),
+                                acquire_id: acq.map(|h| {
+                                    let mut a = [0u8; 16];
+                                    a.copy_from_slice(&h);
+                                    a
+                                }),
+                                ack_through_seq: r.get::<_, i64>(7)? as u64,
+                            })
+                        },
+                    )
+                    .ok())
+            })
+            .map_err(Into::into)
     }
 }
 
@@ -1064,13 +1291,41 @@ mod tests {
                 session_ref: [i as u8; 16],
                 state,
                 classification_blob: Some(vec![1, 2, 3]),
+                classification_term: Some(7),
+                classification_token_hash: Some([8; 32]),
+                classification_cloud_durable: Some(true),
                 last_token_hash: Some([9; 32]),
                 acquire_id: (state == LeaseState::AcquireAmbiguous).then_some([4; 16]),
+                ack_through_seq: 11,
             };
             s.put_lease_state(&row).unwrap();
             let loaded = s.get_lease_state([i as u8; 16]).unwrap().unwrap();
             assert_eq!(loaded, row);
         }
+    }
+
+    #[test]
+    fn session_roots_are_monotonic_and_fork_nonce_is_stable() {
+        let (_dir, s) = store();
+        let first = SessionRootRow {
+            session_ref: [1; 16],
+            last_verified_token_hash: [2; 32],
+            token_seq: 3,
+        };
+        s.put_session_root(&first).unwrap();
+        assert!(s
+            .put_session_root(&SessionRootRow {
+                token_seq: 2,
+                ..first.clone()
+            })
+            .is_err());
+        assert_eq!(s.session_root([1; 16]).unwrap(), Some(first));
+        let nonce = s.fork_nonce([1; 16], [9; 32]).unwrap();
+        assert_eq!(nonce, s.fork_nonce([1; 16], [9; 32]).unwrap());
+        assert_ne!(nonce, s.fork_nonce([1; 16], [8; 32]).unwrap());
+        s.put_durable_watermark([1; 16], 12).unwrap();
+        s.put_durable_watermark([1; 16], 4).unwrap();
+        assert_eq!(s.durable_watermark([1; 16]).unwrap(), Some(12));
     }
 
     /// The fleet single-writer guarantee holds for engram's store: a

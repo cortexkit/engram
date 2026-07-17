@@ -1,0 +1,433 @@
+#![allow(dead_code)]
+
+//! Barrier-first writer loop for session tails and checkpoint tokens.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use ed25519_dalek::SigningKey;
+use engram_core::cloud::session_gateway::TokenCasRequest;
+use engram_core::cloud::token::{AncestryHeader, FoldMarker, TokenBlob, TokenBody, TokenError};
+use engram_core::envelope::{Encoding, ObjectContext, ObjectType};
+
+pub const FOLD_BARRIERS: u64 = 64;
+pub const FOLD_IDLE: Duration = Duration::from_secs(30 * 60);
+pub const FOLD_TAIL_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedIncrement {
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BarrierResult {
+    pub watermark: u64,
+    pub queued_increments: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TailUpload {
+    pub session_ref: [u8; 16],
+    pub claim_seq: u64,
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub bytes: Vec<u8>,
+}
+
+pub trait WalSource {
+    type Error: std::fmt::Display;
+    /// Fsync the WAL and return its authoritative watermark. This is the
+    /// read-not-lookup boundary used by writerless sessions as well.
+    fn fsync_watermark(&mut self) -> Result<u64, Self::Error>;
+    /// Return records only through the supplied watermark.
+    fn read_sealed(&self, from_seq: u64, through_seq: u64) -> Result<SealedIncrement, Self::Error>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UploadError {
+    BatchFloor { retry_after_do_ms: u64 },
+    Rejected(String),
+}
+
+pub trait TailUploader {
+    fn put_tail(&mut self, upload: TailUpload) -> Result<(), UploadError>;
+    /// Finalize the account-issued claim after the object PUT. The default
+    /// keeps simple local transports source-compatible; cloud transports
+    /// override it with the claim/finalize route.
+    fn finalize_tail(
+        &mut self,
+        _session_ref: [u8; 16],
+        _claim_seq: u64,
+    ) -> Result<(), UploadError> {
+        Ok(())
+    }
+}
+
+pub trait TokenCasPublisher {
+    fn cas(&mut self, request: TokenCasRequest, ack_through_seq: u64) -> Result<(), UploadError>;
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum WriterError {
+    #[error("WAL: {0}")]
+    Wal(String),
+    #[error("upload: {0:?}")]
+    Upload(UploadError),
+    #[error("token: {0:?}")]
+    Token(TokenError),
+    #[error("token publisher is backpressured until {0}ms")]
+    Backpressure(u64),
+}
+
+pub struct WriterLoop<W, U> {
+    wal: W,
+    uploader: U,
+    session_ref: [u8; 16],
+    next_upload_seq: u64,
+    durable_watermark: u64,
+    pending: VecDeque<SealedIncrement>,
+    next_claim_seq: u64,
+    barrier_count_since_fold: u64,
+    tail_bytes_since_fold: u64,
+    last_fold: Instant,
+    debounce: Duration,
+    retry_after: Option<Instant>,
+}
+
+impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
+    pub fn new(session_ref: [u8; 16], wal: W, uploader: U, now: Instant) -> Self {
+        Self {
+            wal,
+            uploader,
+            session_ref,
+            next_upload_seq: 1,
+            durable_watermark: 0,
+            pending: VecDeque::new(),
+            next_claim_seq: 1,
+            barrier_count_since_fold: 0,
+            tail_bytes_since_fold: 0,
+            last_fold: now,
+            debounce: Duration::from_millis(250),
+            retry_after: None,
+        }
+    }
+
+    pub fn durable_watermark(&self) -> u64 {
+        self.durable_watermark
+    }
+
+    /// Persist the authoritative broca watermark after its fsync read. This
+    /// is separate from the tail upload projection, which may lag safely.
+    pub fn persist_watermark(
+        &self,
+        store: &engram_store::EngramStore,
+    ) -> Result<(), engram_store::EngramStoreError> {
+        store.put_durable_watermark(self.session_ref, self.durable_watermark)
+    }
+    pub fn pending(&self) -> &VecDeque<SealedIncrement> {
+        &self.pending
+    }
+    pub fn debounce(&self) -> Duration {
+        self.debounce
+    }
+    pub fn into_parts(self) -> (W, U) {
+        (self.wal, self.uploader)
+    }
+
+    /// The barrier has no network dependency. It only fsyncs and records the
+    /// bounded work item for the uploader to coalesce later.
+    pub fn barrier(&mut self) -> Result<BarrierResult, WriterError> {
+        let watermark = self
+            .wal
+            .fsync_watermark()
+            .map_err(|e| WriterError::Wal(e.to_string()))?;
+        if watermark < self.durable_watermark {
+            return Err(WriterError::Wal("WAL watermark regressed".into()));
+        }
+        self.durable_watermark = watermark;
+        self.barrier_count_since_fold = self.barrier_count_since_fold.saturating_add(1);
+        Ok(BarrierResult {
+            watermark,
+            queued_increments: self.pending.len(),
+        })
+    }
+
+    /// Upload only fsynced data. A failed batch-floor response leaves the
+    /// queue untouched and widens debounce; no tail is marked complete.
+    pub fn upload_after_barrier(&mut self, now: Instant) -> Result<usize, WriterError> {
+        if self.retry_after.is_some_and(|until| now < until) {
+            return Ok(0);
+        }
+        if self.next_upload_seq <= self.durable_watermark {
+            let increment = self
+                .wal
+                .read_sealed(self.next_upload_seq, self.durable_watermark)
+                .map_err(|e| WriterError::Wal(e.to_string()))?;
+            self.next_upload_seq = increment.last_seq.saturating_add(1);
+            self.pending.push_back(increment);
+        }
+        let mut uploaded = 0;
+        while let Some(increment) = self.pending.front().cloned() {
+            let claim_seq = self.next_claim_seq;
+            let upload = TailUpload {
+                session_ref: self.session_ref,
+                claim_seq,
+                first_seq: increment.first_seq,
+                last_seq: increment.last_seq,
+                bytes: increment.bytes.clone(),
+            };
+            match self.uploader.put_tail(upload) {
+                Ok(()) => {
+                    match self.uploader.finalize_tail(self.session_ref, claim_seq) {
+                        Ok(()) => {}
+                        Err(UploadError::BatchFloor { retry_after_do_ms }) => {
+                            self.debounce = (self.debounce * 2).min(Duration::from_secs(30));
+                            self.retry_after = Some(now + Duration::from_millis(retry_after_do_ms));
+                            return if uploaded == 0 {
+                                Err(WriterError::Backpressure(retry_after_do_ms))
+                            } else {
+                                Ok(uploaded)
+                            };
+                        }
+                        Err(error) => return Err(WriterError::Upload(error)),
+                    }
+                    self.pending.pop_front();
+                    self.next_claim_seq = self.next_claim_seq.saturating_add(1);
+                    self.tail_bytes_since_fold = self
+                        .tail_bytes_since_fold
+                        .saturating_add(increment.bytes.len() as u64);
+                    uploaded += 1;
+                    self.retry_after = None;
+                }
+                Err(UploadError::BatchFloor { retry_after_do_ms }) => {
+                    self.debounce = (self.debounce * 2).min(Duration::from_secs(30));
+                    self.retry_after = Some(now + Duration::from_millis(retry_after_do_ms));
+                    return if uploaded == 0 {
+                        Err(WriterError::Backpressure(retry_after_do_ms))
+                    } else {
+                        Ok(uploaded)
+                    };
+                }
+                Err(error) => return Err(WriterError::Upload(error)),
+            }
+        }
+        Ok(uploaded)
+    }
+
+    /// Submit a normal token CAS after the barrier uploader. Batch-floor
+    /// rejections are backpressure, not lease ambiguity.
+    pub fn cas_token<P: TokenCasPublisher>(
+        &mut self,
+        publisher: &mut P,
+        request: TokenCasRequest,
+        ack_through_seq: u64,
+        now: Instant,
+    ) -> Result<(), WriterError> {
+        match publisher.cas(request, ack_through_seq) {
+            Ok(()) => {
+                self.retry_after = None;
+                Ok(())
+            }
+            Err(UploadError::BatchFloor { retry_after_do_ms }) => {
+                self.debounce = (self.debounce * 2).min(Duration::from_secs(30));
+                self.retry_after = Some(now + Duration::from_millis(retry_after_do_ms));
+                Err(WriterError::Backpressure(retry_after_do_ms))
+            }
+            Err(error) => Err(WriterError::Upload(error)),
+        }
+    }
+
+    pub fn fold_due(&self, now: Instant) -> bool {
+        self.barrier_count_since_fold >= FOLD_BARRIERS
+            || now.saturating_duration_since(self.last_fold) >= FOLD_IDLE
+            || self.tail_bytes_since_fold >= FOLD_TAIL_BYTES
+    }
+
+    pub fn mark_fold_published(&mut self, now: Instant) {
+        self.barrier_count_since_fold = 0;
+        self.tail_bytes_since_fold = 0;
+        self.last_fold = now;
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TokenBuildContext {
+    pub account_id: [u8; 16],
+    pub session_ref: [u8; 16],
+    pub keyset_id: [u8; 16],
+    pub key_epoch: u32,
+    pub bmk: [u8; 32],
+    pub holder: [u8; 16],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltToken {
+    pub body: TokenBody,
+    pub blob: TokenBlob,
+    pub ancestry_header: AncestryHeader,
+}
+
+/// Build the complete encrypted token and its separately signed header. The
+/// header is signed only after the final blob bytes exist, so its binding is
+/// not a caller-supplied hint.
+pub fn build_checkpoint_token(
+    context: &TokenBuildContext,
+    body: TokenBody,
+    holder_key: &SigningKey,
+    fold_marker: Option<&FoldMarker>,
+) -> Result<BuiltToken, TokenError> {
+    let signed = body.sign(holder_key)?;
+    let mut object_id = [0u8; 16];
+    getrandom::getrandom(&mut object_id).expect("OS CSPRNG");
+    let object_context = ObjectContext {
+        account_id: context.account_id,
+        keyset_id: context.keyset_id,
+        object_id,
+        object_type: ObjectType::Token,
+        key_epoch: context.key_epoch,
+        encoding: Encoding::Zstd,
+    };
+    let mut nonce = [0u8; 24];
+    getrandom::getrandom(&mut nonce).expect("OS CSPRNG");
+    let blob = TokenBlob::seal(object_id, &context.bmk, &object_context, &nonce, &signed)?;
+    let ancestry_header =
+        AncestryHeader::sign(body.header_body()?, blob.wire_b3(), fold_marker, holder_key)?;
+    Ok(BuiltToken {
+        body,
+        blob,
+        ancestry_header,
+    })
+}
+
+pub fn token_cas_request(
+    expected_term: u64,
+    expected_blob_b3: [u8; 32],
+    token: BuiltToken,
+    fold_marker: Option<FoldMarker>,
+    protected_union: Vec<[u8; 16]>,
+) -> TokenCasRequest {
+    token_cas_request_with_ack(
+        expected_term,
+        expected_blob_b3,
+        token,
+        fold_marker,
+        protected_union,
+        0,
+    )
+}
+
+pub fn token_cas_request_with_ack(
+    expected_term: u64,
+    expected_blob_b3: [u8; 32],
+    token: BuiltToken,
+    fold_marker: Option<FoldMarker>,
+    protected_union: Vec<[u8; 16]>,
+    ack_through_seq: u64,
+) -> TokenCasRequest {
+    let _ = ack_through_seq;
+    TokenCasRequest {
+        expected_term,
+        expected_blob_b3,
+        new_blob: token.blob,
+        ancestry_header: token.ancestry_header,
+        fold_marker,
+        protected_union,
+    }
+}
+
+/// The acknowledgement is kept beside the request object so every caller
+/// that obtains a handle must pass the same reconciled sequence to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedOperation {
+    pub ack_through_seq: u64,
+    pub body: Vec<u8>,
+}
+
+impl AuthorizedOperation {
+    pub fn new(body: Vec<u8>, ack_through_seq: u64) -> Self {
+        Self {
+            ack_through_seq,
+            body,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Wal {
+        watermark: u64,
+    }
+    impl WalSource for Wal {
+        type Error = String;
+        fn fsync_watermark(&mut self) -> Result<u64, Self::Error> {
+            Ok(self.watermark)
+        }
+        fn read_sealed(&self, from: u64, through: u64) -> Result<SealedIncrement, Self::Error> {
+            // The instrumentation is the test: callers may not read beyond through.
+            assert!(through <= self.watermark);
+            Ok(SealedIncrement {
+                first_seq: from,
+                last_seq: through,
+                bytes: vec![1; (through - from + 1) as usize],
+            })
+        }
+    }
+    struct Upload {
+        calls: usize,
+        floor: bool,
+    }
+    impl TailUploader for Upload {
+        fn put_tail(&mut self, _: TailUpload) -> Result<(), UploadError> {
+            self.calls += 1;
+            if self.floor {
+                Err(UploadError::BatchFloor {
+                    retry_after_do_ms: 20,
+                })
+            } else {
+                Ok(())
+            }
+        }
+    }
+    #[test]
+    fn uploader_is_after_watermark_and_floor_keeps_queue() {
+        let now = Instant::now();
+        let mut writer = WriterLoop::new(
+            [1; 16],
+            Wal { watermark: 3 },
+            Upload {
+                calls: 0,
+                floor: true,
+            },
+            now,
+        );
+        writer.barrier().unwrap();
+        assert!(matches!(
+            writer.upload_after_barrier(now),
+            Err(WriterError::Backpressure(20))
+        ));
+        assert_eq!(writer.pending().len(), 1); // increment is retained until the retry succeeds
+        assert!(writer.debounce() > Duration::from_millis(250));
+    }
+    #[test]
+    fn all_fold_thresholds_are_independent() {
+        let now = Instant::now();
+        let mut writer = WriterLoop::new(
+            [1; 16],
+            Wal { watermark: 0 },
+            Upload {
+                calls: 0,
+                floor: false,
+            },
+            now,
+        );
+        for _ in 0..FOLD_BARRIERS {
+            writer.barrier().unwrap();
+        }
+        assert!(writer.fold_due(now));
+        writer.mark_fold_published(now);
+        assert!(writer.fold_due(now + FOLD_IDLE));
+    }
+}

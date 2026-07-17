@@ -33,6 +33,48 @@ pub enum CasOutcome {
     ForeignHead,
 }
 
+/// Observation returned by the signed session read after an acquire timeout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AcquireObservation {
+    pub current_term: u64,
+    pub current_acquire_id: Option<[u8; 16]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcquireDecision {
+    Landed { term: u64 },
+    RetrySame,
+    Superseded,
+    ReadUnknown,
+}
+
+/// The four-way acquire reconciliation table.  The module feeds signed-read
+/// observations into this function; it never infers an outcome from a
+/// transport error or from its wall clock.
+pub fn reconcile_acquire(
+    expected_term: u64,
+    acquire_id: [u8; 16],
+    observation: Option<AcquireObservation>,
+) -> AcquireDecision {
+    let Some(observation) = observation else {
+        return AcquireDecision::ReadUnknown;
+    };
+    if observation.current_acquire_id == Some(acquire_id)
+        && observation.current_term > expected_term
+    {
+        return AcquireDecision::Landed {
+            term: observation.current_term,
+        };
+    }
+    if observation.current_term == expected_term {
+        return AcquireDecision::RetrySame;
+    }
+    if observation.current_term > expected_term {
+        return AcquireDecision::Superseded;
+    }
+    AcquireDecision::ReadUnknown
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeaseEvent {
     AcquireRequested,
@@ -574,6 +616,45 @@ impl LeaseMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acquire_reconciliation_has_four_total_outcomes() {
+        let id = [7; 16];
+        assert_eq!(
+            reconcile_acquire(
+                3,
+                id,
+                Some(AcquireObservation {
+                    current_term: 4,
+                    current_acquire_id: Some(id)
+                })
+            ),
+            AcquireDecision::Landed { term: 4 }
+        );
+        assert_eq!(
+            reconcile_acquire(
+                3,
+                id,
+                Some(AcquireObservation {
+                    current_term: 3,
+                    current_acquire_id: None
+                })
+            ),
+            AcquireDecision::RetrySame
+        );
+        assert_eq!(
+            reconcile_acquire(
+                3,
+                id,
+                Some(AcquireObservation {
+                    current_term: 5,
+                    current_acquire_id: Some([8; 16])
+                })
+            ),
+            AcquireDecision::Superseded
+        );
+        assert_eq!(reconcile_acquire(3, id, None), AcquireDecision::ReadUnknown);
+    }
 
     #[test]
     fn every_admission_axis_is_independent() {

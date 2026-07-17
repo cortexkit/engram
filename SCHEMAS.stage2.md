@@ -1,0 +1,102 @@
+# Stage-2 management operation schemas
+
+All requests are `{ "method": string, "params": object }` on the module
+management route. Responses are `{ "result": object }`; a rejected request
+is a typed route error. Hex strings are lowercase and fixed-width.
+
+## Session lifecycle
+
+### `session.admit`
+
+Request: `{ "sessionRef": "<32 hex>" }`
+
+Response:
+`{ "sessionRef": "<32 hex>", "classification": { "term": u64,
+"baseTokenHash": "<64 hex>", "cloudDurable": bool },
+"durableWatermark": u64|null, "tokenSeq": u64 }`.
+The classification is committed to the store before the response is sent.
+
+### `session.stop_eval`
+
+Request: `{ "sessionRef": "<32 hex>" }`
+
+Response: `{ "sessionRef": "<32 hex>", "evaluated": true,
+"leaseState": string }`.
+
+### `session.seed_fence`
+
+Request: `{ "sessionRef": "<32 hex>", "tokenFenceEpoch": u64 }`
+
+Response: `{ "sessionRef": "<32 hex>", "fenceEpoch": u64,
+"cloudTerm": u64 }`.
+
+### `session.status`
+
+Request: `{}` or `{ "sessionRef": "<32 hex>" }`
+
+Response: `{ "sessions": [{ "sessionRef": "<32 hex>", "leaseState":
+string, "pubOk": string, "term": u64, "tokenLastSeq": u64,
+"tokenLastHash": "<64 hex>"|null, "durableWatermark": u64|null,
+"ackThroughSeq": u64, "acquireId": "<32 hex>"|null }] }`.
+
+### `session.register`
+
+Request: `{ "sessionRef": "<32 hex>" }`
+
+Response: `{ "sessionRef": "<32 hex>", "registered": true,
+"publication": "pending_cloud_registration" }`.
+
+### `session.handoff`
+
+Request: `{ "sessionRef": "<32 hex>" }`
+
+Response: `{ "sessionRef": "<32 hex>", "leaseState": "handoff",
+"finalFoldRequired": true }`.
+
+### `session.force_take`
+
+Request: `{ "sessionRef": "<32 hex>", "confirm": true }`
+
+Response: `{ "sessionRef": "<32 hex>", "leaseState": "takeover_verify",
+"acquireId": "<32 hex>", "force": true }`.
+`confirm` must be exactly boolean `true`.
+
+### `session.park_repair`
+
+Request: `{ "sessionRef": "<32 hex>", "retryGeneration": u64 }` or
+`{ "sessionRef": "<32 hex>", "abandon": true }`
+
+Response: `{ "sessionRef": "<32 hex>", "leaseState": string,
+"retryGeneration": u64|null, "abandoned": bool }`.
+
+### `session.fork_publish`
+
+Request: `{ "sessionRef": "<32 hex>", "baseTokenHash": "<64 hex>" }`
+
+Response: `{ "sessionRef": "<32 hex>", "forkSessionRef": "<32 hex>",
+"forkNonce": "<32 hex>", "registered": bool,
+"publication": string }`. The nonce is stored before any publication side
+ effect, so retrying the same base returns the same identity.
+
+### `session.retire`
+
+Request: `{ "sessionRef": "<32 hex>" }`
+
+Response: `{ "sessionRef": "<32 hex>", "retired": true,
+"terminalRootPreserved": true }`.
+
+## Root gossip
+
+### `engram.roots`
+
+Request: `{}` to read the persisted root set, or
+`{ "peerRoots": "<hex encoded canonical root set>" }` to validate a peer
+set monotonically before returning local roots.
+
+Response:
+`{ "version": 1, "encoded": "<hex>", "live": [{ "sessionRef":
+"<32 hex>", "tokenHash": "<64 hex>", "tokenSeq": u64 }], "retired":
+[{ "sessionRef": "<32 hex>", "terminalTokenHash": "<64 hex>",
+"terminalTokenSeq": u64 }] }`.
+A regression or continuation past a retired root returns
+`root_equivocation`.

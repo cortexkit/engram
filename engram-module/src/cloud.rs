@@ -334,7 +334,8 @@ impl CloudTarget {
     pub fn gc_status(&self) -> Result<GcStatus, CloudError> {
         let account = self.jwt_account_id()?;
         let value = self.get_state(&account)?;
-        serde_json::from_value(value).map_err(|error| CloudError::Http(format!("bad GC status: {error}")))
+        serde_json::from_value(value)
+            .map_err(|error| CloudError::Http(format!("bad GC status: {error}")))
     }
 
     pub fn gc_snapshot(
@@ -367,7 +368,11 @@ impl CloudTarget {
             "{}/account/{}/{}?previousDigest={}",
             self.base_url,
             hex(&account_id),
-            if lease_id.is_some() { "gc-snapshot" } else { "gc-preview" },
+            if lease_id.is_some() {
+                "gc-snapshot"
+            } else {
+                "gc-preview"
+            },
             hex(&previous_page_digest),
         );
         if let Some(lease_id) = lease_id {
@@ -387,7 +392,8 @@ impl CloudTarget {
         if status != 200 {
             return Err(CloudError::Rejected(status, text));
         }
-        serde_json::from_str(&text).map_err(|error| CloudError::Http(format!("bad GC snapshot: {error}")))
+        serde_json::from_str(&text)
+            .map_err(|error| CloudError::Http(format!("bad GC snapshot: {error}")))
     }
 
     pub fn gc_plan_status(
@@ -412,7 +418,8 @@ impl CloudTarget {
         if status != 200 {
             return Err(CloudError::Rejected(status, text));
         }
-        serde_json::from_str(&text).map_err(|error| CloudError::Http(format!("bad GC plan status: {error}")))
+        serde_json::from_str(&text)
+            .map_err(|error| CloudError::Http(format!("bad GC plan status: {error}")))
     }
 
     pub fn gc_plan_preimage(
@@ -436,7 +443,10 @@ impl CloudTarget {
             .map_err(|error| CloudError::Http(error.to_string()))?;
         let status = response.status().as_u16();
         if status != 200 {
-            return Err(CloudError::Rejected(status, response.text().unwrap_or_default()));
+            return Err(CloudError::Rejected(
+                status,
+                response.text().unwrap_or_default(),
+            ));
         }
         Ok(())
     }
@@ -454,7 +464,8 @@ impl CloudTarget {
         if status != 200 {
             return Err(CloudError::Rejected(status, text));
         }
-        serde_json::from_str(&text).map_err(|error| CloudError::Http(format!("bad GC delete response: {error}")))
+        serde_json::from_str(&text)
+            .map_err(|error| CloudError::Http(format!("bad GC delete response: {error}")))
     }
 
     fn gc_context(
@@ -491,9 +502,9 @@ impl CloudTarget {
             response["sweepEpoch"]
                 .as_u64()
                 .ok_or_else(|| CloudError::Http("lease response has no sweep epoch".into()))?,
-            response["inventoryCutoff"].as_u64().ok_or_else(|| {
-                CloudError::Http("lease response has no inventory cutoff".into())
-            })?,
+            response["inventoryCutoff"]
+                .as_u64()
+                .ok_or_else(|| CloudError::Http("lease response has no inventory cutoff".into()))?,
         ))
     }
 
@@ -573,7 +584,8 @@ impl CloudTarget {
         let subject = value["sub"]
             .as_str()
             .ok_or_else(|| CloudError::Http("JWT subject missing".into()))?;
-        hex_to_array(subject).ok_or_else(|| CloudError::Http("JWT subject is not an account id".into()))
+        hex_to_array(subject)
+            .ok_or_else(|| CloudError::Http("JWT subject is not an account id".into()))
     }
 
     /// GET the control chain from a seq (length-prefixed wire records;
@@ -787,6 +799,165 @@ impl CloudTarget {
             .ok_or_else(|| CloudError::Http("rescue response has no current head".into()))
     }
 
+    pub fn session_register(
+        &self,
+        account_id: [u8; 16],
+        wire: Vec<u8>,
+    ) -> Result<serde_json::Value, CloudError> {
+        let url = format!(
+            "{}/account/{}/session-register",
+            self.base_url,
+            hex(&account_id)
+        );
+        let response = self
+            .client()
+            .post(url)
+            .bearer_auth(&self.jwt)
+            .body(wire)
+            .send()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let status = response.status().as_u16();
+        let text = response.text().unwrap_or_default();
+        if status != 200 {
+            return Err(CloudError::Rejected(status, text));
+        }
+        serde_json::from_str(&text).map_err(|error| {
+            CloudError::Http(format!("bad session registration response: {error}"))
+        })
+    }
+
+    /// Authorize one exact session operation at the account DO. The bytes
+    /// are returned unchanged as a handle-bound session request.
+    #[allow(dead_code)]
+    pub fn authorize_session_op(
+        &self,
+        account_id: [u8; 16],
+        session_ref: [u8; 16],
+        signed_request_wire: Vec<u8>,
+    ) -> Result<engram_core::cloud::session_gateway::SessionHandle, CloudError> {
+        let url = format!(
+            "{}/account/{}/authorize-session-op?sessionRef={}",
+            self.base_url,
+            hex(&account_id),
+            hex(&session_ref)
+        );
+        let response = self
+            .client()
+            .post(url)
+            .bearer_auth(&self.jwt)
+            .body(signed_request_wire)
+            .send()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let status = response.status().as_u16();
+        let text = response.text().unwrap_or_default();
+        if status != 200 {
+            return Err(CloudError::Rejected(status, text));
+        }
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+            CloudError::Http(format!("bad session authorization response: {error}"))
+        })?;
+        let encoded = value["handle"]
+            .as_str()
+            .ok_or_else(|| CloudError::Http("session authorization has no handle".into()))?;
+        let bytes = hex_decode_public(encoded)
+            .ok_or_else(|| CloudError::Http("session handle is not hex".into()))?;
+        engram_core::cloud::session_gateway::SessionHandle::decode(&bytes)
+            .map_err(|error| CloudError::Http(format!("invalid session handle: {error:?}")))
+    }
+
+    #[allow(dead_code)]
+    pub fn session_op(
+        &self,
+        account_id: [u8; 16],
+        session_ref: [u8; 16],
+        wire: Vec<u8>,
+    ) -> Result<serde_json::Value, CloudError> {
+        let url = format!(
+            "{}/session/{}/{}/op",
+            self.base_url,
+            hex(&account_id),
+            hex(&session_ref)
+        );
+        let response = self
+            .client()
+            .post(url)
+            .bearer_auth(&self.jwt)
+            .body(wire)
+            .send()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let status = response.status().as_u16();
+        let text = response.text().unwrap_or_default();
+        if status != 200 {
+            return Err(CloudError::Rejected(status, text));
+        }
+        serde_json::from_str(&text)
+            .map_err(|error| CloudError::Http(format!("bad session response: {error}")))
+    }
+
+    #[allow(dead_code)]
+    pub fn account_state(&self, account_id: [u8; 16]) -> Result<serde_json::Value, CloudError> {
+        let url = format!("{}/account/{}/state", self.base_url, hex(&account_id));
+        let response = self
+            .client()
+            .get(url)
+            .bearer_auth(&self.jwt)
+            .send()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let status = response.status().as_u16();
+        let text = response.text().unwrap_or_default();
+        if status != 200 {
+            return Err(CloudError::Rejected(status, text));
+        }
+        serde_json::from_str(&text)
+            .map_err(|error| CloudError::Http(format!("bad account state response: {error}")))
+    }
+
+    pub fn session_status(
+        &self,
+        account_id: [u8; 16],
+        session_ref: [u8; 16],
+    ) -> Result<serde_json::Value, CloudError> {
+        self.session_read(account_id, session_ref, "status")
+    }
+
+    #[allow(dead_code)]
+    pub fn session_token(
+        &self,
+        account_id: [u8; 16],
+        session_ref: [u8; 16],
+    ) -> Result<serde_json::Value, CloudError> {
+        self.session_read(account_id, session_ref, "token")
+    }
+
+    #[allow(dead_code)]
+    fn session_read(
+        &self,
+        account_id: [u8; 16],
+        session_ref: [u8; 16],
+        suffix: &str,
+    ) -> Result<serde_json::Value, CloudError> {
+        let url = format!(
+            "{}/session/{}/{}/{}",
+            self.base_url,
+            hex(&account_id),
+            hex(&session_ref),
+            suffix
+        );
+        let response = self
+            .client()
+            .get(url)
+            .bearer_auth(&self.jwt)
+            .send()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let status = response.status().as_u16();
+        let text = response.text().unwrap_or_default();
+        if status != 200 {
+            return Err(CloudError::Rejected(status, text));
+        }
+        serde_json::from_str(&text)
+            .map_err(|error| CloudError::Http(format!("bad session read response: {error}")))
+    }
+
     /// GET one object's wire bytes (restore path). 404 → None so the
     /// caller distinguishes absent from transport failure.
     pub fn get_object(&self, object_id: &[u8; 16]) -> Result<Option<Vec<u8>>, CloudError> {
@@ -859,7 +1030,8 @@ impl CloudRestorePin {
         replacement.released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         replacement.set(false)?;
         self.release_id(old_pin_id)?;
-        self.released.store(true, std::sync::atomic::Ordering::Release);
+        self.released
+            .store(true, std::sync::atomic::Ordering::Release);
         *self = replacement;
         Ok(())
     }
@@ -915,7 +1087,9 @@ impl CloudRestorePin {
 impl Drop for CloudRestorePin {
     fn drop(&mut self) {
         if std::sync::Arc::strong_count(&self.released) == 1
-            && !self.released.swap(true, std::sync::atomic::Ordering::AcqRel)
+            && !self
+                .released
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
         {
             let _ = self.release_id(self.pin_id);
         }
@@ -946,6 +1120,16 @@ pub enum CloudError {
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+#[allow(dead_code)]
+pub(crate) fn hex_decode_public(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len() / 2)
+        .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok())
+        .collect()
 }
 
 fn hex_to_array(s: &str) -> Option<[u8; 16]> {
@@ -1000,7 +1184,6 @@ fn now_ms() -> u64 {
         .expect("system time after epoch")
         .as_millis() as u64
 }
-
 
 impl CloudTarget {
     fn client(&self) -> reqwest::blocking::Client {
@@ -1257,7 +1440,10 @@ mod tests {
         let last = monotonic_now - Duration::from_millis(RESTORE_PIN_RENEW_AFTER_MS + 1);
         let wall_clock_before = 9_000u64;
         let wall_clock_after = 1u64;
-        assert!(wall_clock_after < wall_clock_before, "test must model rollback");
+        assert!(
+            wall_clock_after < wall_clock_before,
+            "test must model rollback"
+        );
         assert!(restore_pin_renew_due(Some(last), monotonic_now));
         assert!(restore_pin_renew_due(None, monotonic_now));
     }

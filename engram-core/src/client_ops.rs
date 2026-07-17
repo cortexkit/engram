@@ -308,6 +308,104 @@ pub fn gc_unquarantine(
     )
 }
 
+pub fn token_head_cas(
+    key: &SigningKey,
+    ctx: &OpContext,
+    body: Vec<u8>,
+    nonce: [u8; 24],
+) -> Vec<u8> {
+    build(
+        key,
+        ctx,
+        Operation::TokenHeadCas,
+        [0; 32],
+        body,
+        [0; 16],
+        nonce,
+    )
+}
+
+pub fn session_register(
+    key: &SigningKey,
+    ctx: &OpContext,
+    session_ref: [u8; 16],
+    nonce: [u8; 24],
+) -> Vec<u8> {
+    let mut body = vec![crate::signed_req::TokenHeadCasSubtype::Register as u8];
+    body.extend_from_slice(&session_ref);
+    build(
+        key,
+        ctx,
+        Operation::TokenHeadCas,
+        [0; 32],
+        body,
+        session_ref,
+        nonce,
+    )
+}
+
+/// Session-DO lease operations use the fixed leading action byte expected
+/// by `SessionGateway`; the older `lease_*` builders below remain the account
+/// GC lease wire for backwards compatibility.
+pub fn session_lease_acquire(
+    key: &SigningKey,
+    ctx: &OpContext,
+    acquire_id: [u8; 16],
+    force: bool,
+    nonce: [u8; 24],
+) -> Vec<u8> {
+    let mut body = vec![0u8];
+    body.extend_from_slice(&acquire_id);
+    body.push(u8::from(force));
+    build(
+        key,
+        ctx,
+        Operation::LeaseAcquire,
+        [0; 32],
+        body,
+        acquire_id,
+        nonce,
+    )
+}
+
+pub fn session_lease_renew(
+    key: &SigningKey,
+    ctx: &OpContext,
+    expected_term: u64,
+    nonce: [u8; 24],
+) -> Vec<u8> {
+    let mut body = vec![0u8];
+    body.extend_from_slice(&expected_term.to_le_bytes());
+    build(
+        key,
+        ctx,
+        Operation::LeaseRenew,
+        [0; 32],
+        body,
+        [0; 16],
+        nonce,
+    )
+}
+
+pub fn session_lease_release(
+    key: &SigningKey,
+    ctx: &OpContext,
+    expected_term: u64,
+    nonce: [u8; 24],
+) -> Vec<u8> {
+    let mut body = vec![0u8];
+    body.extend_from_slice(&expected_term.to_le_bytes());
+    build(
+        key,
+        ctx,
+        Operation::LeaseRelease,
+        [0; 32],
+        body,
+        [0; 16],
+        nonce,
+    )
+}
+
 pub fn lease_acquire(
     key: &SigningKey,
     ctx: &OpContext,

@@ -296,6 +296,28 @@ impl TokenCasRequest {
         Ok(out)
     }
 
+    /// Encode the frozen request plus the signer acknowledgement trailer.
+    pub fn encode_with_ack(&self, ack_through_seq: u64) -> Result<Vec<u8>, SessionError> {
+        let mut out = self.encode()?;
+        out.extend_from_slice(&ack_through_seq.to_le_bytes());
+        Ok(out)
+    }
+
+    pub fn ack_through_seq(body: &[u8]) -> Result<u64, SessionError> {
+        if body.first() != Some(&(TokenHeadCasSubtype::TokenCas as u8)) {
+            return Err(SessionError::Malformed);
+        }
+        // The canonical request length is found by decoding without a
+        // trailer; the only accepted trailer is the final eight bytes.
+        let without = &body[1..body.len().saturating_sub(8)];
+        if Self::decode_fields(without).is_ok() {
+            return Ok(u64::from_le_bytes(
+                body[body.len() - 8..].try_into().unwrap(),
+            ));
+        }
+        Self::decode_fields(&body[1..]).map(|_| 0)
+    }
+
     fn decode_fields(body: &[u8]) -> Result<Self, SessionError> {
         let mut c = Cursor::new(body);
         let expected_term = c.u64()?;
@@ -325,6 +347,16 @@ impl TokenCasRequest {
             protected_union.push(c.fixed()?);
         }
         validate_protected_union(&protected_union)?;
+        if !c.done() {
+            // A trailing eight-byte acknowledgement is accepted by the
+            // parser, but kept out of TokenCasRequest so the frozen request
+            // struct remains source-compatible with callers that expect the
+            // original request format.
+            if c.bytes.len().saturating_sub(c.at) != 8 {
+                return Err(SessionError::Malformed);
+            }
+            let _ = c.u64()?;
+        }
         if !c.done() {
             return Err(SessionError::Malformed);
         }
@@ -839,7 +871,14 @@ impl SessionGateway {
         let exact_body = op_body
             .get(4 + handle_len..)
             .ok_or(SessionError::Malformed)?;
-        self.execute(&req, exact_body, &handle, &key, 0)
+        let ack_through_seq = if req.operation == Operation::TokenHeadCas
+            && exact_body.first() == Some(&(TokenHeadCasSubtype::TokenCas as u8))
+        {
+            TokenCasRequest::ack_through_seq(exact_body)?
+        } else {
+            0
+        };
+        self.execute(&req, exact_body, &handle, &key, ack_through_seq)
     }
 
     pub fn execute(
@@ -1238,7 +1277,7 @@ impl SessionGateway {
             SettlementOutboxEntry {
                 session_ref,
                 token_seq,
-            covered_claim_seq,
+                covered_claim_seq,
                 protected_union: protected_union.into_iter().collect(),
                 term,
             },

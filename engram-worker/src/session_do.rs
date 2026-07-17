@@ -150,13 +150,17 @@ impl EngramSessionDo {
                     Ok(gateway) => Ok(gateway),
                     Err(error) => {
                         self.drop_cache();
-                        Err(Error::RustError(format!("session hydrate failed: {error:?}")))
+                        Err(Error::RustError(format!(
+                            "session hydrate failed: {error:?}"
+                        )))
                     }
                 }
             }
             CacheState::Hydrating | CacheState::CheckedOut => {
                 self.drop_cache();
-                Err(Error::RustError("session cache re-entry during checkout".into()))
+                Err(Error::RustError(
+                    "session cache re-entry during checkout".into(),
+                ))
             }
         }
     }
@@ -168,7 +172,10 @@ impl EngramSessionDo {
             Ok(result) => result,
             Err(error) => {
                 self.drop_cache();
-                return Response::error(session_error_message(&error), session_error_status(&error));
+                return Response::error(
+                    session_error_message(&error),
+                    session_error_status(&error),
+                );
             }
         };
         if let Err(error) = session_sql_state::persist(&self.state, &mut gateway).await {
@@ -240,6 +247,13 @@ impl EngramSessionDo {
         self.drop_cache();
         let state = session_sql_state::load(&self.state).await?;
         let registers = state.snapshot().registers;
+        let current_acquire_id = state
+            .snapshot()
+            .acquire_ledger
+            .values()
+            .filter(|row| row.granted_term == Some(registers.term))
+            .max_by_key(|row| row.created_at_do_ms)
+            .map(|row| hex(&row.acquire_id));
         Response::from_json(&serde_json::json!({
             "accountId": hex(&registers.account_id),
             "sessionRef": hex(&registers.session_ref),
@@ -250,6 +264,7 @@ impl EngramSessionDo {
             "handleKeyGeneration": registers.handle_key_generation,
             "tokenSeq": registers.token_seq,
             "currentBlobB3": hex(&registers.current_blob_b3),
+            "currentAcquireId": current_acquire_id,
             "retired": registers.retired,
         }))
     }
@@ -295,11 +310,14 @@ impl EngramSessionDo {
         let stub = ns.id_from_name(&hex(&registers.account_id))?.get_stub()?;
         let mut init = RequestInit::new();
         init.with_method(Method::Post);
-        init.with_body(Some(serde_json::to_string(&serde_json::json!({
-            "sessionRef": hex(&registers.session_ref),
-            "generation": registers.account_generation,
-            "keyGeneration": registers.handle_key_generation,
-        }))?.into()));
+        init.with_body(Some(
+            serde_json::to_string(&serde_json::json!({
+                "sessionRef": hex(&registers.session_ref),
+                "generation": registers.account_generation,
+                "keyGeneration": registers.handle_key_generation,
+            }))?
+            .into(),
+        ));
         let request = Request::new_with_init("https://do/account/session-reseed-ack", &init)?;
         let response = stub.fetch_with_request(request).await?;
         if response.status_code() != 200 {

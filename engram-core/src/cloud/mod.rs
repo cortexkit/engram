@@ -11,3 +11,5 @@ pub mod session_gateway;
 pub mod session_lease;
 pub mod token;
 pub mod types;
+
+pub use crate::roots;

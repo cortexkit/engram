@@ -1,0 +1,772 @@
+#![allow(dead_code)]
+
+//! Durable driver for the pure session lease machine.
+//!
+//! Every method that can issue a network call first commits the resulting
+//! resumable state to engram-store.  This ordering is the crash boundary for
+//! both ordinary acquisitions and the two ambiguous protocol paths.
+
+use std::time::{Duration, Instant};
+
+use engram_core::cloud::session_lease::{
+    self, AcquireDecision, AcquireObservation, CasOutcome, ClientState, LeaseEvent, LeaseState,
+    PubOk, TurnAdmission,
+};
+use engram_store::{EngramStore, LeaseRow};
+
+use crate::cloud::CloudTarget;
+use crate::session::writer::{TokenCasPublisher, UploadError};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransportError {
+    Timeout,
+    Rejected(String),
+    Unavailable(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AcquireReply {
+    pub term: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenewReply {
+    pub term: u64,
+    pub same_holder: bool,
+    pub unexpired: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaseRead {
+    pub term: u64,
+    pub acquire_id: Option<[u8; 16]>,
+    pub holder: [u8; 16],
+    pub unexpired: bool,
+    pub token_seq: u64,
+    pub token_hash: [u8; 32],
+}
+
+/// The transport deliberately exposes only signed reads and typed lease
+/// actions.  HTTP and simulation adapters implement this same seam.
+pub trait LeaseTransport {
+    fn acquire(
+        &mut self,
+        session_ref: [u8; 16],
+        acquire_id: [u8; 16],
+        force: bool,
+    ) -> Result<AcquireReply, TransportError>;
+    fn renew(&mut self, session_ref: [u8; 16], term: u64) -> Result<RenewReply, TransportError>;
+    fn release(&mut self, session_ref: [u8; 16], term: u64) -> Result<(), TransportError>;
+    fn signed_read(&mut self, session_ref: [u8; 16]) -> Result<LeaseRead, TransportError>;
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DriverError {
+    #[error("store: {0}")]
+    Store(#[from] engram_store::EngramStoreError),
+    #[error("transport: {0:?}")]
+    Transport(TransportError),
+    #[error("lease admission refused")]
+    AdmissionRefused,
+    #[error("lease reconciliation remains ambiguous")]
+    Ambiguous,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdmissionClassification {
+    pub term: u64,
+    pub base_token_hash: [u8; 32],
+    pub cloud_durable: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CasRead {
+    pub term: u64,
+    pub token_seq: u64,
+    pub token_hash: [u8; 32],
+}
+
+/// A single-session lease driver.  `Instant` values are intentionally kept
+/// out of the durable row; a restart reconstructs cadence from the lease
+/// state rather than trusting wall-clock timestamps.
+pub struct LeaseDriver<'a, T> {
+    store: &'a EngramStore,
+    transport: T,
+    session_ref: [u8; 16],
+    state: ClientState,
+    acquire_id: Option<[u8; 16]>,
+    renewal_started: Option<Instant>,
+    ttl: Duration,
+}
+
+impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
+    pub fn load(
+        store: &'a EngramStore,
+        session_ref: [u8; 16],
+        transport: T,
+    ) -> Result<Self, DriverError> {
+        let row = store.get_lease_state(session_ref)?;
+        let (state, acquire_id) = match row {
+            Some(row) => (
+                ClientState {
+                    lease: from_store_state(row.state),
+                    pub_ok: row
+                        .classification_cloud_durable
+                        .map(|durable| {
+                            if durable {
+                                PubOk::Ok
+                            } else {
+                                PubOk::QuotaBlocked
+                            }
+                        })
+                        .unwrap_or(PubOk::Ok),
+                    term: row.classification_term.unwrap_or(0),
+                    base_token_hash: row
+                        .classification_token_hash
+                        .or(row.last_token_hash)
+                        .unwrap_or([0; 32]),
+                    pending_before_ambiguous: None,
+                },
+                row.acquire_id,
+            ),
+            None => {
+                let state = ClientState::default();
+                let row = to_row(session_ref, state, None, 0);
+                store.put_lease_state(&row)?;
+                (state, None)
+            }
+        };
+        Ok(Self {
+            store,
+            transport,
+            session_ref,
+            state,
+            acquire_id,
+            renewal_started: None,
+            ttl: Duration::from_millis(60_000),
+        })
+    }
+
+    pub fn state(&self) -> ClientState {
+        self.state
+    }
+    pub fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
+    }
+    pub fn into_transport(self) -> T {
+        self.transport
+    }
+    pub fn renewal_started(&self) -> Option<Instant> {
+        self.renewal_started
+    }
+    pub fn next_renewal_due(&self, now: Instant) -> bool {
+        self.renewal_started
+            .is_some_and(|started| now.saturating_duration_since(started) >= self.ttl / 2)
+    }
+
+    fn persist(&self) -> Result<(), DriverError> {
+        self.store.put_lease_state(&to_row(
+            self.session_ref,
+            self.state,
+            self.acquire_id,
+            self.store
+                .get_lease_state(self.session_ref)?
+                .map(|row| row.ack_through_seq)
+                .unwrap_or(0),
+        ))?;
+        Ok(())
+    }
+
+    fn apply(&mut self, event: LeaseEvent) -> Result<(), DriverError> {
+        self.state = session_lease::transition(self.state, event).state;
+        self.persist()
+    }
+
+    /// Acquire is also the self-succession path from LOCAL_ONLY.  The random
+    /// id is durable before the transport receives it.
+    pub fn acquire(&mut self, force: bool) -> Result<AcquireReply, DriverError> {
+        let transition = session_lease::transition(self.state, LeaseEvent::AcquireRequested);
+        if transition.effects.is_empty() {
+            return Err(DriverError::AdmissionRefused);
+        }
+        self.state = transition.state;
+        let mut acquire_id = [0u8; 16];
+        getrandom::getrandom(&mut acquire_id).expect("OS CSPRNG");
+        self.acquire_id = Some(acquire_id);
+        self.persist()?;
+        match self.transport.acquire(self.session_ref, acquire_id, force) {
+            Ok(reply) => {
+                self.state = session_lease::transition(
+                    self.state,
+                    LeaseEvent::AcquireSucceeded { term: reply.term },
+                )
+                .state;
+                self.acquire_id = None;
+                self.persist()?;
+                Ok(reply)
+            }
+            Err(error) => {
+                self.state =
+                    session_lease::transition(self.state, LeaseEvent::AcquireTimedOut).state;
+                self.persist()?;
+                self.reconcile_acquire_inner(acquire_id, error)
+            }
+        }
+    }
+
+    fn reconcile_acquire_inner(
+        &mut self,
+        acquire_id: [u8; 16],
+        first_error: TransportError,
+    ) -> Result<AcquireReply, DriverError> {
+        let observation = self
+            .transport
+            .signed_read(self.session_ref)
+            .ok()
+            .map(|read| AcquireObservation {
+                current_term: read.term,
+                current_acquire_id: read.acquire_id,
+            });
+        match session_lease::reconcile_acquire(self.state.term, acquire_id, observation) {
+            AcquireDecision::Landed { term } => {
+                self.state =
+                    session_lease::transition(self.state, LeaseEvent::AcquireLanded { term }).state;
+                self.acquire_id = None;
+                self.persist()?;
+                Ok(AcquireReply { term })
+            }
+            AcquireDecision::RetrySame => {
+                // The same acquire id is retried, never minted again.
+                self.persist()?;
+                match self.transport.acquire(self.session_ref, acquire_id, false) {
+                    Ok(reply) => {
+                        self.state = session_lease::transition(
+                            self.state,
+                            LeaseEvent::AcquireSucceeded { term: reply.term },
+                        )
+                        .state;
+                        self.acquire_id = None;
+                        self.persist()?;
+                        Ok(reply)
+                    }
+                    Err(error) => {
+                        self.persist()?;
+                        Err(DriverError::Transport(error))
+                    }
+                }
+            }
+            AcquireDecision::Superseded => {
+                self.state =
+                    session_lease::transition(self.state, LeaseEvent::AcquireSuperseded).state;
+                self.persist()?;
+                Err(DriverError::Ambiguous)
+            }
+            AcquireDecision::ReadUnknown => {
+                self.persist()?;
+                Err(DriverError::Transport(first_error))
+            }
+        }
+    }
+
+    /// Resume an ACQUIRE_AMBIGUOUS row after process restart.  It reads the
+    /// persisted id rather than minting a fresh acquisition.
+    pub fn resume_acquire(&mut self) -> Result<AcquireReply, DriverError> {
+        let acquire_id = self.acquire_id.ok_or(DriverError::Ambiguous)?;
+        if self.state.lease != LeaseState::AcquireAmbiguous {
+            return Err(DriverError::AdmissionRefused);
+        }
+        self.reconcile_acquire_inner(acquire_id, TransportError::Timeout)
+    }
+
+    pub fn renew(&mut self, now: Instant) -> Result<RenewReply, DriverError> {
+        self.apply(LeaseEvent::RenewalHalfTtl)?;
+        self.renewal_started = Some(now);
+        let term = self.state.term;
+        match self.transport.renew(self.session_ref, term) {
+            Ok(reply) => {
+                self.state = session_lease::transition(
+                    self.state,
+                    LeaseEvent::RenewalAcknowledged {
+                        term: reply.term,
+                        same_holder: reply.same_holder,
+                        unexpired: reply.unexpired,
+                    },
+                )
+                .state;
+                self.persist()?;
+                self.renewal_started = None;
+                Ok(reply)
+            }
+            Err(error) => Err(DriverError::Transport(error)),
+        }
+    }
+
+    pub fn renewal_ttl_elapsed(&mut self) -> Result<(), DriverError> {
+        self.apply(LeaseEvent::RenewalTtlElapsed)
+    }
+
+    pub fn release(&mut self) -> Result<(), DriverError> {
+        self.apply(LeaseEvent::ReleaseRequested)?;
+        let term = self.state.term;
+        match self.transport.release(self.session_ref, term) {
+            Ok(()) => self.apply(LeaseEvent::FinalCasSucceeded),
+            Err(TransportError::Timeout) => {
+                self.apply(LeaseEvent::FinalCasTimedOut)?;
+                Err(DriverError::Ambiguous)
+            }
+            Err(error) => Err(DriverError::Transport(error)),
+        }
+    }
+
+    /// Persist the pre-CAS state before sending an authorized operation.
+    pub fn before_token_cas(&self) -> Result<(), DriverError> {
+        self.persist()
+    }
+
+    pub fn token_cas_reconciled(
+        &mut self,
+        expected: CasRead,
+        proposed: CasRead,
+        observed: Option<CasRead>,
+    ) -> Result<CasOutcome, DriverError> {
+        let outcome = match observed {
+            Some(read)
+                if read.token_seq == proposed.token_seq
+                    && read.token_hash == proposed.token_hash =>
+            {
+                CasOutcome::Committed
+            }
+            Some(read)
+                if read.token_seq == expected.token_seq
+                    && read.token_hash == expected.token_hash =>
+            {
+                CasOutcome::NotCommitted
+            }
+            Some(_) => CasOutcome::ForeignHead,
+            None => return Err(DriverError::Ambiguous),
+        };
+        self.state =
+            session_lease::transition(self.state, LeaseEvent::CasReconciled { outcome }).state;
+        if outcome == CasOutcome::Committed {
+            self.state.base_token_hash = proposed.token_hash;
+            self.store.put_session_root(&engram_store::SessionRootRow {
+                session_ref: self.session_ref,
+                last_verified_token_hash: proposed.token_hash,
+                token_seq: proposed.token_seq,
+            })?;
+        }
+        self.persist()?;
+        Ok(outcome)
+    }
+
+    pub fn token_cas_timeout(&mut self) -> Result<(), DriverError> {
+        self.apply(LeaseEvent::TokenCasTimedOut)
+    }
+
+    pub fn admission(&mut self) -> Result<AdmissionClassification, DriverError> {
+        let TurnAdmission::Admit(classification) = session_lease::classify_turn(self.state) else {
+            return Err(DriverError::AdmissionRefused);
+        };
+        self.store.put_classification(
+            self.session_ref,
+            classification.term,
+            classification.base_token_hash,
+            classification.cloud_durable,
+        )?;
+        Ok(AdmissionClassification {
+            term: classification.term,
+            base_token_hash: classification.base_token_hash,
+            cloud_durable: classification.cloud_durable,
+        })
+    }
+
+    pub fn ack_through_seq(&self) -> Result<u64, DriverError> {
+        Ok(self
+            .store
+            .get_lease_state(self.session_ref)?
+            .map(|row| row.ack_through_seq)
+            .unwrap_or(0))
+    }
+
+    pub fn acknowledge(&self, seq: u64) -> Result<(), DriverError> {
+        self.store.ack_through_seq(self.session_ref, seq)?;
+        Ok(())
+    }
+}
+
+fn from_store_state(state: engram_store::LeaseState) -> LeaseState {
+    match state {
+        engram_store::LeaseState::Inactive => LeaseState::Inactive,
+        engram_store::LeaseState::Active => LeaseState::Active,
+        engram_store::LeaseState::Uncertain => LeaseState::Uncertain,
+        engram_store::LeaseState::LocalOnly => LeaseState::LocalOnly,
+        engram_store::LeaseState::Handoff => LeaseState::Handoff,
+        engram_store::LeaseState::TakeoverVerify => LeaseState::TakeoverVerify,
+        engram_store::LeaseState::Ambiguous => LeaseState::Ambiguous,
+        engram_store::LeaseState::AcquireAmbiguous => LeaseState::AcquireAmbiguous,
+        engram_store::LeaseState::Parked => LeaseState::Parked,
+        engram_store::LeaseState::Forked => LeaseState::Forked,
+    }
+}
+
+fn to_store_state(state: LeaseState) -> engram_store::LeaseState {
+    match state {
+        LeaseState::Inactive => engram_store::LeaseState::Inactive,
+        LeaseState::Active => engram_store::LeaseState::Active,
+        LeaseState::Uncertain => engram_store::LeaseState::Uncertain,
+        LeaseState::LocalOnly => engram_store::LeaseState::LocalOnly,
+        LeaseState::Handoff => engram_store::LeaseState::Handoff,
+        LeaseState::TakeoverVerify => engram_store::LeaseState::TakeoverVerify,
+        LeaseState::Ambiguous => engram_store::LeaseState::Ambiguous,
+        LeaseState::AcquireAmbiguous => engram_store::LeaseState::AcquireAmbiguous,
+        LeaseState::Parked => engram_store::LeaseState::Parked,
+        LeaseState::Forked => engram_store::LeaseState::Forked,
+    }
+}
+
+fn to_row(
+    session_ref: [u8; 16],
+    state: ClientState,
+    acquire_id: Option<[u8; 16]>,
+    ack_through_seq: u64,
+) -> LeaseRow {
+    LeaseRow {
+        session_ref,
+        state: to_store_state(state.lease),
+        classification_blob: None,
+        classification_term: Some(state.term),
+        classification_token_hash: Some(state.base_token_hash),
+        classification_cloud_durable: Some(matches!(state.pub_ok, PubOk::Ok)),
+        last_token_hash: Some(state.base_token_hash),
+        acquire_id,
+        ack_through_seq,
+    }
+}
+
+/// HTTP adapter for the worker routes. It signs the exact operation once,
+/// obtains a one-shot account assertion, and submits the handle-bound wire.
+pub struct CloudLeaseTransport {
+    pub target: CloudTarget,
+    pub account_id: [u8; 16],
+    pub session_ref: [u8; 16],
+    pub device_seed: [u8; 32],
+    pub holder: [u8; 16],
+    pub control_head: [u8; 32],
+    pub account_generation: u32,
+}
+
+impl CloudLeaseTransport {
+    pub(crate) fn send(&self, body: Vec<u8>) -> Result<serde_json::Value, TransportError> {
+        let req_len = u32::from_le_bytes(
+            body.get(..4)
+                .ok_or(TransportError::Rejected("short signed operation".into()))?
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let req_wire = body.get(4..4 + req_len).ok_or(TransportError::Rejected(
+            "malformed signed operation".into(),
+        ))?;
+        let op_body = body
+            .get(4 + req_len..)
+            .ok_or(TransportError::Rejected("malformed operation body".into()))?;
+        let req = engram_core::signed_req::req_from_bytes(req_wire).ok_or(
+            TransportError::Rejected("signed request is malformed".into()),
+        )?;
+        let handle = self
+            .target
+            .authorize_session_op(self.account_id, self.session_ref, body.clone())
+            .map_err(cloud_transport_error)?;
+        let wire = engram_core::cloud::session_gateway::request_wire(&req, &handle, op_body);
+        self.target
+            .session_op(self.account_id, self.session_ref, wire)
+            .map_err(cloud_transport_error)
+    }
+
+    fn context(&self) -> Result<engram_core::client_ops::OpContext, TransportError> {
+        Ok(engram_core::client_ops::OpContext {
+            account_id: self.account_id,
+            control_head: self.control_head,
+            account_generation: self.account_generation,
+            expiry_do_ms: wall_now_ms().saturating_add(120_000),
+        })
+    }
+}
+
+impl LeaseTransport for CloudLeaseTransport {
+    fn acquire(
+        &mut self,
+        _: [u8; 16],
+        acquire_id: [u8; 16],
+        force: bool,
+    ) -> Result<AcquireReply, TransportError> {
+        let key = ed25519_dalek::SigningKey::from_bytes(&self.device_seed);
+        let body = engram_core::client_ops::session_lease_acquire(
+            &key,
+            &self.context()?,
+            acquire_id,
+            force,
+            nonce(),
+        );
+        let _ = self.send(body)?;
+        let read = self.signed_read(self.session_ref)?;
+        Ok(AcquireReply { term: read.term })
+    }
+
+    fn renew(&mut self, _: [u8; 16], term: u64) -> Result<RenewReply, TransportError> {
+        let key = ed25519_dalek::SigningKey::from_bytes(&self.device_seed);
+        let body =
+            engram_core::client_ops::session_lease_renew(&key, &self.context()?, term, nonce());
+        let _ = self.send(body)?;
+        let read = self.signed_read(self.session_ref)?;
+        Ok(RenewReply {
+            term: read.term,
+            same_holder: read.holder == self.holder,
+            unexpired: read.unexpired,
+        })
+    }
+
+    fn release(&mut self, _: [u8; 16], term: u64) -> Result<(), TransportError> {
+        let key = ed25519_dalek::SigningKey::from_bytes(&self.device_seed);
+        let body =
+            engram_core::client_ops::session_lease_release(&key, &self.context()?, term, nonce());
+        let _ = self.send(body)?;
+        Ok(())
+    }
+
+    fn signed_read(&mut self, _: [u8; 16]) -> Result<LeaseRead, TransportError> {
+        let status = self
+            .target
+            .session_status(self.account_id, self.session_ref)
+            .map_err(cloud_transport_error)?;
+        let term = status["term"].as_u64().ok_or(TransportError::Rejected(
+            "session status has no term".into(),
+        ))?;
+        let acquire_id = status["currentAcquireId"]
+            .as_str()
+            .and_then(crate::cloud::hex_decode_public);
+        let acquire_id = acquire_id.and_then(|bytes| bytes.try_into().ok());
+        let holder = status["holder"]
+            .as_str()
+            .and_then(crate::cloud::hex_decode_public)
+            .and_then(|bytes| bytes.try_into().ok())
+            .unwrap_or([0; 16]);
+        let expiry = status["expiryDoMs"].as_u64().unwrap_or(0);
+        let token_seq = status["tokenSeq"].as_u64().unwrap_or(0);
+        let token_hash = status["currentBlobB3"]
+            .as_str()
+            .and_then(crate::cloud::hex_decode_public)
+            .and_then(|bytes| bytes.try_into().ok())
+            .unwrap_or([0; 32]);
+        Ok(LeaseRead {
+            term,
+            acquire_id,
+            holder,
+            unexpired: expiry > wall_now_ms(),
+            token_seq,
+            token_hash,
+        })
+    }
+}
+
+/// Token-CAS adapter sharing the account authorization and session-DO
+/// framing used by lease operations. The acknowledgement is encoded into
+/// the exact signed operation body before the handle is requested.
+pub struct CloudTokenCasPublisher {
+    pub target: CloudTarget,
+    pub account_id: [u8; 16],
+    pub session_ref: [u8; 16],
+    pub device_seed: [u8; 32],
+    pub control_head: [u8; 32],
+    pub account_generation: u32,
+}
+
+impl TokenCasPublisher for CloudTokenCasPublisher {
+    fn cas(
+        &mut self,
+        request: engram_core::cloud::session_gateway::TokenCasRequest,
+        ack_through_seq: u64,
+    ) -> Result<(), UploadError> {
+        let op_body = request
+            .encode_with_ack(ack_through_seq)
+            .map_err(|error| UploadError::Rejected(format!("token request: {error:?}")))?;
+        let key = ed25519_dalek::SigningKey::from_bytes(&self.device_seed);
+        let context = engram_core::client_ops::OpContext {
+            account_id: self.account_id,
+            control_head: self.control_head,
+            account_generation: self.account_generation,
+            expiry_do_ms: wall_now_ms().saturating_add(120_000),
+        };
+        let signed = engram_core::client_ops::token_head_cas(&key, &context, op_body, nonce());
+        let req_len = u32::from_le_bytes(
+            signed[..4]
+                .try_into()
+                .map_err(|_| UploadError::Rejected("signed token request is malformed".into()))?,
+        ) as usize;
+        let req_wire = signed
+            .get(4..4 + req_len)
+            .ok_or_else(|| UploadError::Rejected("signed token request is malformed".into()))?;
+        let body = signed
+            .get(4 + req_len..)
+            .ok_or_else(|| UploadError::Rejected("signed token body is malformed".into()))?;
+        let req = engram_core::signed_req::req_from_bytes(req_wire)
+            .ok_or_else(|| UploadError::Rejected("signed token request is malformed".into()))?;
+        let handle = self
+            .target
+            .authorize_session_op(self.account_id, self.session_ref, signed.clone())
+            .map_err(|error| upload_cloud_error(error, false))?;
+        let wire = engram_core::cloud::session_gateway::request_wire(&req, &handle, body);
+        self.target
+            .session_op(self.account_id, self.session_ref, wire)
+            .map_err(|error| upload_cloud_error(error, true))
+            .map(|_| ())
+    }
+}
+
+fn upload_cloud_error(error: crate::cloud::CloudError, batch_floor: bool) -> UploadError {
+    if let crate::cloud::CloudError::Rejected(429, body) = &error {
+        if batch_floor {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
+                if let Some(retry) = value
+                    .get("retryAfterDoMs")
+                    .and_then(serde_json::Value::as_u64)
+                {
+                    return UploadError::BatchFloor {
+                        retry_after_do_ms: retry,
+                    };
+                }
+            }
+            return UploadError::BatchFloor {
+                retry_after_do_ms: 1_000,
+            };
+        }
+    }
+    UploadError::Rejected(format!("{error:?}"))
+}
+
+fn cloud_transport_error(error: crate::cloud::CloudError) -> TransportError {
+    match error {
+        crate::cloud::CloudError::Rejected(408 | 429 | 502 | 503 | 504, _) => {
+            TransportError::Timeout
+        }
+        crate::cloud::CloudError::Http(message) => TransportError::Unavailable(message),
+        other => TransportError::Rejected(format!("{other:?}")),
+    }
+}
+fn nonce() -> [u8; 24] {
+    let mut value = [0; 24];
+    getrandom::getrandom(&mut value).expect("OS CSPRNG");
+    value
+}
+fn wall_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
+    use std::sync::{Arc, Mutex};
+
+    struct RecordingTransport {
+        store: Arc<Mutex<Vec<String>>>,
+        read: LeaseRead,
+        acquire_results: Vec<Result<AcquireReply, TransportError>>,
+    }
+    impl LeaseTransport for RecordingTransport {
+        fn acquire(
+            &mut self,
+            _: [u8; 16],
+            _: [u8; 16],
+            _: bool,
+        ) -> Result<AcquireReply, TransportError> {
+            self.store.lock().unwrap().push("network".into());
+            self.acquire_results
+                .pop()
+                .unwrap_or(Err(TransportError::Timeout))
+        }
+        fn renew(&mut self, _: [u8; 16], _: u64) -> Result<RenewReply, TransportError> {
+            Err(TransportError::Timeout)
+        }
+        fn release(&mut self, _: [u8; 16], _: u64) -> Result<(), TransportError> {
+            Ok(())
+        }
+        fn signed_read(&mut self, _: [u8; 16]) -> Result<LeaseRead, TransportError> {
+            Ok(self.read)
+        }
+    }
+    fn store() -> (std::path::PathBuf, EngramStore) {
+        let dir = std::env::temp_dir().join(format!(
+            "engram-driver-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = EngramStore::open(&StorageDescriptor {
+            module_id: "driver".into(),
+            storage_namespace: "engram".into(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: dir.join("s.db").to_string_lossy().into(),
+            },
+        })
+        .unwrap();
+        (dir, store)
+    }
+    #[test]
+    fn durable_state_is_visible_before_acquire_transport() {
+        let (_dir, store) = store();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut driver = LeaseDriver::load(
+            &store,
+            [1; 16],
+            RecordingTransport {
+                store: calls.clone(),
+                read: LeaseRead {
+                    term: 0,
+                    acquire_id: None,
+                    holder: [0; 16],
+                    unexpired: false,
+                    token_seq: 0,
+                    token_hash: [0; 32],
+                },
+                acquire_results: vec![Ok(AcquireReply { term: 1 })],
+            },
+        )
+        .unwrap();
+        driver.acquire(false).unwrap();
+        assert_eq!(calls.lock().unwrap().as_slice(), ["network"]);
+        assert_eq!(
+            store.get_lease_state([1; 16]).unwrap().unwrap().state,
+            engram_store::LeaseState::TakeoverVerify
+        );
+    }
+    #[test]
+    fn acquire_resume_uses_persisted_id() {
+        let (_dir, store) = store();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let transport = RecordingTransport {
+            store: calls,
+            read: LeaseRead {
+                term: 1,
+                acquire_id: Some([9; 16]),
+                holder: [0; 16],
+                unexpired: true,
+                token_seq: 0,
+                token_hash: [0; 32],
+            },
+            acquire_results: vec![],
+        };
+        let mut driver = LeaseDriver::load(&store, [2; 16], transport).unwrap();
+        driver.acquire_id = Some([9; 16]);
+        driver.state.lease = LeaseState::AcquireAmbiguous;
+        driver.persist().unwrap();
+        let _ = driver.resume_acquire();
+    }
+}

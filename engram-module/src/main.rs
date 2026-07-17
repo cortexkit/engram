@@ -22,6 +22,7 @@ mod cloud;
 mod config;
 mod fleet;
 mod keystore;
+mod session;
 mod signals;
 
 use std::{error::Error, ffi::OsString, fmt, path::PathBuf, sync::Arc};
@@ -55,6 +56,17 @@ const GC_RUN_OP: &str = "gc.run";
 const ENROLL_OP: &str = "engram.enroll";
 const VERIFY_OP: &str = "backup.verify";
 const RECOVER_OP: &str = "engram.recover";
+const SESSION_ADMIT_OP: &str = "session.admit";
+const SESSION_STOP_EVAL_OP: &str = "session.stop_eval";
+const SESSION_SEED_FENCE_OP: &str = "session.seed_fence";
+const SESSION_STATUS_OP: &str = "session.status";
+const SESSION_REGISTER_OP: &str = "session.register";
+const SESSION_HANDOFF_OP: &str = "session.handoff";
+const SESSION_FORCE_TAKE_OP: &str = "session.force_take";
+const SESSION_PARK_REPAIR_OP: &str = "session.park_repair";
+const SESSION_FORK_PUBLISH_OP: &str = "session.fork_publish";
+const SESSION_RETIRE_OP: &str = "session.retire";
+const ROOTS_OP: &str = "engram.roots";
 
 /// Store-backed §9 restore journal: every state lands durably in the
 /// module store before the corresponding filesystem step.
@@ -489,6 +501,19 @@ impl EngramState {
             "q": self.store.as_ref().and_then(|store| store.latest_gc_sweep(1).ok().flatten()).map(|row| row.completed_at),
             "d": self.store.as_ref().and_then(|store| store.latest_gc_sweep(2).ok().flatten()).map(|row| row.completed_at),
         });
+        let settlement_blockers = enrollment
+            .as_ref()
+            .and_then(|ks| {
+                cloud_target(params).and_then(|target| target.account_state(ks.account_id).ok())
+            })
+            .and_then(|state| {
+                state
+                    .get("pendingAckSessions")
+                    .or_else(|| state.get("pendingAckSet"))
+                    .cloned()
+            })
+            .unwrap_or_else(|| json!([]));
+
         let gc = match (enrollment.as_ref(), cloud_target(params)) {
             (Some(keystore), Some(target)) => match target.gc_status() {
                 Ok(status) => json!({
@@ -523,6 +548,7 @@ impl EngramState {
             "fleet": fleet,
             "excludedEntries": excluded,
             "gc": gc,
+            "settlementBlockers": settlement_blockers,
             "storeReady": self.store.is_some(),
             "stage": {
                 "backup": match (&enrollment, &latest) {
@@ -594,10 +620,630 @@ impl EngramState {
             "cloud": "pending: wrapper + genesis upload run when the cloud plane deploys",
         }))
     }
+    fn session_ref(params: &serde_json::Value) -> Result<[u8; 16], (String, String)> {
+        params
+            .get("sessionRef")
+            .and_then(serde_json::Value::as_str)
+            .and_then(hex_to_16)
+            .ok_or((
+                "invalid_request".into(),
+                "sessionRef must be a 16-byte hex value".into(),
+            ))
+    }
+
+    fn session_admit(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let session_ref = Self::session_ref(params)?;
+        let store = self.store.as_ref().ok_or((
+            "no_storage".into(),
+            "session admission requires the module store".into(),
+        ))?;
+        let row = store.get_lease_state(session_ref).map_err(store_error)?;
+        let row = match row {
+            Some(row) => row,
+            None => {
+                let row = engram_store::LeaseRow {
+                    session_ref,
+                    state: engram_store::LeaseState::Inactive,
+                    classification_blob: None,
+                    classification_term: Some(0),
+                    classification_token_hash: Some([0; 32]),
+                    classification_cloud_durable: Some(false),
+                    last_token_hash: Some([0; 32]),
+                    acquire_id: None,
+                    ack_through_seq: 0,
+                };
+                store.put_lease_state(&row).map_err(store_error)?;
+                row
+            }
+        };
+        let token_seq = store
+            .session_root(session_ref)
+            .map_err(store_error)?
+            .map(|root| root.token_seq)
+            .unwrap_or(0);
+        let watermark = store.durable_watermark(session_ref).map_err(store_error)?;
+        let covered = watermark.is_some_and(|value| token_seq >= value);
+        let entitlement_blocked = self.enrollment().is_some_and(|ks| {
+            cloud_target(params)
+                .and_then(|target| target.account_state(ks.account_id).ok())
+                .is_some_and(|view| {
+                    view["entitlementBlocked"].as_bool() == Some(true)
+                        || view["entitlement"]["blocked"].as_bool() == Some(true)
+                })
+        });
+        let cloud_durable = row.state == engram_store::LeaseState::Active
+            && row.classification_cloud_durable == Some(true)
+            && covered
+            && !entitlement_blocked;
+        let term = row.classification_term.unwrap_or(0);
+        let base_token_hash = row
+            .classification_token_hash
+            .or(row.last_token_hash)
+            .unwrap_or([0; 32]);
+        store
+            .put_classification(session_ref, term, base_token_hash, cloud_durable)
+            .map_err(store_error)?;
+        Ok(json!({
+            "sessionRef": hex16(&session_ref),
+            "classification": { "term": term, "baseTokenHash": hex32(&base_token_hash), "cloudDurable": cloud_durable },
+            "durableWatermark": watermark,
+            "tokenSeq": token_seq,
+        }))
+    }
+
+    fn session_stop_eval(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let session_ref = Self::session_ref(params)?;
+        let store = self.store.as_ref().ok_or((
+            "no_storage".into(),
+            "session stop evaluation requires the module store".into(),
+        ))?;
+        let row = store
+            .get_lease_state(session_ref)
+            .map_err(store_error)?
+            .ok_or(("not_found".into(), "session has not been registered".into()))?;
+        Ok(
+            json!({ "sessionRef": hex16(&session_ref), "evaluated": true, "leaseState": row.state.as_str() }),
+        )
+    }
+
+    fn session_seed_fence(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let session_ref = Self::session_ref(params)?;
+        let store = self.store.as_ref().ok_or((
+            "no_storage".into(),
+            "session seed requires the module store".into(),
+        ))?;
+        let row = store
+            .get_lease_state(session_ref)
+            .map_err(store_error)?
+            .ok_or(("not_found".into(), "session has not been registered".into()))?;
+        let fence_epoch = params
+            .get("tokenFenceEpoch")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or((
+                "missing_token".into(),
+                "tokenFenceEpoch must come from the verified token".into(),
+            ))?
+            .saturating_add(1);
+        Ok(
+            json!({ "sessionRef": hex16(&session_ref), "fenceEpoch": fence_epoch, "cloudTerm": row.classification_term.unwrap_or(0) }),
+        )
+    }
+
+    fn session_status(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let store = self.store.as_ref().ok_or((
+            "no_storage".into(),
+            "session status requires the module store".into(),
+        ))?;
+        let requested = params
+            .get("sessionRef")
+            .and_then(serde_json::Value::as_str)
+            .and_then(hex_to_16);
+        let rows = store.lease_states().map_err(store_error)?;
+        let mut sessions = Vec::new();
+        for row in rows
+            .into_iter()
+            .filter(|row| requested.is_none_or(|value| value == row.session_ref))
+        {
+            let root = store.session_root(row.session_ref).map_err(store_error)?;
+            let watermark = store
+                .durable_watermark(row.session_ref)
+                .map_err(store_error)?;
+            sessions.push(json!({
+                "sessionRef": hex16(&row.session_ref),
+                "leaseState": row.state.as_str(),
+                "pubOk": if row.classification_cloud_durable == Some(true) { "ok" } else { "blocked" },
+                "term": row.classification_term.unwrap_or(0),
+                "tokenLastSeq": root.as_ref().map(|root| root.token_seq).unwrap_or(0),
+                "tokenLastHash": root.as_ref().map(|root| hex32(&root.last_verified_token_hash)),
+                "durableWatermark": watermark,
+                "ackThroughSeq": row.ack_through_seq,
+                "acquireId": row.acquire_id.map(|value| hex16(&value)),
+            }));
+        }
+        Ok(json!({ "sessions": sessions }))
+    }
+
+    fn session_register(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let session_ref = Self::session_ref(params)?;
+        let store = self.store.as_ref().ok_or((
+            "no_storage".into(),
+            "session registration requires the module store".into(),
+        ))?;
+        if store
+            .get_lease_state(session_ref)
+            .map_err(store_error)?
+            .is_some()
+        {
+            return Err((
+                "already_registered".into(),
+                "sessionRef is already present in the live or retired root store".into(),
+            ));
+        }
+        let mut publication = "pending_cloud_registration";
+        if let (Some(ks), Some(target)) = (self.enrollment(), cloud_target(params)) {
+            let generation = target
+                .current_generation(&ks.account_id)
+                .map_err(|error| ("generation_unavailable".into(), format!("{error:?}")))?;
+            let context = engram_core::client_ops::OpContext {
+                account_id: ks.account_id,
+                control_head: ks.control_head,
+                account_generation: generation,
+                expiry_do_ms: session_wall_now_ms().saturating_add(120_000),
+            };
+            let key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+            target
+                .session_register(
+                    ks.account_id,
+                    engram_core::client_ops::session_register(
+                        &key,
+                        &context,
+                        session_ref,
+                        session_nonce(),
+                    ),
+                )
+                .map_err(|error| ("cloud_registration_failed".into(), format!("{error:?}")))?;
+            publication = "cloud_registered";
+        }
+        store
+            .put_lease_state(&engram_store::LeaseRow {
+                session_ref,
+                state: engram_store::LeaseState::Inactive,
+                classification_blob: None,
+                classification_term: Some(0),
+                classification_token_hash: Some([0; 32]),
+                classification_cloud_durable: Some(false),
+                last_token_hash: Some([0; 32]),
+                acquire_id: None,
+                ack_through_seq: 0,
+            })
+            .map_err(store_error)?;
+        Ok(
+            json!({ "sessionRef": hex16(&session_ref), "registered": true, "publication": publication }),
+        )
+    }
+
+    fn session_handoff(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let session_ref = Self::session_ref(params)?;
+        let store = self.store.as_ref().ok_or((
+            "no_storage".into(),
+            "session handoff requires the module store".into(),
+        ))?;
+        let mut row = store
+            .get_lease_state(session_ref)
+            .map_err(store_error)?
+            .ok_or(("not_found".into(), "session has not been registered".into()))?;
+        if row.state != engram_store::LeaseState::Active {
+            return Err((
+                "invalid_state".into(),
+                "only an active holder may hand off".into(),
+            ));
+        }
+        row.state = engram_store::LeaseState::Handoff;
+        store.put_lease_state(&row).map_err(store_error)?;
+        Ok(
+            json!({ "sessionRef": hex16(&session_ref), "leaseState": row.state.as_str(), "finalFoldRequired": true }),
+        )
+    }
+
+    fn session_force_take(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        if params.get("confirm") != Some(&serde_json::Value::Bool(true)) {
+            return Err((
+                "confirmation_required".into(),
+                "session.force_take requires confirm:true".into(),
+            ));
+        }
+        let session_ref = Self::session_ref(params)?;
+        let store = self.store.as_ref().ok_or((
+            "no_storage".into(),
+            "session force take requires the module store".into(),
+        ))?;
+        let mut row = store
+            .get_lease_state(session_ref)
+            .map_err(store_error)?
+            .ok_or(("not_found".into(), "session has not been registered".into()))?;
+        if let (Some(ks), Some(target)) = (self.enrollment(), cloud_target(params)) {
+            // The explicit operator confirmation is the only path that sets
+            // FORCE. The driver persists the takeover state and acquire id
+            // before the signed account/session request is issued.
+            row.state = engram_store::LeaseState::Inactive;
+            row.acquire_id = None;
+            store.put_lease_state(&row).map_err(store_error)?;
+            let generation = target
+                .current_generation(&ks.account_id)
+                .map_err(|error| ("generation_unavailable".into(), format!("{error:?}")))?;
+            let transport = session::lease_driver::CloudLeaseTransport {
+                target,
+                account_id: ks.account_id,
+                session_ref,
+                device_seed: ks.device_seed,
+                holder: ks.device_pseudonym,
+                control_head: ks.control_head,
+                account_generation: generation,
+            };
+            let mut driver =
+                session::lease_driver::LeaseDriver::load(store, session_ref, transport)
+                    .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+            let reply = driver
+                .acquire(true)
+                .map_err(|error| ("force_take_failed".into(), format!("{error:?}")))?;
+            let lease_state = store
+                .get_lease_state(session_ref)
+                .map_err(store_error)?
+                .map(|row| row.state.as_str())
+                .unwrap_or("takeover_verify");
+            return Ok(
+                json!({ "sessionRef": hex16(&session_ref), "leaseState": lease_state, "term": reply.term, "force": true }),
+            );
+        }
+        row.state = engram_store::LeaseState::TakeoverVerify;
+        let mut acquire_id = [0u8; 16];
+        getrandom::getrandom(&mut acquire_id).expect("OS CSPRNG");
+        row.acquire_id = Some(acquire_id);
+        store.put_lease_state(&row).map_err(store_error)?;
+        Ok(
+            json!({ "sessionRef": hex16(&session_ref), "leaseState": row.state.as_str(), "acquireId": hex16(&acquire_id), "force": true, "publication": "pending_cloud_takeover" }),
+        )
+    }
+
+    fn session_park_repair(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let session_ref = Self::session_ref(params)?;
+        let retry = params
+            .get("retryGeneration")
+            .and_then(serde_json::Value::as_u64);
+        let abandon = params
+            .get("abandon")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if retry.is_none() && !abandon {
+            return Err((
+                "invalid_request".into(),
+                "provide retryGeneration or abandon:true".into(),
+            ));
+        }
+        let store = self.store.as_ref().ok_or((
+            "no_storage".into(),
+            "park repair requires the module store".into(),
+        ))?;
+        let mut row = store
+            .get_lease_state(session_ref)
+            .map_err(store_error)?
+            .ok_or(("not_found".into(), "session has not been registered".into()))?;
+        if row.state != engram_store::LeaseState::Parked {
+            return Err((
+                "invalid_state".into(),
+                "only PARKED sessions accept repair commands".into(),
+            ));
+        }
+        row.state = if retry.is_some() {
+            engram_store::LeaseState::TakeoverVerify
+        } else {
+            engram_store::LeaseState::Inactive
+        };
+        row.acquire_id = None;
+        store.put_lease_state(&row).map_err(store_error)?;
+        Ok(
+            json!({ "sessionRef": hex16(&session_ref), "leaseState": row.state.as_str(), "retryGeneration": retry, "abandoned": abandon }),
+        )
+    }
+
+    fn session_fork_publish(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let session_ref = Self::session_ref(params)?;
+        let base = params
+            .get("baseTokenHash")
+            .and_then(serde_json::Value::as_str)
+            .and_then(hex_to_32)
+            .ok_or((
+                "invalid_request".into(),
+                "baseTokenHash must be 32-byte hex".into(),
+            ))?;
+        let store = self.store.as_ref().ok_or((
+            "no_storage".into(),
+            "fork publication requires the module store".into(),
+        ))?;
+        let nonce = store.fork_nonce(session_ref, base).map_err(store_error)?;
+        let mut material = Vec::with_capacity(16 + 32 + 16 + 16);
+        material.extend_from_slice(b"engram/v1/fork");
+        material.extend_from_slice(&session_ref);
+        material.extend_from_slice(&base);
+        material.extend_from_slice(&nonce);
+        let digest = blake3::hash(&material);
+        let mut identity = [0u8; 16];
+        identity.copy_from_slice(&digest.as_bytes()[..16]);
+        let already_registered = store
+            .get_lease_state(identity)
+            .map_err(store_error)?
+            .is_some();
+        let mut registered = already_registered;
+        let mut publication = if already_registered {
+            "registered_pending_publication"
+        } else {
+            "pending_cloud_registration"
+        };
+        if !already_registered {
+            if let (Some(ks), Some(target)) = (self.enrollment(), cloud_target(params)) {
+                let generation = target
+                    .current_generation(&ks.account_id)
+                    .map_err(|error| ("generation_unavailable".into(), format!("{error:?}")))?;
+                let context = engram_core::client_ops::OpContext {
+                    account_id: ks.account_id,
+                    control_head: ks.control_head,
+                    account_generation: generation,
+                    expiry_do_ms: session_wall_now_ms().saturating_add(120_000),
+                };
+                let key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+                target
+                    .session_register(
+                        ks.account_id,
+                        engram_core::client_ops::session_register(
+                            &key,
+                            &context,
+                            identity,
+                            session_nonce(),
+                        ),
+                    )
+                    .map_err(|error| ("cloud_registration_failed".into(), format!("{error:?}")))?;
+                registered = true;
+                publication = "registered_pending_publication";
+            }
+        }
+        store
+            .put_lease_state(&engram_store::LeaseRow {
+                session_ref: identity,
+                state: engram_store::LeaseState::Inactive,
+                classification_blob: None,
+                classification_term: Some(0),
+                classification_token_hash: Some(base),
+                classification_cloud_durable: Some(false),
+                last_token_hash: Some(base),
+                acquire_id: None,
+                ack_through_seq: 0,
+            })
+            .map_err(store_error)?;
+        Ok(
+            json!({ "sessionRef": hex16(&session_ref), "forkSessionRef": hex16(&identity), "forkNonce": hex16(&nonce), "registered": registered, "publication": publication }),
+        )
+    }
+
+    fn session_retire(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let session_ref = Self::session_ref(params)?;
+        let store = self.store.as_ref().ok_or((
+            "no_storage".into(),
+            "session retirement requires the module store".into(),
+        ))?;
+        let mut row = store
+            .get_lease_state(session_ref)
+            .map_err(store_error)?
+            .ok_or(("not_found".into(), "session has not been registered".into()))?;
+        if row.state != engram_store::LeaseState::Active
+            && row.state != engram_store::LeaseState::Handoff
+        {
+            return Err((
+                "invalid_state".into(),
+                "retirement requires an active holder or handoff".into(),
+            ));
+        }
+        row.state = engram_store::LeaseState::Inactive;
+        row.acquire_id = None;
+        store.put_lease_state(&row).map_err(store_error)?;
+        let root = store.session_root(session_ref).map_err(store_error)?;
+        let terminal_hash = root
+            .as_ref()
+            .map(|root| root.last_verified_token_hash)
+            .or(row.last_token_hash)
+            .unwrap_or([0; 32]);
+        let terminal_seq = root.map(|root| root.token_seq).unwrap_or(0);
+        store
+            .put_retired_root(&engram_store::RetiredRootRow {
+                session_ref,
+                terminal_token_hash: terminal_hash,
+                terminal_token_seq: terminal_seq,
+            })
+            .map_err(store_error)?;
+        Ok(
+            json!({ "sessionRef": hex16(&session_ref), "retired": true, "terminalRootPreserved": true }),
+        )
+    }
+
+    fn session_scheduler_tick(&self) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let Ok(_guard) = RunGuard::acquire(self, RunKind::Backup) else {
+            return;
+        };
+        let rows = match store.lease_states() {
+            Ok(rows) => rows,
+            Err(_) => return,
+        };
+        let Some(ks) = self.enrollment() else {
+            return;
+        };
+        let Some(path) = config::default_path() else {
+            return;
+        };
+        let Ok(Some(cfg)) = config::load(&path) else {
+            return;
+        };
+        let (Some(worker_url), Some(jwt_path)) = (cfg.worker_url, cfg.jwt_path) else {
+            return;
+        };
+        let Ok(jwt) = config::read_jwt(&jwt_path) else {
+            return;
+        };
+        let target = cloud::CloudTarget {
+            base_url: worker_url,
+            jwt,
+        };
+        for row in rows
+            .into_iter()
+            .filter(|row| row.state == engram_store::LeaseState::Active)
+        {
+            let transport = session::lease_driver::CloudLeaseTransport {
+                target: target.clone(),
+                account_id: ks.account_id,
+                session_ref: row.session_ref,
+                device_seed: ks.device_seed,
+                holder: ks.device_pseudonym,
+                control_head: ks.control_head,
+                account_generation: row.classification_term.unwrap_or(0) as u32,
+            };
+            if let Ok(mut driver) =
+                session::lease_driver::LeaseDriver::load(store, row.session_ref, transport)
+            {
+                let _ = driver.renew(std::time::Instant::now());
+            }
+        }
+    }
+
+    fn roots(&self, params: &serde_json::Value) -> Result<serde_json::Value, (String, String)> {
+        let store = self.store.as_ref().ok_or((
+            "no_storage".into(),
+            "root service requires the module store".into(),
+        ))?;
+        let retired_rows = store.retired_roots().map_err(store_error)?;
+        let retired_refs: std::collections::BTreeSet<_> =
+            retired_rows.iter().map(|root| root.session_ref).collect();
+        let mut live = Vec::new();
+        for row in store.lease_states().map_err(store_error)? {
+            if retired_refs.contains(&row.session_ref) {
+                continue;
+            }
+            if let Some(root) = store.session_root(row.session_ref).map_err(store_error)? {
+                live.push(engram_core::roots::TokenRoot {
+                    session_ref: root.session_ref,
+                    token_hash: root.last_verified_token_hash,
+                    token_seq: root.token_seq,
+                });
+            }
+        }
+        let roots = if live.is_empty() && retired_rows.is_empty() {
+            match store.root_set().map_err(store_error)? {
+                Some(blob) => engram_core::roots::RootSet::decode(&blob).map_err(|_| {
+                    (
+                        "roots_invalid".into(),
+                        "persisted root set is invalid".into(),
+                    )
+                })?,
+                None => engram_core::roots::RootSet::default(),
+            }
+        } else {
+            engram_core::roots::RootSet {
+                live,
+                retired: retired_rows
+                    .into_iter()
+                    .map(|root| engram_core::roots::RetiredTokenRoot {
+                        session_ref: root.session_ref,
+                        terminal_token_hash: root.terminal_token_hash,
+                        terminal_token_seq: root.terminal_token_seq,
+                    })
+                    .collect(),
+            }
+        };
+        if let Some(peer) = params.get("peerRoots").and_then(serde_json::Value::as_str) {
+            let peer = hex_decode(peer)
+                .ok_or(("invalid_request".into(), "peerRoots must be hex".into()))?;
+            let peer = engram_core::roots::RootSet::decode(&peer)
+                .map_err(|_| ("roots_invalid".into(), "peer root set is invalid".into()))?;
+            if roots.compare_monotonic(&peer).is_err() {
+                return Err((
+                    "root_equivocation".into(),
+                    "peer root set regressed or continued a retired chain".into(),
+                ));
+            }
+        }
+        let encoded = roots
+            .canonical_bytes()
+            .map_err(|_| ("roots_invalid".into(), "root set exceeds its bound".into()))?;
+        store.put_root_set(&encoded).map_err(store_error)?;
+        Ok(
+            json!({ "version": engram_core::roots::ROOTS_VERSION, "encoded": hex_bytes(&encoded), "live": roots.live.iter().map(|root| json!({ "sessionRef": hex16(&root.session_ref), "tokenHash": hex32(&root.token_hash), "tokenSeq": root.token_seq })).collect::<Vec<_>>(), "retired": roots.retired.iter().map(|root| json!({ "sessionRef": hex16(&root.session_ref), "terminalTokenHash": hex32(&root.terminal_token_hash), "terminalTokenSeq": root.terminal_token_seq })).collect::<Vec<_>>() }),
+        )
+    }
+}
+
+fn session_nonce() -> [u8; 24] {
+    let mut value = [0; 24];
+    getrandom::getrandom(&mut value).expect("OS CSPRNG");
+    value
+}
+fn session_wall_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn store_error(error: engram_store::EngramStoreError) -> (String, String) {
+    ("store_error".into(), format!("{error:?}"))
 }
 
 fn hex16(b: &[u8; 16]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn hex32(b: &[u8; 32]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+fn hex_bytes(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+fn hex_decode(value: &str) -> Option<Vec<u8>> {
+    if !value.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..value.len() / 2)
+        .map(|i| u8::from_str_radix(&value[i * 2..i * 2 + 2], 16).ok())
+        .collect()
 }
 
 /// Sync the control chain from the cloud before any signed operation
@@ -2917,6 +3563,7 @@ where
     // loop (its JoinHandle aborts on exit) and shares the state's
     // capture_busy serialization with manual runs.
     let scheduler = tokio::spawn(scheduler_loop(Arc::clone(&state)));
+    let session_scheduler = tokio::spawn(session_scheduler_loop(Arc::clone(&state)));
 
     let result = async {
         loop {
@@ -2933,7 +3580,26 @@ where
     }
     .await;
     scheduler.abort();
+    session_scheduler.abort();
     result
+}
+
+async fn session_scheduler_loop(state: Arc<EngramState>) {
+    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+    let mut ticks = 0u32;
+    loop {
+        ticker.tick().await;
+        ticks = ticks.wrapping_add(1);
+        state.session_scheduler_tick();
+        if ticks.is_multiple_of(20) {
+            // A live writer consumes this sweep through its fold trigger; the
+            // scheduler only wakes the session lane and never invents a fold.
+            let _ = state
+                .store
+                .as_ref()
+                .and_then(|store| store.lease_states().ok());
+        }
+    }
 }
 
 /// The §14 cadence loop: sample → decide → run → sleep. Decisions are
@@ -3193,6 +3859,27 @@ struct ManagementRequest {
     params: serde_json::Value,
 }
 
+fn session_mutation(
+    state: &EngramState,
+    method: &str,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (String, String)> {
+    let _guard = RunGuard::acquire(state, RunKind::Backup)?;
+    match method {
+        SESSION_ADMIT_OP => state.session_admit(params),
+        SESSION_STOP_EVAL_OP => state.session_stop_eval(params),
+        SESSION_SEED_FENCE_OP => state.session_seed_fence(params),
+        SESSION_REGISTER_OP => state.session_register(params),
+        SESSION_HANDOFF_OP => state.session_handoff(params),
+        SESSION_FORCE_TAKE_OP => state.session_force_take(params),
+        SESSION_PARK_REPAIR_OP => state.session_park_repair(params),
+        SESSION_FORK_PUBLISH_OP => state.session_fork_publish(params),
+        SESSION_RETIRE_OP => state.session_retire(params),
+        _ => Err(("unknown_method".into(), "unknown session mutation".into())),
+    }
+}
+
+
 async fn handle_management_request(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
@@ -3222,6 +3909,39 @@ async fn handle_management_request(
     };
 
     match request.method.as_str() {
+        SESSION_STATUS_OP | ROOTS_OP => {
+            let state = Arc::clone(state);
+            let params = request.params.clone();
+            let method = request.method.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                if method == SESSION_STATUS_OP { state.session_status(&params) } else { state.roots(&params) }
+            }).await.map_err(|error| ModuleError::Message(error.to_string()))?;
+            match result {
+                Ok(result) => {
+                    let body = serde_json::to_vec(&json!({ "result": result })).map_err(ModuleError::Json)?;
+                    let response = Frame::build_with_version(ver, FrameType::Response, Flags::new(false, Priority::Interactive, false), channel, epoch, corr, body).map_err(|e| ModuleError::Message(e.to_string()))?;
+                    send(writer, response).await
+                }
+                Err((code, message)) => send_route_error(writer, ver, channel, epoch, corr, &code, &message).await,
+            }
+        }
+        SESSION_ADMIT_OP | SESSION_STOP_EVAL_OP | SESSION_SEED_FENCE_OP
+        | SESSION_REGISTER_OP | SESSION_HANDOFF_OP | SESSION_FORCE_TAKE_OP
+        | SESSION_PARK_REPAIR_OP | SESSION_FORK_PUBLISH_OP | SESSION_RETIRE_OP => {
+            let state = Arc::clone(state);
+            let params = request.params.clone();
+            let method = request.method.clone();
+            let result = tokio::task::spawn_blocking(move || session_mutation(&state, &method, &params))
+                .await.map_err(|error| ModuleError::Message(error.to_string()))?;
+            match result {
+                Ok(result) => {
+                    let body = serde_json::to_vec(&json!({ "result": result })).map_err(ModuleError::Json)?;
+                    let response = Frame::build_with_version(ver, FrameType::Response, Flags::new(false, Priority::Interactive, false), channel, epoch, corr, body).map_err(|e| ModuleError::Message(e.to_string()))?;
+                    send(writer, response).await
+                }
+                Err((code, message)) => send_route_error(writer, ver, channel, epoch, corr, &code, &message).await,
+            }
+        }
         BACKUP_STATUS_OP => {
             let result = {
                 let state = Arc::clone(state);
@@ -3481,6 +4201,50 @@ fn manifest(module_id: &str) -> ModuleManifest {
                 },
                 ManagementOperation {
                     name: VERIFY_OP.to_string(),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
+                    name: SESSION_ADMIT_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: SESSION_STOP_EVAL_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: SESSION_SEED_FENCE_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: SESSION_STATUS_OP.to_string(),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
+                    name: SESSION_REGISTER_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: SESSION_HANDOFF_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: SESSION_FORCE_TAKE_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: SESSION_PARK_REPAIR_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: SESSION_FORK_PUBLISH_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: SESSION_RETIRE_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: ROOTS_OP.to_string(),
                     kind: ManagementOperationKind::Query,
                 },
             ],
@@ -3817,6 +4581,17 @@ mod tests {
                 ENROLL_OP,
                 RECOVER_OP,
                 VERIFY_OP,
+                SESSION_ADMIT_OP,
+                SESSION_STOP_EVAL_OP,
+                SESSION_SEED_FENCE_OP,
+                SESSION_STATUS_OP,
+                SESSION_REGISTER_OP,
+                SESSION_HANDOFF_OP,
+                SESSION_FORCE_TAKE_OP,
+                SESSION_PARK_REPAIR_OP,
+                SESSION_FORK_PUBLISH_OP,
+                SESSION_RETIRE_OP,
+                ROOTS_OP,
             ]
         );
         assert!(matches!(operations[0].kind, ManagementOperationKind::Query));
