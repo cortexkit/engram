@@ -11,8 +11,28 @@
 //! - §12.4/closure finding 7: LANDED is written only after readback
 //!   equals our candidate; an unexpected readback stays AMBIGUOUS.
 
+use ed25519_dalek::SigningKey;
 use engram_core::cloud::explore::{explore, Delivery, Schedule};
-use engram_core::cloud::session_gateway::{AcquireResult, CasResult, LeaseClient, LeaseState, SessionDo, Token};
+use engram_core::cloud::session_gateway::{
+    request_wire as real_request_wire, SessionError as RealSessionError, SessionGateway,
+    SessionHandle as RealHandle, SessionResult as RealSessionResult,
+    TokenCasRequest as RealTokenCasRequest, OP_CLASS_LEASE_ACQUIRE, OP_CLASS_TOKEN_CAS,
+};
+use engram_core::cloud::session_gateway::{
+    AcquireResult, CasResult, LeaseClient, LeaseState, SessionDo, Token,
+};
+use engram_core::cloud::session_lease::{
+    transition as lease_transition, ClientState as RealClientState, LeaseEvent as RealLeaseEvent,
+    LeaseState as RealLeaseState,
+};
+use engram_core::cloud::token::{
+    AncestryHeader as RealAncestryHeader, TokenBlob as RealTokenBlob, TokenBody as RealTokenBody,
+    TokenHints as RealTokenHints, TOKEN_FMT as REAL_TOKEN_FMT,
+};
+use engram_core::envelope::{
+    Encoding as RealEncoding, ObjectContext as RealObjectContext, ObjectType as RealObjectType,
+};
+use engram_core::signed_req::{sign_req as real_sign_req, Operation as RealOperation};
 
 const DEV_A: u64 = 1;
 const DEV_B: u64 = 2;
@@ -40,7 +60,14 @@ fn displaced_holder_always_classifies_forked() {
         let mut a = LeaseClient::new(DEV_A);
 
         // Established state: A holds term 1, token seq 5 covers WAL 50.
-        let base = Token { term: 1, token_seq: 5, holder: DEV_A, predecessor_hash: 0, last_seq: 50, hash: 0xA1 };
+        let base = Token {
+            term: 1,
+            token_seq: 5,
+            holder: DEV_A,
+            predecessor_hash: 0,
+            last_seq: 50,
+            hash: 0xA1,
+        };
         sdo.term = 1;
         sdo.holder = Some(DEV_A);
         sdo.current = Some(base);
@@ -69,14 +96,30 @@ fn displaced_holder_always_classifies_forked() {
         // B verifies to base.last_seq (modeled as instant success) and
         // publishes its first token under term 2.
         if b_has_term && sdo.holder == Some(DEV_B) {
-            let t2 = Token { term: 2, token_seq: 6, holder: DEV_B, predecessor_hash: base.hash, last_seq: 55, hash: 0xB2 };
+            let t2 = Token {
+                term: 2,
+                token_seq: 6,
+                holder: DEV_B,
+                predecessor_hash: base.hash,
+                last_seq: 55,
+                hash: 0xB2,
+            };
             let r = sdo.token_cas(DEV_B, 2, Some(base.hash), t2);
             assert_eq!(r, CasResult::Ok);
         }
 
         // A reconnects: tries to publish its tail under its old term.
-        let a_next = Token { term: 1, token_seq: 6, holder: DEV_A, predecessor_hash: base.hash, last_seq: 60, hash: 0xA2 };
-        let a_cas = call(schedule, || sdo.token_cas(DEV_A, 1, Some(base.hash), a_next));
+        let a_next = Token {
+            term: 1,
+            token_seq: 6,
+            holder: DEV_A,
+            predecessor_hash: base.hash,
+            last_seq: 60,
+            hash: 0xA2,
+        };
+        let a_cas = call(schedule, || {
+            sdo.token_cas(DEV_A, 1, Some(base.hash), a_next)
+        });
 
         match a_cas {
             Some(CasResult::Ok) => {
@@ -128,11 +171,19 @@ fn landed_only_after_matching_readback() {
     explore(2, |schedule| {
         let mut acc = AccountDo::new(1_000_000);
         acc.roster.insert(DEV_A, false);
-        let new_head = CommitRef { object_id: 7, commit_hash: 0x77 };
+        let new_head = CommitRef {
+            object_id: 7,
+            commit_hash: 0x77,
+        };
         let uploads = std::collections::BTreeSet::from([new_head.object_id]);
         assert_eq!(
             acc.reserve_with_uploads(
-                &Envelope { device: DEV_A, account_generation: 0, idem: 0x90, attempt: 0 },
+                &Envelope {
+                    device: DEV_A,
+                    account_generation: 0,
+                    idem: 0x90,
+                    attempt: 0
+                },
                 1,
                 1,
                 1,
@@ -143,7 +194,12 @@ fn landed_only_after_matching_readback() {
         );
         acc.put_object(new_head.object_id, 1);
 
-        let env = Envelope { device: DEV_A, account_generation: 0, idem: 0x91, attempt: 0 };
+        let env = Envelope {
+            device: DEV_A,
+            account_generation: 0,
+            idem: 0x91,
+            attempt: 0,
+        };
         let cas = call(schedule, || acc.head_cas(&env, 1, None, new_head));
 
         // Readback (a query; model it as always deliverable — the
@@ -184,7 +240,14 @@ fn fork_classification_is_exact() {
     explore(1, |schedule| {
         let mut sdo = SessionDo::default();
 
-        let base = Token { term: 1, token_seq: 5, holder: DEV_A, predecessor_hash: 0, last_seq: 50, hash: 0xA1 };
+        let base = Token {
+            term: 1,
+            token_seq: 5,
+            holder: DEV_A,
+            predecessor_hash: 0,
+            last_seq: 50,
+            hash: 0xA1,
+        };
         sdo.term = 1;
         sdo.holder = Some(DEV_A);
         sdo.current = Some(base);
@@ -201,5 +264,245 @@ fn fork_classification_is_exact() {
             assert_eq!(sdo.holder, Some(DEV_A));
             assert_eq!(sdo.current.unwrap().hash, base.hash, "chain still ours");
         }
+    });
+}
+
+struct RealTakeoverHarness {
+    gateway: SessionGateway,
+    device_a: SigningKey,
+    device_b: SigningKey,
+    handle_key: SigningKey,
+    next_auth: u64,
+}
+
+impl RealTakeoverHarness {
+    fn new() -> Self {
+        let device_a = SigningKey::from_bytes(&[0x51; 32]);
+        let device_b = SigningKey::from_bytes(&[0x52; 32]);
+        let handle_key = SigningKey::from_bytes(&[0x59; 32]);
+        let mut gateway = SessionGateway::fresh();
+        gateway
+            .register_session(
+                [0xA1; 16],
+                [0xB1; 16],
+                1,
+                1,
+                handle_key.verifying_key().to_bytes(),
+            )
+            .unwrap();
+        gateway
+            .register_device([0xA2; 16], device_a.verifying_key().to_bytes())
+            .unwrap();
+        gateway
+            .register_device([0xA3; 16], device_b.verifying_key().to_bytes())
+            .unwrap();
+        Self {
+            gateway,
+            device_a,
+            device_b,
+            handle_key,
+            next_auth: 1,
+        }
+    }
+
+    fn request(
+        &mut self,
+        device: &SigningKey,
+        pseudonym: [u8; 16],
+        op: RealOperation,
+        body: Vec<u8>,
+        class: u8,
+    ) -> (Vec<u8>, RealHandle) {
+        let auth = self.next_auth;
+        self.next_auth += 1;
+        let req = real_sign_req(
+            device,
+            [0xA1; 16],
+            op,
+            [0; 32],
+            &body,
+            [auth as u8; 16],
+            [auth as u8; 24],
+            1_000_000_000,
+            [0; 32],
+            1,
+        );
+        let handle = RealHandle::sign(
+            RealHandle {
+                handle_id: [auth as u8; 16],
+                authorization_seq: auth,
+                signer_pseudonym: pseudonym,
+                account_generation: 1,
+                op_class: class,
+                session_ref: [0xB1; 16],
+                request_digest: RealHandle::digest_for(&req, &body),
+                expiry_do_ms: 1_000_000_000,
+                handle_key_generation: 1,
+                sig: [0; 64],
+            },
+            &self.handle_key,
+        );
+        (real_request_wire(&req, &handle, &body), handle)
+    }
+
+    fn execute_wire(
+        &mut self,
+        wire: &[u8],
+        now: u64,
+    ) -> Result<RealSessionResult, RealSessionError> {
+        self.gateway.process(wire, now)
+    }
+
+    fn token_body(seq: u64, holder: [u8; 16]) -> RealTokenBody {
+        RealTokenBody {
+            fmt: REAL_TOKEN_FMT,
+            account_id: [0xA1; 16],
+            session_ref: [0xB1; 16],
+            term: if holder == [0xA2; 16] { 1 } else { 2 },
+            account_generation: 1,
+            holder,
+            token_seq: seq,
+            predecessor_token_hash: [0; 32],
+            control_head: [0; 32],
+            lineage_id: [0xC1; 16],
+            last_seq: seq * 10,
+            fence_epoch: seq,
+            folded_commit: None,
+            tails: Vec::new(),
+            hints: RealTokenHints {
+                segment_id: [0xC2; 16],
+                end_offset: seq,
+                end_hash: [0xC3; 32],
+            },
+        }
+    }
+
+    fn token_wire(
+        &self,
+        seq: u64,
+        holder: [u8; 16],
+        device: &SigningKey,
+        expected: [u8; 32],
+    ) -> (Vec<u8>, [u8; 32]) {
+        let object_id = [seq as u8; 16];
+        let body = Self::token_body(seq, holder);
+        let signed = body.sign(device).unwrap();
+        let context = RealObjectContext {
+            account_id: [0xA1; 16],
+            keyset_id: [0xA9; 16],
+            key_epoch: 1,
+            object_type: RealObjectType::Token,
+            object_id,
+            encoding: RealEncoding::Raw,
+        };
+        let blob = RealTokenBlob::seal(object_id, &[0xAA; 32], &context, &[seq as u8; 24], &signed)
+            .unwrap();
+        let header =
+            RealAncestryHeader::sign(body.header_body().unwrap(), blob.wire_b3(), None, device)
+                .unwrap();
+        let operation = RealTokenCasRequest {
+            expected_term: if holder == [0xA2; 16] { 1 } else { 2 },
+            expected_blob_b3: expected,
+            new_blob: blob.clone(),
+            ancestry_header: header,
+            fold_marker: None,
+            protected_union: Vec::new(),
+        }
+        .encode()
+        .unwrap();
+        (operation, blob.wire_b3())
+    }
+}
+
+fn real_scheduled_call<T>(schedule: &mut Schedule, call: impl FnOnce() -> T) -> Option<T> {
+    match schedule.next() {
+        Delivery::Ok => Some(call()),
+        Delivery::ResponseLost => {
+            let _ = call();
+            None
+        }
+        Delivery::Dropped => None,
+    }
+}
+
+#[test]
+fn real_gateway_takeover_and_fork_schedule_uses_signed_handles() {
+    explore(2, |schedule| {
+        let mut h = RealTakeoverHarness::new();
+        let acquire_a = vec![
+            0, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+            0x01, 0x01, 0,
+        ];
+        let (wire_a, _) = h.request(
+            &h.device_a.clone(),
+            [0xA2; 16],
+            RealOperation::LeaseAcquire,
+            acquire_a,
+            OP_CLASS_LEASE_ACQUIRE,
+        );
+        let _ = real_scheduled_call(schedule, || h.execute_wire(&wire_a, 0));
+        if h.gateway.snapshot().registers.term == 0 {
+            let _ = h.execute_wire(&wire_a, 0);
+        }
+        assert!(h.gateway.snapshot().registers.term <= 1);
+        if h.gateway.snapshot().registers.term != 1 {
+            return;
+        }
+        let expected = h.gateway.snapshot().registers.current_blob_b3;
+        let (token_a, _) = h.token_wire(1, [0xA2; 16], &h.device_a.clone(), expected);
+        let (wire_token_a, _) = h.request(
+            &h.device_a.clone(),
+            [0xA2; 16],
+            RealOperation::TokenHeadCas,
+            token_a,
+            OP_CLASS_TOKEN_CAS,
+        );
+        let _ = h.execute_wire(&wire_token_a, 0);
+        let expiry = h.gateway.snapshot().registers.expiry_do_ms;
+        h.gateway.advance_do_clock(expiry + 1);
+
+        let acquire_b = vec![
+            0, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02,
+            0x02, 0x02, 1,
+        ];
+        let (wire_b, _) = h.request(
+            &h.device_b.clone(),
+            [0xA3; 16],
+            RealOperation::LeaseAcquire,
+            acquire_b,
+            OP_CLASS_LEASE_ACQUIRE,
+        );
+        let _ = real_scheduled_call(schedule, || h.execute_wire(&wire_b, expiry + 1));
+        if h.gateway.snapshot().registers.holder != [0xA3; 16] {
+            return;
+        }
+        let current = h.gateway.snapshot().registers.current_blob_b3;
+        let (token_b, _) = h.token_wire(2, [0xA3; 16], &h.device_b.clone(), current);
+        let (wire_b_token, _) = h.request(
+            &h.device_b.clone(),
+            [0xA3; 16],
+            RealOperation::TokenHeadCas,
+            token_b,
+            OP_CLASS_TOKEN_CAS,
+        );
+        assert!(matches!(
+            h.execute_wire(&wire_b_token, expiry + 1),
+            Ok(RealSessionResult::TokenCasAccepted { token_seq: 2 })
+        ));
+
+        // The displaced holder cannot make the real gateway accept an old-term token.
+        let stale = RealClientState {
+            lease: RealLeaseState::Active,
+            term: 1,
+            ..RealClientState::default()
+        };
+        assert_eq!(
+            lease_transition(stale, RealLeaseEvent::CasConflict)
+                .state
+                .lease,
+            RealLeaseState::Forked
+        );
+        assert_eq!(h.gateway.snapshot().registers.term, 2);
+        assert_eq!(h.gateway.snapshot().registers.holder, [0xA3; 16]);
     });
 }
