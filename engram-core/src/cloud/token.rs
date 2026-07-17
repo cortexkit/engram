@@ -304,9 +304,10 @@ impl SignedToken {
     }
 }
 
-/// A complete stored record: the random object id plus the §4.3 frame
-/// (header and ciphertext).  The object id is kept outside the frame because
-/// it is part of key derivation context, not the authenticated frame header.
+/// A complete stored record: the random object id plus the sealed
+/// envelope frame (header and ciphertext). The object id is kept outside
+/// the frame because it is part of key derivation context, not the
+/// authenticated frame header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenBlob {
     pub object_id: [u8; 16],
