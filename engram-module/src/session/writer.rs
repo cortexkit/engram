@@ -260,6 +260,9 @@ pub struct TokenBuildContext {
     pub key_epoch: u32,
     pub bmk: [u8; 32],
     pub holder: [u8; 16],
+    /// Durable header-chain state from the previously published token.
+    /// Genesis uses the all-zero value.
+    pub predecessor_header_hash: [u8; 32],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -292,8 +295,12 @@ pub fn build_checkpoint_token(
     let mut nonce = [0u8; 24];
     getrandom::getrandom(&mut nonce).expect("OS CSPRNG");
     let blob = TokenBlob::seal(object_id, &context.bmk, &object_context, &nonce, &signed)?;
-    let ancestry_header =
-        AncestryHeader::sign(body.header_body()?, blob.wire_b3(), fold_marker, holder_key)?;
+    let ancestry_header = AncestryHeader::sign(
+        body.header_body_with_predecessor_hash(context.predecessor_header_hash)?,
+        blob.wire_b3(),
+        fold_marker,
+        holder_key,
+    )?;
     Ok(BuiltToken {
         body,
         blob,

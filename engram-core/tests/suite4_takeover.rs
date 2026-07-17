@@ -397,9 +397,16 @@ impl RealTakeoverHarness {
         };
         let blob = RealTokenBlob::seal(object_id, &[0xAA; 32], &context, &[seq as u8; 24], &signed)
             .unwrap();
-        let header =
-            RealAncestryHeader::sign(body.header_body().unwrap(), blob.wire_b3(), None, device)
-                .unwrap();
+        let header = RealAncestryHeader::sign(
+            body.header_body_with_predecessor_hash(
+                self.gateway.snapshot().registers.current_header_hash,
+            )
+            .unwrap(),
+            blob.wire_b3(),
+            None,
+            device,
+        )
+        .unwrap();
         let operation = RealTokenCasRequest {
             expected_term: if holder == [0xA2; 16] { 1 } else { 2 },
             expected_blob_b3: expected,

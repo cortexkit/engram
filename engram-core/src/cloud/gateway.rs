@@ -267,7 +267,9 @@ pub struct SessionIndexRow {
     /// 0 = live, 1 = retired.
     pub state: u8,
     /// Stored as bytes because serde's portable array support stops at 32.
-    /// The gateway validates this is exactly 48 bytes before accepting it.
+    /// The session DO derives 48 bytes as its current header hash followed by
+    /// a zero-padded big-endian terminal token sequence; the gateway validates
+    /// that exact width before accepting it.
     pub terminal_root: Option<Vec<u8>>,
     pub last_settled_token_seq: u64,
 }
@@ -703,29 +705,6 @@ fn parse_session_ref(body: &[u8]) -> Option<[u8; 16]> {
         }
         _ => None,
     }
-}
-
-fn parse_session_retire(body: &[u8]) -> Option<([u8; 16], [u8; 48])> {
-    if body.len() == 65 && body[0] == 3 {
-        return Some((body[1..17].try_into().ok()?, body[17..].try_into().ok()?));
-    }
-    if body.len() == 64 {
-        return Some((body[..16].try_into().ok()?, body[16..].try_into().ok()?));
-    }
-    // Lifecycle callers may use the TokenHeadCas voluntary-retire framing:
-    // subtype, term, token root, archive-count, archive ids.  The terminal
-    // root stored by the account is the token root plus the latest archive id.
-    if body.len() >= 1 + 8 + 32 + 4 && body[0] == 3 {
-        let count = u32::from_le_bytes(body[41..45].try_into().ok()?) as usize;
-        if body.len() != 45 + 16 * count || count == 0 {
-            return None;
-        }
-        let mut root = [0u8; 48];
-        root[..32].copy_from_slice(&body[9..41]);
-        root[32..].copy_from_slice(&body[45 + (count - 1) * 16..61 + (count - 1) * 16]);
-        return Some(([0; 16], root));
-    }
-    None
 }
 
 fn session_op_class(
@@ -1176,8 +1155,10 @@ impl Gateway {
         })
     }
 
-    /// Retire a live session while preserving its terminal token root.  The
-    /// account index is append-only with respect to session references.
+    /// Client account operations may request lifecycle work, but retirement is
+    /// only authoritative after the session DO proves the holder/expiry
+    /// predicate and emits its derived terminal root. Rejecting this legacy
+    /// path keeps a caller-supplied root from changing the account index.
     pub fn session_retire(
         &mut self,
         req: &SignedReq,
@@ -1190,39 +1171,65 @@ impl Gateway {
             .ok_or(GatewayError::Precondition("no account"))?;
         verify_req(req, op_body, roster, self.state.account_generation)
             .map_err(GatewayError::Req)?;
-        let (session_ref, terminal_root) = parse_session_retire(op_body)
-            .ok_or(GatewayError::Malformed)?;
-        self.consume_authorization_nonce(req, now_do_ms)?;
-        let updated = {
-            let row = self
-                .state
-                .session_index
-                .get_mut(&session_ref)
-                .ok_or(GatewayError::Precondition("session is not registered"))?;
-            if row.state != 0 {
-                return Err(GatewayError::Precondition("session is already retired"));
+        let _ = (op_body, now_do_ms);
+        Err(GatewayError::Precondition(
+            "session retirement must be finalized by the session DO",
+        ))
+    }
+
+    /// Apply a retirement finalized by the session DO. Re-delivery of the
+    /// exact same root is harmless; a different root is a state conflict.
+    pub fn apply_session_retirement(
+        &mut self,
+        entry: &crate::cloud::session_gateway::SessionRetiredOutboxEntry,
+    ) -> Result<(), GatewayError> {
+        if entry.do_derived_terminal_root.len() != 48
+            || entry.do_derived_terminal_root[32..40] != [0; 8]
+            || entry.do_derived_terminal_root[40..48] != entry.token_seq.to_be_bytes()
+        {
+            return Err(GatewayError::Malformed);
+        }
+        if !self
+            .state
+            .session_recovery_records
+            .iter()
+            .any(|candidate| candidate.session_ref == entry.session_ref)
+        {
+            return Err(GatewayError::CorruptState);
+        }
+        let row = self
+            .state
+            .session_index
+            .get_mut(&entry.session_ref)
+            .ok_or(GatewayError::Precondition("session is not registered"))?;
+        if row.state == 1 {
+            if row.terminal_root.as_deref() == Some(entry.do_derived_terminal_root.as_slice()) {
+                return Ok(());
             }
-            row.state = 1;
-            row.terminal_root = Some(terminal_root.to_vec());
-            row.clone()
-        };
+            return Err(GatewayError::Precondition(
+                "session retirement root conflicts with the recorded root",
+            ));
+        }
+        row.state = 1;
+        row.terminal_root = Some(entry.do_derived_terminal_root.clone());
+        let updated = row.clone();
         if let Some(recovery) = self
             .state
             .session_recovery_records
             .iter_mut()
-            .find(|entry| entry.session_ref == session_ref)
+            .find(|candidate| candidate.session_ref == entry.session_ref)
         {
             *recovery = updated;
         } else {
             return Err(GatewayError::CorruptState);
         }
-        self.state.dirty.session_index.insert(session_ref);
+        self.state.dirty.session_index.insert(entry.session_ref);
         self.state.dirty.session_recovery_touched = true;
-        if self.state.session_reseed_unacked.remove(&session_ref) {
+        if self.state.session_reseed_unacked.remove(&entry.session_ref) {
             self.state.dirty.session_reseed_touched = true;
         }
         self.mark_registers();
-        Ok(GatewayOk::SessionRetired { session_ref })
+        Ok(())
     }
 
     /// Mint one account assertion for one exact signed session operation.
@@ -4501,11 +4508,13 @@ mod tests {
         retire.extend_from_slice(&[1; 16]);
         retire.extend_from_slice(&[7; 48]);
         let retire_wire = signed(&device, Operation::TokenHeadCas, [0; 32], &retire, head, 41);
-        assert!(matches!(
+        assert_eq!(
             gateway.process(&retire_wire, 100),
-            Ok(GatewayOk::SessionRetired { .. })
-        ));
-        assert_eq!(gateway.snapshot().session_index[&[1; 16]].state, 1);
+            Err(GatewayError::Precondition(
+                "session retirement must be finalized by the session DO"
+            ))
+        );
+        assert_eq!(gateway.snapshot().session_index[&[1; 16]].state, 0);
         let mut reuse_body = vec![2u8];
         reuse_body.extend_from_slice(&[1; 16]);
         let reuse = signed(&device, Operation::TokenHeadCas, [0; 32], &reuse_body, head, 42);
@@ -4513,6 +4522,53 @@ mod tests {
             gateway.process(&reuse, 100),
             Err(GatewayError::Precondition(
                 "session reference has already been used"
+            ))
+        );
+    }
+
+    #[test]
+    fn session_do_retirement_root_is_applied_idempotently() {
+        use crate::cloud::session_gateway::SessionRetiredOutboxEntry;
+
+        let (mut gateway, device, head) = fresh_with_genesis();
+        let session_ref = [0xA1; 16];
+        let mut register = vec![2u8];
+        register.extend_from_slice(&session_ref);
+        let wire = signed(&device, Operation::TokenHeadCas, [0; 32], &register, head, 50);
+        assert!(matches!(
+            gateway.process(&wire, 100),
+            Ok(GatewayOk::SessionRegistered { .. })
+        ));
+
+        let mut terminal_root = vec![7; 48];
+        terminal_root[32..40].fill(0);
+        terminal_root[40..48].copy_from_slice(&3u64.to_be_bytes());
+        let entry = SessionRetiredOutboxEntry {
+            session_ref,
+            do_derived_terminal_root: terminal_root,
+            token_seq: 3,
+        };
+        gateway.apply_session_retirement(&entry).unwrap();
+        gateway.apply_session_retirement(&entry).unwrap();
+        assert_eq!(gateway.snapshot().session_index[&session_ref].state, 1);
+        let stored_root = gateway.snapshot().session_index[&session_ref]
+            .terminal_root
+            .clone()
+            .unwrap();
+        assert_eq!(&stored_root[..32], &[7; 32]);
+        assert_eq!(&stored_root[32..40], &[0; 8]);
+        assert_eq!(&stored_root[40..], &3u64.to_be_bytes());
+        let mut conflicting_root = vec![8; 48];
+        conflicting_root[32..40].fill(0);
+        conflicting_root[40..48].copy_from_slice(&3u64.to_be_bytes());
+        let conflicting = SessionRetiredOutboxEntry {
+            do_derived_terminal_root: conflicting_root,
+            ..entry
+        };
+        assert_eq!(
+            gateway.apply_session_retirement(&conflicting),
+            Err(GatewayError::Precondition(
+                "session retirement root conflicts with the recorded root"
             ))
         );
     }

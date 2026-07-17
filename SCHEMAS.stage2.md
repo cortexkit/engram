@@ -93,10 +93,12 @@ Request: `{}` to read the persisted root set, or
 `{ "peerRoots": "<hex encoded canonical root set>" }` to validate a peer
 set monotonically before returning local roots.
 
-Response:
-`{ "version": 1, "encoded": "<hex>", "live": [{ "sessionRef":
+Response: `{ "version": 1, "encoded": "<hex>", "live": [{ "sessionRef":
 "<32 hex>", "tokenHash": "<64 hex>", "tokenSeq": u64 }], "retired":
-[{ "sessionRef": "<32 hex>", "terminalTokenHash": "<64 hex>",
-"terminalTokenSeq": u64 }] }`.
+[{ "sessionRef": "<32 hex>", "terminalHeaderHash": "<64 hex>",
+"terminalTokenSeq": u64 }] }`. The retired root is derived by the session
+DO from its current ancestry-header hash and terminal token sequence; clients
+cannot supply or replace it. Its canonical 48-byte form is the 32-byte
+header hash, eight zero bytes, and the terminal sequence as a big-endian u64.
 A regression or continuation past a retired root returns
 `root_equivocation`.

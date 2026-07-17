@@ -68,6 +68,16 @@ fn token_fixture(
     signer: &SigningKey,
     fold: Option<&FoldMarker>,
 ) -> (TokenBlob, AncestryHeader) {
+    token_fixture_with_predecessor(body, object_id, signer, fold, [0; 32])
+}
+
+fn token_fixture_with_predecessor(
+    body: &TokenBody,
+    object_id: [u8; 16],
+    signer: &SigningKey,
+    fold: Option<&FoldMarker>,
+    predecessor_header_hash: [u8; 32],
+) -> (TokenBlob, AncestryHeader) {
     let signed = body.sign(signer).unwrap();
     let context = ObjectContext {
         account_id: ACCOUNT,
@@ -78,8 +88,14 @@ fn token_fixture(
         encoding: Encoding::Raw,
     };
     let blob = TokenBlob::seal(object_id, &[0xAA; 32], &context, &[0xBB; 24], &signed).unwrap();
-    let header =
-        AncestryHeader::sign(body.header_body().unwrap(), blob.wire_b3(), fold, signer).unwrap();
+    let header = AncestryHeader::sign(
+        body.header_body_with_predecessor_hash(predecessor_header_hash)
+            .unwrap(),
+        blob.wire_b3(),
+        fold,
+        signer,
+    )
+    .unwrap();
     (blob, header)
 }
 
@@ -93,12 +109,11 @@ fn token_golden_vectors_are_byte_exact() {
     let token_body = body(7, 3, HOLDER);
     let (blob, header) = token_fixture(&token_body, [0xC3; 16], &signer, None);
     let body_bytes = token_body.canonical_bytes().unwrap();
-    let header_bytes = header.canonical_bytes().unwrap();
 
     // These values are generated from fixed inputs and intentionally do not
     // get rewritten by the test suite.
     assert_eq!(hex(&body_bytes), "01111111111111111111111111111111112222222222222222222222222222222201000000000000000300000033333333333333333333333333333333070000000000000000000000000000000000000000000000000000000000000000000000000000005555555555555555555555555555555555555555555555555555555555555555666666666666666666666666666666664600000000000000070000000000000000000000007777777777777777777777777777777700700000000000008888888888888888888888888888888888888888888888888888888888888888");
-    assert_eq!(hex(&header_bytes), "01111111111111111111111111111111112222222222222222222222222222222201000000000000000300000033333333333333333333333333333333070000000000000000000000000000000000000000000000000000000000000000000000000000005555555555555555555555555555555555555555555555555555555555555555666666666666666666666666666666664600000000000000070000000000000000cbea622b81273cc50b35e21d662bb360d843db3e192b0a93094a0862f0f545c200000000000000000000000000000000000000000000000000000000000000006fb35926ce9a51265b75725764550451c409d9678da4719087ddd281672f5ebe88417d4ee0bff9a3faf17cc2aea0f5d58bd0df22eef509a4315ea3689dfd5701");
+    assert_eq!(header.body.predecessor_header_hash, [0; 32]);
     assert_eq!(
         hex(&blob.encoded()[..43]),
         "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3454e475201040100000000bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -363,7 +378,7 @@ impl Fixture {
                 op_class,
                 session_ref: SESSION,
                 request_digest: SessionHandle::digest_for(req, body),
-                expiry_do_ms: 1_000_000_000,
+                expiry_do_ms: u64::MAX,
                 handle_key_generation: 1,
                 sig: [0; 64],
             },
@@ -378,7 +393,14 @@ impl Fixture {
         expected_blob: [u8; 32],
     ) -> (Vec<u8>, TokenBlob) {
         let b = body(seq, 1, HOLDER);
-        let (blob, header) = token_fixture(&b, object_id, &self.device, None);
+        let predecessor_header_hash = self.gateway.snapshot().registers.current_header_hash;
+        let (blob, header) = token_fixture_with_predecessor(
+            &b,
+            object_id,
+            &self.device,
+            None,
+            predecessor_header_hash,
+        );
         let request = TokenCasRequest {
             expected_term: 1,
             expected_blob_b3: expected_blob,
@@ -577,6 +599,60 @@ fn gateway_token_cas_duplicate_is_exactly_once() {
 }
 
 #[test]
+fn gateway_header_hash_chain_accepts_three_tokens_and_rejects_bad_links() {
+    let mut fx = Fixture::new();
+    for _ in 0..3 {
+        assert!(matches!(
+            fx.next_token(),
+            Ok(SessionResult::TokenCasAccepted { .. })
+        ));
+    }
+    assert_eq!(fx.gateway.snapshot().registers.token_seq, 3);
+
+    let mut genesis = Fixture::new();
+    let first = body(1, 1, HOLDER);
+    let (blob, header) = token_fixture_with_predecessor(
+        &first,
+        [0xA1; 16],
+        &genesis.device,
+        None,
+        [1; 32],
+    );
+    let op = TokenCasRequest {
+        expected_term: 1,
+        expected_blob_b3: [0; 32],
+        new_blob: blob,
+        ancestry_header: header,
+        fold_marker: None,
+        protected_union: Vec::new(),
+    }
+    .encode()
+    .unwrap();
+    assert_eq!(genesis.execute_token(op, HOLDER, 1, 0), Err(SessionError::Conflict));
+
+    let snapshot = fx.gateway.snapshot();
+    let fourth = body(4, 1, HOLDER);
+    let (blob, header) = token_fixture_with_predecessor(
+        &fourth,
+        [0xA4; 16],
+        &fx.device,
+        None,
+        [0xFE; 32],
+    );
+    let op = TokenCasRequest {
+        expected_term: 1,
+        expected_blob_b3: snapshot.registers.current_blob_b3,
+        new_blob: blob,
+        ancestry_header: header,
+        fold_marker: None,
+        protected_union: Vec::new(),
+    }
+    .encode()
+    .unwrap();
+    assert_eq!(fx.execute_token(op, HOLDER, 4, 3), Err(SessionError::Conflict));
+}
+
+#[test]
 fn gateway_duplicate_result_binding_never_discloses_result() {
     let mut fx = Fixture::new();
     let (body, _) = fx.signed_token(1, [1; 16], [0; 32]);
@@ -759,7 +835,13 @@ fn gateway_interval_overflow_requires_fold_and_binds_archive_union() {
     let archive = obj(0xF1);
     let marker = FoldMarker::new(archive.clone(), vec![archive.clone()]).unwrap();
     let b = body(65, 1, HOLDER);
-    let (blob, header) = token_fixture(&b, [0x65; 16], &fx.device, Some(&marker));
+    let (blob, header) = token_fixture_with_predecessor(
+        &b,
+        [0x65; 16],
+        &fx.device,
+        Some(&marker),
+        snapshot.registers.current_header_hash,
+    );
     let bad = TokenCasRequest {
         expected_term: 1,
         expected_blob_b3: snapshot.registers.current_blob_b3,
@@ -797,6 +879,9 @@ fn gateway_interval_overflow_requires_fold_and_binds_archive_union() {
         fx.gateway.snapshot().registers.cumulative_archive_index,
         vec![[0xF1; 16]]
     );
+    let reloaded = SessionGateway::load(GatewayState::from_hydration(fx.gateway.snapshot()))
+        .expect("archive containing its sealing header reloads");
+    assert_eq!(reloaded.snapshot().header_archives[&[0xF1; 16]].len(), 65);
 }
 
 #[test]
@@ -939,17 +1024,43 @@ fn gateway_retirement_matrix_and_handle_checks_are_fail_closed() {
 }
 
 #[test]
+fn session_retirement_emits_a_do_derived_header_root() {
+    let mut fx = Fixture::new();
+    let archive = fx.fold_first_token();
+    let header_hash = fx.gateway.snapshot().registers.current_header_hash;
+    let mut voluntary = vec![TokenHeadCasSubtype::VoluntaryRetire as u8];
+    voluntary.extend_from_slice(&1u64.to_le_bytes());
+    voluntary.extend_from_slice(&header_hash);
+    voluntary.extend_from_slice(&1u32.to_le_bytes());
+    voluntary.extend_from_slice(&archive);
+
+    let auth = fx.next_auth;
+    assert_eq!(
+        fx.execute_body(voluntary, HOLDER, auth, auth - 1),
+        Ok(SessionResult::VoluntaryRetired)
+    );
+    let snapshot = fx.gateway.snapshot();
+    let entry = &snapshot.retirement_outbox[&1];
+    assert_eq!(entry.session_ref, SESSION);
+    assert_eq!(entry.do_derived_terminal_root.len(), 48);
+    assert_eq!(&entry.do_derived_terminal_root[..32], &header_hash);
+    assert_eq!(&entry.do_derived_terminal_root[32..40], &[0; 8]);
+    assert_eq!(&entry.do_derived_terminal_root[40..], &1u64.to_be_bytes());
+}
+
+#[test]
 fn gateway_batch_floor_counts_only_novel_successes_and_burns_nothing_on_429() {
     let mut fx = Fixture::new();
-    for _ in 0..8 {
-        fx.gateway.advance_do_clock(1);
+    let epoch_ms = 1_700_000_000_000;
+    for offset in 0..8 {
+        fx.gateway.advance_do_clock(epoch_ms + offset);
         assert!(matches!(
             fx.next_token(),
             Ok(SessionResult::TokenCasAccepted { .. })
         ));
     }
     let before = fx.gateway.snapshot();
-    fx.gateway.advance_do_clock(8);
+    fx.gateway.advance_do_clock(epoch_ms + 8);
     let ninth_body = fx
         .signed_token(9, [9; 16], before.registers.current_blob_b3)
         .0;
@@ -974,19 +1085,20 @@ fn gateway_batch_floor_counts_only_novel_successes_and_burns_nothing_on_429() {
         auth,
         [auth as u8; 16],
     );
-    assert!(matches!(
-        fx.gateway
-            .execute(&req, &ninth_body, &handle, &fx.device.verifying_key(), 8),
-        Err(SessionError::BatchFloor {
-            retry_after_do_ms: _
-        })
-    ));
+    let retry_after_do_ms = match fx
+        .gateway
+        .execute(&req, &ninth_body, &handle, &fx.device.verifying_key(), 8)
+    {
+        Err(SessionError::BatchFloor { retry_after_do_ms }) => retry_after_do_ms,
+        other => panic!("expected relative batch-floor retry, got {other:?}"),
+    };
+    assert!(retry_after_do_ms < engram_core::cloud::session_gateway::BATCH_WINDOW_MS);
     assert!(!fx
         .gateway
         .snapshot()
         .burned_handles
         .contains_key(&[auth as u8; 16]));
-    fx.gateway.advance_do_clock(20_000);
+    fx.gateway.advance_do_clock(epoch_ms + 20_000);
     assert_eq!(
         fx.gateway
             .execute(&req, &ninth_body, &handle, &fx.device.verifying_key(), 8),

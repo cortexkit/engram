@@ -16,7 +16,7 @@ use engram_core::cloud::gateway::{
     BootstrapAuthz, DeleteConfirmOk, DeleteQueueEntry, Gateway, GatewayError, GatewayOk,
     GatewayState, ObjectState, PutClaimOk, UploadBinding,
 };
-use engram_core::cloud::session_gateway::SettlementOutboxEntry;
+use engram_core::cloud::session_gateway::{SessionRetiredOutboxEntry, SettlementOutboxEntry};
 use serde::Deserialize;
 use std::cell::RefCell;
 use worker::*;
@@ -122,6 +122,9 @@ impl DurableObject for EngramAccountDo {
             }
             (Method::Post, p) if p.ends_with("/session-settlement") => {
                 self.apply_session_settlement(&mut req).await
+            }
+            (Method::Post, p) if p.ends_with("/session-retirement") => {
+                self.apply_session_retirement(&mut req).await
             }
             (Method::Post, p) if p.ends_with("/session-register") => {
                 self.handle_session_register(&mut req).await
@@ -303,6 +306,26 @@ impl EngramAccountDo {
             "ok":"settlement_applied",
             "sessionRef":hex(&entry.session_ref),
             "tokenSeq":entry.token_seq,
+        }))
+    }
+
+    async fn apply_session_retirement(&self, request: &mut Request) -> Result<Response> {
+        let entry: SessionRetiredOutboxEntry = request.json().await?;
+        let mut gateway = self.checkout_gateway(BootstrapAuthz::default()).await?;
+        if let Err(error) = gateway.apply_session_retirement(&entry) {
+            self.drop_cache();
+            let (message, status) = gateway_error(&error);
+            return Response::error(message, status);
+        }
+        if let Err(error) = self.persist_state(&mut gateway).await {
+            self.drop_cache();
+            return Err(error);
+        }
+        self.ready_gateway(gateway);
+        Response::from_json(&serde_json::json!({
+            "ok": "retirement_applied",
+            "sessionRef": hex(&entry.session_ref),
+            "tokenSeq": entry.token_seq,
         }))
     }
 

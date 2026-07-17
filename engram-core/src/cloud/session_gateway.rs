@@ -48,7 +48,6 @@ pub struct SessionRegisters {
     pub token_seq: u64,
     pub current_blob_b3: [u8; 32],
     pub predecessor_blob_b3: [u8; 32],
-    pub current_token_hash: [u8; 32],
     pub current_header_hash: [u8; 32],
     /// The holder-signed plaintext closure for the current token.
     /// The DO cannot derive it from the opaque encrypted blob.
@@ -103,6 +102,17 @@ pub struct SettlementOutboxEntry {
     pub term: u64,
 }
 
+/// A finalized retirement waiting for the account DO to apply it. The
+/// terminal root is derived from the session DO's visible header chain:
+/// current header hash (32 bytes), followed by eight zero bytes and the
+/// terminal token sequence as a big-endian u64 (16 bytes total).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRetiredOutboxEntry {
+    pub session_ref: [u8; 16],
+    pub do_derived_terminal_root: Vec<u8>,
+    pub token_seq: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SessionResult {
     TokenCasAccepted { token_seq: u64 },
@@ -127,6 +137,7 @@ pub enum SessionError {
     HandleBurned,
     LedgerBindingMismatch,
     DuplicateUnresolvedOperation,
+    /// Relative milliseconds until the oldest token leaves the batch window.
     BatchFloor { retry_after_do_ms: u64 },
     Precondition(&'static str),
     Conflict,
@@ -408,6 +419,7 @@ pub mod state {
         pub execution_ledger: BTreeSet<u64>,
         pub acquire_ledger: BTreeSet<[u8; 16]>,
         pub settlement_outbox: BTreeSet<u64>,
+        pub retirement_outbox: BTreeSet<u64>,
         pub bulk_reset: bool,
     }
 
@@ -422,6 +434,7 @@ pub mod state {
                 && self.execution_ledger.is_empty()
                 && self.acquire_ledger.is_empty()
                 && self.settlement_outbox.is_empty()
+                && self.retirement_outbox.is_empty()
         }
     }
 
@@ -438,6 +451,7 @@ pub mod state {
         pub execution_ledger: BTreeMap<u64, ExecutionLedgerRow>,
         pub acquire_ledger: BTreeMap<[u8; 16], AcquireLedgerRow>,
         pub settlement_outbox: BTreeMap<u64, SettlementOutboxEntry>,
+        pub retirement_outbox: BTreeMap<u64, SessionRetiredOutboxEntry>,
         pub device_keys: BTreeMap<[u8; 16], [u8; 32]>,
         pub batch_timestamps: VecDeque<u64>,
         pub last_do_ms: u64,
@@ -513,7 +527,6 @@ pub mod state {
         out.extend_from_slice(&registers.token_seq.to_le_bytes());
         out.extend_from_slice(&registers.current_blob_b3);
         out.extend_from_slice(&registers.predecessor_blob_b3);
-        out.extend_from_slice(&registers.current_token_hash);
         out.extend_from_slice(&registers.current_header_hash);
         out.extend_from_slice(&(registers.current_protected_union.len() as u32).to_le_bytes());
         for object_id in &registers.current_protected_union {
@@ -547,7 +560,7 @@ impl SessionGateway {
     pub fn load(state: GatewayState) -> Result<Self, SessionError> {
         if state.header_interval.len() > HEADER_INTERVAL_LIMIT
             || state.header_archives.len() > MAX_CUMULATIVE_ARCHIVES
-            || state.settlement_outbox.len() > OUTBOX_MAX
+            || state.settlement_outbox.len() + state.retirement_outbox.len() > OUTBOX_MAX
         {
             return Err(SessionError::Precondition(
                 "session state exceeds a hard bound",
@@ -594,11 +607,22 @@ impl SessionGateway {
                 return Err(SessionError::Precondition("invalid settlement outbox row"));
             }
         }
+        for (seq, entry) in &state.retirement_outbox {
+            if *seq != entry.token_seq
+                || entry.session_ref != state.registers.session_ref
+                || entry.do_derived_terminal_root.len() != 48
+                || entry.do_derived_terminal_root[..32] != state.registers.current_header_hash
+                || entry.do_derived_terminal_root[32..40] != [0; 8]
+                || entry.do_derived_terminal_root[40..48] != entry.token_seq.to_be_bytes()
+            {
+                return Err(SessionError::Precondition("invalid retirement outbox row"));
+            }
+        }
         for bytes in &state.header_interval {
             AncestryHeader::decode(bytes).map_err(SessionError::Token)?;
         }
         for archive in state.header_archives.values() {
-            if archive.len() > HEADER_INTERVAL_LIMIT {
+            if archive.len() > HEADER_INTERVAL_LIMIT + 1 {
                 return Err(SessionError::Precondition("header archive is over cap"));
             }
             for bytes in archive {
@@ -837,8 +861,23 @@ impl SessionGateway {
         Ok(())
     }
 
+    pub fn ack_retirement(&mut self, token_seq: u64) -> Result<(), SessionError> {
+        self.state
+            .retirement_outbox
+            .remove(&token_seq)
+            .ok_or(SessionError::Precondition(
+                "retirement entry does not exist",
+            ))?;
+        self.state.dirty.retirement_outbox.insert(token_seq);
+        Ok(())
+    }
+
     pub fn outbox(&self) -> &BTreeMap<u64, SettlementOutboxEntry> {
         &self.state.settlement_outbox
+    }
+
+    pub fn retirement_outbox(&self) -> &BTreeMap<u64, SessionRetiredOutboxEntry> {
+        &self.state.retirement_outbox
     }
 
     pub fn process(
@@ -1169,7 +1208,7 @@ impl SessionGateway {
             || header.body.account_generation != registers.account_generation
             || header.body.term != registers.term
             || header.body.token_seq != registers.token_seq.saturating_add(1)
-            || header.body.predecessor_token_hash != registers.current_token_hash
+            || header.body.predecessor_header_hash != registers.current_header_hash
         {
             return Err(SessionError::Conflict);
         }
@@ -1217,7 +1256,6 @@ impl SessionGateway {
             self.state.registers.current_protected_union.clone();
         self.state.registers.current_protected_union = request.protected_union.clone();
         self.state.registers.current_blob_b3 = blob_b3;
-        self.state.registers.current_token_hash = header.body.predecessor_token_hash;
         self.state.registers.current_header_hash = header.hash().map_err(SessionError::Token)?;
         self.state.registers.token_seq = header.body.token_seq;
         self.state.registers.fence_epoch = header.body.fence_epoch;
@@ -1309,13 +1347,15 @@ impl SessionGateway {
         if signer_pseudonym != self.state.registers.holder
             || term != self.state.registers.term
             || self.state.registers.expiry_do_ms <= self.state.last_do_ms
-            || root != self.state.registers.current_token_hash
+            || self.state.registers.current_header_hash == [0; 32]
+            || root != self.state.registers.current_header_hash
             || !self.state.registers.last_cas_was_fold
             || archive_index != self.state.registers.cumulative_archive_index
             || self.state.header_interval.len() > HEADER_INTERVAL_LIMIT
         {
             return Err(SessionError::Conflict);
         }
+        self.emit_retirement()?;
         self.state.registers.retired = true;
         self.state.registers.holder = [0; 16];
         self.state.registers.expiry_do_ms = 0;
@@ -1328,16 +1368,50 @@ impl SessionGateway {
         signer_pseudonym: [u8; 16],
     ) -> Result<SessionResult, SessionError> {
         if self.state.registers.holder == [0; 16]
-            || self.state.last_do_ms < self.state.registers.expiry_do_ms + FORCE_RETIRE_DELAY_MS
+            || self.state.last_do_ms
+                < self
+                    .state
+                    .registers
+                    .expiry_do_ms
+                    .saturating_add(FORCE_RETIRE_DELAY_MS)
             || !self.state.device_keys.contains_key(&signer_pseudonym)
+            || self.state.registers.current_header_hash == [0; 32]
         {
             return Err(SessionError::Conflict);
         }
+        self.emit_retirement()?;
         self.state.registers.retired = true;
         self.state.registers.holder = [0; 16];
         self.state.registers.expiry_do_ms = 0;
         self.state.dirty.registers = true;
         Ok(SessionResult::ForcedRetired)
+    }
+
+    fn terminal_root(&self) -> Vec<u8> {
+        let mut root = Vec::with_capacity(48);
+        root.extend_from_slice(&self.state.registers.current_header_hash);
+        root.extend_from_slice(&[0; 8]);
+        root.extend_from_slice(&self.state.registers.token_seq.to_be_bytes());
+        root
+    }
+
+    fn emit_retirement(&mut self) -> Result<(), SessionError> {
+        let token_seq = self.state.registers.token_seq;
+        if self.state.settlement_outbox.len() + self.state.retirement_outbox.len() >= OUTBOX_MAX {
+            return Err(SessionError::Precondition("retirement outbox is full"));
+        }
+        let session_ref = self.state.registers.session_ref;
+        let terminal_root = self.terminal_root();
+        self.state.retirement_outbox.insert(
+            token_seq,
+            SessionRetiredOutboxEntry {
+                session_ref,
+                do_derived_terminal_root: terminal_root,
+                token_seq,
+            },
+        );
+        self.state.dirty.retirement_outbox.insert(token_seq);
+        Ok(())
     }
 
     fn check_batch_floor(&self, now: u64) -> Result<(), SessionError> {
@@ -1352,7 +1426,9 @@ impl SessionGateway {
         };
         if now.saturating_sub(oldest) < BATCH_WINDOW_MS {
             return Err(SessionError::BatchFloor {
-                retry_after_do_ms: oldest + BATCH_WINDOW_MS,
+                retry_after_do_ms: oldest
+                    .saturating_add(BATCH_WINDOW_MS)
+                    .saturating_sub(now),
             });
         }
         Ok(())

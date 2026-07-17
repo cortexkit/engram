@@ -18,7 +18,8 @@ pub struct TokenRoot {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RetiredTokenRoot {
     pub session_ref: [u8; 16],
-    pub terminal_token_hash: [u8; 32],
+    /// The session DO-visible ancestry-header commitment at retirement.
+    pub terminal_header_hash: [u8; 32],
     pub terminal_token_seq: u64,
 }
 
@@ -74,7 +75,7 @@ impl RootSet {
         put_u32(&mut out, retired.len() as u32);
         for root in retired {
             out.extend_from_slice(&root.session_ref);
-            out.extend_from_slice(&root.terminal_token_hash);
+            out.extend_from_slice(&root.terminal_header_hash);
             put_u64(&mut out, root.terminal_token_seq);
         }
         Ok(out)
@@ -105,7 +106,7 @@ impl RootSet {
         for _ in 0..retired_count {
             retired.push(RetiredTokenRoot {
                 session_ref: c.fixed()?,
-                terminal_token_hash: c.fixed()?,
+                terminal_header_hash: c.fixed()?,
                 terminal_token_seq: c.u64()?,
             });
         }
@@ -136,13 +137,12 @@ impl RootSet {
                 }
             }
             if let Some(terminal) = current_retired.get(&root.session_ref) {
-                if root.token_seq > terminal.terminal_token_seq {
+                // Live roots use plaintext token hashes, while retired roots
+                // use the DO-visible header hash. They are different domains,
+                // so any live root at or beyond the terminal sequence is a
+                // continuation attempt rather than a hash comparison.
+                if root.token_seq >= terminal.terminal_token_seq {
                     return Err(RootError::TerminalContinuation);
-                }
-                if root.token_seq == terminal.terminal_token_seq
-                    && root.token_hash != terminal.terminal_token_hash
-                {
-                    return Err(RootError::Regression);
                 }
             }
         }
@@ -150,7 +150,7 @@ impl RootSet {
             if let Some(previous) = current_retired.get(&root.session_ref) {
                 if root.terminal_token_seq < previous.terminal_token_seq
                     || (root.terminal_token_seq == previous.terminal_token_seq
-                        && root.terminal_token_hash != previous.terminal_token_hash)
+                        && root.terminal_header_hash != previous.terminal_header_hash)
                 {
                     return Err(RootError::Regression);
                 }
@@ -221,7 +221,7 @@ mod tests {
             }],
             retired: vec![RetiredTokenRoot {
                 session_ref: [4; 16],
-                terminal_token_hash: [5; 32],
+                terminal_header_hash: [5; 32],
                 terminal_token_seq: 6,
             }],
         };

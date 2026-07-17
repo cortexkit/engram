@@ -6,7 +6,8 @@
 
 use crate::session_sql_state;
 use engram_core::cloud::session_gateway::{
-    SessionGateway, SessionRegisters, SettlementOutboxEntry,
+    SessionError, SessionGateway, SessionRegisters, SessionRetiredOutboxEntry,
+    SettlementOutboxEntry,
 };
 use serde::Deserialize;
 use std::cell::RefCell;
@@ -93,13 +94,24 @@ impl DurableObject for EngramSessionDo {
         let gateway = SessionGateway::load(state)
             .map_err(|e| Error::RustError(format!("session hydrate failed: {e:?}")))?;
         let pending: Vec<SettlementOutboxEntry> = gateway.outbox().values().cloned().collect();
-        if pending.is_empty() {
+        let retired: Vec<SessionRetiredOutboxEntry> = gateway
+            .retirement_outbox()
+            .values()
+            .cloned()
+            .collect();
+        if pending.is_empty() && retired.is_empty() {
             self.state.storage().delete_alarm().await?;
             return Response::ok("no settlements pending");
         }
         let account_id = gateway.snapshot().registers.account_id;
         for entry in &pending {
             if let Err(error) = self.deliver_settlement(account_id, entry).await {
+                self.state.storage().set_alarm(1000i64).await?;
+                return Err(error);
+            }
+        }
+        for entry in &retired {
+            if let Err(error) = self.deliver_retirement(account_id, entry).await {
                 self.state.storage().set_alarm(1000i64).await?;
                 return Err(error);
             }
@@ -113,8 +125,13 @@ impl DurableObject for EngramSessionDo {
                 .ack_settlement(entry.token_seq)
                 .map_err(|e| Error::RustError(format!("settlement ack failed: {e:?}")))?;
         }
+        for entry in &retired {
+            gateway
+                .ack_retirement(entry.token_seq)
+                .map_err(|e| Error::RustError(format!("retirement ack failed: {e:?}")))?;
+        }
         session_sql_state::persist(&self.state, &mut gateway).await?;
-        if gateway.outbox().is_empty() {
+        if gateway.outbox().is_empty() && gateway.retirement_outbox().is_empty() {
             self.state.storage().delete_alarm().await?;
         } else {
             self.state.storage().set_alarm(1000i64).await?;
@@ -172,6 +189,14 @@ impl EngramSessionDo {
             Ok(result) => result,
             Err(error) => {
                 self.drop_cache();
+                if let SessionError::BatchFloor { retry_after_do_ms } = error {
+                    let mut response = Response::from_json(&serde_json::json!({
+                        "error": "batch_floor",
+                        "retryAfterDoMs": retry_after_do_ms,
+                    }))?;
+                    response = response.with_status(429);
+                    return Ok(response);
+                }
                 return Response::error(
                     session_error_message(&error),
                     session_error_status(&error),
@@ -264,6 +289,13 @@ impl EngramSessionDo {
             "handleKeyGeneration": registers.handle_key_generation,
             "tokenSeq": registers.token_seq,
             "currentBlobB3": hex(&registers.current_blob_b3),
+            "currentHeaderHash": hex(&registers.current_header_hash),
+            "cumulativeArchiveIndex": registers
+                .cumulative_archive_index
+                .iter()
+                .map(|archive| hex(archive))
+                .collect::<Vec<_>>(),
+            "lastCasWasFold": registers.last_cas_was_fold,
             "currentAcquireId": current_acquire_id,
             "retired": registers.retired,
         }))
@@ -299,6 +331,30 @@ impl EngramSessionDo {
         if response.status_code() != 200 {
             return Err(Error::RustError(format!(
                 "account settlement returned {}",
+                response.status_code()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn deliver_retirement(
+        &self,
+        account_id: [u8; 16],
+        entry: &SessionRetiredOutboxEntry,
+    ) -> Result<()> {
+        let namespace = self.env.durable_object("ENGRAM_ACCOUNT")?;
+        let stub = namespace.id_from_name(&hex(&account_id))?.get_stub()?;
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post);
+        init.with_body(Some(serde_json::to_string(entry)?.into()));
+        let request = Request::new_with_init(
+            &format!("https://do/account/{}/session-retirement", hex(&account_id)),
+            &init,
+        )?;
+        let response = stub.fetch_with_request(request).await?;
+        if response.status_code() != 200 {
+            return Err(Error::RustError(format!(
+                "account retirement returned {}",
                 response.status_code()
             )));
         }

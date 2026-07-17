@@ -7,7 +7,8 @@
 
 use engram_core::cloud::session_gateway::{
     AcquireLedgerRow, BurnedHandle, DirtySet, ExecutionLedgerRow, GatewayState,
-    Hydration, PreparedDrain, SessionGateway, SessionRegisters, SettlementOutboxEntry,
+    Hydration, PreparedDrain, SessionGateway, SessionRegisters, SessionRetiredOutboxEntry,
+    SettlementOutboxEntry,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -111,6 +112,16 @@ struct OutboxRow {
 }
 
 #[derive(Debug, Deserialize)]
+struct RetirementOutboxRow {
+    #[serde(with = "serde_bytes")]
+    token_seq: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    session_ref: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    do_derived_terminal_root: Vec<u8>,
+}
+
+#[derive(Debug, Deserialize)]
 struct DeviceRow {
     #[serde(with = "serde_bytes")]
     pseudonym: Vec<u8>,
@@ -128,6 +139,7 @@ CREATE TABLE IF NOT EXISTS burned_handles (handle_id BLOB PRIMARY KEY, authoriza
 CREATE TABLE IF NOT EXISTS execution_ledger (authorization_seq BLOB PRIMARY KEY, session_ref BLOB NOT NULL, op_class INTEGER NOT NULL, signer_pseudonym BLOB NOT NULL, signer_pubkey BLOB NOT NULL, request_digest BLOB NOT NULL, result BLOB NOT NULL, acknowledged INTEGER NOT NULL, recorded_at_ms BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS acquire_ledger (acquire_id BLOB PRIMARY KEY, signer_pseudonym BLOB NOT NULL, granted_term BLOB, denied_held INTEGER NOT NULL, force INTEGER NOT NULL, created_at_ms BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS settlement_outbox (token_seq BLOB PRIMARY KEY, session_ref BLOB NOT NULL, covered_claim_seq BLOB NOT NULL, protected_union BLOB NOT NULL, term BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS retirement_outbox (token_seq BLOB PRIMARY KEY, session_ref BLOB NOT NULL, do_derived_terminal_root BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS device_keys (pseudonym BLOB PRIMARY KEY, verifying_key BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS batch_timestamps (ordinal INTEGER PRIMARY KEY, timestamp_ms BLOB NOT NULL);
 "#;
@@ -278,6 +290,23 @@ pub async fn load(state: &State) -> Result<GatewayState> {
             },
         );
     }
+    let retirements: Vec<RetirementOutboxRow> = sql
+        .exec(
+            "SELECT token_seq,session_ref,do_derived_terminal_root FROM retirement_outbox",
+            None,
+        )?
+        .to_array()?;
+    for row in retirements {
+        let seq = u64be(&row.token_seq)?;
+        view.retirement_outbox.insert(
+            seq,
+            SessionRetiredOutboxEntry {
+                token_seq: seq,
+                session_ref: id(row.session_ref, "retirement session")?,
+                do_derived_terminal_root: row.do_derived_terminal_root,
+            },
+        );
+    }
     let devices: Vec<DeviceRow> = sql.exec("SELECT pseudonym,verifying_key FROM device_keys", None)?.to_array()?;
     for row in devices {
         view.device_keys.insert(id(row.pseudonym, "device pseudonym")?, id(row.verifying_key, "device key")?);
@@ -317,7 +346,7 @@ pub async fn persist(state: &State, gateway: &mut SessionGateway) -> Result<()> 
                 for table in [
                     "registers", "token_blobs", "header_interval", "header_archives",
                     "burned_handles", "execution_ledger", "acquire_ledger",
-                    "settlement_outbox", "device_keys", "batch_timestamps",
+                    "settlement_outbox", "retirement_outbox", "device_keys", "batch_timestamps",
                 ] {
                     exec(&sql, &format!("DELETE FROM {table}"), vec![])?;
                 }
@@ -358,6 +387,9 @@ fn persist_all(sql: &SqlStorage, view: &Hydration, payload: &[u8]) -> Result<()>
     }
     for row in view.settlement_outbox.values() {
         emit_outbox(sql, row)?;
+    }
+    for row in view.retirement_outbox.values() {
+        emit_retirement(sql, row)?;
     }
     for (pseudonym, key) in &view.device_keys {
         exec(sql, "INSERT INTO device_keys(pseudonym,verifying_key) VALUES(?,?)", vec![pseudonym.to_vec().into(), key.to_vec().into()])?;
@@ -422,6 +454,17 @@ fn persist_delta(sql: &SqlStorage, view: &Hydration, dirty: &DirtySet, payload: 
             exec(sql, "DELETE FROM settlement_outbox WHERE token_seq=?", vec![be(*seq).into()])?;
         }
     }
+    for seq in &dirty.retirement_outbox {
+        if let Some(row) = view.retirement_outbox.get(seq) {
+            emit_retirement(sql, row)?;
+        } else {
+            exec(
+                sql,
+                "DELETE FROM retirement_outbox WHERE token_seq=?",
+                vec![be(*seq).into()],
+            )?;
+        }
+    }
     // Device keys and the timestamp ring are bounded register projections.
     if dirty.registers {
         exec(sql, "DELETE FROM device_keys", vec![])?;
@@ -446,6 +489,18 @@ fn emit_acquire(sql: &SqlStorage, row: &AcquireLedgerRow) -> Result<()> {
 
 fn emit_outbox(sql: &SqlStorage, row: &SettlementOutboxEntry) -> Result<()> {
     exec(sql, "INSERT OR REPLACE INTO settlement_outbox(token_seq,session_ref,covered_claim_seq,protected_union,term) VALUES(?,?,?,?,?)", vec![be(row.token_seq).into(), row.session_ref.to_vec().into(), be(row.covered_claim_seq).into(), encode(&row.protected_union)?.into(), be(row.term).into()])
+}
+
+fn emit_retirement(sql: &SqlStorage, row: &SessionRetiredOutboxEntry) -> Result<()> {
+    exec(
+        sql,
+        "INSERT OR REPLACE INTO retirement_outbox(token_seq,session_ref,do_derived_terminal_root) VALUES(?,?,?)",
+        vec![
+            be(row.token_seq).into(),
+            row.session_ref.to_vec().into(),
+            row.do_derived_terminal_root.clone().into(),
+        ],
+    )
 }
 
 #[cfg(test)]

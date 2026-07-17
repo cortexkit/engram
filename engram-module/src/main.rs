@@ -1060,7 +1060,7 @@ impl EngramState {
             "no_storage".into(),
             "session retirement requires the module store".into(),
         ))?;
-        let mut row = store
+        let row = store
             .get_lease_state(session_ref)
             .map_err(store_error)?
             .ok_or(("not_found".into(), "session has not been registered".into()))?;
@@ -1072,21 +1072,117 @@ impl EngramState {
                 "retirement requires an active holder or handoff".into(),
             ));
         }
-        row.state = engram_store::LeaseState::Inactive;
-        row.acquire_id = None;
-        store.put_lease_state(&row).map_err(store_error)?;
-        let root = store.session_root(session_ref).map_err(store_error)?;
-        let terminal_hash = root
-            .as_ref()
-            .map(|root| root.last_verified_token_hash)
-            .or(row.last_token_hash)
-            .unwrap_or([0; 32]);
-        let terminal_seq = root.map(|root| root.token_seq).unwrap_or(0);
+
+        let (ks, target) = match (self.enrollment(), cloud_target(params)) {
+            (Some(ks), Some(target)) => (ks, target),
+            _ => {
+                return Err((
+                    "cloud_target_required".into(),
+                    "session retirement must be finalized by the session DO".into(),
+                ))
+            }
+        };
+        let status = target
+            .session_status(ks.account_id, session_ref)
+            .map_err(|error| ("session_status_failed".into(), format!("{error:?}")))?;
+        if status["lastCasWasFold"] != serde_json::Value::Bool(true) {
+            return Err((
+                "final_fold_required".into(),
+                "session retirement requires a final token fold".into(),
+            ));
+        }
+        let terminal_header_hash = status["currentHeaderHash"]
+            .as_str()
+            .and_then(hex_to_32)
+            .ok_or((
+                "session_status_invalid".into(),
+                "session status has no current header hash".into(),
+            ))?;
+        let term = status["term"].as_u64().ok_or((
+            "session_status_invalid".into(),
+            "session status has no lease term".into(),
+        ))?;
+        let token_seq = status["tokenSeq"].as_u64().ok_or((
+            "session_status_invalid".into(),
+            "session status has no token sequence".into(),
+        ))?;
+        let archive_index = status["cumulativeArchiveIndex"]
+            .as_array()
+            .ok_or((
+                "session_status_invalid".into(),
+                "session status has no archive index".into(),
+            ))?
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .and_then(hex_to_16)
+                    .ok_or((
+                        "session_status_invalid".into(),
+                        "session status contains a malformed archive id".into(),
+                    ))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut retire_body = vec![engram_core::signed_req::TokenHeadCasSubtype::VoluntaryRetire as u8];
+        retire_body.extend_from_slice(&term.to_le_bytes());
+        retire_body.extend_from_slice(&terminal_header_hash);
+        retire_body.extend_from_slice(&(archive_index.len() as u32).to_le_bytes());
+        for archive in archive_index {
+            retire_body.extend_from_slice(&archive);
+        }
+        let generation = target
+            .current_generation(&ks.account_id)
+            .map_err(|error| ("generation_unavailable".into(), format!("{error:?}")))?;
+        let context = engram_core::client_ops::OpContext {
+            account_id: ks.account_id,
+            control_head: ks.control_head,
+            account_generation: generation,
+            expiry_do_ms: session_wall_now_ms().saturating_add(120_000),
+        };
+        let key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+        let signed = engram_core::client_ops::token_head_cas(
+            &key,
+            &context,
+            retire_body,
+            session_nonce(),
+        );
+        let req_len = u32::from_le_bytes(
+            signed[..4]
+                .try_into()
+                .map_err(|_| ("session_retire_failed".into(), "malformed signed request".into()))?,
+        ) as usize;
+        let req_wire = signed.get(4..4 + req_len).ok_or((
+            "session_retire_failed".into(),
+            "malformed signed request".into(),
+        ))?;
+        let op_body = signed.get(4 + req_len..).ok_or((
+            "session_retire_failed".into(),
+            "malformed signed operation".into(),
+        ))?;
+        let req = engram_core::signed_req::req_from_bytes(req_wire).ok_or((
+            "session_retire_failed".into(),
+            "malformed signed request".into(),
+        ))?;
+        let handle = target
+            .authorize_session_op(ks.account_id, session_ref, signed.clone())
+            .map_err(|error| ("session_retire_failed".into(), format!("{error:?}")))?;
+        target
+            .session_op(
+                ks.account_id,
+                session_ref,
+                engram_core::cloud::session_gateway::request_wire(&req, &handle, op_body),
+            )
+            .map_err(|error| ("session_retire_failed".into(), format!("{error:?}")))?;
+
+        let mut updated = row;
+        updated.state = engram_store::LeaseState::Inactive;
+        updated.acquire_id = None;
+        store.put_lease_state(&updated).map_err(store_error)?;
         store
             .put_retired_root(&engram_store::RetiredRootRow {
                 session_ref,
-                terminal_token_hash: terminal_hash,
-                terminal_token_seq: terminal_seq,
+                terminal_header_hash,
+                terminal_token_seq: token_seq,
             })
             .map_err(store_error)?;
         Ok(
@@ -1183,7 +1279,7 @@ impl EngramState {
                     .into_iter()
                     .map(|root| engram_core::roots::RetiredTokenRoot {
                         session_ref: root.session_ref,
-                        terminal_token_hash: root.terminal_token_hash,
+                        terminal_header_hash: root.terminal_header_hash,
                         terminal_token_seq: root.terminal_token_seq,
                     })
                     .collect(),
@@ -1206,7 +1302,7 @@ impl EngramState {
             .map_err(|_| ("roots_invalid".into(), "root set exceeds its bound".into()))?;
         store.put_root_set(&encoded).map_err(store_error)?;
         Ok(
-            json!({ "version": engram_core::roots::ROOTS_VERSION, "encoded": hex_bytes(&encoded), "live": roots.live.iter().map(|root| json!({ "sessionRef": hex16(&root.session_ref), "tokenHash": hex32(&root.token_hash), "tokenSeq": root.token_seq })).collect::<Vec<_>>(), "retired": roots.retired.iter().map(|root| json!({ "sessionRef": hex16(&root.session_ref), "terminalTokenHash": hex32(&root.terminal_token_hash), "terminalTokenSeq": root.terminal_token_seq })).collect::<Vec<_>>() }),
+            json!({ "version": engram_core::roots::ROOTS_VERSION, "encoded": hex_bytes(&encoded), "live": roots.live.iter().map(|root| json!({ "sessionRef": hex16(&root.session_ref), "tokenHash": hex32(&root.token_hash), "tokenSeq": root.token_seq })).collect::<Vec<_>>(), "retired": roots.retired.iter().map(|root| json!({ "sessionRef": hex16(&root.session_ref), "terminalHeaderHash": hex32(&root.terminal_header_hash), "terminalTokenSeq": root.terminal_token_seq })).collect::<Vec<_>>() }),
         )
     }
 }

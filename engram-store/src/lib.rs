@@ -248,7 +248,7 @@ pub struct SessionRootRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetiredRootRow {
     pub session_ref: [u8; 16],
-    pub terminal_token_hash: [u8; 32],
+    pub terminal_header_hash: [u8; 32],
     pub terminal_token_seq: u64,
 }
 
@@ -966,8 +966,8 @@ impl EngramStore {
         self.inner.with_conn_fenced(|conn| {
             conn.execute(
                 "INSERT INTO retired_roots(session_ref,terminal_token_hash,terminal_token_seq) VALUES(?1,?2,?3)
-                 ON CONFLICT(session_ref) DO UPDATE SET terminal_token_hash=excluded.terminal_token_hash,terminal_token_seq=MAX(terminal_token_seq,excluded.terminal_token_seq)",
-                params![row.session_ref, row.terminal_token_hash, row.terminal_token_seq as i64],
+                 ON CONFLICT(session_ref) DO UPDATE SET terminal_token_hash=CASE WHEN excluded.terminal_token_seq >= retired_roots.terminal_token_seq THEN excluded.terminal_token_hash ELSE retired_roots.terminal_token_hash END,terminal_token_seq=MAX(retired_roots.terminal_token_seq,excluded.terminal_token_seq)",
+                params![row.session_ref, row.terminal_header_hash, row.terminal_token_seq as i64],
             )?;
             Ok(())
         })?;
@@ -979,7 +979,7 @@ impl EngramStore {
             let mut statement = conn.prepare("SELECT session_ref,terminal_token_hash,terminal_token_seq FROM retired_roots ORDER BY session_ref")?;
             let rows = statement.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?)))?.collect::<Result<Vec<_>, _>>()?;
             rows.into_iter().map(|(session, hash, seq)| {
-                Ok(RetiredRootRow { session_ref: session.try_into().map_err(|_| rusqlite::Error::InvalidQuery)?, terminal_token_hash: hash.try_into().map_err(|_| rusqlite::Error::InvalidQuery)?, terminal_token_seq: seq as u64 })
+                Ok(RetiredRootRow { session_ref: session.try_into().map_err(|_| rusqlite::Error::InvalidQuery)?, terminal_header_hash: hash.try_into().map_err(|_| rusqlite::Error::InvalidQuery)?, terminal_token_seq: seq as u64 })
             }).collect::<Result<Vec<_>, rusqlite::Error>>()
         }).map_err(Into::into)
     }

@@ -136,6 +136,9 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         (Method::Post, ["account", account_id, "session-retire"]) => {
             forward_to_account_do(req, &env, account_id, "session-retire").await
         }
+        (Method::Post, ["account", account_id, "session-retirement"]) => {
+            forward_to_account_do(req, &env, account_id, "session-retirement").await
+        }
         (Method::Post, ["account", account_id, "put-abort"]) => {
             forward_to_account_do(req, &env, account_id, "put-abort").await
         }

@@ -231,6 +231,16 @@ impl TokenBody {
     }
 
     pub fn header_body(&self) -> Result<TokenHeaderBody, TokenError> {
+        self.header_body_with_predecessor_hash([0; 32])
+    }
+
+    /// Build the public ancestry header while explicitly naming its previous
+    /// header. The token body keeps its separate plaintext predecessor hash;
+    /// this additional field is only for the DO-visible header chain.
+    pub fn header_body_with_predecessor_hash(
+        &self,
+        predecessor_header_hash: [u8; 32],
+    ) -> Result<TokenHeaderBody, TokenError> {
         Ok(TokenHeaderBody {
             fmt: self.fmt,
             account_id: self.account_id,
@@ -240,6 +250,7 @@ impl TokenBody {
             holder: self.holder,
             token_seq: self.token_seq,
             predecessor_token_hash: self.predecessor_token_hash,
+            predecessor_header_hash,
             control_head: self.control_head,
             lineage_id: self.lineage_id,
             last_seq: self.last_seq,
@@ -396,6 +407,9 @@ pub struct TokenHeaderBody {
     pub holder: [u8; 16],
     pub token_seq: u64,
     pub predecessor_token_hash: [u8; 32],
+    /// Hash of the previous signed ancestry header. This is the chain anchor
+    /// a zero-knowledge session DO can verify without opening the token body.
+    pub predecessor_header_hash: [u8; 32],
     pub control_head: [u8; 32],
     pub lineage_id: [u8; 16],
     pub last_seq: u64,
@@ -405,35 +419,31 @@ pub struct TokenHeaderBody {
 
 impl TokenHeaderBody {
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, TokenError> {
-        let token = TokenBody {
-            fmt: self.fmt,
-            account_id: self.account_id,
-            session_ref: self.session_ref,
-            term: self.term,
-            account_generation: self.account_generation,
-            holder: self.holder,
-            token_seq: self.token_seq,
-            predecessor_token_hash: self.predecessor_token_hash,
-            control_head: self.control_head,
-            lineage_id: self.lineage_id,
-            last_seq: self.last_seq,
-            fence_epoch: self.fence_epoch,
-            folded_commit: self.folded_commit.clone(),
-            tails: Vec::new(),
-            hints: TokenHints {
-                segment_id: [0; 16],
-                end_offset: 0,
-                end_hash: [0; 32],
-            },
-        };
-        let full = token.canonical_bytes()?;
-        // The header body has no tails/hints.  Reusing the token encoder for
-        // the fixed prefix keeps the field order byte-identical to §16.1.
-        // The suffix is tail_count (4) plus hints (16 + 8 + 32).
         if self.fmt != TOKEN_FMT {
             return Err(TokenError::UnsupportedFormat);
         }
-        Ok(full[..full.len() - (4 + 16 + 8 + 32)].to_vec())
+        let mut out = Vec::with_capacity(256);
+        out.push(self.fmt);
+        out.extend_from_slice(&self.account_id);
+        out.extend_from_slice(&self.session_ref);
+        put_u64(&mut out, self.term);
+        put_u32(&mut out, self.account_generation);
+        out.extend_from_slice(&self.holder);
+        put_u64(&mut out, self.token_seq);
+        out.extend_from_slice(&self.predecessor_token_hash);
+        out.extend_from_slice(&self.predecessor_header_hash);
+        out.extend_from_slice(&self.control_head);
+        out.extend_from_slice(&self.lineage_id);
+        put_u64(&mut out, self.last_seq);
+        put_u64(&mut out, self.fence_epoch);
+        match &self.folded_commit {
+            None => out.push(0),
+            Some(commit) => {
+                out.push(1);
+                put_commitref(&mut out, commit);
+            }
+        }
+        Ok(out)
     }
 
     pub fn from_body(body: &TokenBody) -> Result<Self, TokenError> {
@@ -569,6 +579,7 @@ fn decode_header_body(bytes: &[u8]) -> Result<TokenHeaderBody, TokenError> {
         holder: c.fixed()?,
         token_seq: c.u64()?,
         predecessor_token_hash: c.fixed()?,
+        predecessor_header_hash: c.fixed()?,
         control_head: c.fixed()?,
         lineage_id: c.fixed()?,
         last_seq: c.u64()?,
@@ -730,6 +741,7 @@ mod tests {
         let h =
             AncestryHeader::sign(signed.body.header_body().unwrap(), [3; 32], None, &key).unwrap();
         assert!(h.verify(&key.verifying_key()));
+        assert_eq!(AncestryHeader::decode(&h.canonical_bytes().unwrap()).unwrap(), h);
         let mut changed = h.clone();
         changed.token_blob_b3[0] ^= 1;
         assert!(!changed.verify(&key.verifying_key()));
