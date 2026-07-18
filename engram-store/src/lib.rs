@@ -249,6 +249,12 @@ const MIGRATIONS: &[Migration] = &[
         ) STRICT;
         "#,
     },
+    Migration {
+        version: 11,
+        statements: r#"
+        ALTER TABLE generations ADD COLUMN key_epoch INTEGER NOT NULL DEFAULT 0;
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -379,6 +385,9 @@ pub struct GenerationRow {
     pub pub_id: [u8; 16],
     pub commit_hash: [u8; 32],
     pub manifest_object_id: [u8; 16],
+    /// Epoch whose BMK sealed this generation's manifest and chunks.
+    /// Legacy rows default to epoch zero during migration.
+    pub key_epoch: u32,
 }
 
 /// A restore-journal row (§9).
@@ -570,6 +579,7 @@ impl EngramStore {
         pub_id: [u8; 16],
         commit_hash: [u8; 32],
         manifest_object_id: [u8; 16],
+        key_epoch: u32,
         entry_count: u64,
         staged_bytes: u64,
     ) -> Result<u64, EngramStoreError> {
@@ -577,13 +587,14 @@ impl EngramStore {
             .with_conn_fenced(|conn| {
                 conn.execute(
                     "INSERT INTO generations
-                   (pub_id, commit_hash, manifest_object_id, entry_count, staged_bytes,
+                   (pub_id, commit_hash, manifest_object_id, key_epoch, entry_count, staged_bytes,
                     published, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 0, unixepoch())",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, unixepoch())",
                     params![
                         pub_id,
                         commit_hash,
                         manifest_object_id,
+                        key_epoch as i64,
                         entry_count as i64,
                         staged_bytes as i64
                     ],
@@ -594,7 +605,7 @@ impl EngramStore {
     }
 
     /// One generation by seq (latest when None): (device_seq, pub_id,
-    /// commit_hash, manifest_object_id).
+    /// commit_hash, manifest_object_id, key_epoch).
     pub fn generation(&self, seq: Option<u64>) -> Result<Option<GenerationRow>, EngramStoreError> {
         let row = self.inner.with_conn(|conn| {
             let map = |r: &rusqlite::Row<'_>| {
@@ -603,12 +614,13 @@ impl EngramStore {
                     r.get::<_, Vec<u8>>(1)?,
                     r.get::<_, Vec<u8>>(2)?,
                     r.get::<_, Vec<u8>>(3)?,
+                    r.get::<_, i64>(4)? as u32,
                 ))
             };
             Ok(match seq {
                 Some(s) => conn
                     .query_row(
-                        "SELECT device_seq, pub_id, commit_hash, manifest_object_id
+                        "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch
                          FROM generations WHERE device_seq = ?1",
                         params![s as i64],
                         map,
@@ -616,7 +628,7 @@ impl EngramStore {
                     .ok(),
                 None => conn
                     .query_row(
-                        "SELECT device_seq, pub_id, commit_hash, manifest_object_id
+                        "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch
                          FROM generations ORDER BY device_seq DESC LIMIT 1",
                         [],
                         map,
@@ -624,7 +636,7 @@ impl EngramStore {
                     .ok(),
             })
         })?;
-        Ok(row.map(|(seq, pub_id, hash, moid)| {
+        Ok(row.map(|(seq, pub_id, hash, moid, key_epoch)| {
             let mut p = [0u8; 16];
             p.copy_from_slice(&pub_id);
             let mut h = [0u8; 32];
@@ -636,6 +648,7 @@ impl EngramStore {
                 pub_id: p,
                 commit_hash: h,
                 manifest_object_id: m,
+                key_epoch,
             }
         }))
     }
@@ -1765,19 +1778,21 @@ mod tests {
         let (_dir, s) = store();
         assert!(s.latest_generation().unwrap().is_none());
         let seq1 = s
-            .record_generation([1; 16], [0xA1; 32], [0xB1; 16], 3, 1000)
+            .record_generation([1; 16], [0xA1; 32], [0xB1; 16], 0, 3, 1000)
             .unwrap();
         let seq2 = s
-            .record_generation([2; 16], [0xA2; 32], [0xB2; 16], 3, 1000)
+            .record_generation([2; 16], [0xA2; 32], [0xB2; 16], 1, 3, 1000)
             .unwrap();
         assert!(seq2 > seq1, "device_seq must advance");
         let (seq, hash, published) = s.latest_generation().unwrap().unwrap();
         assert_eq!(seq, seq2);
         assert_eq!(hash, [0xA2; 32]);
         assert!(!published);
+        assert_eq!(s.generation(Some(seq1)).unwrap().unwrap().key_epoch, 0);
+        assert_eq!(s.generation(Some(seq2)).unwrap().unwrap().key_epoch, 1);
         // Duplicate pub_id refused (one generation per publication).
         assert!(s
-            .record_generation([2; 16], [0xA3; 32], [0xB3; 16], 1, 1)
+            .record_generation([2; 16], [0xA3; 32], [0xB3; 16], 1, 1, 1)
             .is_err());
     }
 

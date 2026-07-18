@@ -3443,13 +3443,15 @@ impl EngramState {
         let staging_dir = kf.data_dir().join("staging").join(&pub_hex);
         let cloud = cloud_target(params);
 
-        // Matched (epoch, BMK) pair for opening — never first()-key with
-        // last()-stamp (audit #10). Stage-1 is single-epoch; when
-        // KEY_ROTATE lands, per-object epochs (already in the manifest
-        // ObjRef) drive bmk_for_epoch at the fetch boundary.
-        let (key_epoch, bmk0) = ks
-            .write_key()
-            .ok_or(("keystore_corrupt".to_string(), "no BMK".to_string()))?;
+        // Match the generation's recorded epoch to its BMK so verification
+        // remains able to open historical generations after key rotation.
+        let key_epoch = generation.key_epoch;
+        let bmk0 = ks
+            .bmk_for_epoch(key_epoch)
+            .ok_or((
+                "keystore_corrupt".to_string(),
+                "generation BMK is unavailable".to_string(),
+            ))?;
         let source = StagingSource {
             staging_dir: staging_dir.clone(),
             staging_root: kf.data_dir().join("staging"),
@@ -4039,6 +4041,7 @@ impl EngramState {
                 pub_id,
                 commit_hash,
                 manifest_object_id,
+                staging.key_epoch,
                 entry_count,
                 staged_bytes,
             )
@@ -4278,6 +4281,21 @@ impl EngramState {
         }))
     }
 
+    /// Resolve the BMK recorded with a generation rather than today's write
+    /// key. Historical manifests remain readable after KEY_ROTATE while the
+    /// corresponding epoch is still held locally.
+    fn restore_generation_key(
+        ks: &keystore::Keystore,
+        generation: &engram_store::GenerationRow,
+    ) -> Result<(u32, [u8; 32]), (String, String)> {
+        let key_epoch = generation.key_epoch;
+        let bmk = ks.bmk_for_epoch(key_epoch).ok_or((
+            "keystore_corrupt".into(),
+            "generation BMK is unavailable".into(),
+        ))?;
+        Ok((key_epoch, bmk))
+    }
+
     /// Load one verified generation for `restore.unit`. Every participant is
     /// materialized from the same manifest and the same source instance.
     fn restore_unit_generation(
@@ -4312,9 +4330,7 @@ impl EngramState {
             ))?;
         let staging_dir = kf.data_dir().join("staging").join(hex16(&generation.pub_id));
         let cloud = cloud_target(params);
-        let (key_epoch, bmk) = ks
-            .write_key()
-            .ok_or(("keystore_corrupt".into(), "no BMK".into()))?;
+        let (key_epoch, bmk) = Self::restore_generation_key(&ks, &generation)?;
         let manifest_wire = match std::fs::read(staging_dir.join(hex16(&generation.manifest_object_id))) {
             Ok(wire) => wire,
             Err(_) => cloud
@@ -4549,11 +4565,6 @@ impl EngramState {
             ));
         }
 
-        // Matched (epoch, BMK) pair for opening (audit #10).
-        let (key_epoch, bmk0) = ks
-            .write_key()
-            .ok_or(("keystore_corrupt".to_string(), "no BMK".to_string()))?;
-
         // A cloud restore pins the manifest before its first GET. Once
         // decrypted locally, the pin is extended to the exact payload
         // closure before any chunk or slab can be fetched.
@@ -4589,6 +4600,34 @@ impl EngramState {
                     "manifest neither staged locally nor retrievable from the cloud".to_string(),
                 ))?,
         };
+        let manifest_header = engram_core::envelope::parse_header(&manifest_wire).map_err(|_| {
+            (
+                "object_corrupt".to_string(),
+                "manifest envelope header is invalid".to_string(),
+            )
+        })?;
+        if manifest_header.object_type != engram_core::envelope::ObjectType::Manifest
+            || manifest_header.encoding != engram_core::envelope::Encoding::Zstd
+        {
+            return Err((
+                "object_corrupt".to_string(),
+                "manifest envelope has the wrong object type or encoding".to_string(),
+            ));
+        }
+        let key_epoch = local
+            .as_ref()
+            .map(|generation| generation.key_epoch)
+            .unwrap_or(manifest_header.key_epoch);
+        if manifest_header.key_epoch != key_epoch {
+            return Err((
+                "object_corrupt".to_string(),
+                "manifest epoch does not match its generation record".to_string(),
+            ));
+        }
+        let bmk0 = ks.bmk_for_epoch(key_epoch).ok_or((
+            "keystore_corrupt".to_string(),
+            "generation BMK is unavailable".to_string(),
+        ))?;
         let manifest_ctx = engram_core::envelope::ObjectContext {
             account_id: ks.account_id,
             keyset_id: ks.keyset_id,
@@ -6673,6 +6712,51 @@ mod tests {
                 durability: "best-effort: non-head generations may be partially garbage-collected",
             })
         );
+    }
+
+    #[test]
+    fn historical_restore_uses_generation_epoch_after_key_rotation() {
+        let old_bmk = [0x10; 32];
+        let new_bmk = [0x20; 32];
+        let ks = keystore::Keystore {
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            device_pseudonym: [3; 16],
+            device_seed: [4; 32],
+            bmks: vec![(0, old_bmk), (1, new_bmk)],
+            wrapper_locator: [5; 32],
+            control_head: [6; 32],
+            control_seq: 1,
+            genesis_wire: Vec::new(),
+            wrapper_wire: Vec::new(),
+            roster_devices: Vec::new(),
+            cloud_purged: false,
+        };
+        let generation = engram_store::GenerationRow {
+            device_seq: 7,
+            pub_id: [7; 16],
+            commit_hash: [8; 32],
+            manifest_object_id: [9; 16],
+            key_epoch: 0,
+        };
+        let context = engram_core::envelope::ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id: generation.manifest_object_id,
+            object_type: engram_core::envelope::ObjectType::Manifest,
+            key_epoch: generation.key_epoch,
+            encoding: engram_core::envelope::Encoding::Zstd,
+        };
+        let wire = engram_core::envelope::seal(&old_bmk, &context, &[0xA; 24], b"epoch-zero")
+            .unwrap();
+        let (epoch, bmk) = EngramState::restore_generation_key(&ks, &generation).unwrap();
+        assert_eq!(epoch, 0);
+        assert_eq!(
+            engram_core::envelope::open(&bmk, &context, &wire).unwrap(),
+            b"epoch-zero"
+        );
+        let current_bmk = ks.write_key().unwrap().1;
+        assert!(engram_core::envelope::open(&current_bmk, &context, &wire).is_err());
     }
 
     fn restore_test_entry(entry_id: &str, object_id: [u8; 16]) -> engram_core::commit::Entry {
