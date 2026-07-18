@@ -6767,6 +6767,173 @@ mod tests {
 
     /// The manifest declares the complete management surface with the
     /// right kinds — the shape subc's catalog surfaces to consumers.
+    fn ceremony_test_state() -> (std::path::PathBuf, EngramState) {
+        use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
+        let path = std::env::temp_dir().join(format!(
+            "engram-ceremony-test-{}-{}",
+            std::process::id(),
+            now_micros()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        let store = engram_store::EngramStore::open(&StorageDescriptor {
+            module_id: "engram-ceremony-test".into(),
+            storage_namespace: "engram".into(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: path.join("store.db").to_string_lossy().into_owned(),
+            },
+        })
+        .unwrap();
+        let keystore = keystore::KeystoreFile::new(&path);
+        (
+            path,
+            EngramState {
+                store: Some(store),
+                keystore: Some(keystore),
+                run_slot: Default::default(),
+            },
+        )
+    }
+
+    #[test]
+    fn enrollment_ops_require_verify_code_and_explicit_confirmation() {
+        let (path, state) = ceremony_test_state();
+        let requested = state
+            .enroll_request(&json!({ "accountId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }))
+            .unwrap();
+        let request_blob = requested["requestBlob"].as_str().unwrap().to_string();
+        let verify_code = requested["verifyCode"].as_str().unwrap().to_string();
+        let no_confirm = state.enroll_approve(&json!({
+            "requestBlob": request_blob,
+            "verifyCode": verify_code,
+        }));
+        assert_eq!(no_confirm.unwrap_err().0, "confirmation_required");
+
+        let enrolled = state.enroll().unwrap();
+        let account_id = hex_to_16(enrolled["account"].as_str().unwrap()).unwrap();
+        let ephemeral_secret = x25519_dalek::StaticSecret::from([0x41; 32]);
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[0x42; 32]);
+        let request = engram_core::enrollment::EnrollmentRequest {
+            account_id,
+            initiator_ephemeral_public: x25519_dalek::PublicKey::from(&ephemeral_secret).to_bytes(),
+            initiator_signing_public: signing_key.verifying_key().to_bytes(),
+        };
+        let request_wire = request.encode();
+        let request_blob = engram_core::jwt::b64url_encode(&request_wire);
+        let wrong_code = state.enroll_approve(&json!({
+            "requestBlob": request_blob,
+            "verifyCode": "00000000",
+            "confirm": true,
+        }));
+        assert_eq!(wrong_code.unwrap_err().0, "verify_code_mismatch");
+
+        // Marking the digest as consumed acts as a durable, one-use fence
+        // similar to the Compare-And-Swap (CAS) path; this ensures any
+        // duplicate or subsequent operation is rejected before network transmission.
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .consume_enrollment_digest(engram_core::enrollment::EnrollmentRequest::digest(
+                &request_wire,
+            ))
+            .unwrap();
+        let second = state.enroll_approve(&json!({
+            "requestBlob": engram_core::jwt::b64url_encode(&request_wire),
+            "verifyCode": engram_core::enrollment::EnrollmentRequest::verify_code(&request_wire),
+            "confirm": true,
+        }));
+        assert_eq!(second.unwrap_err().0, "enrollment_used");
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn enrollment_freeze_refusal_keeps_gateway_message_verbatim() {
+        let detail = "account writes are frozen pending post-reseed head confirmation";
+        let (code, message) = cloud_route_error(cloud::CloudError::Rejected(412, detail.into()));
+        assert_eq!(code, "gateway_refused");
+        assert!(message.ends_with(detail));
+    }
+
+    #[test]
+    fn purge_wrong_phrase_names_the_required_confirmation() {
+        let error = EngramState::default()
+            .purge(&json!({ "confirmPhrase": "no" }))
+            .unwrap_err();
+        assert_eq!(error.0, "confirmation_required");
+        assert!(error.1.contains("delete my cloud backups permanently"));
+    }
+
+    #[test]
+    fn recovery_confirm_is_resumable_until_typed_reentry_matches() {
+        let (path, state) = ceremony_test_state();
+        let code = engram_core::wrapper::generate_code(&[0xA5; 16]);
+        let normalized = engram_core::wrapper::normalize_code(&code).unwrap();
+        let store = state.store.as_ref().unwrap();
+        store
+            .put_pending_recovery_confirm(&engram_store::PendingRecoveryConfirm {
+                account_id: [0xAA; 16],
+                code_hash: *blake3::hash(normalized.as_bytes()).as_bytes(),
+                key_epoch: 4,
+            })
+            .unwrap();
+        let wrong = state.recovery_confirm(&json!({ "code": "00000000" }));
+        assert_eq!(wrong.unwrap_err().0, "recovery_code_invalid");
+        assert!(store.pending_recovery_confirm().unwrap().is_some());
+        let right = state.recovery_confirm(&json!({ "code": code }));
+        assert_eq!(right.unwrap()["complete"], json!(true));
+        assert!(store.pending_recovery_confirm().unwrap().is_none());
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn declined_rotation_status_uses_persistent_exact_blocker_and_clears_after_rotate() {
+        let device = ed25519_dalek::SigningKey::from_bytes(&[0x11; 32]);
+        let genesis = engram_core::control::sign_record(
+            [0; 32],
+            0,
+            &device,
+            engram_core::control::RecordBody::Genesis {
+                account_id: [0xAA; 16],
+                keyset_id: [0xBB; 16],
+                device_pseudonym: [0x01; 16],
+                recovery_authority_pubkey: device.verifying_key().to_bytes(),
+                bmk_commitment: [0xCC; 32],
+                wrapper_locator: [0xDD; 32],
+                ts: 1,
+            },
+        );
+        let revoke = engram_core::control::sign_record(
+            engram_core::control::record_hash(&genesis),
+            1,
+            &device,
+            engram_core::control::RecordBody::RosterRevoke {
+                revoked_pubkey: [0x22; 32],
+                reason_class: 1,
+                ts: 2,
+            },
+        );
+        let blocker = degraded_rotation_blocker(&[genesis.clone(), revoke.clone()]).unwrap();
+        assert_eq!(
+            blocker["message"],
+            json!("revoked device may retain pre-rotation keys; rotate to restore full protection")
+        );
+        let rotate = engram_core::control::sign_record(
+            engram_core::control::record_hash(&revoke),
+            2,
+            &device,
+            engram_core::control::RecordBody::KeyRotate {
+                new_key_epoch: 1,
+                new_wrapper_locator: [0xEE; 32],
+                new_wrapper_ct_hash: [0xEF; 32],
+                new_recovery_authority_pubkey: device.verifying_key().to_bytes(),
+                bmk_commitment: [0xF0; 32],
+                ts: 3,
+            },
+        );
+        assert!(degraded_rotation_blocker(&[genesis, revoke, rotate]).is_none());
+    }
+
     #[test]
     fn manifest_shape() {
         let m = manifest("engram");
