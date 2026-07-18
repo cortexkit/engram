@@ -1013,6 +1013,19 @@ impl EngramState {
                     "served control chain names another account".into(),
                 ));
             }
+            // A key already in the roster with NO persisted intent is not a
+            // resumable ceremony (amendment E: never infer intent from roster
+            // membership). Refuse before any append — re-appending would be a
+            // duplicate ROSTER_ADD, and without the persisted intent this
+            // ceremony cannot prove it authored the existing record, so it
+            // must not re-deliver a transfer either.
+            if roster.devices.contains_key(&request.initiator_signing_public) {
+                return Err((
+                    "already_enrolled".into(),
+                    "this device key is already on the roster and no matching enrollment intent \
+                     exists to resume; start a fresh enrollment".into(),
+                ));
+            }
             let device_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
             let pseudonym = fresh_pseudonym(&roster.devices);
             let add = engram_core::control::sign_record(
