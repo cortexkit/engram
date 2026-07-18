@@ -1455,8 +1455,12 @@ impl CloudTarget {
         // many minutes on a large first capture, so the context is re-minted
         // here: same control head and generation (the actual fences), fresh
         // signing time.
+        let cas_now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
         let ctx = OpContext {
-            expiry_do_ms: now_ms().saturating_add(120_000),
+            expiry_do_ms: cas_now_ms.saturating_add(120_000),
             ..ctx
         };
         let expected = p.expected_head.as_ref().map(WireRefOwned::as_wire);
