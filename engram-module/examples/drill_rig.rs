@@ -923,6 +923,33 @@ fn symlink_dir(target: &Path, link: &Path) -> RigResult<()> {
     })
 }
 
+#[cfg(unix)]
+fn normalize_dir_modes(root: &Path) -> RigResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))
+            .map_err(|error| format!("normalize {}: {error}", dir.display()))?;
+        for entry in fs::read_dir(&dir).map_err(|error| format!("walk {}: {error}", dir.display()))?
+        {
+            let entry = entry.map_err(|error| format!("walk {}: {error}", dir.display()))?;
+            if entry
+                .file_type()
+                .map_err(|error| format!("walk {}: {error}", dir.display()))?
+                .is_dir()
+            {
+                stack.push(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn normalize_dir_modes(_root: &Path) -> RigResult<()> {
+    Ok(())
+}
+
 fn assert_real_path(path: &Path, label: &str) -> RigResult<()> {
     let mut current = PathBuf::new();
     for component in path.components() {
@@ -1770,6 +1797,10 @@ async fn run() -> RigResult<()> {
         return Err("restore reported success but target root does not exist".into());
     }
     assert_real_path(&restore_root, "restore target")?;
+    // Owners hand-inspect restored artifacts with plain sqlite3; restrictive
+    // intermediate directory modes make read-only URI opens fail with
+    // "unable to open database file (14)", which reads like corruption.
+    normalize_dir_modes(&restore_root)?;
     report.restore = Some(restore.clone());
     report.steps.push(StepReport { number: 6, name: "RESTORE".into(), status: "passed".into(), started_at_ms: restore_started_at, duration_ms: restore_started.elapsed().as_millis() as u64, summary: json!({ "cloudHead": true, "digestVerification": "passed by restore engine", "restored": restore["restored"], "bytesFetched": restore["report"]["bytesFetched"] }) });
     print_step(6, "RESTORE", &report.steps.last().unwrap().summary);
