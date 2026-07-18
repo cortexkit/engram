@@ -179,6 +179,22 @@ Migration {
         ) STRICT;
         "#,
     },
+    Migration {
+        version: 7,
+        statements: r#"
+        CREATE TABLE session_wal_records (
+            session_ref BLOB NOT NULL,
+            seq INTEGER NOT NULL,
+            bytes BLOB NOT NULL,
+            PRIMARY KEY (session_ref, seq)
+        ) STRICT;
+
+        CREATE TABLE writer_upload_watermarks (
+            session_ref BLOB PRIMARY KEY,
+            uploaded_through INTEGER NOT NULL
+        ) STRICT;
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1130,6 +1146,126 @@ impl EngramStore {
                 Ok(conn
                     .query_row(
                         "SELECT claim_seq FROM writer_claim_watermarks WHERE session_ref=?1",
+                        params![session_ref],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .ok()
+                    .map(|value| value as u64))
+            })
+            .map_err(Into::into)
+    }
+
+    /// Append one already-fsynced WAL record for a session. The SQLite
+    /// writer lease serializes sequence allocation, so each accepted record
+    /// receives the next contiguous sequence number.
+    pub fn append_session_wal(
+        &self,
+        session_ref: [u8; 16],
+        bytes: &[u8],
+    ) -> Result<u64, EngramStoreError> {
+        self.inner
+            .with_conn_fenced(|conn| {
+                let previous = conn.query_row(
+                    "SELECT COALESCE(MAX(seq),0) FROM session_wal_records WHERE session_ref=?1",
+                    params![session_ref],
+                    |row| row.get::<_, i64>(0),
+                )? as u64;
+                let seq = previous
+                    .checked_add(1)
+                    .ok_or_else(|| rusqlite::Error::ToSqlConversionFailure(Box::new(
+                        std::io::Error::other("session WAL sequence exhausted"),
+                    )))?;
+                conn.execute(
+                    "INSERT INTO session_wal_records(session_ref,seq,bytes) VALUES(?1,?2,?3)",
+                    params![session_ref, seq as i64, bytes],
+                )?;
+                Ok(seq)
+            })
+            .map_err(Into::into)
+    }
+
+    pub fn session_wal_watermark(
+        &self,
+        session_ref: [u8; 16],
+    ) -> Result<u64, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COALESCE(MAX(seq),0) FROM session_wal_records WHERE session_ref=?1",
+                    params![session_ref],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map(|value| value as u64)
+            })
+            .map_err(Into::into)
+    }
+
+    pub fn read_session_wal(
+        &self,
+        session_ref: [u8; 16],
+        from_seq: u64,
+        through_seq: u64,
+    ) -> Result<Vec<u8>, EngramStoreError> {
+        if from_seq == 0 || from_seq > through_seq {
+            return Err(EngramStoreError::InvalidData(
+                "invalid session WAL range".into(),
+            ));
+        }
+        self.inner.with_conn(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT seq,bytes FROM session_wal_records
+                 WHERE session_ref=?1 AND seq>=?2 AND seq<=?3 ORDER BY seq",
+            )?;
+            let rows = statement
+                .query_map(params![session_ref, from_seq as i64, through_seq as i64], |row| {
+                    Ok((row.get::<_, i64>(0)? as u64, row.get::<_, Vec<u8>>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut expected = from_seq;
+            let mut bytes = Vec::new();
+            for (seq, record) in rows {
+                if seq != expected {
+                    return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                        std::io::Error::other("session WAL range has a gap"),
+                    )));
+                }
+                expected = expected.saturating_add(1);
+                bytes.extend_from_slice(&record);
+            }
+            if expected != through_seq.saturating_add(1) {
+                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                    std::io::Error::other("session WAL range is incomplete"),
+                )));
+            }
+            Ok(bytes)
+        }).map_err(Into::into)
+    }
+
+    pub fn put_writer_uploaded_through(
+        &self,
+        session_ref: [u8; 16],
+        uploaded_through: u64,
+    ) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO writer_upload_watermarks(session_ref,uploaded_through) VALUES(?1,?2)
+                 ON CONFLICT(session_ref) DO UPDATE SET uploaded_through=MAX(uploaded_through,excluded.uploaded_through)",
+                params![session_ref, uploaded_through as i64],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn writer_uploaded_through(
+        &self,
+        session_ref: [u8; 16],
+    ) -> Result<Option<u64>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT uploaded_through FROM writer_upload_watermarks WHERE session_ref=?1",
                         params![session_ref],
                         |row| row.get::<_, i64>(0),
                     )

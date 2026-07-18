@@ -720,6 +720,21 @@ impl EngramState {
                 row
             }
         };
+        // Broca supplies the just-fsynced turn increment as hexadecimal
+        // bytes; SQLite commits it before the writer may read its watermark.
+        let admitted_wal_seq = params
+            .get("walBytes")
+            .and_then(serde_json::Value::as_str)
+            .map(|encoded| {
+                let bytes = hex_decode(encoded).ok_or((
+                    "invalid_request".to_string(),
+                    "walBytes must be hexadecimal".to_string(),
+                ))?;
+                store
+                    .append_session_wal(session_ref, &bytes)
+                    .map_err(store_error)
+            })
+            .transpose()?;
         let token_seq = store
             .session_root(session_ref)
             .map_err(store_error)?
@@ -793,12 +808,221 @@ impl EngramState {
                 cloud_durable,
             )
             .map_err(store_error)?;
+        let writer_upload = match (self.enrollment(), cloud_target(params)) {
+            (Some(ks), Some(target)) => match self.drive_session_writer(&target, &ks, session_ref) {
+                Ok(uploaded) => json!({"uploaded": uploaded}),
+                Err((code, detail)) => json!({"error": code, "detail": detail}),
+            },
+            _ => json!({"uploaded": 0, "deferred": "cloud_unconfigured"}),
+        };
+        let durable_watermark = store.durable_watermark(session_ref).map_err(store_error)?;
+        let token_seq = store
+            .session_root(session_ref)
+            .map_err(store_error)?
+            .map(|root| root.token_seq)
+            .unwrap_or(token_seq);
         Ok(json!({
             "sessionRef": hex16(&session_ref),
             "classification": { "term": term, "baseTokenHash": hex32(&base_token_hash), "cloudDurable": cloud_durable },
-            "durableWatermark": watermark,
+            "durableWatermark": durable_watermark,
             "tokenSeq": token_seq,
+            "admittedWalSeq": admitted_wal_seq,
+            "writerUpload": writer_upload,
         }))
+    }
+
+    fn drive_session_writer(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        session_ref: [u8; 16],
+    ) -> Result<usize, (String, String)> {
+        let store = self.store.as_ref().ok_or((
+            "no_storage".into(),
+            "session writer requires the module store".into(),
+        ))?;
+        let row = store
+            .get_lease_state(session_ref)
+            .map_err(store_error)?
+            .ok_or(("not_found".into(), "session has not been registered".into()))?;
+        if row.state != engram_store::LeaseState::Active
+            || row.pub_ok != engram_store::LeasePubOk::Ok
+        {
+            return Ok(0);
+        }
+        let account_generation = target
+            .current_generation(&ks.account_id)
+            .map_err(|error| ("writer_cloud_failed".into(), format!("{error:?}")))?;
+        let (key_epoch, bmk) = ks
+            .write_key()
+            .ok_or(("keystore_corrupt".into(), "no BMK".into()))?;
+        let wal = session::writer::StoreWalSource::new(store, session_ref);
+        let uploader = session::lease_driver::CloudTailUploader {
+            target: target.clone(),
+            account_id: ks.account_id,
+            account_generation,
+            keyset_id: ks.keyset_id,
+            key_epoch,
+            bmk,
+        };
+        let last_claim_seq = session::writer::WriterLoop::<
+            session::writer::StoreWalSource<'_>,
+            session::lease_driver::CloudTailUploader,
+        >::load_claim_seq(store, session_ref)
+        .map_err(store_error)?;
+        let uploaded_through = session::writer::WriterLoop::<
+            session::writer::StoreWalSource<'_>,
+            session::lease_driver::CloudTailUploader,
+        >::load_uploaded_through(store, session_ref)
+        .map_err(store_error)?;
+        let now = std::time::Instant::now();
+        let mut writer = session::writer::WriterLoop::new_with_state(
+            session_ref,
+            wal,
+            uploader,
+            now,
+            last_claim_seq,
+            uploaded_through,
+        );
+        writer
+            .barrier()
+            .map_err(|error| ("writer_barrier_failed".into(), error.to_string()))?;
+        writer.persist_watermark(store).map_err(store_error)?;
+        let uploaded = writer
+            .upload_after_barrier(now)
+            .map_err(|error| ("writer_upload_failed".into(), error.to_string()))?;
+        let completed = writer.take_completed_uploads();
+        if completed.is_empty() {
+            return Ok(uploaded);
+        }
+
+        let status = target
+            .session_status(ks.account_id, session_ref)
+            .map_err(|error| ("writer_cloud_failed".into(), format!("{error:?}")))?;
+        let term = status["term"]
+            .as_u64()
+            .ok_or(("writer_cloud_failed".into(), "session status has no term".into()))?;
+        let current = read_current_session_token(target, ks, session_ref)
+            .map_err(|error| ("writer_token_failed".into(), error))?;
+        let expected_blob_b3 = current
+            .as_ref()
+            .map_or([0; 32], |(blob, _)| blob.wire_b3());
+        let predecessor_header_hash = match current.as_ref() {
+            Some(_) => status["currentHeaderHash"]
+                .as_str()
+                .and_then(hex_to_32)
+                .ok_or((
+                    "writer_cloud_failed".into(),
+                    "session status has no current header hash".into(),
+                ))?,
+            None => [0; 32],
+        };
+        let holder_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+        let mut body = match current {
+            Some((_, signed)) => {
+                let mut body = signed.body;
+                let predecessor = body
+                    .plaintext_hash()
+                    .map_err(|error| ("writer_token_failed".into(), format!("{error:?}")))?;
+                body.predecessor_token_hash = predecessor;
+                body.token_seq = body.token_seq.saturating_add(1);
+                body
+            }
+            None => engram_core::cloud::token::TokenBody {
+                fmt: engram_core::cloud::token::TOKEN_FMT,
+                account_id: ks.account_id,
+                session_ref,
+                term,
+                account_generation,
+                holder: ks.device_pseudonym,
+                token_seq: 1,
+                predecessor_token_hash: [0; 32],
+                control_head: ks.control_head,
+                lineage_id: session_ref,
+                last_seq: 0,
+                fence_epoch: term,
+                folded_commit: None,
+                tails: Vec::new(),
+                hints: engram_core::cloud::token::TokenHints {
+                    segment_id: session_ref,
+                    end_offset: 0,
+                    end_hash: [0; 32],
+                },
+            },
+        };
+        body.term = term;
+        body.account_generation = account_generation;
+        body.holder = ks.device_pseudonym;
+        body.control_head = ks.control_head;
+        body.last_seq = writer.durable_watermark();
+        for upload in &completed {
+            body.tails.push(engram_core::cloud::token::ObjRef {
+                object_id: upload.object_id,
+                digest: *blake3::hash(&upload.bytes).as_bytes(),
+                encoding_id: engram_core::envelope::Encoding::Raw as u8,
+                key_epoch,
+                raw_len: upload.bytes.len() as u64,
+            });
+        }
+        if let Some(last) = completed.last() {
+            body.hints.segment_id = last.object_id;
+            body.hints.end_offset = last.last_seq;
+            body.hints.end_hash = *blake3::hash(&last.bytes).as_bytes();
+        }
+        let root_hash = body
+            .plaintext_hash()
+            .map_err(|error| ("writer_token_failed".into(), format!("{error:?}")))?;
+        let token_seq = body.token_seq;
+        let build_context = session::writer::TokenBuildContext {
+            account_id: ks.account_id,
+            session_ref,
+            keyset_id: ks.keyset_id,
+            key_epoch,
+            bmk,
+            holder: ks.device_pseudonym,
+            predecessor_header_hash,
+        };
+        let token = session::writer::build_checkpoint_token(
+            &build_context,
+            body,
+            &holder_key,
+            None,
+        )
+        .map_err(|error| ("writer_token_failed".into(), format!("{error:?}")))?;
+        let protected_union =
+            engram_core::cloud::session_gateway::TokenCasRequest::protected_union_for(
+                &token.body,
+                None,
+            )
+            .map_err(|error| ("writer_token_failed".into(), format!("{error:?}")))?;
+        let request = session::writer::token_cas_request(
+            term,
+            expected_blob_b3,
+            token,
+            None,
+            protected_union,
+        );
+        let mut publisher = session::lease_driver::CloudTokenCasPublisher {
+            target: target.clone(),
+            account_id: ks.account_id,
+            session_ref,
+            device_seed: ks.device_seed,
+            control_head: ks.control_head,
+            account_generation,
+        };
+        writer
+            .cas_token(&mut publisher, request, row.ack_through_seq, now)
+            .map_err(|error| ("writer_token_failed".into(), error.to_string()))?;
+        store
+            .put_session_root(&engram_store::SessionRootRow {
+                session_ref,
+                last_verified_token_hash: root_hash,
+                token_seq,
+            })
+            .map_err(store_error)?;
+        writer.persist_claim_seq(store).map_err(store_error)?;
+        writer.persist_uploaded_through(store).map_err(store_error)?;
+        Ok(uploaded)
     }
 
     fn session_stop_eval(
@@ -1466,7 +1690,9 @@ impl EngramState {
             if let Ok(mut driver) =
                 session::lease_driver::LeaseDriver::load(store, row.session_ref, transport)
             {
-                let _ = driver.renew(std::time::Instant::now());
+                if driver.renew(std::time::Instant::now()).is_ok() {
+                    let _ = self.drive_session_writer(&target, &ks, row.session_ref);
+                }
             }
         }
     }
@@ -2116,42 +2342,58 @@ where
           Ok(read_session_token_fields(target, ks, session_ref)?.0)
       }
 
-      fn read_session_token_fields(
-          target: &cloud::CloudTarget,
-          ks: &keystore::Keystore,
-          session_ref: [u8; 16],
-      ) -> Result<(u64, u64), String> {
-          let value = target
-              .session_token(ks.account_id, session_ref)
-              .map_err(|error| format!("session token read failed: {error:?}"))?;
-          let encoded = value["current"]
-              .as_str()
-              .ok_or_else(|| "session has no current token".to_string())?;
-          let bytes = cloud::hex_decode_public(encoded)
-              .ok_or_else(|| "current token blob is not valid hex".to_string())?;
-          let blob = engram_core::cloud::token::TokenBlob::decode(&bytes)
-              .map_err(|error| format!("current token is malformed: {error:?}"))?;
-          let header = engram_core::envelope::parse_header(&blob.wire)
-              .map_err(|_| "current token envelope header is malformed".to_string())?;
-          let bmk = ks
-              .bmk_for_epoch(header.key_epoch)
-              .ok_or_else(|| "current token key epoch is unavailable".to_string())?;
-          let context = engram_core::envelope::ObjectContext {
-              account_id: ks.account_id,
-              keyset_id: ks.keyset_id,
-              object_id: blob.object_id,
-              object_type: header.object_type,
-              key_epoch: header.key_epoch,
-              encoding: header.encoding,
-          };
-          let token = blob
-              .open(&bmk, &context)
-              .map_err(|error| format!("current token authenticated open failed: {error:?}"))?;
-          if token.body.session_ref != session_ref {
-              return Err("current token names a different session".into());
-          }
-          Ok((token.body.fence_epoch, token.body.last_seq))
-      }
+fn read_current_session_token(
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    session_ref: [u8; 16],
+) -> Result<
+    Option<(
+        engram_core::cloud::token::TokenBlob,
+        engram_core::cloud::token::SignedToken,
+    )>,
+    String,
+> {
+    let value = target
+        .session_token(ks.account_id, session_ref)
+        .map_err(|error| format!("session token read failed: {error:?}"))?;
+    let Some(encoded) = value["current"].as_str() else {
+        return Ok(None);
+    };
+    let bytes = cloud::hex_decode_public(encoded)
+        .ok_or_else(|| "current token blob is not valid hex".to_string())?;
+    let blob = engram_core::cloud::token::TokenBlob::decode(&bytes)
+        .map_err(|error| format!("current token is malformed: {error:?}"))?;
+    let header = engram_core::envelope::parse_header(&blob.wire)
+        .map_err(|_| "current token envelope header is malformed".to_string())?;
+    let bmk = ks
+        .bmk_for_epoch(header.key_epoch)
+        .ok_or_else(|| "current token key epoch is unavailable".to_string())?;
+    let context = engram_core::envelope::ObjectContext {
+        account_id: ks.account_id,
+        keyset_id: ks.keyset_id,
+        object_id: blob.object_id,
+        object_type: header.object_type,
+        key_epoch: header.key_epoch,
+        encoding: header.encoding,
+    };
+    let token = blob
+        .open(&bmk, &context)
+        .map_err(|error| format!("current token authenticated open failed: {error:?}"))?;
+    if token.body.session_ref != session_ref {
+        return Err("current token names a different session".into());
+    }
+    Ok(Some((blob, token)))
+}
+
+fn read_session_token_fields(
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    session_ref: [u8; 16],
+) -> Result<(u64, u64), String> {
+    let (_, token) = read_current_session_token(target, ks, session_ref)?
+        .ok_or_else(|| "session has no current token".to_string())?;
+    Ok((token.body.fence_epoch, token.body.last_seq))
+}
 
 fn live_set_digest(live: &std::collections::BTreeSet<[u8; 16]>) -> [u8; 32] {
     let mut material = Vec::with_capacity(16 * live.len() + 24);

@@ -46,6 +46,39 @@ pub trait WalSource {
     fn read_sealed(&self, from_seq: u64, through_seq: u64) -> Result<SealedIncrement, Self::Error>;
 }
 
+pub struct StoreWalSource<'a> {
+    store: &'a engram_store::EngramStore,
+    session_ref: [u8; 16],
+}
+
+impl<'a> StoreWalSource<'a> {
+    pub fn new(store: &'a engram_store::EngramStore, session_ref: [u8; 16]) -> Self {
+        Self { store, session_ref }
+    }
+}
+
+impl WalSource for StoreWalSource<'_> {
+    type Error = engram_store::EngramStoreError;
+
+    fn fsync_watermark(&mut self) -> Result<u64, Self::Error> {
+        self.store.session_wal_watermark(self.session_ref)
+    }
+
+    fn read_sealed(
+        &self,
+        from_seq: u64,
+        through_seq: u64,
+    ) -> Result<SealedIncrement, Self::Error> {
+        Ok(SealedIncrement {
+            first_seq: from_seq,
+            last_seq: through_seq,
+            bytes: self
+                .store
+                .read_session_wal(self.session_ref, from_seq, through_seq)?,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UploadError {
     BatchFloor { retry_after_do_ms: u64 },
@@ -89,6 +122,7 @@ pub struct WriterLoop<W, U> {
     next_upload_seq: u64,
     durable_watermark: u64,
     pending: VecDeque<SealedIncrement>,
+    completed_uploads: Vec<TailUpload>,
     next_claim_seq: u64,
     barrier_count_since_fold: u64,
     tail_bytes_since_fold: u64,
@@ -111,13 +145,25 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
         now: Instant,
         last_claim_seq: u64,
     ) -> Self {
+        Self::new_with_state(session_ref, wal, uploader, now, last_claim_seq, 0)
+    }
+
+    pub fn new_with_state(
+        session_ref: [u8; 16],
+        wal: W,
+        uploader: U,
+        now: Instant,
+        last_claim_seq: u64,
+        uploaded_through: u64,
+    ) -> Self {
         Self {
             wal,
             uploader,
             session_ref,
-            next_upload_seq: 1,
-            durable_watermark: 0,
+            next_upload_seq: uploaded_through.saturating_add(1),
+            durable_watermark: uploaded_through,
             pending: VecDeque::new(),
+            completed_uploads: Vec::new(),
             next_claim_seq: last_claim_seq.saturating_add(1),
             barrier_count_since_fold: 0,
             tail_bytes_since_fold: 0,
@@ -147,6 +193,28 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
         store: &engram_store::EngramStore,
     ) -> Result<(), engram_store::EngramStoreError> {
         store.put_writer_claim_seq(self.session_ref, self.last_claim_seq())
+    }
+
+    pub fn load_uploaded_through(
+        store: &engram_store::EngramStore,
+        session_ref: [u8; 16],
+    ) -> Result<u64, engram_store::EngramStoreError> {
+        Ok(store.writer_uploaded_through(session_ref)?.unwrap_or(0))
+    }
+
+    pub fn uploaded_through(&self) -> u64 {
+        self.next_upload_seq.saturating_sub(1)
+    }
+
+    pub fn persist_uploaded_through(
+        &self,
+        store: &engram_store::EngramStore,
+    ) -> Result<(), engram_store::EngramStoreError> {
+        store.put_writer_uploaded_through(self.session_ref, self.uploaded_through())
+    }
+
+    pub fn take_completed_uploads(&mut self) -> Vec<TailUpload> {
+        std::mem::take(&mut self.completed_uploads)
     }
 
     pub fn durable_watermark(&self) -> u64 {
@@ -214,7 +282,7 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
                 last_seq: increment.last_seq,
                 bytes: increment.bytes.clone(),
             };
-            match self.uploader.put_tail(upload) {
+            match self.uploader.put_tail(upload.clone()) {
                 Ok(()) => {
                     match self.uploader.finalize_tail(self.session_ref, claim_seq) {
                         Ok(()) => {}
@@ -230,6 +298,7 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
                         Err(error) => return Err(WriterError::Upload(error)),
                     }
                     self.pending.pop_front();
+                    self.completed_uploads.push(upload);
                     self.next_claim_seq = self.next_claim_seq.saturating_add(1);
                     self.tail_bytes_since_fold = self
                         .tail_bytes_since_fold
@@ -415,6 +484,9 @@ impl AuthorizedOperation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
+    use std::sync::{Arc, Mutex};
+
     struct Wal {
         watermark: u64,
     }
@@ -449,6 +521,215 @@ mod tests {
             }
         }
     }
+    #[derive(Clone)]
+    struct RecordingUpload {
+        events: Arc<Mutex<Vec<String>>>,
+        uploads: Arc<Mutex<Vec<TailUpload>>>,
+    }
+    impl TailUploader for RecordingUpload {
+        fn put_tail(&mut self, upload: TailUpload) -> Result<(), UploadError> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("put:{}", upload.claim_seq));
+            self.uploads.lock().unwrap().push(upload);
+            Ok(())
+        }
+        fn finalize_tail(
+            &mut self,
+            _: [u8; 16],
+            claim_seq: u64,
+        ) -> Result<(), UploadError> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("finalize:{claim_seq}"));
+            Ok(())
+        }
+    }
+    struct RecordingPublisher {
+        events: Arc<Mutex<Vec<String>>>,
+    }
+    impl TokenCasPublisher for RecordingPublisher {
+        fn cas(&mut self, _: TokenCasRequest, _: u64) -> Result<(), UploadError> {
+            self.events.lock().unwrap().push("token-cas".into());
+            Ok(())
+        }
+    }
+    fn test_store() -> (std::path::PathBuf, engram_store::EngramStore) {
+        let unique = format!(
+            "writer-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(format!("engram-{unique}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = engram_store::EngramStore::open(&StorageDescriptor {
+            module_id: unique,
+            storage_namespace: "engram".into(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: dir.join("writer.db").to_string_lossy().into(),
+            },
+        })
+        .unwrap();
+        (dir, store)
+    }
+    fn test_token_request(seq: u64, upload: &TailUpload) -> TokenCasRequest {
+        use engram_core::cloud::token::{ObjRef, TokenHints, TOKEN_FMT};
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let body = TokenBody {
+            fmt: TOKEN_FMT,
+            account_id: [1; 16],
+            session_ref: upload.session_ref,
+            term: 1,
+            account_generation: 1,
+            holder: [2; 16],
+            token_seq: seq,
+            predecessor_token_hash: [0; 32],
+            control_head: [3; 32],
+            lineage_id: [4; 16],
+            last_seq: upload.last_seq,
+            fence_epoch: 1,
+            folded_commit: None,
+            tails: vec![ObjRef {
+                object_id: upload.object_id,
+                digest: *blake3::hash(&upload.bytes).as_bytes(),
+                encoding_id: Encoding::Raw as u8,
+                key_epoch: 1,
+                raw_len: upload.bytes.len() as u64,
+            }],
+            hints: TokenHints {
+                segment_id: upload.object_id,
+                end_offset: upload.last_seq,
+                end_hash: *blake3::hash(&upload.bytes).as_bytes(),
+            },
+        };
+        let token = build_checkpoint_token(
+            &TokenBuildContext {
+                account_id: [1; 16],
+                session_ref: upload.session_ref,
+                keyset_id: [5; 16],
+                key_epoch: 1,
+                bmk: [6; 32],
+                holder: [2; 16],
+                predecessor_header_hash: [0; 32],
+            },
+            body,
+            &key,
+            None,
+        )
+        .unwrap();
+        token_cas_request(1, [0; 32], token, None, vec![upload.object_id])
+    }
+
+    #[test]
+    fn store_backed_writer_pipeline_resumes_claim_seq_after_restart() {
+        let (_dir, store) = test_store();
+        let session_ref = [9; 16];
+        store.append_session_wal(session_ref, b"first").unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let uploads = Arc::new(Mutex::new(Vec::new()));
+        let now = Instant::now();
+
+        let last_claim = WriterLoop::<StoreWalSource<'_>, RecordingUpload>::load_claim_seq(
+            &store,
+            session_ref,
+        )
+        .unwrap();
+        let uploaded_through =
+            WriterLoop::<StoreWalSource<'_>, RecordingUpload>::load_uploaded_through(
+                &store,
+                session_ref,
+            )
+            .unwrap();
+        let mut writer = WriterLoop::new_with_state(
+            session_ref,
+            StoreWalSource::new(&store, session_ref),
+            RecordingUpload {
+                events: Arc::clone(&events),
+                uploads: Arc::clone(&uploads),
+            },
+            now,
+            last_claim,
+            uploaded_through,
+        );
+        writer.barrier().unwrap();
+        writer.persist_watermark(&store).unwrap();
+        assert_eq!(writer.upload_after_barrier(now).unwrap(), 1);
+        let first = writer.take_completed_uploads().pop().unwrap();
+        writer
+            .cas_token(
+                &mut RecordingPublisher {
+                    events: Arc::clone(&events),
+                },
+                test_token_request(1, &first),
+                0,
+                now,
+            )
+            .unwrap();
+        writer.persist_claim_seq(&store).unwrap();
+        writer.persist_uploaded_through(&store).unwrap();
+        drop(writer);
+
+        assert_eq!(store.writer_claim_seq(session_ref).unwrap(), Some(1));
+        assert_eq!(store.writer_uploaded_through(session_ref).unwrap(), Some(1));
+        store.append_session_wal(session_ref, b"second").unwrap();
+        let last_claim = WriterLoop::<StoreWalSource<'_>, RecordingUpload>::load_claim_seq(
+            &store,
+            session_ref,
+        )
+        .unwrap();
+        let uploaded_through =
+            WriterLoop::<StoreWalSource<'_>, RecordingUpload>::load_uploaded_through(
+                &store,
+                session_ref,
+            )
+            .unwrap();
+        let mut restarted = WriterLoop::new_with_state(
+            session_ref,
+            StoreWalSource::new(&store, session_ref),
+            RecordingUpload {
+                events: Arc::clone(&events),
+                uploads,
+            },
+            now,
+            last_claim,
+            uploaded_through,
+        );
+        assert_eq!(restarted.next_claim_seq(), 2);
+        restarted.barrier().unwrap();
+        assert_eq!(restarted.upload_after_barrier(now).unwrap(), 1);
+        let second = restarted.take_completed_uploads().pop().unwrap();
+        restarted
+            .cas_token(
+                &mut RecordingPublisher {
+                    events: Arc::clone(&events),
+                },
+                test_token_request(2, &second),
+                1,
+                now,
+            )
+            .unwrap();
+
+        assert_eq!(first.bytes, b"first");
+        assert_eq!(second.bytes, b"second");
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "put:1",
+                "finalize:1",
+                "token-cas",
+                "put:2",
+                "finalize:2",
+                "token-cas",
+            ]
+        );
+    }
+
     #[test]
     fn uploader_is_after_watermark_and_floor_keeps_queue() {
         let now = Instant::now();

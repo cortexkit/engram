@@ -644,10 +644,37 @@ pub struct CloudTailUploader {
     pub target: CloudTarget,
     pub account_id: [u8; 16],
     pub account_generation: u32,
+    pub keyset_id: [u8; 16],
+    pub key_epoch: u32,
+    pub bmk: [u8; 32],
 }
 
 impl TailUploader for CloudTailUploader {
-    fn put_tail(&mut self, upload: TailUpload) -> Result<(), UploadError> {
+    fn put_tail(&mut self, mut upload: TailUpload) -> Result<(), UploadError> {
+        let context = engram_core::envelope::ObjectContext {
+            account_id: self.account_id,
+            keyset_id: self.keyset_id,
+            object_id: upload.object_id,
+            object_type: engram_core::envelope::ObjectType::Slab,
+            key_epoch: self.key_epoch,
+            encoding: engram_core::envelope::Encoding::Raw,
+        };
+        // A retry must reproduce the same immutable object bytes. Claim
+        // sequences never reuse an object id, so deriving the nonce from that
+        // identity is deterministic for retries and unique for new tails.
+        let mut nonce_material = Vec::with_capacity(41);
+        nonce_material.extend_from_slice(b"engram/tail-nonce");
+        nonce_material.extend_from_slice(&upload.object_id);
+        nonce_material.extend_from_slice(&upload.claim_seq.to_le_bytes());
+        let nonce_digest = blake3::hash(&nonce_material);
+        let nonce: [u8; 24] = nonce_digest.as_bytes()[..24].try_into().unwrap();
+        upload.bytes = engram_core::envelope::seal(
+            &self.bmk,
+            &context,
+            &nonce,
+            &upload.bytes,
+        )
+        .map_err(|error| UploadError::Rejected(format!("tail sealing failed: {error:?}")))?;
         self.target
             .put_session_tail(self.account_id, self.account_generation, &upload)
             .map_err(|error| upload_cloud_error(error, false))
