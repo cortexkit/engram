@@ -6785,11 +6785,13 @@ mod tests {
         })
         .unwrap();
         let keystore = keystore::KeystoreFile::new(&path);
+        let connection_file_path = path.join("subc-conn.json");
         (
             path,
             EngramState {
                 store: Some(store),
                 keystore: Some(keystore),
+                connection_file_path,
                 run_slot: Default::default(),
             },
         )

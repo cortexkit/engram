@@ -233,7 +233,7 @@ const MIGRATIONS: &[Migration] = &[
     "#,
     },
     Migration {
-        version: 8,
+        version: 10,
         statements: r#"
         CREATE TABLE restore_unit_runs (
             run_id BLOB PRIMARY KEY,
