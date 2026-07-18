@@ -615,7 +615,7 @@ impl SessionGateway {
         for (seq, entry) in &state.settlement_outbox {
             if *seq != entry.token_seq
                 || entry.session_ref != state.registers.session_ref
-                || entry.protected_union.len() > MAX_PROTECTED_UNION
+                || entry.protected_union.len() > 2 * MAX_PROTECTED_UNION
                 || entry
                     .protected_union
                     .windows(2)
@@ -1854,6 +1854,28 @@ mod tests {
         assert!(!gateway.prepared_drain().dirty.is_empty());
         gateway.drain_committed();
         assert!(gateway.prepared_drain().dirty.is_empty());
+    }
+
+    #[test]
+    fn merged_settlement_union_survives_sealed_snapshot_reload() {
+        let mut gateway = SessionGateway::fresh();
+        let current: Vec<[u8; 16]> = (1..=MAX_PROTECTED_UNION as u128)
+            .map(u128::to_be_bytes)
+            .collect();
+        let predecessor: Vec<[u8; 16]> = ((MAX_PROTECTED_UNION as u128 + 1)
+            ..=(2 * MAX_PROTECTED_UNION) as u128)
+            .map(u128::to_be_bytes)
+            .collect();
+
+        gateway
+            .append_settlement(1, 1, &current, &predecessor)
+            .unwrap();
+        let sealed = gateway.prepared_drain();
+        assert_eq!(
+            sealed.snapshot.settlement_outbox[&1].protected_union.len(),
+            2 * MAX_PROTECTED_UNION
+        );
+        SessionGateway::load(GatewayState::from_hydration(sealed.snapshot)).unwrap();
     }
 
     #[test]
