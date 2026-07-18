@@ -7202,6 +7202,441 @@ mod tests {
         )
     }
 
+    struct SimCloud {
+        base_url: String,
+        chain: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl SimCloud {
+        fn new(chain: Vec<Vec<u8>>) -> Self {
+            use std::net::TcpListener;
+            use std::sync::atomic::AtomicBool;
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let address = listener.local_addr().unwrap();
+            let chain = std::sync::Arc::new(std::sync::Mutex::new(chain));
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let thread_chain = std::sync::Arc::clone(&chain);
+            let thread_stop = std::sync::Arc::clone(&stop);
+            let thread = std::thread::spawn(move || {
+                while !thread_stop.load(std::sync::atomic::Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _)) => sim_cloud_serve(stream, &thread_chain),
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        // A transient accept error (e.g. ECONNABORTED on a
+                        // nonblocking listener) must not kill the server for
+                        // the rest of the ceremony's sequential requests.
+                        Err(_) => std::thread::sleep(std::time::Duration::from_millis(1)),
+                    }
+                }
+            });
+            Self {
+                base_url: format!("http://{address}"),
+                chain,
+                stop,
+                thread: Some(thread),
+            }
+        }
+
+        fn params(&self) -> serde_json::Value {
+            json!({"workerUrl": self.base_url, "accountJwt": "sim-test-jwt"})
+        }
+
+        fn chain(&self) -> Vec<Vec<u8>> {
+            self.chain.lock().unwrap().clone()
+        }
+
+        fn set_chain(&self, chain: Vec<Vec<u8>>) {
+            *self.chain.lock().unwrap() = chain;
+        }
+    }
+
+    impl Drop for SimCloud {
+        fn drop(&mut self) {
+            use std::net::TcpStream;
+            self.stop
+                .store(true, std::sync::atomic::Ordering::Release);
+            let _ = TcpStream::connect(self.base_url.trim_start_matches("http://"));
+            if let Some(thread) = self.thread.take() {
+                thread.join().unwrap();
+            }
+        }
+    }
+
+    fn sim_cloud_serve(
+        mut stream: std::net::TcpStream,
+        chain: &std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    ) {
+        use std::io::{Read, Write};
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+        let mut request = Vec::new();
+        let header_end = loop {
+            let mut chunk = [0u8; 4096];
+            let count = match stream.read(&mut chunk) {
+                Ok(0) => return,
+                Err(_) => return,
+                Ok(count) => count,
+            };
+            request.extend_from_slice(&chunk[..count]);
+            if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                let end = end + 4;
+                let header = String::from_utf8_lossy(&request[..end]);
+                let content_length = header
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Content-Length:")
+                        .or_else(|| line.strip_prefix("content-length:")))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if request.len() >= end + content_length {
+                    break end;
+                }
+            }
+        };
+        let header = String::from_utf8_lossy(&request[..header_end]);
+        let path = header
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or("");
+        let (status, body) = if path.contains("/state") {
+            (200, br#"{"generation":0}"#.to_vec())
+        } else if path.contains("/chain") {
+            let mut body = Vec::new();
+            for record in chain.lock().unwrap().iter() {
+                body.extend_from_slice(&(record.len() as u32).to_le_bytes());
+                body.extend_from_slice(record);
+            }
+            (200, body)
+        } else if path.contains("/op") {
+            let body = &request[header_end..];
+            let record = if body.len() >= 4 {
+                let signed_len = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
+                body.get(4 + signed_len..).map(|wire| wire.to_vec())
+            } else {
+                None
+            };
+            match record.filter(|wire| engram_core::control::record_from_bytes(wire).is_some()) {
+                Some(record) => {
+                    let mut current = chain.lock().unwrap();
+                    if !current.iter().any(|existing| existing == &record) {
+                        current.push(record);
+                    }
+                    (200, br#"{}"#.to_vec())
+                }
+                None => (400, br#"{}"#.to_vec()),
+            }
+        } else {
+            (404, br#"{}"#.to_vec())
+        };
+        let response = format!(
+            "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.write_all(&body);
+    }
+
+    struct CeremonyFixture {
+        approver_path: std::path::PathBuf,
+        approver: EngramState,
+        new_path: std::path::PathBuf,
+        new: EngramState,
+        challenge: serde_json::Value,
+        cloud: SimCloud,
+    }
+
+    impl CeremonyFixture {
+        fn cleanup(self) {
+            drop(self.approver);
+            drop(self.new);
+            drop(self.cloud);
+            let _ = std::fs::remove_dir_all(self.approver_path);
+            let _ = std::fs::remove_dir_all(self.new_path);
+        }
+    }
+
+    fn ceremony_fixture() -> CeremonyFixture {
+        let (approver_path, approver) = ceremony_test_state();
+        let enrolled = approver.enroll().unwrap();
+        let account_id = enrolled["account"].as_str().unwrap().to_string();
+        let genesis = approver.enrollment().unwrap().genesis_wire.clone();
+        let (new_path, new) = ceremony_test_state();
+        let request = new
+            .enroll_request(&json!({"accountId": account_id}))
+            .unwrap();
+        let challenge = approver
+            .enroll_challenge(&json!({"requestBlob": request["requestBlob"]}))
+            .unwrap();
+        let displayed = new
+            .enroll_complete(&json!({"challengeBlob": challenge["challengeBlob"]}))
+            .unwrap();
+        assert_eq!(displayed["sas"], challenge["sas"]);
+        CeremonyFixture {
+            approver_path,
+            approver,
+            new_path,
+            new,
+            challenge,
+            cloud: SimCloud::new(vec![genesis]),
+        }
+    }
+
+    fn challenge_id(challenge: &serde_json::Value) -> [u8; 32] {
+        engram_core::jwt::b64url_decode(challenge["challengeId"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap()
+    }
+
+    fn intended_row(
+        fixture: &CeremonyFixture,
+    ) -> (engram_store::EnrollmentIntentRow, Vec<u8>) {
+        let id = challenge_id(&fixture.challenge);
+        let challenge_row = fixture
+            .approver
+            .store
+            .as_ref()
+            .unwrap()
+            .enrollment_challenge(id)
+            .unwrap()
+            .unwrap();
+        let request = engram_core::enrollment::EnrollmentRequest::decode(
+            &challenge_row.request_blob,
+        )
+        .unwrap();
+        let chain = fixture.cloud.chain();
+        let records = chain
+            .iter()
+            .map(|wire| engram_core::control::record_from_bytes(wire).unwrap())
+            .collect::<Vec<_>>();
+        let roster = engram_core::control::verify_chain(&records).unwrap();
+        let keystore = fixture.approver.enrollment().unwrap();
+        let device_key = ed25519_dalek::SigningKey::from_bytes(&keystore.device_seed);
+        let pseudonym = fresh_pseudonym(&roster.devices);
+        let add = engram_core::control::sign_record(
+            roster.head,
+            roster.head_seq + 1,
+            &device_key,
+            engram_core::control::RecordBody::RosterAdd {
+                new_pubkey: request.initiator_signing_public,
+                device_pseudonym: pseudonym,
+                ts: now_micros(),
+            },
+        );
+        let record_wire = engram_core::control::record_to_bytes(&add);
+        let now = (now_micros() / 1_000_000) as i64;
+        (
+            engram_store::EnrollmentIntentRow {
+                challenge_id: id,
+                account_id: challenge_row.account_id,
+                request_digest: challenge_row.request_digest,
+                request_blob: challenge_row.request_blob.clone(),
+                challenge_blob: challenge_row.challenge_blob.clone(),
+                responder_ephemeral_secret: challenge_row.responder_ephemeral_secret,
+                transcript_hash: challenge_row.transcript_hash,
+                responder_signing_public: challenge_row.responder_signing_public,
+                initiator_signing_public: request.initiator_signing_public,
+                initiator_ephemeral_public: request.initiator_ephemeral_public,
+                expected_head: roster.head,
+                expected_seq: roster.head_seq,
+                new_pseudonym: pseudonym,
+                record_wire: record_wire.clone(),
+                created_at: now,
+                expires_at: now + 900,
+            },
+            record_wire,
+        )
+    }
+
+    fn roster_add_count(chain: &[Vec<u8>]) -> usize {
+        chain
+            .iter()
+            .filter_map(|wire| engram_core::control::record_from_bytes(wire))
+            .filter(|record| {
+                matches!(
+                    record.body,
+                    engram_core::control::RecordBody::RosterAdd { .. }
+                )
+            })
+            .count()
+    }
+
+    #[test]
+    fn enroll_complete_rejects_shadow_chain_and_accepts_cloud_prefix() {
+        let happy = ceremony_fixture();
+        let mut params = happy.cloud.params();
+        params["challengeId"] = happy.challenge["challengeId"].clone();
+        params["confirm"] = json!(true);
+        let approval = happy.approver.enroll_approve(&params).unwrap();
+        let mut complete = happy.cloud.params();
+        complete["challengeBlob"] = happy.challenge["challengeBlob"].clone();
+        complete["approveBlob"] = approval["approveBlob"].clone();
+        assert_eq!(happy.new.enroll_complete(&complete).unwrap()["enrolled"], true);
+        assert_eq!(roster_add_count(&happy.cloud.chain()), 1);
+        happy.cleanup();
+
+        let fork = ceremony_fixture();
+        let (intent, record_wire) = intended_row(&fork);
+        let challenge_row = fork
+            .approver
+            .store
+            .as_ref()
+            .unwrap()
+            .enrollment_challenge(intent.challenge_id)
+            .unwrap()
+            .unwrap();
+        let keystore = fork.approver.enrollment().unwrap();
+        let chain = fork.cloud.chain();
+        let transfer_roster = engram_core::control::verify_chain(
+            &chain
+                .iter()
+                .map(|wire| engram_core::control::record_from_bytes(wire).unwrap())
+                .chain(std::iter::once(engram_core::control::record_from_bytes(&record_wire).unwrap()))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let transfer = engram_core::enrollment::EnrollmentTransfer {
+            account_id: keystore.account_id,
+            keyset_id: keystore.keyset_id,
+            bmks: keystore.bmks.clone(),
+            genesis_wire: chain[0].clone(),
+            control_records: vec![chain[0].clone(), record_wire],
+            last_data_root: engram_core::roots::RootSet::default()
+                .canonical_bytes()
+                .unwrap(),
+            last_control_root: transfer_roster.head,
+            token_roots: Vec::new(),
+            retired_terminal_roots: Vec::new(),
+        };
+        let request = fork
+            .new
+            .store
+            .as_ref()
+            .unwrap()
+            .pending_enrollment()
+            .unwrap()
+            .unwrap();
+        let approval = engram_core::enrollment::seal_approve_blob(
+            &request.request_blob,
+            &challenge_row.challenge_blob,
+            challenge_row.responder_ephemeral_secret,
+            &transfer,
+        )
+        .unwrap();
+        let mut complete = fork.cloud.params();
+        complete["challengeBlob"] = fork.challenge["challengeBlob"].clone();
+        complete["approveBlob"] = json!(engram_core::jwt::b64url_encode(&approval));
+        let error = fork.new.enroll_complete(&complete).unwrap_err();
+        assert_eq!(error.0, "chain_fork");
+        fork.cleanup();
+    }
+
+    #[test]
+    fn enroll_approve_resumes_after_append_without_double_roster_add() {
+        let fixture = ceremony_fixture();
+        let (intent, record_wire) = intended_row(&fixture);
+        fixture
+            .approver
+            .store
+            .as_ref()
+            .unwrap()
+            .put_enrollment_intent(&intent)
+            .unwrap();
+        let mut cloud_chain = fixture.cloud.chain();
+        cloud_chain.push(record_wire);
+        fixture.cloud.set_chain(cloud_chain);
+
+        let mut params = fixture.cloud.params();
+        params["challengeId"] = fixture.challenge["challengeId"].clone();
+        params["confirm"] = json!(true);
+        let approval = fixture.approver.enroll_approve(&params).unwrap();
+        assert!(approval["approveBlob"].as_str().is_some());
+        assert_eq!(roster_add_count(&fixture.cloud.chain()), 1);
+
+        let mut complete = fixture.cloud.params();
+        complete["challengeBlob"] = fixture.challenge["challengeBlob"].clone();
+        complete["approveBlob"] = approval["approveBlob"].clone();
+        assert!(fixture.new.enroll_complete(&complete).is_ok());
+        let retry = fixture.approver.enroll_approve(&params).unwrap();
+        assert!(retry["approveBlob"].as_str().is_some());
+        assert_eq!(roster_add_count(&fixture.cloud.chain()), 1);
+        fixture.cleanup();
+    }
+
+    #[test]
+    fn enroll_approve_does_not_resume_from_roster_membership_alone() {
+        let fixture = ceremony_fixture();
+        let (_intent, record_wire) = intended_row(&fixture);
+        let mut cloud_chain = fixture.cloud.chain();
+        cloud_chain.push(record_wire);
+        fixture.cloud.set_chain(cloud_chain);
+        let mut params = fixture.cloud.params();
+        params["challengeId"] = fixture.challenge["challengeId"].clone();
+        params["confirm"] = json!(true);
+        let error = fixture.approver.enroll_approve(&params).unwrap_err();
+        // Refused before any append: the key is rostered but no persisted
+        // intent proves THIS ceremony authored it (amendment E).
+        assert_eq!(error.0, "already_enrolled");
+        assert_eq!(roster_add_count(&fixture.cloud.chain()), 1);
+        fixture.cleanup();
+    }
+
+    #[test]
+    fn enrollment_challenge_expiry_and_concurrent_cap_are_enforced() {
+        let (path, state) = ceremony_test_state();
+        let store = state.store.as_ref().unwrap();
+        let now = (now_micros() / 1_000_000) as i64;
+        let expired = engram_store::EnrollmentChallengeRow {
+            challenge_id: [90; 32],
+            account_id: [91; 16],
+            request_digest: [92; 32],
+            request_blob: vec![1],
+            challenge_blob: vec![2],
+            responder_ephemeral_secret: [93; 32],
+            transcript_hash: [94; 32],
+            responder_signing_public: [95; 32],
+            created_at: now - 901,
+            expires_at: now - 1,
+        };
+        store.put_enrollment_challenge(&expired).unwrap();
+        assert!(store.enrollment_challenge(expired.challenge_id).unwrap().is_none());
+        for index in 0..4u8 {
+            store
+                .put_enrollment_challenge(&engram_store::EnrollmentChallengeRow {
+                    challenge_id: [index; 32],
+                    account_id: [1; 16],
+                    request_digest: [2; 32],
+                    request_blob: vec![3],
+                    challenge_blob: vec![4],
+                    responder_ephemeral_secret: [5; 32],
+                    transcript_hash: [6; 32],
+                    responder_signing_public: [7; 32],
+                    created_at: now,
+                    expires_at: now + 900,
+                })
+                .unwrap();
+        }
+        let cap_error = store.put_enrollment_challenge(&engram_store::EnrollmentChallengeRow {
+            challenge_id: [8; 32],
+            account_id: [1; 16],
+            request_digest: [2; 32],
+            request_blob: vec![3],
+            challenge_blob: vec![4],
+            responder_ephemeral_secret: [5; 32],
+            transcript_hash: [6; 32],
+            responder_signing_public: [7; 32],
+            created_at: now,
+            expires_at: now + 900,
+        });
+        assert!(cap_error.is_err());
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
     #[test]
     fn enrollment_ops_require_challenge_reference_and_explicit_confirmation() {
         let (path, state) = ceremony_test_state();
