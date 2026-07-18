@@ -1253,12 +1253,23 @@ fn purge_account(home: &Path, worker_url: &str, jwt: &str) -> RigResult<Value> {
         Some(jwt),
         Some(body),
     )?;
-    let deletion = worker_json(
-        "DELETE",
-        &format!("{worker_url}/account/{account}/purge"),
-        Some(jwt),
-        None,
-    )?;
+    // The deletion job empties the whole R2 prefix; one pass can outlive the
+    // 60s HTTP timeout on large accounts and the job is designed retryable,
+    // so transport errors here are re-driven rather than failed.
+    let mut deletion = Err("purge delete never attempted".to_string());
+    for _ in 0..10 {
+        deletion = worker_json(
+            "DELETE",
+            &format!("{worker_url}/account/{account}/purge"),
+            Some(jwt),
+            None,
+        );
+        if deletion.is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    }
+    let deletion = deletion?;
     let deadline = Instant::now() + PURGE_POLL_TIMEOUT;
     let terminal_state;
     loop {
