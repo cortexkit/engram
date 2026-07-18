@@ -45,7 +45,9 @@ use tokio::{
 };
 
 const MODULE_ID: &str = "engram";
-const READ_TIMEOUT: Duration = Duration::from_secs(60);
+// A measured first capture chunks and uploads multi-GB stores; the
+// management response arrives only when the whole run completes.
+const READ_TIMEOUT: Duration = Duration::from_secs(3600);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 const PURGE_POLL_TIMEOUT: Duration = Duration::from_secs(20);
 
