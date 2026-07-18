@@ -156,7 +156,12 @@ fn unique_drill_home() -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or_default();
-    std::env::temp_dir().join(format!("engram-drill-{}-{n}", process::id()))
+    // Canonicalize the temp root first: on macOS `temp_dir()` sits under
+    // /var, itself a symlink to /private/var, which would trip the rig's
+    // own not-a-symlink safety assertions on the drill home.
+    let root = std::env::temp_dir();
+    let root = root.canonicalize().unwrap_or(root);
+    root.join(format!("engram-drill-{}-{n}", process::id()))
 }
 
 fn unix_ms() -> u64 {
@@ -1129,6 +1134,25 @@ fn collect_metrics(
 }
 
 fn worker_request(
+    method: &str,
+    url: &str,
+    jwt: Option<&str>,
+    body: Option<Vec<u8>>,
+) -> RigResult<(u16, Vec<u8>)> {
+    // The blocking reqwest client owns its own tokio runtime; creating or
+    // dropping one inside the rig's async runtime panics. Run the whole
+    // request on a plain OS thread so both runtimes stay isolated.
+    let method = method.to_string();
+    let url = url.to_string();
+    let jwt = jwt.map(str::to_string);
+    std::thread::spawn(move || -> RigResult<(u16, Vec<u8>)> {
+        worker_request_blocking(&method, &url, jwt.as_deref(), body)
+    })
+    .join()
+    .map_err(|_| "worker request thread panicked".to_string())?
+}
+
+fn worker_request_blocking(
     method: &str,
     url: &str,
     jwt: Option<&str>,
