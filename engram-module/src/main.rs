@@ -731,6 +731,10 @@ impl EngramState {
             .enrollment()
             .zip(cloud_target(params))
             .map(|(ks, target)| {
+                // These reads produce advisory admission labels only. A read
+                // failure is tolerated and can leave an optimistic label; the
+                // Durable Objects authoritatively enforce entitlement and
+                // lease state when the signed operation executes.
                 let entitlement_blocked = target
                     .account_state(ks.account_id)
                     .ok()
@@ -1874,81 +1878,110 @@ fn resolve_live_set(
             live.insert(reference.object_id);
         }
     }
-          // The account ledger is conservative for the server, but the
-          // decrypted token closure is the authoritative client superset.
-          // Enumerate it from the account's reconstructed session index so a
-          // GC pass cannot sweep an object referenced only by a session token.
-          let account_state = target
-              .account_state(ks.account_id)
-              .map_err(|error| format!("account session index fetch failed: {error:?}"))?;
-          if let Some(sessions) = account_state["sessions"].as_array() {
-              for session in sessions {
-                  let Some(session_ref) = session["sessionRef"].as_str().and_then(hex_to_16) else {
-                      return Err("account session index contains an invalid session_ref".into());
-                  };
-                  let retired = session["state"].as_str() == Some("retired");
-                   let mut last_error = String::from("unknown session read failure");
-                   let mut resolved = false;
-                   for _attempt in 0..3 {
-                       let token_value = match target.session_token(ks.account_id, session_ref) {
-                           Ok(value) => value,
-                           Err(error) => {
-                               last_error = format!("session token read failed: {error:?}");
-                               continue;
-                           }
-                       };
-                       let status = match target.session_status(ks.account_id, session_ref) {
-                           Ok(value) => value,
-                           Err(error) => {
-                               last_error = format!("session status read failed: {error:?}");
-                               continue;
-                           }
-                       };
-                       let mut candidate = live.clone();
-                       let closure_result = add_session_token_closure(
-                           &mut candidate,
-                           ks,
-                           &token_value,
-                           &session_ref,
-                       );
-                       let archive_result = status["cumulativeArchiveIndex"]
-                           .as_array()
-                           .ok_or_else(|| "session status has no archive index".to_string())
-                           .and_then(|index| {
-                               index.iter().try_for_each(|value| {
-                                   value
-                                       .as_str()
-                                       .and_then(hex_to_16)
-                                       .map(|id| {
-                                           candidate.insert(id);
-                                       })
-                                       .ok_or_else(|| "session status contains an invalid archive id".to_string())
-                               })
-                           });
-                       match closure_result.and(archive_result) {
-                           Ok(()) => {
-                               live = candidate;
-                               resolved = true;
-                               break;
-                           }
-                           Err(error) => last_error = error,
-                       }
-                   }
-                   if !resolved && !retired {
-                       return Err(format!(
-                           "live session {} could not be read/decrypted after 3 retries: {}",
-                           hex16(&session_ref),
-                           last_error
-                       ));
-                   }
-                   // Retired terminal archives are protected by the account
-                   // ledger, so an unreadable retired DO does not make this
-                   // sweep unsafe. A live DO has no such server-side root and
-                   // was rejected above instead of being swept around.
-              }
-          }
-          Ok(live)
-      }
+    // The account ledger is conservative for the server, but the
+    // decrypted token closure is the authoritative client superset.
+    // Enumerate it from the account's reconstructed session index so a
+    // GC pass cannot sweep an object referenced only by a session token.
+    let account_state = target
+        .account_state(ks.account_id)
+        .map_err(|error| format!("account session index fetch failed: {error:?}"))?;
+    if let Some(sessions) = account_state["sessions"].as_array() {
+        add_indexed_session_roots(
+            &mut live,
+            ks,
+            sessions,
+            |session_ref| {
+                target
+                    .session_token(ks.account_id, session_ref)
+                    .map_err(|error| format!("session token read failed: {error:?}"))
+            },
+            |session_ref| {
+                target
+                    .session_status(ks.account_id, session_ref)
+                    .map_err(|error| format!("session status read failed: {error:?}"))
+            },
+        )?;
+    }
+    Ok(live)
+}
+
+fn add_indexed_session_roots<T, S>(
+    live: &mut std::collections::BTreeSet<[u8; 16]>,
+    ks: &keystore::Keystore,
+    sessions: &[serde_json::Value],
+    mut read_token: T,
+    mut read_status: S,
+) -> Result<(), String>
+where
+    T: FnMut([u8; 16]) -> Result<serde_json::Value, String>,
+    S: FnMut([u8; 16]) -> Result<serde_json::Value, String>,
+{
+    for session in sessions {
+        let Some(session_ref) = session["sessionRef"].as_str().and_then(hex_to_16) else {
+            return Err("account session index contains an invalid session_ref".into());
+        };
+        let retired = session["state"].as_str() == Some("retired");
+        let mut last_error = String::from("unknown session read failure");
+        let mut resolved = false;
+        for _attempt in 0..3 {
+            let token_value = match read_token(session_ref) {
+                Ok(value) => value,
+                Err(error) => {
+                    last_error = error;
+                    continue;
+                }
+            };
+            let status = match read_status(session_ref) {
+                Ok(value) => value,
+                Err(error) => {
+                    last_error = error;
+                    continue;
+                }
+            };
+            let mut candidate = live.clone();
+            let closure_result = add_session_token_closure(
+                &mut candidate,
+                ks,
+                &token_value,
+                &session_ref,
+            );
+            let archive_result = status["cumulativeArchiveIndex"]
+                .as_array()
+                .ok_or_else(|| "session status has no archive index".to_string())
+                .and_then(|index| {
+                    index.iter().try_for_each(|value| {
+                        value
+                            .as_str()
+                            .and_then(hex_to_16)
+                            .map(|id| {
+                                candidate.insert(id);
+                            })
+                            .ok_or_else(|| {
+                                "session status contains an invalid archive id".to_string()
+                            })
+                    })
+                });
+            match closure_result.and(archive_result) {
+                Ok(()) => {
+                    *live = candidate;
+                    resolved = true;
+                    break;
+                }
+                Err(error) => last_error = error,
+            }
+        }
+        if !resolved && !retired {
+            return Err(format!(
+                "live session {} could not be read/decrypted after 3 retries: {}",
+                hex16(&session_ref),
+                last_error
+            ));
+        }
+        // Retired terminal archives stay rooted in the account ledger, so an
+        // unreadable retired session does not make the sweep unsafe.
+    }
+    Ok(())
+}
 
       fn add_session_token_closure(
           live: &mut std::collections::BTreeSet<[u8; 16]>,
@@ -4885,6 +4918,74 @@ mod tests {
         assert_eq!(err.header.ty, FrameType::Error);
         let body: ErrorBody = serde_json::from_slice(&err.body).unwrap();
         assert_eq!(body.code, "unknown_method");
+    }
+
+    fn sweeper_test_keystore() -> keystore::Keystore {
+        keystore::Keystore {
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            device_pseudonym: [3; 16],
+            device_seed: [4; 32],
+            bmks: vec![(1, [5; 32])],
+            wrapper_locator: [6; 32],
+            control_head: [7; 32],
+            control_seq: 1,
+            genesis_wire: Vec::new(),
+            wrapper_wire: Vec::new(),
+            roster_devices: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn sweeper_aborts_after_three_unreadable_live_session_attempts() {
+        let ks = sweeper_test_keystore();
+        let session_ref = [0xA1; 16];
+        let sessions = vec![json!({
+            "sessionRef": hex16(&session_ref),
+            "state": "live",
+        })];
+        let mut attempts = 0;
+        let error = add_indexed_session_roots(
+            &mut std::collections::BTreeSet::new(),
+            &ks,
+            &sessions,
+            |_| {
+                attempts += 1;
+                Err("simulated unreadable token".into())
+            },
+            |_| Ok(json!({"cumulativeArchiveIndex": []})),
+        )
+        .unwrap_err();
+
+        assert_eq!(attempts, 3);
+        assert!(error.contains(&hex16(&session_ref)));
+        assert!(error.contains("after 3 retries"));
+    }
+
+    #[test]
+    fn sweeper_ignores_unreadable_retired_session_after_three_attempts() {
+        let ks = sweeper_test_keystore();
+        let session_ref = [0xB2; 16];
+        let sessions = vec![json!({
+            "sessionRef": hex16(&session_ref),
+            "state": "retired",
+        })];
+        let mut attempts = 0;
+        let mut live = std::collections::BTreeSet::from([[0xCC; 16]]);
+        add_indexed_session_roots(
+            &mut live,
+            &ks,
+            &sessions,
+            |_| {
+                attempts += 1;
+                Err("simulated unreadable token".into())
+            },
+            |_| Ok(json!({"cumulativeArchiveIndex": []})),
+        )
+        .unwrap();
+
+        assert_eq!(attempts, 3);
+        assert_eq!(live, std::collections::BTreeSet::from([[0xCC; 16]]));
     }
 
     #[test]

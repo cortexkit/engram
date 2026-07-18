@@ -166,6 +166,9 @@ fn token_header_tamper_sweep_checks_each_field() {
     tampered!("predecessor_token_hash", |header: &mut AncestryHeader| {
         header.body.predecessor_token_hash[0] ^= 1
     });
+    tampered!("predecessor_header_hash", |header: &mut AncestryHeader| {
+        header.body.predecessor_header_hash[0] ^= 1
+    });
     tampered!("control_head", |header: &mut AncestryHeader| header
         .body
         .control_head[0] ^=
