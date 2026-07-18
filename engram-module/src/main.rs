@@ -22,6 +22,7 @@ mod cloud;
 mod config;
 mod fleet;
 mod keystore;
+mod restore_unit;
 mod session;
 mod signals;
 
@@ -51,6 +52,7 @@ const DEFAULT_MODULE_ID: &str = "engram";
 const BACKUP_STATUS_OP: &str = "backup.status";
 const BACKUP_RUN_OP: &str = "backup.run";
 const RESTORE_RUN_OP: &str = "restore.run";
+const RESTORE_UNIT_OP: &str = "restore.unit";
 const GC_UNQUARANTINE_OP: &str = "gc.unquarantine";
 const GC_RUN_OP: &str = "gc.run";
 const ENROLL_OP: &str = "engram.enroll";
@@ -406,6 +408,7 @@ impl Drop for GcLeaseGuard<'_> {
 struct EngramState {
     store: Option<engram_store::EngramStore>,
     keystore: Option<keystore::KeystoreFile>,
+    connection_file_path: PathBuf,
     run_slot: std::sync::Mutex<Option<RunKind>>,
 }
 
@@ -3330,6 +3333,146 @@ impl EngramState {
         }))
     }
 
+    /// Load one verified generation for `restore.unit`. Every participant is
+    /// materialized from the same manifest and the same source instance.
+    fn restore_unit_generation(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<(
+        engram_store::GenerationRow,
+        Vec<engram_core::commit::Entry>,
+        StagingSource,
+    ),
+        (String, String),
+    > {
+        let Some(ks) = self.enrollment() else {
+            return Err(("not_enrolled".into(), "run engram.enroll first".into()));
+        };
+        let Some(store) = self.store.as_ref() else {
+            return Err(("no_storage".into(), "no managed storage".into()));
+        };
+        let Some(kf) = self.keystore.as_ref() else {
+            return Err(("no_storage".into(), "no keystore home".into()));
+        };
+        let generation_number = params["generation"].as_u64().ok_or((
+            "invalid_request".into(),
+            "generation required".into(),
+        ))?;
+        let generation = store
+            .generation(Some(generation_number))
+            .map_err(|error| ("store_failed".into(), error.to_string()))?
+            .ok_or((
+                "not_found".into(),
+                format!("no such generation {generation_number}"),
+            ))?;
+        let staging_dir = kf.data_dir().join("staging").join(hex16(&generation.pub_id));
+        let cloud = cloud_target(params);
+        let (key_epoch, bmk) = ks
+            .write_key()
+            .ok_or(("keystore_corrupt".into(), "no BMK".into()))?;
+        let manifest_wire = match std::fs::read(staging_dir.join(hex16(&generation.manifest_object_id))) {
+            Ok(wire) => wire,
+            Err(_) => cloud
+                .as_ref()
+                .and_then(|target| target.get_object(&generation.manifest_object_id).ok().flatten())
+                .ok_or((
+                    "objects_unavailable".into(),
+                    "generation manifest is not staged and cloud retrieval is unavailable".into(),
+                ))?,
+        };
+        let manifest_ctx = engram_core::envelope::ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id: generation.manifest_object_id,
+            object_type: engram_core::envelope::ObjectType::Manifest,
+            key_epoch,
+            encoding: engram_core::envelope::Encoding::Zstd,
+        };
+        let plaintext = engram_core::envelope::open(&bmk, &manifest_ctx, &manifest_wire)
+            .map_err(|_| ("object_corrupt".into(), "manifest failed to open".into()))?;
+        let own_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+        let mut roster_keys = vec![own_key.verifying_key()];
+        roster_keys.extend(
+            ks.roster_devices
+                .iter()
+                .filter_map(|(key, _)| ed25519_dalek::VerifyingKey::from_bytes(key).ok()),
+        );
+        let expected = engram_core::commit::CommitRef {
+            object_id: generation.manifest_object_id,
+            commit_hash: generation.commit_hash,
+            key_epoch,
+            encoding_id: manifest_ctx.encoding as u8,
+        };
+        let verified = engram_core::commit::verify_manifest_object(
+            generation.manifest_object_id,
+            &plaintext,
+            &expected,
+            None,
+            &roster_keys,
+        )
+        .map_err(|error| ("object_corrupt".into(), format!("manifest verification: {error}")))?;
+        let source = StagingSource {
+            staging_dir: staging_dir.clone(),
+            staging_root: kf.data_dir().join("staging"),
+            cloud,
+            restore_pin: None,
+            bmk,
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            key_epoch,
+            missing_cloud_objects: Arc::new(std::sync::Mutex::new(
+                std::collections::BTreeSet::new(),
+            )),
+        };
+        Ok((generation, verified.entries, source))
+    }
+
+    /// `restore.unit` — restore every configured owner from one generation,
+    /// then report each owner's independent import outcome.
+    fn restore_unit(&self, params: &serde_json::Value) -> Result<serde_json::Value, (String, String)> {
+        let _guard = RunGuard::acquire(self, RunKind::Restore)?;
+        let cfg = config::default_path()
+            .map(|path| config::load(&path))
+            .transpose()
+            .map_err(|error| ("config_invalid".into(), format!("{error:?}")))?
+            .flatten()
+            .unwrap_or_default();
+        let kind = params["kind"].as_str().ok_or((
+            "invalid_request".into(),
+            "kind required".into(),
+        ))?;
+        let id = params["id"].as_str().ok_or((
+            "invalid_request".into(),
+            "id required".into(),
+        ))?;
+        restore_unit::sanitize_unit_id(id).map_err(|error| ("id_invalid".into(), error))?;
+        if !cfg.restore_kinds.contains_key(kind) {
+            return Err((
+                "unknown_kind".into(),
+                format!("restore kind '{kind}' is not configured"),
+            ));
+        }
+        let (generation, entries, source) = self.restore_unit_generation(params)?;
+        let Some(kf) = self.keystore.as_ref() else {
+            return Err(("no_storage".into(), "no keystore home".into()));
+        };
+        restore_unit::execute(
+            params,
+            &cfg,
+            &entries,
+            &source,
+            &kf.data_dir().join("staging"),
+            self.store
+                .as_ref()
+                .ok_or(("no_storage".into(), "no managed storage".into()))?,
+            &self.connection_file_path,
+        )
+        .map(|mut result| {
+            result["generation"] = json!(generation.device_seq);
+            result
+        })
+    }
+
     /// `restore.run` — the §9 canonical recipe over a local generation:
     /// decode + verify the sealed manifest from staging → prepare
     /// (digest-verified temp tree) → install with undo → offline
@@ -4381,7 +4524,12 @@ where
         }
         None => (None, None),
     };
-    let state = Arc::new(EngramState { store, keystore, run_slot: Default::default() });
+    let state = Arc::new(EngramState {
+        store,
+        keystore,
+        connection_file_path: config.connection_file_path.clone(),
+        run_slot: Default::default(),
+    });
 
     // Boot-time plaintext hygiene sweep (§7): stranded WholeDb
     // snapshots and definite-incomplete staging dirs from a crashed
@@ -4909,17 +5057,20 @@ async fn handle_management_request(
                 }
             }
         }
-        RESTORE_RUN_OP | GC_UNQUARANTINE_OP | GC_RUN_OP => {
+        RESTORE_RUN_OP | RESTORE_UNIT_OP | GC_UNQUARANTINE_OP | GC_RUN_OP => {
             let result = {
                 let state = Arc::clone(state);
                 let params = request.params.clone();
                 let rescue = request.method == GC_UNQUARANTINE_OP;
                 let gc = request.method == GC_RUN_OP;
+                let unit = request.method == RESTORE_UNIT_OP;
                 tokio::task::spawn_blocking(move || {
                     if rescue {
                         state.gc_unquarantine(&params)
                     } else if gc {
                         state.gc_run(&params)
+                    } else if unit {
+                        state.restore_unit(&params)
                     } else {
                         state.restore_run(&params)
                     }
@@ -4959,7 +5110,8 @@ async fn handle_management_request(
                 &format!(
                     "unknown method '{other}', expected one of \
                      '{BACKUP_STATUS_OP}', '{BACKUP_RUN_OP}', '{RESTORE_RUN_OP}', \
-                     '{GC_UNQUARANTINE_OP}', '{GC_RUN_OP}', '{ENROLL_OP}', '{RECOVER_OP}', '{VERIFY_OP}'"
+                     '{RESTORE_UNIT_OP}', '{GC_UNQUARANTINE_OP}', '{GC_RUN_OP}', \
+                     '{ENROLL_OP}', '{RECOVER_OP}', '{VERIFY_OP}'"
                 ),
             )
             .await
@@ -5025,6 +5177,10 @@ fn manifest(module_id: &str) -> ModuleManifest {
                 },
                 ManagementOperation {
                     name: RESTORE_RUN_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: RESTORE_UNIT_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
@@ -5488,6 +5644,7 @@ mod tests {
                 BACKUP_STATUS_OP,
                 BACKUP_RUN_OP,
                 RESTORE_RUN_OP,
+                RESTORE_UNIT_OP,
                 GC_UNQUARANTINE_OP,
                 GC_RUN_OP,
                 ENROLL_OP,

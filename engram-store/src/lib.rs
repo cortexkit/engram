@@ -27,7 +27,7 @@
 
 use cortexkit_store::{open_sqlite, Migration, SqliteStore, StoreError};
 use cortexkit_store_types::StorageDescriptor;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 
 const NS: &str = "engram";
 
@@ -195,6 +195,23 @@ Migration {
         ) STRICT;
         "#,
     },
+    Migration {
+        version: 8,
+        statements: r#"
+        CREATE TABLE restore_unit_runs (
+            run_id BLOB PRIMARY KEY,
+            kind TEXT NOT NULL,
+            unit_id TEXT NOT NULL,
+            generation INTEGER NOT NULL,
+            command_id BLOB NOT NULL,
+            state TEXT NOT NULL CHECK (state IN (
+                'persisted','materializing','invoking','completed'
+            )),
+            owner_outcomes_json BLOB NOT NULL,
+            created_at INTEGER NOT NULL
+        ) STRICT;
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -334,6 +351,20 @@ pub struct RestoreRow {
     pub entry_id: String,
     pub state: String,
     pub detail_blob: Option<Vec<u8>>,
+}
+
+/// Durable cross-module restore run. The command id is persisted before any
+/// owner call so a response-loss retry can safely replay the same run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreUnitRow {
+    pub run_id: [u8; 16],
+    pub kind: String,
+    pub unit_id: String,
+    pub generation: u64,
+    pub command_id: [u8; 16],
+    pub state: String,
+    pub owner_outcomes_json: Vec<u8>,
+    pub created_at: i64,
 }
 
 /// A sealed blob plus the envelope object id it was sealed under (the
@@ -793,6 +824,96 @@ impl EngramStore {
             Ok(rows)
         })
         .map_err(Into::into)
+    }
+
+    // ---- cross-module unit restore ---------------------------------------
+
+    /// Insert the run and its command id before the first owner network call.
+    pub fn create_restore_unit_run(&self, row: &RestoreUnitRow) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO restore_unit_runs
+                 (run_id, kind, unit_id, generation, command_id, state,
+                  owner_outcomes_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    row.run_id,
+                    row.kind,
+                    row.unit_id,
+                    row.generation as i64,
+                    row.command_id,
+                    row.state,
+                    row.owner_outcomes_json,
+                    row.created_at,
+                ],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn restore_unit_run(
+        &self,
+        run_id: [u8; 16],
+    ) -> Result<Option<RestoreUnitRow>, EngramStoreError> {
+        self.inner.with_conn(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT kind, unit_id, generation, command_id, state,
+                            owner_outcomes_json, created_at
+                     FROM restore_unit_runs WHERE run_id = ?1",
+                    params![run_id],
+                    |row| {
+                        let command: [u8; 16] = row
+                            .get::<_, Vec<u8>>(3)?
+                            .try_into()
+                            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)? as u64,
+                            command,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, Vec<u8>>(5)?,
+                            row.get::<_, i64>(6)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            Ok(row.map(|(kind, unit_id, generation, command_id, state, owner_outcomes_json, created_at)| {
+                RestoreUnitRow {
+                    run_id,
+                    kind,
+                    unit_id,
+                    generation,
+                    command_id,
+                    state,
+                    owner_outcomes_json,
+                    created_at,
+                }
+            }))
+        })
+        .map_err(Into::into)
+    }
+
+    /// Advance the orchestration state and atomically replace the durable
+    /// per-owner outcome snapshot after each owner returns.
+    pub fn update_restore_unit_run(
+        &self,
+        run_id: [u8; 16],
+        state: &str,
+        owner_outcomes_json: &[u8],
+    ) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "UPDATE restore_unit_runs
+                 SET state = ?2, owner_outcomes_json = ?3
+                 WHERE run_id = ?1",
+                params![run_id, state, owner_outcomes_json],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
     }
 
     // ---- lease state (§16.2, gate-4 S3) ----------------------------------
@@ -1375,6 +1496,29 @@ mod tests {
         assert!(!published);
         // Duplicate pub_id refused (one generation per publication).
         assert!(s.record_generation([2; 16], [0xA3; 32], [0xB3; 16], 1, 1).is_err());
+    }
+
+    #[test]
+    fn restore_unit_run_persists_command_and_owner_outcomes() {
+        let (_dir, s) = store();
+        let row = RestoreUnitRow {
+            run_id: [1; 16],
+            kind: "session".into(),
+            unit_id: "s-1".into(),
+            generation: 7,
+            command_id: [2; 16],
+            state: "persisted".into(),
+            owner_outcomes_json: b"[]".to_vec(),
+            created_at: 11,
+        };
+        s.create_restore_unit_run(&row).unwrap();
+        let loaded = s.restore_unit_run([1; 16]).unwrap().unwrap();
+        assert_eq!(loaded.command_id, [2; 16]);
+        s.update_restore_unit_run([1; 16], "completed", br#"[{"module":"broca"}]"#)
+            .unwrap();
+        let loaded = s.restore_unit_run([1; 16]).unwrap().unwrap();
+        assert_eq!(loaded.state, "completed");
+        assert_eq!(loaded.owner_outcomes_json, br#"[{"module":"broca"}]"#);
     }
 
     #[test]

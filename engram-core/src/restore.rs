@@ -75,9 +75,158 @@ impl From<std::io::Error> for RestoreError {
 }
 
 fn path_ok(p: &str) -> bool {
-    !p.is_empty()
-        && !p.starts_with('/')
-        && !p.split('/').any(|seg| seg == ".." || seg.is_empty())
+    !p.is_empty() && !p.starts_with('/') && !p.split('/').any(|seg| seg == ".." || seg.is_empty())
+}
+
+/// Validate a path supplied by a restore selector or owner configuration.
+/// Keeping this check beside the manifest restore path check makes the two
+/// restore surfaces reject the same absolute and traversal paths.
+pub fn validate_restore_path(path: &str) -> bool {
+    path_ok(path)
+}
+
+/// Materialize selected manifest items into an engram-owned directory without
+/// installing them into a live module tree. This is the shared preparation
+/// primitive for cross-module restores: every byte is fetched through the
+/// authenticated chunk source and checked against the manifest before an
+/// owner receives the source path.
+pub fn materialize_selected(
+    entries: &[Entry],
+    selected_paths: Option<&[String]>,
+    source: &dyn ChunkSource,
+    destination: &Path,
+) -> Result<Vec<String>, RestoreError> {
+    if destination.exists() {
+        let metadata = fs::symlink_metadata(destination)?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err(RestoreError::HostilePath(destination.display().to_string()));
+        }
+    }
+    fs::create_dir_all(destination)?;
+
+    let wanted = selected_paths.map(|paths| {
+        paths
+            .iter()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>()
+    });
+    if let Some(paths) = selected_paths {
+        for path in paths {
+            if !path_ok(path) {
+                return Err(RestoreError::HostilePath(path.clone()));
+            }
+        }
+    }
+
+    let mut copied = Vec::new();
+    for entry in entries {
+        for item in &entry.items {
+            if !path_ok(&item.path) {
+                return Err(RestoreError::HostilePath(item.path.clone()));
+            }
+            if wanted
+                .as_ref()
+                .is_some_and(|paths| !paths.contains(item.path.as_str()))
+            {
+                continue;
+            }
+            let dest = destination.join(&item.path);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if dest.exists() {
+                return Err(RestoreError::ValidationFailed(format!(
+                    "duplicate selected restore path '{}'",
+                    item.path
+                )));
+            }
+            if item.kind == crate::commit::ItemKind::Tombstone {
+                continue;
+            }
+            if item.kind == crate::commit::ItemKind::Symlink {
+                // Cross-module owner sources are always ordinary files. A
+                // symlink in a source tree could change meaning between the
+                // materializer and the owner, so preserve only its target.
+                fs::write(&dest, item.symlink_target.as_bytes())?;
+                copied.push(item.path.clone());
+                continue;
+            }
+
+            use std::io::Write as _;
+            let mut file = fs::File::create(&dest)?;
+            let mut hasher = blake3::Hasher::new();
+            let mut raw_len = 0u64;
+            for data in &item.data {
+                let (object, offset, length) = match data {
+                    DataRef::Whole { obj } => (obj, 0, None),
+                    DataRef::Slice { slab, offset, len } => (slab, *offset, Some(*len)),
+                };
+                let bytes = source
+                    .fetch(&object.object_id)
+                    .map_err(|_| RestoreError::ObjectCorrupt(object.object_id))?;
+                if *blake3::hash(&bytes).as_bytes() != object.digest {
+                    return Err(RestoreError::ObjectCorrupt(object.object_id));
+                }
+                let start = usize::try_from(offset).map_err(|_| {
+                    RestoreError::ValidationFailed(format!("{}: slice offset overflows", item.path))
+                })?;
+                let end = match length {
+                    Some(length) => start
+                        .checked_add(usize::try_from(length).map_err(|_| {
+                            RestoreError::ValidationFailed(format!(
+                                "{}: slice length overflows",
+                                item.path
+                            ))
+                        })?)
+                        .ok_or_else(|| {
+                            RestoreError::ValidationFailed(format!(
+                                "{}: slice range overflows",
+                                item.path
+                            ))
+                        })?,
+                    None => bytes.len(),
+                };
+                if start > end || end > bytes.len() {
+                    return Err(RestoreError::ValidationFailed(format!(
+                        "{}: slice range is outside its object",
+                        item.path
+                    )));
+                }
+                let piece = &bytes[start..end];
+                hasher.update(piece);
+                raw_len = raw_len.checked_add(piece.len() as u64).ok_or_else(|| {
+                    RestoreError::ValidationFailed("restore length overflow".into())
+                })?;
+                file.write_all(piece)?;
+            }
+            if raw_len != item.raw_len || *hasher.finalize().as_bytes() != item.digest {
+                return Err(RestoreError::ValidationFailed(format!(
+                    "{}: materialized item does not match its manifest digest",
+                    item.path
+                )));
+            }
+            file.sync_all()?;
+            copied.push(item.path.clone());
+        }
+    }
+    if let Some(paths) = selected_paths {
+        let copied_set = copied
+            .iter()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>();
+        let missing = paths
+            .iter()
+            .filter(|path| !copied_set.contains(path.as_str()))
+            .cloned()
+            .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            return Err(RestoreError::ValidationFailed(format!(
+                "selected restore paths were not found: {missing:?}"
+            )));
+        }
+    }
+    copied.sort();
+    Ok(copied)
 }
 
 /// One restore run over filetree entries.
@@ -308,7 +457,11 @@ impl RestoreRun<'_> {
                     stack.push(path);
                     continue;
                 }
-                let rel = path.strip_prefix(&tmp).expect("under tmp").to_string_lossy().into_owned();
+                let rel = path
+                    .strip_prefix(&tmp)
+                    .expect("under tmp")
+                    .to_string_lossy()
+                    .into_owned();
                 let staged = fs::read(&path)?;
                 let target = live.join(&rel);
                 let action = match fs::read(&target) {
@@ -365,18 +518,13 @@ impl RestoreRun<'_> {
 
     /// Crash recovery (§9): every entry past INSTALLED but short of
     /// COMMITTED rolls back by default. Returns the rolled-back ids.
-    pub fn recover(
-        &self,
-        journal: &mut dyn RestoreJournal,
-    ) -> Result<Vec<String>, RestoreError> {
+    pub fn recover(&self, journal: &mut dyn RestoreJournal) -> Result<Vec<String>, RestoreError> {
         let states = journal.states();
         let mut rolled = Vec::new();
         for (entry_id, state) in states {
             if matches!(
                 state,
-                RestoreState::Installing
-                    | RestoreState::Installed
-                    | RestoreState::ValidatedOffline
+                RestoreState::Installing | RestoreState::Installed | RestoreState::ValidatedOffline
             ) {
                 self.rollback_entry(&entry_id, journal)?;
                 rolled.push(entry_id);
@@ -480,6 +628,34 @@ mod tests {
     }
 
     #[test]
+    fn selected_materialization_verifies_and_copies_only_requested_items() {
+        let root = tempdir("selected-materialization");
+        let (item, (oid, bytes)) = item_for("wal/session.wal", b"wal-bytes", [9; 16]);
+        let (other, (other_oid, other_bytes)) =
+            item_for("state/mc.sqlite3", b"state-bytes", [8; 16]);
+        let source = MemSource(HashMap::from([(oid, bytes), (other_oid, other_bytes)]));
+        let entries = vec![entry("session", vec![item, other])];
+        let copied =
+            materialize_selected(&entries, Some(&["wal/session.wal".into()]), &source, &root)
+                .unwrap();
+        assert_eq!(copied, vec!["wal/session.wal"]);
+        assert_eq!(
+            fs::read(root.join("wal/session.wal")).unwrap(),
+            b"wal-bytes"
+        );
+        assert!(!root.join("state/mc.sqlite3").exists());
+        assert!(matches!(
+            materialize_selected(
+                &entries,
+                Some(&["../escape".into()]),
+                &source,
+                &root.join("bad")
+            ),
+            Err(RestoreError::HostilePath(_))
+        ));
+    }
+
+    #[test]
     fn full_restore_commits_and_drops_undo() {
         let (work, live, source, entries) = run_setup("commit");
         // Pre-existing live state that must be parked then dropped.
@@ -495,7 +671,8 @@ mod tests {
         let mut j = MemJournal(BTreeMap::new());
         let report = run.prepare(&entries, &mut j).unwrap();
         assert!(report.is_empty());
-        run.install_entry("configs/tree", &mut j, &|_| Ok(())).unwrap();
+        run.install_entry("configs/tree", &mut j, &|_| Ok(()))
+            .unwrap();
 
         assert_eq!(j.0["configs/tree"], RestoreState::Committed);
         assert_eq!(fs::read(live.join("a.toml")).unwrap(), b"alpha = 2\n");
@@ -573,7 +750,10 @@ mod tests {
             let undo = run.undo_root("configs/tree");
             fs::create_dir_all(undo.parent().unwrap()).unwrap();
             fs::rename(&live, &undo).unwrap();
-            assert!(!live.exists(), "precondition: live path emptied by the swap");
+            assert!(
+                !live.exists(),
+                "precondition: live path emptied by the swap"
+            );
             let rolled = run.recover(&mut j).unwrap();
             assert_eq!(rolled, vec!["configs/tree".to_string()]);
             assert_eq!(
@@ -634,8 +814,10 @@ mod tests {
             retain_backup_dir: None,
         };
         let mut j = MemJournal(BTreeMap::new());
-        run.prepare(&[entry("configs/tree", vec![item.clone()])], &mut j).unwrap();
-        run.install_entry("configs/tree", &mut j, &|_| Ok(())).unwrap();
+        run.prepare(&[entry("configs/tree", vec![item.clone()])], &mut j)
+            .unwrap();
+        run.install_entry("configs/tree", &mut j, &|_| Ok(()))
+            .unwrap();
         assert_eq!(fs::read(live.join("big.bin")).unwrap(), full);
 
         // Corrupt the middle chunk: the item aborts, no partial file.
@@ -657,7 +839,11 @@ mod tests {
         let err = run.prepare(&[entry("configs/tree", vec![item])], &mut j);
         assert!(matches!(err, Err(RestoreError::ObjectCorrupt(_))));
         assert!(
-            !work2.join("tmp").join("configs_tree").join("big.bin").exists(),
+            !work2
+                .join("tmp")
+                .join("configs_tree")
+                .join("big.bin")
+                .exists(),
             "a corrupt reassembly must leave no partial file"
         );
     }
@@ -749,7 +935,12 @@ mod tests {
         let evil = live.join("evil");
         assert!(!evil.symlink_metadata().unwrap().file_type().is_symlink());
         assert_eq!(fs::read(&evil).unwrap(), b"/etc/passwd");
-        assert!(live.join("fine").symlink_metadata().unwrap().file_type().is_symlink());
+        assert!(live
+            .join("fine")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 
     /// Restoring into an ABSENT live root commits cleanly, and a
@@ -781,7 +972,10 @@ mod safety_tests {
 
     fn fixture(content: &[u8]) -> (MemSource, Vec<Entry>) {
         let (item, (oid, bytes)) = item_for("f", content, [1; 16]);
-        (MemSource(HashMap::from([(oid, bytes)])), vec![entry("e", vec![item])])
+        (
+            MemSource(HashMap::from([(oid, bytes)])),
+            vec![entry("e", vec![item])],
+        )
     }
 
     /// COMMITTED with a retain dir keeps the pre-restore state

@@ -13,14 +13,27 @@
 //!   lives in config — credentials never sit in config files).
 //! - meteredUploadOptin: §14 metered-network upload opt-in. OS path
 //!   signals are the primary truth; this only loosens, never tightens.
+//! - restoreKinds: ordered owner participants and artifact path templates for
+//!   cross-module `restore.unit` operations.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EngramConfig {
     pub worker_url: Option<String>,
     pub jwt_path: Option<PathBuf>,
     pub metered_upload_optin: bool,
+    pub restore_kinds: BTreeMap<String, Vec<RestoreParticipant>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreParticipant {
+    pub module: String,
+    pub paths: Option<Vec<String>>,
+    pub source: Option<String>,
 }
 
 #[derive(Debug)]
@@ -74,10 +87,114 @@ pub fn load(path: &Path) -> Result<Option<EngramConfig>, ConfigError> {
                     ConfigError::Malformed("meteredUploadOptin must be a boolean".into())
                 })?;
             }
+            "restoreKinds" => {
+                cfg.restore_kinds = parse_restore_kinds(val)?;
+            }
             other => return Err(ConfigError::UnknownKey(other.to_string())),
         }
     }
     Ok(Some(cfg))
+}
+
+fn parse_restore_kinds(
+    value: &serde_json::Value,
+) -> Result<BTreeMap<String, Vec<RestoreParticipant>>, ConfigError> {
+    let kinds = value
+        .as_object()
+        .ok_or_else(|| ConfigError::Malformed("restoreKinds must be an object".into()))?;
+    let mut parsed = BTreeMap::new();
+    for (kind, participants) in kinds {
+        if kind.trim().is_empty() {
+            return Err(ConfigError::Malformed(
+                "restoreKinds keys must be nonempty".into(),
+            ));
+        }
+        let participants = participants.as_array().ok_or_else(|| {
+            ConfigError::Malformed(format!("restoreKinds.{kind} must be an array"))
+        })?;
+        if participants.is_empty() {
+            return Err(ConfigError::Malformed(format!(
+                "restoreKinds.{kind} must contain at least one participant"
+            )));
+        }
+        let mut result = Vec::with_capacity(participants.len());
+        for (index, participant) in participants.iter().enumerate() {
+            let object = participant.as_object().ok_or_else(|| {
+                ConfigError::Malformed(format!("restoreKinds.{kind}[{index}] must be an object"))
+            })?;
+            for key in object.keys() {
+                if !matches!(key.as_str(), "module" | "paths" | "source") {
+                    return Err(ConfigError::UnknownKey(format!(
+                        "restoreKinds.{kind}[{index}].{key}"
+                    )));
+                }
+            }
+            let module = object
+                .get("module")
+                .and_then(serde_json::Value::as_str)
+                .filter(|module| !module.trim().is_empty())
+                .ok_or_else(|| {
+                    ConfigError::Malformed(format!(
+                        "restoreKinds.{kind}[{index}].module must be a nonempty string"
+                    ))
+                })?
+                .to_string();
+            let paths = match object.get("paths") {
+                None => None,
+                Some(value) => Some(parse_templates(
+                    value,
+                    &format!("restoreKinds.{kind}[{index}].paths"),
+                )?),
+            };
+            let source = match object.get("source") {
+                None => None,
+                Some(value) => Some(parse_template(
+                    value,
+                    &format!("restoreKinds.{kind}[{index}].source"),
+                )?),
+            };
+            result.push(RestoreParticipant {
+                module,
+                paths,
+                source,
+            });
+        }
+        parsed.insert(kind.clone(), result);
+    }
+    Ok(parsed)
+}
+
+fn parse_templates(value: &serde_json::Value, field: &str) -> Result<Vec<String>, ConfigError> {
+    let values = value
+        .as_array()
+        .ok_or_else(|| ConfigError::Malformed(format!("{field} must be an array of strings")))?;
+    if values.is_empty() {
+        return Err(ConfigError::Malformed(format!("{field} must not be empty")));
+    }
+    values
+        .iter()
+        .map(|value| parse_template(value, field))
+        .collect()
+}
+
+fn parse_template(value: &serde_json::Value, field: &str) -> Result<String, ConfigError> {
+    let template = value
+        .as_str()
+        .ok_or_else(|| ConfigError::Malformed(format!("{field} must contain strings")))?;
+    let without_id = template.replace("{id}", "");
+    if template.is_empty()
+        || template.starts_with('/')
+        || template
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "..")
+        || without_id.contains('{')
+        || without_id.contains('}')
+    {
+        return Err(ConfigError::Malformed(format!(
+            "{field} contains an invalid relative path template"
+        )));
+    }
+    Ok(template.to_string())
 }
 
 /// The conventional config path: ~/.config/cortexkit/engram.jsonc.
@@ -162,7 +279,10 @@ mod tests {
             }"#,
         );
         let cfg = load(&p).unwrap().unwrap();
-        assert_eq!(cfg.worker_url.as_deref(), Some("https://engram-worker.example.workers.dev"));
+        assert_eq!(
+            cfg.worker_url.as_deref(),
+            Some("https://engram-worker.example.workers.dev")
+        );
         assert!(cfg.metered_upload_optin);
     }
 
@@ -181,6 +301,46 @@ mod tests {
         let p = tmp("type.jsonc", r#"{"meteredUploadOptin": "yes"}"#);
         assert!(matches!(load(&p), Err(ConfigError::Malformed(_))));
         // Absent file = None, not error.
-        assert!(load(Path::new("/nonexistent/engram.jsonc")).unwrap().is_none());
+        assert!(load(Path::new("/nonexistent/engram.jsonc"))
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn restore_kinds_parse_in_config_order_and_reject_unknown_nested_keys() {
+        let p = tmp(
+            "restore.jsonc",
+            r#"{
+                "restoreKinds": {
+                    "session": [
+                        {"module": "subconscious-broca", "paths": ["wal/{id}.wal"], "source": "wal/{id}.wal"},
+                        {"module": "magic-context", "paths": ["state/mc.sqlite3"], "source": "state/mc.sqlite3"}
+                    ]
+                }
+            }"#,
+        );
+        let cfg = load(&p).unwrap().unwrap();
+        let participants = &cfg.restore_kinds["session"];
+        assert_eq!(participants[0].module, "subconscious-broca");
+        assert_eq!(participants[1].module, "magic-context");
+
+        let p = tmp(
+            "restore-unknown.jsonc",
+            r#"{"restoreKinds":{"session":[{"module":"broca","unexpected":true}]}}"#,
+        );
+        assert!(
+            matches!(load(&p), Err(ConfigError::UnknownKey(key)) if key.ends_with(".unexpected"))
+        );
+    }
+
+    #[test]
+    fn restore_templates_reject_traversal_and_absolute_paths() {
+        for template in [
+            r#"{"restoreKinds":{"session":[{"module":"broca","paths":["../wal/{id}.wal"]}]}}"#,
+            r#"{"restoreKinds":{"session":[{"module":"broca","source":"/tmp/{id}"}]}}"#,
+        ] {
+            let p = tmp("restore-hostile.jsonc", template);
+            assert!(matches!(load(&p), Err(ConfigError::Malformed(_))));
+        }
     }
 }
