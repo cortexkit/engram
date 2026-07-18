@@ -1301,22 +1301,24 @@ impl Gateway {
             .get(&req.signer_pubkey)
             .ok_or(GatewayError::Req(ReqError::UnauthorizedSigner))?;
         let op_class = session_op_class(req.operation, op_body)?;
-        let ack_through_seq = if op_class == crate::cloud::session_gateway::OP_CLASS_TOKEN_CAS {
-            crate::cloud::session_gateway::TokenCasRequest::ack_through_seq(op_body)
-                .map_err(|_| GatewayError::Malformed)?
-        } else {
-            0
-        };
-        let key = (pseudonym, op_class);
-        if let Some(unresolved) = self.state.unresolved_authorizations.get(&key).copied() {
-            if ack_through_seq < unresolved {
-                return Err(GatewayError::Precondition(
-                    "unresolved session authorization must be acknowledged first",
-                ));
+        let token_cas_key = if op_class == crate::cloud::session_gateway::OP_CLASS_TOKEN_CAS {
+            let ack_through_seq =
+                crate::cloud::session_gateway::TokenCasRequest::ack_through_seq(op_body)
+                    .map_err(|_| GatewayError::Malformed)?;
+            let key = (pseudonym, op_class);
+            if let Some(unresolved) = self.state.unresolved_authorizations.get(&key).copied() {
+                if ack_through_seq < unresolved {
+                    return Err(GatewayError::Precondition(
+                        "unresolved session authorization must be acknowledged first",
+                    ));
+                }
+                self.state.unresolved_authorizations.remove(&key);
+                self.mark_registers();
             }
-            self.state.unresolved_authorizations.remove(&key);
-            self.mark_registers();
-        }
+            Some(key)
+        } else {
+            None
+        };
         self.consume_authorization_nonce(req, now_do_ms)?;
         if self.state.handle_signing_key == [0; 32] {
             self.mint_handle_key()?;
@@ -1327,9 +1329,11 @@ impl Gateway {
             .checked_add(1)
             .ok_or(GatewayError::Precondition("authorization sequence exhausted"))?;
         let authorization_seq = self.state.authorization_seq_hi;
-        self.state
-            .unresolved_authorizations
-            .insert(key, authorization_seq);
+        if let Some(key) = token_cas_key {
+            self.state
+                .unresolved_authorizations
+                .insert(key, authorization_seq);
+        }
         let mut handle_id = [0u8; 16];
         OsRng.fill_bytes(&mut handle_id);
         let handle = crate::cloud::session_gateway::SessionHandle::sign(
@@ -4673,6 +4677,149 @@ mod tests {
         assert_eq!(
             gateway.snapshot().session_tail_ledger[&[0xB2; 16]].protection,
             SESSION_PROTECTION_PROVISIONAL
+        );
+    }
+
+    #[test]
+    fn unresolved_authorization_gate_is_token_cas_only() {
+        use crate::cloud::session_gateway::{TokenCasRequest, OP_CLASS_TOKEN_CAS};
+        use crate::cloud::token::{AncestryHeader, TokenBlob, TokenBody, TokenHints, TOKEN_FMT};
+        use crate::envelope::{Encoding, ObjectContext};
+
+        fn request(wire: &[u8]) -> SignedReq {
+            let req_len = u32::from_le_bytes(wire[..4].try_into().unwrap()) as usize;
+            crate::signed_req::req_from_bytes(&wire[4..4 + req_len]).unwrap()
+        }
+
+        fn token_body(device: &SigningKey, session_ref: [u8; 16], ack: u64) -> Vec<u8> {
+            let body = TokenBody {
+                fmt: TOKEN_FMT,
+                account_id: [0xAA; 16],
+                session_ref,
+                term: 1,
+                account_generation: 0,
+                holder: [0x01; 16],
+                token_seq: 1,
+                predecessor_token_hash: [0; 32],
+                control_head: [0x55; 32],
+                lineage_id: [0x66; 16],
+                last_seq: 1,
+                fence_epoch: 1,
+                folded_commit: None,
+                tails: Vec::new(),
+                hints: TokenHints {
+                    segment_id: [0x77; 16],
+                    end_offset: 1,
+                    end_hash: [0x88; 32],
+                },
+            };
+            let signed_token = body.sign(device).unwrap();
+            let object_id = [0xA2; 16];
+            let context = ObjectContext {
+                account_id: [0xAA; 16],
+                keyset_id: [0x99; 16],
+                key_epoch: 1,
+                object_type: ObjectType::Token,
+                object_id,
+                encoding: Encoding::Raw,
+            };
+            let blob = TokenBlob::seal(
+                object_id,
+                &[0xAB; 32],
+                &context,
+                &[0xBC; 24],
+                &signed_token,
+            )
+            .unwrap();
+            let header = AncestryHeader::sign(
+                body.header_body_with_predecessor_hash([0; 32]).unwrap(),
+                blob.wire_b3(),
+                None,
+                device,
+            )
+            .unwrap();
+            TokenCasRequest {
+                expected_term: 1,
+                expected_blob_b3: [0; 32],
+                new_blob: blob,
+                ancestry_header: header,
+                fold_marker: None,
+                protected_union: Vec::new(),
+            }
+            .encode_with_ack(ack)
+            .unwrap()
+        }
+
+        let (mut gateway, device, head) = fresh_with_genesis();
+        let session_ref = [0xA1; 16];
+        let mut register = vec![2u8];
+        register.extend_from_slice(&session_ref);
+        let wire = signed(&device, Operation::TokenHeadCas, [0; 32], &register, head, 50);
+        assert!(matches!(gateway.process(&wire, 100), Ok(GatewayOk::SessionRegistered { .. })));
+
+        let renew_body = vec![0u8; 9];
+        for nonce in [51, 52] {
+            let wire = signed(
+                &device,
+                Operation::LeaseRenew,
+                [0; 32],
+                &renew_body,
+                head,
+                nonce,
+            );
+            gateway
+                .authorize_session_op(&request(&wire), &renew_body, session_ref, 100)
+                .unwrap();
+        }
+        assert!(gateway.snapshot().unresolved_authorizations.is_empty());
+
+        let first_body = token_body(&device, session_ref, 0);
+        let first_wire = signed(
+            &device,
+            Operation::TokenHeadCas,
+            [0; 32],
+            &first_body,
+            head,
+            53,
+        );
+        let first = gateway
+            .authorize_session_op(&request(&first_wire), &first_body, session_ref, 100)
+            .unwrap();
+        assert_eq!(
+            gateway.snapshot().unresolved_authorizations[&([0x01; 16], OP_CLASS_TOKEN_CAS)],
+            first.authorization_seq
+        );
+
+        let second_wire = signed(
+            &device,
+            Operation::TokenHeadCas,
+            [0; 32],
+            &first_body,
+            head,
+            54,
+        );
+        assert_eq!(
+            gateway.authorize_session_op(&request(&second_wire), &first_body, session_ref, 100),
+            Err(GatewayError::Precondition(
+                "unresolved session authorization must be acknowledged first"
+            ))
+        );
+
+        let acked_body = token_body(&device, session_ref, first.authorization_seq);
+        let acked_wire = signed(
+            &device,
+            Operation::TokenHeadCas,
+            [0; 32],
+            &acked_body,
+            head,
+            55,
+        );
+        let acked = gateway
+            .authorize_session_op(&request(&acked_wire), &acked_body, session_ref, 100)
+            .unwrap();
+        assert_eq!(
+            gateway.snapshot().unresolved_authorizations[&([0x01; 16], OP_CLASS_TOKEN_CAS)],
+            acked.authorization_seq
         );
     }
 
