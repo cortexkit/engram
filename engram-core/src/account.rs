@@ -47,7 +47,7 @@ pub struct GenesisEntropy {
 /// rules): keyset, epoch set, BMKs, recovery privkey, genesis hash.
 /// Roster/roots snapshots join as those planes go live — the encoding
 /// is length-prefixed per section so additions are structural.
-fn wrapper_payload(
+pub fn build_wrapper_payload(
     keyset_id: &[u8; 16],
     bmks: &[(u32, [u8; 32])],
     recovery_key: &SigningKey,
@@ -95,7 +95,11 @@ pub fn parse_wrapper_payload(payload: &[u8]) -> Option<WrapperPayload> {
     if at != payload.len() {
         return None; // trailing bytes = malformed
     }
-    Some(WrapperPayload { bmks, recovery_seed, genesis_hash })
+    Some(WrapperPayload {
+        bmks,
+        recovery_seed,
+        genesis_hash,
+    })
 }
 
 /// The genesis ceremony (§2.5): mint everything, seal the wrapper,
@@ -135,7 +139,7 @@ pub fn create_account(
     );
     let genesis_hash = crate::control::record_hash(&genesis);
 
-    let payload = wrapper_payload(&e.keyset_id, &[(0, e.bmk)], &recovery_key, &genesis_hash);
+    let payload = build_wrapper_payload(&e.keyset_id, &[(0, e.bmk)], &recovery_key, &genesis_hash);
     let wrapper_wire = seal_wrapper(
         &recovery_code,
         &account_id,
@@ -220,14 +224,21 @@ mod tests {
 
         // Recovery path: code opens the wrapper; payload parses; the
         // recovered BMK passes the SAME check enrollment uses.
-        let (epoch, payload) =
-            open_wrapper(&out.recovery_code, &[0xAA; 16], &[0xBB; 16], &out.wrapper_wire)
-                .unwrap();
+        let (epoch, payload) = open_wrapper(
+            &out.recovery_code,
+            &[0xAA; 16],
+            &[0xBB; 16],
+            &out.wrapper_wire,
+        )
+        .unwrap();
         assert_eq!(epoch, 0);
         let parsed = parse_wrapper_payload(&payload).unwrap();
         assert_eq!(parsed.bmks, vec![(0, [0x42; 32])]);
         assert_eq!(parsed.recovery_seed, [0x99; 32]);
-        assert_eq!(parsed.genesis_hash, crate::control::record_hash(&out.genesis));
+        assert_eq!(
+            parsed.genesis_hash,
+            crate::control::record_hash(&out.genesis)
+        );
         assert_eq!(verify_transferred_bmks(&state, &parsed.bmks), Ok(()));
     }
 
@@ -257,9 +268,13 @@ mod tests {
         assert!(parse_wrapper_payload(&p).is_none());
         // Trailing garbage.
         let out = create_account([0xAA; 16], entropy(), ArgonParams::default(), 1).unwrap();
-        let (_, payload) =
-            open_wrapper(&out.recovery_code, &[0xAA; 16], &[0xBB; 16], &out.wrapper_wire)
-                .unwrap();
+        let (_, payload) = open_wrapper(
+            &out.recovery_code,
+            &[0xAA; 16],
+            &[0xBB; 16],
+            &out.wrapper_wire,
+        )
+        .unwrap();
         let mut extended = payload.clone();
         extended.push(0);
         assert!(parse_wrapper_payload(&extended).is_none());
@@ -410,8 +425,16 @@ mod recover_tests {
         let (out, account_id, chain) = fixture();
         // Wrong code.
         assert_eq!(
-            recover_account(&chain, &out.wrapper_wire, "AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA", account_id, [0x55; 32], [0x66; 16], 2)
-                .err(),
+            recover_account(
+                &chain,
+                &out.wrapper_wire,
+                "AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA",
+                account_id,
+                [0x55; 32],
+                [0x66; 16],
+                2
+            )
+            .err(),
             Some(RecoverError::WrapperRejected)
         );
         // Wrapper from a DIFFERENT account paired with this chain.
@@ -428,8 +451,16 @@ mod recover_tests {
         };
         let other = create_account([0xAB; 16], e2, ArgonParams::default(), 1).unwrap();
         assert_eq!(
-            recover_account(&chain, &other.wrapper_wire, &other.recovery_code, account_id, [0x55; 32], [0x66; 16], 2)
-                .err(),
+            recover_account(
+                &chain,
+                &other.wrapper_wire,
+                &other.recovery_code,
+                account_id,
+                [0x55; 32],
+                [0x66; 16],
+                2
+            )
+            .err(),
             Some(RecoverError::WrapperRejected),
             "cross-account wrapper must fail the AAD, not decrypt"
         );

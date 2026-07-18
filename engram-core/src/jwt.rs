@@ -186,11 +186,14 @@ pub fn verify_jwt(
                 .collect()
         })
         .unwrap_or_default();
-    Ok(Claims { sub: sub.to_string(), ent })
+    Ok(Claims {
+        sub: sub.to_string(),
+        ent,
+    })
 }
 
 /// Base64url (RFC 4648 §5, no padding) decode.
-fn b64url_decode(s: &str) -> Option<Vec<u8>> {
+pub fn b64url_decode(s: &str) -> Option<Vec<u8>> {
     let val = |c: u8| -> Option<u32> {
         Some(match c {
             b'A'..=b'Z' => (c - b'A') as u32,
@@ -332,22 +335,30 @@ mod tests {
 
         // alg confusion: HS256/none rejected at parse.
         for alg in ["HS256", "none", "RS256"] {
-            let h = b64url_encode(
-                format!(r#"{{"alg":"{alg}","kid":"2026-07-a"}}"#).as_bytes(),
-            );
+            let h = b64url_encode(format!(r#"{{"alg":"{alg}","kid":"2026-07-a"}}"#).as_bytes());
             let p = b64url_encode(serde_json::to_string(&good_claims()).unwrap().as_bytes());
             let t = format!("{h}.{p}.AAAA");
-            assert_eq!(verify_jwt(&t, &jwks, iss, aud, now), Err(JwtError::BadAlg), "{alg}");
+            assert_eq!(
+                verify_jwt(&t, &jwks, iss, aud, now),
+                Err(JwtError::BadAlg),
+                "{alg}"
+            );
         }
 
         // Unknown kid.
         let t = token(&k1, "2026-06-retired", good_claims());
-        assert_eq!(verify_jwt(&t, &jwks, iss, aud, now), Err(JwtError::UnknownKid));
+        assert_eq!(
+            verify_jwt(&t, &jwks, iss, aud, now),
+            Err(JwtError::UnknownKid)
+        );
 
         // Signature from a key not in the JWKS (kid spoofed).
         let outsider = SigningKey::from_bytes(&[0x66; 32]);
         let t = token(&outsider, "2026-07-a", good_claims());
-        assert_eq!(verify_jwt(&t, &jwks, iss, aud, now), Err(JwtError::BadSignature));
+        assert_eq!(
+            verify_jwt(&t, &jwks, iss, aud, now),
+            Err(JwtError::BadSignature)
+        );
 
         // Expired.
         let t = token(&k1, "2026-07-a", good_claims());
@@ -360,17 +371,26 @@ mod tests {
         let mut c = good_claims();
         c["iss"] = serde_json::json!("https://evil.example");
         let t = token(&k1, "2026-07-a", c);
-        assert_eq!(verify_jwt(&t, &jwks, iss, aud, now), Err(JwtError::WrongIssuer));
+        assert_eq!(
+            verify_jwt(&t, &jwks, iss, aud, now),
+            Err(JwtError::WrongIssuer)
+        );
         let mut c = good_claims();
         c["aud"] = serde_json::json!("other");
         let t = token(&k1, "2026-07-a", c);
-        assert_eq!(verify_jwt(&t, &jwks, iss, aud, now), Err(JwtError::WrongAudience));
+        assert_eq!(
+            verify_jwt(&t, &jwks, iss, aud, now),
+            Err(JwtError::WrongAudience)
+        );
 
         // Missing sub.
         let mut c = good_claims();
         c.as_object_mut().unwrap().remove("sub");
         let t = token(&k1, "2026-07-a", c);
-        assert_eq!(verify_jwt(&t, &jwks, iss, aud, now), Err(JwtError::NoSubject));
+        assert_eq!(
+            verify_jwt(&t, &jwks, iss, aud, now),
+            Err(JwtError::NoSubject)
+        );
 
         // Tampered payload.
         let t = token(&k1, "2026-07-a", good_claims());
@@ -380,7 +400,10 @@ mod tests {
         let forged = b64url_encode(serde_json::to_string(&c).unwrap().as_bytes());
         parts[1] = &forged;
         let t2 = parts.join(".");
-        assert_eq!(verify_jwt(&t2, &jwks, iss, aud, now), Err(JwtError::BadSignature));
+        assert_eq!(
+            verify_jwt(&t2, &jwks, iss, aud, now),
+            Err(JwtError::BadSignature)
+        );
     }
 
     #[test]

@@ -16,6 +16,7 @@ engram-store = { path = "../engram-store" }
 cortexkit-store-types = { workspace = true }
 blake3 = { workspace = true }
 ed25519-dalek = { workspace = true }
+x25519-dalek = { workspace = true }
 reqwest = { workspace = true }
 getrandom = { workspace = true }
 serde = { workspace = true }

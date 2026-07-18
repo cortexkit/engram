@@ -31,9 +31,10 @@ use rusqlite::{params, OptionalExtension};
 
 const NS: &str = "engram";
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    statements: r#"
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        statements: r#"
         CREATE TABLE generations (
             device_seq INTEGER PRIMARY KEY AUTOINCREMENT,  -- §6 writer.device_seq:
                                                            -- monotonic, never reused
@@ -86,20 +87,20 @@ const MIGRATIONS: &[Migration] = &[Migration {
             updated_at INTEGER NOT NULL
         ) STRICT;
     "#,
-},
-Migration {
-    version: 2,
-    statements: r#"
+    },
+    Migration {
+        version: 2,
+        statements: r#"
         CREATE TABLE journal_chain (
             id INTEGER PRIMARY KEY CHECK (id = 1),  -- single-row cursor
             next_seq INTEGER NOT NULL,
             prev_object_id BLOB NOT NULL             -- 16 bytes
         ) STRICT;
     "#,
-},
-Migration {
-    version: 3,
-    statements: r#"
+    },
+    Migration {
+        version: 3,
+        statements: r#"
         CREATE TABLE gc_plan_wal (
             plan_digest BLOB PRIMARY KEY,
             phase INTEGER NOT NULL CHECK (phase IN (1, 2)),
@@ -120,9 +121,9 @@ Migration {
             completed_at INTEGER NOT NULL
         ) STRICT;
     "#,
-},
-Migration {
-    version: 4,
+    },
+    Migration {
+        version: 4,
         statements: r#"
         ALTER TABLE lease_state ADD COLUMN classification_term INTEGER;
         ALTER TABLE lease_state ADD COLUMN classification_token_hash BLOB;
@@ -193,7 +194,43 @@ Migration {
             session_ref BLOB PRIMARY KEY,
             uploaded_through INTEGER NOT NULL
         ) STRICT;
-        "#,
+    "#,
+    },
+    Migration {
+        version: 8,
+        statements: r#"
+        CREATE TABLE pending_enrollment (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            account_id BLOB NOT NULL,
+            request_digest BLOB NOT NULL UNIQUE,
+            request_blob BLOB NOT NULL,
+            ephemeral_secret BLOB NOT NULL,
+            device_seed BLOB NOT NULL,
+            created_at INTEGER NOT NULL
+        ) STRICT;
+
+        CREATE TABLE consumed_enrollments (
+            request_digest BLOB PRIMARY KEY,
+            consumed_at INTEGER NOT NULL
+        ) STRICT;
+
+        CREATE TABLE cloud_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            purged INTEGER NOT NULL DEFAULT 0
+        ) STRICT;
+    "#,
+    },
+    Migration {
+        version: 9,
+        statements: r#"
+        CREATE TABLE pending_recovery_confirm (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            account_id BLOB NOT NULL,
+            code_hash BLOB NOT NULL,
+            key_epoch INTEGER NOT NULL,
+            created_at INTEGER NOT NULL
+        ) STRICT;
+    "#,
     },
     Migration {
         version: 8,
@@ -371,6 +408,24 @@ pub struct RestoreUnitRow {
 /// id is the §4.2 key-derivation context, so both travel together).
 pub type SealedBlob = ([u8; 16], Vec<u8>);
 
+/// The one active request retained by an unenrolled device.  The secret
+/// arrays are needed after restart to finish the user-mediated exchange.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingEnrollmentRow {
+    pub account_id: [u8; 16],
+    pub request_digest: [u8; 32],
+    pub request_blob: Vec<u8>,
+    pub ephemeral_secret: [u8; 32],
+    pub device_seed: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRecoveryConfirm {
+    pub account_id: [u8; 16],
+    pub code_hash: [u8; 32],
+    pub key_epoch: u32,
+}
+
 /// Durable local plan ordering. Bytes remain immutable for the lifetime of a
 /// digest; only this state column advances.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -496,7 +551,10 @@ impl EngramStore {
 
     pub fn delete_staging_journal(&self, pub_id: [u8; 16]) -> Result<(), EngramStoreError> {
         self.inner.with_conn_fenced(|conn| {
-            conn.execute("DELETE FROM staging_journal WHERE pub_id = ?1", params![pub_id])?;
+            conn.execute(
+                "DELETE FROM staging_journal WHERE pub_id = ?1",
+                params![pub_id],
+            )?;
             Ok(())
         })?;
         Ok(())
@@ -515,31 +573,29 @@ impl EngramStore {
         entry_count: u64,
         staged_bytes: u64,
     ) -> Result<u64, EngramStoreError> {
-        self.inner.with_conn_fenced(|conn| {
-            conn.execute(
-                "INSERT INTO generations
+        self.inner
+            .with_conn_fenced(|conn| {
+                conn.execute(
+                    "INSERT INTO generations
                    (pub_id, commit_hash, manifest_object_id, entry_count, staged_bytes,
                     published, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, 0, unixepoch())",
-                params![
-                    pub_id,
-                    commit_hash,
-                    manifest_object_id,
-                    entry_count as i64,
-                    staged_bytes as i64
-                ],
-            )?;
-            Ok(conn.last_insert_rowid() as u64)
-        })
-        .map_err(Into::into)
+                    params![
+                        pub_id,
+                        commit_hash,
+                        manifest_object_id,
+                        entry_count as i64,
+                        staged_bytes as i64
+                    ],
+                )?;
+                Ok(conn.last_insert_rowid() as u64)
+            })
+            .map_err(Into::into)
     }
 
     /// One generation by seq (latest when None): (device_seq, pub_id,
     /// commit_hash, manifest_object_id).
-    pub fn generation(
-        &self,
-        seq: Option<u64>,
-    ) -> Result<Option<GenerationRow>, EngramStoreError> {
+    pub fn generation(&self, seq: Option<u64>) -> Result<Option<GenerationRow>, EngramStoreError> {
         let row = self.inner.with_conn(|conn| {
             let map = |r: &rusqlite::Row<'_>| {
                 Ok((
@@ -575,14 +631,17 @@ impl EngramStore {
             h.copy_from_slice(&hash);
             let mut m = [0u8; 16];
             m.copy_from_slice(&moid);
-            GenerationRow { device_seq: seq, pub_id: p, commit_hash: h, manifest_object_id: m }
+            GenerationRow {
+                device_seq: seq,
+                pub_id: p,
+                commit_hash: h,
+                manifest_object_id: m,
+            }
         }))
     }
 
     /// The latest generation row: (device_seq, commit_hash, published).
-    pub fn latest_generation(
-        &self,
-    ) -> Result<Option<(u64, [u8; 32], bool)>, EngramStoreError> {
+    pub fn latest_generation(&self) -> Result<Option<(u64, [u8; 32], bool)>, EngramStoreError> {
         let row = self.inner.with_conn(|conn| {
             Ok(conn
                 .query_row(
@@ -623,10 +682,7 @@ impl EngramStore {
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(ids)
         })?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|v| v.try_into().ok())
-            .collect())
+        Ok(rows.into_iter().filter_map(|v| v.try_into().ok()).collect())
     }
 
     /// This device's §12.4 journal-chain cursor: (next_seq,
@@ -744,7 +800,9 @@ impl EngramStore {
         wal_digest: [u8; 32],
     ) -> Result<(), EngramStoreError> {
         if !matches!(phase, 1 | 2) {
-            return Err(EngramStoreError::InvalidData("invalid GC sweep phase".into()));
+            return Err(EngramStoreError::InvalidData(
+                "invalid GC sweep phase".into(),
+            ));
         }
         self.inner.with_conn_fenced(|conn| {
             conn.execute(
@@ -774,7 +832,8 @@ impl EngramStore {
                 .try_into()
                 .map_err(|_| EngramStoreError::InvalidData("invalid sweep WAL digest".into()))?;
             Ok(GcSweepRow {
-                phase: u8::try_from(phase).map_err(|_| EngramStoreError::InvalidData("invalid sweep phase".into()))?,
+                phase: u8::try_from(phase)
+                    .map_err(|_| EngramStoreError::InvalidData("invalid sweep phase".into()))?,
                 plan_digest,
                 wal_digest,
                 completed_at,
@@ -806,24 +865,25 @@ impl EngramStore {
     /// All rows of a restore run — crash recovery reads this to decide
     /// what rolls back (INSTALLED-not-COMMITTED per §9).
     pub fn restore_rows(&self, restore_id: [u8; 16]) -> Result<Vec<RestoreRow>, EngramStoreError> {
-        self.inner.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT entry_id, state, detail_blob FROM restore_journal
+        self.inner
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT entry_id, state, detail_blob FROM restore_journal
                  WHERE restore_id = ?1 ORDER BY entry_id",
-            )?;
-            let rows = stmt
-                .query_map(params![restore_id], |r| {
-                    Ok(RestoreRow {
-                        restore_id,
-                        entry_id: r.get(0)?,
-                        state: r.get(1)?,
-                        detail_blob: r.get(2)?,
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
-        })
-        .map_err(Into::into)
+                )?;
+                let rows = stmt
+                    .query_map(params![restore_id], |r| {
+                        Ok(RestoreRow {
+                            restore_id,
+                            entry_id: r.get(0)?,
+                            state: r.get(1)?,
+                            detail_blob: r.get(2)?,
+                        })
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .map_err(Into::into)
     }
 
     // ---- cross-module unit restore ---------------------------------------
@@ -992,7 +1052,9 @@ impl EngramStore {
 
     pub fn put_gc_plan_wal(&self, row: &GcPlanWalRow) -> Result<(), EngramStoreError> {
         if !matches!(row.phase, 1 | 2) {
-            return Err(EngramStoreError::InvalidData("GC WAL phase must be Q or D".into()));
+            return Err(EngramStoreError::InvalidData(
+                "GC WAL phase must be Q or D".into(),
+            ));
         }
         self.inner.with_conn_fenced(|conn| {
             conn.execute(
@@ -1015,7 +1077,10 @@ impl EngramStore {
                 if existing.phase == row.phase
                     && existing.plan_body == row.plan_body
                     && existing.control_record == row.control_record
-                    && existing.state == row.state => Ok(()),
+                    && existing.state == row.state =>
+            {
+                Ok(())
+            }
             Some(_) => Err(EngramStoreError::InvalidData(
                 "GC WAL digest is already bound to different bytes or state".into(),
             )),
@@ -1087,7 +1152,8 @@ impl EngramStore {
 
     pub fn gc_plan_wal_rows(&self) -> Result<Vec<GcPlanWalRow>, EngramStoreError> {
         let digests = self.inner.with_conn(|conn| {
-            let mut statement = conn.prepare("SELECT plan_digest FROM gc_plan_wal ORDER BY updated_at, plan_digest")?;
+            let mut statement = conn
+                .prepare("SELECT plan_digest FROM gc_plan_wal ORDER BY updated_at, plan_digest")?;
             let rows = statement
                 .query_map([], |row| row.get::<_, Vec<u8>>(0))?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1218,7 +1284,13 @@ impl EngramStore {
         }).map_err(Into::into)
     }
 
-    pub fn put_classification(&self, session_ref: [u8; 16], term: u64, base_token_hash: [u8; 32], cloud_durable: bool) -> Result<(), EngramStoreError> {
+    pub fn put_classification(
+        &self,
+        session_ref: [u8; 16],
+        term: u64,
+        base_token_hash: [u8; 32],
+        cloud_durable: bool,
+    ) -> Result<(), EngramStoreError> {
         self.inner.with_conn_fenced(|conn| {
             conn.execute("UPDATE lease_state SET classification_term = ?2, classification_token_hash = ?3, classification_cloud_durable = ?4, updated_at = unixepoch() WHERE session_ref = ?1", params![session_ref, term as i64, base_token_hash, i64::from(cloud_durable)])?;
             Ok(())
@@ -1255,11 +1327,18 @@ impl EngramStore {
         Ok(())
     }
 
-    pub fn session_root(&self, session_ref: [u8; 16]) -> Result<Option<SessionRootRow>, EngramStoreError> {
+    pub fn session_root(
+        &self,
+        session_ref: [u8; 16],
+    ) -> Result<Option<SessionRootRow>, EngramStoreError> {
         self.inner.with_conn(|conn| Ok(conn.query_row("SELECT last_verified_token_hash, token_seq FROM session_roots WHERE session_ref = ?1", params![session_ref], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?))).ok().map(|(hash, seq)| SessionRootRow { session_ref, last_verified_token_hash: hash.try_into().unwrap_or([0; 32]), token_seq: seq as u64 }))).map_err(Into::into)
     }
 
-    pub fn fork_nonce(&self, session_ref: [u8; 16], base_token_hash: [u8; 32]) -> Result<[u8; 16], EngramStoreError> {
+    pub fn fork_nonce(
+        &self,
+        session_ref: [u8; 16],
+        base_token_hash: [u8; 32],
+    ) -> Result<[u8; 16], EngramStoreError> {
         self.inner.with_conn_fenced(|conn| {
             conn.execute("INSERT OR IGNORE INTO fork_nonces(session_ref,base_token_hash,nonce) VALUES(?1,?2,randomblob(16))", params![session_ref, base_token_hash])?;
             let nonce: Vec<u8> = conn.query_row("SELECT nonce FROM fork_nonces WHERE session_ref = ?1 AND base_token_hash = ?2", params![session_ref, base_token_hash], |r| r.get(0))?;
@@ -1291,10 +1370,7 @@ impl EngramStore {
         Ok(())
     }
 
-    pub fn writer_claim_seq(
-        &self,
-        session_ref: [u8; 16],
-    ) -> Result<Option<u64>, EngramStoreError> {
+    pub fn writer_claim_seq(&self, session_ref: [u8; 16]) -> Result<Option<u64>, EngramStoreError> {
         self.inner
             .with_conn(|conn| {
                 Ok(conn
@@ -1324,11 +1400,11 @@ impl EngramStore {
                     params![session_ref],
                     |row| row.get::<_, i64>(0),
                 )? as u64;
-                let seq = previous
-                    .checked_add(1)
-                    .ok_or_else(|| rusqlite::Error::ToSqlConversionFailure(Box::new(
-                        std::io::Error::other("session WAL sequence exhausted"),
-                    )))?;
+                let seq = previous.checked_add(1).ok_or_else(|| {
+                    rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
+                        "session WAL sequence exhausted",
+                    )))
+                })?;
                 conn.execute(
                     "INSERT INTO session_wal_records(session_ref,seq,bytes) VALUES(?1,?2,?3)",
                     params![session_ref, seq as i64, bytes],
@@ -1338,10 +1414,7 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
-    pub fn session_wal_watermark(
-        &self,
-        session_ref: [u8; 16],
-    ) -> Result<u64, EngramStoreError> {
+    pub fn session_wal_watermark(&self, session_ref: [u8; 16]) -> Result<u64, EngramStoreError> {
         self.inner
             .with_conn(|conn| {
                 conn.query_row(
@@ -1365,34 +1438,37 @@ impl EngramStore {
                 "invalid session WAL range".into(),
             ));
         }
-        self.inner.with_conn(|conn| {
-            let mut statement = conn.prepare(
-                "SELECT seq,bytes FROM session_wal_records
+        self.inner
+            .with_conn(|conn| {
+                let mut statement = conn.prepare(
+                    "SELECT seq,bytes FROM session_wal_records
                  WHERE session_ref=?1 AND seq>=?2 AND seq<=?3 ORDER BY seq",
-            )?;
-            let rows = statement
-                .query_map(params![session_ref, from_seq as i64, through_seq as i64], |row| {
-                    Ok((row.get::<_, i64>(0)? as u64, row.get::<_, Vec<u8>>(1)?))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut expected = from_seq;
-            let mut bytes = Vec::new();
-            for (seq, record) in rows {
-                if seq != expected {
+                )?;
+                let rows = statement
+                    .query_map(
+                        params![session_ref, from_seq as i64, through_seq as i64],
+                        |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, Vec<u8>>(1)?)),
+                    )?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut expected = from_seq;
+                let mut bytes = Vec::new();
+                for (seq, record) in rows {
+                    if seq != expected {
+                        return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                            std::io::Error::other("session WAL range has a gap"),
+                        )));
+                    }
+                    expected = expected.saturating_add(1);
+                    bytes.extend_from_slice(&record);
+                }
+                if expected != through_seq.saturating_add(1) {
                     return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
-                        std::io::Error::other("session WAL range has a gap"),
+                        std::io::Error::other("session WAL range is incomplete"),
                     )));
                 }
-                expected = expected.saturating_add(1);
-                bytes.extend_from_slice(&record);
-            }
-            if expected != through_seq.saturating_add(1) {
-                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
-                    std::io::Error::other("session WAL range is incomplete"),
-                )));
-            }
-            Ok(bytes)
-        }).map_err(Into::into)
+                Ok(bytes)
+            })
+            .map_err(Into::into)
     }
 
     pub fn put_writer_uploaded_through(
@@ -1427,6 +1503,174 @@ impl EngramStore {
                     .map(|value| value as u64))
             })
             .map_err(Into::into)
+    }
+
+    // ---- lifecycle ceremony state ---------------------------------------
+
+    pub fn put_pending_enrollment(
+        &self,
+        row: &PendingEnrollmentRow,
+    ) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            let existing: Option<Vec<u8>> = conn
+                .query_row("SELECT request_digest FROM pending_enrollment WHERE id = 1", [], |r| r.get(0))
+                .optional()?;
+            if existing.is_some() {
+                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                    std::io::Error::other("an enrollment request is already active"),
+                )));
+            }
+            conn.execute(
+                "INSERT INTO pending_enrollment(id,account_id,request_digest,request_blob,ephemeral_secret,device_seed,created_at)
+                 VALUES(1,?1,?2,?3,?4,?5,unixepoch())",
+                params![row.account_id, row.request_digest, row.request_blob, row.ephemeral_secret, row.device_seed],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn pending_enrollment(&self) -> Result<Option<PendingEnrollmentRow>, EngramStoreError> {
+        self.inner.with_conn(|conn| {
+            let row = conn.query_row(
+                "SELECT account_id,request_digest,request_blob,ephemeral_secret,device_seed FROM pending_enrollment WHERE id = 1",
+                [],
+                |r| Ok((
+                    r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, Vec<u8>>(3)?, r.get::<_, Vec<u8>>(4)?,
+                )),
+            ).optional()?;
+            row.map(|(account, digest, blob, ephemeral, device)| {
+                fn fixed<const N: usize>(value: Vec<u8>, label: &str) -> Result<[u8; N], rusqlite::Error> {
+                    value.try_into().map_err(|_| rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(label))))
+                }
+                Ok(PendingEnrollmentRow {
+                    account_id: fixed(account, "invalid pending account")?,
+                    request_digest: fixed(digest, "invalid pending digest")?,
+                    request_blob: blob,
+                    ephemeral_secret: fixed(ephemeral, "invalid pending ephemeral secret")?,
+                    device_seed: fixed(device, "invalid pending device seed")?,
+                })
+            }).transpose()
+        }).map_err(Into::into)
+    }
+
+    pub fn clear_pending_enrollment(
+        &self,
+        request_digest: [u8; 32],
+    ) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "DELETE FROM pending_enrollment WHERE request_digest = ?1",
+                params![request_digest],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn enrollment_digest_consumed(
+        &self,
+        request_digest: [u8; 32],
+    ) -> Result<bool, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT 1 FROM consumed_enrollments WHERE request_digest = ?1",
+                        params![request_digest],
+                        |_| Ok(true),
+                    )
+                    .optional()?
+                    .unwrap_or(false))
+            })
+            .map_err(Into::into)
+    }
+
+    pub fn consume_enrollment_digest(
+        &self,
+        request_digest: [u8; 32],
+    ) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            let inserted = conn.execute(
+                "INSERT INTO consumed_enrollments(request_digest,consumed_at) VALUES(?1,unixepoch()) ON CONFLICT(request_digest) DO NOTHING",
+                params![request_digest],
+            )?;
+            if inserted == 0 {
+                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                    std::io::Error::other("enrollment request was already approved"),
+                )));
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn mark_cloud_purged(&self) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute("INSERT INTO cloud_state(id,purged) VALUES(1,1) ON CONFLICT(id) DO UPDATE SET purged=1", [])?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn cloud_purged(&self) -> Result<bool, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                Ok(conn
+                    .query_row("SELECT purged FROM cloud_state WHERE id = 1", [], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .optional()?
+                    .unwrap_or(0)
+                    != 0)
+            })
+            .map_err(Into::into)
+    }
+
+    pub fn put_pending_recovery_confirm(
+        &self,
+        row: &PendingRecoveryConfirm,
+    ) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO pending_recovery_confirm(id,account_id,code_hash,key_epoch,created_at) VALUES(1,?1,?2,?3,unixepoch())
+                 ON CONFLICT(id) DO UPDATE SET account_id=excluded.account_id,code_hash=excluded.code_hash,key_epoch=excluded.key_epoch,created_at=excluded.created_at",
+                params![row.account_id, row.code_hash, row.key_epoch as i64],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn pending_recovery_confirm(
+        &self,
+    ) -> Result<Option<PendingRecoveryConfirm>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                conn.query_row(
+                "SELECT account_id,code_hash,key_epoch FROM pending_recovery_confirm WHERE id=1",
+                [],
+                |r| {
+                    let account: Vec<u8> = r.get(0)?;
+                    let hash: Vec<u8> = r.get(1)?;
+                    Ok(PendingRecoveryConfirm {
+                        account_id: account.try_into().map_err(|_| rusqlite::Error::InvalidQuery)?,
+                        code_hash: hash.try_into().map_err(|_| rusqlite::Error::InvalidQuery)?,
+                        key_epoch: r.get::<_, i64>(2)? as u32,
+                    })
+                },
+            ).optional()
+            })
+            .map_err(Into::into)
+    }
+
+    pub fn clear_pending_recovery_confirm(&self) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute("DELETE FROM pending_recovery_confirm WHERE id=1", [])?;
+            Ok(())
+        })?;
+        Ok(())
     }
 
     pub fn get_lease_state(
@@ -1520,15 +1764,21 @@ mod tests {
     fn generation_ledger_monotonic_seq() {
         let (_dir, s) = store();
         assert!(s.latest_generation().unwrap().is_none());
-        let seq1 = s.record_generation([1; 16], [0xA1; 32], [0xB1; 16], 3, 1000).unwrap();
-        let seq2 = s.record_generation([2; 16], [0xA2; 32], [0xB2; 16], 3, 1000).unwrap();
+        let seq1 = s
+            .record_generation([1; 16], [0xA1; 32], [0xB1; 16], 3, 1000)
+            .unwrap();
+        let seq2 = s
+            .record_generation([2; 16], [0xA2; 32], [0xB2; 16], 3, 1000)
+            .unwrap();
         assert!(seq2 > seq1, "device_seq must advance");
         let (seq, hash, published) = s.latest_generation().unwrap().unwrap();
         assert_eq!(seq, seq2);
         assert_eq!(hash, [0xA2; 32]);
         assert!(!published);
         // Duplicate pub_id refused (one generation per publication).
-        assert!(s.record_generation([2; 16], [0xA3; 32], [0xB3; 16], 1, 1).is_err());
+        assert!(s
+            .record_generation([2; 16], [0xA3; 32], [0xB3; 16], 1, 1)
+            .is_err());
     }
 
     #[test]
@@ -1558,12 +1808,14 @@ mod tests {
     fn staging_journal_roundtrip_and_delete() {
         let (_dir, s) = store();
         assert!(s.get_staging_journal([1; 16]).unwrap().is_none());
-        s.put_staging_journal([1; 16], [2; 16], b"sealed-bytes").unwrap();
+        s.put_staging_journal([1; 16], [2; 16], b"sealed-bytes")
+            .unwrap();
         let (oid, blob) = s.get_staging_journal([1; 16]).unwrap().unwrap();
         assert_eq!(oid, [2; 16]);
         assert_eq!(blob, b"sealed-bytes");
         // Upsert replaces.
-        s.put_staging_journal([1; 16], [3; 16], b"resealed").unwrap();
+        s.put_staging_journal([1; 16], [3; 16], b"resealed")
+            .unwrap();
         let (oid, blob) = s.get_staging_journal([1; 16]).unwrap().unwrap();
         assert_eq!(oid, [3; 16]);
         assert_eq!(blob, b"resealed");
@@ -1586,9 +1838,7 @@ mod tests {
     fn restore_journal_states_and_recovery_read() {
         let (_dir, s) = store();
         let rid = [7; 16];
-        for (entry, state) in
-            [("a", "committed"), ("b", "installed"), ("c", "prepared")]
-        {
+        for (entry, state) in [("a", "committed"), ("b", "installed"), ("c", "prepared")] {
             s.put_restore_state(&RestoreRow {
                 restore_id: rid,
                 entry_id: entry.into(),

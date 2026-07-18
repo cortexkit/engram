@@ -46,6 +46,10 @@ pub struct Keystore {
     /// machine restores generations signed by the lost device).
     #[serde(default)]
     pub roster_devices: Vec<([u8; 32], [u8; 16])>,
+    /// Cloud deletion is terminal, but local staged data remains usable in
+    /// local-only mode until the user explicitly enrolls again.
+    #[serde(default)]
+    pub cloud_purged: bool,
 }
 
 impl Drop for Keystore {
@@ -107,13 +111,18 @@ pub struct KeystoreFile {
 
 impl KeystoreFile {
     pub fn new(data_dir: &Path) -> Self {
-        Self { path: data_dir.join("keystore.json") }
+        Self {
+            path: data_dir.join("keystore.json"),
+        }
     }
 
     /// The module data dir this keystore lives in (staging lives here
     /// too — module-owned space, outside every catalog root).
     pub fn data_dir(&self) -> PathBuf {
-        self.path.parent().expect("keystore path has a parent").to_path_buf()
+        self.path
+            .parent()
+            .expect("keystore path has a parent")
+            .to_path_buf()
     }
 
     pub fn exists(&self) -> bool {
@@ -145,16 +154,18 @@ impl KeystoreFile {
             control_seq: 0,
             genesis_wire: crate::keystore_genesis_wire(out),
             wrapper_wire: out.wrapper_wire.clone(),
-            roster_devices: vec![(
-                out.device_key.verifying_key().to_bytes(),
-                device_pseudonym,
-            )],
+            roster_devices: vec![(out.device_key.verifying_key().to_bytes(), device_pseudonym)],
+            cloud_purged: false,
         };
         self.write_new(&ks)
     }
 
     /// Atomic 0600 write of a fresh keystore file.
     fn write_new(&self, ks: &Keystore) -> Result<(), KeystoreError> {
+        self.write_existing(ks)
+    }
+
+    fn write_existing(&self, ks: &Keystore) -> Result<(), KeystoreError> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -209,15 +220,49 @@ impl KeystoreFile {
         self.write_new(ks)
     }
 
+    /// Persist the new epoch and wrapper after a KEY_ROTATE.  This writes
+    /// the matched BMK pair and control root together so a crash cannot make
+    /// future seals stamp an epoch whose key is absent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_after_rotation(
+        &self,
+        epoch: u32,
+        bmk: [u8; 32],
+        wrapper_locator: [u8; 32],
+        wrapper_wire: Vec<u8>,
+        control_head: [u8; 32],
+        control_seq: u64,
+        roster_devices: Vec<([u8; 32], [u8; 16])>,
+    ) -> Result<(), KeystoreError> {
+        let Some(mut ks) = self.load()? else {
+            return Err(KeystoreError::Malformed);
+        };
+        if ks.bmks.iter().any(|(existing, _)| *existing == epoch) {
+            return Err(KeystoreError::Malformed);
+        }
+        ks.bmks.push((epoch, bmk));
+        ks.bmks.sort_by_key(|(stored_epoch, _)| *stored_epoch);
+        ks.wrapper_locator = wrapper_locator;
+        ks.wrapper_wire = wrapper_wire;
+        ks.control_head = control_head;
+        ks.control_seq = control_seq;
+        ks.roster_devices = roster_devices;
+        self.write_existing(&ks)
+    }
+
+    pub fn mark_cloud_purged(&self) -> Result<(), KeystoreError> {
+        let Some(mut ks) = self.load()? else {
+            return Err(KeystoreError::Malformed);
+        };
+        ks.cloud_purged = true;
+        self.write_existing(&ks)
+    }
+
     /// Advance the persisted control root (§2: devices persist their
     /// last-seen head; regression is rollback evidence, refused here).
     /// The cloud sync loop consumes this; tests exercise it today.
     #[allow(dead_code)]
-    pub fn advance_control_root(
-        &self,
-        head: [u8; 32],
-        seq: u64,
-    ) -> Result<(), KeystoreError> {
+    pub fn advance_control_root(&self, head: [u8; 32], seq: u64) -> Result<(), KeystoreError> {
         self.advance_control_root_with_roster(head, seq, Vec::new())
     }
 
@@ -307,7 +352,8 @@ mod tests {
         assert!(kf.load().unwrap().is_none());
 
         let out = genesis();
-        kf.store_genesis(&out, [0xAA; 16], [0xBB; 16], [0x01; 16], [0xC1; 32]).unwrap();
+        kf.store_genesis(&out, [0xAA; 16], [0xBB; 16], [0x01; 16], [0xC1; 32])
+            .unwrap();
         let ks = kf.load().unwrap().unwrap();
         assert_eq!(ks.bmks, vec![(0, [0x42; 32])]);
         assert_eq!(ks.control_head, [0xC1; 32]);
@@ -330,9 +376,9 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempdir();
         let kf = KeystoreFile::new(&dir);
-        kf.store_genesis(&genesis(), [0xAA; 16], [0xBB; 16], [0x01; 16], [0xC1; 32]).unwrap();
-        fs::set_permissions(dir.join("keystore.json"), fs::Permissions::from_mode(0o644))
+        kf.store_genesis(&genesis(), [0xAA; 16], [0xBB; 16], [0x01; 16], [0xC1; 32])
             .unwrap();
+        fs::set_permissions(dir.join("keystore.json"), fs::Permissions::from_mode(0o644)).unwrap();
         assert!(matches!(kf.load(), Err(KeystoreError::BadMode(_))));
     }
 }

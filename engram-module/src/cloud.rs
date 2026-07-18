@@ -648,6 +648,74 @@ impl CloudTarget {
     /// Append one control record (the RECOVERY_RESET path signs the
     /// envelope with the recovery-authority key — the gateway's typed
     /// bootstrap exception).
+    /// Submit the terminal account purge request.  The caller has already
+    /// checked the human confirmation phrase; the signed wire uses the
+    /// gateway's fixed internal body.
+    pub fn purge_request(
+        &self,
+        account_id: [u8; 16],
+        signer: &ed25519_dalek::SigningKey,
+        control_head: [u8; 32],
+    ) -> Result<serde_json::Value, CloudError> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| CloudError::Http(e.to_string()))?
+            .as_millis() as u64;
+        let ctx = OpContext {
+            account_id,
+            control_head,
+            account_generation: self.current_generation(&account_id)?,
+            expiry_do_ms: now_ms.saturating_add(120_000),
+        };
+        let mut nonce = [0u8; 24];
+        getrandom::getrandom(&mut nonce).map_err(|e| CloudError::Http(e.to_string()))?;
+        self.post_op(
+            &account_id,
+            client_ops::account_purge_request(signer, &ctx, nonce),
+        )
+    }
+
+    /// Start or resume the Worker-side deletion job.  The current Worker
+    /// endpoint performs an idempotent drain and returns `purged`; deployments
+    /// that split it into a job return 202 and are polled by `purge_status`.
+    pub fn purge_execute(&self, account_id: [u8; 16]) -> Result<serde_json::Value, CloudError> {
+        let url = format!("{}/account/{}/purge", self.base_url, hex(&account_id));
+        let response = self
+            .client()
+            .delete(url)
+            .bearer_auth(&self.jwt)
+            .send()
+            .map_err(|e| CloudError::Http(e.to_string()))?;
+        let status = response.status().as_u16();
+        let text = response.text().unwrap_or_default();
+        if status != 200 && status != 202 {
+            return Err(CloudError::Rejected(status, text));
+        }
+        serde_json::from_str(&text)
+            .map_err(|e| CloudError::Http(format!("bad purge response: {e}")))
+    }
+
+    pub fn purge_status(&self, account_id: [u8; 16]) -> Result<serde_json::Value, CloudError> {
+        let url = format!(
+            "{}/account/{}/purge/status",
+            self.base_url,
+            hex(&account_id)
+        );
+        let response = self
+            .client()
+            .get(url)
+            .bearer_auth(&self.jwt)
+            .send()
+            .map_err(|e| CloudError::Http(e.to_string()))?;
+        let status = response.status().as_u16();
+        let text = response.text().unwrap_or_default();
+        if status != 200 {
+            return Err(CloudError::Rejected(status, text));
+        }
+        serde_json::from_str(&text)
+            .map_err(|e| CloudError::Http(format!("bad purge status response: {e}")))
+    }
+
     pub fn control_append(
         &self,
         account_id: [u8; 16],

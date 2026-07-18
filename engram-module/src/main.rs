@@ -58,6 +58,12 @@ const GC_RUN_OP: &str = "gc.run";
 const ENROLL_OP: &str = "engram.enroll";
 const VERIFY_OP: &str = "backup.verify";
 const RECOVER_OP: &str = "engram.recover";
+const ENROLL_REQUEST_OP: &str = "engram.enroll_request";
+const ENROLL_APPROVE_OP: &str = "engram.enroll_approve";
+const ENROLL_COMPLETE_OP: &str = "engram.enroll_complete";
+const REVOKE_OP: &str = "engram.revoke";
+const RECOVERY_CONFIRM_OP: &str = "engram.recovery_confirm";
+const PURGE_OP: &str = "engram.purge";
 const SESSION_ADMIT_OP: &str = "session.admit";
 const SESSION_STOP_EVAL_OP: &str = "session.stop_eval";
 const SESSION_SEED_FENCE_OP: &str = "session.seed_fence";
@@ -104,9 +110,7 @@ impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
             .expect("restore journal write must be durable");
     }
 
-    fn states(
-        &self,
-    ) -> std::collections::BTreeMap<String, engram_core::restore::RestoreState> {
+    fn states(&self) -> std::collections::BTreeMap<String, engram_core::restore::RestoreState> {
         use engram_core::restore::RestoreState as S;
         self.store
             .restore_rows(self.restore_id)
@@ -272,9 +276,9 @@ impl engram_core::restore::ChunkSource for StagingSource {
             })?;
         }
         let name: String = object_id.iter().map(|b| format!("{b:02x}")).collect();
-        let wire = self
-            .find(object_id, &name)
-            .ok_or(engram_core::restore::RestoreError::ObjectCorrupt(*object_id))?;
+        let wire = self.find(object_id, &name).ok_or(
+            engram_core::restore::RestoreError::ObjectCorrupt(*object_id),
+        )?;
         let ctx = engram_core::envelope::ObjectContext {
             account_id: self.account_id,
             keyset_id: self.keyset_id,
@@ -321,7 +325,10 @@ impl ModuleConfig {
             .ok()
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_MODULE_ID.to_string());
-        Ok(Self { connection_file_path, module_id })
+        Ok(Self {
+            connection_file_path,
+            module_id,
+        })
     }
 }
 
@@ -414,7 +421,9 @@ struct EngramState {
 
 impl EngramState {
     fn enrollment(&self) -> Option<keystore::Keystore> {
-        self.keystore.as_ref().and_then(|kf| kf.load().ok().flatten())
+        self.keystore
+            .as_ref()
+            .and_then(|kf| kf.load().ok().flatten())
     }
 
     /// `backup.status` — the design's status contract (§13/§15 of
@@ -426,9 +435,15 @@ impl EngramState {
         let enrollment = self.enrollment();
 
         // Latest generation + staleness from the ledger.
-        let latest = self.store.as_ref().and_then(|s| s.latest_generation().ok().flatten());
-        let last_capture_unix =
-            self.store.as_ref().and_then(|s| s.latest_capture_unix().ok()).unwrap_or(0);
+        let latest = self
+            .store
+            .as_ref()
+            .and_then(|s| s.latest_generation().ok().flatten());
+        let last_capture_unix = self
+            .store
+            .as_ref()
+            .and_then(|s| s.latest_capture_unix().ok())
+            .unwrap_or(0);
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -460,7 +475,9 @@ impl EngramState {
             if let Some(data_home) = kf.data_dir().parent() {
                 for found in fleet::discover(data_home) {
                     match found {
-                        fleet::ModuleCatalog::Enrolled { module_id, plan, .. } => {
+                        fleet::ModuleCatalog::Enrolled {
+                            module_id, plan, ..
+                        } => {
                             for (entry_id, class) in &plan.excluded {
                                 excluded.push(json!({
                                     "entryId": entry_id,
@@ -504,14 +521,30 @@ impl EngramState {
             "q": self.store.as_ref().and_then(|store| store.latest_gc_sweep(1).ok().flatten()).map(|row| row.completed_at),
             "d": self.store.as_ref().and_then(|store| store.latest_gc_sweep(2).ok().flatten()).map(|row| row.completed_at),
         });
-        let account_state = enrollment
-            .as_ref()
-            .and_then(|ks| {
-                cloud_target(params).and_then(|target| target.account_state(ks.account_id).ok())
-            });
+        let account_state = enrollment.as_ref().and_then(|ks| {
+            cloud_target(params).and_then(|target| target.account_state(ks.account_id).ok())
+        });
+        let cloud_purged = enrollment.as_ref().is_some_and(|ks| ks.cloud_purged)
+            || self
+                .store
+                .as_ref()
+                .and_then(|store| store.cloud_purged().ok())
+                .unwrap_or(false);
+        let degraded_rotation = enrollment.as_ref().and_then(|ks| {
+            cloud_target(params).and_then(|target| {
+                target.get_chain(&ks.account_id, 0).ok().and_then(|wires| {
+                    let chain = decode_verified_chain(&wires).ok()?;
+                    degraded_rotation_blocker(&chain)
+                })
+            })
+        });
         let settlement_blockers = account_state
             .as_ref()
-            .and_then(|state| state.get("pendingAckSessions").or_else(|| state.get("pendingAckSet")))
+            .and_then(|state| {
+                state
+                    .get("pendingAckSessions")
+                    .or_else(|| state.get("pendingAckSet"))
+            })
             .cloned()
             .unwrap_or_else(|| json!([]));
         let mut session_blockers = json!({
@@ -573,13 +606,17 @@ impl EngramState {
                     .filter_map(|session| {
                         let session_ref = session["sessionRef"].as_str()?.to_owned();
                         let last_settled = session["lastSettledTokenSeq"].as_u64().unwrap_or(0);
-                        let status = target.session_status(ks.account_id, hex_to_16(&session_ref)?).ok()?;
+                        let status = target
+                            .session_status(ks.account_id, hex_to_16(&session_ref)?)
+                            .ok()?;
                         let token_seq = status["tokenSeq"].as_u64()?;
-                        (token_seq > last_settled).then(|| json!({
-                            "sessionRef": session_ref,
-                            "lastSettledTokenSeq": last_settled,
-                            "tokenSeq": token_seq,
-                        }))
+                        (token_seq > last_settled).then(|| {
+                            json!({
+                                "sessionRef": session_ref,
+                                "lastSettledTokenSeq": last_settled,
+                                "tokenSeq": token_seq,
+                            })
+                        })
                     })
                     .collect::<Vec<_>>();
                 session_blockers["undrainedOutbox"] = json!(undrained);
@@ -609,6 +646,7 @@ impl EngramState {
 
         json!({
             "enrolled": enrollment.is_some(),
+            "cloudPurged": cloud_purged,
             "account": enrollment.as_ref().map(|k| hex16(&k.account_id)),
             "devicePseudonym": enrollment.as_ref().map(|k| hex16(&k.device_pseudonym)),
             "lastGeneration": latest.as_ref().map(|(seq, _, published)| json!({
@@ -623,11 +661,16 @@ impl EngramState {
                   "settlementBlockers": settlement_blockers,
                   "sessionBlockers": session_blockers,
             "storeReady": self.store.is_some(),
+            "lifecycleBlockers": degraded_rotation.into_iter().collect::<Vec<_>>(),
             "stage": {
-                "backup": match (&enrollment, &latest) {
-                    (None, _) => "not_enrolled",
-                    (Some(_), Some((_, _, true))) => "cloud_backed",
-                    (Some(_), _) => "enrolled_local_only",
+                "backup": if cloud_purged {
+                    "purged_local_only"
+                } else {
+                    match (&enrollment, &latest) {
+                        (None, _) => "not_enrolled",
+                        (Some(_), Some((_, _, true))) => "cloud_backed",
+                        (Some(_), _) => "enrolled_local_only",
+                    }
                 },
                 "resume": "not_available",
             },
@@ -641,7 +684,10 @@ impl EngramState {
     /// enrollment is honestly local-only (status says so).
     fn enroll(&self) -> Result<serde_json::Value, (String, String)> {
         let Some(kf) = self.keystore.as_ref() else {
-            return Err(("no_storage".into(), "no managed storage: keystore has no home".into()));
+            return Err((
+                "no_storage".into(),
+                "no managed storage: keystore has no home".into(),
+            ));
         };
         if kf.exists() {
             return Err(("already_enrolled".into(), "this device already holds an enrollment; unenroll is an explicit destructive operation".into()));
@@ -680,7 +726,12 @@ impl EngramState {
         .map_err(|e| ("ceremony_failed".into(), format!("genesis ceremony: {e:?}")))?;
         let control_head = engram_core::control::record_hash(&out.genesis);
         kf.store_genesis(&out, account_id, keyset_id, device_pseudonym, control_head)
-            .map_err(|e| ("keystore_failed".into(), format!("persisting keystore: {e:?}")))?;
+            .map_err(|e| {
+                (
+                    "keystore_failed".into(),
+                    format!("persisting keystore: {e:?}"),
+                )
+            })?;
 
         // The recovery code crosses the wire ONCE, here, to the caller
         // who must show it and demand typed re-entry (S0.3 UX contract
@@ -693,6 +744,709 @@ impl EngramState {
             "cloud": "pending: wrapper + genesis upload run when the cloud plane deploys",
         }))
     }
+    fn enroll_request(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        if self.enrollment().is_some() {
+            return Err((
+                "already_enrolled".into(),
+                "this device already holds an enrollment".into(),
+            ));
+        }
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        if store.pending_enrollment().map_err(store_error)?.is_some() {
+            return Err((
+                "enrollment_pending".into(),
+                "an enrollment request is already active".into(),
+            ));
+        }
+        let account_id = params["accountId"].as_str().and_then(hex_to_16).ok_or((
+            "invalid_request".into(),
+            "accountId must be 32 hex chars".into(),
+        ))?;
+        let mut device_seed = [0u8; 32];
+        let mut ephemeral_secret = [0u8; 32];
+        getrandom::getrandom(&mut device_seed)
+            .map_err(|e| ("entropy_failed".into(), e.to_string()))?;
+        getrandom::getrandom(&mut ephemeral_secret)
+            .map_err(|e| ("entropy_failed".into(), e.to_string()))?;
+        let device_key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
+        let ephemeral = x25519_dalek::StaticSecret::from(ephemeral_secret);
+        let request = engram_core::enrollment::EnrollmentRequest {
+            account_id,
+            initiator_ephemeral_public: x25519_dalek::PublicKey::from(&ephemeral).to_bytes(),
+            initiator_signing_public: device_key.verifying_key().to_bytes(),
+        };
+        let request_blob = request.encode();
+        let digest = engram_core::enrollment::EnrollmentRequest::digest(&request_blob);
+        store
+            .put_pending_enrollment(&engram_store::PendingEnrollmentRow {
+                account_id,
+                request_digest: digest,
+                request_blob: request_blob.clone(),
+                ephemeral_secret,
+                device_seed,
+            })
+            .map_err(store_error)?;
+        Ok(json!({
+            "account": hex16(&account_id),
+            "requestBlob": engram_core::jwt::b64url_encode(&request_blob),
+            "verifyCode": engram_core::enrollment::EnrollmentRequest::verify_code(&request_blob),
+            "detail": "show this request and verify code on an enrolled device",
+        }))
+    }
+
+    fn enroll_approve(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        if params["confirm"].as_bool() != Some(true) {
+            return Err((
+                "confirmation_required".into(),
+                "confirm:true is required after the verify-code possession ceremony".into(),
+            ));
+        }
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        let kf = self
+            .keystore
+            .as_ref()
+            .ok_or(("no_storage".into(), "no keystore home".into()))?;
+        let ks = self.enrollment().ok_or((
+            "not_enrolled".into(),
+            "an enrolled device must approve this request".into(),
+        ))?;
+        let request_blob = decode_blob(params, "requestBlob")?;
+        let request = engram_core::enrollment::EnrollmentRequest::decode(&request_blob)
+            .map_err(|e| ("invalid_request".into(), format!("request blob: {e}")))?;
+        if request.account_id != ks.account_id {
+            return Err((
+                "account_mismatch".into(),
+                "request belongs to another account".into(),
+            ));
+        }
+        let expected_code = engram_core::enrollment::EnrollmentRequest::verify_code(&request_blob);
+        if params["verifyCode"].as_str() != Some(expected_code.as_str()) {
+            return Err((
+                "verify_code_mismatch".into(),
+                "verifyCode does not match the request blob".into(),
+            ));
+        }
+        let digest = engram_core::enrollment::EnrollmentRequest::digest(&request_blob);
+        if store
+            .enrollment_digest_consumed(digest)
+            .map_err(store_error)?
+        {
+            return Err((
+                "enrollment_used".into(),
+                "this enrollment request has already been approved".into(),
+            ));
+        }
+        let Some(target) = cloud_target(params) else {
+            return Err((
+                "cloud_required".into(),
+                "enrollment approval requires the cloud control plane".into(),
+            ));
+        };
+        let wires = target
+            .get_chain(&ks.account_id, 0)
+            .map_err(cloud_route_error)?;
+        if wires.is_empty() {
+            return Err((
+                "genesis_unresolved".into(),
+                "enrollment is refused until genesis is resolved".into(),
+            ));
+        }
+        let chain = decode_verified_chain(&wires)?;
+        let roster = engram_core::control::verify_chain(&chain)
+            .map_err(|e| ("chain_invalid".into(), format!("{e:?}")))?;
+        if roster.account_id != ks.account_id {
+            return Err((
+                "account_mismatch".into(),
+                "served control chain names another account".into(),
+            ));
+        }
+        let device_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+        let pseudonym = fresh_pseudonym(&roster.devices);
+        let ts = now_micros();
+        let add = engram_core::control::sign_record(
+            roster.head,
+            roster.head_seq + 1,
+            &device_key,
+            engram_core::control::RecordBody::RosterAdd {
+                new_pubkey: request.initiator_signing_public,
+                device_pseudonym: pseudonym,
+                ts,
+            },
+        );
+        target
+            .control_append(
+                ks.account_id,
+                &device_key,
+                roster.head,
+                engram_core::control::record_to_bytes(&add),
+            )
+            .map_err(cloud_route_error)?;
+        // The CAS succeeded before this digest is marked.  A crash here is
+        // safe: the next attempt observes the new roster key and refuses it.
+        store
+            .consume_enrollment_digest(digest)
+            .map_err(store_error)?;
+        let fresh_wires = target
+            .get_chain(&ks.account_id, 0)
+            .map_err(cloud_route_error)?;
+        let fresh_chain = decode_verified_chain(&fresh_wires)?;
+        let fresh_roster = engram_core::control::verify_chain(&fresh_chain)
+            .map_err(|e| ("chain_invalid".into(), format!("{e:?}")))?;
+        kf.advance_control_root_with_roster(
+            fresh_roster.head,
+            fresh_roster.head_seq,
+            fresh_roster
+                .devices
+                .iter()
+                .map(|(pk, ps)| (*pk, *ps))
+                .collect(),
+        )
+        .map_err(|e| ("keystore_failed".into(), format!("{e:?}")))?;
+        let data_root = local_root_set(store)?
+            .canonical_bytes()
+            .map_err(|e| ("roots_invalid".into(), format!("{e:?}")))?;
+        let mut responder_ephemeral_secret = [0u8; 32];
+        getrandom::getrandom(&mut responder_ephemeral_secret)
+            .map_err(|e| ("entropy_failed".into(), e.to_string()))?;
+        let transfer = engram_core::enrollment::EnrollmentTransfer {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            bmks: ks.bmks.clone(),
+            genesis_wire: fresh_chain
+                .first()
+                .map(engram_core::control::record_to_bytes)
+                .unwrap_or_default(),
+            control_records: fresh_chain
+                .iter()
+                .map(engram_core::control::record_to_bytes)
+                .collect(),
+            last_data_root: data_root,
+            last_control_root: fresh_roster.head,
+            token_roots: local_token_roots(store).map_err(store_error)?,
+            retired_terminal_roots: local_retired_roots(store).map_err(store_error)?,
+        };
+        let approve_blob = engram_core::enrollment::seal_approve_blob(
+            &request_blob,
+            device_key.verifying_key().to_bytes(),
+            responder_ephemeral_secret,
+            &transfer,
+        )
+        .map_err(|e| ("transfer_failed".into(), format!("{e}")))?;
+        let _ = kf; // the keystore was loaded above to prove this is an enrolled approver
+        Ok(json!({
+            "account": hex16(&ks.account_id),
+            "devicePseudonym": hex16(&pseudonym),
+            "approveBlob": engram_core::jwt::b64url_encode(&approve_blob),
+            "detail": "copy this one-use approval blob back to the requesting device",
+        }))
+    }
+
+    fn enroll_complete(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        if self.enrollment().is_some() {
+            return Err((
+                "already_enrolled".into(),
+                "this device already holds an enrollment".into(),
+            ));
+        }
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        let kf = self
+            .keystore
+            .as_ref()
+            .ok_or(("no_storage".into(), "no keystore home".into()))?;
+        let pending = store.pending_enrollment().map_err(store_error)?.ok_or((
+            "enrollment_missing".into(),
+            "no pending enrollment request".into(),
+        ))?;
+        let request = engram_core::enrollment::EnrollmentRequest::decode(&pending.request_blob)
+            .map_err(|e| ("enrollment_invalid".into(), format!("pending request: {e}")))?;
+        if engram_core::enrollment::EnrollmentRequest::digest(&pending.request_blob)
+            != pending.request_digest
+        {
+            return Err((
+                "enrollment_invalid".into(),
+                "pending request digest changed".into(),
+            ));
+        }
+        let approve_blob = decode_blob(params, "approveBlob")?;
+        let responder_pub = engram_core::enrollment::responder_signing_public(&approve_blob)
+            .map_err(|e| ("transfer_invalid".into(), format!("approval header: {e}")))?;
+        let transfer = engram_core::enrollment::open_approve_blob(
+            &pending.request_blob,
+            pending.ephemeral_secret,
+            responder_pub,
+            &approve_blob,
+        )
+        .map_err(|e| {
+            (
+                "transfer_rejected".into(),
+                format!("approval authentication: {e}"),
+            )
+        })?;
+        if transfer.account_id != pending.account_id || transfer.keyset_id == [0u8; 16] {
+            return Err((
+                "transfer_invalid".into(),
+                "approval account or keyset binding failed".into(),
+            ));
+        }
+        let device_key = ed25519_dalek::SigningKey::from_bytes(&pending.device_seed);
+        if request.initiator_signing_public != device_key.verifying_key().to_bytes() {
+            return Err((
+                "enrollment_invalid".into(),
+                "pending signing key does not match request".into(),
+            ));
+        }
+        let chain = decode_verified_chain(&transfer.control_records)?;
+        let roster = engram_core::control::verify_chain(&chain)
+            .map_err(|e| ("chain_invalid".into(), format!("{e:?}")))?;
+        let genesis_wire = chain
+            .first()
+            .map(engram_core::control::record_to_bytes)
+            .ok_or(("chain_invalid".into(), "empty control chain".into()))?;
+        if transfer.genesis_wire != genesis_wire || transfer.last_control_root != roster.head {
+            return Err((
+                "chain_invalid".into(),
+                "transfer genesis or control root does not match the verified chain".into(),
+            ));
+        }
+        if roster.account_id != transfer.account_id || roster.keyset_id != transfer.keyset_id {
+            return Err((
+                "account_mismatch".into(),
+                "chain identity does not match the transfer".into(),
+            ));
+        }
+        engram_core::account::verify_transferred_bmks(&roster, &transfer.bmks)
+            .map_err(|e| ("bmk_mismatch".into(), format!("{e:?}")))?;
+        let device_pseudonym = roster
+            .devices
+            .get(&device_key.verifying_key().to_bytes())
+            .copied()
+            .ok_or((
+                "enrollment_rejected".into(),
+                "the control chain does not contain this device".into(),
+            ))?;
+        engram_core::roots::RootSet::decode(&transfer.last_data_root).map_err(|e| {
+            (
+                "roots_invalid".into(),
+                format!("transferred data roots: {e:?}"),
+            )
+        })?;
+        let ks = keystore::Keystore {
+            account_id: transfer.account_id,
+            keyset_id: transfer.keyset_id,
+            device_pseudonym,
+            device_seed: pending.device_seed,
+            bmks: transfer.bmks.clone(),
+            wrapper_locator: roster.wrapper_locator,
+            control_head: roster.head,
+            control_seq: roster.head_seq,
+            genesis_wire,
+            wrapper_wire: Vec::new(),
+            roster_devices: roster.devices.iter().map(|(pk, ps)| (*pk, *ps)).collect(),
+            cloud_purged: false,
+        };
+        kf.store_recovered(&ks)
+            .map_err(|e| ("keystore_failed".into(), format!("{e:?}")))?;
+        store
+            .put_root_set(&transfer.last_data_root)
+            .map_err(store_error)?;
+        store
+            .clear_pending_enrollment(pending.request_digest)
+            .map_err(store_error)?;
+        Ok(json!({
+            "account": hex16(&transfer.account_id),
+            "devicePseudonym": hex16(&device_pseudonym),
+            "enrolled": true,
+            "epochs": transfer.bmks.iter().map(|(epoch, _)| *epoch).collect::<Vec<_>>(),
+        }))
+    }
+
+    fn revoke(&self, params: &serde_json::Value) -> Result<serde_json::Value, (String, String)> {
+        if params["confirm"].as_bool() != Some(true) {
+            return Err((
+                "confirmation_required".into(),
+                "confirm:true is required".into(),
+            ));
+        }
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        let kf = self
+            .keystore
+            .as_ref()
+            .ok_or(("no_storage".into(), "no keystore home".into()))?;
+        let ks = self
+            .enrollment()
+            .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+        if let Some(pending) = store.pending_recovery_confirm().map_err(store_error)? {
+            return Ok(json!({
+                "revoked": true,
+                "rotation": "landed",
+                "keyEpoch": pending.key_epoch,
+                "complete": false,
+                "recoveryConfirmationRequired": true,
+            }));
+        }
+        if ks.cloud_purged && cloud_target(params).is_some() {
+            return Err((
+                "cloud_purged".into(),
+                "cloud backups were purged; this operation is local-only".into(),
+            ));
+        }
+        let target = cloud_target(params).ok_or((
+            "cloud_required".into(),
+            "revocation requires the cloud control plane".into(),
+        ))?;
+        let pseudonym = params["devicePseudonym"]
+            .as_str()
+            .and_then(hex_to_16)
+            .ok_or((
+                "invalid_request".into(),
+                "devicePseudonym must be 32 hex chars".into(),
+            ))?;
+        let chain = decode_verified_chain(
+            &target
+                .get_chain(&ks.account_id, 0)
+                .map_err(cloud_route_error)?,
+        )?;
+        let roster = engram_core::control::verify_chain(&chain)
+            .map_err(|e| ("chain_invalid".into(), format!("{e:?}")))?;
+        let revoked_pubkey = roster
+            .devices
+            .iter()
+            .find(|(_, value)| **value == pseudonym)
+            .map(|(key, _)| *key)
+            .ok_or((
+                "device_not_found".into(),
+                "device pseudonym is not in the current roster".into(),
+            ))?;
+        let current_pubkey = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed)
+            .verifying_key()
+            .to_bytes();
+        if revoked_pubkey == current_pubkey {
+            return Err((
+                "invalid_request".into(),
+                "a remaining device cannot revoke itself".into(),
+            ));
+        }
+        let prior_revoke = chain.iter().find_map(|record| match record.body {
+            engram_core::control::RecordBody::RosterRevoke {
+                revoked_pubkey: key,
+                ..
+            } if key == revoked_pubkey => Some(record.seq),
+            _ => None,
+        });
+        let rotation_after = prior_revoke.is_some_and(|seq| {
+            chain.iter().any(|record| {
+                record.seq > seq
+                    && matches!(
+                        record.body,
+                        engram_core::control::RecordBody::KeyRotate { .. }
+                    )
+            })
+        });
+        if prior_revoke.is_none() {
+            let reason_class = params["reasonClass"]
+                .as_u64()
+                .unwrap_or(1)
+                .min(u8::MAX as u64) as u8;
+            let revoke = engram_core::control::sign_record(
+                roster.head,
+                roster.head_seq + 1,
+                &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
+                engram_core::control::RecordBody::RosterRevoke {
+                    revoked_pubkey,
+                    reason_class,
+                    ts: now_micros(),
+                },
+            );
+            target
+                .control_append(
+                    ks.account_id,
+                    &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
+                    roster.head,
+                    engram_core::control::record_to_bytes(&revoke),
+                )
+                .map_err(cloud_route_error)?;
+        }
+        let after_revoke = decode_verified_chain(
+            &target
+                .get_chain(&ks.account_id, 0)
+                .map_err(cloud_route_error)?,
+        )?;
+        let revoke_roster = engram_core::control::verify_chain(&after_revoke)
+            .map_err(|e| ("chain_invalid".into(), format!("{e:?}")))?;
+        kf.advance_control_root_with_roster(
+            revoke_roster.head,
+            revoke_roster.head_seq,
+            revoke_roster
+                .devices
+                .iter()
+                .map(|(pk, ps)| (*pk, *ps))
+                .collect(),
+        )
+        .map_err(|e| ("keystore_failed".into(), format!("{e:?}")))?;
+        if params["declineRotation"].as_bool() == Some(true) {
+            return Ok(json!({
+                "revoked": true,
+                "rotationDeclined": true,
+                "complete": true,
+                "degraded": "revoked device may retain pre-rotation keys; rotate to restore full protection",
+                "controlSeq": revoke_roster.head_seq,
+            }));
+        }
+        if rotation_after {
+            return Ok(
+                json!({ "revoked": true, "rotation": "already_complete", "complete": true }),
+            );
+        }
+        self.rotate_after_revoke(&ks, kf, store, &target, &after_revoke, &revoke_roster)
+    }
+
+    fn rotate_after_revoke(
+        &self,
+        ks: &keystore::Keystore,
+        kf: &keystore::KeystoreFile,
+        store: &engram_store::EngramStore,
+        target: &cloud::CloudTarget,
+        chain: &[engram_core::control::ControlRecord],
+        roster: &engram_core::control::RosterState,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let mut bmk = [0u8; 32];
+        let mut recovery_seed = [0u8; 32];
+        let mut code_entropy = [0u8; 16];
+        let mut wrapper_salt = [0u8; 16];
+        let mut wrapper_nonce = [0u8; 24];
+        let mut locator_salt = [0u8; 32];
+        for bytes in [
+            &mut bmk[..],
+            &mut recovery_seed[..],
+            &mut code_entropy[..],
+            &mut wrapper_salt[..],
+            &mut wrapper_nonce[..],
+            &mut locator_salt[..],
+        ] {
+            getrandom::getrandom(bytes).map_err(|e| ("entropy_failed".into(), e.to_string()))?;
+        }
+        let code = engram_core::wrapper::generate_code(&code_entropy);
+        let recovery_key = ed25519_dalek::SigningKey::from_bytes(&recovery_seed);
+        let new_epoch = roster.key_epoch + 1;
+        let genesis_hash = chain
+            .first()
+            .map(engram_core::control::record_hash)
+            .ok_or(("chain_invalid".into(), "empty chain".into()))?;
+        let mut bmks = ks.bmks.clone();
+        bmks.push((new_epoch, bmk));
+        let payload = engram_core::account::build_wrapper_payload(
+            &ks.keyset_id,
+            &bmks,
+            &recovery_key,
+            &genesis_hash,
+        );
+        let wrapper_wire = engram_core::wrapper::seal_wrapper(
+            &code,
+            &ks.account_id,
+            &ks.keyset_id,
+            new_epoch,
+            engram_core::wrapper::ArgonParams::default(),
+            wrapper_salt,
+            wrapper_nonce,
+            &payload,
+        )
+        .map_err(|e| ("rotation_failed".into(), format!("wrapper: {e:?}")))?;
+        let mut locator_material = Vec::with_capacity(48);
+        locator_material.extend_from_slice(&locator_salt);
+        locator_material.extend_from_slice(b"engram/v1/wrapper");
+        let wrapper_locator = *blake3::hash(&locator_material).as_bytes();
+        target
+            .put_wrapper(&wrapper_locator, &wrapper_wire)
+            .map_err(cloud_route_error)?;
+        let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+        let rotate = engram_core::control::sign_record(
+            roster.head,
+            roster.head_seq + 1,
+            &signer,
+            engram_core::control::RecordBody::KeyRotate {
+                new_key_epoch: new_epoch,
+                new_wrapper_locator: wrapper_locator,
+                new_wrapper_ct_hash: *blake3::hash(&wrapper_wire).as_bytes(),
+                new_recovery_authority_pubkey: recovery_key.verifying_key().to_bytes(),
+                bmk_commitment: engram_core::control::bmk_commitment(
+                    &ks.keyset_id,
+                    new_epoch,
+                    &bmk,
+                ),
+                ts: now_micros(),
+            },
+        );
+        target
+            .control_append(
+                ks.account_id,
+                &signer,
+                roster.head,
+                engram_core::control::record_to_bytes(&rotate),
+            )
+            .map_err(cloud_route_error)?;
+        let final_chain = decode_verified_chain(
+            &target
+                .get_chain(&ks.account_id, 0)
+                .map_err(cloud_route_error)?,
+        )?;
+        let final_roster = engram_core::control::verify_chain(&final_chain)
+            .map_err(|e| ("chain_invalid".into(), format!("{e:?}")))?;
+        kf.update_after_rotation(
+            new_epoch,
+            bmk,
+            wrapper_locator,
+            wrapper_wire,
+            final_roster.head,
+            final_roster.head_seq,
+            final_roster
+                .devices
+                .iter()
+                .map(|(pk, ps)| (*pk, *ps))
+                .collect(),
+        )
+        .map_err(|e| ("keystore_failed".into(), format!("{e:?}")))?;
+        let code_hash = *blake3::hash(
+            engram_core::wrapper::normalize_code(&code)
+                .map_err(|e| ("rotation_failed".into(), format!("{e:?}")))?
+                .as_bytes(),
+        )
+        .as_bytes();
+        store
+            .put_pending_recovery_confirm(&engram_store::PendingRecoveryConfirm {
+                account_id: ks.account_id,
+                code_hash,
+                key_epoch: new_epoch,
+            })
+            .map_err(store_error)?;
+        Ok(json!({
+            "revoked": true,
+            "rotation": "landed",
+            "keyEpoch": new_epoch,
+            "recoveryCode": code,
+            "complete": false,
+            "recoveryConfirmationRequired": true,
+            "detail": "type the recovery code again with engram.recovery_confirm before treating rotation as complete",
+        }))
+    }
+
+    fn recovery_confirm(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        let pending = store
+            .pending_recovery_confirm()
+            .map_err(store_error)?
+            .ok_or((
+                "no_confirmation_pending".into(),
+                "no recovery-code confirmation is pending".into(),
+            ))?;
+        let value = params["code"]
+            .as_str()
+            .or_else(|| params["recoveryCode"].as_str())
+            .ok_or(("invalid_request".into(), "code is required".into()))?;
+        let normalized = engram_core::wrapper::normalize_code(value)
+            .map_err(|e| ("recovery_code_invalid".into(), format!("{e:?}")))?;
+        if *blake3::hash(normalized.as_bytes()).as_bytes() != pending.code_hash {
+            return Err((
+                "recovery_code_mismatch".into(),
+                "recovery code re-entry did not match; rotation remains unconfirmed".into(),
+            ));
+        }
+        store
+            .clear_pending_recovery_confirm()
+            .map_err(store_error)?;
+        Ok(
+            json!({ "complete": true, "keyEpoch": pending.key_epoch, "detail": "revocation and key rotation confirmed" }),
+        )
+    }
+
+    fn purge(&self, params: &serde_json::Value) -> Result<serde_json::Value, (String, String)> {
+        const REQUIRED: &str = "delete my cloud backups permanently";
+        if params["confirmPhrase"].as_str() != Some(REQUIRED) {
+            return Err((
+                "confirmation_required".into(),
+                format!("confirmPhrase must exactly equal {REQUIRED:?}"),
+            ));
+        }
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        let kf = self
+            .keystore
+            .as_ref()
+            .ok_or(("no_storage".into(), "no keystore home".into()))?;
+        let ks = self
+            .enrollment()
+            .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+        let target = cloud_target(params).ok_or((
+            "cloud_required".into(),
+            "purge requires the cloud control plane".into(),
+        ))?;
+        sync_chain(&target, &ks, kf)?;
+        let ks = self.enrollment().ok_or((
+            "keystore_failed".into(),
+            "keystore disappeared during purge preflight".into(),
+        ))?;
+        let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+        target
+            .purge_request(ks.account_id, &signer, ks.control_head)
+            .map_err(cloud_route_error)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let result = target
+                .purge_execute(ks.account_id)
+                .map_err(cloud_route_error)?;
+            let terminal = result["ok"].as_str() == Some("purged")
+                || result["status"].as_str() == Some("purged")
+                || result["terminal"].as_bool() == Some(true);
+            if terminal {
+                kf.mark_cloud_purged()
+                    .map_err(|e| ("keystore_failed".into(), format!("{e:?}")))?;
+                store.mark_cloud_purged().map_err(store_error)?;
+                return Ok(
+                    json!({ "purged": true, "complete": true, "status": "purged", "detail": "cloud state deleted; local staged data remains available in local-only mode", "job": result }),
+                );
+            }
+            let status = match target.purge_status(ks.account_id) {
+                Ok(status) => status,
+                Err(cloud::CloudError::Rejected(404, _)) => result.clone(),
+                Err(error) => return Err(cloud_route_error(error)),
+            };
+            if std::time::Instant::now() >= deadline {
+                return Ok(
+                    json!({ "purged": false, "complete": false, "status": "in_progress", "resume": "re-run engram.purge with the same confirmation phrase to resume polling", "job": status }),
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
     fn session_ref(params: &serde_json::Value) -> Result<[u8; 16], (String, String)> {
         params
             .get("sessionRef")
@@ -775,13 +1529,14 @@ impl EngramState {
                 // failure is tolerated and can leave an optimistic label; the
                 // Durable Objects authoritatively enforce entitlement and
                 // lease state when the signed operation executes.
-                let entitlement_blocked = target
-                    .account_state(ks.account_id)
-                    .ok()
-                    .is_some_and(|view| {
-                        view["entitlementBlocked"].as_bool() == Some(true)
-                            || view["entitlement"]["blocked"].as_bool() == Some(true)
-                    });
+                let entitlement_blocked =
+                    target
+                        .account_state(ks.account_id)
+                        .ok()
+                        .is_some_and(|view| {
+                            view["entitlementBlocked"].as_bool() == Some(true)
+                                || view["entitlement"]["blocked"].as_bool() == Some(true)
+                        });
                 // Instant drives the renewal cadence. This one admission-only
                 // wall-clock check prevents a suspended process from claiming
                 // ACTIVE after the cloud lease has already expired.
@@ -813,19 +1568,15 @@ impl EngramState {
             row.pub_ok
         };
         store
-            .put_classification_axis(
-                session_ref,
-                term,
-                base_token_hash,
-                pub_ok,
-                cloud_durable,
-            )
+            .put_classification_axis(session_ref, term, base_token_hash, pub_ok, cloud_durable)
             .map_err(store_error)?;
         let writer_upload = match (self.enrollment(), cloud_target(params)) {
-            (Some(ks), Some(target)) => match self.drive_session_writer(&target, &ks, session_ref) {
-                Ok(uploaded) => json!({"uploaded": uploaded}),
-                Err((code, detail)) => json!({"error": code, "detail": detail}),
-            },
+            (Some(ks), Some(target)) => {
+                match self.drive_session_writer(&target, &ks, session_ref) {
+                    Ok(uploaded) => json!({"uploaded": uploaded}),
+                    Err((code, detail)) => json!({"error": code, "detail": detail}),
+                }
+            }
             _ => json!({"uploaded": 0, "deferred": "cloud_unconfigured"}),
         };
         let durable_watermark = store.durable_watermark(session_ref).map_err(store_error)?;
@@ -912,14 +1663,13 @@ impl EngramState {
         let status = target
             .session_status(ks.account_id, session_ref)
             .map_err(|error| ("writer_cloud_failed".into(), format!("{error:?}")))?;
-        let term = status["term"]
-            .as_u64()
-            .ok_or(("writer_cloud_failed".into(), "session status has no term".into()))?;
+        let term = status["term"].as_u64().ok_or((
+            "writer_cloud_failed".into(),
+            "session status has no term".into(),
+        ))?;
         let current = read_current_session_token(target, ks, session_ref)
             .map_err(|error| ("writer_token_failed".into(), error))?;
-        let expected_blob_b3 = current
-            .as_ref()
-            .map_or([0; 32], |(blob, _)| blob.wire_b3());
+        let expected_blob_b3 = current.as_ref().map_or([0; 32], |(blob, _)| blob.wire_b3());
         let predecessor_header_hash = match current.as_ref() {
             Some(_) => status["currentHeaderHash"]
                 .as_str()
@@ -995,13 +1745,9 @@ impl EngramState {
             holder: ks.device_pseudonym,
             predecessor_header_hash,
         };
-        let token = session::writer::build_checkpoint_token(
-            &build_context,
-            body,
-            &holder_key,
-            None,
-        )
-        .map_err(|error| ("writer_token_failed".into(), format!("{error:?}")))?;
+        let token =
+            session::writer::build_checkpoint_token(&build_context, body, &holder_key, None)
+                .map_err(|error| ("writer_token_failed".into(), format!("{error:?}")))?;
         let protected_union =
             engram_core::cloud::session_gateway::TokenCasRequest::protected_union_for(
                 &token.body,
@@ -1034,7 +1780,9 @@ impl EngramState {
             })
             .map_err(store_error)?;
         writer.persist_claim_seq(store).map_err(store_error)?;
-        writer.persist_uploaded_through(store).map_err(store_error)?;
+        writer
+            .persist_uploaded_through(store)
+            .map_err(store_error)?;
         Ok(uploaded)
     }
 
@@ -1051,27 +1799,31 @@ impl EngramState {
             .get_lease_state(session_ref)
             .map_err(store_error)?
             .ok_or(("not_found".into(), "session has not been registered".into()))?;
-        let classification = if let (Some(ks), Some(target)) = (self.enrollment(), cloud_target(params)) {
-            let generation = target
-                .current_generation(&ks.account_id)
-                .map_err(|error| ("generation_unavailable".into(), format!("{error:?}")))?;
-            let transport = session::lease_driver::CloudLeaseTransport {
-                target,
-                account_id: ks.account_id,
-                session_ref,
-                device_seed: ks.device_seed,
-                holder: ks.device_pseudonym,
-                control_head: ks.control_head,
-                account_generation: generation,
+        let classification =
+            if let (Some(ks), Some(target)) = (self.enrollment(), cloud_target(params)) {
+                let generation = target
+                    .current_generation(&ks.account_id)
+                    .map_err(|error| ("generation_unavailable".into(), format!("{error:?}")))?;
+                let transport = session::lease_driver::CloudLeaseTransport {
+                    target,
+                    account_id: ks.account_id,
+                    session_ref,
+                    device_seed: ks.device_seed,
+                    holder: ks.device_pseudonym,
+                    control_head: ks.control_head,
+                    account_generation: generation,
+                };
+                let mut driver =
+                    session::lease_driver::LeaseDriver::load(store, session_ref, transport)
+                        .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+                Some(
+                    driver
+                        .stop_eval()
+                        .map_err(|error| ("stop_eval_failed".into(), format!("{error:?}")))?,
+                )
+            } else {
+                None
             };
-            let mut driver = session::lease_driver::LeaseDriver::load(store, session_ref, transport)
-                .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
-            Some(driver.stop_eval().map_err(|error| {
-                ("stop_eval_failed".into(), format!("{error:?}"))
-            })?)
-        } else {
-            None
-        };
         let state = store
             .get_lease_state(session_ref)
             .map_err(store_error)?
@@ -1103,10 +1855,12 @@ impl EngramState {
             .ok_or(("not_found".into(), "session has not been registered".into()))?;
         let (ks, target) = match (self.enrollment(), cloud_target(params)) {
             (Some(ks), Some(target)) => (ks, target),
-            _ => return Err((
-                "cloud_target_required".into(),
-                "session.seed_fence requires the current cloud token".into(),
-            )),
+            _ => {
+                return Err((
+                    "cloud_target_required".into(),
+                    "session.seed_fence requires the current cloud token".into(),
+                ))
+            }
         };
         let token_fence_epoch = read_session_fence_epoch(&target, &ks, session_ref)
             .map_err(|error| ("token_read_failed".into(), error))?;
@@ -1273,7 +2027,10 @@ impl EngramState {
         let state = store
             .get_lease_state(session_ref)
             .map_err(store_error)?
-            .ok_or(("not_found".into(), "session disappeared during handoff".into()))?;
+            .ok_or((
+                "not_found".into(),
+                "session disappeared during handoff".into(),
+            ))?;
         Ok(json!({
             "sessionRef": hex16(&session_ref),
             "leaseState": state.state.as_str(),
@@ -1411,7 +2168,10 @@ impl EngramState {
         row = store
             .get_lease_state(session_ref)
             .map_err(store_error)?
-            .ok_or(("not_found".into(), "session disappeared during repair".into()))?;
+            .ok_or((
+                "not_found".into(),
+                "session disappeared during repair".into(),
+            ))?;
         Ok(
             json!({ "sessionRef": hex16(&session_ref), "leaseState": row.state.as_str(), "retryGeneration": retry, "abandoned": abandon }),
         )
@@ -1562,16 +2322,14 @@ impl EngramState {
             ))?
             .iter()
             .map(|value| {
-                value
-                    .as_str()
-                    .and_then(hex_to_16)
-                    .ok_or((
-                        "session_status_invalid".into(),
-                        "session status contains a malformed archive id".into(),
-                    ))
+                value.as_str().and_then(hex_to_16).ok_or((
+                    "session_status_invalid".into(),
+                    "session status contains a malformed archive id".into(),
+                ))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let mut retire_body = vec![engram_core::signed_req::TokenHeadCasSubtype::VoluntaryRetire as u8];
+        let mut retire_body =
+            vec![engram_core::signed_req::TokenHeadCasSubtype::VoluntaryRetire as u8];
         retire_body.extend_from_slice(&term.to_le_bytes());
         retire_body.extend_from_slice(&terminal_header_hash);
         retire_body.extend_from_slice(&(archive_index.len() as u32).to_le_bytes());
@@ -1588,17 +2346,14 @@ impl EngramState {
             expiry_do_ms: session_wall_now_ms().saturating_add(120_000),
         };
         let key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
-        let signed = engram_core::client_ops::token_head_cas(
-            &key,
-            &context,
-            retire_body,
-            session_nonce(),
-        );
-        let req_len = u32::from_le_bytes(
-            signed[..4]
-                .try_into()
-                .map_err(|_| ("session_retire_failed".into(), "malformed signed request".into()))?,
-        ) as usize;
+        let signed =
+            engram_core::client_ops::token_head_cas(&key, &context, retire_body, session_nonce());
+        let req_len = u32::from_le_bytes(signed[..4].try_into().map_err(|_| {
+            (
+                "session_retire_failed".into(),
+                "malformed signed request".into(),
+            )
+        })?) as usize;
         let req_wire = signed.get(4..4 + req_len).ok_or((
             "session_retire_failed".into(),
             "malformed signed request".into(),
@@ -1742,12 +2497,7 @@ impl EngramState {
             .canonical_bytes()
             .map_err(|_| ("roots_invalid".into(), "root set exceeds its bound".into()))?;
         target
-            .session_roots_attest(
-                ks.account_id,
-                ks.device_seed,
-                ks.control_head,
-                encoded,
-            )
+            .session_roots_attest(ks.account_id, ks.device_seed, ks.control_head, encoded)
             .map_err(|error| ("reseed_attest_failed".into(), format!("{error:?}")))?;
 
         let generation = target
@@ -1800,6 +2550,112 @@ impl EngramState {
             json!({ "version": engram_core::roots::ROOTS_VERSION, "encoded": hex_bytes(&encoded), "live": roots.live.iter().map(|root| json!({ "sessionRef": hex16(&root.session_ref), "tokenHash": hex32(&root.token_hash), "tokenSeq": root.token_seq })).collect::<Vec<_>>(), "retired": roots.retired.iter().map(|root| json!({ "sessionRef": hex16(&root.session_ref), "terminalHeaderHash": hex32(&root.terminal_header_hash), "terminalTokenSeq": root.terminal_token_seq })).collect::<Vec<_>>() }),
         )
     }
+}
+
+fn degraded_rotation_blocker(
+    chain: &[engram_core::control::ControlRecord],
+) -> Option<serde_json::Value> {
+    let mut latest_revoke = None;
+    for record in chain {
+        if let engram_core::control::RecordBody::RosterRevoke { .. } = record.body {
+            latest_revoke = Some(record.seq);
+        }
+    }
+    let revoke_seq = latest_revoke?;
+    let rotated = chain.iter().any(|record| {
+        record.seq > revoke_seq
+            && matches!(
+                record.body,
+                engram_core::control::RecordBody::KeyRotate { .. }
+            )
+    });
+    (!rotated).then(|| json!({
+        "name": "revocation_rotation_required",
+        "severity": "loud",
+        "message": "revoked device may retain pre-rotation keys; rotate to restore full protection",
+        "revokeSeq": revoke_seq,
+    }))
+}
+
+fn decode_blob(params: &serde_json::Value, field: &str) -> Result<Vec<u8>, (String, String)> {
+    let value = params[field].as_str().ok_or((
+        "invalid_request".into(),
+        format!("{field} must be base64url"),
+    ))?;
+    engram_core::jwt::b64url_decode(value).ok_or((
+        "invalid_request".into(),
+        format!("{field} is not valid base64url"),
+    ))
+}
+
+fn decode_verified_chain(
+    wires: &[Vec<u8>],
+) -> Result<Vec<engram_core::control::ControlRecord>, (String, String)> {
+    let chain = wires
+        .iter()
+        .map(|wire| engram_core::control::record_from_bytes(wire))
+        .collect::<Option<Vec<_>>>()
+        .ok_or(("chain_invalid".into(), "undecodable control record".into()))?;
+    engram_core::control::verify_chain(&chain)
+        .map_err(|error| ("chain_invalid".into(), format!("{error:?}")))?;
+    Ok(chain)
+}
+
+fn cloud_route_error(error: cloud::CloudError) -> (String, String) {
+    match error {
+        cloud::CloudError::Rejected(status, detail) => (
+            "gateway_refused".into(),
+            format!("gateway rejected operation ({status}): {detail}"),
+        ),
+        other => ("cloud_unreachable".into(), format!("{other:?}")),
+    }
+}
+
+fn fresh_pseudonym(devices: &std::collections::BTreeMap<[u8; 32], [u8; 16]>) -> [u8; 16] {
+    loop {
+        let mut candidate = [0u8; 16];
+        getrandom::getrandom(&mut candidate).expect("OS CSPRNG");
+        if !devices.values().any(|value| value == &candidate) {
+            return candidate;
+        }
+    }
+}
+
+fn now_micros() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_micros() as u64)
+        .unwrap_or(0)
+}
+
+fn local_token_roots(
+    store: &engram_store::EngramStore,
+) -> Result<Vec<engram_core::enrollment::EnrollmentTokenRoot>, engram_store::EngramStoreError> {
+    let mut roots = Vec::new();
+    for lease in store.lease_states()? {
+        if let Some(root) = store.session_root(lease.session_ref)? {
+            roots.push(engram_core::enrollment::EnrollmentTokenRoot {
+                session_ref: root.session_ref,
+                token_hash: root.last_verified_token_hash,
+                token_seq: root.token_seq,
+            });
+        }
+    }
+    Ok(roots)
+}
+
+fn local_retired_roots(
+    store: &engram_store::EngramStore,
+) -> Result<Vec<engram_core::enrollment::EnrollmentRetiredRoot>, engram_store::EngramStoreError> {
+    Ok(store
+        .retired_roots()?
+        .into_iter()
+        .map(|root| engram_core::enrollment::EnrollmentRetiredRoot {
+            session_ref: root.session_ref,
+            terminal_header_hash: root.terminal_header_hash,
+            terminal_token_seq: root.terminal_token_seq,
+        })
+        .collect())
 }
 
 fn local_root_set(
@@ -1904,7 +2760,10 @@ fn sync_chain(
         .iter()
         .map(|w| engram_core::control::record_from_bytes(w))
         .collect::<Option<_>>()
-        .ok_or(("chain_invalid".to_string(), "undecodable control record".to_string()))?;
+        .ok_or((
+            "chain_invalid".to_string(),
+            "undecodable control record".to_string(),
+        ))?;
     let roster = engram_core::control::verify_chain(&chain)
         .map_err(|e| ("chain_invalid".to_string(), format!("{e:?}")))?;
 
@@ -2025,7 +2884,9 @@ fn gc_snapshot_pages(
         if !cloud::verify_gc_page_digest(previous, &page) {
             return Err("GC snapshot page digest mismatch".into());
         }
-        if snapshot_digest.get_or_insert_with(|| page.snapshot_digest.clone()) != &page.snapshot_digest {
+        if snapshot_digest.get_or_insert_with(|| page.snapshot_digest.clone())
+            != &page.snapshot_digest
+        {
             return Err("GC snapshot digest changed between pages".into());
         }
         if first.is_none() {
@@ -2072,7 +2933,9 @@ fn gc_preview_pages(
         if !cloud::verify_gc_page_digest(previous, &page) {
             return Err("GC preview page digest mismatch".into());
         }
-        if snapshot_digest.get_or_insert_with(|| page.snapshot_digest.clone()) != &page.snapshot_digest {
+        if snapshot_digest.get_or_insert_with(|| page.snapshot_digest.clone())
+            != &page.snapshot_digest
+        {
             return Err("GC preview digest changed between pages".into());
         }
         rows.extend(page.rows.clone());
@@ -2149,11 +3012,7 @@ fn resolve_live_set(
         // check is defense-in-depth against bad ciphertext or a maliciously
         // served object.
         let verified = engram_core::commit::verify_manifest_object_at_chain(
-            object_id,
-            &plaintext,
-            &expected,
-            None,
-            &chain,
+            object_id, &plaintext, &expected, None, &chain,
         )
         .map_err(|error| format!("manifest resolver rejected head: {error}"))?;
         live.insert(object_id);
@@ -2186,12 +3045,9 @@ fn resolve_live_set(
                 object_id: reference.object_id,
                 encoding: referenced_header.encoding,
             };
-            let referenced_plaintext = engram_core::envelope::open(
-                &referenced_bmk,
-                &referenced_context,
-                &referenced_wire,
-            )
-            .map_err(|_| "referenced object failed authenticated open")?;
+            let referenced_plaintext =
+                engram_core::envelope::open(&referenced_bmk, &referenced_context, &referenced_wire)
+                    .map_err(|_| "referenced object failed authenticated open")?;
             if referenced_plaintext.len() as u64 != reference.raw_len
                 || *blake3::hash(&referenced_plaintext).as_bytes() != reference.digest
             {
@@ -2261,12 +3117,8 @@ where
                 }
             };
             let mut candidate = live.clone();
-            let closure_result = add_session_token_closure(
-                &mut candidate,
-                ks,
-                &token_value,
-                &session_ref,
-            );
+            let closure_result =
+                add_session_token_closure(&mut candidate, ks, &token_value, &session_ref);
             let archive_result = status["cumulativeArchiveIndex"]
                 .as_array()
                 .ok_or_else(|| "session status has no archive index".to_string())
@@ -2305,55 +3157,61 @@ where
     Ok(())
 }
 
-      fn add_session_token_closure(
-          live: &mut std::collections::BTreeSet<[u8; 16]>,
-          ks: &keystore::Keystore,
-          value: &serde_json::Value,
-          session_ref: &[u8; 16],
-      ) -> Result<(), String> {
-          for key in ["current", "predecessor"] {
-              let Some(encoded) = value[key].as_str() else {
-                  continue;
-              };
-              let bytes = cloud::hex_decode_public(encoded)
-                  .ok_or_else(|| format!("{key} token blob is not valid hex"))?;
-              let blob = engram_core::cloud::token::TokenBlob::decode(&bytes)
-                  .map_err(|error| format!("{key} token blob is malformed: {error:?}"))?;
-              let header = engram_core::envelope::parse_header(&blob.wire)
-                  .map_err(|_| format!("{key} token envelope header is malformed"))?;
-              let bmk = ks
-                  .bmk_for_epoch(header.key_epoch)
-                  .ok_or_else(|| format!("{key} token key epoch is unavailable"))?;
-              let context = engram_core::envelope::ObjectContext {
-                  account_id: ks.account_id,
-                  keyset_id: ks.keyset_id,
-                  object_id: blob.object_id,
-                  object_type: header.object_type,
-                  key_epoch: header.key_epoch,
-                  encoding: header.encoding,
-              };
-              let signed = blob
-                  .open(&bmk, &context)
-                  .map_err(|error| format!("{key} token authenticated open failed: {error:?}"))?;
-              if signed.body.session_ref != *session_ref {
-                  return Err(format!("{key} token names a different session"));
-              }
-              live.insert(blob.object_id);
-              live.extend(signed.body.tails.iter().map(|reference| reference.object_id));
-              if let Some(commit) = signed.body.folded_commit {
-                  live.insert(commit.object_id);
-              }
-          }
-          Ok(())
-      }
+fn add_session_token_closure(
+    live: &mut std::collections::BTreeSet<[u8; 16]>,
+    ks: &keystore::Keystore,
+    value: &serde_json::Value,
+    session_ref: &[u8; 16],
+) -> Result<(), String> {
+    for key in ["current", "predecessor"] {
+        let Some(encoded) = value[key].as_str() else {
+            continue;
+        };
+        let bytes = cloud::hex_decode_public(encoded)
+            .ok_or_else(|| format!("{key} token blob is not valid hex"))?;
+        let blob = engram_core::cloud::token::TokenBlob::decode(&bytes)
+            .map_err(|error| format!("{key} token blob is malformed: {error:?}"))?;
+        let header = engram_core::envelope::parse_header(&blob.wire)
+            .map_err(|_| format!("{key} token envelope header is malformed"))?;
+        let bmk = ks
+            .bmk_for_epoch(header.key_epoch)
+            .ok_or_else(|| format!("{key} token key epoch is unavailable"))?;
+        let context = engram_core::envelope::ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id: blob.object_id,
+            object_type: header.object_type,
+            key_epoch: header.key_epoch,
+            encoding: header.encoding,
+        };
+        let signed = blob
+            .open(&bmk, &context)
+            .map_err(|error| format!("{key} token authenticated open failed: {error:?}"))?;
+        if signed.body.session_ref != *session_ref {
+            return Err(format!("{key} token names a different session"));
+        }
+        live.insert(blob.object_id);
+        live.extend(
+            signed
+                .body
+                .tails
+                .iter()
+                .map(|reference| reference.object_id),
+        );
+        if let Some(commit) = signed.body.folded_commit {
+            live.insert(commit.object_id);
+        }
+    }
+    Ok(())
+}
 
-      fn read_session_fence_epoch(
-          target: &cloud::CloudTarget,
-          ks: &keystore::Keystore,
-          session_ref: [u8; 16],
-      ) -> Result<u64, String> {
-          Ok(read_session_token_fields(target, ks, session_ref)?.0)
-      }
+fn read_session_fence_epoch(
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    session_ref: [u8; 16],
+) -> Result<u64, String> {
+    Ok(read_session_token_fields(target, ks, session_ref)?.0)
+}
 
 fn read_current_session_token(
     target: &cloud::CloudTarget,
@@ -2471,10 +3329,9 @@ where
     F: FnMut(&cloud::CloudTarget, &keystore::Keystore) -> Result<T, cloud::CloudError>,
 {
     for attempt in 0..=1 {
-        let ks = state.enrollment().ok_or((
-            "not_enrolled".into(),
-            "run engram.enroll first".into(),
-        ))?;
+        let ks = state
+            .enrollment()
+            .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
         sync_chain(target, &ks, kf)?;
         let current = state.enrollment().ok_or((
             "keystore_failed".into(),
@@ -2513,8 +3370,10 @@ fn complete_intent(
     key_epoch: u32,
     expected_head: &Option<cloud::WireRefOwned>,
 ) -> engram_core::publish::PublicationIntent {
-    let upload_set: Vec<([u8; 16], u64)> =
-        uploads.iter().map(|(id, wire)| (*id, wire.len() as u64)).collect();
+    let upload_set: Vec<([u8; 16], u64)> = uploads
+        .iter()
+        .map(|(id, wire)| (*id, wire.len() as u64))
+        .collect();
     let total_bytes = upload_set.iter().map(|(_, l)| l).sum();
     let object_count = upload_set.len() as u64;
     // A first publication (no predecessor) binds the all-zero CommitRef
@@ -2576,7 +3435,11 @@ impl EngramState {
             .generation(seq)
             .map_err(|e| ("store_failed".to_string(), format!("{e}")))?
             .ok_or(("not_found".to_string(), "no such generation".to_string()))?;
-        let pub_hex: String = generation.pub_id.iter().map(|b| format!("{b:02x}")).collect();
+        let pub_hex: String = generation
+            .pub_id
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         let staging_dir = kf.data_dir().join("staging").join(&pub_hex);
         let cloud = cloud_target(params);
 
@@ -2602,8 +3465,11 @@ impl EngramState {
         };
 
         // Manifest: fetch, open, verify signature + body + identity.
-        let manifest_name: String =
-            generation.manifest_object_id.iter().map(|b| format!("{b:02x}")).collect();
+        let manifest_name: String = generation
+            .manifest_object_id
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         let manifest_wire = match std::fs::read(staging_dir.join(&manifest_name)) {
             Ok(w) => w,
             Err(_) => cloud
@@ -2623,9 +3489,17 @@ impl EngramState {
             encoding: engram_core::envelope::Encoding::Zstd,
         };
         let manifest_plaintext = engram_core::envelope::open(&bmk0, &manifest_ctx, &manifest_wire)
-            .map_err(|_| ("object_corrupt".to_string(), "manifest failed to open".to_string()))?;
+            .map_err(|_| {
+                (
+                    "object_corrupt".to_string(),
+                    "manifest failed to open".to_string(),
+                )
+            })?;
         let (commit, entries) = engram_core::commit::decode_manifest_plaintext(&manifest_plaintext)
-            .ok_or(("object_corrupt".to_string(), "manifest failed to decode".to_string()))?;
+            .ok_or((
+                "object_corrupt".to_string(),
+                "manifest failed to decode".to_string(),
+            ))?;
         let own_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
         let mut roster_keys: Vec<[u8; 32]> = vec![own_key.verifying_key().to_bytes()];
         roster_keys.extend(ks.roster_devices.iter().map(|(pk, _)| *pk));
@@ -2634,9 +3508,14 @@ impl EngramState {
                 .map(|vk| commit.verify(&vk))
                 .unwrap_or(false)
         });
-        if !sig_ok || !commit.body_matches(&entries) || commit.commit_hash() != generation.commit_hash
+        if !sig_ok
+            || !commit.body_matches(&entries)
+            || commit.commit_hash() != generation.commit_hash
         {
-            return Err(("object_corrupt".to_string(), "manifest verification failed".to_string()));
+            return Err((
+                "object_corrupt".to_string(),
+                "manifest verification failed".to_string(),
+            ));
         }
 
         // Chunks: fetch + open + digest-check (ChunkSource::fetch does
@@ -2709,7 +3588,10 @@ impl EngramState {
     /// device enrollment).
     fn recover(&self, params: &serde_json::Value) -> Result<serde_json::Value, (String, String)> {
         let Some(kf) = self.keystore.as_ref() else {
-            return Err(("no_storage".into(), "no managed storage: keystore has no home".into()));
+            return Err((
+                "no_storage".into(),
+                "no managed storage: keystore has no home".into(),
+            ));
         };
         if kf.exists() {
             return Err((
@@ -2718,16 +3600,23 @@ impl EngramState {
             ));
         }
         let Some(target) = cloud_target(params) else {
-            return Err(("invalid_request".into(), "workerUrl and accountJwt required".into()));
+            return Err((
+                "invalid_request".into(),
+                "workerUrl and accountJwt required".into(),
+            ));
         };
-        let account_hex = params["accountId"]
-            .as_str()
-            .ok_or(("invalid_request".to_string(), "accountId (hex) required".to_string()))?;
-        let code = params["recoveryCode"]
-            .as_str()
-            .ok_or(("invalid_request".to_string(), "recoveryCode required".to_string()))?;
-        let account_id = hex_to_16(account_hex)
-            .ok_or(("invalid_request".to_string(), "accountId must be 32 hex chars".to_string()))?;
+        let account_hex = params["accountId"].as_str().ok_or((
+            "invalid_request".to_string(),
+            "accountId (hex) required".to_string(),
+        ))?;
+        let code = params["recoveryCode"].as_str().ok_or((
+            "invalid_request".to_string(),
+            "recoveryCode required".to_string(),
+        ))?;
+        let account_id = hex_to_16(account_hex).ok_or((
+            "invalid_request".to_string(),
+            "accountId must be 32 hex chars".to_string(),
+        ))?;
 
         // 1. Fetch + verify the chain (zero server trust).
         let wires = target
@@ -2737,7 +3626,10 @@ impl EngramState {
             .iter()
             .map(|w| engram_core::control::record_from_bytes(w))
             .collect::<Option<_>>()
-            .ok_or(("chain_invalid".to_string(), "undecodable control record".to_string()))?;
+            .ok_or((
+                "chain_invalid".to_string(),
+                "undecodable control record".to_string(),
+            ))?;
         let roster = engram_core::control::verify_chain(&chain)
             .map_err(|e| ("chain_invalid".to_string(), format!("{e:?}")))?;
 
@@ -2773,8 +3665,8 @@ impl EngramState {
 
         // 4. Publish the reset record (bootstrap append, signed by the
         // recovery authority whose key just came out of the wrapper).
-        let recovery_key =
-            ed25519_dalek::SigningKey::from_bytes(&engram_core::account::parse_wrapper_payload(
+        let recovery_key = ed25519_dalek::SigningKey::from_bytes(
+            &engram_core::account::parse_wrapper_payload(
                 &engram_core::wrapper::open_wrapper(
                     code,
                     &account_id,
@@ -2785,7 +3677,8 @@ impl EngramState {
                 .1,
             )
             .expect("parsed moments ago")
-            .recovery_seed);
+            .recovery_seed,
+        );
         let reset_wire = engram_core::control::record_to_bytes(&rec.reset_record);
         target
             .control_append(account_id, &recovery_key, roster.head, reset_wire)
@@ -2809,6 +3702,7 @@ impl EngramState {
                 .iter()
                 .map(|(pk, ps)| (*pk, *ps))
                 .collect(),
+            cloud_purged: false,
         };
         kf.store_recovered(&ks)
             .map_err(|e| ("keystore_failed".to_string(), format!("{e:?}")))?;
@@ -2832,7 +3726,10 @@ impl EngramState {
     /// Params are explicit paths — the design's manifests-are-data
     /// rule (engram-design-v3.md §9) forbids path guessing:
     /// { "descriptorPath": "...", "sourceRoot": "..." }.
-    fn backup_run(&self, params: &serde_json::Value) -> Result<serde_json::Value, (String, String)> {
+    fn backup_run(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
         let _guard = RunGuard::acquire(self, RunKind::Backup)?;
         self.backup_run_inner(params)
     }
@@ -2843,6 +3740,12 @@ impl EngramState {
     ) -> Result<serde_json::Value, (String, String)> {
         if self.enrollment().is_none() {
             return Err(("not_enrolled".into(), "run engram.enroll first".into()));
+        }
+        if self.enrollment().is_some_and(|ks| ks.cloud_purged) && cloud_target(params).is_some() {
+            return Err((
+                "cloud_purged".into(),
+                "cloud backups were purged; run with stageOnly:true for local-only data".into(),
+            ));
         }
         let Some(store) = self.store.as_ref() else {
             return Err(("no_storage".into(), "no managed storage".into()));
@@ -2861,15 +3764,28 @@ impl EngramState {
         // (single-module mode, tests and targeted runs), or — absent
         // both — FLEET DISCOVERY (SUBC ruling (a)): walk the daemon
         // data home's module dirs for engram-catalog.json files.
-        let mut capture_set: Vec<(String, engram_core::catalog::CapturePlan, std::path::PathBuf)> =
-            Vec::new();
+        let mut capture_set: Vec<(
+            String,
+            engram_core::catalog::CapturePlan,
+            std::path::PathBuf,
+        )> = Vec::new();
         let mut fleet_status: Vec<serde_json::Value> = Vec::new();
-        match (params["descriptorPath"].as_str(), params["sourceRoot"].as_str()) {
+        match (
+            params["descriptorPath"].as_str(),
+            params["sourceRoot"].as_str(),
+        ) {
             (Some(descriptor_path), Some(source_root)) => {
-                let descriptor = std::fs::read_to_string(descriptor_path)
-                    .map_err(|e| ("capture_failed".to_string(), format!("reading descriptor: {e}")))?;
+                let descriptor = std::fs::read_to_string(descriptor_path).map_err(|e| {
+                    (
+                        "capture_failed".to_string(),
+                        format!("reading descriptor: {e}"),
+                    )
+                })?;
                 let plan = engram_core::catalog::plan(&descriptor).map_err(|e| {
-                    ("capture_failed".to_string(), format!("descriptor rejected: {e:?}"))
+                    (
+                        "capture_failed".to_string(),
+                        format!("descriptor rejected: {e:?}"),
+                    )
                 })?;
                 capture_set.push((
                     plan.module_id.clone(),
@@ -2880,22 +3796,24 @@ impl EngramState {
             (None, None) => {
                 // The data home is the keystore dir's parent (the
                 // layout is contract: <data_home>/cortexkit/<module>/).
-                let data_home = kf
-                    .data_dir()
-                    .parent()
-                    .map(|p| p.to_path_buf())
-                    .ok_or(("no_storage".to_string(), "data dir has no parent".to_string()))?;
+                let data_home = kf.data_dir().parent().map(|p| p.to_path_buf()).ok_or((
+                    "no_storage".to_string(),
+                    "data dir has no parent".to_string(),
+                ))?;
                 for found in fleet::discover(&data_home) {
                     match found {
-                        fleet::ModuleCatalog::Enrolled { module_id, data_dir, plan } => {
+                        fleet::ModuleCatalog::Enrolled {
+                            module_id,
+                            data_dir,
+                            plan,
+                        } => {
                             fleet_status.push(json!({"module": module_id, "status": "captured"}));
                             capture_set.push((module_id, plan, data_dir));
                         }
                         fleet::ModuleCatalog::NotEnrolled { module_id } => {
                             if module_id != "engram" {
-                                fleet_status.push(
-                                    json!({"module": module_id, "status": "not_enrolled"}),
-                                );
+                                fleet_status
+                                    .push(json!({"module": module_id, "status": "not_enrolled"}));
                             }
                         }
                         fleet::ModuleCatalog::Invalid { module_id, error } => {
@@ -2957,7 +3875,10 @@ impl EngramState {
             let one = staging
                 .capture_filetrees(plan, source_root, &mut mint)
                 .map_err(|e| {
-                    ("capture_failed".to_string(), format!("capture {module_id}: {e:?}"))
+                    (
+                        "capture_failed".to_string(),
+                        format!("capture {module_id}: {e:?}"),
+                    )
                 })?;
             for (entry_id, items) in one.entries {
                 journal.entries.insert(entry_id, items);
@@ -2977,7 +3898,12 @@ impl EngramState {
         let mut staged_bytes = 0u64;
         for item in journal.entries.values().flatten() {
             for c in &item.chunks {
-                let path = staging_dir.join(c.object_id.iter().map(|b| format!("{b:02x}")).collect::<String>());
+                let path = staging_dir.join(
+                    c.object_id
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>(),
+                );
                 let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                 staged_wire.push((c.object_id, len));
                 staged_bytes += len;
@@ -3002,8 +3928,7 @@ impl EngramState {
                 };
                 // Dedup map rides epoch-0 (BMK-stable) — open under
                 // epoch-0's BMK explicitly, never the write epoch's.
-                let body =
-                    engram_core::envelope::open(&ks.bmk_for_epoch(0)?, &ctx, &blob).ok()?;
+                let body = engram_core::envelope::open(&ks.bmk_for_epoch(0)?, &ctx, &blob).ok()?;
                 serde_json::from_slice::<engram_core::dedup::DedupMap>(&body).ok()
             })
             .unwrap_or_default();
@@ -3092,14 +4017,31 @@ impl EngramState {
         // = staging.key_epoch = write_epoch).
         let manifest_wire =
             engram_core::envelope::seal(&write_bmk, &manifest_ctx, &nonce, &manifest_plaintext)
-                .map_err(|e| ("capture_failed".to_string(), format!("sealing manifest: {e:?}")))?;
-        let manifest_name: String =
-            manifest_object_id.iter().map(|b| format!("{b:02x}")).collect();
-        std::fs::write(staging_dir.join(&manifest_name), &manifest_wire)
-            .map_err(|e| ("capture_failed".to_string(), format!("staging manifest: {e}")))?;
+                .map_err(|e| {
+                    (
+                        "capture_failed".to_string(),
+                        format!("sealing manifest: {e:?}"),
+                    )
+                })?;
+        let manifest_name: String = manifest_object_id
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        std::fs::write(staging_dir.join(&manifest_name), &manifest_wire).map_err(|e| {
+            (
+                "capture_failed".to_string(),
+                format!("staging manifest: {e}"),
+            )
+        })?;
 
         let seq = store
-            .record_generation(pub_id, commit_hash, manifest_object_id, entry_count, staged_bytes)
+            .record_generation(
+                pub_id,
+                commit_hash,
+                manifest_object_id,
+                entry_count,
+                staged_bytes,
+            )
             .map_err(|e| ("store_failed".to_string(), format!("{e}")))?;
 
         // Warm the dedup map with this generation's entries and seal it
@@ -3147,7 +4089,10 @@ impl EngramState {
             // descent from our persisted root, advance it. A rollback
             // refuses every cloud op below.
             let synced_head = sync_chain(&target, &ks, kf)?;
-            let ks_fresh = self.enrollment().ok_or(("keystore_corrupt".to_string(), "keystore vanished mid-run".to_string()))?;
+            let ks_fresh = self.enrollment().ok_or((
+                "keystore_corrupt".to_string(),
+                "keystore vanished mid-run".to_string(),
+            ))?;
             let ks = &ks_fresh;
             let _ = synced_head;
             // First cloud contact uploads the recovery WRAPPER (the
@@ -3175,16 +4120,16 @@ impl EngramState {
                         // verify against the real head.
                     }
                     Err(e) => {
-                        return Err((
-                            "cloud_genesis_failed".to_string(),
-                            format!("{e:?}"),
-                        ));
+                        return Err(("cloud_genesis_failed".to_string(), format!("{e:?}")));
                     }
                 }
             }
             // Uploads: every upload-set chunk + the manifest object.
             let mut uploads: Vec<([u8; 16], Vec<u8>)> = Vec::new();
-            for (oid, _) in staged_wire.iter().filter(|(oid, _)| split.upload_ids.contains(oid)) {
+            for (oid, _) in staged_wire
+                .iter()
+                .filter(|(oid, _)| split.upload_ids.contains(oid))
+            {
                 let path = staging_dir.join(hex16(oid));
                 let wire = std::fs::read(&path)
                     .map_err(|e| ("staging_read_failed".to_string(), format!("{e}")))?;
@@ -3198,19 +4143,20 @@ impl EngramState {
             // value; a local-only chain publishes from empty. The cell
             // stores the FULL CommitRef, so the expected value must
             // carry the real manifest object id from the ledger row.
-            let expected_head = match &latest {
-                Some((seq_prev, _, true)) => store
-                    .generation(Some(*seq_prev))
-                    .ok()
-                    .flatten()
-                    .map(|g| cloud::WireRefOwned {
-                        object_id: g.manifest_object_id,
-                        commit_hash: g.commit_hash,
-                        key_epoch: 0,
-                        encoding_id: 1,
-                    }),
-                _ => None,
-            };
+            let expected_head =
+                match &latest {
+                    Some((seq_prev, _, true)) => {
+                        store.generation(Some(*seq_prev)).ok().flatten().map(|g| {
+                            cloud::WireRefOwned {
+                                object_id: g.manifest_object_id,
+                                commit_hash: g.commit_hash,
+                                key_epoch: 0,
+                                encoding_id: 1,
+                            }
+                        })
+                    }
+                    _ => None,
+                };
             // Complete intent bound over the REAL wire set + the SAME
             // expected_head the CAS below checks (V18): the digest and
             // the CAS name one head, so a retry with any different
@@ -3274,8 +4220,7 @@ impl EngramState {
                     // never correctness.
                     if let Ok(old) = store.published_pub_ids_before(seq) {
                         for pub_id in old {
-                            let dir =
-                                kf.data_dir().join("staging").join(hex16(&pub_id));
+                            let dir = kf.data_dir().join("staging").join(hex16(&pub_id));
                             let _ = std::fs::remove_dir_all(dir);
                         }
                     }
@@ -3480,7 +4425,10 @@ impl EngramState {
     /// Params: { "generation": u64 (optional, default latest),
     /// "targetRoot": "...", "paths": ["..."] (optional exact entry filter),
     /// "entry": "..." (legacy optional filter) }.
-    fn restore_run(&self, params: &serde_json::Value) -> Result<serde_json::Value, (String, String)> {
+    fn restore_run(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
         let _guard = RunGuard::acquire(self, RunKind::Restore)?;
         let Some(ks) = self.enrollment() else {
             return Err(("not_enrolled".into(), "run engram.enroll first".into()));
@@ -3491,9 +4439,10 @@ impl EngramState {
         let Some(kf) = self.keystore.as_ref() else {
             return Err(("no_storage".into(), "no keystore home".into()));
         };
-        let target_root = params["targetRoot"]
-            .as_str()
-            .ok_or(("invalid_request".to_string(), "targetRoot required".to_string()))?;
+        let target_root = params["targetRoot"].as_str().ok_or((
+            "invalid_request".to_string(),
+            "targetRoot required".to_string(),
+        ))?;
         let requested_paths = parse_restore_paths(params)?;
         let seq = params["generation"].as_u64();
         let cloud = cloud_target(params);
@@ -3520,7 +4469,12 @@ impl EngramState {
                 .cloned()
                 .map(serde_json::from_value)
                 .collect::<Result<Vec<cloud::GcSnapshotHead>, _>>()
-                .map_err(|error| ("cloud_unreachable".to_string(), format!("bad head cell: {error}")))?;
+                .map_err(|error| {
+                    (
+                        "cloud_unreachable".to_string(),
+                        format!("bad head cell: {error}"),
+                    )
+                })?;
             (Some(chain), cloud_heads, Some(state))
         } else {
             (None, Vec::new(), None)
@@ -3537,7 +4491,10 @@ impl EngramState {
             Some(g) => (
                 g.manifest_object_id,
                 g.commit_hash,
-                g.pub_id.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                g.pub_id
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>(),
             ),
             None => {
                 let Some(_c) = cloud.as_ref() else {
@@ -3582,10 +4539,8 @@ impl EngramState {
                 (oid, hash, "cloud-head".to_string())
             }
         };
-        let durability_label = restore_durability_label(
-            (manifest_object_id, expected_commit_hash),
-            &cloud_heads,
-        );
+        let durability_label =
+            restore_durability_label((manifest_object_id, expected_commit_hash), &cloud_heads);
         let staging_dir = kf.data_dir().join("staging").join(&pub_hex);
         if !staging_dir.exists() && cloud.is_none() {
             return Err((
@@ -3620,8 +4575,10 @@ impl EngramState {
         // verification here is the authority: signature against the
         // device key, body against entries_hash). Local staging first,
         // cloud GET fallback — same policy as chunks.
-        let manifest_name: String =
-            manifest_object_id.iter().map(|b| format!("{b:02x}")).collect();
+        let manifest_name: String = manifest_object_id
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         let manifest_wire = match std::fs::read(staging_dir.join(&manifest_name)) {
             Ok(w) => w,
             Err(_) => cloud
@@ -3641,7 +4598,12 @@ impl EngramState {
             encoding: engram_core::envelope::Encoding::Zstd,
         };
         let manifest_plaintext = engram_core::envelope::open(&bmk0, &manifest_ctx, &manifest_wire)
-            .map_err(|_| ("object_corrupt".to_string(), "manifest failed to open".to_string()))?;
+            .map_err(|_| {
+                (
+                    "object_corrupt".to_string(),
+                    "manifest failed to open".to_string(),
+                )
+            })?;
         // Restore and GC share the same authenticated, exhaustive resolver:
         // the pin must cover every reference the format can carry, not only
         // today's file-data fields.
@@ -3678,15 +4640,17 @@ impl EngramState {
                 &roster_keys,
             ),
         }
-        .map_err(|error| ("object_corrupt".to_string(), format!("manifest resolver: {error}")))?;
+        .map_err(|error| {
+            (
+                "object_corrupt".to_string(),
+                format!("manifest resolver: {error}"),
+            )
+        })?;
         let verified_entries = verified.entries;
         let verified_references = verified.references;
         let entry_filter = params["entry"].as_str();
-        let entries = select_restore_entries(
-            verified_entries,
-            requested_paths.as_deref(),
-            entry_filter,
-        )?;
+        let entries =
+            select_restore_entries(verified_entries, requested_paths.as_deref(), entry_filter)?;
         if let Some(pin) = restore_pin.as_mut() {
             let closure = restore_pin_closure(
                 manifest_object_id,
@@ -3815,8 +4779,10 @@ impl EngramState {
             .filter(|c| c.action == engram_core::restore::PlannedAction::Replace)
             .collect();
         if !overwrite && !conflicts.is_empty() {
-            let list: Vec<String> =
-                conflicts.iter().map(|c| format!("{}:{}", c.entry_id, c.path)).collect();
+            let list: Vec<String> = conflicts
+                .iter()
+                .map(|c| format!("{}:{}", c.entry_id, c.path))
+                .collect();
             return Err((
                 "would_overwrite".to_string(),
                 format!(
@@ -3830,7 +4796,12 @@ impl EngramState {
         let mut installed = Vec::new();
         for entry in &entries {
             run.install_entry(&entry.entry_id, &mut journal, &|_| Ok(()))
-                .map_err(|e| ("restore_failed".to_string(), format!("install {}: {e:?}", entry.entry_id)))?;
+                .map_err(|e| {
+                    (
+                        "restore_failed".to_string(),
+                        format!("install {}: {e:?}", entry.entry_id),
+                    )
+                })?;
             installed.push(entry.entry_id.clone());
         }
 
@@ -3863,10 +4834,10 @@ impl EngramState {
             "workerUrl and accountJwt are required".to_string(),
         ))?;
         if params["objectIds"].is_null() {
-            let kf = self.keystore.as_ref().ok_or((
-                "no_storage".into(),
-                "no keystore home".into(),
-            ))?;
+            let kf = self
+                .keystore
+                .as_ref()
+                .ok_or(("no_storage".into(), "no keystore home".into()))?;
             let rescued = self.gc_rescue_account_wide(&target, &keystore, kf)?;
             return Ok(json!({"rescued": rescued, "scope": "account"}));
         }
@@ -3877,10 +4848,10 @@ impl EngramState {
         let object_ids = ids
             .iter()
             .map(|value| {
-                value
-                    .as_str()
-                    .and_then(hex_to_16)
-                    .ok_or(("invalid_request".to_string(), "object id must be 32 hex chars".to_string()))
+                value.as_str().and_then(hex_to_16).ok_or((
+                    "invalid_request".to_string(),
+                    "object id must be 32 hex chars".to_string(),
+                ))
             })
             .collect::<Result<Vec<_>, _>>()?;
         target
@@ -3908,7 +4879,12 @@ impl EngramState {
             "auto" => "auto",
             "q" => "q",
             "d" => "d",
-            _ => return Err(("invalid_request".into(), "phase must be auto, q, or d".into())),
+            _ => {
+                return Err((
+                    "invalid_request".into(),
+                    "phase must be auto, q, or d".into(),
+                ))
+            }
         };
         let preflight = if phase == "d" || phase == "auto" {
             Some(
@@ -3921,7 +4897,9 @@ impl EngramState {
         let d_eligible = preflight.as_ref().is_some_and(|(rows, page)| {
             rows.iter().any(|row| {
                 row.state == "quarantined"
-                    && row.delete_not_before_ms.is_some_and(|at| page.server_now_ms >= at)
+                    && row
+                        .delete_not_before_ms
+                        .is_some_and(|at| page.server_now_ms >= at)
             })
         });
         if phase == "d" && !d_eligible {
@@ -4011,7 +4989,6 @@ impl EngramState {
         Ok(last)
     }
 
-
     fn gc_rescue_account_wide(
         &self,
         target: &cloud::CloudTarget,
@@ -4068,7 +5045,9 @@ impl EngramState {
                 engram_store::GcPlanWalState::Prepared => {
                     target
                         .gc_plan_preimage(ks.account_id, row.plan_digest, &row.plan_body)
-                        .map_err(|error| ("gc_preimage_failed".into(), format!("recovery: {error:?}")))?;
+                        .map_err(|error| {
+                            ("gc_preimage_failed".into(), format!("recovery: {error:?}"))
+                        })?;
                     store
                         .advance_gc_plan_wal(
                             row.plan_digest,
@@ -4078,7 +5057,9 @@ impl EngramState {
                 }
                 engram_store::GcPlanWalState::PreimageStored => {
                     let plan = engram_core::cloud::gateway::GcPlan::from_body(&row.plan_body)
-                        .map_err(|error| ("gc_wal_failed".into(), format!("bad plan: {error:?}")))?;
+                        .map_err(|error| {
+                            ("gc_wal_failed".into(), format!("bad plan: {error:?}"))
+                        })?;
                     let chain = target
                         .get_chain(&ks.account_id, 0)
                         .map_err(|error| ("chain_unreachable".into(), format!("{error:?}")))?;
@@ -4113,7 +5094,9 @@ impl EngramState {
                                     current_head,
                                     row.control_record.clone(),
                                 )
-                                .map_err(|error| ("gc_record_failed".into(), format!("recovery: {error:?}")))?;
+                                .map_err(|error| {
+                                    ("gc_record_failed".into(), format!("recovery: {error:?}"))
+                                })?;
                             store
                                 .advance_gc_plan_wal(
                                     row.plan_digest,
@@ -4144,7 +5127,9 @@ impl EngramState {
                         continue;
                     }
                     let plan = engram_core::cloud::gateway::GcPlan::from_body(&row.plan_body)
-                        .map_err(|error| ("gc_wal_failed".into(), format!("bad plan: {error:?}")))?;
+                        .map_err(|error| {
+                            ("gc_wal_failed".into(), format!("bad plan: {error:?}"))
+                        })?;
                     let chain = target
                         .get_chain(&ks.account_id, 0)
                         .map_err(|error| ("chain_unreachable".into(), format!("{error:?}")))?;
@@ -4153,7 +5138,8 @@ impl EngramState {
                         .and_then(|wire| engram_core::control::record_from_bytes(wire))
                         .map(|record| engram_core::control::record_hash(&record))
                         .unwrap_or([0; 32]);
-                    match target.gc_plan_submit(ks.account_id, ks.device_seed, current_head, &plan) {
+                    match target.gc_plan_submit(ks.account_id, ks.device_seed, current_head, &plan)
+                    {
                         Ok(_) => {
                             store
                                 .advance_gc_plan_wal(
@@ -4171,7 +5157,8 @@ impl EngramState {
                         // stays RECORD_COMMITTED and the run ABORTS so no
                         // new plan is built beside a non-terminal one.
                         Err(cloud::CloudError::Rejected(status, _))
-                            if status == 400 || status == 409 => {
+                            if status == 400 || status == 409 =>
+                        {
                             store
                                 .advance_gc_plan_wal(
                                     row.plan_digest,
@@ -4247,9 +5234,14 @@ impl EngramState {
             snapshot.0.iter().find_map(|row| {
                 if row.state == "quarantined"
                     && !row.gc_protected
-                    && row.delete_not_before_ms.is_some_and(|at| snapshot.1.server_now_ms >= at)
+                    && row
+                        .delete_not_before_ms
+                        .is_some_and(|at| snapshot.1.server_now_ms >= at)
                 {
-                    Some((row.q_plan_digest.as_deref().and_then(hex_to_32)?, row.quarantined_at_ms?))
+                    Some((
+                        row.q_plan_digest.as_deref().and_then(hex_to_32)?,
+                        row.quarantined_at_ms?,
+                    ))
                 } else {
                     None
                 }
@@ -4279,7 +5271,9 @@ impl EngramState {
                     let eligible = row.state == "quarantined"
                         && !row.gc_protected
                         && !live_set.contains(&id)
-                        && row.delete_not_before_ms.is_some_and(|at| snapshot.1.server_now_ms >= at)
+                        && row
+                            .delete_not_before_ms
+                            .is_some_and(|at| snapshot.1.server_now_ms >= at)
                         && d_cycle.as_ref().is_some_and(|(digest, at)| {
                             row.q_plan_digest.as_deref().and_then(hex_to_32) == Some(*digest)
                                 && row.quarantined_at_ms == Some(*at)
@@ -4300,12 +5294,8 @@ impl EngramState {
                 let _ = target.gc_delete_drain(ks.account_id);
             }
             lease_guard.disarm();
-            let _ = target.gc_lease_release(
-                ks.account_id,
-                ks.device_seed,
-                ks.control_head,
-                lease_id,
-            );
+            let _ =
+                target.gc_lease_release(ks.account_id, ks.device_seed, ks.control_head, lease_id);
             return Ok(json!({"phase": if phase == 1 { "q" } else { "d" }, "planned": 0}));
         }
         signed_op_fresh(self, target, kf, |target, current| {
@@ -4345,8 +5335,12 @@ impl EngramState {
             expected_heads.insert(
                 device,
                 (
-                    hex_to_16(&head.object_id).ok_or(("gc_snapshot_invalid".into(), "invalid head object id".into()))?,
-                    hex_to_32(&head.commit_hash).ok_or(("gc_snapshot_invalid".into(), "invalid head hash".into()))?,
+                    hex_to_16(&head.object_id).ok_or((
+                        "gc_snapshot_invalid".into(),
+                        "invalid head object id".into(),
+                    ))?,
+                    hex_to_32(&head.commit_hash)
+                        .ok_or(("gc_snapshot_invalid".into(), "invalid head hash".into()))?,
                     head.key_epoch,
                     head.encoding_id,
                 ),
@@ -4406,23 +5400,24 @@ impl EngramState {
             .gc_plan_preimage(ks.account_id, plan.plan_digest, &body)
             .map_err(|error| ("gc_preimage_failed".into(), format!("{error:?}")))?;
         store
-            .advance_gc_plan_wal(plan.plan_digest, engram_store::GcPlanWalState::PreimageStored)
+            .advance_gc_plan_wal(
+                plan.plan_digest,
+                engram_store::GcPlanWalState::PreimageStored,
+            )
             .map_err(|error| ("gc_wal_failed".into(), format!("{error:?}")))?;
         let append = target
-            .gc_append_control_record(
-                ks.account_id,
-                ks.device_seed,
-                ks.control_head,
-                control_wire,
-            )
+            .gc_append_control_record(ks.account_id, ks.device_seed, ks.control_head, control_wire)
             .map_err(|error| ("gc_record_failed".into(), format!("{error:?}")))?;
         store
-            .advance_gc_plan_wal(plan.plan_digest, engram_store::GcPlanWalState::RecordCommitted)
+            .advance_gc_plan_wal(
+                plan.plan_digest,
+                engram_store::GcPlanWalState::RecordCommitted,
+            )
             .map_err(|error| ("gc_wal_failed".into(), format!("{error:?}")))?;
-        let new_head = append["head"]
-            .as_str()
-            .and_then(hex_to_32)
-            .ok_or(("gc_record_failed".into(), "append response has no head".into()))?;
+        let new_head = append["head"].as_str().and_then(hex_to_32).ok_or((
+            "gc_record_failed".into(),
+            "append response has no head".into(),
+        ))?;
         lease_guard.control_head = new_head;
         target
             .gc_plan_submit(ks.account_id, ks.device_seed, new_head, &plan)
@@ -4431,7 +5426,10 @@ impl EngramState {
             .gc_plan_status(ks.account_id, plan.plan_digest)
             .map_err(|error| ("gc_status_failed".into(), format!("{error:?}")))?;
         if receipt["status"] != "applied" {
-            return Err(("gc_submit_failed".into(), "server did not return an applied receipt".into()));
+            return Err((
+                "gc_submit_failed".into(),
+                "server did not return an applied receipt".into(),
+            ));
         }
         store
             .advance_gc_plan_wal(plan.plan_digest, engram_store::GcPlanWalState::Applied)
@@ -4461,7 +5459,9 @@ async fn run(config: ModuleConfig) -> Result<(), ModuleError> {
     let loop_result = module_loop(&mut read_half, tx.clone(), &config).await;
     drop(tx);
 
-    let writer_result = writer.await.map_err(|e| ModuleError::Message(e.to_string()));
+    let writer_result = writer
+        .await
+        .map_err(|e| ModuleError::Message(e.to_string()));
     match (loop_result, writer_result) {
         (Err(loop_err), _) => Err(loop_err),
         (Ok(()), Ok(Ok(()))) => Ok(()),
@@ -4622,16 +5622,18 @@ async fn scheduler_loop(state: Arc<EngramState>) {
             .and_then(|p| config::load(&p).ok().flatten())
             .map(|c| c.metered_upload_optin)
             .unwrap_or(false);
-        let (on_ac, metered, optin) = signals::to_scheduler_flags(
-            signals::sample_power(),
-            signals::sample_network(),
-            optin,
-        );
+        let (on_ac, metered, optin) =
+            signals::to_scheduler_flags(signals::sample_power(), signals::sample_network(), optin);
         let q_due = state
             .store
             .as_ref()
             .and_then(|store| store.latest_gc_sweep(1).ok().flatten())
-            .map(|row| now_unix.saturating_mul(1000).saturating_sub(row.completed_at as u64) >= 7 * 24 * 60 * 60 * 1000)
+            .map(|row| {
+                now_unix
+                    .saturating_mul(1000)
+                    .saturating_sub(row.completed_at as u64)
+                    >= 7 * 24 * 60 * 60 * 1000
+            })
             .unwrap_or(true);
         let inputs = engram_core::scheduler::SchedulerInputs {
             now_ms: now_unix * 1000,
@@ -4651,7 +5653,8 @@ async fn scheduler_loop(state: Arc<EngramState>) {
         ) && cloud_target(&json!({"phase":"d"})).is_some()
         {
             let state = Arc::clone(&state);
-            let outcome = tokio::task::spawn_blocking(move || state.gc_run(&json!({"phase":"d"}))).await;
+            let outcome =
+                tokio::task::spawn_blocking(move || state.gc_run(&json!({"phase":"d"}))).await;
             if let Ok(Err((code, message))) = outcome {
                 if code != "gc_snapshot_failed" && code != "gc_resolver_failed" {
                     eprintln!("engram scheduler: D pass failed [{code}]: {message}");
@@ -4725,13 +5728,22 @@ where
                 .await
                 .map_err(|e| ModuleError::Message(e.to_string()))?;
         }
-        writer.flush().await.map_err(|e| ModuleError::Message(e.to_string()))?;
+        writer
+            .flush()
+            .await
+            .map_err(|e| ModuleError::Message(e.to_string()))?;
     }
-    writer.flush().await.map_err(|e| ModuleError::Message(e.to_string()))?;
+    writer
+        .flush()
+        .await
+        .map_err(|e| ModuleError::Message(e.to_string()))?;
     Ok(())
 }
 
-async fn send_hello(writer: &mpsc::Sender<Frame>, config: &ModuleConfig) -> Result<(), ModuleError> {
+async fn send_hello(
+    writer: &mpsc::Sender<Frame>,
+    config: &ModuleConfig,
+) -> Result<(), ModuleError> {
     let body = serde_json::to_vec(&ModuleHelloBody {
         manifest: manifest(&config.module_id),
         protocol_ver: PROTOCOL_VERSION,
@@ -4764,7 +5776,9 @@ where
                 body.code, body.message
             )))
         }
-        ty => Err(ModuleError::Message(format!("unexpected frame {ty:?} awaiting HELLO_ACK"))),
+        ty => Err(ModuleError::Message(format!(
+            "unexpected frame {ty:?} awaiting HELLO_ACK"
+        ))),
     }
 }
 
@@ -4871,7 +5885,6 @@ fn session_mutation(
     }
 }
 
-
 async fn handle_management_request(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
@@ -4906,32 +5919,70 @@ async fn handle_management_request(
             let params = request.params.clone();
             let method = request.method.clone();
             let result = tokio::task::spawn_blocking(move || {
-                if method == SESSION_STATUS_OP { state.session_status(&params) } else { state.roots(&params) }
-            }).await.map_err(|error| ModuleError::Message(error.to_string()))?;
+                if method == SESSION_STATUS_OP {
+                    state.session_status(&params)
+                } else {
+                    state.roots(&params)
+                }
+            })
+            .await
+            .map_err(|error| ModuleError::Message(error.to_string()))?;
             match result {
                 Ok(result) => {
-                    let body = serde_json::to_vec(&json!({ "result": result })).map_err(ModuleError::Json)?;
-                    let response = Frame::build_with_version(ver, FrameType::Response, Flags::new(false, Priority::Interactive, false), channel, epoch, corr, body).map_err(|e| ModuleError::Message(e.to_string()))?;
+                    let body = serde_json::to_vec(&json!({ "result": result }))
+                        .map_err(ModuleError::Json)?;
+                    let response = Frame::build_with_version(
+                        ver,
+                        FrameType::Response,
+                        Flags::new(false, Priority::Interactive, false),
+                        channel,
+                        epoch,
+                        corr,
+                        body,
+                    )
+                    .map_err(|e| ModuleError::Message(e.to_string()))?;
                     send(writer, response).await
                 }
-                Err((code, message)) => send_route_error(writer, ver, channel, epoch, corr, &code, &message).await,
+                Err((code, message)) => {
+                    send_route_error(writer, ver, channel, epoch, corr, &code, &message).await
+                }
             }
         }
-        SESSION_ADMIT_OP | SESSION_STOP_EVAL_OP | SESSION_SEED_FENCE_OP
-        | SESSION_REGISTER_OP | SESSION_HANDOFF_OP | SESSION_FORCE_TAKE_OP
-        | SESSION_PARK_REPAIR_OP | SESSION_FORK_PUBLISH_OP | SESSION_RETIRE_OP => {
+        SESSION_ADMIT_OP
+        | SESSION_STOP_EVAL_OP
+        | SESSION_SEED_FENCE_OP
+        | SESSION_REGISTER_OP
+        | SESSION_HANDOFF_OP
+        | SESSION_FORCE_TAKE_OP
+        | SESSION_PARK_REPAIR_OP
+        | SESSION_FORK_PUBLISH_OP
+        | SESSION_RETIRE_OP => {
             let state = Arc::clone(state);
             let params = request.params.clone();
             let method = request.method.clone();
-            let result = tokio::task::spawn_blocking(move || session_mutation(&state, &method, &params))
-                .await.map_err(|error| ModuleError::Message(error.to_string()))?;
+            let result =
+                tokio::task::spawn_blocking(move || session_mutation(&state, &method, &params))
+                    .await
+                    .map_err(|error| ModuleError::Message(error.to_string()))?;
             match result {
                 Ok(result) => {
-                    let body = serde_json::to_vec(&json!({ "result": result })).map_err(ModuleError::Json)?;
-                    let response = Frame::build_with_version(ver, FrameType::Response, Flags::new(false, Priority::Interactive, false), channel, epoch, corr, body).map_err(|e| ModuleError::Message(e.to_string()))?;
+                    let body = serde_json::to_vec(&json!({ "result": result }))
+                        .map_err(ModuleError::Json)?;
+                    let response = Frame::build_with_version(
+                        ver,
+                        FrameType::Response,
+                        Flags::new(false, Priority::Interactive, false),
+                        channel,
+                        epoch,
+                        corr,
+                        body,
+                    )
+                    .map_err(|e| ModuleError::Message(e.to_string()))?;
                     send(writer, response).await
                 }
-                Err((code, message)) => send_route_error(writer, ver, channel, epoch, corr, &code, &message).await,
+                Err((code, message)) => {
+                    send_route_error(writer, ver, channel, epoch, corr, &code, &message).await
+                }
             }
         }
         BACKUP_STATUS_OP => {
@@ -4955,6 +6006,43 @@ async fn handle_management_request(
             )
             .map_err(|e| ModuleError::Message(e.to_string()))?;
             send(writer, response).await
+        }
+        ENROLL_REQUEST_OP | ENROLL_APPROVE_OP | ENROLL_COMPLETE_OP | REVOKE_OP
+        | RECOVERY_CONFIRM_OP | PURGE_OP => {
+            let state = Arc::clone(state);
+            let params = request.params.clone();
+            let method = request.method.clone();
+            let result = tokio::task::spawn_blocking(move || match method.as_str() {
+                ENROLL_REQUEST_OP => state.enroll_request(&params),
+                ENROLL_APPROVE_OP => state.enroll_approve(&params),
+                ENROLL_COMPLETE_OP => state.enroll_complete(&params),
+                REVOKE_OP => state.revoke(&params),
+                RECOVERY_CONFIRM_OP => state.recovery_confirm(&params),
+                PURGE_OP => state.purge(&params),
+                _ => unreachable!("lifecycle method matched above"),
+            })
+            .await
+            .map_err(|e| ModuleError::Message(e.to_string()))?;
+            match result {
+                Ok(result) => {
+                    let body = serde_json::to_vec(&json!({ "result": result }))
+                        .map_err(ModuleError::Json)?;
+                    let response = Frame::build_with_version(
+                        ver,
+                        FrameType::Response,
+                        Flags::new(false, Priority::Interactive, false),
+                        channel,
+                        epoch,
+                        corr,
+                        body,
+                    )
+                    .map_err(|e| ModuleError::Message(e.to_string()))?;
+                    send(writer, response).await
+                }
+                Err((code, message)) => {
+                    send_route_error(writer, ver, channel, epoch, corr, &code, &message).await
+                }
+            }
         }
         ENROLL_OP | RECOVER_OP => {
             // Both ceremonies run floor-cost Argon2id (seconds); keep
@@ -5075,8 +6163,8 @@ async fn handle_management_request(
                         state.restore_run(&params)
                     }
                 })
-                    .await
-                    .map_err(|e| ModuleError::Message(e.to_string()))?
+                .await
+                .map_err(|e| ModuleError::Message(e.to_string()))?
             };
             match result {
                 Ok(result) => {
@@ -5111,7 +6199,9 @@ async fn handle_management_request(
                     "unknown method '{other}', expected one of \
                      '{BACKUP_STATUS_OP}', '{BACKUP_RUN_OP}', '{RESTORE_RUN_OP}', \
                      '{RESTORE_UNIT_OP}', '{GC_UNQUARANTINE_OP}', '{GC_RUN_OP}', \
-                     '{ENROLL_OP}', '{RECOVER_OP}', '{VERIFY_OP}'"
+                     '{ENROLL_OP}', '{RECOVER_OP}', '{ENROLL_REQUEST_OP}', \
+                     '{ENROLL_APPROVE_OP}', '{ENROLL_COMPLETE_OP}', '{REVOKE_OP}', \
+                     '{RECOVERY_CONFIRM_OP}', '{PURGE_OP}', '{VERIFY_OP}'"
                 ),
             )
             .await
@@ -5128,8 +6218,11 @@ async fn send_route_error(
     code: &str,
     message: &str,
 ) -> Result<(), ModuleError> {
-    let body = serde_json::to_vec(&ErrorBody { code: code.to_string(), message: message.to_string() })
-        .map_err(ModuleError::Json)?;
+    let body = serde_json::to_vec(&ErrorBody {
+        code: code.to_string(),
+        message: message.to_string(),
+    })
+    .map_err(ModuleError::Json)?;
     let frame = Frame::build_with_version(
         ver,
         FrameType::Error,
@@ -5200,6 +6293,30 @@ fn manifest(module_id: &str) -> ModuleManifest {
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
+                    name: ENROLL_REQUEST_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: ENROLL_APPROVE_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: ENROLL_COMPLETE_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: REVOKE_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: RECOVERY_CONFIRM_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: PURGE_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
                     name: VERIFY_OP.to_string(),
                     kind: ManagementOperationKind::Query,
                 },
@@ -5261,7 +6378,10 @@ fn manifest(module_id: &str) -> ModuleManifest {
                 owns_schema: true,
             },
             vault_grants: Vec::new(),
-            identity: IdentityBinding { requires: Vec::new(), optional: Vec::new() },
+            identity: IdentityBinding {
+                requires: Vec::new(),
+                optional: Vec::new(),
+            },
         },
     }
 }
@@ -5284,7 +6404,9 @@ fn parse_subc_arg(args: impl IntoIterator<Item = OsString>) -> Result<PathBuf, M
         // Ignore unknown args for forward-compat with supervised launch
         // conventions.
     }
-    Err(ModuleError::Message("--subc <connection-file> is required".into()))
+    Err(ModuleError::Message(
+        "--subc <connection-file> is required".into(),
+    ))
 }
 
 #[derive(Debug)]
@@ -5370,7 +6492,10 @@ mod tests {
         assert_eq!(response.header.ty, FrameType::Response);
         assert_eq!(response.header.corr, 42);
         let body: ModuleControlResponse = serde_json::from_slice(&response.body).unwrap();
-        let ModuleControlResponse::HealthCheck { status, metrics, .. } = body else {
+        let ModuleControlResponse::HealthCheck {
+            status, metrics, ..
+        } = body
+        else {
             panic!("expected a HealthCheck response");
         };
         assert_eq!(status, HealthStatus::Ok);
@@ -5398,20 +6523,26 @@ mod tests {
             .unwrap()
         };
 
-        handle_management_request(req(BACKUP_STATUS_OP, 1), &tx, &state).await.unwrap();
+        handle_management_request(req(BACKUP_STATUS_OP, 1), &tx, &state)
+            .await
+            .unwrap();
         let response = rx.try_recv().unwrap();
         assert_eq!(response.header.ty, FrameType::Response);
         let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
         assert_eq!(body["result"]["enrolled"], json!(false));
         assert_eq!(body["result"]["stage"]["backup"], json!("not_enrolled"));
 
-        handle_management_request(req(BACKUP_RUN_OP, 2), &tx, &state).await.unwrap();
+        handle_management_request(req(BACKUP_RUN_OP, 2), &tx, &state)
+            .await
+            .unwrap();
         let err = rx.try_recv().unwrap();
         assert_eq!(err.header.ty, FrameType::Error);
         let body: ErrorBody = serde_json::from_slice(&err.body).unwrap();
         assert_eq!(body.code, "not_enrolled");
 
-        handle_management_request(req("bogus.op", 3), &tx, &state).await.unwrap();
+        handle_management_request(req("bogus.op", 3), &tx, &state)
+            .await
+            .unwrap();
         let err = rx.try_recv().unwrap();
         assert_eq!(err.header.ty, FrameType::Error);
         let body: ErrorBody = serde_json::from_slice(&err.body).unwrap();
@@ -5431,6 +6562,7 @@ mod tests {
             genesis_wire: Vec::new(),
             wrapper_wire: Vec::new(),
             roster_devices: Vec::new(),
+            cloud_purged: false,
         }
     }
 
@@ -5514,7 +6646,10 @@ mod tests {
 
     #[test]
     fn subc_arg_parsing() {
-        let ok = parse_subc_arg(vec![OsString::from("--subc"), OsString::from("/tmp/c.json")]);
+        let ok = parse_subc_arg(vec![
+            OsString::from("--subc"),
+            OsString::from("/tmp/c.json"),
+        ]);
         assert_eq!(ok.unwrap(), PathBuf::from("/tmp/c.json"));
         let eq = parse_subc_arg(vec![OsString::from("--subc=/tmp/d.json")]);
         assert_eq!(eq.unwrap(), PathBuf::from("/tmp/d.json"));
@@ -5530,10 +6665,7 @@ mod tests {
             key_epoch: 0,
             encoding_id: 1,
         }];
-        assert_eq!(
-            restore_durability_label(([1; 16], [2; 32]), &heads),
-            None
-        );
+        assert_eq!(restore_durability_label(([1; 16], [2; 32]), &heads), None);
         assert_eq!(
             restore_durability_label(([3; 16], [4; 32]), &heads),
             Some(RestoreDurabilityLabel {
@@ -5579,7 +6711,10 @@ mod tests {
         let requested = vec!["wal/one.wal".to_string()];
         let selected = select_restore_entries(entries, Some(&requested), None).unwrap();
         assert_eq!(
-            selected.iter().map(|entry| entry.entry_id.as_str()).collect::<Vec<_>>(),
+            selected
+                .iter()
+                .map(|entry| entry.entry_id.as_str())
+                .collect::<Vec<_>>(),
             vec!["wal/one.wal"]
         );
 
@@ -5602,7 +6737,10 @@ mod tests {
             },
         ];
         let closure = restore_pin_closure([0; 16], &verified_refs, &selected, true);
-        assert_eq!(closure, std::collections::BTreeSet::from([[0; 16], [1; 16]]));
+        assert_eq!(
+            closure,
+            std::collections::BTreeSet::from([[0; 16], [1; 16]])
+        );
     }
 
     #[test]
@@ -5633,7 +6771,11 @@ mod tests {
     fn manifest_shape() {
         let m = manifest("engram");
         assert_eq!(m.trust_tier, TrustTier::FirstParty);
-        let ProviderRole::ManagementSurface { operations, identity_scope, .. } = &m.provides[0]
+        let ProviderRole::ManagementSurface {
+            operations,
+            identity_scope,
+            ..
+        } = &m.provides[0]
         else {
             panic!("expected ManagementSurface");
         };
@@ -5649,6 +6791,12 @@ mod tests {
                 GC_RUN_OP,
                 ENROLL_OP,
                 RECOVER_OP,
+                ENROLL_REQUEST_OP,
+                ENROLL_APPROVE_OP,
+                ENROLL_COMPLETE_OP,
+                REVOKE_OP,
+                RECOVERY_CONFIRM_OP,
+                PURGE_OP,
                 VERIFY_OP,
                 SESSION_ADMIT_OP,
                 SESSION_STOP_EVAL_OP,
@@ -5664,7 +6812,10 @@ mod tests {
             ]
         );
         assert!(matches!(operations[0].kind, ManagementOperationKind::Query));
-        assert!(matches!(operations[1].kind, ManagementOperationKind::Mutate));
+        assert!(matches!(
+            operations[1].kind,
+            ManagementOperationKind::Mutate
+        ));
         assert_eq!(identity_scope, &vec![IdentityScope::Project]);
         assert!(m.bindings.storage.owns_schema);
     }
