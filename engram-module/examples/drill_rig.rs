@@ -62,6 +62,7 @@ struct Args {
     preflight_only: bool,
     no_purge: bool,
     purge_on_failure: bool,
+    purge_home: Option<PathBuf>,
 }
 
 impl Args {
@@ -73,6 +74,7 @@ impl Args {
         let mut preflight_only = false;
         let mut no_purge = false;
         let mut purge_on_failure = false;
+        let mut purge_home = None;
         let mut args = std::env::args_os().skip(1);
         while let Some(arg) = args.next() {
             let arg = arg.to_string_lossy();
@@ -86,6 +88,9 @@ impl Args {
                 "--preflight-only" => preflight_only = true,
                 "--no-purge" => no_purge = true,
                 "--purge-on-failure" => purge_on_failure = true,
+                "--purge-home" => {
+                    purge_home = Some(PathBuf::from(next_arg(&mut args, "--purge-home")?))
+                }
                 "--help" | "-h" => {
                     print_usage();
                     std::process::exit(0);
@@ -104,6 +109,7 @@ impl Args {
             preflight_only,
             no_purge,
             purge_on_failure,
+            purge_home: purge_home.map(|p| expand_home(&p)).transpose()?,
         })
     }
 }
@@ -111,7 +117,7 @@ impl Args {
 fn print_usage() {
     println!(
         "usage: drill_rig [--worker-url URL] [--data-home PATH] [--drill-home PATH]\n\
-         \t[--jwt-seed PATH] [--preflight-only] [--no-purge] [--purge-on-failure]"
+         \t[--jwt-seed PATH] [--preflight-only] [--no-purge] [--purge-on-failure]\n\t[--purge-home PATH (standalone: purge an orphaned drill account and exit)]"
     );
 }
 
@@ -1335,6 +1341,18 @@ fn ensure_junk_absent(
 
 async fn run() -> RigResult<()> {
     let args = Args::parse()?;
+    if let Some(home) = &args.purge_home {
+        // Standalone cleanup for an orphaned drill account: the keystore in a
+        // leftover drill home still signs, so purge it and exit.
+        let seed = load_jwt_seed(&args.jwt_seed)?;
+        // The Worker binds every account route to the JWT subject, so the
+        // purge token must carry the orphaned account's own id.
+        let keystore = read_keystore(home)?;
+        let jwt = mint_fixture_jwt(&seed, &hex16(&keystore.account_id));
+        let value = purge_account(home, &args.worker_url, &jwt)?;
+        println!("PURGE {value}");
+        return Ok(());
+    }
     let drill_home = args.drill_home.clone().unwrap_or_else(unique_drill_home);
     if drill_home.exists() {
         return Err(format!(
@@ -1693,7 +1711,18 @@ async fn run() -> RigResult<()> {
     )
     .await;
     let restore = match restore {
-        Ok(value) if value["restored"].as_array().is_some() && value["report"].is_object() => value,
+        // Success shape: `restored` lists installed entries and `report` is
+        // the (possibly empty) conflict array — empty is the expected value
+        // on a fresh total-loss home. Digest failures never reach here: the
+        // engine fails the whole op loud.
+        Ok(value)
+            if value["restored"]
+                .as_array()
+                .is_some_and(|entries| !entries.is_empty())
+                && value["report"].is_array() =>
+        {
+            value
+        }
         Ok(value) => {
             let error = format!(
                 "restore.run failed digest verification or returned no restore report: {value}"
