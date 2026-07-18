@@ -896,6 +896,39 @@ impl EngramStore {
         .map_err(Into::into)
     }
 
+    /// Find the newest nonterminal run for a unit. A caller retrying after a
+    /// process crash does not have a response from which to recover run_id;
+    /// completed runs are deliberately excluded so a fresh invocation still
+    /// mints a new command id.
+    pub fn pending_restore_unit_run(
+        &self,
+        kind: &str,
+        unit_id: &str,
+        generation: u64,
+    ) -> Result<Option<RestoreUnitRow>, EngramStoreError> {
+        let run_id = self
+            .inner
+            .with_conn(|conn| {
+                let value = conn
+                    .query_row(
+                        "SELECT run_id FROM restore_unit_runs
+                         WHERE kind = ?1 AND unit_id = ?2 AND generation = ?3
+                           AND state <> 'completed'
+                         ORDER BY created_at DESC LIMIT 1",
+                        params![kind, unit_id, generation as i64],
+                        |row| row.get::<_, Vec<u8>>(0),
+                    )
+                    .optional()?;
+                value
+                    .map(|bytes| bytes.try_into().map_err(|_| rusqlite::Error::InvalidQuery))
+                    .transpose()
+            })?;
+        run_id
+            .map(|run_id| self.restore_unit_run(run_id))
+            .transpose()
+            .map(|row| row.flatten())
+    }
+
     /// Advance the orchestration state and atomically replace the durable
     /// per-owner outcome snapshot after each owner returns.
     pub fn update_restore_unit_run(

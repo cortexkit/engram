@@ -37,6 +37,38 @@ enum OwnerReply {
     Refused(Value),
 }
 
+trait OwnerCaller {
+    fn call(
+        &mut self,
+        module: &str,
+        unit_id: &str,
+        project_root: &Path,
+        params: Value,
+    ) -> Result<OwnerReply, OwnerWireError>;
+}
+
+struct WireOwnerCaller {
+    connection_file_path: PathBuf,
+}
+
+impl OwnerCaller for WireOwnerCaller {
+    fn call(
+        &mut self,
+        module: &str,
+        unit_id: &str,
+        project_root: &Path,
+        params: Value,
+    ) -> Result<OwnerReply, OwnerWireError> {
+        tokio::runtime::Handle::current().block_on(call_owner_wire(
+            &self.connection_file_path,
+            module,
+            unit_id,
+            project_root,
+            params,
+        ))
+    }
+}
+
 /// Sanitize before looking up a generation or touching the filesystem. The
 /// unit id is also used as the owner session identity, so accepting a path
 /// separator here would cross both the temp-tree and route identity boundary.
@@ -224,9 +256,8 @@ fn refusal_for_error(module: &str, body: &ErrorBody) -> Option<OwnerReply> {
     if (module == "subconscious-broca" || module.ends_with("-broca") || module == "broca") && broca
         || (module == "magic-context" || module.ends_with("-magic-context")) && magic_context
     {
-        let refusal = serde_json::from_str::<Value>(&body.message).unwrap_or_else(|_| {
-            json!({"code": body.code, "message": body.message})
-        });
+        let refusal = serde_json::from_str::<Value>(&body.message)
+            .unwrap_or_else(|_| json!({"code": body.code, "message": body.message}));
         Some(OwnerReply::Refused(refusal))
     } else {
         None
@@ -394,6 +425,29 @@ pub fn execute(
     store: &EngramStore,
     connection_file_path: &Path,
 ) -> Result<Value, (String, String)> {
+    let mut caller = WireOwnerCaller {
+        connection_file_path: connection_file_path.to_path_buf(),
+    };
+    execute_with_caller(
+        params,
+        config,
+        entries,
+        source,
+        staging_root,
+        store,
+        &mut caller,
+    )
+}
+
+fn execute_with_caller(
+    params: &Value,
+    config: &EngramConfig,
+    entries: &[Entry],
+    source: &dyn ChunkSource,
+    staging_root: &Path,
+    store: &EngramStore,
+    caller: &mut dyn OwnerCaller,
+) -> Result<Value, (String, String)> {
     let kind = params
         .get("kind")
         .and_then(Value::as_str)
@@ -412,7 +466,14 @@ pub fn execute(
         format!("restore kind '{kind}' is not configured"),
     ))?;
 
-    let run_id = id_from_param(params.get("runId").and_then(Value::as_str))?;
+    let run_id = match params.get("runId").and_then(Value::as_str) {
+        Some(value) => id_from_param(Some(value))?,
+        None => store
+            .pending_restore_unit_run(kind, id, generation)
+            .map_err(|error| ("store_failed".into(), error.to_string()))?
+            .map(|row| row.run_id)
+            .unwrap_or(id_from_param(None)?),
+    };
     let existing = store
         .restore_unit_run(run_id)
         .map_err(|error| ("store_failed".into(), error.to_string()))?;
@@ -544,13 +605,7 @@ pub fn execute(
         if let Some(mode) = params.get("mode") {
             owner_params["mode"] = mode.clone();
         }
-        let reply = tokio::runtime::Handle::current().block_on(call_owner_wire(
-            connection_file_path,
-            &participant.module,
-            id,
-            &project_root,
-            owner_params,
-        ));
+        let reply = caller.call(&participant.module, id, &project_root, owner_params);
         let outcome = match reply {
             Ok(OwnerReply::Imported) => outcome_imported(&participant.module),
             Ok(OwnerReply::Refused(refusal)) => outcome_refused(&participant.module, refusal),
@@ -585,12 +640,235 @@ struct TempTreeGuard(PathBuf);
 impl Drop for TempTreeGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+        if let Some(parent) = self.0.parent() {
+            let empty = fs::read_dir(parent)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(false);
+            if empty {
+                let _ = fs::remove_dir(parent);
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        collections::{BTreeMap, HashMap, VecDeque},
+        panic::{catch_unwind, AssertUnwindSafe},
+    };
+
+    use crate::config::RestoreParticipant;
+    use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
+    use engram_core::commit::{DataRef, Item, ItemKind, ObjRef};
+    use engram_core::restore::RestoreError;
+
+    struct SimSource(HashMap<[u8; 16], Vec<u8>>);
+
+    impl ChunkSource for SimSource {
+        fn fetch(&self, object_id: &[u8; 16]) -> Result<Vec<u8>, RestoreError> {
+            self.0
+                .get(object_id)
+                .cloned()
+                .ok_or(RestoreError::ObjectCorrupt(*object_id))
+        }
+    }
+
+    #[derive(Clone)]
+    enum SimResponse {
+        Value(Value),
+        Transport,
+        CrashAfterRecord,
+    }
+
+    struct SimOwners {
+        responses: BTreeMap<String, VecDeque<SimResponse>>,
+        calls: Vec<(String, Value)>,
+        require_live_source: bool,
+    }
+
+    impl SimOwners {
+        fn with(responses: impl IntoIterator<Item = (String, SimResponse)>) -> Self {
+            let mut queued = BTreeMap::new();
+            for (module, response) in responses {
+                queued
+                    .entry(module)
+                    .or_insert_with(VecDeque::new)
+                    .push_back(response);
+            }
+            Self {
+                responses: queued,
+                calls: Vec::new(),
+                require_live_source: true,
+            }
+        }
+
+        fn next(&mut self, module: &str) -> SimResponse {
+            self.responses
+                .get_mut(module)
+                .and_then(VecDeque::pop_front)
+                .unwrap_or_else(|| SimResponse::Value(json!({"result": {"status": "imported"}})))
+        }
+
+        fn command_ids(&self) -> Vec<String> {
+            self.calls
+                .iter()
+                .filter_map(|(_, params)| params["commandId"].as_str().map(str::to_string))
+                .collect()
+        }
+    }
+
+    impl OwnerCaller for SimOwners {
+        fn call(
+            &mut self,
+            module: &str,
+            _unit_id: &str,
+            _project_root: &Path,
+            params: Value,
+        ) -> Result<OwnerReply, OwnerWireError> {
+            if self.require_live_source {
+                let source = params["source"].as_str().expect("source path");
+                let source = Path::new(source);
+                assert!(source.exists(), "source survives until owner call");
+                if source.is_file() {
+                    fs::read(source).expect("source is readable at owner call");
+                } else {
+                    fs::read_dir(source).expect("source tree is readable at owner call");
+                }
+            }
+            self.calls.push((module.to_string(), params));
+            match self.next(module) {
+                SimResponse::Value(value) => {
+                    parse_owner_response(module, &value).map_err(|error| {
+                        OwnerWireError::Transport(format!("owner envelope rejected: {error}"))
+                    })
+                }
+                SimResponse::Transport => {
+                    Err(OwnerWireError::Transport("sim connection refused".into()))
+                }
+                SimResponse::CrashAfterRecord => {
+                    panic!("simulated crash after command persistence")
+                }
+            }
+        }
+    }
+
+    fn store() -> (PathBuf, EngramStore) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "engram-restore-unit-e2e-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let store = EngramStore::open(&StorageDescriptor {
+            module_id: "engram-test".into(),
+            storage_namespace: "engram".into(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: dir.join("store.db").to_string_lossy().into_owned(),
+            },
+        })
+        .unwrap();
+        (dir, store)
+    }
+
+    fn fixture() -> (Vec<Entry>, SimSource) {
+        let mut source = HashMap::new();
+        let mut entries = Vec::new();
+        for (index, (path, content)) in [
+            ("wal/s-1.wal", b"transcript".as_slice()),
+            ("state/mc.sqlite3", b"context".as_slice()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let object_id = [index as u8 + 1; 16];
+            let digest = *blake3::hash(content).as_bytes();
+            source.insert(object_id, content.to_vec());
+            entries.push(Entry {
+                entry_id: format!("entry-{index}"),
+                adapter_version: 1,
+                class: 2,
+                capture_stamp: 1,
+                cursor_authority: 0,
+                items: vec![Item {
+                    path: path.into(),
+                    kind: ItemKind::File,
+                    mode: 0o644,
+                    raw_len: content.len() as u64,
+                    digest,
+                    data: vec![DataRef::Whole {
+                        obj: ObjRef {
+                            object_id,
+                            digest,
+                            encoding_id: 1,
+                            key_epoch: 0,
+                            raw_len: content.len() as u64,
+                        },
+                    }],
+                    symlink_target: String::new(),
+                }],
+            });
+        }
+        (entries, SimSource(source))
+    }
+
+    fn config() -> EngramConfig {
+        EngramConfig {
+            restore_kinds: BTreeMap::from([(
+                "session".into(),
+                vec![
+                    RestoreParticipant {
+                        module: "subconscious-broca".into(),
+                        paths: Some(vec!["wal/{id}.wal".into()]),
+                        source: Some("wal/{id}.wal".into()),
+                    },
+                    RestoreParticipant {
+                        module: "magic-context".into(),
+                        paths: Some(vec!["state/mc.sqlite3".into()]),
+                        source: Some("state/mc.sqlite3".into()),
+                    },
+                ],
+            )]),
+            ..EngramConfig::default()
+        }
+    }
+
+    fn params() -> Value {
+        json!({"kind": "session", "id": "s-1", "generation": 7})
+    }
+
+    fn run(params: &Value, owners: &mut SimOwners) -> (Value, PathBuf, PathBuf) {
+        let (store_dir, store) = store();
+        let staging = store_dir.join("staging");
+        let (entries, source) = fixture();
+        let result = execute_with_caller(
+            params,
+            &config(),
+            &entries,
+            &source,
+            &staging,
+            &store,
+            owners,
+        )
+        .unwrap();
+        drop(store);
+        (result, staging, store_dir)
+    }
+
+    fn imported_broca() -> Value {
+        json!({"result": {"status": "imported"}})
+    }
+
+    fn imported_mc() -> Value {
+        json!({"ok": true, "imported": 1})
+    }
 
     #[test]
     fn id_and_template_validation_happens_before_substitution() {
@@ -637,5 +915,190 @@ mod tests {
                 "live_last_activity_ms": 99
             })))
         );
+    }
+
+    #[test]
+    fn orchestration_e2e_happy_path_imports_both_and_cleans_temp() {
+        let mut owners = SimOwners::with([
+            (
+                "subconscious-broca".into(),
+                SimResponse::Value(imported_broca()),
+            ),
+            ("magic-context".into(), SimResponse::Value(imported_mc())),
+        ]);
+        let (result, staging, store_dir) = run(&params(), &mut owners);
+        assert_eq!(result["owners"][0]["status"], "imported");
+        assert_eq!(result["owners"][1]["status"], "imported");
+        assert_eq!(
+            owners
+                .calls
+                .iter()
+                .map(|(module, _)| module)
+                .collect::<Vec<_>>(),
+            vec!["subconscious-broca", "magic-context"]
+        );
+        assert!(!staging.join("restore-unit").exists());
+        let _ = fs::remove_dir_all(store_dir);
+    }
+
+    #[test]
+    fn orchestration_e2e_session_live_is_retryable_and_does_not_block_mc() {
+        let mut owners = SimOwners::with([
+            (
+                "subconscious-broca".into(),
+                SimResponse::Value(json!({"result": {"refusal": {"code": "session_live"}}})),
+            ),
+            ("magic-context".into(), SimResponse::Value(imported_mc())),
+        ]);
+        let (result, staging, store_dir) = run(&params(), &mut owners);
+        assert_eq!(result["owners"][0]["status"], "refused");
+        assert_eq!(result["owners"][0]["retryable"], true);
+        assert_eq!(result["owners"][1]["status"], "imported");
+        assert!(!staging.join("restore-unit").exists());
+        let _ = fs::remove_dir_all(store_dir);
+    }
+
+    #[test]
+    fn orchestration_e2e_mc_conflict_is_verbatim_and_mode_is_opt_in() {
+        let conflict = json!({
+            "ok": false,
+            "conflict": {
+                "live_rows": 3,
+                "live_coverage_ordinal": 10,
+                "artifact_coverage_ordinal": 8,
+                "live_last_activity_ms": 99
+            }
+        });
+        for (params, mode_present) in [
+            (params(), false),
+            (
+                json!({"kind":"session","id":"s-1","generation":7,"mode":"replace"}),
+                true,
+            ),
+        ] {
+            let mut owners = SimOwners::with([
+                (
+                    "subconscious-broca".into(),
+                    SimResponse::Value(imported_broca()),
+                ),
+                ("magic-context".into(), SimResponse::Value(conflict.clone())),
+            ]);
+            let (result, staging, store_dir) = run(&params, &mut owners);
+            assert_eq!(result["owners"][1]["status"], "refused");
+            assert_eq!(result["owners"][1]["refusal"], conflict["conflict"]);
+            assert_eq!(owners.calls[1].1.get("mode").is_some(), mode_present);
+            assert!(!staging.join("restore-unit").exists());
+            let _ = fs::remove_dir_all(store_dir);
+        }
+    }
+
+    #[test]
+    fn orchestration_e2e_transport_error_is_typed_and_remaining_owner_runs() {
+        let mut owners = SimOwners::with([
+            ("subconscious-broca".into(), SimResponse::Transport),
+            ("magic-context".into(), SimResponse::Value(imported_mc())),
+        ]);
+        let (result, staging, store_dir) = run(&params(), &mut owners);
+        assert_eq!(result["owners"][0]["status"], "transport_error");
+        assert_eq!(result["owners"][1]["status"], "imported");
+        assert_eq!(owners.calls.len(), 2);
+        assert!(!staging.join("restore-unit").exists());
+        let _ = fs::remove_dir_all(store_dir);
+    }
+
+    #[test]
+    fn orchestration_e2e_owner_sees_readable_temp_at_call_and_cleanup_after_refusal() {
+        let mut owners = SimOwners::with([
+            (
+                "subconscious-broca".into(),
+                SimResponse::Value(json!({"result": {"refusal": {"code": "session_live"}}})),
+            ),
+            ("magic-context".into(), SimResponse::Value(imported_mc())),
+        ]);
+        let (_result, staging, store_dir) = run(&params(), &mut owners);
+        assert_eq!(owners.calls.len(), 2);
+        assert!(!staging.join("restore-unit").exists());
+        let _ = fs::remove_dir_all(store_dir);
+    }
+
+    #[test]
+    fn orchestration_e2e_crash_retry_reuses_command_and_completed_new_run_mints_one() {
+        let (store_dir, store) = store();
+        let staging = store_dir.join("staging");
+        let (entries, source) = fixture();
+        let first = catch_unwind(AssertUnwindSafe(|| {
+            let mut owners =
+                SimOwners::with([("subconscious-broca".into(), SimResponse::CrashAfterRecord)]);
+            let _ = execute_with_caller(
+                &params(),
+                &config(),
+                &entries,
+                &source,
+                &staging,
+                &store,
+                &mut owners,
+            );
+        }));
+        assert!(first.is_err());
+
+        let mut retry_owners = SimOwners::with([
+            (
+                "subconscious-broca".into(),
+                SimResponse::Value(imported_broca()),
+            ),
+            ("magic-context".into(), SimResponse::Value(imported_mc())),
+        ]);
+        let retry = execute_with_caller(
+            &params(),
+            &config(),
+            &entries,
+            &source,
+            &staging,
+            &store,
+            &mut retry_owners,
+        )
+        .unwrap();
+        let retry_command = retry_owners.command_ids()[0].clone();
+        assert_eq!(retry_command, retry["commandId"]);
+
+        let mut fresh_owners = SimOwners::with([
+            (
+                "subconscious-broca".into(),
+                SimResponse::Value(imported_broca()),
+            ),
+            ("magic-context".into(), SimResponse::Value(imported_mc())),
+        ]);
+        let fresh = execute_with_caller(
+            &params(),
+            &config(),
+            &entries,
+            &source,
+            &staging,
+            &store,
+            &mut fresh_owners,
+        )
+        .unwrap();
+        assert_ne!(fresh["commandId"], retry["commandId"]);
+        assert_ne!(fresh_owners.command_ids()[0], retry_command);
+        let _ = fs::remove_dir_all(store_dir);
+    }
+
+    #[test]
+    fn orchestration_e2e_each_owner_rejects_mutated_envelope() {
+        for (module, flat) in [
+            ("subconscious-broca", json!({"status": "imported"})),
+            ("magic-context", json!({"result": {"ok": true}})),
+        ] {
+            let mut owners = SimOwners::with([(module.into(), SimResponse::Value(flat))]);
+            let (result, staging, store_dir) = run(&params(), &mut owners);
+            let index = usize::from(module == "magic-context");
+            assert_eq!(result["owners"][index]["status"], "transport_error");
+            assert!(result["owners"][index]["error"]
+                .as_str()
+                .unwrap()
+                .contains("envelope"));
+            assert!(!staging.join("restore-unit").exists());
+            let _ = fs::remove_dir_all(store_dir);
+        }
     }
 }
