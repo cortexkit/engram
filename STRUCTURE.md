@@ -28,9 +28,9 @@
 - Key files: `engram-store/src/lib.rs`.
 
 **engram-worker:**
-- Purpose: Serves as the cloud backend, validating signed requests, tracking object uploads, and maintaining durable account state.
-- Contains: Cloudflare Worker fetch hooks and account Durable Object bindings.
-- Key files: `engram-worker/src/lib.rs`, `engram-worker/src/account_do.rs`, `engram-worker/src/sql_state.rs`.
+- Purpose: Serves as the cloud backend, validating signed requests, tracking object uploads, and maintaining durable account and session state.
+- Contains: Cloudflare Worker fetch hooks and account/session Durable Object bindings.
+- Key files: `engram-worker/src/lib.rs`, `engram-worker/src/account_do.rs`, `engram-worker/src/session_do.rs`, `engram-worker/src/sql_state.rs`, `engram-worker/src/session_sql_state.rs`.
 
 ## Key File Locations
 
@@ -48,6 +48,8 @@
 - `engram-core/src/restore.rs`: State-based file restore transaction coordinator.
 - `engram-core/src/scheduler.rs`: Cadence and network-metering logic.
 - `engram-core/src/jwt.rs`: JWKS validation, JWT token verification, and engram-enable attestation decoding.
+- `engram-core/src/cloud/session_gateway.rs`: Authority for lease, token-CAS, and outbox semantics.
+- `engram-module/src/session/lease_driver.rs`: Durable driver for the session lease machine.
 - `engram-worker/src/sql_state.rs`: SQLite persistence layout for Account Durable Object state.
 
 **Tests:**

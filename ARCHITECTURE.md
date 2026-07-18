@@ -36,7 +36,7 @@
 **Cloud Plane Worker (`engram-worker`):**
 - Purpose: Coordinates the cloud plane operations, JWT verification, object storage uploads/downloads, and Durable Object state persistence.
 - Location: `engram-worker/`
-- Contains: Cloudflare Worker fetch handlers, Durable Objects (`EngramAccountDo`), object storage route endpoints.
+- Contains: Cloudflare Worker fetch handlers, Durable Objects (`EngramAccountDo`, `EngramSessionDo`), object storage route endpoints.
 - Depends on: `engram-core` (without client feature), `worker` (Cloudflare Worker framework).
 - Used by: `engram-module` (network requests).
 
@@ -62,7 +62,7 @@
 
 **Restore:**
 
-1. Verify manifest paths are relative and clean of traversal characters — `engram-core/src/restore.rs`
+1. Verify manifest paths are relative and clean of traversal characters, and optionally filter to an exact subset of requested paths (selective restore) — `engram-core/src/restore.rs` and `engram-module/src/main.rs`
 2. If the requested generation is a non-head (historical) generation, label the restore as historical with best-effort durability — `engram-module/src/main.rs`
 3. Transition the restore job through the state machine (Prepared -> Installing -> Installed -> ValidatedOffline -> Committed) inside the SQLite database — `engram-store/src/lib.rs`
 4. Fetch missing objects from local staging directory or cloud — `engram-module/src/main.rs` (via `StagingSource`). If objects are missing during preparation of an historical restore, abort with a `historical_chunks_collected` error.
@@ -116,6 +116,11 @@
 - Location: `engram-core/src/cloud/gateway.rs`, `engram-core/src/cloud/account.rs`, `engram-worker/src/account_do.rs`, `engram-worker/src/sql_state.rs`
 - Pattern: State machine utilizing SQLite database storage inside the Cloudflare Durable Object. The gateway generates a typed database statement drain after processing a mutation, which is committed transactionally. Enforces the post-reseed freeze (§12.4 REOPEN RULE) where writes are frozen until other unrevoked devices confirm their head cell via `RESEED_CONFIRM`, are overridden by the recovery authority via `RESEED_OVERRIDE`, or the account reconstruction is pending.
 
+**Session Gateway & Lease:**
+- Purpose: Enforces exclusive lease acquisition, token Check-And-Set (CAS), and outbox message settlement for a device's session.
+- Location: `engram-core/src/cloud/session_gateway.rs`, `engram-worker/src/session_do.rs`, `engram-module/src/session/lease_driver.rs`, `engram-module/src/session/writer.rs`
+- Pattern: Leased writer pattern where `LeaseDriver` maintains a pure state machine lease over cloud session Durable Objects (`EngramSessionDo`). The `WriterLoop` acts as a barrier-first loop flushing state to cloud tails.
+
 **Garbage Collection WAL:**
 - Purpose: Ensures atomicity and durability of garbage collection phases across local and cloud state transitions.
 - Location: `engram-store/src/lib.rs`, `engram-module/src/main.rs`
@@ -147,6 +152,11 @@
 - Location: `engram-worker/src/account_do.rs`
 - Triggers: Forwarded POST/GET/DELETE requests from the Worker edge.
 - Responsibilities: Processes signed requests (`/op`), reads account state views (`/state`), returns the control chain (`/chain`), and flags account purges (`/purge`).
+
+**Session Durable Object:**
+- Location: `engram-worker/src/session_do.rs`
+- Triggers: Forwarded POST/GET requests from the Worker edge.
+- Responsibilities: Opaque session gateway managing lease terms, token CAS rules, outbox entries, and alarm-based settlements to the account DO.
 
 ## Error Handling
 
