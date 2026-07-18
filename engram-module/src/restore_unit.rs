@@ -185,6 +185,36 @@ fn outcome_transport_error(module: &str, message: impl Into<String>) -> Value {
     })
 }
 
+fn outcome_is_terminal(outcome: &Value) -> bool {
+    match outcome.get("status").and_then(Value::as_str) {
+        Some("imported") => true,
+        Some("refused") => outcome.get("retryable").and_then(Value::as_bool) == Some(false),
+        _ => false,
+    }
+}
+
+fn prior_owner_is_terminal(outcomes: &[Value], module: &str) -> bool {
+    outcomes.iter().any(|outcome| {
+        outcome.get("module").and_then(Value::as_str) == Some(module) && outcome_is_terminal(outcome)
+    })
+}
+
+fn replace_owner_outcome(outcomes: &mut Vec<Value>, outcome: Value) {
+    let module = outcome
+        .get("module")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if let Some(existing) = module.as_deref().and_then(|module| {
+        outcomes.iter_mut().find(|outcome| {
+            outcome.get("module").and_then(Value::as_str) == Some(module)
+        })
+    }) {
+        *existing = outcome;
+    } else {
+        outcomes.push(outcome);
+    }
+}
+
 /// Parse the frozen Broca envelope. The owner response is the same wrapped
 /// shape used by `session.import`; a bare object is intentionally rejected.
 fn parse_broca_envelope(value: &Value) -> Result<OwnerReply, String> {
@@ -538,10 +568,17 @@ fn execute_with_caller(
         .map_err(|error| ("materialization_failed".into(), error.to_string()))?;
     let cleanup = TempTreeGuard(temp_root.clone());
     store
-        .update_restore_unit_run(run_id, "materializing", b"[]")
+        .update_restore_unit_run(
+            run_id,
+            "materializing",
+            &serde_json::to_vec(&prior_outcomes).unwrap(),
+        )
         .map_err(|error| ("store_failed".into(), error.to_string()))?;
     let mut prepared = Vec::with_capacity(participants.len());
     for (index, participant) in participants.iter().enumerate() {
+        if prior_owner_is_terminal(&prior_outcomes, &participant.module) {
+            continue;
+        }
         let paths = participant.paths.as_ref().map(|templates| {
             templates
                 .iter()
@@ -620,13 +657,23 @@ fn execute_with_caller(
         // The owner may rewrite its source in place. It is intentionally not
         // digest-checked here; only the pre-call materialization is trusted.
         let _ = fs::remove_dir_all(root);
-        outcomes.push(outcome);
+        replace_owner_outcome(&mut outcomes, outcome);
         store
             .update_restore_unit_run(run_id, "invoking", &serde_json::to_vec(&outcomes).unwrap())
             .map_err(|error| ("store_failed".into(), error.to_string()))?;
     }
+    let final_state = if participants.iter().all(|participant| {
+        outcomes.iter().any(|outcome| {
+            outcome.get("module").and_then(Value::as_str) == Some(participant.module.as_str())
+                && outcome_is_terminal(outcome)
+        })
+    }) {
+        "completed"
+    } else {
+        "invoking"
+    };
     store
-        .update_restore_unit_run(run_id, "completed", &serde_json::to_vec(&outcomes).unwrap())
+        .update_restore_unit_run(run_id, final_state, &serde_json::to_vec(&outcomes).unwrap())
         .map_err(|error| ("store_failed".into(), error.to_string()))?;
     drop(cleanup);
     Ok(unit_result(
@@ -1091,6 +1138,63 @@ mod tests {
         assert_eq!(result["owners"][1]["status"], "imported");
         assert_eq!(owners.calls.len(), 2);
         assert!(!staging.join("restore-unit").exists());
+        let _ = fs::remove_dir_all(store_dir);
+    }
+
+    #[test]
+    fn orchestration_e2e_resume_skips_imported_owner_and_retries_transport_error() {
+        let (store_dir, store) = store();
+        let staging = store_dir.join("staging");
+        let (entries, source) = fixture();
+        let mut owners = SimOwners::with([
+            (
+                "subconscious-broca".into(),
+                SimResponse::Value(imported_broca()),
+            ),
+            ("magic-context".into(), SimResponse::Transport),
+        ]);
+        let first = execute_with_caller(
+            &params(),
+            &config(),
+            &entries,
+            &source,
+            &staging,
+            &store,
+            &mut owners,
+        )
+        .unwrap();
+        assert_eq!(first["owners"][0]["status"], "imported");
+        assert_eq!(first["owners"][1]["status"], "transport_error");
+        owners
+            .responses
+            .get_mut("magic-context")
+            .unwrap()
+            .push_back(SimResponse::Value(imported_mc()));
+
+        let second = execute_with_caller(
+            &params(),
+            &config(),
+            &entries,
+            &source,
+            &staging,
+            &store,
+            &mut owners,
+        )
+        .unwrap();
+        assert_eq!(second["owners"][0]["status"], "imported");
+        assert_eq!(second["owners"][1]["status"], "imported");
+        assert_eq!(
+            owners
+                .calls
+                .iter()
+                .map(|(module, _)| module.as_str())
+                .collect::<Vec<_>>(),
+            vec!["subconscious-broca", "magic-context", "magic-context"]
+        );
+        let command_ids = owners.command_ids();
+        assert_eq!(command_ids.len(), 3);
+        assert!(command_ids.windows(2).all(|ids| ids[0] == ids[1]));
+        assert_eq!(second["commandId"], command_ids[0]);
         let _ = fs::remove_dir_all(store_dir);
     }
 
