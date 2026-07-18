@@ -1750,6 +1750,33 @@ impl EngramAccountDo {
                 })
             })
             .collect::<Vec<_>>();
+        let missing_session_roots_attesters = gateway
+            .missing_session_roots_attesters()
+            .iter()
+            .map(|pseudonym| hex(pseudonym))
+            .collect::<Vec<_>>();
+        let session_roots_attests = gateway_view
+            .session_roots_attest_info
+            .values()
+            .map(|attest| serde_json::json!({
+                "signerPseudonym": hex(&attest.signer_pseudonym),
+                "receivedAtMs": attest.received_at_ms,
+                "liveCount": attest.live_count,
+                "retiredCount": attest.retired_count,
+                "rootsDigest": hex(&attest.roots_digest),
+            }))
+            .collect::<Vec<_>>();
+        let last_session_roots_attest = gateway_view
+            .session_roots_attest_info
+            .values()
+            .max_by_key(|attest| attest.received_at_ms)
+            .map(|attest| serde_json::json!({
+                "signerPseudonym": hex(&attest.signer_pseudonym),
+                "receivedAtMs": attest.received_at_ms,
+                "liveCount": attest.live_count,
+                "retiredCount": attest.retired_count,
+                "rootsDigest": hex(&attest.roots_digest),
+            }));
         Response::from_json(&serde_json::json!({
             "chainLen": gateway.snapshot().chain.len(),
             "control": control,
@@ -1765,13 +1792,9 @@ impl EngramAccountDo {
             "pendingReseedAckSessions": pending_ack_sessions.clone(),
             "pendingAckSessions": pending_ack_sessions,
             "sessionIndexIncomplete": gateway_view.session_index_incomplete,
-            "lastSessionRootsAttest": gateway_view.last_session_roots_attest.as_ref().map(|attest| serde_json::json!({
-                "signerPseudonym": hex(&attest.signer_pseudonym),
-                "receivedAtMs": attest.received_at_ms,
-                "liveCount": attest.live_count,
-                "retiredCount": attest.retired_count,
-                "rootsDigest": hex(&attest.roots_digest),
-            })),
+            "missingSessionRootsAttesters": missing_session_roots_attesters,
+            "sessionRootsAttests": session_roots_attests,
+            "lastSessionRootsAttest": last_session_roots_attest,
             "gcBlockers": gateway
                 .pending_session_reseed()
                 .iter()

@@ -316,9 +316,10 @@ struct RegisterState {
     #[serde(default)]
     session_index_incomplete: bool,
     #[serde(default)]
-    session_roots_attested_live: Vec<Vec<u8>>,
+    session_roots_attested: Vec<(Vec<u8>, Vec<Vec<u8>>)>,
     #[serde(default)]
-    last_session_roots_attest: Option<engram_core::cloud::gateway::SessionRootsAttestInfo>,
+    session_roots_attest_info:
+        Vec<(Vec<u8>, engram_core::cloud::gateway::SessionRootsAttestInfo)>,
     #[serde(default)]
     unresolved_authorizations: StoredUnresolvedAuthorizations,
 }
@@ -456,12 +457,26 @@ pub async fn load(state: &State) -> Result<GatewayState> {
         authorization_seq_hi: register.authorization_seq_hi,
         session_protection_generation: register.session_protection_generation,
         session_index_incomplete: register.session_index_incomplete,
-        session_roots_attested_live: register
-            .session_roots_attested_live
+        session_roots_attested: register
+            .session_roots_attested
             .into_iter()
-            .map(|session_ref| id(session_ref, "attested live session reference"))
+            .map(|(pseudonym, live_refs)| {
+                Ok((
+                    id(pseudonym, "roots attesting device pseudonym")?,
+                    live_refs
+                        .into_iter()
+                        .map(|session_ref| id(session_ref, "attested live session reference"))
+                        .collect::<Result<_>>()?,
+                ))
+            })
             .collect::<Result<_>>()?,
-        last_session_roots_attest: register.last_session_roots_attest,
+        session_roots_attest_info: register
+            .session_roots_attest_info
+            .into_iter()
+            .map(|(pseudonym, info)| {
+                Ok((id(pseudonym, "roots attest summary pseudonym")?, info))
+            })
+            .collect::<Result<_>>()?,
         unresolved_authorizations: register
             .unresolved_authorizations
             .into_iter()
@@ -1025,12 +1040,21 @@ pub async fn persist(state: &State, gateway: &mut Gateway) -> Result<()> {
         authorization_seq_hi: view.authorization_seq_hi,
         session_protection_generation: view.session_protection_generation,
         session_index_incomplete: view.session_index_incomplete,
-        session_roots_attested_live: view
-            .session_roots_attested_live
+        session_roots_attested: view
+            .session_roots_attested
             .iter()
-            .map(|session_ref| session_ref.to_vec())
+            .map(|(pseudonym, live_refs)| {
+                (
+                    pseudonym.to_vec(),
+                    live_refs.iter().map(|session_ref| session_ref.to_vec()).collect(),
+                )
+            })
             .collect(),
-        last_session_roots_attest: view.last_session_roots_attest.clone(),
+        session_roots_attest_info: view
+            .session_roots_attest_info
+            .iter()
+            .map(|(pseudonym, info)| (pseudonym.to_vec(), info.clone()))
+            .collect(),
         unresolved_authorizations: view
             .unresolved_authorizations
             .iter()
@@ -1645,10 +1669,10 @@ mod tests {
                         self.view.authorization_seq_hi = source.authorization_seq_hi;
                         self.view.session_protection_generation = source.session_protection_generation;
                         self.view.session_index_incomplete = source.session_index_incomplete;
-                        self.view.session_roots_attested_live =
-                            source.session_roots_attested_live.clone();
-                        self.view.last_session_roots_attest =
-                            source.last_session_roots_attest.clone();
+                        self.view.session_roots_attested =
+                            source.session_roots_attested.clone();
+                        self.view.session_roots_attest_info =
+                            source.session_roots_attest_info.clone();
                         self.view.unresolved_authorizations =
                             source.unresolved_authorizations.clone();
                     }
@@ -1829,6 +1853,20 @@ mod tests {
         let mut gateway = Gateway::load(GatewayState::from_hydration(GatewayHydration {
             account_generation: 7,
             reseed_inventory_pending: true,
+            session_roots_attested: std::collections::BTreeMap::from([(
+                [6; 16],
+                std::collections::BTreeSet::new(),
+            )]),
+            session_roots_attest_info: std::collections::BTreeMap::from([(
+                [6; 16],
+                engram_core::cloud::gateway::SessionRootsAttestInfo {
+                    signer_pseudonym: [6; 16],
+                    received_at_ms: 9,
+                    live_count: 0,
+                    retired_count: 0,
+                    roots_digest: [8; 32],
+                },
+            )]),
             ..Default::default()
         }))
         .unwrap();
@@ -1845,6 +1883,11 @@ mod tests {
             .unwrap();
         roundtrip(&mut gateway, &mut sim);
         assert!(sim.hydrate().session_index_incomplete);
+        assert_eq!(sim.hydrate().session_roots_attested, gateway.snapshot().session_roots_attested);
+        assert_eq!(
+            sim.hydrate().session_roots_attest_info,
+            gateway.snapshot().session_roots_attest_info
+        );
         gateway.reseed_register_retired(7, [3; 16]).unwrap();
         roundtrip(&mut gateway, &mut sim);
         assert!(gateway

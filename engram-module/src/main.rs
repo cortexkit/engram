@@ -516,15 +516,25 @@ impl EngramState {
             "undrainedOutbox": [],
             "forcedRetireEligibility": [],
             "reseedIndexIncomplete": false,
+            "reseedIndexMissingAttesters": [],
             "reseedIndexGuidance": serde_json::Value::Null,
+            "rootsAttests": [],
             "lastRootsAttest": serde_json::Value::Null,
         });
         if let Some(state) = account_state.as_ref() {
             if state["sessionIndexIncomplete"].as_bool() == Some(true) {
+                let missing = state
+                    .get("missingSessionRootsAttesters")
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
                 session_blockers["reseedIndexIncomplete"] = json!(true);
-                session_blockers["reseedIndexGuidance"] = json!(
-                    "GC is frozen until this device attests engram.roots and every attested live session re-registers"
-                );
+                session_blockers["reseedIndexMissingAttesters"] = missing.clone();
+                session_blockers["reseedIndexGuidance"] = json!(format!(
+                    "GC is frozen until roster devices {missing} attest engram.roots and every attested live session re-registers"
+                ));
+            }
+            if let Some(attests) = state.get("sessionRootsAttests") {
+                session_blockers["rootsAttests"] = attests.clone();
             }
             if let Some(attest) = state.get("lastSessionRootsAttest") {
                 session_blockers["lastRootsAttest"] = attest.clone();
