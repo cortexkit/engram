@@ -11,3 +11,4 @@ cortexkit-store = { workspace = true }
 cortexkit-store-types = { workspace = true }
 rusqlite = { workspace = true }
 thiserror = { workspace = true }
+zeroize = { workspace = true }

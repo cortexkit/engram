@@ -2,8 +2,8 @@ use ed25519_dalek::SigningKey;
 use engram_core::account::{create_account, verify_transferred_bmks, GenesisEntropy};
 use engram_core::control::{bmk_commitment, record_hash, sign_record, verify_chain, RecordBody};
 use engram_core::enrollment::{
-    open_approve_blob, seal_approve_blob, EnrollmentRequest, EnrollmentRetiredRoot,
-    EnrollmentTokenRoot, EnrollmentTransfer,
+    build_challenge, open_approve_blob, open_challenge, seal_approve_blob, EnrollmentRequest,
+    EnrollmentRetiredRoot, EnrollmentTokenRoot, EnrollmentTransfer,
 };
 use engram_core::envelope::{self, Encoding, ObjectContext, ObjectType};
 use engram_core::signed_req::{self, sign_req, Operation, ReqError};
@@ -66,13 +66,15 @@ fn enrollment_e2e_transfers_all_epochs_and_rejects_replay() {
     let (chain, _device_a, device_b, epoch_one_bmk) = two_epoch_chain();
     let roster = verify_chain(&chain).unwrap();
     let request_secret = x25519_dalek::StaticSecret::from([0x41; 32]);
-    let request = EnrollmentRequest {
-        account_id: roster.account_id,
-        initiator_ephemeral_public: x25519_dalek::PublicKey::from(&request_secret).to_bytes(),
-        initiator_signing_public: device_b.verifying_key().to_bytes(),
-    };
+    let request = EnrollmentRequest::new(
+        roster.account_id,
+        device_b.verifying_key().to_bytes(),
+        x25519_dalek::PublicKey::from(&request_secret).to_bytes(),
+    );
     let request_wire = request.encode();
-    assert_ne!(EnrollmentRequest::verify_code(&request_wire), "00000000");
+    let challenge = build_challenge(&request_wire, [0x33; 32], [0x51; 32]).unwrap();
+    let recomputed = open_challenge(&request_wire, [0x41; 32], &challenge.challenge_wire).unwrap();
+    assert_eq!(challenge.sas, recomputed.sas);
 
     let transfer = EnrollmentTransfer {
         account_id: roster.account_id,
@@ -98,10 +100,9 @@ fn enrollment_e2e_transfers_all_epochs_and_rejects_replay() {
             terminal_token_seq: 10,
         }],
     };
-    let responder = SigningKey::from_bytes(&[0x33; 32]);
     let approve = seal_approve_blob(
         &request_wire,
-        responder.verifying_key().to_bytes(),
+        &challenge.challenge_wire,
         [0x51; 32],
         &transfer,
     )
@@ -109,7 +110,7 @@ fn enrollment_e2e_transfers_all_epochs_and_rejects_replay() {
     let received = open_approve_blob(
         &request_wire,
         [0x41; 32],
-        responder.verifying_key().to_bytes(),
+        &challenge.challenge_wire,
         &approve,
     )
     .unwrap();
@@ -123,14 +124,14 @@ fn enrollment_e2e_transfers_all_epochs_and_rejects_replay() {
     assert!(open_approve_blob(
         &replay_request,
         [0x41; 32],
-        responder.verifying_key().to_bytes(),
+        &challenge.challenge_wire,
         &approve
     )
     .is_err());
 
     // The receiving device can open objects sealed under every transferred
     // epoch, including the epoch created by rotation.
-    for (epoch, bmk) in received.bmks {
+    for (epoch, bmk) in received.bmks.clone() {
         let context = ObjectContext {
             account_id: roster.account_id,
             keyset_id: roster.keyset_id,

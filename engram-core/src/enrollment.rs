@@ -1,12 +1,9 @@
 //! The out-of-band second-device enrollment codec.
 //!
-//! The deployed Noise carrier is not available yet, so enrollment carries
-//! its transcript in two user-copied blobs.  The request contains the new
-//! device's ephemeral X25519 and signing public keys.  The approval contains
-//! the responder's ephemeral public key and an XChaCha20-Poly1305 frame.
-//! HKDF binds the frame to the account, request digest, both signing keys,
-//! and the fixed protocol label.  Once Noise is deployed this codec can ride
-//! that channel without changing the transfer payload.
+//! Enrollment is a three-blob ceremony: REQUEST, CHALLENGE, then the
+//! seal-after-confirm APPROVE.  The request and challenge use canonical,
+//! role-tagged encodings.  The transcript binds both identities and both
+//! ephemeral keys, and the approval AEAD binds that same transcript.
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
@@ -14,12 +11,18 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 use thiserror::Error;
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroize;
 
-pub const ENROLL_LABEL: &[u8] = b"engram/v1/enroll";
-const REQUEST_MAGIC: &[u8; 8] = b"ENRQv001";
-const APPROVE_MAGIC: &[u8; 8] = b"ENAPv001";
-const PAYLOAD_MAGIC: &[u8; 8] = b"ENPLv001";
-const VERSION: u8 = 1;
+const REQUEST_MAGIC: &[u8; 8] = b"ENRQv002";
+const CHALLENGE_MAGIC: &[u8; 8] = b"ENCHv002";
+const APPROVE_MAGIC: &[u8; 8] = b"ENAPv002";
+pub const ENROLL_VERSION: u8 = 2;
+const REQUEST_ROLE: &[u8] = b"engram/enroll/request";
+const CHALLENGE_ROLE: &[u8] = b"engram/enroll/challenge";
+const TRANSCRIPT_ROLE: &[u8] = b"engram/enroll/transcript";
+const SAS_INFO: &[u8] = b"engram/enroll/sas-key/v2";
+const TRANSFER_INFO: &[u8] = b"engram/enroll/transfer-key/v2";
+const SAS_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const MAX_RECORDS: usize = 4096;
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
 const MAX_EPOCHS: usize = 4096;
@@ -38,53 +41,483 @@ pub enum EnrollmentCodecError {
     AccountMismatch,
     #[error("enrollment request binding failed")]
     RequestMismatch,
+    #[error("enrollment challenge binding failed")]
+    ChallengeMismatch,
+    #[error("enrollment DH input is non-contributory")]
+    NonContributoryDh,
 }
 
 /// The public, non-secret part of a new device's request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnrollmentRequest {
     pub account_id: [u8; 16],
-    pub initiator_ephemeral_public: [u8; 32],
     pub initiator_signing_public: [u8; 32],
+    pub initiator_ephemeral_public: [u8; 32],
+    /// Digest of the canonical request header without this field.
+    pub request_digest: [u8; 32],
 }
 
 impl EnrollmentRequest {
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(89);
+    pub fn new(
+        account_id: [u8; 16],
+        initiator_signing_public: [u8; 32],
+        initiator_ephemeral_public: [u8; 32],
+    ) -> Self {
+        let mut request = Self {
+            account_id,
+            initiator_signing_public,
+            initiator_ephemeral_public,
+            request_digest: [0; 32],
+        };
+        request.request_digest = *blake3::hash(&request.header_bytes()).as_bytes();
+        request
+    }
+
+    fn header_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + 1 + 16 + 32 + 32 + REQUEST_ROLE.len());
+        out.extend_from_slice(REQUEST_ROLE);
         out.extend_from_slice(REQUEST_MAGIC);
-        out.push(VERSION);
+        out.push(ENROLL_VERSION);
         out.extend_from_slice(&self.account_id);
-        out.extend_from_slice(&self.initiator_ephemeral_public);
+        // The order is part of the protocol: initiator identity precedes its
+        // ephemeral contribution and neither side sorts these keys.
         out.extend_from_slice(&self.initiator_signing_public);
+        out.extend_from_slice(&self.initiator_ephemeral_public);
+        out
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = self.header_bytes();
+        let digest = *blake3::hash(&out).as_bytes();
+        out.extend_from_slice(&digest);
         out
     }
 
     pub fn decode(wire: &[u8]) -> Result<Self, EnrollmentCodecError> {
-        if wire.len() != 89 || &wire[..8] != REQUEST_MAGIC || wire[8] != VERSION {
+        let mut c = Cursor::new(wire);
+        if c.take(REQUEST_ROLE.len())? != REQUEST_ROLE
+            || c.take(8)? != REQUEST_MAGIC
+            || c.u8()? != ENROLL_VERSION
+        {
             return Err(EnrollmentCodecError::Malformed);
         }
-        Ok(Self {
-            account_id: wire[9..25]
-                .try_into()
-                .map_err(|_| EnrollmentCodecError::Malformed)?,
-            initiator_ephemeral_public: wire[25..57]
-                .try_into()
-                .map_err(|_| EnrollmentCodecError::Malformed)?,
-            initiator_signing_public: wire[57..89]
-                .try_into()
-                .map_err(|_| EnrollmentCodecError::Malformed)?,
-        })
+        let account_id = c.fixed16()?;
+        let initiator_signing_public = c.fixed32()?;
+        let initiator_ephemeral_public = c.fixed32()?;
+        let request_digest = c.fixed32()?;
+        if !c.done() {
+            return Err(EnrollmentCodecError::Malformed);
+        }
+        let request = Self {
+            account_id,
+            initiator_signing_public,
+            initiator_ephemeral_public,
+            request_digest,
+        };
+        if request.request_digest != *blake3::hash(&request.header_bytes()).as_bytes() {
+            return Err(EnrollmentCodecError::RequestMismatch);
+        }
+        Ok(request)
+    }
+
+    /// The immutable session identifier, distinct from the request's embedded
+    /// header digest.  It identifies the exact bytes copied by the user.
+    pub fn digest(wire: &[u8]) -> [u8; 32] {
+        *blake3::hash(wire).as_bytes()
+    }
+}
+
+/// The public challenge emitted by the enrolled approver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrollmentChallenge {
+    pub account_id: [u8; 16],
+    pub responder_signing_public: [u8; 32],
+    pub responder_ephemeral_public: [u8; 32],
+    /// Digest of the exact REQUEST wire, not a replacement request's fields.
+    pub request_digest: [u8; 32],
+}
+
+impl EnrollmentChallenge {
+    fn header_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + 1 + 16 + 32 + 32 + 32 + CHALLENGE_ROLE.len());
+        out.extend_from_slice(CHALLENGE_ROLE);
+        out.extend_from_slice(CHALLENGE_MAGIC);
+        out.push(ENROLL_VERSION);
+        out.extend_from_slice(&self.account_id);
+        out.extend_from_slice(&self.responder_signing_public);
+        out.extend_from_slice(&self.responder_ephemeral_public);
+        out.extend_from_slice(&self.request_digest);
+        out
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        self.header_bytes()
+    }
+
+    pub fn decode(wire: &[u8]) -> Result<Self, EnrollmentCodecError> {
+        let mut c = Cursor::new(wire);
+        if c.take(CHALLENGE_ROLE.len())? != CHALLENGE_ROLE
+            || c.take(8)? != CHALLENGE_MAGIC
+            || c.u8()? != ENROLL_VERSION
+        {
+            return Err(EnrollmentCodecError::Malformed);
+        }
+        let challenge = Self {
+            account_id: c.fixed16()?,
+            responder_signing_public: c.fixed32()?,
+            responder_ephemeral_public: c.fixed32()?,
+            request_digest: c.fixed32()?,
+        };
+        if !c.done() {
+            return Err(EnrollmentCodecError::Malformed);
+        }
+        Ok(challenge)
     }
 
     pub fn digest(wire: &[u8]) -> [u8; 32] {
         *blake3::hash(wire).as_bytes()
     }
+}
 
-    pub fn verify_code(wire: &[u8]) -> String {
-        let digest = Self::digest(wire);
-        let value = u32::from_be_bytes(digest[..4].try_into().expect("four-byte digest prefix"))
-            % 100_000_000;
-        format!("{value:08}")
+/// Public material shared by both sides after decoding the same challenge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrollmentChallengeMaterial {
+    pub challenge: EnrollmentChallenge,
+    pub challenge_wire: Vec<u8>,
+    pub challenge_digest: [u8; 32],
+    pub transcript_hash: [u8; 32],
+    /// Unhyphenated 13-character Crockford Base32 SAS.
+    pub sas: String,
+}
+
+impl EnrollmentChallengeMaterial {
+    pub fn sas_display(&self) -> String {
+        format!("{}-{}-{}", &self.sas[..4], &self.sas[4..8], &self.sas[8..])
+    }
+}
+
+/// Build and validate a CHALLENGE on the approver.  The caller must persist
+/// the returned wire, transcript, and responder secret before showing it.
+pub fn build_challenge(
+    request_wire: &[u8],
+    responder_signing_public: [u8; 32],
+    responder_ephemeral_secret: [u8; 32],
+) -> Result<EnrollmentChallengeMaterial, EnrollmentCodecError> {
+    let request = EnrollmentRequest::decode(request_wire)?;
+    let responder_secret = StaticSecret::from(responder_ephemeral_secret);
+    let responder_ephemeral_public = PublicKey::from(&responder_secret).to_bytes();
+    let shared =
+        responder_secret.diffie_hellman(&PublicKey::from(request.initiator_ephemeral_public));
+    reject_zero_shared(&shared)?;
+    let challenge = EnrollmentChallenge {
+        account_id: request.account_id,
+        responder_signing_public,
+        responder_ephemeral_public,
+        request_digest: EnrollmentRequest::digest(request_wire),
+    };
+    let challenge_wire = challenge.encode();
+    let transcript_hash = transcript_hash_for_parts(&request, &challenge);
+    let mut sas_key = sas_key(&shared, &transcript_hash);
+    let sas = sas_from_transcript(&sas_key);
+    sas_key.zeroize();
+    Ok(EnrollmentChallengeMaterial {
+        challenge,
+        challenge_digest: EnrollmentChallenge::digest(&challenge_wire),
+        challenge_wire,
+        sas,
+        transcript_hash,
+    })
+}
+
+/// Recompute the challenge transcript and SAS on the new device.  The DH
+/// check is deliberately repeated here so low-order input is rejected on both
+/// sides, even if the challenge arrived through an untrusted courier.
+pub fn open_challenge(
+    request_wire: &[u8],
+    initiator_ephemeral_secret: [u8; 32],
+    challenge_wire: &[u8],
+) -> Result<EnrollmentChallengeMaterial, EnrollmentCodecError> {
+    let request = EnrollmentRequest::decode(request_wire)?;
+    let challenge = EnrollmentChallenge::decode(challenge_wire)?;
+    if challenge.account_id != request.account_id {
+        return Err(EnrollmentCodecError::AccountMismatch);
+    }
+    if challenge.request_digest != EnrollmentRequest::digest(request_wire) {
+        return Err(EnrollmentCodecError::RequestMismatch);
+    }
+    let initiator_secret = StaticSecret::from(initiator_ephemeral_secret);
+    let shared =
+        initiator_secret.diffie_hellman(&PublicKey::from(challenge.responder_ephemeral_public));
+    reject_zero_shared(&shared)?;
+    let transcript_hash = transcript_hash_for_parts(&request, &challenge);
+    let mut sas_key = sas_key(&shared, &transcript_hash);
+    let sas = sas_from_transcript(&sas_key);
+    sas_key.zeroize();
+    Ok(EnrollmentChallengeMaterial {
+        challenge,
+        challenge_digest: EnrollmentChallenge::digest(challenge_wire),
+        challenge_wire: challenge_wire.to_vec(),
+        sas,
+        transcript_hash,
+    })
+}
+
+/// Compute the transcript hash without holding an ephemeral secret.  This is
+/// used when confirming the immutable, persisted challenge on the approver.
+pub fn transcript_hash(
+    request_wire: &[u8],
+    challenge_wire: &[u8],
+) -> Result<[u8; 32], EnrollmentCodecError> {
+    let request = EnrollmentRequest::decode(request_wire)?;
+    let challenge = EnrollmentChallenge::decode(challenge_wire)?;
+    if challenge.account_id != request.account_id {
+        return Err(EnrollmentCodecError::AccountMismatch);
+    }
+    if challenge.request_digest != EnrollmentRequest::digest(request_wire) {
+        return Err(EnrollmentCodecError::RequestMismatch);
+    }
+    Ok(transcript_hash_for_parts(&request, &challenge))
+}
+
+/// Render the exact 65-bit SAS as 13 Crockford Base32 characters.
+pub fn sas_from_transcript(transcript_hash: &[u8; 32]) -> String {
+    // 13 base32 digits are exactly 65 bits.  Read the first 65 bits in
+    // network order; no modulo reduction or shorter-than-canonical truncation
+    // is possible here.
+    let mut first_nine = [0u8; 9];
+    first_nine.copy_from_slice(&transcript_hash[..9]);
+    let mut encoded = [0u8; 16];
+    encoded[7..].copy_from_slice(&first_nine);
+    let bits = u128::from_be_bytes(encoded) >> 7;
+    (0..13)
+        .map(|position| {
+            let shift = 60 - (position * 5);
+            SAS_ALPHABET[((bits >> shift) & 0x1f) as usize] as char
+        })
+        .collect()
+}
+
+/// Seal the transfer only after the human has confirmed the SAS.  The
+/// approval header includes both blob digests and the transcript hash, and the
+/// AEAD authenticates the same values as AAD.
+pub fn seal_approve_blob(
+    request_wire: &[u8],
+    challenge_wire: &[u8],
+    responder_ephemeral_secret: [u8; 32],
+    transfer: &EnrollmentTransfer,
+) -> Result<Vec<u8>, EnrollmentCodecError> {
+    let request = EnrollmentRequest::decode(request_wire)?;
+    let challenge = EnrollmentChallenge::decode(challenge_wire)?;
+    if transfer.account_id != request.account_id || challenge.account_id != request.account_id {
+        return Err(EnrollmentCodecError::AccountMismatch);
+    }
+    if challenge.request_digest != EnrollmentRequest::digest(request_wire) {
+        return Err(EnrollmentCodecError::RequestMismatch);
+    }
+    let responder_secret = StaticSecret::from(responder_ephemeral_secret);
+    let expected_public = PublicKey::from(&responder_secret).to_bytes();
+    if expected_public != challenge.responder_ephemeral_public {
+        return Err(EnrollmentCodecError::ChallengeMismatch);
+    }
+    let shared =
+        responder_secret.diffie_hellman(&PublicKey::from(request.initiator_ephemeral_public));
+    reject_zero_shared(&shared)?;
+    let transcript_hash = transcript_hash_for_parts(&request, &challenge);
+    let challenge_digest = EnrollmentChallenge::digest(challenge_wire);
+    let request_digest = EnrollmentRequest::digest(request_wire);
+    let mut key = derive_key(&shared, &transcript_hash, TRANSFER_INFO);
+    let mut plaintext = match transfer.encode() {
+        Ok(plaintext) => plaintext,
+        Err(error) => {
+            key.zeroize();
+            return Err(error);
+        }
+    };
+    let mut nonce = [0u8; 24];
+    if getrandom::getrandom(&mut nonce).is_err() {
+        key.zeroize();
+        plaintext.zeroize();
+        return Err(EnrollmentCodecError::Authentication);
+    }
+    let aad = approve_aad(
+        &request.account_id,
+        &request_digest,
+        &challenge_digest,
+        &transcript_hash,
+        &challenge,
+    );
+    let ciphertext = XChaCha20Poly1305::new((&key).into())
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: &plaintext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| EnrollmentCodecError::Authentication);
+    key.zeroize();
+    plaintext.zeroize();
+    let ciphertext = ciphertext?;
+
+    let mut out = Vec::with_capacity(8 + 1 + 16 + 32 * 5 + 24 + ciphertext.len());
+    out.extend_from_slice(APPROVE_MAGIC);
+    out.push(ENROLL_VERSION);
+    out.extend_from_slice(&request.account_id);
+    out.extend_from_slice(&request_digest);
+    out.extend_from_slice(&challenge_digest);
+    out.extend_from_slice(&transcript_hash);
+    out.extend_from_slice(&challenge.responder_signing_public);
+    out.extend_from_slice(&challenge.responder_ephemeral_public);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
+}
+
+/// Open an APPROVE only against the exact CHALLENGE whose SAS was compared.
+pub fn open_approve_blob(
+    request_wire: &[u8],
+    initiator_ephemeral_secret: [u8; 32],
+    challenge_wire: &[u8],
+    approve_wire: &[u8],
+) -> Result<EnrollmentTransfer, EnrollmentCodecError> {
+    let request = EnrollmentRequest::decode(request_wire)?;
+    let challenge = EnrollmentChallenge::decode(challenge_wire)?;
+    if challenge.account_id != request.account_id {
+        return Err(EnrollmentCodecError::AccountMismatch);
+    }
+    if challenge.request_digest != EnrollmentRequest::digest(request_wire) {
+        return Err(EnrollmentCodecError::RequestMismatch);
+    }
+    let mut c = Cursor::new(approve_wire);
+    if c.take(8)? != APPROVE_MAGIC || c.u8()? != ENROLL_VERSION {
+        return Err(EnrollmentCodecError::Malformed);
+    }
+    if c.fixed16()? != request.account_id {
+        return Err(EnrollmentCodecError::AccountMismatch);
+    }
+    let request_digest = c.fixed32()?;
+    let challenge_digest = c.fixed32()?;
+    let bound_transcript = c.fixed32()?;
+    let responder_signing_public = c.fixed32()?;
+    let responder_ephemeral_public = c.fixed32()?;
+    let nonce = c.fixed24()?;
+    let ciphertext = c.rest();
+    if ciphertext.len() < 16 {
+        return Err(EnrollmentCodecError::Malformed);
+    }
+    if request_digest != EnrollmentRequest::digest(request_wire)
+        || challenge_digest != EnrollmentChallenge::digest(challenge_wire)
+        || responder_signing_public != challenge.responder_signing_public
+        || responder_ephemeral_public != challenge.responder_ephemeral_public
+    {
+        return Err(EnrollmentCodecError::ChallengeMismatch);
+    }
+    let transcript_hash = transcript_hash_for_parts(&request, &challenge);
+    if bound_transcript != transcript_hash {
+        return Err(EnrollmentCodecError::ChallengeMismatch);
+    }
+    let initiator_secret = StaticSecret::from(initiator_ephemeral_secret);
+    let shared = initiator_secret.diffie_hellman(&PublicKey::from(responder_ephemeral_public));
+    reject_zero_shared(&shared)?;
+    let mut key = derive_key(&shared, &transcript_hash, TRANSFER_INFO);
+    let aad = approve_aad(
+        &request.account_id,
+        &request_digest,
+        &challenge_digest,
+        &transcript_hash,
+        &challenge,
+    );
+    let plaintext_result = XChaCha20Poly1305::new((&key).into()).decrypt(
+        XNonce::from_slice(&nonce),
+        Payload {
+            msg: ciphertext,
+            aad: &aad,
+        },
+    );
+    key.zeroize();
+    let mut plaintext = plaintext_result.map_err(|_| EnrollmentCodecError::Authentication)?;
+    let transfer = EnrollmentTransfer::decode(&plaintext);
+    plaintext.zeroize();
+    let transfer = transfer?;
+    if transfer.account_id != request.account_id {
+        return Err(EnrollmentCodecError::AccountMismatch);
+    }
+    Ok(transfer)
+}
+
+/// Read the responder identity from an authenticated APPROVE header.  This is
+/// retained as a parsing helper only; callers must still supply the exact
+/// challenge to `open_approve_blob`.
+pub fn responder_signing_public(approve_wire: &[u8]) -> Result<[u8; 32], EnrollmentCodecError> {
+    let mut c = Cursor::new(approve_wire);
+    if c.take(8)? != APPROVE_MAGIC || c.u8()? != ENROLL_VERSION {
+        return Err(EnrollmentCodecError::Malformed);
+    }
+    c.fixed16()?;
+    c.fixed32()?;
+    c.fixed32()?;
+    c.fixed32()
+}
+
+fn transcript_hash_for_parts(
+    request: &EnrollmentRequest,
+    challenge: &EnrollmentChallenge,
+) -> [u8; 32] {
+    let mut transcript = Vec::with_capacity(TRANSCRIPT_ROLE.len() + 1 + 16 + 32 * 5);
+    transcript.extend_from_slice(TRANSCRIPT_ROLE);
+    transcript.push(ENROLL_VERSION);
+    transcript.extend_from_slice(&request.account_id);
+    transcript.extend_from_slice(&request.initiator_signing_public);
+    transcript.extend_from_slice(&challenge.responder_signing_public);
+    transcript.extend_from_slice(&request.initiator_ephemeral_public);
+    transcript.extend_from_slice(&challenge.responder_ephemeral_public);
+    transcript.extend_from_slice(&challenge.request_digest);
+    *blake3::hash(&transcript).as_bytes()
+}
+
+fn approve_aad(
+    account_id: &[u8; 16],
+    request_digest: &[u8; 32],
+    challenge_digest: &[u8; 32],
+    transcript_hash: &[u8; 32],
+    challenge: &EnrollmentChallenge,
+) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(8 + 1 + 16 + 32 * 6);
+    aad.extend_from_slice(APPROVE_MAGIC);
+    aad.push(ENROLL_VERSION);
+    aad.extend_from_slice(account_id);
+    aad.extend_from_slice(request_digest);
+    aad.extend_from_slice(challenge_digest);
+    aad.extend_from_slice(transcript_hash);
+    aad.extend_from_slice(&challenge.responder_signing_public);
+    aad.extend_from_slice(&challenge.responder_ephemeral_public);
+    aad
+}
+
+fn derive_key(
+    shared: &x25519_dalek::SharedSecret,
+    transcript_hash: &[u8; 32],
+    domain: &[u8],
+) -> [u8; 32] {
+    let hk = Hkdf::<Sha256>::new(Some(transcript_hash), shared.as_bytes());
+    let mut info = Vec::with_capacity(domain.len() + transcript_hash.len());
+    info.extend_from_slice(domain);
+    info.extend_from_slice(transcript_hash);
+    let mut key = [0u8; 32];
+    hk.expand(&info, &mut key)
+        .expect("32-byte HKDF output is valid");
+    key
+}
+
+fn sas_key(shared: &x25519_dalek::SharedSecret, transcript_hash: &[u8; 32]) -> [u8; 32] {
+    derive_key(shared, transcript_hash, SAS_INFO)
+}
+
+fn reject_zero_shared(shared: &x25519_dalek::SharedSecret) -> Result<(), EnrollmentCodecError> {
+    if shared.as_bytes().iter().all(|byte| *byte == 0) {
+        Err(EnrollmentCodecError::NonContributoryDh)
+    } else {
+        Ok(())
     }
 }
 
@@ -118,6 +551,36 @@ pub struct EnrollmentTransfer {
     pub retired_terminal_roots: Vec<EnrollmentRetiredRoot>,
 }
 
+impl Drop for EnrollmentTransfer {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for (_, bmk) in &mut self.bmks {
+            bmk.zeroize();
+        }
+        self.genesis_wire.zeroize();
+        for record in &mut self.control_records {
+            record.zeroize();
+        }
+        self.last_data_root.zeroize();
+        for root in &mut self.token_roots {
+            root.token_hash.zeroize();
+        }
+        for root in &mut self.retired_terminal_roots {
+            root.terminal_header_hash.zeroize();
+        }
+    }
+}
+
+struct BmkDecodeGuard(Vec<(u32, [u8; 32])>);
+
+impl Drop for BmkDecodeGuard {
+    fn drop(&mut self) {
+        for (_, bmk) in &mut self.0 {
+            bmk.zeroize();
+        }
+    }
+}
+
 impl EnrollmentTransfer {
     pub fn encode(&self) -> Result<Vec<u8>, EnrollmentCodecError> {
         if self.bmks.len() > MAX_EPOCHS
@@ -133,8 +596,8 @@ impl EnrollmentTransfer {
             return Err(EnrollmentCodecError::OverLimit);
         }
         let mut out = Vec::new();
-        out.extend_from_slice(PAYLOAD_MAGIC);
-        out.push(VERSION);
+        out.extend_from_slice(b"ENPLv002");
+        out.push(ENROLL_VERSION);
         out.extend_from_slice(&self.account_id);
         out.extend_from_slice(&self.keyset_id);
         put_u32(&mut out, self.bmks.len());
@@ -166,15 +629,15 @@ impl EnrollmentTransfer {
 
     pub fn decode(wire: &[u8]) -> Result<Self, EnrollmentCodecError> {
         let mut c = Cursor::new(wire);
-        if c.take(8)? != PAYLOAD_MAGIC || c.u8()? != VERSION {
+        if c.take(8)? != b"ENPLv002" || c.u8()? != ENROLL_VERSION {
             return Err(EnrollmentCodecError::Malformed);
         }
         let account_id = c.fixed16()?;
         let keyset_id = c.fixed16()?;
         let epoch_count = c.count(MAX_EPOCHS)?;
-        let mut bmks = Vec::with_capacity(epoch_count);
+        let mut bmk_guard = BmkDecodeGuard(Vec::with_capacity(epoch_count));
         for _ in 0..epoch_count {
-            bmks.push((c.u32()?, c.fixed32()?));
+            bmk_guard.0.push((c.u32()?, c.fixed32()?));
         }
         let genesis_wire = c.bytes(MAX_RECORD_BYTES)?;
         let record_count = c.count(MAX_RECORDS)?;
@@ -205,6 +668,7 @@ impl EnrollmentTransfer {
         if !c.done() {
             return Err(EnrollmentCodecError::Malformed);
         }
+        let bmks = std::mem::take(&mut bmk_guard.0);
         Ok(Self {
             account_id,
             keyset_id,
@@ -217,155 +681,6 @@ impl EnrollmentTransfer {
             retired_terminal_roots,
         })
     }
-}
-
-/// Seal an approval using the responder's fresh ephemeral X25519 secret.
-/// The responder public key is carried in the frame; its signing public key
-/// is a separate argument because it is the roster identity being bound.
-pub fn seal_approve_blob(
-    request_wire: &[u8],
-    responder_signing_public: [u8; 32],
-    responder_ephemeral_secret: [u8; 32],
-    transfer: &EnrollmentTransfer,
-) -> Result<Vec<u8>, EnrollmentCodecError> {
-    let request = EnrollmentRequest::decode(request_wire)?;
-    if transfer.account_id != request.account_id {
-        return Err(EnrollmentCodecError::AccountMismatch);
-    }
-    let plaintext = transfer.encode()?;
-    let responder_secret = StaticSecret::from(responder_ephemeral_secret);
-    let responder_ephemeral_public = PublicKey::from(&responder_secret).to_bytes();
-    let info = binding_info(
-        ENROLL_LABEL,
-        &request.account_id,
-        &EnrollmentRequest::digest(request_wire),
-        &request.initiator_signing_public,
-        &responder_signing_public,
-    );
-    let key = derive_key(
-        &responder_secret.diffie_hellman(&PublicKey::from(request.initiator_ephemeral_public)),
-        &info,
-    );
-    let mut nonce = [0u8; 24];
-    getrandom::getrandom(&mut nonce).map_err(|_| EnrollmentCodecError::Authentication)?;
-    let cipher = XChaCha20Poly1305::new((&key).into());
-    let ciphertext = cipher
-        .encrypt(
-            XNonce::from_slice(&nonce),
-            Payload {
-                msg: &plaintext,
-                aad: &info,
-            },
-        )
-        .map_err(|_| EnrollmentCodecError::Authentication)?;
-
-    let mut out =
-        Vec::with_capacity(8 + 1 + 16 + 32 + 24 + 2 + ENROLL_LABEL.len() + ciphertext.len());
-    out.extend_from_slice(APPROVE_MAGIC);
-    out.push(VERSION);
-    out.extend_from_slice(&request.account_id);
-    out.extend_from_slice(&responder_signing_public);
-    out.extend_from_slice(&responder_ephemeral_public);
-    out.extend_from_slice(&nonce);
-    out.extend_from_slice(&(ENROLL_LABEL.len() as u16).to_le_bytes());
-    out.extend_from_slice(ENROLL_LABEL);
-    out.extend_from_slice(&ciphertext);
-    Ok(out)
-}
-
-/// Read the responder identity from an approval frame.  The identity is
-/// authenticated by `open_approve_blob`; this helper only supplies its input.
-pub fn responder_signing_public(approve_wire: &[u8]) -> Result<[u8; 32], EnrollmentCodecError> {
-    let mut c = Cursor::new(approve_wire);
-    if c.take(8)? != APPROVE_MAGIC || c.u8()? != VERSION {
-        return Err(EnrollmentCodecError::Malformed);
-    }
-    let _account = c.fixed16()?;
-    c.fixed32()
-}
-
-/// Open an approval on the requesting device.  Passing a different request,
-/// account, signing key, responder key, or protocol label produces a
-/// different HKDF key and therefore fails authentication.
-pub fn open_approve_blob(
-    request_wire: &[u8],
-    initiator_ephemeral_secret: [u8; 32],
-    responder_signing_public: [u8; 32],
-    approve_wire: &[u8],
-) -> Result<EnrollmentTransfer, EnrollmentCodecError> {
-    let request = EnrollmentRequest::decode(request_wire)?;
-    let mut c = Cursor::new(approve_wire);
-    if c.take(8)? != APPROVE_MAGIC || c.u8()? != VERSION {
-        return Err(EnrollmentCodecError::Malformed);
-    }
-    if c.fixed16()? != request.account_id {
-        return Err(EnrollmentCodecError::AccountMismatch);
-    }
-    if c.fixed32()? != responder_signing_public {
-        return Err(EnrollmentCodecError::RequestMismatch);
-    }
-    let responder_ephemeral_public = c.fixed32()?;
-    let nonce = c.fixed24()?;
-    let label_len = c.u16()? as usize;
-    if label_len != ENROLL_LABEL.len() {
-        return Err(EnrollmentCodecError::RequestMismatch);
-    }
-    if c.take(label_len)? != ENROLL_LABEL {
-        return Err(EnrollmentCodecError::RequestMismatch);
-    }
-    let ciphertext = c.rest();
-    if ciphertext.len() < 16 {
-        return Err(EnrollmentCodecError::Malformed);
-    }
-    let info = binding_info(
-        ENROLL_LABEL,
-        &request.account_id,
-        &EnrollmentRequest::digest(request_wire),
-        &request.initiator_signing_public,
-        &responder_signing_public,
-    );
-    let initiator_secret = StaticSecret::from(initiator_ephemeral_secret);
-    let shared = initiator_secret.diffie_hellman(&PublicKey::from(responder_ephemeral_public));
-    let key = derive_key(&shared, &info);
-    let cipher = XChaCha20Poly1305::new((&key).into());
-    let plaintext = cipher
-        .decrypt(
-            XNonce::from_slice(&nonce),
-            Payload {
-                msg: ciphertext,
-                aad: &info,
-            },
-        )
-        .map_err(|_| EnrollmentCodecError::Authentication)?;
-    let transfer = EnrollmentTransfer::decode(&plaintext)?;
-    if transfer.account_id != request.account_id {
-        return Err(EnrollmentCodecError::AccountMismatch);
-    }
-    Ok(transfer)
-}
-
-fn binding_info(
-    label: &[u8],
-    account_id: &[u8; 16],
-    request_digest: &[u8; 32],
-    initiator_signing_public: &[u8; 32],
-    responder_signing_public: &[u8; 32],
-) -> Vec<u8> {
-    let mut info = Vec::with_capacity(label.len() + 16 + 32 + 32 + 32);
-    info.extend_from_slice(label);
-    info.extend_from_slice(account_id);
-    info.extend_from_slice(request_digest);
-    info.extend_from_slice(initiator_signing_public);
-    info.extend_from_slice(responder_signing_public);
-    info
-}
-
-fn derive_key(shared: &x25519_dalek::SharedSecret, info: &[u8]) -> [u8; 32] {
-    let hk = Hkdf::<Sha256>::new(None, shared.as_bytes());
-    let mut key = [0u8; 32];
-    hk.expand(info, &mut key)
-        .expect("32-byte HKDF output is valid");
-    key
 }
 
 fn put_u32(out: &mut Vec<u8>, value: usize) {
@@ -411,13 +726,6 @@ impl<'a> Cursor<'a> {
             .take(1)?
             .first()
             .ok_or(EnrollmentCodecError::Malformed)?)
-    }
-    fn u16(&mut self) -> Result<u16, EnrollmentCodecError> {
-        Ok(u16::from_le_bytes(
-            self.take(2)?
-                .try_into()
-                .map_err(|_| EnrollmentCodecError::Malformed)?,
-        ))
     }
     fn u32(&mut self) -> Result<u32, EnrollmentCodecError> {
         Ok(u32::from_le_bytes(
@@ -469,21 +777,17 @@ impl<'a> Cursor<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::SigningKey;
 
-    fn request() -> (Vec<u8>, [u8; 32], [u8; 32]) {
+    fn request() -> (Vec<u8>, [u8; 32]) {
         let initiator_secret = [7u8; 32];
-        let initiator_ephemeral = StaticSecret::from(initiator_secret);
-        let signing_secret = ed25519_dalek::SigningKey::from_bytes(&[8u8; 32]);
-        let request = EnrollmentRequest {
-            account_id: [1u8; 16],
-            initiator_ephemeral_public: PublicKey::from(&initiator_ephemeral).to_bytes(),
-            initiator_signing_public: signing_secret.verifying_key().to_bytes(),
-        };
-        (
-            request.encode(),
-            initiator_secret,
+        let signing_secret = SigningKey::from_bytes(&[8u8; 32]);
+        let request = EnrollmentRequest::new(
+            [1u8; 16],
             signing_secret.verifying_key().to_bytes(),
-        )
+            PublicKey::from(&StaticSecret::from(initiator_secret)).to_bytes(),
+        );
+        (request.encode(), initiator_secret)
     }
 
     fn transfer(account_id: [u8; 16]) -> EnrollmentTransfer {
@@ -509,94 +813,103 @@ mod tests {
     }
 
     #[test]
-    fn transfer_roundtrip_and_binding_tamper_is_rejected() {
-        let (request_wire, initiator_secret, initiator_signing_public) = request();
-        let responder_signing = ed25519_dalek::SigningKey::from_bytes(&[15u8; 32]);
-        let approve = seal_approve_blob(
-            &request_wire,
-            responder_signing.verifying_key().to_bytes(),
-            [16u8; 32],
-            &transfer([1u8; 16]),
-        )
-        .unwrap();
-        assert_eq!(
-            open_approve_blob(
-                &request_wire,
-                initiator_secret,
-                responder_signing.verifying_key().to_bytes(),
-                &approve
-            )
-            .unwrap(),
-            transfer([1u8; 16])
-        );
-
-        let mut account = request_wire.clone();
-        account[9] ^= 1;
-        assert!(open_approve_blob(
-            &account,
-            initiator_secret,
-            responder_signing.verifying_key().to_bytes(),
-            &approve
-        )
-        .is_err());
-        let mut digest = request_wire.clone();
-        digest[88] ^= 1;
-        assert!(open_approve_blob(
-            &digest,
-            initiator_secret,
-            responder_signing.verifying_key().to_bytes(),
-            &approve
-        )
-        .is_err());
-        let mut initiator = request_wire.clone();
-        initiator[57] ^= 1;
-        assert!(open_approve_blob(
-            &initiator,
-            initiator_secret,
-            responder_signing.verifying_key().to_bytes(),
-            &approve
-        )
-        .is_err());
-        assert!(open_approve_blob(&request_wire, initiator_secret, [17u8; 32], &approve).is_err());
-        let mut label = approve.clone();
-        let label_at = 8 + 1 + 16 + 32 + 32 + 24 + 2;
-        label[label_at] ^= 1;
-        assert!(open_approve_blob(
-            &request_wire,
-            initiator_secret,
-            responder_signing.verifying_key().to_bytes(),
-            &label
-        )
-        .is_err());
-        let _ = initiator_signing_public;
+    fn request_and_challenge_are_canonical_and_legacy_is_rejected() {
+        let (request_wire, initiator_secret) = request();
+        assert_eq!(request_wire.len(), REQUEST_ROLE.len() + 121);
+        assert!(EnrollmentRequest::decode(&request_wire).is_ok());
+        let mut legacy = request_wire.clone();
+        legacy[7] = b'1';
+        assert!(EnrollmentRequest::decode(&legacy).is_err());
+        let challenge = build_challenge(&request_wire, [15u8; 32], [16u8; 32]).unwrap();
+        assert_eq!(challenge.sas.len(), 13);
+        assert!(challenge
+            .sas
+            .chars()
+            .all(|ch| SAS_ALPHABET.contains(&(ch as u8))));
+        let opened =
+            open_challenge(&request_wire, initiator_secret, &challenge.challenge_wire).unwrap();
+        assert_eq!(opened.transcript_hash, challenge.transcript_hash);
+        assert_eq!(opened.sas, challenge.sas);
+        assert_eq!(challenge.sas_display().len(), 15);
     }
 
     #[test]
-    fn replay_to_second_request_and_substituted_bmk_fail() {
-        let (request_wire, initiator_secret, _) = request();
-        let responder = ed25519_dalek::SigningKey::from_bytes(&[15u8; 32]);
+    fn request_substitution_changes_sas_and_low_order_dh_is_rejected() {
+        let (request_wire, initiator_secret) = request();
+        let first = build_challenge(&request_wire, [15u8; 32], [16u8; 32]).unwrap();
+        let substituted_request = EnrollmentRequest::new(
+            [1u8; 16],
+            SigningKey::from_bytes(&[8u8; 32])
+                .verifying_key()
+                .to_bytes(),
+            PublicKey::from(&StaticSecret::from([9u8; 32])).to_bytes(),
+        )
+        .encode();
+        let second = build_challenge(&substituted_request, [15u8; 32], [16u8; 32]).unwrap();
+        assert_ne!(first.sas, second.sas);
+        let low_order = EnrollmentRequest::new(
+            [1u8; 16],
+            SigningKey::from_bytes(&[8u8; 32])
+                .verifying_key()
+                .to_bytes(),
+            [0u8; 32],
+        )
+        .encode();
+        let error = build_challenge(&low_order, [15u8; 32], [16u8; 32]).unwrap_err();
+        assert_eq!(error, EnrollmentCodecError::NonContributoryDh);
+        let low_challenge = EnrollmentChallenge {
+            responder_ephemeral_public: [0u8; 32],
+            ..first.challenge.clone()
+        }
+        .encode();
+        assert_eq!(
+            open_challenge(&request_wire, initiator_secret, &low_challenge).unwrap_err(),
+            EnrollmentCodecError::NonContributoryDh
+        );
+    }
+
+    #[test]
+    fn approval_is_bound_to_exact_challenge_and_transcript() {
+        let (request_wire, initiator_secret) = request();
+        let challenge = build_challenge(&request_wire, [15u8; 32], [16u8; 32]).unwrap();
         let approve = seal_approve_blob(
             &request_wire,
-            responder.verifying_key().to_bytes(),
+            &challenge.challenge_wire,
             [16u8; 32],
             &transfer([1u8; 16]),
         )
         .unwrap();
-        let mut second = request_wire.clone();
-        second[25] ^= 1;
-        assert!(open_approve_blob(
-            &second,
+        let received = open_approve_blob(
+            &request_wire,
             initiator_secret,
-            responder.verifying_key().to_bytes(),
+            &challenge.challenge_wire,
+            &approve,
+        )
+        .unwrap();
+        assert_eq!(received, transfer([1u8; 16]));
+
+        let other = build_challenge(&request_wire, [15u8; 32], [17u8; 32]).unwrap();
+        assert!(open_approve_blob(
+            &request_wire,
+            initiator_secret,
+            &other.challenge_wire,
             &approve
         )
         .is_err());
-        let mut payload = transfer([1u8; 16]).encode().unwrap();
-        let bmk_at = 8 + 1 + 16 + 16 + 4 + 4;
-        payload[bmk_at] ^= 1;
-        assert_ne!(
-            EnrollmentTransfer::decode(&payload).unwrap().bmks,
-            transfer([1u8; 16]).bmks
-        );
+        let mut tampered = approve.clone();
+        tampered[8 + 1 + 16 + 32] ^= 1;
+        assert!(open_approve_blob(
+            &request_wire,
+            initiator_secret,
+            &challenge.challenge_wire,
+            &tampered
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn golden_sas_has_exact_canonical_length() {
+        let hash = [0xA5; 32];
+        assert_eq!(sas_from_transcript(&hash), "MPJTB9D5MPJTB");
     }
 }

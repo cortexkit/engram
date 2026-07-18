@@ -31,6 +31,19 @@ use rusqlite::{params, OptionalExtension};
 
 const NS: &str = "engram";
 
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn fixed_bytes<const N: usize>(value: Vec<u8>, label: &str) -> Result<[u8; N], rusqlite::Error> {
+    value.try_into().map_err(|_| {
+        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(label)))
+    })
+}
+
 const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -255,6 +268,44 @@ const MIGRATIONS: &[Migration] = &[
         ALTER TABLE generations ADD COLUMN key_epoch INTEGER NOT NULL DEFAULT 0;
         "#,
     },
+    Migration {
+        version: 12,
+        statements: r#"
+        CREATE TABLE enrollment_challenges (
+            challenge_id BLOB PRIMARY KEY,
+            account_id BLOB NOT NULL,
+            request_digest BLOB NOT NULL,
+            request_blob BLOB NOT NULL,
+            challenge_blob BLOB NOT NULL,
+            responder_ephemeral_secret BLOB NOT NULL,
+            transcript_hash BLOB NOT NULL,
+            responder_signing_public BLOB NOT NULL,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL
+        ) STRICT;
+
+        DROP TABLE IF EXISTS consumed_enrollments;
+
+        CREATE TABLE enrollment_intents (
+            challenge_id BLOB PRIMARY KEY,
+            account_id BLOB NOT NULL,
+            request_digest BLOB NOT NULL,
+            request_blob BLOB NOT NULL,
+            challenge_blob BLOB NOT NULL,
+            responder_ephemeral_secret BLOB NOT NULL,
+            transcript_hash BLOB NOT NULL,
+            responder_signing_public BLOB NOT NULL,
+            initiator_signing_public BLOB NOT NULL,
+            initiator_ephemeral_public BLOB NOT NULL,
+            expected_head BLOB NOT NULL,
+            expected_seq INTEGER NOT NULL,
+            new_pseudonym BLOB NOT NULL,
+            record_wire BLOB NOT NULL,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL
+        ) STRICT;
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -426,6 +477,66 @@ pub struct PendingEnrollmentRow {
     pub request_blob: Vec<u8>,
     pub ephemeral_secret: [u8; 32],
     pub device_seed: [u8; 32],
+}
+
+/// Durable approver-side challenge state.  The responder secret remains in
+/// the store until a confirmed intent takes ownership of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrollmentChallengeRow {
+    pub challenge_id: [u8; 32],
+    pub account_id: [u8; 16],
+    pub request_digest: [u8; 32],
+    pub request_blob: Vec<u8>,
+    pub challenge_blob: Vec<u8>,
+    pub responder_ephemeral_secret: [u8; 32],
+    pub transcript_hash: [u8; 32],
+    pub responder_signing_public: [u8; 32],
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+/// Confirmed enrollment intent.  This is the only state from which approval
+/// retry is allowed; roster membership alone is never a resume signal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrollmentIntentRow {
+    pub challenge_id: [u8; 32],
+    pub account_id: [u8; 16],
+    pub request_digest: [u8; 32],
+    pub request_blob: Vec<u8>,
+    pub challenge_blob: Vec<u8>,
+    pub responder_ephemeral_secret: [u8; 32],
+    pub transcript_hash: [u8; 32],
+    pub responder_signing_public: [u8; 32],
+    pub initiator_signing_public: [u8; 32],
+    pub initiator_ephemeral_public: [u8; 32],
+    pub expected_head: [u8; 32],
+    pub expected_seq: u64,
+    pub new_pseudonym: [u8; 16],
+    pub record_wire: Vec<u8>,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+impl Drop for PendingEnrollmentRow {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.ephemeral_secret.zeroize();
+        self.device_seed.zeroize();
+    }
+}
+
+impl Drop for EnrollmentChallengeRow {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.responder_ephemeral_secret.zeroize();
+    }
+}
+
+impl Drop for EnrollmentIntentRow {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.responder_ephemeral_secret.zeroize();
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -929,44 +1040,55 @@ impl EngramStore {
         &self,
         run_id: [u8; 16],
     ) -> Result<Option<RestoreUnitRow>, EngramStoreError> {
-        self.inner.with_conn(|conn| {
-            let row = conn
-                .query_row(
-                    "SELECT kind, unit_id, generation, command_id, state,
+        self.inner
+            .with_conn(|conn| {
+                let row = conn
+                    .query_row(
+                        "SELECT kind, unit_id, generation, command_id, state,
                             owner_outcomes_json, created_at
                      FROM restore_unit_runs WHERE run_id = ?1",
-                    params![run_id],
-                    |row| {
-                        let command: [u8; 16] = row
-                            .get::<_, Vec<u8>>(3)?
-                            .try_into()
-                            .map_err(|_| rusqlite::Error::InvalidQuery)?;
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, i64>(2)? as u64,
-                            command,
-                            row.get::<_, String>(4)?,
-                            row.get::<_, Vec<u8>>(5)?,
-                            row.get::<_, i64>(6)?,
-                        ))
+                        params![run_id],
+                        |row| {
+                            let command: [u8; 16] = row
+                                .get::<_, Vec<u8>>(3)?
+                                .try_into()
+                                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, i64>(2)? as u64,
+                                command,
+                                row.get::<_, String>(4)?,
+                                row.get::<_, Vec<u8>>(5)?,
+                                row.get::<_, i64>(6)?,
+                            ))
+                        },
+                    )
+                    .optional()?;
+                Ok(row.map(
+                    |(
+                        kind,
+                        unit_id,
+                        generation,
+                        command_id,
+                        state,
+                        owner_outcomes_json,
+                        created_at,
+                    )| {
+                        RestoreUnitRow {
+                            run_id,
+                            kind,
+                            unit_id,
+                            generation,
+                            command_id,
+                            state,
+                            owner_outcomes_json,
+                            created_at,
+                        }
                     },
-                )
-                .optional()?;
-            Ok(row.map(|(kind, unit_id, generation, command_id, state, owner_outcomes_json, created_at)| {
-                RestoreUnitRow {
-                    run_id,
-                    kind,
-                    unit_id,
-                    generation,
-                    command_id,
-                    state,
-                    owner_outcomes_json,
-                    created_at,
-                }
-            }))
-        })
-        .map_err(Into::into)
+                ))
+            })
+            .map_err(Into::into)
     }
 
     /// Find the newest nonterminal run for a unit. A caller retrying after a
@@ -979,23 +1101,21 @@ impl EngramStore {
         unit_id: &str,
         generation: u64,
     ) -> Result<Option<RestoreUnitRow>, EngramStoreError> {
-        let run_id = self
-            .inner
-            .with_conn(|conn| {
-                let value = conn
-                    .query_row(
-                        "SELECT run_id FROM restore_unit_runs
+        let run_id = self.inner.with_conn(|conn| {
+            let value = conn
+                .query_row(
+                    "SELECT run_id FROM restore_unit_runs
                          WHERE kind = ?1 AND unit_id = ?2 AND generation = ?3
                            AND state <> 'completed'
                          ORDER BY created_at DESC LIMIT 1",
-                        params![kind, unit_id, generation as i64],
-                        |row| row.get::<_, Vec<u8>>(0),
-                    )
-                    .optional()?;
-                value
-                    .map(|bytes| bytes.try_into().map_err(|_| rusqlite::Error::InvalidQuery))
-                    .transpose()
-            })?;
+                    params![kind, unit_id, generation as i64],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )
+                .optional()?;
+            value
+                .map(|bytes| bytes.try_into().map_err(|_| rusqlite::Error::InvalidQuery))
+                .transpose()
+        })?;
         run_id
             .map(|run_id| self.restore_unit_run(run_id))
             .transpose()
@@ -1582,41 +1702,299 @@ impl EngramStore {
         Ok(())
     }
 
-    pub fn enrollment_digest_consumed(
+    pub fn put_enrollment_challenge(
+        &self,
+        row: &EnrollmentChallengeRow,
+    ) -> Result<(), EngramStoreError> {
+        let now = unix_now();
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "DELETE FROM enrollment_challenges WHERE expires_at <= ?1",
+                params![now],
+            )?;
+            conn.execute(
+                "DELETE FROM enrollment_intents WHERE expires_at <= ?1",
+                params![now],
+            )?;
+            let active: i64 =
+                conn.query_row("SELECT COUNT(*) FROM enrollment_challenges", [], |r| {
+                    r.get(0)
+                })?;
+            if active >= 4 {
+                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                    std::io::Error::other("too many enrollment ceremonies are active"),
+                )));
+            }
+            conn.execute(
+                "INSERT INTO enrollment_challenges(
+                    challenge_id,account_id,request_digest,request_blob,challenge_blob,
+                    responder_ephemeral_secret,transcript_hash,responder_signing_public,
+                    created_at,expires_at
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![
+                    row.challenge_id,
+                    row.account_id,
+                    row.request_digest,
+                    row.request_blob,
+                    row.challenge_blob,
+                    row.responder_ephemeral_secret,
+                    row.transcript_hash,
+                    row.responder_signing_public,
+                    row.created_at,
+                    row.expires_at,
+                ],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn enrollment_challenge_for_request(
         &self,
         request_digest: [u8; 32],
-    ) -> Result<bool, EngramStoreError> {
+    ) -> Result<Option<EnrollmentChallengeRow>, EngramStoreError> {
+        let now = unix_now();
+        let challenge_id = self
+            .inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT challenge_id FROM enrollment_challenges
+                     WHERE request_digest=?1 AND expires_at > ?2
+                     ORDER BY created_at DESC LIMIT 1",
+                    params![request_digest, now],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )
+                .optional()
+            })?
+            .map(|value| fixed_bytes(value, "challenge id"))
+            .transpose()?;
+        challenge_id
+            .map(|id| self.enrollment_challenge(id))
+            .transpose()
+            .map(|value| value.flatten())
+    }
+
+    pub fn enrollment_challenge(
+        &self,
+        challenge_id: [u8; 32],
+    ) -> Result<Option<EnrollmentChallengeRow>, EngramStoreError> {
+        let now = unix_now();
         self.inner
             .with_conn(|conn| {
-                Ok(conn
+                let row = conn
                     .query_row(
-                        "SELECT 1 FROM consumed_enrollments WHERE request_digest = ?1",
-                        params![request_digest],
-                        |_| Ok(true),
+                        "SELECT challenge_id,account_id,request_digest,request_blob,challenge_blob,
+                                responder_ephemeral_secret,transcript_hash,responder_signing_public,
+                                created_at,expires_at
+                         FROM enrollment_challenges
+                         WHERE challenge_id=?1 AND expires_at > ?2",
+                        params![challenge_id, now],
+                        |r| {
+                            Ok((
+                                r.get::<_, Vec<u8>>(0)?,
+                                r.get::<_, Vec<u8>>(1)?,
+                                r.get::<_, Vec<u8>>(2)?,
+                                r.get::<_, Vec<u8>>(3)?,
+                                r.get::<_, Vec<u8>>(4)?,
+                                r.get::<_, Vec<u8>>(5)?,
+                                r.get::<_, Vec<u8>>(6)?,
+                                r.get::<_, Vec<u8>>(7)?,
+                                r.get::<_, i64>(8)?,
+                                r.get::<_, i64>(9)?,
+                            ))
+                        },
                     )
-                    .optional()?
-                    .unwrap_or(false))
+                    .optional()?;
+                row.map(
+                    |(
+                        challenge_id,
+                        account_id,
+                        request_digest,
+                        request_blob,
+                        challenge_blob,
+                        responder_ephemeral_secret,
+                        transcript_hash,
+                        responder_signing_public,
+                        created_at,
+                        expires_at,
+                    )| {
+                        Ok(EnrollmentChallengeRow {
+                            challenge_id: fixed_bytes(challenge_id, "challenge id")?,
+                            account_id: fixed_bytes(account_id, "challenge account")?,
+                            request_digest: fixed_bytes(
+                                request_digest,
+                                "challenge request digest",
+                            )?,
+                            request_blob,
+                            challenge_blob,
+                            responder_ephemeral_secret: fixed_bytes(
+                                responder_ephemeral_secret,
+                                "challenge ephemeral secret",
+                            )?,
+                            transcript_hash: fixed_bytes(transcript_hash, "challenge transcript")?,
+                            responder_signing_public: fixed_bytes(
+                                responder_signing_public,
+                                "challenge responder key",
+                            )?,
+                            created_at,
+                            expires_at,
+                        })
+                    },
+                )
+                .transpose()
             })
             .map_err(Into::into)
     }
 
-    pub fn consume_enrollment_digest(
-        &self,
-        request_digest: [u8; 32],
-    ) -> Result<(), EngramStoreError> {
+    /// Persist intent and consume the challenge in one fenced transaction.
+    /// If a retry races the original request, only an identical intent is
+    /// accepted; a different record or transcript cannot take its place.
+    pub fn put_enrollment_intent(&self, row: &EnrollmentIntentRow) -> Result<(), EngramStoreError> {
         self.inner.with_conn_fenced(|conn| {
-            let inserted = conn.execute(
-                "INSERT INTO consumed_enrollments(request_digest,consumed_at) VALUES(?1,unixepoch()) ON CONFLICT(request_digest) DO NOTHING",
-                params![request_digest],
-            )?;
-            if inserted == 0 {
-                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
-                    std::io::Error::other("enrollment request was already approved"),
-                )));
+            let existing: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT record_wire FROM enrollment_intents WHERE challenge_id=?1",
+                    params![row.challenge_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(record_wire) = existing {
+                if record_wire != row.record_wire {
+                    return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                        std::io::Error::other(
+                            "enrollment intent does not match the existing ceremony",
+                        ),
+                    )));
+                }
+                return Ok(());
             }
+            conn.execute(
+                "INSERT INTO enrollment_intents(
+                    challenge_id,account_id,request_digest,request_blob,challenge_blob,
+                    responder_ephemeral_secret,transcript_hash,responder_signing_public,
+                    initiator_signing_public,initiator_ephemeral_public,expected_head,
+                    expected_seq,new_pseudonym,record_wire,created_at,expires_at
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                params![
+                    row.challenge_id,
+                    row.account_id,
+                    row.request_digest,
+                    row.request_blob,
+                    row.challenge_blob,
+                    row.responder_ephemeral_secret,
+                    row.transcript_hash,
+                    row.responder_signing_public,
+                    row.initiator_signing_public,
+                    row.initiator_ephemeral_public,
+                    row.expected_head,
+                    row.expected_seq as i64,
+                    row.new_pseudonym,
+                    row.record_wire,
+                    row.created_at,
+                    row.expires_at,
+                ],
+            )?;
+            conn.execute(
+                "DELETE FROM enrollment_challenges WHERE challenge_id=?1",
+                params![row.challenge_id],
+            )?;
             Ok(())
         })?;
         Ok(())
+    }
+
+    pub fn enrollment_intent(
+        &self,
+        challenge_id: [u8; 32],
+    ) -> Result<Option<EnrollmentIntentRow>, EngramStoreError> {
+        let now = unix_now();
+        self.inner
+            .with_conn(|conn| {
+                let row = conn
+                    .query_row(
+                        "SELECT challenge_id,account_id,request_digest,request_blob,challenge_blob,
+                                responder_ephemeral_secret,transcript_hash,responder_signing_public,
+                                initiator_signing_public,initiator_ephemeral_public,expected_head,
+                                expected_seq,new_pseudonym,record_wire,created_at,expires_at
+                         FROM enrollment_intents
+                         WHERE challenge_id=?1 AND expires_at > ?2",
+                        params![challenge_id, now],
+                        |r| {
+                            Ok((
+                                r.get::<_, Vec<u8>>(0)?,
+                                r.get::<_, Vec<u8>>(1)?,
+                                r.get::<_, Vec<u8>>(2)?,
+                                r.get::<_, Vec<u8>>(3)?,
+                                r.get::<_, Vec<u8>>(4)?,
+                                r.get::<_, Vec<u8>>(5)?,
+                                r.get::<_, Vec<u8>>(6)?,
+                                r.get::<_, Vec<u8>>(7)?,
+                                r.get::<_, Vec<u8>>(8)?,
+                                r.get::<_, Vec<u8>>(9)?,
+                                r.get::<_, Vec<u8>>(10)?,
+                                r.get::<_, i64>(11)?,
+                                r.get::<_, Vec<u8>>(12)?,
+                                r.get::<_, Vec<u8>>(13)?,
+                                r.get::<_, i64>(14)?,
+                                r.get::<_, i64>(15)?,
+                            ))
+                        },
+                    )
+                    .optional()?;
+                row.map(
+                    |(
+                        challenge_id,
+                        account_id,
+                        request_digest,
+                        request_blob,
+                        challenge_blob,
+                        responder_ephemeral_secret,
+                        transcript_hash,
+                        responder_signing_public,
+                        initiator_signing_public,
+                        initiator_ephemeral_public,
+                        expected_head,
+                        expected_seq,
+                        new_pseudonym,
+                        record_wire,
+                        created_at,
+                        expires_at,
+                    )| {
+                        Ok(EnrollmentIntentRow {
+                            challenge_id: fixed_bytes(challenge_id, "intent challenge id")?,
+                            account_id: fixed_bytes(account_id, "intent account")?,
+                            request_digest: fixed_bytes(request_digest, "intent request digest")?,
+                            request_blob,
+                            challenge_blob,
+                            responder_ephemeral_secret: fixed_bytes(
+                                responder_ephemeral_secret,
+                                "intent ephemeral secret",
+                            )?,
+                            transcript_hash: fixed_bytes(transcript_hash, "intent transcript")?,
+                            responder_signing_public: fixed_bytes(
+                                responder_signing_public,
+                                "intent responder key",
+                            )?,
+                            initiator_signing_public: fixed_bytes(
+                                initiator_signing_public,
+                                "intent initiator key",
+                            )?,
+                            initiator_ephemeral_public: fixed_bytes(
+                                initiator_ephemeral_public,
+                                "intent initiator ephemeral",
+                            )?,
+                            expected_head: fixed_bytes(expected_head, "intent expected head")?,
+                            expected_seq: expected_seq as u64,
+                            new_pseudonym: fixed_bytes(new_pseudonym, "intent pseudonym")?,
+                            record_wire,
+                            created_at,
+                            expires_at,
+                        })
+                    },
+                )
+                .transpose()
+            })
+            .map_err(Into::into)
     }
 
     pub fn mark_cloud_purged(&self) -> Result<(), EngramStoreError> {
@@ -2030,6 +2408,50 @@ mod tests {
 
     /// The fleet single-writer guarantee holds for engram's store: a
     /// second open of the same descriptor is refused by the lease.
+    #[test]
+    fn enrollment_challenge_consumes_into_one_idempotent_intent() {
+        let (_dir, s) = store();
+        let challenge = EnrollmentChallengeRow {
+            challenge_id: [1; 32],
+            account_id: [2; 16],
+            request_digest: [3; 32],
+            request_blob: vec![4],
+            challenge_blob: vec![5],
+            responder_ephemeral_secret: [6; 32],
+            transcript_hash: [7; 32],
+            responder_signing_public: [8; 32],
+            created_at: unix_now(),
+            expires_at: unix_now() + 900,
+        };
+        s.put_enrollment_challenge(&challenge).unwrap();
+        assert_eq!(s.enrollment_challenge([1; 32]).unwrap(), Some(challenge.clone()));
+        let intent = EnrollmentIntentRow {
+            challenge_id: challenge.challenge_id,
+            account_id: challenge.account_id,
+            request_digest: challenge.request_digest,
+            request_blob: challenge.request_blob.clone(),
+            challenge_blob: challenge.challenge_blob.clone(),
+            responder_ephemeral_secret: challenge.responder_ephemeral_secret,
+            transcript_hash: challenge.transcript_hash,
+            responder_signing_public: challenge.responder_signing_public,
+            initiator_signing_public: [9; 32],
+            initiator_ephemeral_public: [10; 32],
+            expected_head: [11; 32],
+            expected_seq: 4,
+            new_pseudonym: [12; 16],
+            record_wire: vec![13],
+            created_at: unix_now(),
+            expires_at: unix_now() + 900,
+        };
+        s.put_enrollment_intent(&intent).unwrap();
+        assert!(s.enrollment_challenge([1; 32]).unwrap().is_none());
+        assert_eq!(s.enrollment_intent([1; 32]).unwrap(), Some(intent.clone()));
+        s.put_enrollment_intent(&intent).unwrap();
+        let mut conflicting = intent;
+        conflicting.record_wire = vec![14];
+        assert!(s.put_enrollment_intent(&conflicting).is_err());
+    }
+
     #[test]
     fn second_writer_is_rejected() {
         let (dir, s) = store();

@@ -445,6 +445,7 @@ dependencies = [
  "cortexkit-store-types",
  "rusqlite",
  "thiserror",
+ "zeroize",
 ]
 
 [[package]]
