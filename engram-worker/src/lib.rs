@@ -35,9 +35,9 @@ use worker::*;
 mod account_do;
 mod auth;
 mod objects;
-mod sql_state;
 mod session_do;
 mod session_sql_state;
+mod sql_state;
 mod wrapper_routes;
 
 pub use account_do::EngramAccountDo;
@@ -83,7 +83,8 @@ pub(crate) fn content_length_exceeds(declared: Option<u64>, limit: u64) -> bool 
 
 #[cfg(test)]
 mod guard_tests {
-    use super::{content_length_exceeds, MAX_PUT_BYTES};
+    use super::{classify_edge_route, content_length_exceeds, EdgeRoute, MAX_PUT_BYTES};
+    use worker::Method;
 
     #[test]
     fn oversized_declared_length_is_rejected_before_buffering() {
@@ -103,6 +104,95 @@ mod guard_tests {
         // Wrapper's tighter limit.
         assert!(content_length_exceeds(Some(1024 * 1024 + 1), 1024 * 1024));
     }
+
+    #[test]
+    fn retirement_delivery_route_is_not_public() {
+        let segments = ["account", "0123456789abcdef", "session-retirement"];
+        assert_eq!(
+            classify_edge_route(&Method::Post, &segments),
+            EdgeRoute::NotFound
+        );
+        assert_eq!(
+            classify_edge_route(&Method::Get, &segments),
+            EdgeRoute::NotFound
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EdgeRoute<'a> {
+    Health,
+    PutObject(&'a str),
+    GetObject(&'a str),
+    PutWrapper(&'a str),
+    GetWrapper(&'a str),
+    AccountDo {
+        account_id: &'a str,
+        route: &'a str,
+    },
+    SessionDo {
+        account_id: &'a str,
+        session_ref: &'a str,
+        route: &'a str,
+    },
+    GcPlan {
+        account_id: &'a str,
+        digest: &'a str,
+    },
+    NotFound,
+}
+
+fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRoute<'a> {
+    match (method, segments) {
+        (Method::Get, ["health"]) => EdgeRoute::Health,
+        (Method::Put, ["o", object_id]) => EdgeRoute::PutObject(object_id),
+        (Method::Get, ["o", object_id]) => EdgeRoute::GetObject(object_id),
+        (Method::Put, ["wrapper", locator]) => EdgeRoute::PutWrapper(locator),
+        (Method::Get, ["wrapper", locator]) => EdgeRoute::GetWrapper(locator),
+        (
+            Method::Post,
+            ["account", account_id, route @ ("op"
+            | "authorize-session-op"
+            | "session-register"
+            | "session-retire"
+            | "put-abort"
+            | "gc-delete")],
+        ) => EdgeRoute::AccountDo { account_id, route },
+        (
+            Method::Get,
+            ["account", account_id, route @ ("state" | "inventory" | "gc-snapshot" | "gc-preview" | "chain")],
+        ) => EdgeRoute::AccountDo { account_id, route },
+        (Method::Get, ["account", account_id, "gc-plan-status", _digest]) => EdgeRoute::AccountDo {
+            account_id,
+            route: "gc-plan-status",
+        },
+        (Method::Put, ["account", account_id, "gc-plan-preimage", _digest]) => {
+            EdgeRoute::AccountDo {
+                account_id,
+                route: "gc-plan-preimage",
+            }
+        }
+        (Method::Delete, ["account", account_id, "purge"]) => EdgeRoute::AccountDo {
+            account_id,
+            route: "purge",
+        },
+        (Method::Get, ["account", account_id, "gc-plan", digest]) => {
+            EdgeRoute::GcPlan { account_id, digest }
+        }
+        (Method::Post, ["session", account_id, session_ref, "op"]) => EdgeRoute::SessionDo {
+            account_id,
+            session_ref,
+            route: "op",
+        },
+        (Method::Get, ["session", account_id, session_ref, route @ ("status" | "token")]) => {
+            EdgeRoute::SessionDo {
+                account_id,
+                session_ref,
+                route,
+            }
+        }
+        _ => EdgeRoute::NotFound,
+    }
 }
 
 #[event(fetch)]
@@ -111,78 +201,24 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let path = url.path().to_string();
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
 
-    match (req.method(), segments.as_slice()) {
-        (Method::Get, ["health"]) => Response::ok("engram-worker ok"),
-
-        (Method::Put, ["o", object_id]) => objects::put_object(req, &env, object_id).await,
-        (Method::Get, ["o", object_id]) => objects::get_object(req, &env, object_id).await,
-
-        (Method::Put, ["wrapper", locator]) => {
-            wrapper_routes::put_wrapper(req, &env, locator).await
+    match classify_edge_route(&req.method(), &segments) {
+        EdgeRoute::Health => Response::ok("engram-worker ok"),
+        EdgeRoute::PutObject(object_id) => objects::put_object(req, &env, object_id).await,
+        EdgeRoute::GetObject(object_id) => objects::get_object(req, &env, object_id).await,
+        EdgeRoute::PutWrapper(locator) => wrapper_routes::put_wrapper(req, &env, locator).await,
+        EdgeRoute::GetWrapper(locator) => wrapper_routes::get_wrapper(req, &env, locator).await,
+        EdgeRoute::AccountDo { account_id, route } => {
+            forward_to_account_do(req, &env, account_id, route).await
         }
-        (Method::Get, ["wrapper", locator]) => {
-            wrapper_routes::get_wrapper(req, &env, locator).await
+        EdgeRoute::SessionDo {
+            account_id,
+            session_ref,
+            route,
+        } => forward_to_session_do(req, &env, account_id, session_ref, route).await,
+        EdgeRoute::GcPlan { account_id, digest } => {
+            objects::get_gc_plan(req, &env, account_id, digest).await
         }
-
-        (Method::Post, ["account", account_id, "op"]) => {
-            forward_to_account_do(req, &env, account_id, "op").await
-        }
-        (Method::Post, ["account", account_id, "authorize-session-op"]) => {
-            forward_to_account_do(req, &env, account_id, "authorize-session-op").await
-        }
-        (Method::Post, ["account", account_id, "session-register"]) => {
-            forward_to_account_do(req, &env, account_id, "session-register").await
-        }
-        (Method::Post, ["account", account_id, "session-retire"]) => {
-            forward_to_account_do(req, &env, account_id, "session-retire").await
-        }
-        (Method::Post, ["account", account_id, "session-retirement"]) => {
-            forward_to_account_do(req, &env, account_id, "session-retirement").await
-        }
-        (Method::Post, ["account", account_id, "put-abort"]) => {
-            forward_to_account_do(req, &env, account_id, "put-abort").await
-        }
-        (Method::Post, ["session", account_id, session_ref, "op"]) => {
-            forward_to_session_do(req, &env, account_id, session_ref, "op").await
-        }
-        (Method::Get, ["session", account_id, session_ref, "status"]) => {
-            forward_to_session_do(req, &env, account_id, session_ref, "status").await
-        }
-        (Method::Get, ["session", account_id, session_ref, "token"]) => {
-            forward_to_session_do(req, &env, account_id, session_ref, "token").await
-        }
-        (Method::Get, ["account", account_id, "state"]) => {
-            forward_to_account_do(req, &env, account_id, "state").await
-        }
-        (Method::Get, ["account", account_id, "inventory"]) => {
-            forward_to_account_do(req, &env, account_id, "inventory").await
-        }
-        (Method::Get, ["account", account_id, "gc-snapshot"]) => {
-            forward_to_account_do(req, &env, account_id, "gc-snapshot").await
-        }
-        (Method::Get, ["account", account_id, "gc-preview"]) => {
-            forward_to_account_do(req, &env, account_id, "gc-preview").await
-        }
-        (Method::Get, ["account", account_id, "gc-plan-status", _digest]) => {
-            forward_to_account_do(req, &env, account_id, "gc-plan-status").await
-        }
-        (Method::Put, ["account", account_id, "gc-plan-preimage", _digest]) => {
-            forward_to_account_do(req, &env, account_id, "gc-plan-preimage").await
-        }
-        (Method::Get, ["account", account_id, "chain"]) => {
-            forward_to_account_do(req, &env, account_id, "chain").await
-        }
-        (Method::Get, ["account", account_id, "gc-plan", plan_digest]) => {
-            objects::get_gc_plan(req, &env, account_id, plan_digest).await
-        }
-        (Method::Post, ["account", account_id, "gc-delete"]) => {
-            forward_to_account_do(req, &env, account_id, "gc-delete").await
-        }
-        (Method::Delete, ["account", account_id, "purge"]) => {
-            forward_to_account_do(req, &env, account_id, "purge").await
-        }
-
-        _ => Response::error("not found", 404),
+        EdgeRoute::NotFound => Response::error("not found", 404),
     }
 }
 
