@@ -534,6 +534,8 @@ fn execute_with_caller(
     }
     fs::create_dir_all(&temp_root)
         .map_err(|error| ("materialization_failed".into(), error.to_string()))?;
+    set_private_dir(&temp_root)
+        .map_err(|error| ("materialization_failed".into(), error.to_string()))?;
     let cleanup = TempTreeGuard(temp_root.clone());
     store
         .update_restore_unit_run(run_id, "materializing", b"[]")
@@ -581,6 +583,8 @@ fn execute_with_caller(
         }
         prepared.push((participant, root, source));
     }
+    verify_private_tree(&temp_root)
+        .map_err(|error| ("materialization_failed".into(), error))?;
 
     store
         .update_restore_unit_run(
@@ -637,6 +641,63 @@ fn execute_with_caller(
 
 struct TempTreeGuard(PathBuf);
 
+#[cfg(unix)]
+fn set_private_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(not(unix))]
+fn set_private_dir(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn verify_private_tree(root: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|error| format!("inspect private restore tree: {error}"))?;
+        let mode = metadata.permissions().mode() & 0o7777;
+        if metadata.file_type().is_symlink() {
+            return Err(format!("private restore tree contains symlink {}", path.display()));
+        }
+        if metadata.is_dir() {
+            if mode != 0o700 {
+                return Err(format!(
+                    "private restore directory {} has mode {mode:o}, expected 700",
+                    path.display()
+                ));
+            }
+            for entry in fs::read_dir(&path)
+                .map_err(|error| format!("inspect private restore tree: {error}"))?
+            {
+                stack.push(
+                    entry
+                        .map_err(|error| format!("inspect private restore tree: {error}"))?
+                        .path(),
+                );
+            }
+        } else if metadata.is_file() {
+            if mode != 0o600 {
+                return Err(format!(
+                    "private restore file {} has mode {mode:o}, expected 600",
+                    path.display()
+                ));
+            }
+        } else {
+            return Err(format!("private restore tree contains special file {}", path.display()));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn verify_private_tree(_root: &Path) -> Result<(), String> {
+    Ok(())
+}
+
 impl Drop for TempTreeGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -686,6 +747,7 @@ mod tests {
         responses: BTreeMap<String, VecDeque<SimResponse>>,
         calls: Vec<(String, Value)>,
         require_live_source: bool,
+        assert_private_modes: bool,
     }
 
     impl SimOwners {
@@ -701,6 +763,7 @@ mod tests {
                 responses: queued,
                 calls: Vec::new(),
                 require_live_source: true,
+                assert_private_modes: false,
             }
         }
 
@@ -735,6 +798,31 @@ mod tests {
                     fs::read(source).expect("source is readable at owner call");
                 } else {
                     fs::read_dir(source).expect("source tree is readable at owner call");
+                }
+                if self.assert_private_modes {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = |path: &Path| {
+                            fs::symlink_metadata(path)
+                                .expect("private restore path exists")
+                                .permissions()
+                                .mode()
+                                & 0o7777
+                        };
+                        let participant_root = source
+                            .parent()
+                            .and_then(Path::parent)
+                            .expect("source has participant root");
+                        let temp_root = participant_root
+                            .parent()
+                            .expect("participant has temp root");
+                        assert_eq!(mode(temp_root), 0o700);
+                        assert_eq!(mode(participant_root), 0o700);
+                        if source.is_file() {
+                            assert_eq!(mode(source), 0o600);
+                        }
+                    }
                 }
             }
             self.calls.push((module.to_string(), params));
@@ -1007,7 +1095,7 @@ mod tests {
     }
 
     #[test]
-    fn orchestration_e2e_owner_sees_readable_temp_at_call_and_cleanup_after_refusal() {
+    fn orchestration_e2e_owner_sees_private_temp_at_call_and_cleanup_after_refusal() {
         let mut owners = SimOwners::with([
             (
                 "subconscious-broca".into(),
@@ -1015,6 +1103,7 @@ mod tests {
             ),
             ("magic-context".into(), SimResponse::Value(imported_mc())),
         ]);
+        owners.assert_private_modes = true;
         let (_result, staging, store_dir) = run(&params(), &mut owners);
         assert_eq!(owners.calls.len(), 2);
         assert!(!staging.join("restore-unit").exists());

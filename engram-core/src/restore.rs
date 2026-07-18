@@ -85,6 +85,28 @@ pub fn validate_restore_path(path: &str) -> bool {
     path_ok(path)
 }
 
+#[cfg(unix)]
+fn set_private_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(not(unix))]
+fn set_private_dir(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_private_file(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn set_private_file(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// Materialize selected manifest items into an engram-owned directory without
 /// installing them into a live module tree. This is the shared preparation
 /// primitive for cross-module restores: every byte is fetched through the
@@ -103,6 +125,7 @@ pub fn materialize_selected(
         }
     }
     fs::create_dir_all(destination)?;
+    set_private_dir(destination)?;
 
     let wanted = selected_paths.map(|paths| {
         paths
@@ -133,6 +156,7 @@ pub fn materialize_selected(
             let dest = destination.join(&item.path);
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent)?;
+                set_private_dir(parent)?;
             }
             if dest.exists() {
                 return Err(RestoreError::ValidationFailed(format!(
@@ -148,12 +172,14 @@ pub fn materialize_selected(
                 // symlink in a source tree could change meaning between the
                 // materializer and the owner, so preserve only its target.
                 fs::write(&dest, item.symlink_target.as_bytes())?;
+                set_private_file(&dest)?;
                 copied.push(item.path.clone());
                 continue;
             }
 
             use std::io::Write as _;
             let mut file = fs::File::create(&dest)?;
+            set_private_file(&dest)?;
             let mut hasher = blake3::Hasher::new();
             let mut raw_len = 0u64;
             for data in &item.data {
