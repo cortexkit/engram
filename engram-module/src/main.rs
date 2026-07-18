@@ -515,8 +515,20 @@ impl EngramState {
             "pendingReseedAck": settlement_blockers.clone(),
             "undrainedOutbox": [],
             "forcedRetireEligibility": [],
+            "reseedIndexIncomplete": false,
+            "reseedIndexGuidance": serde_json::Value::Null,
+            "lastRootsAttest": serde_json::Value::Null,
         });
         if let Some(state) = account_state.as_ref() {
+            if state["sessionIndexIncomplete"].as_bool() == Some(true) {
+                session_blockers["reseedIndexIncomplete"] = json!(true);
+                session_blockers["reseedIndexGuidance"] = json!(
+                    "GC is frozen until this device attests engram.roots and every attested live session re-registers"
+                );
+            }
+            if let Some(attest) = state.get("lastSessionRootsAttest") {
+                session_blockers["lastRootsAttest"] = attest.clone();
+            }
             if let Some(blockers) = state.get("outboxBlockers") {
                 session_blockers["undrainedOutbox"] = blockers.clone();
             }
@@ -1415,9 +1427,6 @@ impl EngramState {
             Ok(rows) => rows,
             Err(_) => return,
         };
-        let Some(ks) = self.enrollment() else {
-            return;
-        };
         let Some(path) = config::default_path() else {
             return;
         };
@@ -1433,6 +1442,10 @@ impl EngramState {
         let target = cloud::CloudTarget {
             base_url: worker_url,
             jwt,
+        };
+        let _ = self.attest_reseed_session_index(&target);
+        let Some(ks) = self.enrollment() else {
+            return;
         };
         let Ok(account_generation) = target.current_generation(&ks.account_id) else {
             return;
@@ -1458,50 +1471,76 @@ impl EngramState {
         }
     }
 
+    fn attest_reseed_session_index(
+        &self,
+        target: &cloud::CloudTarget,
+    ) -> Result<bool, (String, String)> {
+        let store = self.store.as_ref().ok_or((
+            "no_storage".into(),
+            "session root attestation requires the module store".into(),
+        ))?;
+        let kf = self.keystore.as_ref().ok_or((
+            "no_storage".into(),
+            "session root attestation requires the keystore".into(),
+        ))?;
+        let ks = self
+            .enrollment()
+            .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+        let state = target
+            .account_state(ks.account_id)
+            .map_err(|error| ("reseed_attest_failed".into(), format!("{error:?}")))?;
+        if state["sessionIndexIncomplete"].as_bool() != Some(true) {
+            return Ok(false);
+        }
+
+        sync_chain(target, &ks, kf)?;
+        let ks = self.enrollment().ok_or((
+            "keystore_failed".into(),
+            "keystore disappeared after chain sync".into(),
+        ))?;
+        let roots = local_root_set(store)?;
+        let encoded = roots
+            .canonical_bytes()
+            .map_err(|_| ("roots_invalid".into(), "root set exceeds its bound".into()))?;
+        target
+            .session_roots_attest(
+                ks.account_id,
+                ks.device_seed,
+                ks.control_head,
+                encoded,
+            )
+            .map_err(|error| ("reseed_attest_failed".into(), format!("{error:?}")))?;
+
+        let generation = target
+            .current_generation(&ks.account_id)
+            .map_err(|error| ("reseed_attest_failed".into(), format!("{error:?}")))?;
+        let context = engram_core::client_ops::OpContext {
+            account_id: ks.account_id,
+            control_head: ks.control_head,
+            account_generation: generation,
+            expiry_do_ms: session_wall_now_ms().saturating_add(120_000),
+        };
+        let key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+        for root in roots.live {
+            let wire = engram_core::client_ops::session_register(
+                &key,
+                &context,
+                root.session_ref,
+                session_nonce(),
+            );
+            target
+                .session_register(ks.account_id, wire)
+                .map_err(|error| ("reseed_attest_failed".into(), format!("{error:?}")))?;
+        }
+        Ok(true)
+    }
+
     fn roots(&self, params: &serde_json::Value) -> Result<serde_json::Value, (String, String)> {
         let store = self.store.as_ref().ok_or((
             "no_storage".into(),
             "root service requires the module store".into(),
         ))?;
-        let retired_rows = store.retired_roots().map_err(store_error)?;
-        let retired_refs: std::collections::BTreeSet<_> =
-            retired_rows.iter().map(|root| root.session_ref).collect();
-        let mut live = Vec::new();
-        for row in store.lease_states().map_err(store_error)? {
-            if retired_refs.contains(&row.session_ref) {
-                continue;
-            }
-            if let Some(root) = store.session_root(row.session_ref).map_err(store_error)? {
-                live.push(engram_core::roots::TokenRoot {
-                    session_ref: root.session_ref,
-                    token_hash: root.last_verified_token_hash,
-                    token_seq: root.token_seq,
-                });
-            }
-        }
-        let roots = if live.is_empty() && retired_rows.is_empty() {
-            match store.root_set().map_err(store_error)? {
-                Some(blob) => engram_core::roots::RootSet::decode(&blob).map_err(|_| {
-                    (
-                        "roots_invalid".into(),
-                        "persisted root set is invalid".into(),
-                    )
-                })?,
-                None => engram_core::roots::RootSet::default(),
-            }
-        } else {
-            engram_core::roots::RootSet {
-                live,
-                retired: retired_rows
-                    .into_iter()
-                    .map(|root| engram_core::roots::RetiredTokenRoot {
-                        session_ref: root.session_ref,
-                        terminal_header_hash: root.terminal_header_hash,
-                        terminal_token_seq: root.terminal_token_seq,
-                    })
-                    .collect(),
-            }
-        };
+        let roots = local_root_set(store)?;
         if let Some(peer) = params.get("peerRoots").and_then(serde_json::Value::as_str) {
             let peer = hex_decode(peer)
                 .ok_or(("invalid_request".into(), "peerRoots must be hex".into()))?;
@@ -1521,6 +1560,50 @@ impl EngramState {
         Ok(
             json!({ "version": engram_core::roots::ROOTS_VERSION, "encoded": hex_bytes(&encoded), "live": roots.live.iter().map(|root| json!({ "sessionRef": hex16(&root.session_ref), "tokenHash": hex32(&root.token_hash), "tokenSeq": root.token_seq })).collect::<Vec<_>>(), "retired": roots.retired.iter().map(|root| json!({ "sessionRef": hex16(&root.session_ref), "terminalHeaderHash": hex32(&root.terminal_header_hash), "terminalTokenSeq": root.terminal_token_seq })).collect::<Vec<_>>() }),
         )
+    }
+}
+
+fn local_root_set(
+    store: &engram_store::EngramStore,
+) -> Result<engram_core::roots::RootSet, (String, String)> {
+    let retired_rows = store.retired_roots().map_err(store_error)?;
+    let retired_refs: std::collections::BTreeSet<_> =
+        retired_rows.iter().map(|root| root.session_ref).collect();
+    let mut live = Vec::new();
+    for row in store.lease_states().map_err(store_error)? {
+        if retired_refs.contains(&row.session_ref) {
+            continue;
+        }
+        if let Some(root) = store.session_root(row.session_ref).map_err(store_error)? {
+            live.push(engram_core::roots::TokenRoot {
+                session_ref: root.session_ref,
+                token_hash: root.last_verified_token_hash,
+                token_seq: root.token_seq,
+            });
+        }
+    }
+    if live.is_empty() && retired_rows.is_empty() {
+        match store.root_set().map_err(store_error)? {
+            Some(blob) => engram_core::roots::RootSet::decode(&blob).map_err(|_| {
+                (
+                    "roots_invalid".into(),
+                    "persisted root set is invalid".into(),
+                )
+            }),
+            None => Ok(engram_core::roots::RootSet::default()),
+        }
+    } else {
+        Ok(engram_core::roots::RootSet {
+            live,
+            retired: retired_rows
+                .into_iter()
+                .map(|root| engram_core::roots::RetiredTokenRoot {
+                    session_ref: root.session_ref,
+                    terminal_header_hash: root.terminal_header_hash,
+                    terminal_token_seq: root.terminal_token_seq,
+                })
+                .collect(),
+        })
     }
 }
 
@@ -2503,15 +2586,22 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
-        let Some(ks) = self.enrollment() else {
+        if self.enrollment().is_none() {
             return Err(("not_enrolled".into(), "run engram.enroll first".into()));
-        };
+        }
         let Some(store) = self.store.as_ref() else {
             return Err(("no_storage".into(), "no managed storage".into()));
         };
         let Some(kf) = self.keystore.as_ref() else {
             return Err(("no_storage".into(), "no keystore home".into()));
         };
+        if let Some(target) = cloud_target(params) {
+            self.attest_reseed_session_index(&target)?;
+        }
+        let ks = self.enrollment().ok_or((
+            "keystore_failed".into(),
+            "keystore disappeared during backup preflight".into(),
+        ))?;
         // Capture set: explicit {descriptorPath, sourceRoot} params
         // (single-module mode, tests and targeted runs), or — absent
         // both — FLEET DISCOVERY (SUBC ruling (a)): walk the daemon

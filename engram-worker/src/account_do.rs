@@ -1041,6 +1041,14 @@ impl EngramAccountDo {
                             "handleKeyGeneration":handle_key_generation,
                             "handleVerifyingKey":hex(&handle_verifying_key),
                         }),
+                        GatewayOk::SessionRootsAttested {
+                            index_complete,
+                            missing_live,
+                        } => serde_json::json!({
+                            "ok":"session_roots_attested",
+                            "indexComplete":index_complete,
+                            "missingLive":missing_live,
+                        }),
                         GatewayOk::SessionRetired { session_ref } => serde_json::json!({
                             "ok":"session_retired",
                             "sessionRef":hex(&session_ref),
@@ -1359,9 +1367,10 @@ impl EngramAccountDo {
             // not carried by the ciphertext. Fence the row as protected
             // unknown instead of guessing Live and silently making an
             // interrupted quarantine eligible after DO loss.
-            engram_core::envelope::parse_header(&bytes)
+            let header = engram_core::envelope::parse_header(&bytes)
                 .map_err(|_| Error::RustError("R2 inventory header is malformed".into()))?;
-            let object_type = None;
+            let object_type = (header.object_type == engram_core::envelope::ObjectType::Token)
+                .then_some(header.object_type as u8);
             sequence = sequence
                 .checked_add(1)
                 .ok_or_else(|| Error::RustError("upload sequence exhausted".into()))?;
@@ -1755,6 +1764,14 @@ impl EngramAccountDo {
             "sessionReseedUnacked": pending_ack_sessions.clone(),
             "pendingReseedAckSessions": pending_ack_sessions.clone(),
             "pendingAckSessions": pending_ack_sessions,
+            "sessionIndexIncomplete": gateway_view.session_index_incomplete,
+            "lastSessionRootsAttest": gateway_view.last_session_roots_attest.as_ref().map(|attest| serde_json::json!({
+                "signerPseudonym": hex(&attest.signer_pseudonym),
+                "receivedAtMs": attest.received_at_ms,
+                "liveCount": attest.live_count,
+                "retiredCount": attest.retired_count,
+                "rootsDigest": hex(&attest.roots_digest),
+            })),
             "gcBlockers": gateway
                 .pending_session_reseed()
                 .iter()

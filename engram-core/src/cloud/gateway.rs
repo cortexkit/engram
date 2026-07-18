@@ -40,7 +40,7 @@ use crate::signed_req::{req_from_bytes, verify_req, Operation, ReqError, SignedR
 pub mod state {
     use super::{
         DeleteQueueEntry, HeadRef, IntentRow, ObjectRow, ReservationRow, RestorePinRow, SweepState,
-        SessionIndexRow, SessionTailLedgerRow, UploadBinding,
+        SessionIndexRow, SessionRootsAttestInfo, SessionTailLedgerRow, UploadBinding,
     };
     use serde::{Deserialize, Serialize};
     use std::collections::{BTreeMap, BTreeSet};
@@ -149,6 +149,9 @@ pub mod state {
         pub session_protection_generation: u64,
         pub session_reseed_unacked: BTreeSet<[u8; 16]>,
         pub session_recovery_records: Vec<SessionIndexRow>,
+        pub session_index_incomplete: bool,
+        pub session_roots_attested_live: BTreeSet<[u8; 16]>,
+        pub last_session_roots_attest: Option<SessionRootsAttestInfo>,
         /// At most one account-issued authorization may remain unresolved for
         /// each signer and operation class. The next signed request must
         /// acknowledge it before another handle is minted.
@@ -238,6 +241,21 @@ pub mod state {
         put_u64(&mut out, value.last_do_ms);
         out.push(u8::from(value.purging));
         out.push(u8::from(value.reseed_inventory_pending));
+        out.push(u8::from(value.session_index_incomplete));
+        out.push(value.session_roots_attested_live.len() as u8);
+        for session_ref in &value.session_roots_attested_live {
+            out.extend_from_slice(session_ref);
+        }
+        if let Some(attest) = &value.last_session_roots_attest {
+            out.push(1);
+            out.extend_from_slice(&attest.signer_pseudonym);
+            put_u64(&mut out, attest.received_at_ms);
+            out.extend_from_slice(&attest.live_count.to_be_bytes());
+            out.extend_from_slice(&attest.retired_count.to_be_bytes());
+            out.extend_from_slice(&attest.roots_digest);
+        } else {
+            out.push(0);
+        }
         // The roster-sized reseed set is a table projection, never part of
         // the bounded singleton register payload.
         out.push(u8::from(value.reseed_unconfirmed.is_some()));
@@ -276,6 +294,16 @@ pub struct SessionIndexRow {
     /// that exact width before accepting it.
     pub terminal_root: Option<Vec<u8>>,
     pub last_settled_token_seq: u64,
+}
+
+/// Durable summary of the most recent device-signed root-set attestation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRootsAttestInfo {
+    pub signer_pseudonym: [u8; 16],
+    pub received_at_ms: u64,
+    pub live_count: u32,
+    pub retired_count: u32,
+    pub roots_digest: [u8; 32],
 }
 
 /// Birth-time protection for a session tail object.  Upload and protection
@@ -839,6 +867,10 @@ pub enum GatewayOk {
         handle_key_generation: u32,
         handle_verifying_key: [u8; 32],
     },
+    SessionRootsAttested {
+        index_complete: bool,
+        missing_live: u32,
+    },
     SessionRetired {
         session_ref: [u8; 16],
     },
@@ -953,6 +985,21 @@ impl Gateway {
                     .session_index
                     .get(session)
                     .is_some_and(|row| row.state == 0)
+            })
+        {
+            return Err(GatewayError::CorruptState);
+        }
+        if state.session_roots_attested_live.len() > SESSION_LIVE_CAP
+            || (state.session_index_incomplete
+                && state.session_roots_attested_live.iter().any(|session_ref| {
+                    state
+                        .session_index
+                        .get(session_ref)
+                        .is_some_and(|row| row.state != 0)
+                }))
+            || state.last_session_roots_attest.as_ref().is_some_and(|attest| {
+                attest.live_count as usize > SESSION_LIVE_CAP
+                    || attest.retired_count as usize > crate::roots::MAX_ROOTS
             })
         {
             return Err(GatewayError::CorruptState);
@@ -1150,6 +1197,7 @@ impl Gateway {
             .push(row);
         self.state.dirty.session_index.insert(session_ref);
         self.state.dirty.session_recovery_touched = true;
+        self.refresh_session_index_fence();
         self.mark_registers();
         Ok(GatewayOk::SessionRegistered {
             session_ref,
@@ -1186,6 +1234,154 @@ impl Gateway {
             }
         }
         self.session_register(req, op_body, now_do_ms)
+    }
+
+    fn refresh_session_index_fence(&mut self) -> bool {
+        if !self.state.session_index_incomplete {
+            return true;
+        }
+        let indexed_live: BTreeSet<[u8; 16]> = self
+            .state
+            .session_index
+            .values()
+            .filter(|row| row.state == 0)
+            .map(|row| row.session_ref)
+            .collect();
+        let complete = indexed_live == self.state.session_roots_attested_live;
+        if complete {
+            self.state.session_index_incomplete = false;
+            self.mark_registers();
+        }
+        complete
+    }
+
+    /// Reconcile the reconstructed session index with a roster device's
+    /// canonical local root set. Live roots are authoritative coverage but do
+    /// not create rows: each live session must re-register through the normal
+    /// idempotent path. Retired roots permanently occupy their references.
+    fn session_roots_attest(
+        &mut self,
+        req: &SignedReq,
+        op_body: &[u8],
+        now_do_ms: u64,
+    ) -> Result<GatewayOk, GatewayError> {
+        let roster = self
+            .roster
+            .as_ref()
+            .ok_or(GatewayError::Precondition("no account"))?;
+        verify_req(req, op_body, roster, self.state.account_generation)
+            .map_err(GatewayError::Req)?;
+        let signer_pseudonym = *roster
+            .devices
+            .get(&req.signer_pubkey)
+            .ok_or(GatewayError::Req(ReqError::UnauthorizedSigner))?;
+        let roots = crate::roots::RootSet::decode(op_body).map_err(|_| GatewayError::Malformed)?;
+        if roots.live.len() > SESSION_LIVE_CAP {
+            return Err(GatewayError::Precondition("live session cap reached"));
+        }
+        let roots_digest = *blake3::hash(op_body).as_bytes();
+        if req.resource_id != roots_digest {
+            return Err(GatewayError::Precondition(
+                "session roots digest does not match resource",
+            ));
+        }
+        if !self.state.session_index_incomplete {
+            if self
+                .state
+                .last_session_roots_attest
+                .as_ref()
+                .is_some_and(|attest| attest.roots_digest == roots_digest)
+            {
+                return Ok(GatewayOk::SessionRootsAttested {
+                    index_complete: true,
+                    missing_live: 0,
+                });
+            }
+            return Err(GatewayError::Precondition(
+                "session index is not awaiting a reseed attestation",
+            ));
+        }
+
+        let attested_live: BTreeSet<[u8; 16]> =
+            roots.live.iter().map(|root| root.session_ref).collect();
+        if attested_live.iter().any(|session_ref| {
+            self.state
+                .session_index
+                .get(session_ref)
+                .is_some_and(|row| row.state != 0)
+        }) {
+            return Err(GatewayError::Precondition(
+                "attested live session reference is permanently retired",
+            ));
+        }
+        for root in &roots.retired {
+            if let Some(existing) = self.state.session_index.get(&root.session_ref) {
+                if existing.state == 1
+                    && existing.terminal_root.as_deref()
+                        != Some(root.terminal_root_bytes().as_slice())
+                {
+                    return Err(GatewayError::Precondition(
+                        "attested retirement root conflicts with the recorded root",
+                    ));
+                }
+            }
+        }
+
+        for root in &roots.retired {
+            let terminal_root = root.terminal_root_bytes();
+            let registered_at_generation = self
+                .state
+                .session_index
+                .get(&root.session_ref)
+                .map_or(self.state.account_generation, |row| row.registered_at_generation);
+            let row = SessionIndexRow {
+                session_ref: root.session_ref,
+                registered_at_generation,
+                state: 1,
+                terminal_root: Some(terminal_root),
+                last_settled_token_seq: root.terminal_token_seq,
+            };
+            if self.state.session_index.get(&root.session_ref) != Some(&row) {
+                self.state.session_index.insert(root.session_ref, row.clone());
+                if let Some(recovery) = self
+                    .state
+                    .session_recovery_records
+                    .iter_mut()
+                    .find(|candidate| candidate.session_ref == root.session_ref)
+                {
+                    *recovery = row;
+                } else {
+                    self.state.session_recovery_records.push(row);
+                }
+                self.state.dirty.session_index.insert(root.session_ref);
+                self.state.dirty.session_recovery_touched = true;
+            }
+        }
+        self.state.session_roots_attested_live = attested_live;
+        self.state.last_session_roots_attest = Some(SessionRootsAttestInfo {
+            signer_pseudonym,
+            received_at_ms: now_do_ms,
+            live_count: roots.live.len() as u32,
+            retired_count: roots.retired.len() as u32,
+            roots_digest,
+        });
+        let missing_live = roots
+            .live
+            .iter()
+            .filter(|root| {
+                !self
+                    .state
+                    .session_index
+                    .get(&root.session_ref)
+                    .is_some_and(|row| row.state == 0)
+            })
+            .count() as u32;
+        let index_complete = self.refresh_session_index_fence();
+        self.mark_registers();
+        Ok(GatewayOk::SessionRootsAttested {
+            index_complete,
+            missing_live,
+        })
     }
 
     /// Client account operations may request lifecycle work, but retirement is
@@ -1548,13 +1744,19 @@ impl Gateway {
         if self.state.purging && req.operation != Operation::AccountPurgeRequest {
             return Err(GatewayError::Precondition("account is being purged"));
         }
+        let reseed_exempt = matches!(
+            req.operation,
+            Operation::ReseedConfirm
+                | Operation::ReseedOverride
+                | Operation::DoReseed
+                | Operation::SessionRootsAttest
+        ) || (req.operation == Operation::TokenHeadCas
+            && op_body.first()
+                == Some(&(crate::signed_req::TokenHeadCasSubtype::Register as u8)));
         if (self.state.reseed_inventory_pending
             || self.state.reseed_unconfirmed.is_some()
             || !self.state.session_reseed_unacked.is_empty())
-            && !matches!(
-                req.operation,
-                Operation::ReseedConfirm | Operation::ReseedOverride | Operation::DoReseed
-            )
+            && !reseed_exempt
         {
             return Err(GatewayError::Precondition(
                 "account writes are frozen pending post-reseed head confirmation",
@@ -1590,6 +1792,9 @@ impl Gateway {
             Operation::GcUnquarantine => self.gc_unquarantine(&req, op_body),
             Operation::JournalIntentAppend => self.journal_intent_append(&req, op_body),
             Operation::DoReseed => self.do_reseed(&req, op_body),
+            Operation::SessionRootsAttest => {
+                self.session_roots_attest(&req, op_body, now_do_ms)
+            }
             Operation::AccountPurgeRequest => self.purge_request(&req, op_body),
             other => Err(GatewayError::NotImplemented(other)),
         }?;
@@ -2576,6 +2781,9 @@ impl Gateway {
         let object_type = object_type
             .filter(|value| ObjectType::from_u8(*value).is_some())
             .unwrap_or(PROTECTED_UNKNOWN);
+        if object_type == ObjectType::Token as u8 {
+            self.state.session_index_incomplete = true;
+        }
         self.state.upload_seq_hi = self.state.upload_seq_hi.max(upload_seq);
         self.state.objects.insert(
             object_id,
@@ -3039,6 +3247,11 @@ impl Gateway {
             .ok_or(GatewayError::Precondition("no account"))?;
         verify_req(req, op_body, roster, self.state.account_generation)
             .map_err(GatewayError::Req)?;
+        if self.state.session_index_incomplete {
+            return Err(GatewayError::Precondition(
+                "session index incomplete after reseed",
+            ));
+        }
         let plan = GcPlan::from_body(op_body)?;
         let recomputed = plan.compute_digest(
             req.account_id,
@@ -3647,6 +3860,9 @@ impl Gateway {
             .map(|row| (row.session_ref, row))
             .collect();
         self.state.session_recovery_records = recovered_sessions;
+        self.state.session_index_incomplete = false;
+        self.state.session_roots_attested_live.clear();
+        self.state.last_session_roots_attest = None;
         // §10 fail-closed posture: reconstruction cannot recover closures
         // from ciphertext, so every replayed head starts closure-INCOMPLETE
         // and gc_plan refuses ALL candidates account-wide until each device
@@ -4821,6 +5037,188 @@ mod tests {
             gateway.snapshot().unresolved_authorizations[&([0x01; 16], OP_CLASS_TOKEN_CAS)],
             acked.authorization_seq
         );
+    }
+
+    fn mark_reseed_token(gateway: &mut Gateway) {
+        let generation = gateway.snapshot().account_generation;
+        gateway.state.reseed_inventory_pending = true;
+        gateway
+            .reseed_register_object(
+                generation,
+                [0xF0; 16],
+                Some(ObjectType::Token as u8),
+                4096,
+                [0xF1; 32],
+                1,
+            )
+            .unwrap();
+        gateway.complete_reseed_inventory(generation).unwrap();
+    }
+
+    fn attest_roots(
+        gateway: &mut Gateway,
+        device: &SigningKey,
+        head: [u8; 32],
+        roots: crate::roots::RootSet,
+        nonce: u8,
+    ) -> Result<GatewayOk, GatewayError> {
+        let body = roots.canonical_bytes().unwrap();
+        let digest = *blake3::hash(&body).as_bytes();
+        let wire = signed(
+            device,
+            Operation::SessionRootsAttest,
+            digest,
+            &body,
+            head,
+            nonce,
+        );
+        gateway.process(&wire, 100)
+    }
+
+    #[test]
+    fn reseed_token_reconstruction_sets_session_index_fence_and_refuses_gc() {
+        let (mut gateway, device, head) = fresh_with_genesis();
+        mark_reseed_token(&mut gateway);
+        assert!(gateway.snapshot().session_index_incomplete);
+
+        let gc_wire = signed(
+            &device,
+            Operation::GcPlanSubmit,
+            [0; 32],
+            &[],
+            head,
+            70,
+        );
+        assert_eq!(
+            gateway.process(&gc_wire, 100),
+            Err(GatewayError::Precondition(
+                "session index incomplete after reseed"
+            ))
+        );
+    }
+
+    #[test]
+    fn roots_attest_clears_after_every_live_session_reregisters() {
+        let (mut gateway, device, head) = fresh_with_genesis();
+        mark_reseed_token(&mut gateway);
+        let session_ref = [0xA4; 16];
+        let roots = crate::roots::RootSet {
+            live: vec![crate::roots::TokenRoot {
+                session_ref,
+                token_hash: [0xA5; 32],
+                token_seq: 9,
+            }],
+            retired: Vec::new(),
+        };
+        assert_eq!(
+            attest_roots(&mut gateway, &device, head, roots, 71),
+            Ok(GatewayOk::SessionRootsAttested {
+                index_complete: false,
+                missing_live: 1,
+            })
+        );
+        assert!(gateway.snapshot().session_index_incomplete);
+
+        let mut register = vec![crate::signed_req::TokenHeadCasSubtype::Register as u8];
+        register.extend_from_slice(&session_ref);
+        let register_wire = signed(
+            &device,
+            Operation::TokenHeadCas,
+            [0; 32],
+            &register,
+            head,
+            72,
+        );
+        assert!(matches!(
+            gateway.process(&register_wire, 100),
+            Ok(GatewayOk::SessionRegistered { .. })
+        ));
+        let snapshot = gateway.snapshot();
+        assert!(!snapshot.session_index_incomplete);
+        assert_eq!(snapshot.last_session_roots_attest.unwrap().live_count, 1);
+    }
+
+    #[test]
+    fn roots_attest_persists_retired_reference_without_live_row() {
+        let (mut gateway, device, head) = fresh_with_genesis();
+        mark_reseed_token(&mut gateway);
+        let session_ref = [0xB4; 16];
+        let retired = crate::roots::RetiredTokenRoot {
+            session_ref,
+            terminal_header_hash: [0xB5; 32],
+            terminal_token_seq: 11,
+        };
+        assert_eq!(
+            attest_roots(
+                &mut gateway,
+                &device,
+                head,
+                crate::roots::RootSet {
+                    live: Vec::new(),
+                    retired: vec![retired.clone()],
+                },
+                73,
+            ),
+            Ok(GatewayOk::SessionRootsAttested {
+                index_complete: true,
+                missing_live: 0,
+            })
+        );
+        let snapshot = gateway.snapshot();
+        let row = &snapshot.session_index[&session_ref];
+        assert_eq!(row.state, 1);
+        assert_eq!(row.terminal_root, Some(retired.terminal_root_bytes()));
+        assert!(!snapshot.session_index_incomplete);
+    }
+
+    #[test]
+    fn roots_attest_missing_live_session_keeps_gc_frozen() {
+        let (mut gateway, device, head) = fresh_with_genesis();
+        mark_reseed_token(&mut gateway);
+        let roots = crate::roots::RootSet {
+            live: vec![crate::roots::TokenRoot {
+                session_ref: [0xC4; 16],
+                token_hash: [0xC5; 32],
+                token_seq: 1,
+            }],
+            retired: Vec::new(),
+        };
+        attest_roots(&mut gateway, &device, head, roots, 74).unwrap();
+        assert!(gateway.snapshot().session_index_incomplete);
+        let gc_wire = signed(
+            &device,
+            Operation::GcPlanSubmit,
+            [0; 32],
+            &[],
+            head,
+            75,
+        );
+        assert_eq!(
+            gateway.process(&gc_wire, 100),
+            Err(GatewayError::Precondition(
+                "session index incomplete after reseed"
+            ))
+        );
+    }
+
+    #[test]
+    fn empty_roots_attest_clears_empty_reseed_index() {
+        let (mut gateway, device, head) = fresh_with_genesis();
+        mark_reseed_token(&mut gateway);
+        assert_eq!(
+            attest_roots(
+                &mut gateway,
+                &device,
+                head,
+                crate::roots::RootSet::default(),
+                76,
+            ),
+            Ok(GatewayOk::SessionRootsAttested {
+                index_complete: true,
+                missing_live: 0,
+            })
+        );
+        assert!(!gateway.snapshot().session_index_incomplete);
     }
 
     #[test]

@@ -314,6 +314,12 @@ struct RegisterState {
     #[serde(default)]
     session_protection_generation: u64,
     #[serde(default)]
+    session_index_incomplete: bool,
+    #[serde(default)]
+    session_roots_attested_live: Vec<Vec<u8>>,
+    #[serde(default)]
+    last_session_roots_attest: Option<engram_core::cloud::gateway::SessionRootsAttestInfo>,
+    #[serde(default)]
     unresolved_authorizations: StoredUnresolvedAuthorizations,
 }
 
@@ -449,6 +455,13 @@ pub async fn load(state: &State) -> Result<GatewayState> {
         handle_key_generation: register.handle_key_generation,
         authorization_seq_hi: register.authorization_seq_hi,
         session_protection_generation: register.session_protection_generation,
+        session_index_incomplete: register.session_index_incomplete,
+        session_roots_attested_live: register
+            .session_roots_attested_live
+            .into_iter()
+            .map(|session_ref| id(session_ref, "attested live session reference"))
+            .collect::<Result<_>>()?,
+        last_session_roots_attest: register.last_session_roots_attest,
         unresolved_authorizations: register
             .unresolved_authorizations
             .into_iter()
@@ -1011,6 +1024,13 @@ pub async fn persist(state: &State, gateway: &mut Gateway) -> Result<()> {
         handle_key_generation: view.handle_key_generation,
         authorization_seq_hi: view.authorization_seq_hi,
         session_protection_generation: view.session_protection_generation,
+        session_index_incomplete: view.session_index_incomplete,
+        session_roots_attested_live: view
+            .session_roots_attested_live
+            .iter()
+            .map(|session_ref| session_ref.to_vec())
+            .collect(),
+        last_session_roots_attest: view.last_session_roots_attest.clone(),
         unresolved_authorizations: view
             .unresolved_authorizations
             .iter()
@@ -1624,6 +1644,13 @@ mod tests {
                         self.view.handle_key_generation = source.handle_key_generation;
                         self.view.authorization_seq_hi = source.authorization_seq_hi;
                         self.view.session_protection_generation = source.session_protection_generation;
+                        self.view.session_index_incomplete = source.session_index_incomplete;
+                        self.view.session_roots_attested_live =
+                            source.session_roots_attested_live.clone();
+                        self.view.last_session_roots_attest =
+                            source.last_session_roots_attest.clone();
+                        self.view.unresolved_authorizations =
+                            source.unresolved_authorizations.clone();
                     }
                     DeltaOp::Object(key) => {
                         match source.objects.get(key) {
@@ -1807,9 +1834,17 @@ mod tests {
         .unwrap();
         let mut sim = SqlSim::new(gateway.snapshot());
         gateway
-            .reseed_register_object(7, [1; 16], None, 10, [2; 32], 1)
+            .reseed_register_object(
+                7,
+                [1; 16],
+                Some(engram_core::envelope::ObjectType::Token as u8),
+                10,
+                [2; 32],
+                1,
+            )
             .unwrap();
         roundtrip(&mut gateway, &mut sim);
+        assert!(sim.hydrate().session_index_incomplete);
         gateway.reseed_register_retired(7, [3; 16]).unwrap();
         roundtrip(&mut gateway, &mut sim);
         assert!(gateway

@@ -799,6 +799,26 @@ impl CloudTarget {
             .ok_or_else(|| CloudError::Http("rescue response has no current head".into()))
     }
 
+    pub fn session_roots_attest(
+        &self,
+        account_id: [u8; 16],
+        device_seed: [u8; 32],
+        control_head: [u8; 32],
+        roots: Vec<u8>,
+    ) -> Result<serde_json::Value, CloudError> {
+        let context = OpContext {
+            account_id,
+            control_head,
+            account_generation: self.current_generation(&account_id)?,
+            expiry_do_ms: now_ms().saturating_add(120_000),
+        };
+        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
+        self.post_op(
+            &account_id,
+            client_ops::session_roots_attest(&key, &context, roots, Self::nonce()),
+        )
+    }
+
     pub fn session_register(
         &self,
         account_id: [u8; 16],

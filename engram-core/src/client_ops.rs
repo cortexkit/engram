@@ -286,6 +286,27 @@ pub fn restore_pin_release(
     )
 }
 
+/// SESSION_ROOTS_ATTEST: bind the device's canonical local root set after
+/// reseed inventory reconstruction. The roots digest is both the resource
+/// identity and the idempotency key source.
+pub fn session_roots_attest(
+    key: &SigningKey,
+    ctx: &OpContext,
+    roots: Vec<u8>,
+    nonce: [u8; 24],
+) -> Vec<u8> {
+    let digest = *blake3::hash(&roots).as_bytes();
+    build(
+        key,
+        ctx,
+        Operation::SessionRootsAttest,
+        digest,
+        roots,
+        digest[..16].try_into().unwrap(),
+        nonce,
+    )
+}
+
 /// GC_UNQUARANTINE: explicit rescue during quarantine grace.
 pub fn gc_unquarantine(
     key: &SigningKey,

@@ -46,6 +46,9 @@ pub enum Operation {
     ReseedOverride = 17,
     /// Release an explicit-closure restore pin.
     RestorePinRelease = 18,
+    /// Device-signed attestation of the locally persisted live and retired
+    /// session roots after account inventory reconstruction.
+    SessionRootsAttest = 19,
 }
 
 /// The Operation enum defines the account mutation kinds. TokenHeadCas is
@@ -136,7 +139,8 @@ impl Operation {
             | Self::RestorePin
             | Self::ReseedConfirm
             | Self::ReseedOverride
-            | Self::RestorePinRelease => Ok(None),
+            | Self::RestorePinRelease
+            | Self::SessionRootsAttest => Ok(None),
         }
     }
 }
@@ -163,6 +167,7 @@ impl Operation {
             16 => Self::ReseedConfirm,
             17 => Self::ReseedOverride,
             18 => Self::RestorePinRelease,
+            19 => Self::SessionRootsAttest,
             _ => return None,
         })
     }
@@ -598,13 +603,13 @@ mod tests {
         assert!(req_from_bytes(&bad_op).is_none(), "unknown op");
     }
 
-    /// Every closed-enum value round-trips; 19 is out of range.
+    /// Every closed-enum value round-trips; 20 is out of range.
     #[test]
     fn operation_enum_closed() {
-        for v in 0..=18u8 {
+        for v in 0..=19u8 {
             assert_eq!(Operation::from_u8(v).map(|o| o as u8), Some(v));
         }
-        assert!(Operation::from_u8(19).is_none());
+        assert!(Operation::from_u8(20).is_none());
         assert!(Operation::GenesisCreate.is_bootstrap());
         assert!(Operation::DoReseed.is_bootstrap());
         assert!(!Operation::TokenHeadCas.is_bootstrap());

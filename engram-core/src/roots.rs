@@ -23,6 +23,18 @@ pub struct RetiredTokenRoot {
     pub terminal_token_seq: u64,
 }
 
+impl RetiredTokenRoot {
+    /// Account-ledger terminal root: ancestry-header hash followed by the
+    /// terminal token sequence in the fixed 48-byte retirement format.
+    pub fn terminal_root_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(48);
+        out.extend_from_slice(&self.terminal_header_hash);
+        out.extend_from_slice(&[0; 8]);
+        out.extend_from_slice(&self.terminal_token_seq.to_be_bytes());
+        out
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RootSet {
     pub live: Vec<TokenRoot>,
@@ -231,6 +243,11 @@ mod tests {
         let bytes = roots.canonical_bytes().unwrap();
         assert_eq!(bytes[0], ROOTS_VERSION);
         assert_eq!(RootSet::decode(&bytes).unwrap(), roots);
+        let terminal = roots.retired[0].terminal_root_bytes();
+        assert_eq!(terminal.len(), 48);
+        assert_eq!(&terminal[..32], &[5; 32]);
+        assert_eq!(&terminal[32..40], &[0; 8]);
+        assert_eq!(&terminal[40..], &6u64.to_be_bytes());
     }
     #[test]
     fn regression_is_loud() {
