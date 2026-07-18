@@ -992,6 +992,60 @@ impl Harness {
             .to_string();
         let seed = load_seed(&self.args.jwt_seed)?;
         let jwt = mint_fixture_jwt(&seed, &account);
+        // The module publishes genesis to the cloud on its first backup.run;
+        // this harness never runs a backup, so it publishes genesis (and the
+        // recovery wrapper) itself from the keystore the enroll just wrote —
+        // session registration on an empty account is refused otherwise.
+        let keystore = read_keystore(&self.home)?;
+        if keystore.genesis_wire.is_empty() {
+            return Err("keystore holds no genesis record".into());
+        }
+        if !keystore.wrapper_wire.is_empty() {
+            let (status, body) = worker_request(
+                "PUT",
+                &format!(
+                    "{}/wrapper/{}",
+                    self.args.worker_url,
+                    hex(&keystore.wrapper_locator)
+                ),
+                Some(&jwt),
+                Some(keystore.wrapper_wire.clone()),
+            )?;
+            if status != 200 {
+                return Err(format!(
+                    "wrapper upload returned {status}: {}",
+                    String::from_utf8_lossy(&body)
+                ));
+            }
+        }
+        let device_key = ed25519_dalek::SigningKey::from_bytes(&keystore.device_seed);
+        let context = engram_core::client_ops::OpContext {
+            account_id: keystore.account_id,
+            control_head: [0; 32],
+            account_generation: 0,
+            expiry_do_ms: unix_ms() + 120_000,
+        };
+        let mut nonce = [0u8; 24];
+        getrandom::getrandom(&mut nonce).map_err(|error| format!("genesis nonce: {error}"))?;
+        let body = engram_core::client_ops::genesis_create(
+            &device_key,
+            &context,
+            keystore.genesis_wire.clone(),
+            nonce,
+        );
+        let (status, response) = worker_request(
+            "POST",
+            &format!("{}/account/{}/op", self.args.worker_url, account),
+            Some(&jwt),
+            Some(body),
+        )?;
+        // 409 = the account already has its chain (idempotent re-run).
+        if status != 200 && status != 409 {
+            return Err(format!(
+                "genesis publish returned {status}: {}",
+                String::from_utf8_lossy(&response)
+            ));
+        }
         let cloud = json!({
             "workerUrl": self.args.worker_url,
             "accountJwt": jwt,
@@ -1285,6 +1339,7 @@ fn worker_request_blocking(
     let mut request = match method {
         "GET" => client.get(url),
         "POST" => client.post(url),
+        "PUT" => client.put(url),
         "DELETE" => client.delete(url),
         other => return Err(format!("unsupported HTTP method {other}")),
     };
@@ -1332,6 +1387,12 @@ struct DiskKeystore {
     account_id: [u8; 16],
     device_seed: [u8; 32],
     control_head: [u8; 32],
+    #[serde(default)]
+    genesis_wire: Vec<u8>,
+    #[serde(default)]
+    wrapper_locator: [u8; 32],
+    #[serde(default)]
+    wrapper_wire: Vec<u8>,
 }
 
 fn purge_account(home: &Path, account: &str, worker_url: &str, jwt: &str) -> HarnessResult<Value> {
@@ -1437,12 +1498,17 @@ impl ScenarioOutcome {
 }
 
 async fn setup_session(harness: &mut Harness) -> HarnessResult<()> {
-    worker_json(
+    // The health endpoint answers plain text ("engram-worker ok"), not JSON;
+    // reachability is the only thing being checked here.
+    let health = worker_request(
         "GET",
         &format!("{}/health", harness.args.worker_url),
         None,
         None,
     )?;
+    if health.0 != 200 {
+        return Err(format!("worker health returned {}", health.0));
+    }
     harness.enroll_and_register().await
 }
 
@@ -1883,6 +1949,12 @@ async fn run() -> HarnessResult<()> {
 
 #[tokio::main]
 async fn main() {
+    // A shell running under subc supervision inherits that daemon's
+    // attestation env; presenting it to this rig's fresh daemon fails route
+    // opens with bad_consumer_identity. Scrub so the harness clients stay
+    // Direct; the modules THIS rig spawns get their own attestation.
+    std::env::remove_var("SUBC_MODULE_ID");
+    std::env::remove_var("SUBC_LAUNCH_NONCE");
     if let Err(error) = run().await {
         eprintln!("BROCA HARNESS FAILED: {error}");
         process::exit(1);
