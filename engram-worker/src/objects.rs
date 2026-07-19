@@ -61,6 +61,10 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
         Ok(claims) => claims,
         Err(response) => return response,
     };
+    let account_hex = match auth::account_hex_from_sub(&claims.sub) {
+        Some(hex) => hex,
+        None => return Response::error("malformed account identity", 401),
+    };
     if object_id.len() != 32 || !object_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Response::error("object id must be 32 hex chars", 400);
     }
@@ -139,12 +143,12 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
         "sessionRef": session_ref.map(|value| hex(&value)),
         "claimSeq": claim_seq,
     });
-    let claim = match do_mutation(env, &claims.sub, "put-claim", &binding).await? {
+    let claim = match do_mutation(env, &account_hex, "put-claim", &binding).await? {
         Ok(value) => value,
         Err((status, message)) => return Response::error(message, status),
     };
     let claim_state = claim["ok"].as_str().unwrap_or_default();
-    let key = object_key(&claims.sub, object_id);
+    let key = object_key(&account_hex, object_id);
     if claim_state == "already_live" {
         if !exact_r2_binding(&bucket(env)?, &key, object_type, body.len() as u64, &digest).await? {
             return Response::error("registered object does not match R2 bytes", 409);
@@ -182,7 +186,7 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
         return Response::error("malformed claim response", 502);
     }
 
-    match do_mutation(env, &claims.sub, "put-finalize", &binding).await? {
+    match do_mutation(env, &account_hex, "put-finalize", &binding).await? {
         Ok(_) => Response::ok("stored"),
         Err((status, message)) => Response::error(message, status),
     }
@@ -198,7 +202,11 @@ pub async fn get_gc_plan(
         Ok(claims) => claims,
         Err(response) => return response,
     };
-    if claims.sub != account_id {
+    let account_hex = match auth::account_hex_from_sub(&claims.sub) {
+        Some(hex) => hex,
+        None => return Response::error("malformed account identity", 401),
+    };
+    if account_hex != account_id {
         return Response::error("account mismatch", 403);
     }
     if plan_digest.len() != 64 || !plan_digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -221,7 +229,11 @@ pub async fn get_object(req: Request, env: &Env, object_id: &str) -> Result<Resp
         Ok(claims) => claims,
         Err(response) => return response,
     };
-    let key = object_key(&claims.sub, object_id);
+    let account_hex = match auth::account_hex_from_sub(&claims.sub) {
+        Some(hex) => hex,
+        None => return Response::error("malformed account identity", 401),
+    };
+    let key = object_key(&account_hex, object_id);
     match bucket(env)?.get(&key).execute().await? {
         Some(object) => {
             let body = object.body().expect("get with body");

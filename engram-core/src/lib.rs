@@ -40,6 +40,7 @@ pub mod scheduler;
 pub mod signed_req;
 #[cfg(feature = "client")]
 pub mod staging;
+pub mod ulid;
 pub mod wrapper;
 
 /// Protocol-wide constants pinned by `ENGRAM_FMT = 1`.

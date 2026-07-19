@@ -37,6 +37,10 @@ pub async fn put_wrapper(mut req: Request, env: &Env, locator: &str) -> Result<R
         Ok(c) => c,
         Err(resp) => return resp,
     };
+    let account_hex = match auth::account_hex_from_sub(&claims.sub) {
+        Some(hex) => hex,
+        None => return Response::error("malformed account identity", 401),
+    };
     if !locator_ok(locator) {
         return Response::error("locator must be 64 hex chars", 400);
     }
@@ -79,7 +83,7 @@ pub async fn put_wrapper(mut req: Request, env: &Env, locator: &str) -> Result<R
     }
 
     let bucket = env.bucket("ENGRAM_OBJECTS")?;
-    let k = key(&claims.sub, locator);
+    let k = key(&account_hex, locator);
     if let Some(existing) = bucket.head(&k).await? {
         let existing_digest = existing
             .custom_metadata()?
@@ -105,12 +109,16 @@ pub async fn get_wrapper(req: Request, env: &Env, locator: &str) -> Result<Respo
         Ok(c) => c,
         Err(resp) => return resp,
     };
+    let account_hex = match auth::account_hex_from_sub(&claims.sub) {
+        Some(hex) => hex,
+        None => return Response::error("malformed account identity", 401),
+    };
     if !locator_ok(locator) {
         return Response::error("locator must be 64 hex chars", 400);
     }
     match env
         .bucket("ENGRAM_OBJECTS")?
-        .get(key(&claims.sub, locator))
+        .get(key(&account_hex, locator))
         .execute()
         .await?
     {

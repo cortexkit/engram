@@ -326,7 +326,7 @@ async fn skeleton_mutates_refuse_and_unknown_method_names_itself() {
         &mut consumer,
         route_channel,
         13,
-        serde_json::json!({ "method": "engram.enroll", "params": {} }),
+        serde_json::json!({ "method": "engram.enroll", "params": {"localOnly": true} }),
     )
     .await;
     assert_eq!(frame.header.ty, FrameType::Error);
@@ -361,7 +361,7 @@ async fn enroll_and_backup_over_the_wire() {
         &mut consumer,
         route_channel,
         21,
-        serde_json::json!({ "method": "engram.enroll", "params": {} }),
+        serde_json::json!({ "method": "engram.enroll", "params": {"localOnly": true} }),
     )
     .await;
     assert_eq!(frame.header.ty, FrameType::Response);
@@ -375,7 +375,7 @@ async fn enroll_and_backup_over_the_wire() {
         &mut consumer,
         route_channel,
         22,
-        serde_json::json!({ "method": "engram.enroll", "params": {} }),
+        serde_json::json!({ "method": "engram.enroll", "params": {"localOnly": true} }),
     )
     .await;
     assert_eq!(frame.header.ty, FrameType::Error);
@@ -601,7 +601,7 @@ async fn selective_restore_filters_entries_and_fails_closed() {
         &mut consumer,
         route,
         70,
-        serde_json::json!({ "method": "engram.enroll", "params": {} }),
+        serde_json::json!({ "method": "engram.enroll", "params": {"localOnly": true} }),
     )
     .await;
     assert_eq!(frame.header.ty, FrameType::Response);
@@ -771,7 +771,7 @@ async fn live_cloud_backup_publishes() {
         &mut consumer,
         route,
         40,
-        serde_json::json!({ "method": "engram.enroll", "params": {} }),
+        serde_json::json!({ "method": "engram.enroll", "params": {"localOnly": true} }),
     )
     .await;
     assert_eq!(frame.header.ty, FrameType::Response);
@@ -1025,7 +1025,7 @@ async fn verify_catches_corruption() {
         &mut consumer,
         route,
         60,
-        serde_json::json!({ "method": "engram.enroll", "params": {} }),
+        serde_json::json!({ "method": "engram.enroll", "params": {"localOnly": true} }),
     )
     .await;
     assert_eq!(frame.header.ty, FrameType::Response);
@@ -1127,7 +1127,7 @@ async fn fleet_discovery_backup() {
         &mut consumer,
         route,
         50,
-        serde_json::json!({ "method": "engram.enroll", "params": {} }),
+        serde_json::json!({ "method": "engram.enroll", "params": {"localOnly": true} }),
     )
     .await;
     assert_eq!(frame.header.ty, FrameType::Response);

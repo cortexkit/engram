@@ -237,9 +237,13 @@ async fn forward_to_account_do(
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    // The JWT's account (sub) must match the path — a valid token for
-    // account A grants nothing on account B.
-    if claims.sub != account_id {
+    // The JWT's account (sub, decoded to canonical hex) must match the
+    // path — a valid token for account A grants nothing on account B.
+    let account_hex = match auth::account_hex_from_sub(&claims.sub) {
+        Some(hex) => hex,
+        None => return Response::error("malformed account identity", 401),
+    };
+    if account_hex != account_id {
         return Response::error("account mismatch", 403);
     }
 
@@ -259,7 +263,11 @@ async fn forward_to_session_do(
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    if claims.sub != account_id {
+    let account_hex = match auth::account_hex_from_sub(&claims.sub) {
+        Some(hex) => hex,
+        None => return Response::error("malformed account identity", 401),
+    };
+    if account_hex != account_id {
         return Response::error("account mismatch", 403);
     }
     if session_ref.len() != 32 || !session_ref.bytes().all(|byte| byte.is_ascii_hexdigit()) {

@@ -680,10 +680,12 @@ impl EngramState {
 
     /// `engram.enroll` — the §2.5 genesis ceremony, local half: mint
     /// everything, persist the keystore, return the recovery code +
-    /// genesis artifacts. The cloud half (GENESIS_CREATE via the
-    /// Worker) runs when the deployment exists; until then the
-    /// enrollment is honestly local-only (status says so).
-    fn enroll(&self) -> Result<serde_json::Value, (String, String)> {
+    /// genesis artifacts. The account identity is ADOPTED from the
+    /// CKCRED account JWT's `sub` (the account ULID): the Worker edge
+    /// binds every operation to `sub == account`, so a self-minted id
+    /// could never write. `localOnly: true` (tests/dev, no cloud)
+    /// self-mints explicitly instead.
+    fn enroll(&self, params: &serde_json::Value) -> Result<serde_json::Value, (String, String)> {
         let Some(kf) = self.keystore.as_ref() else {
             return Err((
                 "no_storage".into(),
@@ -693,6 +695,25 @@ impl EngramState {
         if kf.exists() {
             return Err(("already_enrolled".into(), "this device already holds an enrollment; unenroll is an explicit destructive operation".into()));
         }
+        let adopted_account = if params["localOnly"].as_bool() == Some(true) {
+            None
+        } else {
+            let jwt = params["accountJwt"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| {
+                    let cfg = config::load(&config::default_path()?).ok().flatten()?;
+                    config::read_jwt(&cfg.jwt_path?).ok()
+                })
+                .ok_or((
+                    "account_jwt_required".into(),
+                    "enrollment adopts the CKCRED account identity from the account JWT; \
+                     pass accountJwt (or configure jwtPath), or set localOnly:true for a \
+                     cloud-less enrollment"
+                        .into(),
+                ))?;
+            Some(account_id_from_jwt_sub(&jwt)?)
+        };
         let rand = |n: usize| {
             let mut v = vec![0u8; n];
             getrandom::getrandom(&mut v).expect("OS CSPRNG");
@@ -700,7 +721,7 @@ impl EngramState {
         };
         let to16 = |v: Vec<u8>| -> [u8; 16] { v.try_into().unwrap() };
         let to32 = |v: Vec<u8>| -> [u8; 32] { v.try_into().unwrap() };
-        let account_id = to16(rand(16));
+        let account_id = adopted_account.unwrap_or_else(|| to16(rand(16)));
         let entropy = engram_core::account::GenesisEntropy {
             bmk: to32(rand(32)),
             device_seed: to32(rand(32)),
@@ -734,11 +755,25 @@ impl EngramState {
                 )
             })?;
 
+        // The binding tuple the CKCRED engram-enable ceremony consumes
+        // (base64url-unpadded 32-byte fields, the mint contract's exact
+        // wire form): the human starts a login with intent=engram_enable
+        // carrying these, and the returned attestation authorizes the
+        // genesis + wrapper writes.
+        let wrapper_ct_hash = blake3::hash(&out.wrapper_wire);
+        let engram_binding = json!({
+            "wrapper_locator": engram_core::jwt::b64url_encode(&out.wrapper_locator),
+            "wrapper_ct_hash": engram_core::jwt::b64url_encode(wrapper_ct_hash.as_bytes()),
+            "genesis_hash": engram_core::jwt::b64url_encode(&control_head),
+        });
+
         // The recovery code crosses the wire ONCE, here, to the caller
         // who must show it and demand typed re-entry (S0.3 UX contract
         // is the app layer's; this surface's contract is show-once).
         Ok(json!({
             "account": hex16(&account_id),
+            "accountUlid": engram_core::ulid::encode(account_id),
+            "engramBinding": engram_binding,
             "devicePseudonym": hex16(&device_pseudonym),
             "recoveryCode": out.recovery_code,
             "wrapperLocator": out.wrapper_locator.iter().map(|b| format!("{b:02x}")).collect::<String>(),
@@ -2951,6 +2986,7 @@ impl EngramState {
         let target = cloud::CloudTarget {
             base_url: worker_url,
             jwt,
+            attestation: None,
         };
         let _ = self.attest_reseed_session_index(&target);
         let Some(ks) = self.enrollment() else {
@@ -4089,6 +4125,42 @@ fn keystore_genesis_wire(out: &engram_core::account::GenesisOutput) -> Vec<u8> {
 /// Config errors are LOUD (an error here fails the cloud half, never
 /// silently degrades to local-only); a genuinely absent config is
 /// honest local-only mode.
+/// Extract the account identity from an account JWT's `sub` claim —
+/// CKCRED's account ULID (26-char Crockford) or the dev fixture's 32-char
+/// hex. No signature verification here: the module cannot and need not
+/// judge the token (the Worker edge does); this only READS the identity
+/// the enrollment must adopt so that edge binding can ever pass.
+fn account_id_from_jwt_sub(jwt: &str) -> Result<[u8; 16], (String, String)> {
+    let payload = jwt.split('.').nth(1).ok_or((
+        "account_jwt_invalid".to_string(),
+        "the account JWT is not a JWS (expected three dot-separated parts)".to_string(),
+    ))?;
+    let bytes = engram_core::jwt::b64url_decode(payload).ok_or((
+        "account_jwt_invalid".to_string(),
+        "the account JWT payload is not valid base64url".to_string(),
+    ))?;
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+        (
+            "account_jwt_invalid".to_string(),
+            format!("the account JWT payload is not JSON: {error}"),
+        )
+    })?;
+    let sub = claims["sub"].as_str().ok_or((
+        "account_jwt_invalid".to_string(),
+        "the account JWT carries no sub claim".to_string(),
+    ))?;
+    if sub.len() == 32 && sub.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return hex_to_16(sub).ok_or((
+            "account_jwt_invalid".to_string(),
+            "the account JWT sub is not a valid hex account id".to_string(),
+        ));
+    }
+    engram_core::ulid::decode(sub).ok_or((
+        "account_jwt_invalid".to_string(),
+        format!("the account JWT sub is neither an account ULID nor 32-char hex: {sub:?}"),
+    ))
+}
+
 fn cloud_target(params: &serde_json::Value) -> Option<cloud::CloudTarget> {
     // §14 stage-only gate (metered network without opt-in): no cloud
     // target this run — capture stages locally, uploads ride the next
@@ -4102,6 +4174,9 @@ fn cloud_target(params: &serde_json::Value) -> Option<cloud::CloudTarget> {
         return Some(cloud::CloudTarget {
             base_url: base_url.trim_end_matches('/').to_string(),
             jwt: jwt.to_string(),
+            attestation: params["enableAttestation"]
+                .as_str()
+                .map(str::to_string),
         });
     }
     let path = config::default_path()?;
@@ -4116,7 +4191,11 @@ fn cloud_target(params: &serde_json::Value) -> Option<cloud::CloudTarget> {
     };
     let base_url = cfg.worker_url?;
     let jwt = config::read_jwt(&cfg.jwt_path?).ok()?;
-    Some(cloud::CloudTarget { base_url, jwt })
+    Some(cloud::CloudTarget {
+        base_url,
+        jwt,
+        attestation: params["enableAttestation"].as_str().map(str::to_string),
+    })
 }
 
 /// Build and submit a normal signed operation from a verified current chain
@@ -6913,7 +6992,7 @@ async fn handle_management_request(
                     if is_recover {
                         state.recover(&params)
                     } else {
-                        state.enroll()
+                        state.enroll(&params)
                     }
                 })
                 .await
@@ -7292,6 +7371,32 @@ impl Error for ModuleError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The enrollment adopts the CKCRED account identity: the JWT sub is
+    /// the source of the crypto account id, in both prod (ULID) and dev
+    /// fixture (hex) encodings, and garbage fails closed.
+    #[test]
+    fn account_identity_is_adopted_from_jwt_sub() {
+        let payload = |sub: &str| {
+            let body = serde_json::json!({ "sub": sub }).to_string();
+            format!(
+                "h.{}.s",
+                engram_core::jwt::b64url_encode(body.as_bytes())
+            )
+        };
+        // Prod shape: a production-format ULID decodes to 16 raw bytes
+        // and round-trips through the encoder.
+        let ulid = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let adopted = account_id_from_jwt_sub(&payload(ulid)).unwrap();
+        assert_eq!(engram_core::ulid::encode(adopted), ulid);
+        // Dev fixture shape: 32-char hex round-trips.
+        let adopted = account_id_from_jwt_sub(&payload(&"ab".repeat(16))).unwrap();
+        assert_eq!(adopted, [0xAB; 16]);
+        // A malformed sub (the CKCRED sample fixture's fake, which is 27
+        // chars and contains excluded letters) is refused.
+        assert!(account_id_from_jwt_sub(&payload("01SAMPLEACCOUNTID0000000000")).is_err());
+        assert!(account_id_from_jwt_sub("not-a-jwt").is_err());
+    }
 
     /// V18 complete-intent binding (audit #5): two publications that
     /// differ ONLY in their expected head must produce DIFFERENT intent
@@ -7869,7 +7974,7 @@ mod tests {
 
     fn ceremony_fixture() -> CeremonyFixture {
         let (approver_path, approver) = ceremony_test_state();
-        let enrolled = approver.enroll().unwrap();
+        let enrolled = approver.enroll(&json!({"localOnly": true})).unwrap();
         let account_id = enrolled["account"].as_str().unwrap().to_string();
         let genesis = approver.enrollment().unwrap().genesis_wire.clone();
         let (new_path, new) = ceremony_test_state();

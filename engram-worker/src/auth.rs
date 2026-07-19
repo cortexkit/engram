@@ -92,6 +92,21 @@ async fn load_jwks(env: &Env) -> std::result::Result<Vec<JwksKey>, String> {
     Err("no ACCOUNT_JWKS / ACCOUNT_JWKS_URL configured".into())
 }
 
+/// Canonical account addressing: a prod JWT's `sub` is CKCRED's account
+/// ULID (26-char Crockford); every DO name, R2 prefix, and module URL
+/// uses the decoded bytes as 32 lowercase hex chars. This is the ONE
+/// place the two encodings meet — everything downstream of the edge
+/// speaks hex only. The 32-hex-char form is also accepted directly
+/// because the rollback posture (re-minted fixture JWKS) issues hex
+/// subs; the two encodings are disjoint by length and charset.
+pub fn account_hex_from_sub(sub: &str) -> Option<String> {
+    if sub.len() == 32 && sub.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Some(sub.to_ascii_lowercase());
+    }
+    let bytes = engram_core::ulid::decode(sub)?;
+    Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 /// Verify the Bearer token; on failure returns the ready error
 /// Response (so call sites stay one-line).
 pub async fn verify_request_jwt(

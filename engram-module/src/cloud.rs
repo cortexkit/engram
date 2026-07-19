@@ -19,6 +19,10 @@ use engram_core::client_ops::{self, OpContext, WireRef};
 pub struct CloudTarget {
     pub base_url: String,
     pub jwt: String,
+    /// CKCRED engram-enable attestation (JWS), present only for the
+    /// bootstrap ops it authorizes (genesis + wrapper PUT). Short-lived
+    /// (~5 min TTL), so it is threaded per-run, never persisted.
+    pub attestation: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -191,13 +195,15 @@ impl CloudTarget {
     /// same digest discipline as objects).
     pub fn put_wrapper(&self, locator: &[u8; 32], wire: &[u8]) -> Result<(), CloudError> {
         let url = format!("{}/wrapper/{}", self.base_url, hex(locator));
-        let resp = self
+        let mut req = self
             .client()
             .put(&url)
             .bearer_auth(&self.jwt)
-            .body(wire.to_vec())
-            .send()
-            .map_err(|e| CloudError::Http(e.to_string()))?;
+            .body(wire.to_vec());
+        if let Some(att) = &self.attestation {
+            req = req.header("x-engram-enable-attestation", att);
+        }
+        let resp = req.send().map_err(|e| CloudError::Http(e.to_string()))?;
         let status = resp.status().as_u16();
         if status != 200 {
             return Err(CloudError::Rejected(
@@ -1286,14 +1292,27 @@ impl CloudTarget {
         account_id: &[u8; 16],
         body: Vec<u8>,
     ) -> Result<serde_json::Value, CloudError> {
+        // The attestation rides ONLY the bootstrap ops that present it
+        // explicitly; its ~5 min TTL would 401 ordinary ops hours later.
+        self.post_op_with_attestation(account_id, body, None)
+    }
+
+    fn post_op_with_attestation(
+        &self,
+        account_id: &[u8; 16],
+        body: Vec<u8>,
+        attestation: Option<&str>,
+    ) -> Result<serde_json::Value, CloudError> {
         let url = format!("{}/account/{}/op", self.base_url, hex(account_id));
-        let resp = self
+        let mut req = self
             .client()
             .post(&url)
             .bearer_auth(&self.jwt)
-            .body(body)
-            .send()
-            .map_err(|e| CloudError::Http(e.to_string()))?;
+            .body(body);
+        if let Some(att) = attestation {
+            req = req.header("x-engram-enable-attestation", att);
+        }
+        let resp = req.send().map_err(|e| CloudError::Http(e.to_string()))?;
         let status = resp.status().as_u16();
         let text = resp.text().unwrap_or_default();
         if status != 200 {
@@ -1555,7 +1574,7 @@ impl CloudTarget {
         let mut v = [0u8; 24];
         getrandom::getrandom(&mut v).expect("OS CSPRNG");
         let body = client_ops::genesis_create(device_key, &ctx, genesis_wire, v);
-        self.post_op(&account_id, body)
+        self.post_op_with_attestation(&account_id, body, self.attestation.as_deref())
     }
 }
 

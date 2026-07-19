@@ -1514,7 +1514,7 @@ async fn run() -> RigResult<()> {
         &mut session.consumer,
         session.route,
         10,
-        json!({ "method": "engram.enroll", "params": {} }),
+        json!({ "method": "engram.enroll", "params": {"localOnly": true} }),
     )
     .await;
     let (recovery_code, account_hex) = match enroll {

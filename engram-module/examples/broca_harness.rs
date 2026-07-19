@@ -983,7 +983,7 @@ impl Harness {
             &mut wire.consumer,
             wire.route,
             2,
-            json!({"method":"engram.enroll","params":{}}),
+            json!({"method":"engram.enroll","params":{"localOnly": true}}),
         )
         .await?;
         let account = enroll["account"]
