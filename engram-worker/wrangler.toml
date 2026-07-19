@@ -29,8 +29,9 @@ binding = "ENGRAM_OBJECTS"
 bucket_name = "engram-objects"
 
 [vars]
-# Pre-prod posture: inline static JWKS fixture (CKCRED-published shape).
-# Production replaces this with ACCOUNT_JWKS_URL once
-# account.cortexkit.io serves /.well-known/jwks.json live.
-# ACCOUNT_JWKS = '{"keys":[...]}'    # set per environment
-# ACCOUNT_JWKS_URL = "https://account.cortexkit.io/.well-known/jwks.json"
+# Production posture (cutover 2026-07-19): live CKCRED JWKS + genesis
+# attestation enforcement. Rollback = re-mint the fixture JWKS from the
+# dev seed into the ACCOUNT_JWKS secret (it takes precedence over the
+# URL) and unset enforcement.
+ACCOUNT_JWKS_URL = "https://account.cortexkit.io/.well-known/jwks.json"
+ENGRAM_ENFORCE_ATTESTATION = "1"

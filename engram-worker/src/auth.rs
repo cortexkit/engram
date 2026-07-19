@@ -22,9 +22,18 @@ pub const ATTESTATION_HEADER: &str = "x-engram-enable-attestation";
 /// the prod cutover via the ENGRAM_ENFORCE_ATTESTATION env var (same
 /// gate as the JWKS swap) — OFF in the pre-prod fixture posture so the
 /// module's own genesis path works before the enable-ceremony UX ships.
+/// Accept any conventional truthy spelling so the deploy value and the
+/// runbook cannot silently disagree (a "1" that reads as off would leave the
+/// genesis squatting gate open — the exact failure this flag exists to
+/// prevent).
+pub fn is_truthy(value: &str) -> bool {
+    let value = value.trim().to_ascii_lowercase();
+    value == "true" || value == "1" || value == "on" || value == "yes"
+}
+
 pub fn attestation_enforced(env: &Env) -> bool {
     env.var("ENGRAM_ENFORCE_ATTESTATION")
-        .map(|v| v.to_string() == "true")
+        .map(|v| is_truthy(&v.to_string()))
         .unwrap_or(false)
 }
 
@@ -111,5 +120,20 @@ pub async fn verify_request_jwt(
     match verify_jwt(token, &jwks, EXPECTED_ISS, EXPECTED_AUD, now) {
         Ok(claims) => Ok(claims),
         Err(_) => Err(Response::error("invalid token", 401)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_truthy;
+
+    #[test]
+    fn enforcement_flag_accepts_every_conventional_spelling() {
+        for on in ["1", "true", "TRUE", "on", "Yes", " 1 "] {
+            assert!(is_truthy(on), "{on:?} must enable enforcement");
+        }
+        for off in ["0", "false", "off", "no", ""] {
+            assert!(!is_truthy(off), "{off:?} must not enable enforcement");
+        }
     }
 }
