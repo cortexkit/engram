@@ -590,6 +590,11 @@ impl CloudTarget {
         let subject = value["sub"]
             .as_str()
             .ok_or_else(|| CloudError::Http("JWT subject missing".into()))?;
+        // Prod subs are CKCRED account ULIDs; the dev fixture minted hex.
+        // Both decode to the same 16 account-id bytes.
+        if let Some(bytes) = engram_core::ulid::decode(subject) {
+            return Ok(bytes);
+        }
         hex_to_array(subject)
             .ok_or_else(|| CloudError::Http("JWT subject is not an account id".into()))
     }
