@@ -564,6 +564,42 @@ pub fn token_hash(canonical_body: &[u8]) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
+/// Encode the sealed header-archive plaintext as a canonical length-prefixed
+/// list. The session writer uses these exact bytes for the R2 object that a
+/// fold marker protects.
+pub fn encode_header_archive(headers: &[Vec<u8>]) -> Vec<u8> {
+    let mut out =
+        Vec::with_capacity(4 + headers.iter().map(|header| 4 + header.len()).sum::<usize>());
+    put_u32(&mut out, headers.len() as u32);
+    for header in headers {
+        put_u32(&mut out, header.len() as u32);
+        out.extend_from_slice(header);
+    }
+    out
+}
+
+/// Decode a canonical header-archive plaintext without interpreting its
+/// individual canonical ancestry-header records.
+pub fn decode_header_archive(bytes: &[u8]) -> Result<Vec<Vec<u8>>, TokenError> {
+    let mut cursor = Cursor::new(bytes);
+    let count = cursor.u32()? as usize;
+    if count == 0 || count > HEADER_INTERVAL_LIMIT {
+        return Err(TokenError::Malformed);
+    }
+    let mut headers = Vec::with_capacity(count);
+    for _ in 0..count {
+        let length = cursor.u32()? as usize;
+        if length == 0 || length > MAX_HEADER_BYTES {
+            return Err(TokenError::Malformed);
+        }
+        headers.push(cursor.bytes_exact(length)?.to_vec());
+    }
+    if !cursor.done() {
+        return Err(TokenError::Malformed);
+    }
+    Ok(headers)
+}
+
 fn decode_header_body(bytes: &[u8]) -> Result<TokenHeaderBody, TokenError> {
     let mut c = Cursor::new(bytes);
     let fmt = c.u8()?;
@@ -741,7 +777,10 @@ mod tests {
         let h =
             AncestryHeader::sign(signed.body.header_body().unwrap(), [3; 32], None, &key).unwrap();
         assert!(h.verify(&key.verifying_key()));
-        assert_eq!(AncestryHeader::decode(&h.canonical_bytes().unwrap()).unwrap(), h);
+        assert_eq!(
+            AncestryHeader::decode(&h.canonical_bytes().unwrap()).unwrap(),
+            h
+        );
         let mut changed = h.clone();
         changed.token_blob_b3[0] ^= 1;
         assert!(!changed.verify(&key.verifying_key()));
@@ -762,5 +801,24 @@ mod tests {
         assert_eq!(body.canonical_bytes(), Err(TokenError::OverCap));
         body.tails.truncate(MAX_TOKEN_TAILS);
         assert!(body.canonical_bytes().is_ok());
+    }
+
+    #[test]
+    fn header_archive_round_trips_and_rejects_invalid_lengths() {
+        let key = SigningKey::from_bytes(&[42; 32]);
+        let header = AncestryHeader::sign(body().header_body().unwrap(), [3; 32], None, &key)
+            .unwrap()
+            .canonical_bytes()
+            .unwrap();
+        let archive = encode_header_archive(&[header.clone(), header.clone()]);
+        assert_eq!(
+            decode_header_archive(&archive).unwrap(),
+            vec![header.clone(), header]
+        );
+        assert!(decode_header_archive(&[]).is_err());
+        assert!(decode_header_archive(&encode_header_archive(&[])).is_err());
+        for length in 0..archive.len() {
+            assert!(decode_header_archive(&archive[..length]).is_err());
+        }
     }
 }

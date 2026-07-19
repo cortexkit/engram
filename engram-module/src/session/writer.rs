@@ -14,6 +14,13 @@ pub const FOLD_BARRIERS: u64 = 64;
 pub const FOLD_IDLE: Duration = Duration::from_secs(30 * 60);
 pub const FOLD_TAIL_BYTES: u64 = 4 * 1024 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PersistedFoldState {
+    pub barrier_count: u64,
+    pub tail_bytes: u64,
+    pub last_fold_unix_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealedIncrement {
     pub first_seq: u64,
@@ -64,11 +71,7 @@ impl WalSource for StoreWalSource<'_> {
         self.store.session_wal_watermark(self.session_ref)
     }
 
-    fn read_sealed(
-        &self,
-        from_seq: u64,
-        through_seq: u64,
-    ) -> Result<SealedIncrement, Self::Error> {
+    fn read_sealed(&self, from_seq: u64, through_seq: u64) -> Result<SealedIncrement, Self::Error> {
         Ok(SealedIncrement {
             first_seq: from_seq,
             last_seq: through_seq,
@@ -103,11 +106,7 @@ pub trait TokenCasPublisher {
     /// Submit the CAS acknowledging `ack_through_seq`, returning the
     /// authorization sequence the DO minted for THIS operation — which the
     /// next CAS must in turn acknowledge (the §10 N8 unresolved-op loop).
-    fn cas(
-        &mut self,
-        request: TokenCasRequest,
-        ack_through_seq: u64,
-    ) -> Result<u64, UploadError>;
+    fn cas(&mut self, request: TokenCasRequest, ack_through_seq: u64) -> Result<u64, UploadError>;
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -134,6 +133,7 @@ pub struct WriterLoop<W, U> {
     barrier_count_since_fold: u64,
     tail_bytes_since_fold: u64,
     last_fold: Instant,
+    last_fold_unix_ms: u64,
     debounce: Duration,
     retry_after: Option<Instant>,
 }
@@ -163,6 +163,33 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
         last_claim_seq: u64,
         uploaded_through: u64,
     ) -> Self {
+        Self::new_with_fold_state(
+            session_ref,
+            wal,
+            uploader,
+            now,
+            last_claim_seq,
+            uploaded_through,
+            PersistedFoldState {
+                barrier_count: 0,
+                tail_bytes: 0,
+                last_fold_unix_ms: 0,
+            },
+        )
+    }
+
+    pub fn new_with_fold_state(
+        session_ref: [u8; 16],
+        wal: W,
+        uploader: U,
+        now: Instant,
+        last_claim_seq: u64,
+        uploaded_through: u64,
+        fold_state: PersistedFoldState,
+    ) -> Self {
+        let elapsed =
+            Duration::from_millis(unix_now_ms().saturating_sub(fold_state.last_fold_unix_ms));
+        let last_fold = now.checked_sub(elapsed).unwrap_or(now);
         Self {
             wal,
             uploader,
@@ -172,9 +199,10 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
             pending: VecDeque::new(),
             completed_uploads: Vec::new(),
             next_claim_seq: last_claim_seq.saturating_add(1),
-            barrier_count_since_fold: 0,
-            tail_bytes_since_fold: 0,
-            last_fold: now,
+            barrier_count_since_fold: fold_state.barrier_count,
+            tail_bytes_since_fold: fold_state.tail_bytes,
+            last_fold,
+            last_fold_unix_ms: fold_state.last_fold_unix_ms,
             debounce: Duration::from_millis(250),
             retry_after: None,
         }
@@ -186,6 +214,15 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
 
     pub fn last_claim_seq(&self) -> u64 {
         self.next_claim_seq.saturating_sub(1)
+    }
+
+    /// Reserve the current claim sequence for a non-tail session object. The
+    /// caller persists it only after the accompanying token CAS succeeds so a
+    /// retry can reproduce the immutable object id.
+    pub fn consume_claim_seq(&mut self) -> u64 {
+        let claim_seq = self.next_claim_seq;
+        self.next_claim_seq = self.next_claim_seq.saturating_add(1);
+        claim_seq
     }
 
     pub fn load_claim_seq(
@@ -207,6 +244,36 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
         session_ref: [u8; 16],
     ) -> Result<u64, engram_store::EngramStoreError> {
         Ok(store.writer_uploaded_through(session_ref)?.unwrap_or(0))
+    }
+
+    pub fn load_fold_state(
+        store: &engram_store::EngramStore,
+        session_ref: [u8; 16],
+    ) -> Result<PersistedFoldState, engram_store::EngramStoreError> {
+        Ok(store
+            .writer_fold_state(session_ref)?
+            .map(|state| PersistedFoldState {
+                barrier_count: state.barrier_count,
+                tail_bytes: state.tail_bytes,
+                last_fold_unix_ms: state.last_fold_unix_ms,
+            })
+            .unwrap_or(PersistedFoldState {
+                barrier_count: 0,
+                tail_bytes: 0,
+                last_fold_unix_ms: 0,
+            }))
+    }
+
+    pub fn persist_fold_state(
+        &self,
+        store: &engram_store::EngramStore,
+    ) -> Result<(), engram_store::EngramStoreError> {
+        store.put_writer_fold_state(&engram_store::WriterFoldState {
+            session_ref: self.session_ref,
+            barrier_count: self.barrier_count_since_fold,
+            tail_bytes: self.tail_bytes_since_fold,
+            last_fold_unix_ms: self.last_fold_unix_ms,
+        })
     }
 
     pub fn uploaded_through(&self) -> u64 {
@@ -361,14 +428,18 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
         self.barrier_count_since_fold = 0;
         self.tail_bytes_since_fold = 0;
         self.last_fold = now;
+        self.last_fold_unix_ms = unix_now_ms();
     }
 }
 
-fn tail_object_id(
-    session_ref: [u8; 16],
-    claim_seq: u64,
-    increment: &SealedIncrement,
-) -> [u8; 16] {
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn tail_object_id(session_ref: [u8; 16], claim_seq: u64, increment: &SealedIncrement) -> [u8; 16] {
     let mut material = Vec::with_capacity(16 + 8 + 16);
     material.extend_from_slice(b"engram/v1/tail");
     material.extend_from_slice(&session_ref);
@@ -542,11 +613,7 @@ mod tests {
             self.uploads.lock().unwrap().push(upload);
             Ok(())
         }
-        fn finalize_tail(
-            &mut self,
-            _: [u8; 16],
-            claim_seq: u64,
-        ) -> Result<(), UploadError> {
+        fn finalize_tail(&mut self, _: [u8; 16], claim_seq: u64) -> Result<(), UploadError> {
             self.events
                 .lock()
                 .unwrap()
@@ -642,11 +709,9 @@ mod tests {
         let uploads = Arc::new(Mutex::new(Vec::new()));
         let now = Instant::now();
 
-        let last_claim = WriterLoop::<StoreWalSource<'_>, RecordingUpload>::load_claim_seq(
-            &store,
-            session_ref,
-        )
-        .unwrap();
+        let last_claim =
+            WriterLoop::<StoreWalSource<'_>, RecordingUpload>::load_claim_seq(&store, session_ref)
+                .unwrap();
         let uploaded_through =
             WriterLoop::<StoreWalSource<'_>, RecordingUpload>::load_uploaded_through(
                 &store,
@@ -685,11 +750,9 @@ mod tests {
         assert_eq!(store.writer_claim_seq(session_ref).unwrap(), Some(1));
         assert_eq!(store.writer_uploaded_through(session_ref).unwrap(), Some(1));
         store.append_session_wal(session_ref, b"second").unwrap();
-        let last_claim = WriterLoop::<StoreWalSource<'_>, RecordingUpload>::load_claim_seq(
-            &store,
-            session_ref,
-        )
-        .unwrap();
+        let last_claim =
+            WriterLoop::<StoreWalSource<'_>, RecordingUpload>::load_claim_seq(&store, session_ref)
+                .unwrap();
         let uploaded_through =
             WriterLoop::<StoreWalSource<'_>, RecordingUpload>::load_uploaded_through(
                 &store,

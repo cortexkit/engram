@@ -614,13 +614,8 @@ fn gateway_header_hash_chain_accepts_three_tokens_and_rejects_bad_links() {
 
     let mut genesis = Fixture::new();
     let first = body(1, 1, HOLDER);
-    let (blob, header) = token_fixture_with_predecessor(
-        &first,
-        [0xA1; 16],
-        &genesis.device,
-        None,
-        [1; 32],
-    );
+    let (blob, header) =
+        token_fixture_with_predecessor(&first, [0xA1; 16], &genesis.device, None, [1; 32]);
     let op = TokenCasRequest {
         expected_term: 1,
         expected_blob_b3: [0; 32],
@@ -631,17 +626,15 @@ fn gateway_header_hash_chain_accepts_three_tokens_and_rejects_bad_links() {
     }
     .encode()
     .unwrap();
-    assert_eq!(genesis.execute_token(op, HOLDER, 1, 0), Err(SessionError::Conflict));
+    assert_eq!(
+        genesis.execute_token(op, HOLDER, 1, 0),
+        Err(SessionError::Conflict)
+    );
 
     let snapshot = fx.gateway.snapshot();
     let fourth = body(4, 1, HOLDER);
-    let (blob, header) = token_fixture_with_predecessor(
-        &fourth,
-        [0xA4; 16],
-        &fx.device,
-        None,
-        [0xFE; 32],
-    );
+    let (blob, header) =
+        token_fixture_with_predecessor(&fourth, [0xA4; 16], &fx.device, None, [0xFE; 32]);
     let op = TokenCasRequest {
         expected_term: 1,
         expected_blob_b3: snapshot.registers.current_blob_b3,
@@ -652,7 +645,10 @@ fn gateway_header_hash_chain_accepts_three_tokens_and_rejects_bad_links() {
     }
     .encode()
     .unwrap();
-    assert_eq!(fx.execute_token(op, HOLDER, 4, 3), Err(SessionError::Conflict));
+    assert_eq!(
+        fx.execute_token(op, HOLDER, 4, 3),
+        Err(SessionError::Conflict)
+    );
 }
 
 #[test]
@@ -877,14 +873,17 @@ fn gateway_interval_overflow_requires_fold_and_binds_archive_union() {
         fx.execute_body(valid, HOLDER, bad_auth + 1, auth - 1),
         Ok(SessionResult::TokenCasAccepted { token_seq: 65 })
     );
-    assert!(fx.gateway.snapshot().header_interval.is_empty());
+    // The fold header begins the next interval. Putting it in the archive it
+    // authenticates would make the sealed archive self-referential.
+    assert_eq!(fx.gateway.snapshot().header_interval.len(), 1);
     assert_eq!(
         fx.gateway.snapshot().registers.cumulative_archive_index,
         vec![[0xF1; 16]]
     );
     let reloaded = SessionGateway::load(GatewayState::from_hydration(fx.gateway.snapshot()))
-        .expect("archive containing its sealing header reloads");
-    assert_eq!(reloaded.snapshot().header_archives[&[0xF1; 16]].len(), 65);
+        .expect("archive of prior headers and live fold header reload");
+    assert_eq!(reloaded.snapshot().header_archives[&[0xF1; 16]].len(), 64);
+    assert_eq!(reloaded.snapshot().header_interval.len(), 1);
 }
 
 #[test]
@@ -1088,13 +1087,14 @@ fn gateway_batch_floor_counts_only_novel_successes_and_burns_nothing_on_429() {
         auth,
         [auth as u8; 16],
     );
-    let retry_after_do_ms = match fx
-        .gateway
-        .execute(&req, &ninth_body, &handle, &fx.device.verifying_key(), 8)
-    {
-        Err(SessionError::BatchFloor { retry_after_do_ms }) => retry_after_do_ms,
-        other => panic!("expected relative batch-floor retry, got {other:?}"),
-    };
+    let retry_after_do_ms =
+        match fx
+            .gateway
+            .execute(&req, &ninth_body, &handle, &fx.device.verifying_key(), 8)
+        {
+            Err(SessionError::BatchFloor { retry_after_do_ms }) => retry_after_do_ms,
+            other => panic!("expected relative batch-floor retry, got {other:?}"),
+        };
     assert!(retry_after_do_ms < engram_core::cloud::session_gateway::BATCH_WINDOW_MS);
     assert!(!fx
         .gateway

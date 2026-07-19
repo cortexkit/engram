@@ -745,7 +745,7 @@ impl EngramState {
             "cloud": "pending: wrapper + genesis upload run when the cloud plane deploys",
         }))
     }
-        fn enroll_request(
+    fn enroll_request(
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
@@ -841,7 +841,12 @@ impl EngramState {
                 device_key.verifying_key().to_bytes(),
                 existing.responder_ephemeral_secret,
             )
-            .map_err(|e| ("challenge_invalid".into(), format!("persisted challenge: {e}")))?;
+            .map_err(|e| {
+                (
+                    "challenge_invalid".into(),
+                    format!("persisted challenge: {e}"),
+                )
+            })?;
             if material.challenge_wire != existing.challenge_blob
                 || material.transcript_hash != existing.transcript_hash
             {
@@ -929,17 +934,20 @@ impl EngramState {
                     "persisted enrollment intent belongs to another account".into(),
                 ));
             }
-            let request_digest = engram_core::enrollment::EnrollmentRequest::digest(
-                &intent.request_blob,
-            );
-            let challenge_digest = engram_core::enrollment::EnrollmentChallenge::digest(
-                &intent.challenge_blob,
-            );
+            let request_digest =
+                engram_core::enrollment::EnrollmentRequest::digest(&intent.request_blob);
+            let challenge_digest =
+                engram_core::enrollment::EnrollmentChallenge::digest(&intent.challenge_blob);
             let transcript_hash = engram_core::enrollment::transcript_hash(
                 &intent.request_blob,
                 &intent.challenge_blob,
             )
-            .map_err(|e| ("intent_invalid".into(), format!("persisted transcript: {e}")))?;
+            .map_err(|e| {
+                (
+                    "intent_invalid".into(),
+                    format!("persisted transcript: {e}"),
+                )
+            })?;
             if intent.challenge_id != challenge_digest
                 || intent.request_digest != request_digest
                 || intent.transcript_hash != transcript_hash
@@ -958,11 +966,17 @@ impl EngramState {
                     "enrollment_expired".into(),
                     "the enrollment challenge is missing or expired".into(),
                 ))?;
-            let request = engram_core::enrollment::EnrollmentRequest::decode(&challenge.request_blob)
-                .map_err(|e| ("invalid_request".into(), format!("persisted request: {e}")))?;
+            let request =
+                engram_core::enrollment::EnrollmentRequest::decode(&challenge.request_blob)
+                    .map_err(|e| ("invalid_request".into(), format!("persisted request: {e}")))?;
             let parsed_challenge =
                 engram_core::enrollment::EnrollmentChallenge::decode(&challenge.challenge_blob)
-                    .map_err(|e| ("challenge_invalid".into(), format!("persisted challenge: {e}")))?;
+                    .map_err(|e| {
+                        (
+                            "challenge_invalid".into(),
+                            format!("persisted challenge: {e}"),
+                        )
+                    })?;
             if engram_core::enrollment::EnrollmentChallenge::digest(&challenge.challenge_blob)
                 != challenge.challenge_id
                 || parsed_challenge.request_digest
@@ -1019,11 +1033,15 @@ impl EngramState {
             // duplicate ROSTER_ADD, and without the persisted intent this
             // ceremony cannot prove it authored the existing record, so it
             // must not re-deliver a transfer either.
-            if roster.devices.contains_key(&request.initiator_signing_public) {
+            if roster
+                .devices
+                .contains_key(&request.initiator_signing_public)
+            {
                 return Err((
                     "already_enrolled".into(),
                     "this device key is already on the roster and no matching enrollment intent \
-                     exists to resume; start a fresh enrollment".into(),
+                     exists to resume; start a fresh enrollment"
+                        .into(),
                 ));
             }
             let device_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
@@ -1245,11 +1263,8 @@ impl EngramState {
             )
         })?;
         if challenge.transcript_hash
-            != engram_core::enrollment::transcript_hash(
-                &pending.request_blob,
-                &challenge_blob,
-            )
-            .map_err(|e| ("challenge_invalid".into(), format!("transcript: {e}")))?
+            != engram_core::enrollment::transcript_hash(&pending.request_blob, &challenge_blob)
+                .map_err(|e| ("challenge_invalid".into(), format!("transcript: {e}")))?
         {
             return Err((
                 "challenge_invalid".into(),
@@ -1915,6 +1930,8 @@ impl EngramState {
         {
             return Ok(0);
         }
+        reconcile_pending_fold(store, target, ks, session_ref)
+            .map_err(|error| ("writer_fold_failed".into(), error))?;
         let account_generation = target
             .current_generation(&ks.account_id)
             .map_err(|error| ("writer_cloud_failed".into(), format!("{error:?}")))?;
@@ -1940,14 +1957,20 @@ impl EngramState {
             session::lease_driver::CloudTailUploader,
         >::load_uploaded_through(store, session_ref)
         .map_err(store_error)?;
+        let fold_state = session::writer::WriterLoop::<
+            session::writer::StoreWalSource<'_>,
+            session::lease_driver::CloudTailUploader,
+        >::load_fold_state(store, session_ref)
+        .map_err(store_error)?;
         let now = std::time::Instant::now();
-        let mut writer = session::writer::WriterLoop::new_with_state(
+        let mut writer = session::writer::WriterLoop::new_with_fold_state(
             session_ref,
             wal,
             uploader,
             now,
             last_claim_seq,
             uploaded_through,
+            fold_state,
         );
         writer
             .barrier()
@@ -1958,6 +1981,7 @@ impl EngramState {
             .map_err(|error| ("writer_upload_failed".into(), error.to_string()))?;
         let completed = writer.take_completed_uploads();
         if completed.is_empty() {
+            writer.persist_fold_state(store).map_err(store_error)?;
             return Ok(uploaded);
         }
 
@@ -2046,20 +2070,104 @@ impl EngramState {
             holder: ks.device_pseudonym,
             predecessor_header_hash,
         };
-        let token =
-            session::writer::build_checkpoint_token(&build_context, body, &holder_key, None)
-                .map_err(|error| ("writer_token_failed".into(), format!("{error:?}")))?;
+        let mut fold_marker = None;
+        if writer.fold_due(now) {
+            let header_interval = read_session_header_interval(target, ks.account_id, session_ref)
+                .map_err(|error| ("writer_fold_failed".into(), error))?;
+            // A fold archives only previous headers. The current fold header
+            // begins the next live interval, so the first token has no archive
+            // to seal yet and remains eligible for the following fold.
+            if !header_interval.is_empty() {
+                let archive = engram_core::cloud::token::encode_header_archive(&header_interval);
+                let server_ids = session_archive_ids(&status)
+                    .map_err(|error| ("writer_fold_failed".into(), error))?;
+                let stored_index = store
+                    .writer_cumulative_archive_index(session_ref)
+                    .map_err(store_error)?
+                    .unwrap_or_default();
+                let mut cumulative_index = decode_cumulative_archive_index(&stored_index)
+                    .map_err(|error| ("writer_fold_failed".into(), error))?;
+                let stored_ids: Vec<_> = cumulative_index
+                    .iter()
+                    .map(|reference| reference.object_id)
+                    .collect();
+                if stored_ids != server_ids {
+                    if !stored_ids.is_empty() {
+                        return Err((
+                            "writer_fold_failed".into(),
+                            "local cumulative archive index disagrees with the session status"
+                                .into(),
+                        ));
+                    }
+                    cumulative_index = reconstruct_archive_index(target, &server_ids)
+                        .map_err(|error| ("writer_fold_failed".into(), error))?;
+                    store
+                        .put_writer_cumulative_archive_index(
+                            session_ref,
+                            &encode_cumulative_archive_index(&cumulative_index)
+                                .map_err(|error| ("writer_fold_failed".into(), error))?,
+                        )
+                        .map_err(store_error)?;
+                }
+
+                let claim_seq = writer.consume_claim_seq();
+                let (archive_upload, archive_ref) = prepare_header_archive_upload(
+                    ks.account_id,
+                    ks.keyset_id,
+                    key_epoch,
+                    bmk,
+                    session_ref,
+                    claim_seq,
+                    &archive,
+                )
+                .map_err(|error| ("writer_fold_failed".into(), error))?;
+                cumulative_index.push(archive_ref.clone());
+                cumulative_index.sort_by_key(|reference| reference.object_id);
+                let encoded_index = encode_cumulative_archive_index(&cumulative_index)
+                    .map_err(|error| ("writer_fold_failed".into(), error))?;
+                if let Some(pending) = store
+                    .pending_writer_fold(session_ref)
+                    .map_err(store_error)?
+                {
+                    if pending.claim_seq != claim_seq || pending.archive_index != encoded_index {
+                        return Err((
+                            "writer_fold_failed".into(),
+                            "pending fold cannot be reproduced from the current session state"
+                                .into(),
+                        ));
+                    }
+                } else {
+                    store
+                        .put_pending_writer_fold(session_ref, claim_seq, &encoded_index)
+                        .map_err(store_error)?;
+                }
+                target
+                    .put_session_tail(ks.account_id, account_generation, &archive_upload)
+                    .map_err(|error| ("writer_fold_failed".into(), format!("{error:?}")))?;
+                fold_marker = Some(
+                    engram_core::cloud::token::FoldMarker::new(archive_ref, cumulative_index)
+                        .map_err(|error| ("writer_fold_failed".into(), format!("{error:?}")))?,
+                );
+            }
+        }
+        let token = session::writer::build_checkpoint_token(
+            &build_context,
+            body,
+            &holder_key,
+            fold_marker.as_ref(),
+        )
+        .map_err(|error| ("writer_token_failed".into(), format!("{error:?}")))?;
         let protected_union =
             engram_core::cloud::session_gateway::TokenCasRequest::protected_union_for(
                 &token.body,
-                None,
+                fold_marker.as_ref(),
             )
             .map_err(|error| ("writer_token_failed".into(), format!("{error:?}")))?;
         let request = session::writer::token_cas_request(
             term,
             expected_blob_b3,
             token,
-            None,
+            fold_marker.clone(),
             protected_union,
         );
         let mut publisher = session::lease_driver::CloudTokenCasPublisher {
@@ -2089,6 +2197,13 @@ impl EngramState {
         writer
             .persist_uploaded_through(store)
             .map_err(store_error)?;
+        if fold_marker.is_some() {
+            writer.mark_fold_published(now);
+            store
+                .commit_pending_writer_fold(session_ref)
+                .map_err(store_error)?;
+        }
+        writer.persist_fold_state(store).map_err(store_error)?;
         Ok(uploaded)
     }
 
@@ -2976,7 +3091,10 @@ fn decode_blob(params: &serde_json::Value, field: &str) -> Result<Vec<u8>, (Stri
     ))
 }
 
-fn decode_fixed_blob(params: &serde_json::Value, field: &str) -> Result<[u8; 32], (String, String)> {
+fn decode_fixed_blob(
+    params: &serde_json::Value,
+    field: &str,
+) -> Result<[u8; 32], (String, String)> {
     let value = decode_blob(params, field)?;
     value.try_into().map_err(|_| {
         (
@@ -3262,6 +3380,279 @@ fn hex_to_32(s: &str) -> Option<[u8; 32]> {
         out[i] = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
     }
     Some(out)
+}
+
+const OBJ_REF_WIRE_BYTES: usize = 16 + 32 + 1 + 4 + 8;
+
+/// Encode locally persisted archive references. The session status endpoint
+/// exposes only object ids, so the writer retains the authenticated
+/// references required by its next fold marker.
+fn encode_cumulative_archive_index(
+    references: &[engram_core::cloud::token::ObjRef],
+) -> Result<Vec<u8>, String> {
+    if references.len() > engram_core::cloud::token::MAX_CUMULATIVE_ARCHIVES {
+        return Err("cumulative archive index exceeds the protocol cap".into());
+    }
+    let mut bytes = Vec::with_capacity(4 + OBJ_REF_WIRE_BYTES * references.len());
+    bytes.extend_from_slice(&(references.len() as u32).to_le_bytes());
+    for reference in references {
+        bytes.extend_from_slice(&reference.object_id);
+        bytes.extend_from_slice(&reference.digest);
+        bytes.push(reference.encoding_id);
+        bytes.extend_from_slice(&reference.key_epoch.to_le_bytes());
+        bytes.extend_from_slice(&reference.raw_len.to_le_bytes());
+    }
+    Ok(bytes)
+}
+
+fn decode_cumulative_archive_index(
+    bytes: &[u8],
+) -> Result<Vec<engram_core::cloud::token::ObjRef>, String> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let count_bytes: [u8; 4] = bytes
+        .get(..4)
+        .ok_or_else(|| "cumulative archive index is truncated".to_string())?
+        .try_into()
+        .map_err(|_| "cumulative archive index is malformed".to_string())?;
+    let count = u32::from_le_bytes(count_bytes) as usize;
+    if count > engram_core::cloud::token::MAX_CUMULATIVE_ARCHIVES
+        || bytes.len() != 4 + count * OBJ_REF_WIRE_BYTES
+    {
+        return Err("cumulative archive index is malformed".into());
+    }
+    let mut references = Vec::with_capacity(count);
+    let mut at = 4;
+    for _ in 0..count {
+        let object_id = bytes[at..at + 16]
+            .try_into()
+            .map_err(|_| "cumulative archive index is malformed".to_string())?;
+        at += 16;
+        let digest = bytes[at..at + 32]
+            .try_into()
+            .map_err(|_| "cumulative archive index is malformed".to_string())?;
+        at += 32;
+        let encoding_id = bytes[at];
+        at += 1;
+        let key_epoch = u32::from_le_bytes(
+            bytes[at..at + 4]
+                .try_into()
+                .map_err(|_| "cumulative archive index is malformed".to_string())?,
+        );
+        at += 4;
+        let raw_len = u64::from_le_bytes(
+            bytes[at..at + 8]
+                .try_into()
+                .map_err(|_| "cumulative archive index is malformed".to_string())?,
+        );
+        at += 8;
+        references.push(engram_core::cloud::token::ObjRef {
+            object_id,
+            digest,
+            encoding_id,
+            key_epoch,
+            raw_len,
+        });
+    }
+    if references
+        .windows(2)
+        .any(|pair| pair[0].object_id >= pair[1].object_id)
+    {
+        return Err("cumulative archive index is not canonical".into());
+    }
+    Ok(references)
+}
+
+fn session_archive_ids(status: &serde_json::Value) -> Result<Vec<[u8; 16]>, String> {
+    status["cumulativeArchiveIndex"]
+        .as_array()
+        .ok_or_else(|| "session status has no cumulative archive index".to_string())?
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .and_then(hex_to_16)
+                .ok_or_else(|| "session status contains an invalid archive id".to_string())
+        })
+        .collect()
+}
+
+fn read_session_header_interval(
+    target: &cloud::CloudTarget,
+    account_id: [u8; 16],
+    session_ref: [u8; 16],
+) -> Result<Vec<Vec<u8>>, String> {
+    let token = target
+        .session_token(account_id, session_ref)
+        .map_err(|error| format!("session token read failed: {error:?}"))?;
+    token["headerInterval"]
+        .as_array()
+        .ok_or_else(|| "session token has no header interval".to_string())?
+        .iter()
+        .map(|value| {
+            let bytes = value
+                .as_str()
+                .and_then(hex_decode)
+                .ok_or_else(|| "session token contains an invalid header".to_string())?;
+            engram_core::cloud::token::AncestryHeader::decode(&bytes)
+                .map_err(|error| format!("session token header is malformed: {error:?}"))?;
+            Ok(bytes)
+        })
+        .collect()
+}
+
+fn header_archive_object_id(session_ref: [u8; 16], claim_seq: u64, archive: &[u8]) -> [u8; 16] {
+    let mut material = Vec::with_capacity(16 + 8 + 32 + 24);
+    material.extend_from_slice(b"engram/v1/header-archive");
+    material.extend_from_slice(&session_ref);
+    material.extend_from_slice(&claim_seq.to_le_bytes());
+    material.extend_from_slice(blake3::hash(archive).as_bytes());
+    blake3::hash(&material).as_bytes()[..16].try_into().unwrap()
+}
+
+fn prepare_header_archive_upload(
+    account_id: [u8; 16],
+    keyset_id: [u8; 16],
+    key_epoch: u32,
+    bmk: [u8; 32],
+    session_ref: [u8; 16],
+    claim_seq: u64,
+    archive: &[u8],
+) -> Result<
+    (
+        session::writer::TailUpload,
+        engram_core::cloud::token::ObjRef,
+    ),
+    String,
+> {
+    let object_id = header_archive_object_id(session_ref, claim_seq, archive);
+    let context = engram_core::envelope::ObjectContext {
+        account_id,
+        keyset_id,
+        object_id,
+        object_type: engram_core::envelope::ObjectType::TokenHeaderArchive,
+        key_epoch,
+        encoding: engram_core::envelope::Encoding::Raw,
+    };
+    let mut nonce_material = Vec::with_capacity(51);
+    nonce_material.extend_from_slice(b"engram/header-archive-nonce");
+    nonce_material.extend_from_slice(&object_id);
+    nonce_material.extend_from_slice(&claim_seq.to_le_bytes());
+    let nonce: [u8; 24] = blake3::hash(&nonce_material).as_bytes()[..24]
+        .try_into()
+        .unwrap();
+    let sealed = engram_core::envelope::seal(&bmk, &context, &nonce, archive)
+        .map_err(|error| format!("header archive sealing failed: {error:?}"))?;
+    let reference = engram_core::cloud::token::ObjRef {
+        object_id,
+        digest: *blake3::hash(&sealed).as_bytes(),
+        encoding_id: engram_core::envelope::Encoding::Raw as u8,
+        key_epoch,
+        raw_len: sealed.len() as u64,
+    };
+    Ok((
+        session::writer::TailUpload {
+            object_id,
+            session_ref,
+            claim_seq,
+            first_seq: 0,
+            last_seq: 0,
+            bytes: sealed,
+        },
+        reference,
+    ))
+}
+
+fn reconstruct_archive_index(
+    target: &cloud::CloudTarget,
+    archive_ids: &[[u8; 16]],
+) -> Result<Vec<engram_core::cloud::token::ObjRef>, String> {
+    let mut references = Vec::with_capacity(archive_ids.len());
+    for object_id in archive_ids {
+        let wire = target
+            .get_object(object_id)
+            .map_err(|error| format!("header archive fetch failed: {error:?}"))?
+            .ok_or_else(|| "header archive is absent from object storage".to_string())?;
+        let header = engram_core::envelope::parse_header(&wire)
+            .map_err(|_| "header archive envelope is malformed".to_string())?;
+        if header.object_type != engram_core::envelope::ObjectType::TokenHeaderArchive
+            || header.encoding != engram_core::envelope::Encoding::Raw
+        {
+            return Err("header archive has an unexpected envelope context".into());
+        }
+        references.push(engram_core::cloud::token::ObjRef {
+            object_id: *object_id,
+            digest: *blake3::hash(&wire).as_bytes(),
+            encoding_id: header.encoding as u8,
+            key_epoch: header.key_epoch,
+            raw_len: wire.len() as u64,
+        });
+    }
+    references.sort_by_key(|reference| reference.object_id);
+    Ok(references)
+}
+
+fn reconcile_pending_fold(
+    store: &engram_store::EngramStore,
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    session_ref: [u8; 16],
+) -> Result<(), String> {
+    let Some(pending) = store
+        .pending_writer_fold(session_ref)
+        .map_err(|error| format!("pending fold read failed: {error:?}"))?
+    else {
+        return Ok(());
+    };
+    let expected_index = decode_cumulative_archive_index(&pending.archive_index)?;
+    let status = target
+        .session_status(ks.account_id, session_ref)
+        .map_err(|error| format!("session status read failed: {error:?}"))?;
+    let status_ids = session_archive_ids(&status)?;
+    let expected_ids: Vec<_> = expected_index
+        .iter()
+        .map(|reference| reference.object_id)
+        .collect();
+    if status["lastCasWasFold"] != serde_json::Value::Bool(true) || status_ids != expected_ids {
+        return Ok(());
+    }
+    let token_seq = status["tokenSeq"]
+        .as_u64()
+        .ok_or_else(|| "session status has no token sequence".to_string())?;
+    let (_, token) = read_current_session_token(target, ks, session_ref)?
+        .ok_or_else(|| "fold reconciliation found no current token".to_string())?;
+    if token.body.token_seq != token_seq {
+        return Err("fold reconciliation observed inconsistent token sequence".into());
+    }
+    store
+        .put_session_root(&engram_store::SessionRootRow {
+            session_ref,
+            last_verified_token_hash: token
+                .body
+                .plaintext_hash()
+                .map_err(|error| format!("fold reconciliation token hash failed: {error:?}"))?,
+            token_seq,
+        })
+        .map_err(|error| format!("fold reconciliation root write failed: {error:?}"))?;
+    store
+        .put_writer_claim_seq(session_ref, pending.claim_seq)
+        .map_err(|error| format!("fold reconciliation claim write failed: {error:?}"))?;
+    store
+        .put_writer_uploaded_through(session_ref, token.body.last_seq)
+        .map_err(|error| format!("fold reconciliation watermark write failed: {error:?}"))?;
+    store
+        .commit_pending_writer_fold(session_ref)
+        .map_err(|error| format!("fold reconciliation index write failed: {error:?}"))?;
+    store
+        .put_writer_fold_state(&engram_store::WriterFoldState {
+            session_ref,
+            barrier_count: 0,
+            tail_bytes: 0,
+            last_fold_unix_ms: session_wall_now_ms(),
+        })
+        .map_err(|error| format!("fold reconciliation state write failed: {error:?}"))?;
+    Ok(())
 }
 
 fn gc_snapshot_pages(
@@ -3844,12 +4235,10 @@ impl EngramState {
         // Match the generation's recorded epoch to its BMK so verification
         // remains able to open historical generations after key rotation.
         let key_epoch = generation.key_epoch;
-        let bmk0 = ks
-            .bmk_for_epoch(key_epoch)
-            .ok_or((
-                "keystore_corrupt".to_string(),
-                "generation BMK is unavailable".to_string(),
-            ))?;
+        let bmk0 = ks.bmk_for_epoch(key_epoch).ok_or((
+            "keystore_corrupt".to_string(),
+            "generation BMK is unavailable".to_string(),
+        ))?;
         let source = StagingSource {
             staging_dir: staging_dir.clone(),
             staging_root: kf.data_dir().join("staging"),
@@ -4699,11 +5088,12 @@ impl EngramState {
     fn restore_unit_generation(
         &self,
         params: &serde_json::Value,
-    ) -> Result<(
-        engram_store::GenerationRow,
-        Vec<engram_core::commit::Entry>,
-        StagingSource,
-    ),
+    ) -> Result<
+        (
+            engram_store::GenerationRow,
+            Vec<engram_core::commit::Entry>,
+            StagingSource,
+        ),
         (String, String),
     > {
         let Some(ks) = self.enrollment() else {
@@ -4715,10 +5105,9 @@ impl EngramState {
         let Some(kf) = self.keystore.as_ref() else {
             return Err(("no_storage".into(), "no keystore home".into()));
         };
-        let generation_number = params["generation"].as_u64().ok_or((
-            "invalid_request".into(),
-            "generation required".into(),
-        ))?;
+        let generation_number = params["generation"]
+            .as_u64()
+            .ok_or(("invalid_request".into(), "generation required".into()))?;
         let generation = store
             .generation(Some(generation_number))
             .map_err(|error| ("store_failed".into(), error.to_string()))?
@@ -4726,19 +5115,29 @@ impl EngramState {
                 "not_found".into(),
                 format!("no such generation {generation_number}"),
             ))?;
-        let staging_dir = kf.data_dir().join("staging").join(hex16(&generation.pub_id));
+        let staging_dir = kf
+            .data_dir()
+            .join("staging")
+            .join(hex16(&generation.pub_id));
         let cloud = cloud_target(params);
         let (key_epoch, bmk) = Self::restore_generation_key(&ks, &generation)?;
-        let manifest_wire = match std::fs::read(staging_dir.join(hex16(&generation.manifest_object_id))) {
-            Ok(wire) => wire,
-            Err(_) => cloud
-                .as_ref()
-                .and_then(|target| target.get_object(&generation.manifest_object_id).ok().flatten())
-                .ok_or((
-                    "objects_unavailable".into(),
-                    "generation manifest is not staged and cloud retrieval is unavailable".into(),
-                ))?,
-        };
+        let manifest_wire =
+            match std::fs::read(staging_dir.join(hex16(&generation.manifest_object_id))) {
+                Ok(wire) => wire,
+                Err(_) => cloud
+                    .as_ref()
+                    .and_then(|target| {
+                        target
+                            .get_object(&generation.manifest_object_id)
+                            .ok()
+                            .flatten()
+                    })
+                    .ok_or((
+                        "objects_unavailable".into(),
+                        "generation manifest is not staged and cloud retrieval is unavailable"
+                            .into(),
+                    ))?,
+            };
         let manifest_ctx = engram_core::envelope::ObjectContext {
             account_id: ks.account_id,
             keyset_id: ks.keyset_id,
@@ -4769,7 +5168,12 @@ impl EngramState {
             None,
             &roster_keys,
         )
-        .map_err(|error| ("object_corrupt".into(), format!("manifest verification: {error}")))?;
+        .map_err(|error| {
+            (
+                "object_corrupt".into(),
+                format!("manifest verification: {error}"),
+            )
+        })?;
         let source = StagingSource {
             staging_dir: staging_dir.clone(),
             staging_root: kf.data_dir().join("staging"),
@@ -4788,7 +5192,10 @@ impl EngramState {
 
     /// `restore.unit` — restore every configured owner from one generation,
     /// then report each owner's independent import outcome.
-    fn restore_unit(&self, params: &serde_json::Value) -> Result<serde_json::Value, (String, String)> {
+    fn restore_unit(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
         let _guard = RunGuard::acquire(self, RunKind::Restore)?;
         let cfg = config::default_path()
             .map(|path| config::load(&path))
@@ -4796,14 +5203,12 @@ impl EngramState {
             .map_err(|error| ("config_invalid".into(), format!("{error:?}")))?
             .flatten()
             .unwrap_or_default();
-        let kind = params["kind"].as_str().ok_or((
-            "invalid_request".into(),
-            "kind required".into(),
-        ))?;
-        let id = params["id"].as_str().ok_or((
-            "invalid_request".into(),
-            "id required".into(),
-        ))?;
+        let kind = params["kind"]
+            .as_str()
+            .ok_or(("invalid_request".into(), "kind required".into()))?;
+        let id = params["id"]
+            .as_str()
+            .ok_or(("invalid_request".into(), "id required".into()))?;
         restore_unit::sanitize_unit_id(id).map_err(|error| ("id_invalid".into(), error))?;
         if !cfg.restore_kinds.contains_key(kind) {
             return Err((
@@ -4998,12 +5403,13 @@ impl EngramState {
                     "manifest neither staged locally nor retrievable from the cloud".to_string(),
                 ))?,
         };
-        let manifest_header = engram_core::envelope::parse_header(&manifest_wire).map_err(|_| {
-            (
-                "object_corrupt".to_string(),
-                "manifest envelope header is invalid".to_string(),
-            )
-        })?;
+        let manifest_header =
+            engram_core::envelope::parse_header(&manifest_wire).map_err(|_| {
+                (
+                    "object_corrupt".to_string(),
+                    "manifest envelope header is invalid".to_string(),
+                )
+            })?;
         if manifest_header.object_type != engram_core::envelope::ObjectType::Manifest
             || manifest_header.encoding != engram_core::envelope::Encoding::Zstd
         {
@@ -6444,12 +6850,8 @@ async fn handle_management_request(
             .map_err(|e| ModuleError::Message(e.to_string()))?;
             send(writer, response).await
         }
-        ENROLL_REQUEST_OP
-        | ENROLL_CHALLENGE_OP
-        | ENROLL_APPROVE_OP
-        | ENROLL_COMPLETE_OP
-        | REVOKE_OP
-        | RECOVERY_CONFIRM_OP | PURGE_OP => {
+        ENROLL_REQUEST_OP | ENROLL_CHALLENGE_OP | ENROLL_APPROVE_OP | ENROLL_COMPLETE_OP
+        | REVOKE_OP | RECOVERY_CONFIRM_OP | PURGE_OP => {
             let state = Arc::clone(state);
             let params = request.params.clone();
             let method = request.method.clone();
@@ -7155,8 +7557,8 @@ mod tests {
             key_epoch: generation.key_epoch,
             encoding: engram_core::envelope::Encoding::Zstd,
         };
-        let wire = engram_core::envelope::seal(&old_bmk, &context, &[0xA; 24], b"epoch-zero")
-            .unwrap();
+        let wire =
+            engram_core::envelope::seal(&old_bmk, &context, &[0xA; 24], b"epoch-zero").unwrap();
         let (epoch, bmk) = EngramState::restore_generation_key(&ks, &generation).unwrap();
         assert_eq!(epoch, 0);
         assert_eq!(
@@ -7345,8 +7747,7 @@ mod tests {
     impl Drop for SimCloud {
         fn drop(&mut self) {
             use std::net::TcpStream;
-            self.stop
-                .store(true, std::sync::atomic::Ordering::Release);
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
             let _ = TcpStream::connect(self.base_url.trim_start_matches("http://"));
             if let Some(thread) = self.thread.take() {
                 thread.join().unwrap();
@@ -7374,8 +7775,10 @@ mod tests {
                 let header = String::from_utf8_lossy(&request[..end]);
                 let content_length = header
                     .lines()
-                    .find_map(|line| line.strip_prefix("Content-Length:")
-                        .or_else(|| line.strip_prefix("content-length:")))
+                    .find_map(|line| {
+                        line.strip_prefix("Content-Length:")
+                            .or_else(|| line.strip_prefix("content-length:"))
+                    })
                     .and_then(|value| value.trim().parse::<usize>().ok())
                     .unwrap_or(0);
                 if request.len() >= end + content_length {
@@ -7479,9 +7882,7 @@ mod tests {
             .unwrap()
     }
 
-    fn intended_row(
-        fixture: &CeremonyFixture,
-    ) -> (engram_store::EnrollmentIntentRow, Vec<u8>) {
+    fn intended_row(fixture: &CeremonyFixture) -> (engram_store::EnrollmentIntentRow, Vec<u8>) {
         let id = challenge_id(&fixture.challenge);
         let challenge_row = fixture
             .approver
@@ -7491,10 +7892,9 @@ mod tests {
             .enrollment_challenge(id)
             .unwrap()
             .unwrap();
-        let request = engram_core::enrollment::EnrollmentRequest::decode(
-            &challenge_row.request_blob,
-        )
-        .unwrap();
+        let request =
+            engram_core::enrollment::EnrollmentRequest::decode(&challenge_row.request_blob)
+                .unwrap();
         let chain = fixture.cloud.chain();
         let records = chain
             .iter()
@@ -7562,7 +7962,10 @@ mod tests {
         let mut complete = happy.cloud.params();
         complete["challengeBlob"] = happy.challenge["challengeBlob"].clone();
         complete["approveBlob"] = approval["approveBlob"].clone();
-        assert_eq!(happy.new.enroll_complete(&complete).unwrap()["enrolled"], true);
+        assert_eq!(
+            happy.new.enroll_complete(&complete).unwrap()["enrolled"],
+            true
+        );
         assert_eq!(roster_add_count(&happy.cloud.chain()), 1);
         happy.cleanup();
 
@@ -7582,7 +7985,9 @@ mod tests {
             &chain
                 .iter()
                 .map(|wire| engram_core::control::record_from_bytes(wire).unwrap())
-                .chain(std::iter::once(engram_core::control::record_from_bytes(&record_wire).unwrap()))
+                .chain(std::iter::once(
+                    engram_core::control::record_from_bytes(&record_wire).unwrap(),
+                ))
                 .collect::<Vec<_>>(),
         )
         .unwrap();
@@ -7690,7 +8095,10 @@ mod tests {
             expires_at: now - 1,
         };
         store.put_enrollment_challenge(&expired).unwrap();
-        assert!(store.enrollment_challenge(expired.challenge_id).unwrap().is_none());
+        assert!(store
+            .enrollment_challenge(expired.challenge_id)
+            .unwrap()
+            .is_none());
         for index in 0..4u8 {
             store
                 .put_enrollment_challenge(&engram_store::EnrollmentChallengeRow {
@@ -7832,6 +8240,171 @@ mod tests {
             },
         );
         assert!(degraded_rotation_blocker(&[genesis, revoke, rotate]).is_none());
+    }
+
+    #[test]
+    fn fold_staging_archives_prior_interval_and_resets_writer_trigger() {
+        use engram_core::cloud::session_gateway::TokenCasRequest;
+        use engram_core::cloud::token::{
+            AncestryHeader, FoldMarker, TokenBody, TokenHints, TOKEN_FMT,
+        };
+        use engram_core::envelope::{Encoding, ObjectContext, ObjectType};
+        use session::writer::{
+            TailUpload, TailUploader, TokenCasPublisher, UploadError, WalSource,
+        };
+
+        struct Wal;
+        impl WalSource for Wal {
+            type Error = String;
+
+            fn fsync_watermark(&mut self) -> Result<u64, Self::Error> {
+                Ok(1)
+            }
+
+            fn read_sealed(
+                &self,
+                from_seq: u64,
+                through_seq: u64,
+            ) -> Result<session::writer::SealedIncrement, Self::Error> {
+                Ok(session::writer::SealedIncrement {
+                    first_seq: from_seq,
+                    last_seq: through_seq,
+                    bytes: vec![7; session::writer::FOLD_TAIL_BYTES as usize],
+                })
+            }
+        }
+
+        #[derive(Default)]
+        struct RecordingUploader {
+            uploads: Vec<TailUpload>,
+        }
+        impl TailUploader for RecordingUploader {
+            fn put_tail(&mut self, upload: TailUpload) -> Result<(), UploadError> {
+                self.uploads.push(upload);
+                Ok(())
+            }
+        }
+
+        #[derive(Default)]
+        struct RecordingPublisher {
+            requests: Vec<TokenCasRequest>,
+        }
+        impl TokenCasPublisher for RecordingPublisher {
+            fn cas(&mut self, request: TokenCasRequest, _: u64) -> Result<u64, UploadError> {
+                self.requests.push(request);
+                Ok(1)
+            }
+        }
+
+        let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let body = TokenBody {
+            fmt: TOKEN_FMT,
+            account_id: [1; 16],
+            session_ref: [2; 16],
+            term: 1,
+            account_generation: 1,
+            holder: [3; 16],
+            token_seq: 1,
+            predecessor_token_hash: [0; 32],
+            control_head: [4; 32],
+            lineage_id: [2; 16],
+            last_seq: 1,
+            fence_epoch: 1,
+            folded_commit: None,
+            tails: Vec::new(),
+            hints: TokenHints {
+                segment_id: [5; 16],
+                end_offset: 1,
+                end_hash: [6; 32],
+            },
+        };
+        let previous_headers: Vec<Vec<u8>> = [0u64, 1]
+            .into_iter()
+            .map(|token_seq| {
+                AncestryHeader::sign(
+                    TokenBody {
+                        token_seq,
+                        ..body.clone()
+                    }
+                    .header_body()
+                    .unwrap(),
+                    [token_seq as u8; 32],
+                    None,
+                    &key,
+                )
+                .unwrap()
+                .canonical_bytes()
+                .unwrap()
+            })
+            .collect();
+        let archive = engram_core::cloud::token::encode_header_archive(&previous_headers);
+        let (upload, first_ref) =
+            prepare_header_archive_upload([1; 16], [2; 16], 1, [3; 32], [2; 16], 2, &archive)
+                .unwrap();
+        let opened = engram_core::envelope::open(
+            &[3; 32],
+            &ObjectContext {
+                account_id: [1; 16],
+                keyset_id: [2; 16],
+                object_id: upload.object_id,
+                object_type: ObjectType::TokenHeaderArchive,
+                key_epoch: 1,
+                encoding: Encoding::Raw,
+            },
+            &upload.bytes,
+        )
+        .unwrap();
+        assert_eq!(
+            engram_core::cloud::token::decode_header_archive(&opened).unwrap(),
+            previous_headers
+        );
+
+        let (_, second_ref) = prepare_header_archive_upload(
+            [1; 16],
+            [2; 16],
+            1,
+            [3; 32],
+            [2; 16],
+            3,
+            &engram_core::cloud::token::encode_header_archive(&[previous_headers[0].clone()]),
+        )
+        .unwrap();
+        let mut cumulative_index = vec![first_ref.clone(), second_ref];
+        cumulative_index.sort_by_key(|reference| reference.object_id);
+        let marker = FoldMarker::new(first_ref.clone(), cumulative_index.clone()).unwrap();
+        assert_eq!(marker.cumulative_index.len(), 2);
+
+        let now = std::time::Instant::now();
+        let mut writer =
+            session::writer::WriterLoop::new([2; 16], Wal, RecordingUploader::default(), now);
+        writer.barrier().unwrap();
+        assert_eq!(writer.upload_after_barrier(now).unwrap(), 1);
+        assert!(writer.fold_due(now));
+        let token = session::writer::build_checkpoint_token(
+            &session::writer::TokenBuildContext {
+                account_id: [1; 16],
+                session_ref: [2; 16],
+                keyset_id: [2; 16],
+                key_epoch: 1,
+                bmk: [3; 32],
+                holder: [3; 16],
+                predecessor_header_hash: [0; 32],
+            },
+            body,
+            &key,
+            Some(&marker),
+        )
+        .unwrap();
+        let protected_union =
+            TokenCasRequest::protected_union_for(&token.body, Some(&marker)).unwrap();
+        let request =
+            session::writer::token_cas_request(1, [0; 32], token, Some(marker), protected_union);
+        let mut publisher = RecordingPublisher::default();
+        writer.cas_token(&mut publisher, request, 0, now).unwrap();
+        assert_eq!(publisher.requests.len(), 1);
+        assert!(publisher.requests[0].fold_marker.is_some());
+        writer.mark_fold_published(now);
+        assert!(!writer.fold_due(now));
     }
 
     #[test]

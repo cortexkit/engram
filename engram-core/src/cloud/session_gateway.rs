@@ -139,7 +139,9 @@ pub enum SessionError {
     LedgerBindingMismatch,
     DuplicateUnresolvedOperation,
     /// Relative milliseconds until the oldest token leaves the batch window.
-    BatchFloor { retry_after_do_ms: u64 },
+    BatchFloor {
+        retry_after_do_ms: u64,
+    },
     Precondition(&'static str),
     Conflict,
     Token(TokenError),
@@ -1299,12 +1301,15 @@ impl SessionGateway {
                 .iter()
                 .map(|reference| reference.object_id)
                 .collect();
-            let mut archive = self.state.header_interval.clone();
-            archive.push(header_bytes);
+            // The archive stops before the fold header. Including that header
+            // would make the sealed archive self-referential because the
+            // header's fold binding authenticates this archive object.
+            let archived_interval = self.state.header_interval.clone();
             self.state
                 .header_archives
-                .insert(marker.archive.object_id, archive);
+                .insert(marker.archive.object_id, archived_interval);
             self.state.header_interval.clear();
+            self.state.header_interval.push(header_bytes);
         } else {
             self.state.header_interval.push(header_bytes);
         }
@@ -1467,9 +1472,7 @@ impl SessionGateway {
         };
         if now.saturating_sub(oldest) < BATCH_WINDOW_MS {
             return Err(SessionError::BatchFloor {
-                retry_after_do_ms: oldest
-                    .saturating_add(BATCH_WINDOW_MS)
-                    .saturating_sub(now),
+                retry_after_do_ms: oldest.saturating_add(BATCH_WINDOW_MS).saturating_sub(now),
             });
         }
         Ok(())
@@ -1983,6 +1986,134 @@ mod tests {
         assert_eq!(gateway.outbox().len(), 1);
         assert!(gateway.snapshot().burned_handles.contains_key(&[5; 16]));
         SessionGateway::load(GatewayState::from_hydration(gateway.snapshot())).unwrap();
+    }
+
+    fn fold_request(
+        protected_union: Vec<[u8; 16]>,
+    ) -> (SessionGateway, TokenCasRequest, [u8; 16], Vec<u8>) {
+        use crate::cloud::token::{FoldMarker, ObjRef, TokenBody, TokenHints, TOKEN_FMT};
+        use crate::envelope::{Encoding, ObjectContext, ObjectType};
+
+        let device = key(1);
+        let handle_key = key(9);
+        let holder = [3; 16];
+        let mut gateway = SessionGateway::fresh();
+        gateway
+            .register_session(
+                [1; 16],
+                [2; 16],
+                1,
+                1,
+                handle_key.verifying_key().to_bytes(),
+            )
+            .unwrap();
+        gateway
+            .register_device(holder, device.verifying_key().to_bytes())
+            .unwrap();
+        gateway.acquire([8; 16], holder, false, 10).unwrap();
+
+        let old_body = TokenBody {
+            fmt: TOKEN_FMT,
+            account_id: [1; 16],
+            session_ref: [2; 16],
+            term: 1,
+            account_generation: 1,
+            holder,
+            token_seq: 0,
+            predecessor_token_hash: [0; 32],
+            control_head: [4; 32],
+            lineage_id: [5; 16],
+            last_seq: 0,
+            fence_epoch: 1,
+            folded_commit: None,
+            tails: Vec::new(),
+            hints: TokenHints {
+                segment_id: [6; 16],
+                end_offset: 0,
+                end_hash: [7; 32],
+            },
+        };
+        let archived_header =
+            AncestryHeader::sign(old_body.header_body().unwrap(), [8; 32], None, &device)
+                .unwrap()
+                .canonical_bytes()
+                .unwrap();
+        gateway.state.header_interval.push(archived_header.clone());
+
+        let body = TokenBody {
+            token_seq: 1,
+            last_seq: 10,
+            ..old_body
+        };
+        let blob = TokenBlob::seal(
+            [9; 16],
+            &[0; 32],
+            &ObjectContext {
+                account_id: [1; 16],
+                keyset_id: [2; 16],
+                key_epoch: 1,
+                object_type: ObjectType::Token,
+                object_id: [9; 16],
+                encoding: Encoding::Raw,
+            },
+            &[8; 24],
+            &body.sign(&device).unwrap(),
+        )
+        .unwrap();
+        let archive_id = [0xAA; 16];
+        let marker = FoldMarker::new(
+            ObjRef {
+                object_id: archive_id,
+                digest: [0xBB; 32],
+                encoding_id: Encoding::Raw as u8,
+                key_epoch: 1,
+                raw_len: 123,
+            },
+            vec![ObjRef {
+                object_id: archive_id,
+                digest: [0xBB; 32],
+                encoding_id: Encoding::Raw as u8,
+                key_epoch: 1,
+                raw_len: 123,
+            }],
+        )
+        .unwrap();
+        let header = AncestryHeader::sign(
+            body.header_body_with_predecessor_hash([0; 32]).unwrap(),
+            blob.wire_b3(),
+            Some(&marker),
+            &device,
+        )
+        .unwrap();
+        let request = TokenCasRequest {
+            expected_term: 1,
+            expected_blob_b3: [0; 32],
+            new_blob: blob,
+            ancestry_header: header,
+            fold_marker: Some(marker),
+            protected_union,
+        };
+        (gateway, request, archive_id, archived_header)
+    }
+
+    #[test]
+    fn fold_archives_only_prior_interval_and_starts_a_new_one() {
+        let archive_id = [0xAA; 16];
+        let (mut gateway, request, returned_archive_id, archived_header) =
+            fold_request(vec![archive_id]);
+        assert_eq!(archive_id, returned_archive_id);
+        let new_header = request.ancestry_header.canonical_bytes().unwrap();
+        assert_eq!(
+            gateway.apply_token_cas(&request.encode().unwrap()),
+            Ok(SessionResult::TokenCasAccepted { token_seq: 1 })
+        );
+        let snapshot = gateway.snapshot();
+        assert_eq!(
+            snapshot.header_archives.get(&archive_id),
+            Some(&vec![archived_header])
+        );
+        assert_eq!(snapshot.header_interval, vec![new_header]);
+        SessionGateway::load(GatewayState::from_hydration(snapshot)).unwrap();
     }
 
     #[test]

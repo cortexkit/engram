@@ -306,6 +306,21 @@ const MIGRATIONS: &[Migration] = &[
         ) STRICT;
         "#,
     },
+    Migration {
+        version: 13,
+        statements: r#"
+        CREATE TABLE writer_fold_state (
+            session_ref BLOB PRIMARY KEY,
+            barrier_count INTEGER NOT NULL DEFAULT 0,
+            tail_bytes INTEGER NOT NULL DEFAULT 0,
+            last_fold_unix_ms INTEGER NOT NULL DEFAULT 0,
+            cumulative_archive_index BLOB NOT NULL DEFAULT X'',
+            pending_claim_seq INTEGER,
+            pending_archive_index BLOB,
+            CHECK ((pending_claim_seq IS NULL) = (pending_archive_index IS NULL))
+        ) STRICT;
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -609,6 +624,20 @@ pub struct GcSweepRow {
     pub plan_digest: [u8; 32],
     pub wal_digest: [u8; 32],
     pub completed_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriterFoldState {
+    pub session_ref: [u8; 16],
+    pub barrier_count: u64,
+    pub tail_bytes: u64,
+    pub last_fold_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingWriterFold {
+    pub claim_seq: u64,
+    pub archive_index: Vec<u8>,
 }
 
 pub struct EngramStore {
@@ -1638,6 +1667,169 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
+    /// Persist writer fold counters independently from uploaded-tail state so
+    /// the next admission evaluates the same fold triggers after a restart.
+    pub fn put_writer_fold_state(&self, state: &WriterFoldState) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO writer_fold_state(session_ref,barrier_count,tail_bytes,last_fold_unix_ms)
+                 VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(session_ref) DO UPDATE SET
+                   barrier_count=excluded.barrier_count,
+                   tail_bytes=excluded.tail_bytes,
+                   last_fold_unix_ms=excluded.last_fold_unix_ms",
+                params![
+                    state.session_ref,
+                    state.barrier_count as i64,
+                    state.tail_bytes as i64,
+                    state.last_fold_unix_ms as i64,
+                ],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn writer_fold_state(
+        &self,
+        session_ref: [u8; 16],
+    ) -> Result<Option<WriterFoldState>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT barrier_count,tail_bytes,last_fold_unix_ms
+                     FROM writer_fold_state WHERE session_ref=?1",
+                    params![session_ref],
+                    |row| {
+                        Ok(WriterFoldState {
+                            session_ref,
+                            barrier_count: row.get::<_, i64>(0)? as u64,
+                            tail_bytes: row.get::<_, i64>(1)? as u64,
+                            last_fold_unix_ms: row.get::<_, i64>(2)? as u64,
+                        })
+                    },
+                )
+                .optional()
+            })
+            .map_err(Into::into)
+    }
+
+    /// The full archive references are local-only state because the session
+    /// status endpoint intentionally exposes archive ids without digests.
+    pub fn put_writer_cumulative_archive_index(
+        &self,
+        session_ref: [u8; 16],
+        archive_index: &[u8],
+    ) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO writer_fold_state(session_ref,cumulative_archive_index)
+                 VALUES(?1,?2)
+                 ON CONFLICT(session_ref) DO UPDATE SET
+                   cumulative_archive_index=excluded.cumulative_archive_index",
+                params![session_ref, archive_index],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn writer_cumulative_archive_index(
+        &self,
+        session_ref: [u8; 16],
+    ) -> Result<Option<Vec<u8>>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT cumulative_archive_index FROM writer_fold_state WHERE session_ref=?1",
+                    params![session_ref],
+                    |row| row.get(0),
+                )
+                .optional()
+            })
+            .map_err(Into::into)
+    }
+
+    /// Remember the candidate marker before its immutable archive PUT. If a
+    /// process dies after the CAS, the next admission can compare this exact
+    /// candidate with the session read-back and finish persistence safely.
+    pub fn put_pending_writer_fold(
+        &self,
+        session_ref: [u8; 16],
+        claim_seq: u64,
+        archive_index: &[u8],
+    ) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO writer_fold_state(session_ref,pending_claim_seq,pending_archive_index)
+                 VALUES(?1,?2,?3)
+                 ON CONFLICT(session_ref) DO UPDATE SET
+                   pending_claim_seq=excluded.pending_claim_seq,
+                   pending_archive_index=excluded.pending_archive_index",
+                params![session_ref, claim_seq as i64, archive_index],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn pending_writer_fold(
+        &self,
+        session_ref: [u8; 16],
+    ) -> Result<Option<PendingWriterFold>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT pending_claim_seq,pending_archive_index
+                     FROM writer_fold_state WHERE session_ref=?1 AND pending_claim_seq IS NOT NULL",
+                    params![session_ref],
+                    |row| {
+                        Ok(PendingWriterFold {
+                            claim_seq: row.get::<_, i64>(0)? as u64,
+                            archive_index: row.get(1)?,
+                        })
+                    },
+                )
+                .optional()
+            })
+            .map_err(Into::into)
+    }
+
+    /// Atomically promote a staged fold candidate only after its token CAS is
+    /// known to have landed.
+    pub fn commit_pending_writer_fold(
+        &self,
+        session_ref: [u8; 16],
+    ) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            let changed = conn.execute(
+                "UPDATE writer_fold_state SET
+                   cumulative_archive_index=pending_archive_index,
+                   pending_claim_seq=NULL,
+                   pending_archive_index=NULL
+                 WHERE session_ref=?1 AND pending_claim_seq IS NOT NULL",
+                params![session_ref],
+            )?;
+            if changed != 1 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn clear_pending_writer_fold(&self, session_ref: [u8; 16]) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "UPDATE writer_fold_state SET pending_claim_seq=NULL,pending_archive_index=NULL
+                 WHERE session_ref=?1",
+                params![session_ref],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     // ---- lifecycle ceremony state ---------------------------------------
 
     pub fn put_pending_enrollment(
@@ -2409,6 +2601,48 @@ mod tests {
     /// The fleet single-writer guarantee holds for engram's store: a
     /// second open of the same descriptor is refused by the lease.
     #[test]
+    fn writer_fold_state_and_cumulative_index_round_trip() {
+        let (_dir, s) = store();
+        let session_ref = [5; 16];
+        assert!(s.writer_fold_state(session_ref).unwrap().is_none());
+        assert!(s
+            .writer_cumulative_archive_index(session_ref)
+            .unwrap()
+            .is_none());
+
+        let state = WriterFoldState {
+            session_ref,
+            barrier_count: 64,
+            tail_bytes: 4 * 1024 * 1024,
+            last_fold_unix_ms: 1234,
+        };
+        s.put_writer_fold_state(&state).unwrap();
+        s.put_writer_cumulative_archive_index(session_ref, &[1, 2, 3])
+            .unwrap();
+        assert_eq!(s.writer_fold_state(session_ref).unwrap(), Some(state));
+        assert_eq!(
+            s.writer_cumulative_archive_index(session_ref).unwrap(),
+            Some(vec![1, 2, 3])
+        );
+
+        s.put_pending_writer_fold(session_ref, 9, &[4, 5, 6])
+            .unwrap();
+        assert_eq!(
+            s.pending_writer_fold(session_ref).unwrap(),
+            Some(PendingWriterFold {
+                claim_seq: 9,
+                archive_index: vec![4, 5, 6],
+            })
+        );
+        s.commit_pending_writer_fold(session_ref).unwrap();
+        assert!(s.pending_writer_fold(session_ref).unwrap().is_none());
+        assert_eq!(
+            s.writer_cumulative_archive_index(session_ref).unwrap(),
+            Some(vec![4, 5, 6])
+        );
+    }
+
+    #[test]
     fn enrollment_challenge_consumes_into_one_idempotent_intent() {
         let (_dir, s) = store();
         let challenge = EnrollmentChallengeRow {
@@ -2424,7 +2658,10 @@ mod tests {
             expires_at: unix_now() + 900,
         };
         s.put_enrollment_challenge(&challenge).unwrap();
-        assert_eq!(s.enrollment_challenge([1; 32]).unwrap(), Some(challenge.clone()));
+        assert_eq!(
+            s.enrollment_challenge([1; 32]).unwrap(),
+            Some(challenge.clone())
+        );
         let intent = EnrollmentIntentRow {
             challenge_id: challenge.challenge_id,
             account_id: challenge.account_id,
