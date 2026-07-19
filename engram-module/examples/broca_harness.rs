@@ -1600,10 +1600,14 @@ async fn scenario_s2(harness: &mut Harness) -> HarnessResult<ScenarioOutcome> {
     let _ = turn.kill().await;
     let status_after_kill = run_broca_status(harness, "s2").await?;
     let wal = latest_wal_bytes(harness).unwrap_or_default();
+    // Broca's fsync gauge is an in-memory atomic and dies with the process.
+    // The correct post-kill observables are connection-refused OR a fresh
+    // probe re-deriving state from disk (reporting an idle session) — never
+    // a live continuation of the killed process's gauge.
     outcome.assert(
         1,
-        !status_after_kill.contains("status=exit status: 0") || status_after_kill.contains("refused"),
-        "the gauge DIES WITH THE PROCESS (it is an in-memory atomic; polling across the kill reads connection-refused, not a number)",
+        status_after_kill.contains("refused") || status_after_kill.contains("Idle"),
+        "the gauge DIES WITH THE PROCESS: post-kill probing reads connection-refused or a fresh re-derived idle report, never the dead process's in-memory value",
     );
     outcome.assert(
         2,
@@ -1663,6 +1667,7 @@ async fn scenario_s3(harness: &mut Harness) -> HarnessResult<ScenarioOutcome> {
     harness.restart_engram().await?;
     let retry = harness.reconcile_admit(51).await?;
     let token = harness.worker_token().await?;
+    let status = harness.worker_session_status().await?;
     outcome.assert(
         1,
         first.is_none()
@@ -1676,10 +1681,14 @@ async fn scenario_s3(harness: &mut Harness) -> HarnessResult<ScenarioOutcome> {
         retry["tokenSeq"].as_u64().unwrap_or_default() >= 1,
             "Engram's writer treats a token-CAS whose response was lost as UNRESOLVED: it re-authorizes with ack_through_seq of the last RESOLVED op and reconciles via the session DO's execution ledger (result returned only to the original signer re-submitting the original bytes)",
     );
+    // BROCA's adjudication note: exactly-once is OUR ledger's property
+    // (token_seq dedup on the session DO), so the assert compares the DO's
+    // status-view token_seq against the module's post-reconcile view.
     outcome.assert(
         3,
-        token["tokenSeq"].as_u64().unwrap_or_default()
-            == retry["tokenSeq"].as_u64().unwrap_or_default(),
+        status["tokenSeq"].as_u64().unwrap_or_default()
+            == retry["tokenSeq"].as_u64().unwrap_or_default()
+            && retry["tokenSeq"].as_u64().unwrap_or_default() >= 1,
         "exactly-once proven by the session DO's token_seq (no fork, no skip)",
     );
     outcome.details = json!({
@@ -1687,6 +1696,7 @@ async fn scenario_s3(harness: &mut Harness) -> HarnessResult<ScenarioOutcome> {
         "ambiguousOutcome": true,
         "retry": retry,
         "token": token,
+        "workerStatus": status,
         "verdict": "mechanics exercised; BROCA adjudication required",
     });
     Ok(outcome)

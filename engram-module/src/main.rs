@@ -1888,7 +1888,7 @@ impl EngramState {
             .map_err(store_error)?;
         let writer_upload = match (self.enrollment(), cloud_target(params)) {
             (Some(ks), Some(target)) => {
-                match self.drive_session_writer(&target, &ks, session_ref) {
+                match self.drive_session_writer(&target, &ks, session_ref, false) {
                     Ok(uploaded) => json!({"uploaded": uploaded}),
                     Err((code, detail)) => json!({"error": code, "detail": detail}),
                 }
@@ -1911,11 +1911,15 @@ impl EngramState {
         }))
     }
 
+    /// `force_fold` drives a final fold CAS even when no new tail bytes are
+    /// pending — the handoff path requires the LAST CAS to be a fold, and
+    /// waiting for the fold triggers would strand an idle handoff forever.
     fn drive_session_writer(
         &self,
         target: &cloud::CloudTarget,
         ks: &keystore::Keystore,
         session_ref: [u8; 16],
+        force_fold: bool,
     ) -> Result<usize, (String, String)> {
         let store = self.store.as_ref().ok_or((
             "no_storage".into(),
@@ -1980,7 +1984,7 @@ impl EngramState {
             .upload_after_barrier(now)
             .map_err(|error| ("writer_upload_failed".into(), error.to_string()))?;
         let completed = writer.take_completed_uploads();
-        if completed.is_empty() {
+        if completed.is_empty() && !force_fold {
             writer.persist_fold_state(store).map_err(store_error)?;
             return Ok(uploaded);
         }
@@ -2071,7 +2075,7 @@ impl EngramState {
             predecessor_header_hash,
         };
         let mut fold_marker = None;
-        if writer.fold_due(now) {
+        if writer.fold_due(now) || force_fold {
             let header_interval = read_session_header_interval(target, ks.account_id, session_ref)
                 .map_err(|error| ("writer_fold_failed".into(), error))?;
             // A fold archives only previous headers. The current fold header
@@ -2423,10 +2427,20 @@ impl EngramState {
             .session_status(ks.account_id, session_ref)
             .map_err(|error| ("session_status_failed".into(), format!("{error:?}")))?;
         if status["lastCasWasFold"] != serde_json::Value::Bool(true) {
-            return Err((
-                "final_fold_required".into(),
-                "session handoff requires a final token fold".into(),
-            ));
+            // Drive the final fold now rather than refusing: handoff is the
+            // one caller allowed to fold on demand (§16.4 requires the
+            // released head to carry a fold so the successor seeds from a
+            // complete archive index).
+            self.drive_session_writer(&target, &ks, session_ref, true)?;
+            let refreshed = target
+                .session_status(ks.account_id, session_ref)
+                .map_err(|error| ("session_status_failed".into(), format!("{error:?}")))?;
+            if refreshed["lastCasWasFold"] != serde_json::Value::Bool(true) {
+                return Err((
+                    "final_fold_required".into(),
+                    "session handoff requires a final token fold".into(),
+                ));
+            }
         }
         let generation = target
             .current_generation(&ks.account_id)
@@ -2962,7 +2976,7 @@ impl EngramState {
                 session::lease_driver::LeaseDriver::load(store, row.session_ref, transport)
             {
                 if driver.renew(std::time::Instant::now()).is_ok() {
-                    let _ = self.drive_session_writer(&target, &ks, row.session_ref);
+                    let _ = self.drive_session_writer(&target, &ks, row.session_ref, false);
                 }
             }
         }
@@ -7760,6 +7774,10 @@ mod tests {
         chain: &std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
     ) {
         use std::io::{Read, Write};
+        // BSD-family sockets inherit the listener's non-blocking flag on
+        // accept; served reads must block or they intermittently see
+        // EWOULDBLOCK and drop the connection mid-ceremony.
+        let _ = stream.set_nonblocking(false);
         let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
         let mut request = Vec::new();
         let header_end = loop {

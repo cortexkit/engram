@@ -10,6 +10,9 @@ use engram_core::cloud::session_gateway::TokenCasRequest;
 use engram_core::cloud::token::{AncestryHeader, FoldMarker, TokenBlob, TokenBody, TokenError};
 use engram_core::envelope::{Encoding, ObjectContext, ObjectType};
 
+/// Ceiling for one sealed tail slab's plaintext. Comfortably under the 4 MiB
+/// slab wire cap after envelope framing and padding.
+pub const TAIL_BYTE_BUDGET: usize = 3 * 1024 * 1024;
 pub const FOLD_BARRIERS: u64 = 64;
 pub const FOLD_IDLE: Duration = Duration::from_secs(30 * 60);
 pub const FOLD_TAIL_BYTES: u64 = 4 * 1024 * 1024;
@@ -337,11 +340,27 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
         if self.retry_after.is_some_and(|until| now < until) {
             return Ok(0);
         }
-        if self.next_upload_seq <= self.durable_watermark {
-            let increment = self
+        while self.next_upload_seq <= self.durable_watermark {
+            // Pack forward seq-by-seq under the tail byte budget. One
+            // oversized read covering a long idle backlog would exceed the
+            // slab seal cap and wedge the session permanently.
+            let mut increment = self
                 .wal
-                .read_sealed(self.next_upload_seq, self.durable_watermark)
+                .read_sealed(self.next_upload_seq, self.next_upload_seq)
                 .map_err(|e| WriterError::Wal(e.to_string()))?;
+            let mut through = self.next_upload_seq;
+            while through < self.durable_watermark {
+                let next = self
+                    .wal
+                    .read_sealed(through + 1, through + 1)
+                    .map_err(|e| WriterError::Wal(e.to_string()))?;
+                if increment.bytes.len() + next.bytes.len() > TAIL_BYTE_BUDGET {
+                    break;
+                }
+                increment.bytes.extend_from_slice(&next.bytes);
+                increment.last_seq = next.last_seq;
+                through = next.last_seq;
+            }
             self.next_upload_seq = increment.last_seq.saturating_add(1);
             self.pending.push_back(increment);
         }
