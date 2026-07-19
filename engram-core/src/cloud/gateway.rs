@@ -1654,11 +1654,28 @@ impl Gateway {
                 changed = true;
             }
         }
-        self.state
-            .session_index
-            .get_mut(&entry.session_ref)
-            .expect("session index checked above")
-            .last_settled_token_seq = entry.token_seq;
+        let updated = {
+            let row = self
+                .state
+                .session_index
+                .get_mut(&entry.session_ref)
+                .expect("session index checked above");
+            row.last_settled_token_seq = entry.token_seq;
+            row.clone()
+        };
+        // The recovery record is a load-checked mirror of the index row;
+        // leaving it behind would fail hydration on the next DO load.
+        if let Some(recovery) = self
+            .state
+            .session_recovery_records
+            .iter_mut()
+            .find(|candidate| candidate.session_ref == entry.session_ref)
+        {
+            *recovery = updated;
+            self.state.dirty.session_recovery_touched = true;
+        } else {
+            return Err(GatewayError::CorruptState);
+        }
         self.state.dirty.session_index.insert(entry.session_ref);
         if changed {
             self.state.session_protection_generation = self
@@ -2308,54 +2325,86 @@ impl Gateway {
             false
         };
         let publication_class = matches!(binding.object_type, 0..=3);
-        match (publication_class, binding.pub_id) {
-            (true, Some(pub_id)) => {
-                let res = self
+        if session_ref.is_some() {
+            // The session binding IS the tail's upload authorization: the
+            // session is live and its claim sequence monotonic (verified
+            // above), so there is no publication reservation to consult.
+            // Quota is charged at claim time against the bound byte count;
+            // an abort refunds it.
+            if binding.pub_id.is_some() {
+                return Err(GatewayError::Malformed);
+            }
+            // Tails are slabs; a fold's header archive is the only other
+            // object class a session legitimately stages in R2.
+            if binding.object_type != ObjectType::Slab as u8
+                && binding.object_type != ObjectType::TokenHeaderArchive as u8
+            {
+                return Err(GatewayError::Precondition(
+                    "session claims accept only tail slabs or header archives",
+                ));
+            }
+            if !existing_pending {
+                let projected = self
                     .state
-                    .reservations
-                    .get(&(pub_id, binding.attempt))
-                    .ok_or(GatewayError::Precondition("no reservation for upload"))?;
-                if res.state != 0
-                    || res.expires_do_ms <= self.state.last_do_ms
-                    || !res.upload_ids.contains(&object_id)
-                {
-                    return Err(GatewayError::Precondition(
-                        "upload is not reservation-authorized",
-                    ));
+                    .used_bytes
+                    .checked_add(binding.bytes)
+                    .ok_or(GatewayError::Precondition("quota accounting overflow"))?;
+                if projected > self.state.quota_bytes {
+                    return Err(GatewayError::Precondition("quota exceeded"));
                 }
-                if !existing_pending {
-                    let already_claimed = self
+                self.state.used_bytes = projected;
+                self.mark_registers();
+            }
+        } else {
+            match (publication_class, binding.pub_id) {
+                (true, Some(pub_id)) => {
+                    let res = self
                         .state
-                        .upload_bindings
-                        .values()
-                        .filter(|claimed| {
-                            claimed.pub_id == Some(pub_id) && claimed.attempt == binding.attempt
-                        })
-                        .try_fold(0u64, |total, claimed| total.checked_add(claimed.bytes))
-                        .ok_or(GatewayError::Precondition(
-                            "publication byte total overflow",
-                        ))?;
-                    if already_claimed
-                        .checked_add(binding.bytes)
-                        .is_none_or(|total| total > res.bytes)
+                        .reservations
+                        .get(&(pub_id, binding.attempt))
+                        .ok_or(GatewayError::Precondition("no reservation for upload"))?;
+                    if res.state != 0
+                        || res.expires_do_ms <= self.state.last_do_ms
+                        || !res.upload_ids.contains(&object_id)
                     {
                         return Err(GatewayError::Precondition(
-                            "publication uploads exceed reserved bytes",
+                            "upload is not reservation-authorized",
                         ));
                     }
+                    if !existing_pending {
+                        let already_claimed = self
+                            .state
+                            .upload_bindings
+                            .values()
+                            .filter(|claimed| {
+                                claimed.pub_id == Some(pub_id) && claimed.attempt == binding.attempt
+                            })
+                            .try_fold(0u64, |total, claimed| total.checked_add(claimed.bytes))
+                            .ok_or(GatewayError::Precondition(
+                                "publication byte total overflow",
+                            ))?;
+                        if already_claimed
+                            .checked_add(binding.bytes)
+                            .is_none_or(|total| total > res.bytes)
+                        {
+                            return Err(GatewayError::Precondition(
+                                "publication uploads exceed reserved bytes",
+                            ));
+                        }
+                    }
                 }
+                (true, None) => {
+                    return Err(GatewayError::Precondition(
+                        "publication upload requires a reservation binding",
+                    ))
+                }
+                (false, Some(_)) => {
+                    return Err(GatewayError::Precondition(
+                        "non-publication upload must not claim a reservation",
+                    ))
+                }
+                (false, None) => {}
             }
-            (true, None) => {
-                return Err(GatewayError::Precondition(
-                    "publication upload requires a reservation binding",
-                ))
-            }
-            (false, Some(_)) => {
-                return Err(GatewayError::Precondition(
-                    "non-publication upload must not claim a reservation",
-                ))
-            }
-            (false, None) => {}
         }
 
         if existing_pending {
@@ -2500,6 +2549,11 @@ impl Gateway {
         }
         row.upload = SESSION_UPLOAD_ABORTED;
         row.protection = SESSION_PROTECTION_RELEASED;
+        // The claim charged quota for its bound byte count; the abort is
+        // the refund point (the object never became Live).
+        if let Some(object) = self.state.objects.get(&object_id) {
+            self.state.used_bytes = self.state.used_bytes.saturating_sub(object.bytes);
+        }
         self.state.dirty.session_tail_ledger.insert(object_id);
         self.state.session_protection_generation = self
             .state
@@ -4900,6 +4954,53 @@ mod tests {
     }
 
     #[test]
+    fn session_tail_claim_survives_reload() {
+        // Repro for the live-smoke 500: a finalized session tail must
+        // load back cleanly (the pairing found hydrate CorruptState after
+        // the first ship landed).
+        let (mut gateway, device, head) = fresh_with_genesis();
+        let session_ref = [0xA1; 16];
+        let mut register = vec![2u8];
+        register.extend_from_slice(&session_ref);
+        let wire = signed(&device, Operation::TokenHeadCas, [0; 32], &register, head, 50);
+        assert!(matches!(
+            gateway.process(&wire, 100),
+            Ok(GatewayOk::SessionRegistered { .. })
+        ));
+        let binding = UploadBinding {
+            pub_id: None,
+            attempt: 0,
+            object_type: ObjectType::Slab as u8,
+            bytes: 10,
+            wire_b3: [4; 32],
+        };
+        gateway
+            .put_claim_with_session(0, [0xB1; 16], binding.clone(), 100, Some(session_ref), Some(1))
+            .unwrap();
+        gateway.put_finalize(0, [0xB1; 16], &binding).unwrap();
+        let hydration = gateway.snapshot().clone();
+        if let Err(error) = Gateway::load(GatewayState::from_hydration(hydration)) {
+            panic!("reload after finalized session tail failed: {error:?}");
+        }
+        // And after the settlement references the tail (the live pairing hit
+        // hydrate CorruptState only once a full ship had gone through).
+        use crate::cloud::session_gateway::SettlementOutboxEntry;
+        gateway
+            .apply_session_settlement(&SettlementOutboxEntry {
+                session_ref,
+                token_seq: 1,
+                covered_claim_seq: 1,
+                protected_union: vec![[0xB1; 16]],
+                term: 1,
+            })
+            .unwrap();
+        let hydration = gateway.snapshot().clone();
+        if let Err(error) = Gateway::load(GatewayState::from_hydration(hydration)) {
+            panic!("reload after settlement failed: {error:?}");
+        }
+    }
+
+    #[test]
     fn session_handle_authorization_and_tail_settlement_use_exact_cutoffs() {
         use crate::cloud::session_gateway::SettlementOutboxEntry;
         let (mut gateway, device, head) = fresh_with_genesis();
@@ -4928,13 +5029,17 @@ mod tests {
         let binding = UploadBinding {
             pub_id: None,
             attempt: 0,
-            object_type: ObjectType::Token as u8,
+            object_type: ObjectType::Slab as u8,
             bytes: 10,
             wire_b3: [4; 32],
         };
+        let used_before = gateway.snapshot().used_bytes;
         gateway
             .put_claim_with_session(0, [0xB1; 16], binding.clone(), 100, Some(session_ref), Some(1))
             .unwrap();
+        // Session claims charge quota at claim time (no publication
+        // reservation exists to carry the byte hold).
+        assert_eq!(gateway.snapshot().used_bytes, used_before + 10);
         gateway.put_finalize(0, [0xB1; 16], &binding).unwrap();
         gateway
             .apply_session_settlement(&SettlementOutboxEntry {

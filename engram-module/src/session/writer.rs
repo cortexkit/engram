@@ -100,7 +100,14 @@ pub trait TailUploader {
 }
 
 pub trait TokenCasPublisher {
-    fn cas(&mut self, request: TokenCasRequest, ack_through_seq: u64) -> Result<(), UploadError>;
+    /// Submit the CAS acknowledging `ack_through_seq`, returning the
+    /// authorization sequence the DO minted for THIS operation — which the
+    /// next CAS must in turn acknowledge (the §10 N8 unresolved-op loop).
+    fn cas(
+        &mut self,
+        request: TokenCasRequest,
+        ack_through_seq: u64,
+    ) -> Result<u64, UploadError>;
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -329,11 +336,11 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
         request: TokenCasRequest,
         ack_through_seq: u64,
         now: Instant,
-    ) -> Result<(), WriterError> {
+    ) -> Result<u64, WriterError> {
         match publisher.cas(request, ack_through_seq) {
-            Ok(()) => {
+            Ok(authorization_seq) => {
                 self.retry_after = None;
-                Ok(())
+                Ok(authorization_seq)
             }
             Err(UploadError::BatchFloor { retry_after_do_ms }) => {
                 self.debounce = (self.debounce * 2).min(Duration::from_secs(30));
@@ -551,9 +558,9 @@ mod tests {
         events: Arc<Mutex<Vec<String>>>,
     }
     impl TokenCasPublisher for RecordingPublisher {
-        fn cas(&mut self, _: TokenCasRequest, _: u64) -> Result<(), UploadError> {
+        fn cas(&mut self, _: TokenCasRequest, _: u64) -> Result<u64, UploadError> {
             self.events.lock().unwrap().push("token-cas".into());
-            Ok(())
+            Ok(1)
         }
     }
     fn test_store() -> (std::path::PathBuf, engram_store::EngramStore) {

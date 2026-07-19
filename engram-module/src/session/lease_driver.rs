@@ -430,6 +430,35 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
     pub fn operator_abandon(&mut self) -> Result<(), DriverError> {
         self.apply(LeaseEvent::OperatorAbandon)
     }
+
+    /// §16.4 steps 2-3 succeeded: the cloud token chain verified against
+    /// the roster (or the session is empty). TAKEOVER_VERIFY → ACTIVE.
+    pub fn takeover_verified(&mut self) -> Result<(), DriverError> {
+        if self.state.lease != LeaseState::TakeoverVerify {
+            return Err(DriverError::AdmissionRefused);
+        }
+        self.apply(LeaseEvent::TakeoverVerified)
+    }
+
+    /// §16.4 verification failed — the head cannot be trusted. The lease
+    /// parks (finding 18's transition) and repair is operator-directed.
+    pub fn takeover_failed(&mut self) -> Result<(), DriverError> {
+        if self.state.lease != LeaseState::TakeoverVerify {
+            return Err(DriverError::AdmissionRefused);
+        }
+        self.apply(LeaseEvent::TakeoverVerificationFailed)
+    }
+
+    /// The publication axis cleared: quota headroom was confirmed against
+    /// the account state, so ships are allowed again.
+    pub fn publication_cleared(&mut self) -> Result<(), DriverError> {
+        self.apply(LeaseEvent::PublicationCleared)
+    }
+
+    /// The account is out of reservation headroom; ships stay blocked.
+    pub fn publication_quota_blocked(&mut self) -> Result<(), DriverError> {
+        self.apply(LeaseEvent::PublicationQuotaBlocked)
+    }
 }
 
 fn from_store_state(state: engram_store::LeaseState) -> LeaseState {
@@ -686,7 +715,7 @@ impl TokenCasPublisher for CloudTokenCasPublisher {
         &mut self,
         request: engram_core::cloud::session_gateway::TokenCasRequest,
         ack_through_seq: u64,
-    ) -> Result<(), UploadError> {
+    ) -> Result<u64, UploadError> {
         let op_body = request
             .encode_with_ack(ack_through_seq)
             .map_err(|error| UploadError::Rejected(format!("token request: {error:?}")))?;
@@ -715,11 +744,14 @@ impl TokenCasPublisher for CloudTokenCasPublisher {
             .target
             .authorize_session_op(self.account_id, self.session_ref, signed.clone())
             .map_err(|error| upload_cloud_error(error, false))?;
+        // This handle's authorization_seq becomes the NEXT CAS's ack target
+        // (§10 N8). Capture it before consuming the handle into the wire.
+        let authorization_seq = handle.authorization_seq;
         let wire = engram_core::cloud::session_gateway::request_wire(&req, &handle, body);
         self.target
             .session_op(self.account_id, self.session_ref, wire)
-            .map_err(|error| upload_cloud_error(error, true))
-            .map(|_| ())
+            .map_err(|error| upload_cloud_error(error, true))?;
+        Ok(authorization_seq)
     }
 }
 

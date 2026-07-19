@@ -2070,9 +2070,14 @@ impl EngramState {
             control_head: ks.control_head,
             account_generation,
         };
-        writer
+        let authorization_seq = writer
             .cas_token(&mut publisher, request, row.ack_through_seq, now)
             .map_err(|error| ("writer_token_failed".into(), error.to_string()))?;
+        // Persist the authorization seq this CAS was granted; the NEXT
+        // token CAS acknowledges it to clear the §10 N8 unresolved-op gate.
+        store
+            .ack_through_seq(session_ref, authorization_seq)
+            .map_err(store_error)?;
         store
             .put_session_root(&engram_store::SessionRootRow {
                 session_ref,
@@ -2362,6 +2367,7 @@ impl EngramState {
             // The explicit operator confirmation is the only path that sets
             // FORCE. The driver persists the takeover state and acquire id
             // before the signed account/session request is issued.
+            let target_for_verify = target.clone();
             let generation = target
                 .current_generation(&ks.account_id)
                 .map_err(|error| ("generation_unavailable".into(), format!("{error:?}")))?;
@@ -2380,6 +2386,9 @@ impl EngramState {
             let reply = driver
                 .acquire(true)
                 .map_err(|error| ("force_take_failed".into(), format!("{error:?}")))?;
+            // The acquire lands in TAKEOVER_VERIFY; §16.4 verification is
+            // what makes the lease ACTIVE and opens the publication axis.
+            self.complete_takeover_verify(&target_for_verify, &ks, session_ref)?;
             let lease_state = store
                 .get_lease_state(session_ref)
                 .map_err(store_error)?
@@ -2440,6 +2449,7 @@ impl EngramState {
                 ))
             }
         };
+        let target_for_verify = target.clone();
         let generation = retry
             .map(|_| target.current_generation(&ks.account_id))
             .transpose()
@@ -2461,6 +2471,7 @@ impl EngramState {
                 .operator_retry()
                 .and_then(|_| driver.acquire_takeover(false).map(|_| ()))
                 .map_err(|error| ("park_retry_failed".into(), format!("{error:?}")))?;
+            self.complete_takeover_verify(&target_for_verify, &ks, session_ref)?;
         } else {
             driver
                 .operator_abandon()
@@ -2707,6 +2718,82 @@ impl EngramState {
         Ok(
             json!({ "sessionRef": hex16(&session_ref), "retired": true, "terminalRootPreserved": true }),
         )
+    }
+
+    /// §16.4 steps 2-3, run after every successful acquire: verify the
+    /// cloud head (or accept an empty session), then check publication
+    /// headroom. The lease only becomes ACTIVE — and the writer gate only
+    /// opens — when both succeed; verification failure parks the lease.
+    fn complete_takeover_verify(
+        &self,
+        target: &cloud::CloudTarget,
+        ks: &keystore::Keystore,
+        session_ref: [u8; 16],
+    ) -> Result<(), (String, String)> {
+        let store = self.store.as_ref().ok_or((
+            "no_storage".into(),
+            "takeover verification requires the module store".into(),
+        ))?;
+        let verified = match read_current_session_token(target, ks, session_ref) {
+            // Empty session: nothing to verify — a fresh lineage's first
+            // holder is trivially at the head.
+            Ok(None) => true,
+            Ok(Some((_, token))) => {
+                let roster_ok = ks.roster_devices.iter().any(|(pubkey, _)| {
+                    ed25519_dalek::VerifyingKey::from_bytes(pubkey)
+                        .map(|key| token.verify(&key))
+                        .unwrap_or(false)
+                });
+                roster_ok && token.body.session_ref == session_ref
+            }
+            // An unreadable/undecryptable head is a verification FAILURE
+            // (fail closed), not a transport hiccup to retry through.
+            Err(_) => false,
+        };
+        let generation = target
+            .current_generation(&ks.account_id)
+            .map_err(|error| ("generation_unavailable".into(), format!("{error:?}")))?;
+        let transport = session::lease_driver::CloudLeaseTransport {
+            target: target.clone(),
+            account_id: ks.account_id,
+            session_ref,
+            device_seed: ks.device_seed,
+            holder: ks.device_pseudonym,
+            control_head: ks.control_head,
+            account_generation: generation,
+        };
+        let mut driver = session::lease_driver::LeaseDriver::load(store, session_ref, transport)
+            .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
+        if !verified {
+            driver
+                .takeover_failed()
+                .map_err(|error| ("takeover_park_failed".into(), format!("{error:?}")))?;
+            return Err((
+                "takeover_verification_failed".into(),
+                "the cloud head did not verify against the roster; the lease is parked".into(),
+            ));
+        }
+        driver
+            .takeover_verified()
+            .map_err(|error| ("takeover_verify_failed".into(), format!("{error:?}")))?;
+        // Publication axis: quota headroom from the account state. The DO
+        // enforces authoritatively at reserve time; this merely opens the
+        // client-side gate.
+        let state = target
+            .account_state(ks.account_id)
+            .map_err(|error| ("cloud_unreachable".into(), format!("{error:?}")))?;
+        let used = state["usedBytes"].as_u64().unwrap_or(0);
+        let quota = state["quotaBytes"].as_u64().unwrap_or(0);
+        if used < quota {
+            driver
+                .publication_cleared()
+                .map_err(|error| ("publication_axis_failed".into(), format!("{error:?}")))?;
+        } else {
+            driver
+                .publication_quota_blocked()
+                .map_err(|error| ("publication_axis_failed".into(), format!("{error:?}")))?;
+        }
+        Ok(())
     }
 
     fn session_scheduler_tick(&self) {

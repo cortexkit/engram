@@ -1115,13 +1115,17 @@ impl Harness {
                 params[key] = value.clone();
             }
         }
-        route_request(
+        let reply = route_request(
             &mut wire.consumer,
             wire.route,
             corr,
             json!({"method":"session.admit","params":params}),
         )
-        .await
+        .await?;
+        // The writer drives inside admit; its per-call outcome is the
+        // first place a ship failure shows up, so surface it verbatim.
+        eprintln!("[admit] {}", reply);
+        Ok(reply)
     }
 
     async fn session_op(&self, method: &str, params: Value, corr: u64) -> HarnessResult<Value> {
@@ -1537,9 +1541,16 @@ async fn scenario_s1(harness: &mut Harness) -> HarnessResult<ScenarioOutcome> {
     let status = harness.worker_session_status().await?;
     let token = harness.worker_token().await?;
     let monotonic = token_sequences.windows(2).all(|pair| pair[0] < pair[1]);
+    // tokenSeq lives on the status view; the /token read serves the blob
+    // and header-interval material (which S1 checks for chain linkage).
     outcome.assert(
         4,
-        monotonic && token["tokenSeq"].as_u64().unwrap_or_default() >= 3,
+        monotonic
+            && status["tokenSeq"].as_u64().unwrap_or_default() >= 3
+            && !token["headerInterval"]
+                .as_array()
+                .map(Vec::is_empty)
+                .unwrap_or(true),
         "batch ships on debounce and the token chain advances with header-hash linkage",
     );
     let before_restart = harness
