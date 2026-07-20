@@ -7132,7 +7132,22 @@ async fn handle_frame(
             Ok(true)
         }
         FrameType::Request => {
-            handle_management_request(frame, writer, state).await?;
+            // Dispatch management requests CONCURRENTLY: a wire-driven
+            // backup/publish/restore runs for minutes, and awaiting it here
+            // parks the frame read loop — channel-0 health probes are never
+            // read, three consecutive 5s probe deadlines blow, and the
+            // supervisor tears the module down mid-run (observed twice at
+            // ~100s into a publish: exactly three ~35s probe cycles).
+            // Responses carry corr ids through the shared writer, so
+            // concurrent completion is wire-safe; RunGuard still serializes
+            // the runs themselves.
+            let writer = writer.clone();
+            let state = Arc::clone(state);
+            tokio::spawn(async move {
+                if let Err(error) = handle_management_request(frame, &writer, &state).await {
+                    eprintln!("engram: management request handling failed: {error}");
+                }
+            });
             Ok(true)
         }
         _ => Ok(true),
