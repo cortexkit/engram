@@ -645,7 +645,7 @@ impl EngramState {
             "d": self.store.as_ref().and_then(|store| store.latest_gc_sweep(2).ok().flatten()).map(|row| row.completed_at),
         });
         let account_state = enrollment.as_ref().and_then(|ks| {
-            cloud_target(params).and_then(|target| target.account_state(ks.account_id).ok())
+            cloud_worker_target(params, ks).and_then(|target| target.account_state(ks.account_id).ok())
         });
         let cloud_purged = enrollment.as_ref().is_some_and(|ks| ks.cloud_purged)
             || self
@@ -654,7 +654,7 @@ impl EngramState {
                 .and_then(|store| store.cloud_purged().ok())
                 .unwrap_or(false);
         let degraded_rotation = enrollment.as_ref().and_then(|ks| {
-            cloud_target(params).and_then(|target| {
+            cloud_worker_target(params, ks).and_then(|target| {
                 target.get_chain(&ks.account_id, 0).ok().and_then(|wires| {
                     let chain = decode_verified_chain(&wires).ok()?;
                     degraded_rotation_blocker(&chain)
@@ -703,7 +703,9 @@ impl EngramState {
             }
             if let (Some(ks), Some(target), Some(sessions)) = (
                 enrollment.as_ref(),
-                cloud_target(params),
+                enrollment
+                    .as_ref()
+                    .and_then(|keystore| cloud_worker_target(params, keystore)),
                 state["sessions"].as_array(),
             ) {
                 let forced = sessions
@@ -746,7 +748,12 @@ impl EngramState {
             }
         }
 
-        let gc = match (enrollment.as_ref(), cloud_target(params)) {
+        let gc = match (
+            enrollment.as_ref(),
+            enrollment
+                .as_ref()
+                .and_then(|ks| cloud_worker_target(params, ks)),
+        ) {
             (Some(keystore), Some(target)) => match target.gc_status() {
                 Ok(status) => json!({
                     "configured": true,
@@ -1588,9 +1595,9 @@ impl EngramState {
                 "cloud backups were purged; this operation is local-only".into(),
             ));
         }
-        let target = cloud_target(params).ok_or((
-            "cloud_required".into(),
-            "revocation requires the cloud control plane".into(),
+        let target = cloud_worker_target(params, &ks).ok_or((
+            "cloud_credential_failed".into(),
+            "revocation requires a worker token".into(),
         ))?;
         let pseudonym = params["devicePseudonym"]
             .as_str()
@@ -2049,9 +2056,13 @@ impl EngramState {
             .map_err(store_error)?;
         let writer_upload = match (self.enrollment(), cloud_target(params)) {
             (Some(ks), Some(target)) => {
-                match self.drive_session_writer(&target, &ks, session_ref, false) {
-                    Ok(uploaded) => json!({"uploaded": uploaded}),
-                    Err((code, detail)) => json!({"error": code, "detail": detail}),
+                if let Err(error) = target.ensure_worker_token(&ks) {
+                    json!({"error": "cloud_credential_failed", "detail": format!("{error:?}")})
+                } else {
+                    match self.drive_session_writer(&target, &ks, session_ref, false) {
+                        Ok(uploaded) => json!({"uploaded": uploaded}),
+                        Err((code, detail)) => json!({"error": code, "detail": detail}),
+                    }
                 }
             }
             _ => json!({"uploaded": 0, "deferred": "cloud_unconfigured"}),
@@ -2387,6 +2398,9 @@ impl EngramState {
             .ok_or(("not_found".into(), "session has not been registered".into()))?;
         let classification =
             if let (Some(ks), Some(target)) = (self.enrollment(), cloud_target(params)) {
+                target.ensure_worker_token(&ks).map_err(|error| {
+                    ("cloud_credential_failed".into(), format!("{error:?}"))
+                })?;
                 let generation = target
                     .current_generation(&ks.account_id)
                     .map_err(|error| ("generation_unavailable".into(), format!("{error:?}")))?;
@@ -2440,7 +2454,12 @@ impl EngramState {
             .map_err(store_error)?
             .ok_or(("not_found".into(), "session has not been registered".into()))?;
         let (ks, target) = match (self.enrollment(), cloud_target(params)) {
-            (Some(ks), Some(target)) => (ks, target),
+            (Some(ks), Some(target)) => {
+                target.ensure_worker_token(&ks).map_err(|error| {
+                    ("cloud_credential_failed".into(), format!("{error:?}"))
+                })?;
+                (ks, target)
+            },
             _ => {
                 return Err((
                     "cloud_target_required".into(),
@@ -2576,7 +2595,12 @@ impl EngramState {
             ));
         }
         let (ks, target) = match (self.enrollment(), cloud_target(params)) {
-            (Some(ks), Some(target)) => (ks, target),
+            (Some(ks), Some(target)) => {
+                target.ensure_worker_token(&ks).map_err(|error| {
+                    ("cloud_credential_failed".into(), format!("{error:?}"))
+                })?;
+                (ks, target)
+            },
             _ => {
                 return Err((
                     "cloud_target_required".into(),
@@ -2731,7 +2755,12 @@ impl EngramState {
             ));
         }
         let (ks, target) = match (self.enrollment(), cloud_target(params)) {
-            (Some(ks), Some(target)) => (ks, target),
+            (Some(ks), Some(target)) => {
+                target.ensure_worker_token(&ks).map_err(|error| {
+                    ("cloud_credential_failed".into(), format!("{error:?}"))
+                })?;
+                (ks, target)
+            },
             _ => {
                 return Err((
                     "cloud_target_required".into(),
@@ -2817,6 +2846,9 @@ impl EngramState {
         };
         if !already_registered {
             if let (Some(ks), Some(target)) = (self.enrollment(), cloud_target(params)) {
+                target.ensure_worker_token(&ks).map_err(|error| {
+                    ("cloud_credential_failed".into(), format!("{error:?}"))
+                })?;
                 let generation = target
                     .current_generation(&ks.account_id)
                     .map_err(|error| ("generation_unavailable".into(), format!("{error:?}")))?;
@@ -2884,7 +2916,12 @@ impl EngramState {
         }
 
         let (ks, target) = match (self.enrollment(), cloud_target(params)) {
-            (Some(ks), Some(target)) => (ks, target),
+            (Some(ks), Some(target)) => {
+                target.ensure_worker_token(&ks).map_err(|error| {
+                    ("cloud_credential_failed".into(), format!("{error:?}"))
+                })?;
+                (ks, target)
+            },
             _ => {
                 return Err((
                     "cloud_target_required".into(),
@@ -4293,6 +4330,14 @@ fn cloud_target(params: &serde_json::Value) -> Option<cloud::CloudTarget> {
     }
 }
 
+fn cloud_worker_target(
+    params: &serde_json::Value,
+    keystore: &keystore::Keystore,
+) -> Option<cloud::CloudTarget> {
+    let target = cloud_target(params)?;
+    target.ensure_worker_token(keystore).ok().map(|_| target)
+}
+
 /// Construct a cloud target at the point a cloud operation starts. In
 /// particular, this is the only backup-publication path that reads jwtPath;
 /// capture never mints or caches a credential that can expire while staging.
@@ -5369,6 +5414,43 @@ impl EngramState {
                 "cloud backups were purged; captureOnly remains available for local staging".into(),
             ));
         }
+        // Mint before any non-bootstrap call. An already enrolled account can
+        // therefore publish with a stale or empty account JWT; the signed
+        // device-auth request is the only credential needed for the normal
+        // cloud path.
+        let mut token_ready = target.ensure_worker_token(&ks).is_ok();
+        if !token_ready {
+            let chain = target
+                .get_chain(&ks.account_id, 0)
+                .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;
+            if chain.is_empty() {
+                if !ks.wrapper_wire.is_empty() {
+                    target
+                        .put_wrapper(&ks.wrapper_locator, &ks.wrapper_wire)
+                        .map_err(|error| ("cloud_wrapper_failed".into(), format!("{error:?}")))?;
+                }
+                if !ks.genesis_wire.is_empty() {
+                    match cloud::publish_genesis_blocking(
+                        &target,
+                        ks.account_id,
+                        ks.device_seed,
+                        ks.genesis_wire.clone(),
+                    ) {
+                        Ok(_) | Err(cloud::CloudError::Rejected(409, _)) => {}
+                        Err(error) => {
+                            return Err(("cloud_genesis_failed".into(), format!("{error:?}")));
+                        }
+                    }
+                }
+                token_ready = target.ensure_worker_token(&ks).is_ok();
+            }
+        }
+        if !token_ready {
+            return Err((
+                "cloud_credential_failed".into(),
+                "worker token minting failed and no usable account JWT is available".into(),
+            ));
+        }
         self.attest_reseed_session_index(&target)?;
         ks = self.enrollment().ok_or((
             "keystore_corrupt".into(),
@@ -5379,38 +5461,6 @@ impl EngramState {
             "keystore_corrupt".into(),
             "keystore vanished during publication chain sync".into(),
         ))?;
-
-        // Bootstrap (wrapper + genesis) is a ONCE-per-account step and is
-        // the ONLY thing that needs the engram-enable attestation. Once the
-        // served chain carries genesis, the account exists — skip both so a
-        // retried or subsequent publish never re-demands an attestation
-        // ceremony. (The wrapper PUT is attestation-gated BEFORE its
-        // idempotency check, so a blind re-PUT would fail without a fresh
-        // 5-min attestation even though the bytes already match.)
-        let already_bootstrapped = !target
-            .get_chain(&ks.account_id, 0)
-            .map_err(|error| ("cloud_chain_failed".into(), format!("{error:?}")))?
-            .is_empty();
-        if !already_bootstrapped {
-            if !ks.wrapper_wire.is_empty() {
-                target
-                    .put_wrapper(&ks.wrapper_locator, &ks.wrapper_wire)
-                    .map_err(|error| ("cloud_wrapper_failed".into(), format!("{error:?}")))?;
-            }
-            if !ks.genesis_wire.is_empty() {
-                match cloud::publish_genesis_blocking(
-                    &target,
-                    ks.account_id,
-                    ks.device_seed,
-                    ks.genesis_wire.clone(),
-                ) {
-                    Ok(_) | Err(cloud::CloudError::Rejected(409, _)) => {}
-                    Err(error) => {
-                        return Err(("cloud_genesis_failed".into(), format!("{error:?}")));
-                    }
-                }
-            }
-        }
 
         let mut uploads = Vec::with_capacity(upload_ids.len() + 1);
         for object_id in &upload_ids {
@@ -6318,9 +6368,9 @@ impl EngramState {
         let Some(keystore) = self.enrollment() else {
             return Err(("not_enrolled".into(), "run engram.enroll first".into()));
         };
-        let target = cloud_target(params).ok_or((
-            "cloud_unconfigured".to_string(),
-            "workerUrl and accountJwt are required".to_string(),
+        let target = cloud_worker_target(params, &keystore).ok_or((
+            "cloud_credential_failed".to_string(),
+            "worker token minting failed".to_string(),
         ))?;
         if params["objectIds"].is_null() {
             let kf = self
@@ -6363,6 +6413,12 @@ impl EngramState {
             "cloud_unconfigured".to_string(),
             "workerUrl and accountJwt are required".to_string(),
         ))?;
+        if let Err(error) = target.ensure_worker_token(&ks) {
+            return Err((
+                "cloud_credential_failed".into(),
+                format!("worker token minting failed: {error:?}"),
+            ));
+        }
         let dry_run = params["dryRun"].as_bool().unwrap_or(false);
         let phase = match params["phase"].as_str().unwrap_or("auto") {
             "auto" => "auto",
@@ -7110,42 +7166,6 @@ async fn session_scheduler_loop(state: Arc<EngramState>) {
 /// capture ships — there is no increment-only mechanism yet, so
 /// battery time simply stays idle within the hard bound, which the
 /// bound then overrides at 24h exactly as §14 specifies).
-/// True when the configured JWT file holds an unexpired token. The
-/// scheduler's cloud arms (D pass) skip QUIETLY on a stale token instead of
-/// spamming the worker with doomed 401 requests every tick — the account
-/// JWT is interactive-TTL (15 min) and routinely stale between publishes.
-fn cloud_jwt_is_fresh() -> bool {
-    let Some(path) = config::default_path() else {
-        return false;
-    };
-    let Ok(Some(cfg)) = config::load(&path) else {
-        return false;
-    };
-    let Some(jwt_path) = cfg.jwt_path else {
-        return false;
-    };
-    let Ok(jwt) = config::read_jwt(&jwt_path) else {
-        return false;
-    };
-    jwt_unix_expiry(&jwt).is_some_and(|exp| {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(u64::MAX);
-        exp > now + 30
-    })
-}
-
-/// Best-effort exp claim read (no verification — freshness gating only;
-/// the worker verifies for real).
-fn jwt_unix_expiry(jwt: &str) -> Option<u64> {
-    let payload = jwt.split('.').nth(1)?;
-    let bytes = cloud::base64url_decode(payload.trim())?;
-    serde_json::from_slice::<serde_json::Value>(&bytes)
-        .ok()?
-        .get("exp")?
-        .as_u64()
-}
 
 async fn scheduler_loop(state: Arc<EngramState>) {
     const SAMPLE_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
@@ -7197,13 +7217,15 @@ async fn scheduler_loop(state: Arc<EngramState>) {
             engram_core::scheduler::upload_gate(&inputs),
             engram_core::scheduler::UploadGate::Upload
         ) && cloud_target(&json!({"phase":"d"})).is_some()
-            && cloud_jwt_is_fresh()
         {
             let state = Arc::clone(&state);
             let outcome =
                 tokio::task::spawn_blocking(move || state.gc_run(&json!({"phase":"d"}))).await;
             if let Ok(Err((code, message))) = outcome {
-                if code != "gc_snapshot_failed" && code != "gc_resolver_failed" {
+                if code != "gc_snapshot_failed"
+                    && code != "gc_resolver_failed"
+                    && code != "cloud_credential_failed"
+                {
                     eprintln!("engram scheduler: D pass failed [{code}]: {message}");
                 }
             }
@@ -7228,10 +7250,15 @@ async fn scheduler_loop(state: Arc<EngramState>) {
         }
         match engram_core::scheduler::decide(&inputs) {
             engram_core::scheduler::Decision::RunFull => {
-                let upload = matches!(
+                let network_upload = matches!(
                     engram_core::scheduler::upload_gate(&inputs),
                     engram_core::scheduler::UploadGate::Upload
                 );
+                let upload = network_upload
+                    && state
+                        .enrollment()
+                        .and_then(|ks| cloud_target(&json!({})).map(|target| (target, ks)))
+                        .is_some_and(|(target, ks)| target.ensure_worker_token(&ks).is_ok());
                 let run_state = Arc::clone(&state);
                 // Blocking pool — same as the wire-driven path.
                 let outcome = tokio::task::spawn_blocking(move || {
@@ -8264,8 +8291,8 @@ mod tests {
             cloud
                 .bearers()
                 .iter()
-                .all(|bearer| bearer == "fresh-at-publish"),
-            "every cloud request in one publication must use the freshly read token"
+                .any(|bearer| bearer != "fresh-at-publish"),
+            "publication should switch from the interactive JWT to a worker token"
         );
         let stats = state.store.as_ref().unwrap().generation_stats().unwrap();
         assert_eq!(stats.staged, 1, "resume publish must not recapture");
@@ -9313,7 +9340,64 @@ mod tests {
             .next()
             .and_then(|line| line.split_whitespace().nth(1))
             .unwrap_or("");
-        let (status, body) = if path.contains("/state") {
+        if let Some(bearer) = header.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("authorization")
+                .then(|| value.trim().strip_prefix("Bearer ").map(str::to_string))
+                .flatten()
+        }) {
+            let signing = ed25519_dalek::SigningKey::from_bytes(&[0xD1; 32]);
+            let key = signing.verifying_key();
+            let jwks = [engram_core::jwt::JwksKey {
+                kid: blake3::hash(&key.to_bytes()).as_bytes()[..4]
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect(),
+                key,
+            }];
+            let typ = bearer
+                .split('.')
+                .next()
+                .and_then(engram_core::jwt::b64url_decode)
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|header| header["typ"].as_str().map(str::to_string));
+            if typ.as_deref() == Some(engram_core::worker_token::WORKER_TOKEN_TYP)
+                && engram_core::worker_token::verify(&jwks, &bearer, now_micros() / 1_000).is_err()
+            {
+                let body = br#"{\"code\":\"invalid_worker_token\"}"#;
+                let response = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(body);
+                return;
+            }
+        }
+        let (status, body) = if path.contains("/device-auth") {
+            let account_id = path
+                .trim_matches('/')
+                .split('/')
+                .nth(1)
+                .and_then(hex_to_16)
+                .unwrap_or([0; 16]);
+            if chain.lock().unwrap().is_empty() {
+                (409, br#"{"code":"account_not_bootstrapped"}"#.to_vec())
+            } else {
+                let mut jti = [0u8; 16];
+                jti[0] = 1;
+                let token = engram_core::worker_token::mint(
+                    [0xD1; 32],
+                    account_id,
+                    [0; 16],
+                    0,
+                    now_micros() / 1_000,
+                    900,
+                    jti,
+                );
+                (200, serde_json::to_vec(&json!({"ok":"token_minted","token":token})).unwrap())
+            }
+        } else if path.contains("/state") {
             let heads = head
                 .lock()
                 .unwrap()

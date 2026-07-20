@@ -111,19 +111,6 @@ impl DurableObject for EngramAccountDo {
                 self.handle_meter(&mut req).await
             }
             (Method::Post, p) if p.ends_with("/op") => {
-                // §2A.5a: verify any engram-enable attestation at the
-                // edge (JWKS access lives here), pass the VERIFIED
-                // genesis_hash + enforcement flag to the gateway, which
-                // binds it to the genesis record. A present-but-invalid
-                // attestation is a hard 401 before any state touch.
-                let bootstrap = match crate::auth::verify_request_attestation(&req, &self.env).await
-                {
-                    Ok(att) => BootstrapAuthz {
-                        enforce: crate::auth::attestation_enforced(&self.env),
-                        verified_genesis_hash: att.map(|a| a.genesis_hash),
-                    },
-                    Err(resp) => return resp,
-                };
                 let account = p
                     .trim_matches('/')
                     .split('/')
@@ -131,6 +118,23 @@ impl DurableObject for EngramAccountDo {
                     .unwrap_or_default()
                     .to_string();
                 let body = req.bytes().await?;
+                let is_device_auth = split_signed_wire(&body)
+                    .map(|(request, _)| request.operation == engram_core::signed_req::Operation::DeviceAuth)
+                    .unwrap_or(false);
+                // Device-auth is the one bearer-less signed route. It is
+                // already bound to a roster device key, so the bootstrap
+                // attestation gate must not run for it.
+                let bootstrap = if is_device_auth {
+                    BootstrapAuthz::default()
+                } else {
+                    match crate::auth::verify_request_attestation(&req, &self.env).await {
+                        Ok(att) => BootstrapAuthz {
+                            enforce: crate::auth::attestation_enforced(&self.env),
+                            verified_genesis_hash: att.map(|a| a.genesis_hash),
+                        },
+                        Err(resp) => return resp,
+                    }
+                };
                 self.handle_op(&account, &body, bootstrap).await
             }
             (Method::Post, p) if p.ends_with("/authorize-session-op") => {
@@ -1033,6 +1037,9 @@ impl EngramAccountDo {
         // visibility artifact never consulted for authorization, so
         // writing it before the request is signature-checked is inert:
         // process() below still rejects an unauthorized or stale plan.
+        // Read the secret before checkout; the transaction itself performs
+        // only pure gateway work and never awaits while holding the seed.
+        let worker_token_seed = crate::auth::worker_token_seed(&self.env);
         let mut request_meter = MeterDelta::default();
         if let Some((digest, plan_body)) = gc_plan_body(body)? {
             if self
@@ -1065,7 +1072,7 @@ impl EngramAccountDo {
                 Err(_) => return Response::error("gateway load failed", 500),
             };
             let now = Date::now().as_millis().max(gateway.snapshot().last_do_ms);
-            match gateway.process(body, now) {
+            match gateway.process_with_seed(body, now, worker_token_seed) {
                 Ok(ok) => {
                     if let GatewayOk::Reseeded {
                         account_generation,
@@ -1226,6 +1233,10 @@ impl EngramAccountDo {
                         GatewayOk::SessionRetired { session_ref } => serde_json::json!({
                             "ok":"session_retired",
                             "sessionRef":hex(&session_ref),
+                        }),
+                        GatewayOk::TokenMinted { token } => serde_json::json!({
+                            "ok":"token_minted",
+                            "token":token,
                         }),
                     };
                     self.ready_gateway(gateway);

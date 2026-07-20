@@ -120,11 +120,27 @@ mod guard_tests {
             EdgeRoute::NotFound
         );
     }
+
+    #[test]
+    fn device_auth_is_a_dedicated_bearerless_route() {
+        let segments = ["account", "0123456789abcdef0123456789abcdef", "device-auth"];
+        assert_eq!(
+            classify_edge_route(&Method::Post, &segments),
+            EdgeRoute::DeviceAuth {
+                account_id: "0123456789abcdef0123456789abcdef"
+            }
+        );
+        assert_eq!(
+            classify_edge_route(&Method::Get, &segments),
+            EdgeRoute::NotFound
+        );
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum EdgeRoute<'a> {
     Health,
+    Jwks,
     PutObject(&'a str),
     GetObject(&'a str),
     PutWrapper(&'a str),
@@ -132,6 +148,9 @@ enum EdgeRoute<'a> {
     AccountDo {
         account_id: &'a str,
         route: &'a str,
+    },
+    DeviceAuth {
+        account_id: &'a str,
     },
     SessionDo {
         account_id: &'a str,
@@ -148,10 +167,14 @@ enum EdgeRoute<'a> {
 fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRoute<'a> {
     match (method, segments) {
         (Method::Get, ["health"]) => EdgeRoute::Health,
+        (Method::Get, [".well-known", "jwks.json"]) => EdgeRoute::Jwks,
         (Method::Put, ["o", object_id]) => EdgeRoute::PutObject(object_id),
         (Method::Get, ["o", object_id]) => EdgeRoute::GetObject(object_id),
         (Method::Put, ["wrapper", locator]) => EdgeRoute::PutWrapper(locator),
         (Method::Get, ["wrapper", locator]) => EdgeRoute::GetWrapper(locator),
+        (Method::Post, ["account", account_id, "device-auth"]) => {
+            EdgeRoute::DeviceAuth { account_id }
+        }
         (
             Method::Post,
             ["account", account_id, route @ ("op"
@@ -206,12 +229,22 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
 
     match classify_edge_route(&req.method(), &segments) {
         EdgeRoute::Health => Response::ok("engram-worker ok"),
+        EdgeRoute::Jwks => match auth::jwks_json(&env) {
+            Ok(body) => Response::from_json(&serde_json::from_str::<serde_json::Value>(&body)?),
+            Err(why) => {
+                console_error!("worker JWKS unavailable: {why}");
+                Response::error("identity backend unavailable", 503)
+            }
+        },
         EdgeRoute::PutObject(object_id) => objects::put_object(req, &env, object_id).await,
         EdgeRoute::GetObject(object_id) => objects::get_object(req, &env, object_id).await,
         EdgeRoute::PutWrapper(locator) => wrapper_routes::put_wrapper(req, &env, locator).await,
         EdgeRoute::GetWrapper(locator) => wrapper_routes::get_wrapper(req, &env, locator).await,
         EdgeRoute::AccountDo { account_id, route } => {
             forward_to_account_do(req, &env, account_id, route).await
+        }
+        EdgeRoute::DeviceAuth { account_id } => {
+            forward_device_auth(req, &env, account_id).await
         }
         EdgeRoute::SessionDo {
             account_id,
@@ -258,7 +291,7 @@ async fn forward_to_account_do(
     mut req: Request,
     env: &Env,
     account_id: &str,
-    _route: &str,
+    route: &str,
 ) -> Result<Response> {
     let claims = match auth::verify_request_jwt(&req, env).await {
         Ok(c) => c,
@@ -272,6 +305,40 @@ async fn forward_to_account_do(
     };
     if account_hex != account_id {
         return Response::error("account mismatch", 403);
+    }
+    if claims.is_worker_token() && route == "gc-delete" {
+        return Ok(Response::from_json(&serde_json::json!({
+            "code": "worker_token_forbidden"
+        }))?.with_status(403));
+    }
+    if claims.is_worker_token() && route == "op" {
+        let body = req.bytes().await?;
+        let forbidden = body
+            .get(0..4)
+            .and_then(|prefix| prefix.try_into().ok())
+            .map(u32::from_le_bytes)
+            .and_then(|length| {
+                let length = length as usize;
+                body.get(4..4 + length)
+                    .and_then(engram_core::signed_req::req_from_bytes)
+            })
+            .is_some_and(|request| matches!(request.operation as u8, 0 | 12 | 13 | 16 | 17));
+        if forbidden {
+            return Ok(Response::from_json(&serde_json::json!({
+                "code": "worker_token_forbidden"
+            }))?.with_status(403));
+        }
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post);
+        init.with_body(Some(body.into()));
+        let mut forwarded = Request::new_with_init(
+            &format!("https://do/account/{account_id}/{route}"),
+            &init,
+        )?;
+        forwarded.headers_mut()?.set("x-engram-edge-request", "1")?;
+        let ns = env.durable_object("ENGRAM_ACCOUNT")?;
+        let stub = ns.id_from_name(account_id)?.get_stub()?;
+        return stub.fetch_with_request(forwarded).await;
     }
     req.headers_mut()?.set("x-engram-edge-request", "1")?;
 
@@ -318,4 +385,64 @@ async fn forward_to_session_do(
         console_error!("session edge measurement skipped: {error}");
     }
     Ok(response)
+}
+
+/// Forward the bearer-less device-auth edge route after cheap structural
+/// checks. The account DO remains the authority for the signature, roster,
+/// nonce, generation, and global lifecycle fences.
+async fn forward_device_auth(
+    mut req: Request,
+    env: &Env,
+    account_id: &str,
+) -> Result<Response> {
+    if let Some(response) = precheck_content_length(&req, 4096) {
+        return response;
+    }
+    if account_id.len() != 32 || !account_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Response::error("malformed account identity", 400);
+    }
+    let body = req.bytes().await?;
+    if body.len() > 4096 {
+        return Response::error("device-auth request exceeds size cap", 413);
+    }
+    let Some(req_len) = body
+        .get(0..4)
+        .and_then(|prefix| prefix.try_into().ok())
+        .map(u32::from_le_bytes)
+        .map(|length| length as usize)
+    else {
+        return Response::error("malformed device-auth request", 400);
+    };
+    let Some(signed) = body.get(4..4 + req_len) else {
+        return Response::error("malformed device-auth request", 400);
+    };
+    let Some(signed) = engram_core::signed_req::req_from_bytes(signed) else {
+        return Response::error("malformed device-auth request", 400);
+    };
+    if signed.operation != engram_core::signed_req::Operation::DeviceAuth {
+        return Response::error("device-auth operation required", 400);
+    }
+    let expected = account_id.to_ascii_lowercase();
+    let actual = signed
+        .account_id
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    if actual != expected {
+        return Response::error("account mismatch", 403);
+    }
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post);
+    init.with_body(Some(body.into()));
+    let mut forwarded = Request::new_with_init(
+        &format!("https://do/account/{account_id}/op"),
+        &init,
+    )?;
+    forwarded.headers_mut()?.set("x-engram-edge-request", "1")?;
+    let ns = env.durable_object("ENGRAM_ACCOUNT")?;
+    let stub = ns.id_from_name(account_id)?.get_stub()?;
+    // The edge marker makes the account DO include this request in its
+    // normal worker_requests/do_requests meter delta; no second edge event is
+    // emitted here because that would double-count the same request.
+    stub.fetch_with_request(forwarded).await
 }

@@ -54,6 +54,34 @@ fn build(
     assemble(&req, &op_body)
 }
 
+/// DEVICE_AUTH (§2A): body = aud_suffix_len u8 || ASCII audience suffix ||
+/// requested TTL seconds as little-endian u32. The idempotency key is caller
+/// chosen because a retry must be distinguishable from a fresh mint.
+pub fn device_auth(
+    key: &SigningKey,
+    ctx: &OpContext,
+    aud_suffix: &str,
+    requested_ttl_s: u32,
+    idempotency_key: [u8; 16],
+    nonce: [u8; 24],
+) -> Vec<u8> {
+    let suffix = aud_suffix.as_bytes();
+    assert!(suffix.len() <= u8::MAX as usize && suffix.is_ascii());
+    let mut body = Vec::with_capacity(1 + suffix.len() + 4);
+    body.push(suffix.len() as u8);
+    body.extend_from_slice(suffix);
+    body.extend_from_slice(&requested_ttl_s.to_le_bytes());
+    build(
+        key,
+        ctx,
+        Operation::DeviceAuth,
+        [0; 32],
+        body,
+        idempotency_key,
+        nonce,
+    )
+}
+
 /// GENESIS_CREATE: op body = the genesis control record's wire bytes.
 pub fn genesis_create(
     key: &SigningKey,

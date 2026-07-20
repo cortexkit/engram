@@ -369,6 +369,8 @@ struct RegisterState {
     #[serde(default)]
     unresolved_authorizations: StoredUnresolvedAuthorizations,
     #[serde(default)]
+    issued_tokens: Vec<engram_core::cloud::gateway::IssuedToken>,
+    #[serde(default)]
     usage_emitted_watermark: u64,
     #[serde(default)]
     usage_fold: StorageFoldState,
@@ -566,6 +568,7 @@ pub async fn load(state: &State) -> Result<GatewayState> {
                 ))
             })
             .collect::<Result<_>>()?,
+        issued_tokens: register.issued_tokens,
         ..Default::default()
     };
     let object_rows: Vec<ObjectSqlRow> = sql
@@ -1217,6 +1220,7 @@ fn register_state(
             .iter()
             .map(|((signer, op_class), seq)| (signer.to_vec(), *op_class, *seq))
             .collect(),
+        issued_tokens: view.issued_tokens.clone(),
         usage_emitted_watermark,
         usage_fold,
     }
@@ -2045,6 +2049,7 @@ mod tests {
                             source.session_roots_attest_info.clone();
                         self.view.unresolved_authorizations =
                             source.unresolved_authorizations.clone();
+                        self.view.issued_tokens = source.issued_tokens.clone();
                     }
                     DeltaOp::Object(key) => {
                         match source.objects.get(key) {

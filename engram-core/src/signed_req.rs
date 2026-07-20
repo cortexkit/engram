@@ -49,6 +49,8 @@ pub enum Operation {
     /// Device-signed attestation of the locally persisted live and retired
     /// session roots after account inventory reconstruction.
     SessionRootsAttest = 19,
+    /// Device possession proof used to mint a short-lived worker token.
+    DeviceAuth = 20,
 }
 
 /// The Operation enum defines the account mutation kinds. TokenHeadCas is
@@ -140,7 +142,8 @@ impl Operation {
             | Self::ReseedConfirm
             | Self::ReseedOverride
             | Self::RestorePinRelease
-            | Self::SessionRootsAttest => Ok(None),
+            | Self::SessionRootsAttest
+            | Self::DeviceAuth => Ok(None),
         }
     }
 }
@@ -168,6 +171,7 @@ impl Operation {
             17 => Self::ReseedOverride,
             18 => Self::RestorePinRelease,
             19 => Self::SessionRootsAttest,
+            20 => Self::DeviceAuth,
             _ => return None,
         })
     }
@@ -603,13 +607,13 @@ mod tests {
         assert!(req_from_bytes(&bad_op).is_none(), "unknown op");
     }
 
-    /// Every closed-enum value round-trips; 20 is out of range.
+    /// Every closed-enum value round-trips; 21 is out of range.
     #[test]
     fn operation_enum_closed() {
-        for v in 0..=19u8 {
+        for v in 0..=20u8 {
             assert_eq!(Operation::from_u8(v).map(|o| o as u8), Some(v));
         }
-        assert!(Operation::from_u8(20).is_none());
+        assert!(Operation::from_u8(21).is_none());
         assert!(Operation::GenesisCreate.is_bootstrap());
         assert!(Operation::DoReseed.is_bootstrap());
         assert!(!Operation::TokenHeadCas.is_bootstrap());
@@ -617,5 +621,6 @@ mod tests {
         // by their handlers), not bootstrap predicates.
         assert!(!Operation::ReseedConfirm.is_bootstrap());
         assert!(!Operation::ReseedOverride.is_bootstrap());
+        assert!(!Operation::DeviceAuth.is_bootstrap());
     }
 }

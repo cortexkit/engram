@@ -15,6 +15,12 @@
 
 use engram_core::client_ops::{self, OpContext, WireRef};
 
+#[derive(Debug, Clone)]
+struct TokenState {
+    token: String,
+    exp_unix: u64,
+}
+
 #[derive(Clone)]
 pub struct CloudTarget {
     pub base_url: String,
@@ -30,6 +36,7 @@ pub struct CloudTarget {
     /// (the 4 Mbit/s upload ceiling, and the surface where a
     /// connect-phase hang wedged a publish for 30+ minutes).
     client: std::sync::Arc<std::sync::OnceLock<reqwest::blocking::Client>>,
+    token: std::sync::Arc<std::sync::Mutex<Option<TokenState>>>,
 }
 
 impl CloudTarget {
@@ -39,7 +46,89 @@ impl CloudTarget {
             jwt,
             attestation,
             client: std::sync::Arc::new(std::sync::OnceLock::new()),
+            token: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    fn bearer(&self) -> String {
+        self.token
+            .lock()
+            .expect("worker token mutex")
+            .as_ref()
+            .map(|state| state.token.clone())
+            .unwrap_or_else(|| self.jwt.clone())
+    }
+
+    /// Return a cached worker token while it has at least one minute left;
+    /// otherwise mint one with the enrolled roster device key.
+    pub fn ensure_worker_token(
+        &self,
+        keystore: &crate::keystore::Keystore,
+    ) -> Result<String, CloudError> {
+        let now = now_ms() / 1_000;
+        if let Some(cached) = self
+            .token
+            .lock()
+            .expect("worker token mutex")
+            .as_ref()
+            .filter(|state| state.exp_unix >= now.saturating_add(60))
+            .cloned()
+        {
+            return Ok(cached.token);
+        }
+        let key = ed25519_dalek::SigningKey::from_bytes(&keystore.device_seed);
+        let mut idempotency = [0u8; 16];
+        getrandom::getrandom(&mut idempotency)
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let context = OpContext {
+            account_id: keystore.account_id,
+            control_head: keystore.control_head,
+            account_generation: 0,
+            expiry_do_ms: now_ms().saturating_add(120_000),
+        };
+        let body = client_ops::device_auth(
+            &key,
+            &context,
+            "worker",
+            900,
+            idempotency,
+            Self::nonce(),
+        );
+        let url = format!("{}/account/{}/device-auth", self.base_url, hex(&keystore.account_id));
+        let response = self
+            .client()
+            .post(url)
+            .body(body)
+            .send()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let status = response.status().as_u16();
+        let text = response.text().unwrap_or_default();
+        if status != 200 {
+            return Err(CloudError::Rejected(status, text));
+        }
+        let value: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|error| CloudError::Http(format!("bad device-auth response: {error}")))?;
+        let token = value["token"]
+            .as_str()
+            .or_else(|| value["workerToken"].as_str())
+            .ok_or_else(|| CloudError::Http("device-auth response has no token".into()))?
+            .to_string();
+        let exp_unix = token
+            .split('.')
+            .nth(1)
+            .and_then(base64url_decode)
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|claims| claims["exp"].as_u64())
+            .ok_or_else(|| CloudError::Http("worker token has no expiry".into()))?;
+        *self.token.lock().expect("worker token mutex") = Some(TokenState {
+            token: token.clone(),
+            exp_unix,
+        });
+        Ok(token)
+    }
+
+    pub fn discard_worker_token(&self) {
+        *self.token.lock().expect("worker token mutex") = None;
     }
 }
 
@@ -348,16 +437,18 @@ impl CloudTarget {
         let resp = self
             .client()
             .put(&url)
-            .bearer_auth(&self.jwt)
+            .bearer_auth(&self.bearer())
             .header("x-engram-generation", account_generation.to_string())
             .body(wire)
             .send()
             .map_err(|e| CloudError::Http(e.to_string()))?;
         if resp.status().as_u16() != 200 {
-            return Err(CloudError::Rejected(
-                resp.status().as_u16(),
-                resp.text().unwrap_or_default(),
-            ));
+            let status = resp.status().as_u16();
+            let text = resp.text().unwrap_or_default();
+            if status == 401 || text.to_ascii_lowercase().contains("generation mismatch") {
+                self.discard_worker_token();
+            }
+            return Err(CloudError::Rejected(status, text));
         }
 
         let now_ms = std::time::SystemTime::now()
@@ -400,12 +491,15 @@ impl CloudTarget {
         let resp = self
             .client()
             .get(&url)
-            .bearer_auth(&self.jwt)
+            .bearer_auth(&self.bearer())
             .send()
             .map_err(|e| CloudError::Http(e.to_string()))?;
         let status = resp.status().as_u16();
         let text = resp.text().unwrap_or_default();
         if status != 200 {
+            if status == 401 || text.to_ascii_lowercase().contains("generation mismatch") {
+                self.discard_worker_token();
+            }
             return Err(CloudError::Rejected(status, text));
         }
         serde_json::from_str(&text).map_err(|e| CloudError::Http(format!("bad json: {e}")))
@@ -464,7 +558,7 @@ impl CloudTarget {
         let response = self
             .client()
             .get(url)
-            .bearer_auth(&self.jwt)
+            .bearer_auth(&self.bearer())
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
         let status = response.status().as_u16();
@@ -517,7 +611,7 @@ impl CloudTarget {
         let response = self
             .client()
             .put(url)
-            .bearer_auth(&self.jwt)
+            .bearer_auth(&self.bearer())
             .body(body.to_vec())
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
@@ -652,8 +746,14 @@ impl CloudTarget {
     }
 
     fn jwt_account_id(&self) -> Result<[u8; 16], CloudError> {
-        let payload = self
-            .jwt
+        let credential = self
+            .token
+            .lock()
+            .expect("worker token mutex")
+            .as_ref()
+            .map(|state| state.token.clone())
+            .unwrap_or_else(|| self.jwt.clone());
+        let payload = credential
             .split('.')
             .nth(1)
             .ok_or_else(|| CloudError::Http("JWT payload missing".into()))?;
@@ -688,7 +788,7 @@ impl CloudTarget {
         let resp = self
             .client()
             .get(&url)
-            .bearer_auth(&self.jwt)
+            .bearer_auth(&self.bearer())
             .send()
             .map_err(|e| CloudError::Http(e.to_string()))?;
         let status = resp.status().as_u16();
@@ -754,7 +854,7 @@ impl CloudTarget {
         };
         let mut nonce = [0u8; 24];
         getrandom::getrandom(&mut nonce).map_err(|e| CloudError::Http(e.to_string()))?;
-        self.post_op(
+        self.post_op_with_account_jwt(
             &account_id,
             client_ops::account_purge_request(signer, &ctx, nonce),
         )
@@ -985,7 +1085,7 @@ impl CloudTarget {
         let response = self
             .client()
             .post(url)
-            .bearer_auth(&self.jwt)
+            .bearer_auth(&self.bearer())
             .body(wire)
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
@@ -1017,7 +1117,7 @@ impl CloudTarget {
         let response = self
             .client()
             .post(url)
-            .bearer_auth(&self.jwt)
+            .bearer_auth(&self.bearer())
             .body(signed_request_wire)
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
@@ -1054,7 +1154,7 @@ impl CloudTarget {
         let response = self
             .client()
             .post(url)
-            .bearer_auth(&self.jwt)
+            .bearer_auth(&self.bearer())
             .body(wire)
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
@@ -1073,7 +1173,7 @@ impl CloudTarget {
         let response = self
             .client()
             .get(url)
-            .bearer_auth(&self.jwt)
+            .bearer_auth(&self.bearer())
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
         let status = response.status().as_u16();
@@ -1119,7 +1219,7 @@ impl CloudTarget {
         let response = self
             .client()
             .get(url)
-            .bearer_auth(&self.jwt)
+            .bearer_auth(&self.bearer())
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
         let status = response.status().as_u16();
@@ -1138,7 +1238,7 @@ impl CloudTarget {
         let resp = self
             .client()
             .get(&url)
-            .bearer_auth(&self.jwt)
+            .bearer_auth(&self.bearer())
             .send()
             .map_err(|e| CloudError::Http(e.to_string()))?;
         match resp.status().as_u16() {
@@ -1385,6 +1485,27 @@ impl CloudTarget {
         self.post_op_with_attestation(account_id, body, None)
     }
 
+    fn post_op_with_account_jwt(
+        &self,
+        account_id: &[u8; 16],
+        body: Vec<u8>,
+    ) -> Result<serde_json::Value, CloudError> {
+        let url = format!("{}/account/{}/op", self.base_url, hex(account_id));
+        let response = self
+            .client()
+            .post(url)
+            .bearer_auth(&self.jwt)
+            .body(body)
+            .send()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let status = response.status().as_u16();
+        let text = response.text().unwrap_or_default();
+        if status != 200 {
+            return Err(CloudError::Rejected(status, text));
+        }
+        serde_json::from_str(&text).map_err(|error| CloudError::Http(format!("bad json: {error}")))
+    }
+
     fn post_op_with_attestation(
         &self,
         account_id: &[u8; 16],
@@ -1395,7 +1516,7 @@ impl CloudTarget {
         let mut req = self
             .client()
             .post(&url)
-            .bearer_auth(&self.jwt)
+            .bearer_auth(&self.bearer())
             .body(body);
         if let Some(att) = attestation {
             req = req.header("x-engram-enable-attestation", att);
@@ -1404,9 +1525,38 @@ impl CloudTarget {
         let status = resp.status().as_u16();
         let text = resp.text().unwrap_or_default();
         if status != 200 {
+            if status == 401 || text.to_ascii_lowercase().contains("generation mismatch") {
+                self.discard_worker_token();
+            }
             return Err(CloudError::Rejected(status, text));
         }
         serde_json::from_str(&text).map_err(|e| CloudError::Http(format!("bad json: {e}")))
+    }
+
+    fn post_op_with_attestation_jwt(
+        &self,
+        account_id: &[u8; 16],
+        body: Vec<u8>,
+        attestation: Option<&str>,
+    ) -> Result<serde_json::Value, CloudError> {
+        let url = format!("{}/account/{}/op", self.base_url, hex(account_id));
+        let mut request = self
+            .client()
+            .post(url)
+            .bearer_auth(&self.jwt)
+            .body(body);
+        if let Some(attestation) = attestation {
+            request = request.header("x-engram-enable-attestation", attestation);
+        }
+        let response = request
+            .send()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let status = response.status().as_u16();
+        let text = response.text().unwrap_or_default();
+        if status != 200 {
+            return Err(CloudError::Rejected(status, text));
+        }
+        serde_json::from_str(&text).map_err(|error| CloudError::Http(format!("bad json: {error}")))
     }
 
     fn put_object(
@@ -1420,7 +1570,7 @@ impl CloudTarget {
         let mut request = self
             .client()
             .put(&url)
-            .bearer_auth(&self.jwt)
+            .bearer_auth(&self.bearer())
             .header("x-engram-generation", account_generation.to_string());
         if let Some((pub_id, attempt)) = reservation {
             request = request
@@ -1433,10 +1583,11 @@ impl CloudTarget {
             .map_err(|e| CloudError::Http(e.to_string()))?;
         let status = resp.status().as_u16();
         if status != 200 {
-            return Err(CloudError::Rejected(
-                status,
-                resp.text().unwrap_or_default(),
-            ));
+            let text = resp.text().unwrap_or_default();
+            if status == 401 || text.to_ascii_lowercase().contains("generation mismatch") {
+                self.discard_worker_token();
+            }
+            return Err(CloudError::Rejected(status, text));
         }
         Ok(())
     }
@@ -1454,7 +1605,7 @@ impl CloudTarget {
         let response = self
             .client()
             .put(url)
-            .bearer_auth(&self.jwt)
+            .bearer_auth(&self.bearer())
             .header("x-engram-generation", account_generation.to_string())
             .header("x-engram-session-ref", hex(&upload.session_ref))
             .header("x-engram-claim-seq", upload.claim_seq.to_string())
@@ -1669,7 +1820,7 @@ impl CloudTarget {
         let mut v = [0u8; 24];
         getrandom::getrandom(&mut v).expect("OS CSPRNG");
         let body = client_ops::genesis_create(device_key, &ctx, genesis_wire, v);
-        self.post_op_with_attestation(&account_id, body, self.attestation.as_deref())
+        self.post_op_with_attestation_jwt(&account_id, body, self.attestation.as_deref())
     }
 }
 

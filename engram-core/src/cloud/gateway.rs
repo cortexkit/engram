@@ -40,7 +40,7 @@ use crate::signed_req::{req_from_bytes, verify_req, Operation, ReqError, SignedR
 pub mod state {
     use super::{
         DeleteQueueEntry, HeadRef, IntentRow, ObjectRow, ReservationRow, RestorePinRow, SweepState,
-        SessionIndexRow, SessionRootsAttestInfo, SessionTailLedgerRow, UploadBinding,
+        IssuedToken, SessionIndexRow, SessionRootsAttestInfo, SessionTailLedgerRow, UploadBinding,
     };
     use serde::{Deserialize, Serialize};
     use std::collections::{BTreeMap, BTreeSet};
@@ -190,6 +190,9 @@ pub mod state {
         /// each signer and operation class. The next signed request must
         /// acknowledge it before another handle is minted.
         pub unresolved_authorizations: BTreeMap<([u8; 16], u8), u64>,
+        /// Recently minted worker-token identifiers. The token itself is
+        /// bearer-only and is never persisted.
+        pub issued_tokens: Vec<IssuedToken>,
     }
 
     /// A snapshot plus its coalesced write intent. The worker consumes this
@@ -308,6 +311,13 @@ pub mod state {
         } else {
             out.push(0);
         }
+        out.extend_from_slice(&(value.issued_tokens.len() as u8).to_be_bytes());
+        for token in &value.issued_tokens {
+            out.extend_from_slice(&token.jti);
+            out.extend_from_slice(&token.device_pseudonym);
+            put_u64(&mut out, token.iat_ms);
+            put_u64(&mut out, token.exp_ms);
+        }
         out
     }
 }
@@ -319,6 +329,14 @@ pub use state::{
 
 /// The account's durable view of a session identity.  Retired rows remain
 /// forever so a new session can never reuse an old reference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssuedToken {
+    pub jti: [u8; 16],
+    pub device_pseudonym: [u8; 16],
+    pub iat_ms: u64,
+    pub exp_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionIndexRow {
     pub session_ref: [u8; 16],
@@ -909,6 +927,9 @@ pub enum GatewayOk {
         index_complete: bool,
         missing_live: u32,
     },
+    TokenMinted {
+        token: String,
+    },
     SessionRetired {
         session_ref: [u8; 16],
     },
@@ -1129,6 +1150,11 @@ impl Gateway {
                 .objects
                 .iter()
                 .any(|(id, row)| row.pin_count != expected_pin_counts.get(id).copied().unwrap_or(0))
+        {
+            return Err(GatewayError::CorruptState);
+        }
+        if state.issued_tokens.len() > 64
+            || state.issued_tokens.windows(2).any(|pair| pair[0].iat_ms > pair[1].iat_ms)
         {
             return Err(GatewayError::CorruptState);
         }
@@ -1839,13 +1865,88 @@ impl Gateway {
         Ok(())
     }
 
+    fn device_auth(
+        &mut self,
+        req: &SignedReq,
+        op_body: &[u8],
+        now_do_ms: u64,
+        worker_token_seed: Option<[u8; 32]>,
+    ) -> Result<GatewayOk, GatewayError> {
+        let roster = self
+            .roster
+            .as_ref()
+            .ok_or(GatewayError::Precondition("no account"))?;
+        verify_req(req, op_body, roster, self.state.account_generation)
+            .map_err(GatewayError::Req)?;
+        if op_body.len() < 5 {
+            return Err(GatewayError::Malformed);
+        }
+        let suffix_len = op_body[0] as usize;
+        if op_body.len() != 1 + suffix_len + 4 {
+            return Err(GatewayError::Malformed);
+        }
+        let suffix = &op_body[1..1 + suffix_len];
+        if !suffix.is_ascii() {
+            return Err(GatewayError::Malformed);
+        }
+        let requested_ttl_s = u32::from_le_bytes(
+            op_body[1 + suffix_len..].try_into().map_err(|_| GatewayError::Malformed)?,
+        ) as u64;
+        let ttl_s = requested_ttl_s.clamp(60, crate::worker_token::MAX_TTL_S);
+        let seed = worker_token_seed
+            .ok_or(GatewayError::Precondition("token minting unavailable"))?;
+        let device_pseudonym = *roster
+            .devices
+            .get(&req.signer_pubkey)
+            .ok_or(GatewayError::Req(ReqError::UnauthorizedSigner))?;
+        let mut jti = [0u8; 16];
+        OsRng.fill_bytes(&mut jti);
+        let token = crate::worker_token::mint(
+            seed,
+            req.account_id,
+            device_pseudonym,
+            self.state.account_generation,
+            now_do_ms,
+            ttl_s,
+            jti,
+        );
+        self.consume_authorization_nonce(req, now_do_ms)?;
+        let exp_ms = now_do_ms.saturating_add(ttl_s.saturating_mul(1_000));
+        self.state.issued_tokens.push(IssuedToken {
+            jti,
+            device_pseudonym,
+            iat_ms: now_do_ms,
+            exp_ms,
+        });
+        if self.state.issued_tokens.len() > 64 {
+            let remove = self.state.issued_tokens.len() - 64;
+            self.state.issued_tokens.drain(..remove);
+        }
+        self.mark_registers();
+        Ok(GatewayOk::TokenMinted { token })
+    }
+
     /// Process one signed mutating request. `platform_now_ms` is the
     /// Worker clock; the persisted high-water makes expiry and GC grace
-    /// monotonic across platform clock rollback.
+    /// monotonic across platform clock rollback. The legacy entry point does
+    /// not supply a token signing seed; the Worker uses `process_with_seed`
+    /// when handling DEVICE_AUTH.
     pub fn process(
         &mut self,
         body: &[u8],
         platform_now_ms: u64,
+    ) -> Result<GatewayOk, GatewayError> {
+        self.process_with_seed(body, platform_now_ms, None)
+    }
+
+    /// Process a request with the optional worker-token signing seed supplied
+    /// by the Worker before checkout. Keeping the seed out of Gateway state
+    /// ensures it is never serialized in the account DO snapshot.
+    pub fn process_with_seed(
+        &mut self,
+        body: &[u8],
+        platform_now_ms: u64,
+        worker_token_seed: Option<[u8; 32]>,
     ) -> Result<GatewayOk, GatewayError> {
         let previous_now = self.state.last_do_ms;
         self.state.last_do_ms = self.state.last_do_ms.max(platform_now_ms);
@@ -1897,6 +1998,9 @@ impl Gateway {
 
         let result = match req.operation {
             Operation::GenesisCreate => self.genesis_create(&req, op_body, now_do_ms),
+            Operation::DeviceAuth => {
+                self.device_auth(&req, op_body, now_do_ms, worker_token_seed)
+            },
             Operation::ReseedConfirm => self.reseed_confirm(&req, op_body),
             Operation::ReseedOverride => self.reseed_override(&req, op_body),
             Operation::ControlHeadCas => self.control_append(&req, op_body, now_do_ms),
@@ -4642,6 +4746,45 @@ mod tests {
         };
         gw.put_claim(0, object_id, binding.clone(), 100).unwrap();
         gw.put_finalize(0, object_id, &binding).unwrap();
+    }
+
+    #[test]
+    fn device_auth_mints_clamped_worker_token_and_persists_receipt() {
+        let (mut gateway, device, head) = fresh_with_genesis();
+        let mut op_body = vec![6];
+        op_body.extend_from_slice(b"worker");
+        op_body.extend_from_slice(&1u32.to_le_bytes());
+        let request = signed(&device, Operation::DeviceAuth, [0; 32], &op_body, head, 41);
+        let seed = [0x77; 32];
+        let GatewayOk::TokenMinted { token } = gateway.process_with_seed(&request, 1_000, Some(seed)).unwrap() else {
+            panic!("device auth must mint a token");
+        };
+        let signing = SigningKey::from_bytes(&seed);
+        let jwks = vec![crate::jwt::JwksKey {
+            kid: blake3::hash(&signing.verifying_key().to_bytes()).as_bytes()[..4]
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+            key: signing.verifying_key(),
+        }];
+        let claims = crate::worker_token::verify(&jwks, &token, 1_001).unwrap();
+        assert_eq!(claims.sub, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_eq!(claims.device_pseudonym, [1; 16]);
+        assert_eq!(claims.exp_ms - claims.iat_ms, 60_000);
+        assert_eq!(gateway.snapshot().issued_tokens.len(), 1);
+        assert!(gateway.prepared_drain().dirty.registers);
+    }
+
+    #[test]
+    fn device_auth_fails_closed_without_worker_seed() {
+        let (mut gateway, device, head) = fresh_with_genesis();
+        let mut op_body = vec![0];
+        op_body.extend_from_slice(&60u32.to_le_bytes());
+        let request = signed(&device, Operation::DeviceAuth, [0; 32], &op_body, head, 42);
+        assert_eq!(
+            gateway.process_with_seed(&request, 1_000, None),
+            Err(GatewayError::Precondition("token minting unavailable"))
+        );
     }
 
     #[test]

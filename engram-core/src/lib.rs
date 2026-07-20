@@ -41,6 +41,7 @@ pub mod signed_req;
 #[cfg(feature = "client")]
 pub mod staging;
 pub mod ulid;
+pub mod worker_token;
 pub mod wrapper;
 
 /// Protocol-wide constants pinned by `ENGRAM_FMT = 1`.

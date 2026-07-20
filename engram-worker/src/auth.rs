@@ -1,31 +1,40 @@
-//! Worker-edge authentication: cortexkit-account JWT (the read/
-//! transport gate). Mutations are authorized by §2A signed requests in
-//! the DO — a JWT alone can never mutate (REQ-2A-1).
+//! Worker-edge authentication profiles.
 //!
-//! JWKS source: the `ACCOUNT_JWKS` env var (inline JSON — the static
-//! fixture posture while account.cortexkit.io is pre-prod) or, when
-//! `ACCOUNT_JWKS_URL` is set, a fetch with cache. The verification
-//! itself is engram-core's (the same Rust the clients run).
+//! Account JWTs remain the bootstrap/interactive credential.  Enrolled devices
+//! use a separate, short-lived engram worker token; the header type is parsed
+//! before choosing a verifier so neither profile can fall through to the
+//! other verifier.
 
 use engram_core::jwt::{
     parse_jwks, verify_attestation, verify_jwt, Attestation, Claims, JwksKey,
 };
+use engram_core::worker_token::{verify as verify_worker_token, WorkerTokenClaims};
 use worker::*;
 
 const EXPECTED_ISS: &str = "https://account.cortexkit.io";
-
-/// Header carrying the engram-enable step-up attestation (§2A.5a) on
-/// the two bootstrap operations (wrapper PUT, GENESIS_CREATE).
+const EXPECTED_AUD: &str = "cortexkit-fed";
 pub const ATTESTATION_HEADER: &str = "x-engram-enable-attestation";
 
-/// Whether bootstrap-attestation enforcement is active. Flipped ON at
-/// the prod cutover via the ENGRAM_ENFORCE_ATTESTATION env var (same
-/// gate as the JWKS swap) — OFF in the pre-prod fixture posture so the
-/// module's own genesis path works before the enable-ceremony UX ships.
-/// Accept any conventional truthy spelling so the deploy value and the
-/// runbook cannot silently disagree (a "1" that reads as off would leave the
-/// genesis squatting gate open — the exact failure this flag exists to
-/// prevent).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialProfile {
+    AccountJwt,
+    WorkerToken,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthenticatedRequest {
+    pub sub: String,
+    pub profile: CredentialProfile,
+    #[allow(dead_code)]
+    pub worker: Option<WorkerTokenClaims>,
+}
+
+impl AuthenticatedRequest {
+    pub fn is_worker_token(&self) -> bool {
+        self.profile == CredentialProfile::WorkerToken
+    }
+}
+
 pub fn is_truthy(value: &str) -> bool {
     let value = value.trim().to_ascii_lowercase();
     value == "true" || value == "1" || value == "on" || value == "yes"
@@ -37,11 +46,6 @@ pub fn attestation_enforced(env: &Env) -> bool {
         .unwrap_or(false)
 }
 
-/// Verify an engram-enable attestation from the request header against
-/// the same JWKS as account JWTs. Returns the decoded bootstrap tuple
-/// (Ok(Some)) when a valid one is present, Ok(None) when the header is
-/// absent, or Err(response) when a present attestation is invalid
-/// (never silently ignored — a bad attestation is a hard 401).
 pub async fn verify_request_attestation(
     req: &Request,
     env: &Env,
@@ -62,15 +66,58 @@ pub async fn verify_request_attestation(
         Err(_) => Err(Response::error("invalid engram-enable attestation", 401)),
     }
 }
-// The audience production jwt.ts issues (CKCRED contract fixture
-// account-jwt-sample.json proved the real value; "cortexkit" was our
-// pre-contract guess and would have rejected every real token).
-const EXPECTED_AUD: &str = "cortexkit-fed";
+
+/// Decode the optional signing seed before an account DO transaction starts.
+pub fn worker_token_seed(env: &Env) -> Option<[u8; 32]> {
+    let value = env.secret("WORKER_TOKEN_SEED").ok()?.to_string();
+    decode_hex::<32>(&value)
+}
+
+pub fn worker_token_keys(env: &Env) -> std::result::Result<Vec<JwksKey>, String> {
+    let seed = worker_token_seed(env).ok_or_else(|| "WORKER_TOKEN_SEED unavailable".to_string())?;
+    let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let mut keys = vec![JwksKey {
+        kid: worker_kid(&signing.verifying_key()),
+        key: signing.verifying_key(),
+    }];
+    let extras = env
+        .var("WORKER_TOKEN_PUBKEYS_EXTRA")
+        .map(|value| value.to_string())
+        .unwrap_or_default();
+    for value in extras.split(',').map(str::trim).filter(|value| !value.is_empty()) {
+        let bytes = decode_hex::<32>(value).ok_or_else(|| "invalid extra worker pubkey".to_string())?;
+        let key = ed25519_dalek::VerifyingKey::from_bytes(&bytes)
+            .map_err(|_| "invalid extra worker pubkey".to_string())?;
+        let kid = worker_kid(&key);
+        if !keys.iter().any(|candidate| candidate.kid == kid) {
+            keys.push(JwksKey { kid, key });
+        }
+    }
+    Ok(keys)
+}
+
+pub fn worker_kid(key: &ed25519_dalek::VerifyingKey) -> String {
+    blake3::hash(&key.to_bytes()).as_bytes()[..4]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn decode_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
+    let value = value.trim();
+    if value.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+        let high = (pair[0] as char).to_digit(16)?;
+        let low = (pair[1] as char).to_digit(16)?;
+        out[index] = ((high << 4) | low) as u8;
+    }
+    Some(out)
+}
 
 async fn load_jwks(env: &Env) -> std::result::Result<Vec<JwksKey>, String> {
-    // Inline JWKS (fixture/dev posture) takes precedence. Checked in
-    // both binding classes: `wrangler secret put` lands in secrets,
-    // a wrangler.toml [vars] entry lands in vars.
     if let Ok(inline) = env.secret("ACCOUNT_JWKS") {
         return parse_jwks(&inline.to_string()).map_err(|e| format!("inline JWKS: {e:?}"));
     }
@@ -92,13 +139,6 @@ async fn load_jwks(env: &Env) -> std::result::Result<Vec<JwksKey>, String> {
     Err("no ACCOUNT_JWKS / ACCOUNT_JWKS_URL configured".into())
 }
 
-/// Canonical account addressing: a prod JWT's `sub` is CKCRED's account
-/// ULID (26-char Crockford); every DO name, R2 prefix, and module URL
-/// uses the decoded bytes as 32 lowercase hex chars. This is the ONE
-/// place the two encodings meet — everything downstream of the edge
-/// speaks hex only. The 32-hex-char form is also accepted directly
-/// because the rollback posture (re-minted fixture JWKS) issues hex
-/// subs; the two encodings are disjoint by length and charset.
 pub fn account_hex_from_sub(sub: &str) -> Option<String> {
     if sub.len() == 32 && sub.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Some(sub.to_ascii_lowercase());
@@ -107,35 +147,94 @@ pub fn account_hex_from_sub(sub: &str) -> Option<String> {
     Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// Verify the Bearer token; on failure returns the ready error
-/// Response (so call sites stay one-line).
-pub async fn verify_request_jwt(
-    req: &Request,
-    env: &Env,
-) -> std::result::Result<Claims, Result<Response>> {
+fn bearer_token(req: &Request) -> std::result::Result<String, Result<Response>> {
     let header = req
         .headers()
         .get("authorization")
         .ok()
         .flatten()
         .unwrap_or_default();
-    let Some(token) = header.strip_prefix("Bearer ") else {
-        return Err(Response::error("missing bearer token", 401));
+    header
+        .strip_prefix("Bearer ")
+        .map(str::to_string)
+        .ok_or_else(|| Response::error("missing bearer token", 401))
+}
+
+/// Verify the bearer token, selecting the worker-token profile solely from
+/// the signed JWS header's `typ` value.
+pub async fn verify_request_jwt(
+    req: &Request,
+    env: &Env,
+) -> std::result::Result<AuthenticatedRequest, Result<Response>> {
+    let token = bearer_token(req)?;
+    let header = token.split('.').next().and_then(engram_core::jwt::b64url_decode);
+    let header: serde_json::Value = match header
+        .as_deref()
+        .and_then(|bytes| serde_json::from_slice(bytes).ok())
+    {
+        Some(header) => header,
+        None => return Err(Response::error("invalid token", 401)),
     };
+    let typ = header["typ"].as_str().unwrap_or_default();
+    if typ == engram_core::worker_token::WORKER_TOKEN_TYP {
+        let keys = match worker_token_keys(env) {
+            Ok(keys) => keys,
+            Err(why) => {
+                console_error!("worker token keys unavailable: {why}");
+                return Err(Response::error("identity backend unavailable", 503));
+            }
+        };
+        let claims = verify_worker_token(
+            &keys,
+            &token,
+            Date::now().as_millis(),
+        )
+        .map_err(|_| Response::error("invalid token", 401))?;
+        return Ok(AuthenticatedRequest {
+            sub: claims.sub.clone(),
+            profile: CredentialProfile::WorkerToken,
+            worker: Some(claims),
+        });
+    }
     let jwks = match load_jwks(env).await {
         Ok(j) => j,
         Err(why) => {
-            // A missing/corrupt trust root is a server misconfiguration:
-            // fail closed with 503, never bypass.
             console_error!("JWKS unavailable: {why}");
             return Err(Response::error("identity backend unavailable", 503));
         }
     };
-    let now = Date::now().as_millis() / 1000;
-    match verify_jwt(token, &jwks, EXPECTED_ISS, EXPECTED_AUD, now) {
-        Ok(claims) => Ok(claims),
+    match verify_jwt(
+        &token,
+        &jwks,
+        EXPECTED_ISS,
+        EXPECTED_AUD,
+        Date::now().as_millis() / 1000,
+    ) {
+        Ok(Claims { sub, .. }) => Ok(AuthenticatedRequest {
+            sub,
+            profile: CredentialProfile::AccountJwt,
+            worker: None,
+        }),
         Err(_) => Err(Response::error("invalid token", 401)),
     }
+}
+
+pub fn jwks_json(env: &Env) -> std::result::Result<String, String> {
+    let keys = worker_token_keys(env)?;
+    let keys = keys
+        .iter()
+        .map(|key| {
+            serde_json::json!({
+                "kty": "OKP",
+                "crv": "Ed25519",
+                "kid": key.kid,
+                "use": "sig",
+                "x": engram_core::jwt::b64url_encode(&key.key.to_bytes()),
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::to_string(&serde_json::json!({"keys": keys}))
+        .map_err(|e| format!("JWKS encoding failed: {e}"))
 }
 
 #[cfg(test)]
