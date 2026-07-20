@@ -2083,10 +2083,13 @@ impl Gateway {
                 .try_into()
                 .unwrap(),
         ) as usize;
-        // Pin sets travel on signed operations; keep them small enough that
-        // one request cannot turn the account transaction into an unbounded
-        // fan-out.
-        if pin_count > 64 {
+        // Publication pin sets scale with the DEDUP HIT COUNT — an
+        // incremental capture of a stable dataset pins nearly every chunk
+        // (thousands), so the bound must be publication-scale like the
+        // upload set below, NOT the session-token pin bound (§5's ≤64
+        // applies to TokenBlob pin sets, a different object). The op wire
+        // is already edge-capped; this guard only stops absurd allocations.
+        if pin_count > 1 << 20 {
             return Err(GatewayError::Malformed);
         }
         let mut pins = Vec::with_capacity(pin_count);
