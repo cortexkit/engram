@@ -437,7 +437,7 @@ impl CloudTarget {
         let resp = self
             .client()
             .put(&url)
-            .bearer_auth(&self.bearer())
+            .bearer_auth(self.bearer())
             .header("x-engram-generation", account_generation.to_string())
             .body(wire)
             .send()
@@ -491,7 +491,7 @@ impl CloudTarget {
         let resp = self
             .client()
             .get(&url)
-            .bearer_auth(&self.bearer())
+            .bearer_auth(self.bearer())
             .send()
             .map_err(|e| CloudError::Http(e.to_string()))?;
         let status = resp.status().as_u16();
@@ -558,7 +558,7 @@ impl CloudTarget {
         let response = self
             .client()
             .get(url)
-            .bearer_auth(&self.bearer())
+            .bearer_auth(self.bearer())
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
         let status = response.status().as_u16();
@@ -611,7 +611,7 @@ impl CloudTarget {
         let response = self
             .client()
             .put(url)
-            .bearer_auth(&self.bearer())
+            .bearer_auth(self.bearer())
             .body(body.to_vec())
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
@@ -788,7 +788,7 @@ impl CloudTarget {
         let resp = self
             .client()
             .get(&url)
-            .bearer_auth(&self.bearer())
+            .bearer_auth(self.bearer())
             .send()
             .map_err(|e| CloudError::Http(e.to_string()))?;
         let status = resp.status().as_u16();
@@ -1085,7 +1085,7 @@ impl CloudTarget {
         let response = self
             .client()
             .post(url)
-            .bearer_auth(&self.bearer())
+            .bearer_auth(self.bearer())
             .body(wire)
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
@@ -1117,7 +1117,7 @@ impl CloudTarget {
         let response = self
             .client()
             .post(url)
-            .bearer_auth(&self.bearer())
+            .bearer_auth(self.bearer())
             .body(signed_request_wire)
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
@@ -1154,7 +1154,7 @@ impl CloudTarget {
         let response = self
             .client()
             .post(url)
-            .bearer_auth(&self.bearer())
+            .bearer_auth(self.bearer())
             .body(wire)
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
@@ -1173,7 +1173,7 @@ impl CloudTarget {
         let response = self
             .client()
             .get(url)
-            .bearer_auth(&self.bearer())
+            .bearer_auth(self.bearer())
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
         let status = response.status().as_u16();
@@ -1219,7 +1219,7 @@ impl CloudTarget {
         let response = self
             .client()
             .get(url)
-            .bearer_auth(&self.bearer())
+            .bearer_auth(self.bearer())
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
         let status = response.status().as_u16();
@@ -1238,7 +1238,7 @@ impl CloudTarget {
         let resp = self
             .client()
             .get(&url)
-            .bearer_auth(&self.bearer())
+            .bearer_auth(self.bearer())
             .send()
             .map_err(|e| CloudError::Http(e.to_string()))?;
         match resp.status().as_u16() {
@@ -1516,7 +1516,7 @@ impl CloudTarget {
         let mut req = self
             .client()
             .post(&url)
-            .bearer_auth(&self.bearer())
+            .bearer_auth(self.bearer())
             .body(body);
         if let Some(att) = attestation {
             req = req.header("x-engram-enable-attestation", att);
@@ -1570,7 +1570,7 @@ impl CloudTarget {
         let mut request = self
             .client()
             .put(&url)
-            .bearer_auth(&self.bearer())
+            .bearer_auth(self.bearer())
             .header("x-engram-generation", account_generation.to_string());
         if let Some((pub_id, attempt)) = reservation {
             request = request
@@ -1605,7 +1605,7 @@ impl CloudTarget {
         let response = self
             .client()
             .put(url)
-            .bearer_auth(&self.bearer())
+            .bearer_auth(self.bearer())
             .header("x-engram-generation", account_generation.to_string())
             .header("x-engram-session-ref", hex(&upload.session_ref))
             .header("x-engram-claim-seq", upload.claim_seq.to_string())

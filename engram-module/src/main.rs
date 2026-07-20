@@ -7166,7 +7166,6 @@ async fn session_scheduler_loop(state: Arc<EngramState>) {
 /// capture ships — there is no increment-only mechanism yet, so
 /// battery time simply stays idle within the hard bound, which the
 /// bound then overrides at 24h exactly as §14 specifies).
-
 async fn scheduler_loop(state: Arc<EngramState>) {
     const SAMPLE_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
     loop {
@@ -7255,9 +7254,8 @@ async fn scheduler_loop(state: Arc<EngramState>) {
                     engram_core::scheduler::UploadGate::Upload
                 );
                 let upload = network_upload
-                    && state
-                        .enrollment()
-                        .and_then(|ks| cloud_target(&json!({})).map(|target| (target, ks)))
+                    && cloud_target(&json!({})).zip(state
+                        .enrollment())
                         .is_some_and(|(target, ks)| target.ensure_worker_token(&ks).is_ok());
                 let run_state = Arc::clone(&state);
                 // Blocking pool — same as the wire-driven path.
