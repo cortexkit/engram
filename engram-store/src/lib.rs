@@ -1010,6 +1010,117 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
+    /// The newest PUBLISHED generation (highest device_seq with published=1),
+    /// or None when no generation has ever reached the cloud. This is the
+    /// post-publish "current head" the staleness predicate compares every
+    /// staged-unpublished generation's planned `expected_head` against.
+    pub fn newest_published_generation(
+        &self,
+    ) -> Result<Option<GenerationRow>, EngramStoreError> {
+        let seq = self.inner.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT MAX(device_seq) FROM generations WHERE published = 1",
+                    [],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .ok()
+                .flatten()
+                .map(|value| value as u64))
+        })?;
+        match seq {
+            Some(seq) => self.generation(Some(seq)),
+            None => Ok(None),
+        }
+    }
+
+    /// Every staged-unpublished generation in ascending device_seq order.
+    /// The post-publish and boot sweeps walk this list and re-evaluate each
+    /// row's sealed-journal plan against the current published head.
+    pub fn list_unpublished_generations(
+        &self,
+    ) -> Result<Vec<GenerationRow>, EngramStoreError> {
+        let rows = self.inner.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, published
+                 FROM generations WHERE published = 0 ORDER BY device_seq ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u64,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                    r.get::<_, i64>(4)? as u32,
+                    r.get::<_, i64>(5)? != 0,
+                ))
+            })?.collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })?;
+        Ok(rows
+            .into_iter()
+            .map(|(seq, pub_id, hash, moid, key_epoch, _published)| {
+                let mut p = [0u8; 16];
+                p.copy_from_slice(&pub_id);
+                let mut h = [0u8; 32];
+                h.copy_from_slice(&hash);
+                let mut m = [0u8; 16];
+                m.copy_from_slice(&moid);
+                GenerationRow {
+                    device_seq: seq,
+                    pub_id: p,
+                    commit_hash: h,
+                    manifest_object_id: m,
+                    key_epoch,
+                    published: false,
+                }
+            })
+            .collect())
+    }
+
+    /// Retire a staged-unpublished generation: DELETE the generations row
+    /// plus every store-level dependent keyed to it. Dependents cleaned:
+    ///
+    /// - `staging_journal` rows keyed by `pub_id` (the sealed resume journal);
+    /// - `restore_unit_runs` rows whose `generation` column names this
+    ///   device_seq (a restore run targeting an unpublished generation can
+    ///   never have made progress — unpublished generations are never
+    ///   restorable — but the rows are removed so no orphan survives).
+    ///
+    /// The on-disk staging dir is removed by the caller (it holds ~1.1 GB
+    /// of sealed chunks per generation). `device_seq` is AUTOINCREMENT and
+    /// never reused, so renumbering is impossible and a future capture mints
+    /// a fresh, higher seq.
+    pub fn delete_generation(&self, device_seq: u64) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            // Collect the pub_id for the staging_journal delete, then remove
+            // every dependent row keyed to this generation.
+            let pub_id: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT pub_id FROM generations WHERE device_seq = ?1",
+                    params![device_seq as i64],
+                    |r| r.get::<_, Vec<u8>>(0),
+                )
+                .ok();
+            if let Some(pub_id) = pub_id {
+                conn.execute(
+                    "DELETE FROM staging_journal WHERE pub_id = ?1",
+                    params![pub_id],
+                )?;
+            }
+            conn.execute(
+                "DELETE FROM restore_unit_runs WHERE generation = ?1",
+                params![device_seq as i64],
+            )?;
+            conn.execute(
+                "DELETE FROM generations WHERE device_seq = ?1",
+                params![device_seq as i64],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     // ---- dedup map (§5.3) ----------------------------------------------
 
     pub fn put_dedup_map(
@@ -1047,6 +1158,20 @@ impl EngramStore {
             object_id.copy_from_slice(&oid);
             (object_id, blob)
         }))
+    }
+
+    /// DELETE the single dedup_map row. The map is a CACHE (§5.3: rebuildable
+    /// by walking the published manifest DAG), so dropping it costs duplicate
+    /// uploads, never correctness. Used by the pin-refusal self-heal path: a
+    /// reserve rejection with "pin refused" means the map points digests at
+    /// object_ids the cloud does not hold, so the whole map is suspect and the
+    /// module refuses to publish again until a fresh capture rebuilds it.
+    pub fn clear_dedup_map(&self) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute("DELETE FROM dedup_map WHERE id = 1", [])?;
+            Ok(())
+        })?;
+        Ok(())
     }
 
     pub fn record_gc_sweep(

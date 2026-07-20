@@ -4385,7 +4385,11 @@ fn cloud_configured(params: &serde_json::Value) -> bool {
 
 fn publish_phase_error(error: (String, String)) -> (String, String) {
     let (code, detail) = error;
-    if code == "nothing_to_publish" || code == "staging_missing" || code.starts_with("publish_") {
+    if code == "nothing_to_publish"
+        || code == "staging_missing"
+        || code == "stale_dedup_plan"
+        || code.starts_with("publish_")
+    {
         (code, detail)
     } else {
         (format!("publish_{code}"), detail)
@@ -5485,6 +5489,28 @@ impl EngramState {
                     format!("device head anomaly (possible rollback/equivocation): {detail}"),
                 ));
             }
+            Err(cloud::CloudError::Rejected(409, ref detail))
+                if detail.to_ascii_lowercase().contains("pin refused") =>
+            {
+                // Pin-refusal self-heal (Bug 2b): the dedup map pointed a
+                // digest at an object_id the cloud does not hold (a
+                // never-published generation's chunks were warmed into the
+                // map at capture time). The server does not name the refused
+                // ids and the whole map is suspect, so delete the local map
+                // (it is a cache; the module doc explicitly blesses
+                // rebuild-from-scratch) and surface a TYPED error telling the
+                // operator to re-run backup.run — the fresh capture re-plans
+                // with an honest map; worst case duplicate uploads, never
+                // corruption.
+                let _ = store.clear_dedup_map();
+                return Err((
+                    "stale_dedup_plan".into(),
+                    "the dedup map referenced cloud objects that do not exist \
+                     (pin refused at reserve); the local map has been deleted. \
+                     Re-run backup.run to re-capture with a fresh plan"
+                        .into(),
+                ));
+            }
             Err(error) => return Err(("cloud_publish_failed".into(), format!("{error:?}"))),
         };
         store
@@ -5501,7 +5527,191 @@ impl EngramState {
                 let _ = std::fs::remove_dir_all(kf.data_dir().join("staging").join(hex16(&pub_id)));
             }
         }
+
+        // Post-publish hygiene (Bug 1): every OTHER unpublished generation is
+        // re-evaluated against the new head. Captures and publishes are
+        // RunGuard-serialized, so anything staged before this publish that
+        // does not chain onto the new head is dead — its expected_head no
+        // longer matches (head CAS would refuse) and its pins may reference
+        // objects that never reached the cloud. Sweep those rows + dirs now.
+        self.sweep_stale_generations(store, kf);
+
+        // Post-publish dedup truth (Bug 2a): rebuild the dedup map from
+        // EXACTLY the just-published generation's manifest entries. Manifests
+        // are full snapshots, so the newest published generation's entries are
+        // the complete cloud-live reusable set. This REPLACES (not merges) the
+        // previous map, which was warmed at capture time from every staged
+        // generation — including ones that never publish.
+        self.rebuild_dedup_map_from_published(store, kf, &ks, generation);
+
         Ok(Some(response))
+    }
+
+    /// The staleness predicate (Bug 1). A staged UNPUBLISHED generation is
+    /// STALE iff its sealed journal's planned `expected_head` does not match
+    /// the CURRENT local published head:
+    /// - `plan.expected_head = None`  matches "no published generation exists";
+    /// - `plan.expected_head = Some(ref)` matches "newest published
+    ///   generation's manifest_object_id == ref.object_id";
+    /// - a legacy journal with NO plan (`publication: None`) is NEVER stale
+    ///   by this predicate (its publish path recomputes expected_head fresh;
+    ///   compat fallback, none exist in prod);
+    /// - a journal that fails to open/resume (missing dir, wrong epoch,
+    ///   corrupt) counts as STALE — it can never publish anyway (publish
+    ///   would fail with `staging_missing`) — but ONLY when at least one
+    ///   published generation exists; on a never-published account, leave
+    ///   unreadable rows alone (fail-safe: no destruction on a box that never
+    ///   proved cloud contact).
+    ///
+    /// Returns true when the generation should be swept.
+    fn generation_is_stale(
+        journal: Option<&engram_core::staging::Journal>,
+        newest_published: Option<&engram_store::GenerationRow>,
+    ) -> bool {
+        match journal {
+            None => {
+                // Unreadable journal: stale only if something has published
+                // (fail-safe: never destroy on a never-published account).
+                newest_published.is_some()
+            }
+            Some(journal) => match &journal.publication {
+                None => false, // legacy journal: never stale by this predicate
+                Some(plan) => match (&plan.expected_head, newest_published) {
+                    (None, None) => false, // planned against empty head, still empty → matches
+                    (None, Some(_)) => true, // planned against empty head, now a head exists → stale
+                    (Some(_), None) => true, // planned against a head, none exists now → stale
+                    (Some(planned), Some(pub_row)) => {
+                        planned.object_id != pub_row.manifest_object_id
+                    }
+                },
+            },
+        }
+    }
+
+    /// Sweep every STALE staged-unpublished generation: DELETE the
+    /// generations row + its store-level dependents (staging_journal,
+    /// restore_unit_runs) and remove the on-disk staging dir. Logs one line
+    /// per swept generation (eprintln, matching the boot plaintext sweep
+    /// style). Called at two moments: immediately after a successful publish
+    /// (re-evaluates every OTHER unpublished generation against the new head)
+    /// and at module boot (recovery for a publish that landed on a binary
+    /// without this fix).
+    fn sweep_stale_generations(
+        &self,
+        store: &engram_store::EngramStore,
+        kf: &keystore::KeystoreFile,
+    ) {
+        let Some(ks) = self.enrollment() else {
+            return;
+        };
+        let newest_published = store.newest_published_generation().ok().flatten();
+        let unpublished = match store.list_unpublished_generations() {
+            Ok(rows) => rows,
+            Err(_) => return,
+        };
+        for generation in &unpublished {
+            // Read the sealed staging journal the same way publish_generation
+            // does: resume under the generation's capture-time BMK + epoch.
+            let staging_dir = kf.data_dir().join("staging").join(hex16(&generation.pub_id));
+            let journal = ks
+                .bmk_for_epoch(generation.key_epoch)
+                .and_then(|bmk| {
+                    let staging = engram_core::staging::Staging {
+                        bmk: &bmk,
+                        account_id: ks.account_id,
+                        keyset_id: ks.keyset_id,
+                        key_epoch: generation.key_epoch,
+                        dir: staging_dir.clone(),
+                    };
+                    staging.resume().ok()
+                });
+            if !Self::generation_is_stale(journal.as_ref(), newest_published.as_ref()) {
+                continue;
+            }
+            // Stale: retire the row, its store dependents, and the staging dir.
+            if store.delete_generation(generation.device_seq).is_ok() {
+                let _ = std::fs::remove_dir_all(&staging_dir);
+                eprintln!(
+                    "engram: swept stale staged generation {} (pub_id {})",
+                    generation.device_seq,
+                    hex16(&generation.pub_id)
+                );
+            }
+        }
+    }
+
+    /// Rebuild the dedup map from EXACTLY the just-published generation's
+    /// manifest entries (Bug 2a). Manifests are full snapshots, so the newest
+    /// published generation's entries are the complete cloud-live reusable
+    /// set. This REPLACES (not merges) the previous map. Best-effort: a
+    /// failed save costs future duplicate uploads, never this publication
+    /// (the map is a cache, §5.3).
+    fn rebuild_dedup_map_from_published(
+        &self,
+        store: &engram_store::EngramStore,
+        kf: &keystore::KeystoreFile,
+        ks: &keystore::Keystore,
+        generation: &engram_store::GenerationRow,
+    ) {
+        let Some(bmk) = ks.bmk_for_epoch(generation.key_epoch) else {
+            return;
+        };
+        let staging_dir = kf.data_dir().join("staging").join(hex16(&generation.pub_id));
+        let manifest_name: String = generation
+            .manifest_object_id
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let manifest_wire = match std::fs::read(staging_dir.join(&manifest_name)) {
+            Ok(w) => w,
+            Err(_) => return, // staging already swept or missing; map stays as-is
+        };
+        let manifest_ctx = engram_core::envelope::ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id: generation.manifest_object_id,
+            object_type: engram_core::envelope::ObjectType::Manifest,
+            key_epoch: generation.key_epoch,
+            encoding: engram_core::envelope::Encoding::Zstd,
+        };
+        let manifest_plaintext = match engram_core::envelope::open(&bmk, &manifest_ctx, &manifest_wire)
+        {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        let (_commit, entries) = match engram_core::commit::decode_manifest_plaintext(&manifest_plaintext)
+        {
+            Some(decoded) => decoded,
+            None => return,
+        };
+        // Fresh map from EXACTLY this generation's entries (replaces, not merges).
+        let mut dedup = engram_core::dedup::DedupMap::default();
+        dedup.warm_from_entries(&entries);
+        let map_body = match serde_json::to_vec(&dedup) {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        let mut map_object_id = [0u8; 16];
+        getrandom::getrandom(&mut map_object_id).expect("OS CSPRNG");
+        let map_ctx = engram_core::envelope::ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id: map_object_id,
+            object_type: engram_core::envelope::ObjectType::DedupMap,
+            key_epoch: 0,
+            encoding: engram_core::envelope::Encoding::Zstd,
+        };
+        let mut map_nonce = [0u8; 24];
+        getrandom::getrandom(&mut map_nonce).expect("OS CSPRNG");
+        // The map is sealed under epoch-0 (map_ctx.key_epoch = 0) — open and
+        // seal must agree, so use epoch-0's BMK on both sides.
+        if let Some(map_bmk) = ks.bmk_for_epoch(0) {
+            if let Ok(map_wire) =
+                engram_core::envelope::seal(&map_bmk, &map_ctx, &map_nonce, &map_body)
+            {
+                let _ = store.put_dedup_map(map_object_id, &map_wire);
+            }
+        }
     }
 
     /// Resolve the BMK recorded with a generation rather than today's write
@@ -6832,6 +7042,18 @@ where
         }
     }
 
+    // Boot-time stale-generation sweep (Bug 1, recovery): a publish that
+    // landed on a binary WITHOUT this fix leaves previously staged
+    // generations stranded — their expected_head no longer matches the new
+    // published head and their pins may reference objects that never reached
+    // the cloud. Boot on the fixed binary reconciles: re-evaluate every
+    // staged-unpublished generation against the current published head and
+    // retire the stale ones (row + dependents + staging dir). On a
+    // never-published account nothing is swept (fail-safe).
+    if let (Some(kf), Some(store)) = (state.keystore.as_ref(), state.store.as_ref()) {
+        state.sweep_stale_generations(store, kf);
+    }
+
     // §14 scheduler: a background cadence loop sampling OS signals and
     // driving fleet captures. It lives exactly as long as the module
     // loop (its JoinHandle aborts on exit) and shares the state's
@@ -8119,6 +8341,512 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
+    /// Load the store's dedup map as a `DedupMap` (open the sealed blob under
+    /// epoch-0's BMK, the same way the capture path does). Returns None when
+    /// the map is absent (cleared or never written).
+    fn load_dedup_map(
+        state: &EngramState,
+        ks: &keystore::Keystore,
+    ) -> Option<engram_core::dedup::DedupMap> {
+        let store = state.store.as_ref()?;
+        let (object_id, blob) = store.get_dedup_map().ok().flatten()?;
+        let ctx = engram_core::envelope::ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id,
+            object_type: engram_core::envelope::ObjectType::DedupMap,
+            key_epoch: 0,
+            encoding: engram_core::envelope::Encoding::Zstd,
+        };
+        let bmk = ks.bmk_for_epoch(0)?;
+        let body = engram_core::envelope::open(&bmk, &ctx, &blob).ok()?;
+        serde_json::from_slice::<engram_core::dedup::DedupMap>(&body).ok()
+    }
+
+    /// Test 1 (Bug 1): a successful publish sweeps a stale sibling — its
+    /// generations row is gone, its staging dir is gone — while the
+    /// published generation stays warm (its staging dir remains).
+    #[test]
+    fn publish_sweeps_stale_sibling_generation() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        let jwt_path = path.join("account.jwt");
+        std::fs::write(&jwt_path, "fresh-jwt").unwrap();
+        let params = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "workerUrl": cloud.base_url,
+            "jwtPath": jwt_path,
+            "captureOnly": true,
+        });
+
+        // Gen 1: staged, unpublished, expected_head = None (no published gen).
+        state.backup_run(&params).unwrap();
+        let gen1 = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        // Gen 2: staged, unpublished, expected_head = None (gen 1 is still
+        // unpublished, so published_generation_before(2) = None). This is the
+        // stranded shape: gen 2 was captured while publish was blocked.
+        state.backup_run(&params).unwrap();
+        let gen2 = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(Some(gen1.device_seq + 1))
+            .unwrap()
+            .unwrap();
+        let gen2_staging = path.join("staging").join(hex16(&gen2.pub_id));
+        assert!(gen2_staging.is_dir(), "gen 2 staging dir exists before sweep");
+
+        // Publish gen 1. The post-publish sweep re-evaluates gen 2: its
+        // expected_head (None) no longer matches the new published head
+        // (gen 1's manifest) → stale → swept.
+        cloud.set_head(ks.device_pseudonym, gen1.commit_hash);
+        let published = state.backup_publish(&json!({
+            "workerUrl": cloud.base_url,
+            "jwtPath": jwt_path,
+            "generation": gen1.device_seq,
+        })).unwrap();
+        assert_eq!(published["published"], json!(true));
+
+        // Gen 2's row is gone and its staging dir is removed.
+        assert!(
+            state.store.as_ref().unwrap().generation(Some(gen2.device_seq)).unwrap().is_none(),
+            "stale sibling generation row must be swept"
+        );
+        assert!(!gen2_staging.exists(), "stale sibling staging dir must be removed");
+        // Gen 1 (published) remains warm.
+        assert!(
+            state.store.as_ref().unwrap().generation(Some(gen1.device_seq)).unwrap().is_some(),
+            "published generation row must remain"
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// Test 2 (Bug 1): a staged generation whose plan chains onto the
+    /// just-published head (expected_head == its manifest) SURVIVES the
+    /// sweep.
+    #[test]
+    fn sweep_keeps_chaining_sibling_generation() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        let jwt_path = path.join("account.jwt");
+        std::fs::write(&jwt_path, "fresh-jwt").unwrap();
+        let capture = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "workerUrl": cloud.base_url,
+            "jwtPath": jwt_path,
+            "captureOnly": true,
+        });
+
+        // Gen 1: staged + published. After this, the published head is
+        // gen 1's manifest.
+        state.backup_run(&capture).unwrap();
+        let gen1 = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        cloud.set_head(ks.device_pseudonym, gen1.commit_hash);
+        state.backup_publish(&json!({
+            "workerUrl": cloud.base_url,
+            "jwtPath": jwt_path,
+            "generation": gen1.device_seq,
+        })).unwrap();
+
+        // Gen 2: captured AFTER gen 1 published. Its expected_head chains
+        // onto gen 1's manifest (published_generation_before(2) = gen 1).
+        state.backup_run(&capture).unwrap();
+        let gen2 = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        let gen2_staging = path.join("staging").join(hex16(&gen2.pub_id));
+        assert!(gen2_staging.is_dir());
+
+        // Re-run the sweep directly. Gen 2 chains onto the current published
+        // head (gen 1's manifest) → NOT stale → survives.
+        state.sweep_stale_generations(
+            state.store.as_ref().unwrap(),
+            state.keystore.as_ref().unwrap(),
+        );
+        assert!(
+            state.store.as_ref().unwrap().generation(Some(gen2.device_seq)).unwrap().is_some(),
+            "chaining sibling must survive the sweep"
+        );
+        assert!(gen2_staging.is_dir(), "chaining sibling staging dir must remain");
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// Test 3 (Bug 1, boot sweep): with a published generation present and a
+    /// stale unpublished sibling on disk, the sweep helper retires it; with
+    /// NO published generation, nothing is swept (fail-safe).
+    #[test]
+    fn boot_sweep_retires_stale_only_when_published_head_exists() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        let jwt_path = path.join("account.jwt");
+        std::fs::write(&jwt_path, "fresh-jwt").unwrap();
+        let capture = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "workerUrl": cloud.base_url,
+            "jwtPath": jwt_path,
+            "captureOnly": true,
+        });
+
+        // --- Case A: NO published generation. Two staged gens, both with
+        // expected_head = None. Nothing is swept (fail-safe: no destruction
+        // on a box that never proved cloud contact).
+        state.backup_run(&capture).unwrap();
+        let gen1 = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        state.backup_run(&capture).unwrap();
+        let gen2 = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(Some(gen1.device_seq + 1))
+            .unwrap()
+            .unwrap();
+        state.sweep_stale_generations(
+            state.store.as_ref().unwrap(),
+            state.keystore.as_ref().unwrap(),
+        );
+        assert!(
+            state.store.as_ref().unwrap().generation(Some(gen1.device_seq)).unwrap().is_some(),
+            "no published head → gen 1 must NOT be swept"
+        );
+        assert!(
+            state.store.as_ref().unwrap().generation(Some(gen2.device_seq)).unwrap().is_some(),
+            "no published head → gen 2 must NOT be swept"
+        );
+
+        // --- Case B: publish gen 1, leaving gen 2 stranded (expected_head
+        // = None ≠ gen 1's manifest). The boot sweep (called directly, as
+        // the boot path does) retires gen 2.
+        cloud.set_head(ks.device_pseudonym, gen1.commit_hash);
+        state.backup_publish(&json!({
+            "workerUrl": cloud.base_url,
+            "jwtPath": jwt_path,
+            "generation": gen1.device_seq,
+        })).unwrap();
+        // After the publish, the post-publish sweep already retired gen 2.
+        // Stage a fresh stale sibling to exercise the boot path directly:
+        // capture gen 3 (expected_head = gen 1's manifest, since gen 1 is
+        // now published) — this one chains and survives. Then corrupt its
+        // journal to make it unreadable, simulating the stranded shape (a
+        // journal that fails to open counts as stale when a published head
+        // exists).
+        state.backup_run(&capture).unwrap();
+        let gen3 = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        let gen3_staging = path.join("staging").join(hex16(&gen3.pub_id));
+        // Make the journal unreadable (wrong epoch key) by re-sealing under
+        // a foreign BMK — resume() will fail, so the sweep treats it as
+        // stale (a published head exists).
+        let foreign_bmk = [0x99u8; 32];
+        let foreign_staging = engram_core::staging::Staging {
+            bmk: &foreign_bmk,
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            key_epoch: ks.write_key().unwrap().0,
+            dir: gen3_staging.clone(),
+        };
+        let mut mint = || {
+            let mut id = [0u8; 16];
+            getrandom::getrandom(&mut id).expect("OS CSPRNG");
+            id
+        };
+        // Re-write the journal under the foreign key so the real key can't
+        // open it (resume fails → stale).
+        let journal = engram_core::staging::Journal {
+            module_id: "fleet".into(),
+            complete: true,
+            publication: Some(engram_core::staging::PublicationPlan {
+                upload_ids: vec![],
+                pin_ids: vec![],
+                expected_head: Some(engram_core::staging::StagedCommitRef {
+                    object_id: [0xFF; 16],
+                    commit_hash: [0xFF; 32],
+                    key_epoch: 0,
+                    encoding_id: 1,
+                }),
+            }),
+            ..Default::default()
+        };
+        foreign_staging.write_journal(&journal, &mut mint).unwrap();
+
+        state.sweep_stale_generations(
+            state.store.as_ref().unwrap(),
+            state.keystore.as_ref().unwrap(),
+        );
+        assert!(
+            state.store.as_ref().unwrap().generation(Some(gen3.device_seq)).unwrap().is_none(),
+            "unreadable journal + published head → gen 3 must be swept"
+        );
+        assert!(!gen3_staging.exists(), "swept gen 3 staging dir removed");
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// Test 4 (Bug 2a): post-publish map truth. A digest present only in a
+    /// swept (never-published) generation no longer resolves in the map; a
+    /// digest in the published generation does.
+    #[test]
+    fn post_publish_dedup_map_reflects_only_published_generation() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        let jwt_path = path.join("account.jwt");
+        std::fs::write(&jwt_path, "fresh-jwt").unwrap();
+        let capture = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "workerUrl": cloud.base_url,
+            "jwtPath": jwt_path,
+            "captureOnly": true,
+        });
+
+        // Gen 1: staged, unpublished. Its chunk digests get warmed into the
+        // dedup map at capture time (the pre-fix behavior).
+        state.backup_run(&capture).unwrap();
+        let gen1 = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        let gen1_journal = {
+            let bmk = ks.bmk_for_epoch(gen1.key_epoch).unwrap();
+            let staging = engram_core::staging::Staging {
+                bmk: &bmk,
+                account_id: ks.account_id,
+                keyset_id: ks.keyset_id,
+                key_epoch: gen1.key_epoch,
+                dir: path.join("staging").join(hex16(&gen1.pub_id)),
+            };
+            staging.resume().unwrap()
+        };
+        // A digest from gen 1's staged items.
+        let gen1_digest = gen1_journal
+            .entries
+            .values()
+            .flatten()
+            .next()
+            .unwrap()
+            .digest;
+
+        // Gen 2: staged, unpublished. Its expected_head = None (gen 1 is
+        // still unpublished). This is the stranded sibling. Capture
+        // DIFFERENT content so gen 2's digest is distinct from gen 1's
+        // (otherwise the rebuilt map would resolve the shared digest).
+        std::fs::write(source.join("tree/data.bin"), vec![0xA5; 64_000]).unwrap();
+        state.backup_run(&capture).unwrap();
+        let gen2 = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(Some(gen1.device_seq + 1))
+            .unwrap()
+            .unwrap();
+        let gen2_journal = {
+            let bmk = ks.bmk_for_epoch(gen2.key_epoch).unwrap();
+            let staging = engram_core::staging::Staging {
+                bmk: &bmk,
+                account_id: ks.account_id,
+                keyset_id: ks.keyset_id,
+                key_epoch: gen2.key_epoch,
+                dir: path.join("staging").join(hex16(&gen2.pub_id)),
+            };
+            staging.resume().unwrap()
+        };
+        let gen2_digest = gen2_journal
+            .entries
+            .values()
+            .flatten()
+            .next()
+            .unwrap()
+            .digest;
+
+        // Before publish: the map was warmed from BOTH generations at capture
+        // time, so both digests resolve.
+        let map_before = load_dedup_map(&state, &ks).unwrap_or_default();
+        assert!(
+            map_before.lookup(&gen1_digest).is_some(),
+            "gen 1 digest in map before publish"
+        );
+        assert!(
+            map_before.lookup(&gen2_digest).is_some(),
+            "gen 2 digest in map before publish (warmed from staged gen)"
+        );
+
+        // Publish gen 1. The post-publish sweep retires gen 2 (stale), and
+        // the dedup map is rebuilt from EXACTLY gen 1's manifest entries.
+        cloud.set_head(ks.device_pseudonym, gen1.commit_hash);
+        state.backup_publish(&json!({
+            "workerUrl": cloud.base_url,
+            "jwtPath": jwt_path,
+            "generation": gen1.device_seq,
+        })).unwrap();
+
+        let map_after = load_dedup_map(&state, &ks).unwrap_or_default();
+        assert!(
+            map_after.lookup(&gen1_digest).is_some(),
+            "gen 1 (published) digest must resolve after publish"
+        );
+        assert!(
+            map_after.lookup(&gen2_digest).is_none(),
+            "gen 2 (swept, never-published) digest must NOT resolve after publish"
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// Test 5 (Bug 2b): pin-refusal self-heal. SimCloud returns 409 "pin
+    /// refused" at reserve → publish returns error code `stale_dedup_plan`
+    /// AND the local dedup map is gone from the store.
+    #[test]
+    fn pin_refusal_self_heal_clears_map_and_returns_typed_error() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        let jwt_path = path.join("account.jwt");
+        std::fs::write(&jwt_path, "fresh-jwt").unwrap();
+        let params = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "workerUrl": cloud.base_url,
+            "jwtPath": jwt_path,
+            "captureOnly": true,
+        });
+
+        // Stage gen 1. The capture warms the dedup map.
+        state.backup_run(&params).unwrap();
+        let gen1 = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        assert!(load_dedup_map(&state, &ks).is_some(), "map exists after capture");
+
+        // Configure the cloud to refuse the reserve with "pin refused".
+        cloud.set_op_reject(409, "pin refused: object not found");
+        cloud.set_head(ks.device_pseudonym, gen1.commit_hash);
+
+        let error = state.backup_publish(&json!({
+            "workerUrl": cloud.base_url,
+            "jwtPath": jwt_path,
+            "generation": gen1.device_seq,
+        })).unwrap_err();
+        assert_eq!(error.0, "stale_dedup_plan", "typed error code");
+        assert!(
+            error.1.to_ascii_lowercase().contains("re-run backup.run"),
+            "operator guidance to re-run backup.run: {}",
+            error.1
+        );
+        assert!(
+            load_dedup_map(&state, &ks).is_none(),
+            "dedup map must be deleted from the store after pin refusal"
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// Test 6 (Bug 1, scheduler input): unpublished_count drains to 0 after
+    /// a publish sweeps the stale backlog (the scheduler backpressure input).
+    #[test]
+    fn unpublished_count_drains_after_publish_sweeps_stale_backlog() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        let jwt_path = path.join("account.jwt");
+        std::fs::write(&jwt_path, "fresh-jwt").unwrap();
+        let capture = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "workerUrl": cloud.base_url,
+            "jwtPath": jwt_path,
+            "captureOnly": true,
+        });
+
+        // Stage a backlog: gen 1, 2, 3, all unpublished (each captured while
+        // publish was blocked, all with expected_head = None).
+        for _ in 0..3 {
+            state.backup_run(&capture).unwrap();
+        }
+        assert_eq!(
+            state.store.as_ref().unwrap().unpublished_count().unwrap(),
+            3,
+            "backlog of 3 staged-unpublished before publish"
+        );
+
+        // Publish gen 1. The post-publish sweep retires gens 2 and 3 (both
+        // stale: expected_head = None ≠ gen 1's manifest). Only gen 1
+        // remains, now published → unpublished_count drains to 0.
+        let gen1 = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(Some(1))
+            .unwrap()
+            .unwrap();
+        cloud.set_head(ks.device_pseudonym, gen1.commit_hash);
+        state.backup_publish(&json!({
+            "workerUrl": cloud.base_url,
+            "jwtPath": jwt_path,
+            "generation": gen1.device_seq,
+        })).unwrap();
+        assert_eq!(
+            state.store.as_ref().unwrap().unpublished_count().unwrap(),
+            0,
+            "unpublished_count must drain to 0 after publish sweeps stale backlog"
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
     fn sweeper_test_keystore() -> keystore::Keystore {
         keystore::Keystore {
             account_id: [1; 16],
@@ -8420,6 +9148,7 @@ mod tests {
     }
 
     type SimPublishedHead = std::sync::Arc<std::sync::Mutex<Option<([u8; 16], [u8; 32])>>>;
+    type SimReject = std::sync::Arc<std::sync::Mutex<Option<(u16, String)>>>;
 
     struct SimCloud {
         base_url: String,
@@ -8427,6 +9156,11 @@ mod tests {
         requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         bearers: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         head: SimPublishedHead,
+        /// When set, the next `/op` POST (the reserve call) returns this
+        /// (status, body) instead of 200. Cleared after one use so subsequent
+        /// ops in the same ceremony succeed. Used to simulate the cloud DO
+        /// refusing a pin on a stale dedup map ("pin refused").
+        op_reject: SimReject,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
@@ -8442,11 +9176,13 @@ mod tests {
             let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let bearers = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let head = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let op_reject = std::sync::Arc::new(std::sync::Mutex::new(None));
             let stop = std::sync::Arc::new(AtomicBool::new(false));
             let thread_chain = std::sync::Arc::clone(&chain);
             let thread_requests = std::sync::Arc::clone(&requests);
             let thread_bearers = std::sync::Arc::clone(&bearers);
             let thread_head = std::sync::Arc::clone(&head);
+            let thread_reject = std::sync::Arc::clone(&op_reject);
             let thread_stop = std::sync::Arc::clone(&stop);
             let thread = std::thread::spawn(move || {
                 while !thread_stop.load(std::sync::atomic::Ordering::Acquire) {
@@ -8457,6 +9193,7 @@ mod tests {
                             &thread_requests,
                             &thread_bearers,
                             &thread_head,
+                            &thread_reject,
                         ),
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -8474,6 +9211,7 @@ mod tests {
                 requests,
                 bearers,
                 head,
+                op_reject,
                 stop,
                 thread: Some(thread),
             }
@@ -8502,6 +9240,12 @@ mod tests {
         fn set_head(&self, device: [u8; 16], commit: [u8; 32]) {
             *self.head.lock().unwrap() = Some((device, commit));
         }
+
+        /// Make the next `/op` POST return `(status, body)` instead of 200.
+        /// Cleared after one use. Used to simulate a reserve-time pin refusal.
+        fn set_op_reject(&self, status: u16, body: &str) {
+            *self.op_reject.lock().unwrap() = Some((status, body.to_string()));
+        }
     }
 
     impl Drop for SimCloud {
@@ -8521,6 +9265,7 @@ mod tests {
         requests: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
         bearers: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         head: &SimPublishedHead,
+        op_reject: &SimReject,
     ) {
         use std::io::{Read, Write};
         // BSD-family sockets inherit the listener's non-blocking flag on
@@ -8591,6 +9336,17 @@ mod tests {
             }
             (200, body)
         } else if path.contains("/op") {
+            // Test injection: a configured one-shot rejection (e.g. a 409
+            // "pin refused" at reserve) surfaces before the normal 200 path.
+            if let Some((status, body)) = op_reject.lock().unwrap().take() {
+                let response = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(body.as_bytes());
+                return;
+            }
             let body = &request[header_end..];
             if body.len() >= 4 {
                 let signed_len = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
