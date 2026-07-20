@@ -5310,21 +5310,34 @@ impl EngramState {
             "keystore vanished during publication chain sync".into(),
         ))?;
 
-        if !ks.wrapper_wire.is_empty() {
-            target
-                .put_wrapper(&ks.wrapper_locator, &ks.wrapper_wire)
-                .map_err(|error| ("cloud_wrapper_failed".into(), format!("{error:?}")))?;
-        }
-        if !ks.genesis_wire.is_empty() {
-            match cloud::publish_genesis_blocking(
-                &target,
-                ks.account_id,
-                ks.device_seed,
-                ks.genesis_wire.clone(),
-            ) {
-                Ok(_) | Err(cloud::CloudError::Rejected(409, _)) => {}
-                Err(error) => {
-                    return Err(("cloud_genesis_failed".into(), format!("{error:?}")));
+        // Bootstrap (wrapper + genesis) is a ONCE-per-account step and is
+        // the ONLY thing that needs the engram-enable attestation. Once the
+        // served chain carries genesis, the account exists — skip both so a
+        // retried or subsequent publish never re-demands an attestation
+        // ceremony. (The wrapper PUT is attestation-gated BEFORE its
+        // idempotency check, so a blind re-PUT would fail without a fresh
+        // 5-min attestation even though the bytes already match.)
+        let already_bootstrapped = !target
+            .get_chain(&ks.account_id, 0)
+            .map_err(|error| ("cloud_chain_failed".into(), format!("{error:?}")))?
+            .is_empty();
+        if !already_bootstrapped {
+            if !ks.wrapper_wire.is_empty() {
+                target
+                    .put_wrapper(&ks.wrapper_locator, &ks.wrapper_wire)
+                    .map_err(|error| ("cloud_wrapper_failed".into(), format!("{error:?}")))?;
+            }
+            if !ks.genesis_wire.is_empty() {
+                match cloud::publish_genesis_blocking(
+                    &target,
+                    ks.account_id,
+                    ks.device_seed,
+                    ks.genesis_wire.clone(),
+                ) {
+                    Ok(_) | Err(cloud::CloudError::Rejected(409, _)) => {}
+                    Err(error) => {
+                        return Err(("cloud_genesis_failed".into(), format!("{error:?}")));
+                    }
                 }
             }
         }

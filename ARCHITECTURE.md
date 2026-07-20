@@ -13,9 +13,9 @@
 ## Layers
 
 **Core Engine (`engram-core`):**
-- Purpose: Implements pure, side-effect-free cryptographic framing, catalog specifications, client operations serialization, and cloud plane gateway state machines.
+- Purpose: Implements pure, side-effect-free cryptographic framing, catalog specifications, client operations serialization, Crockford-base32 ULID coding, and cloud plane gateway state machines.
 - Location: `engram-core/`
-- Contains: Serialization primitives, cryptographic envelope formatting, CDC chunking, control-chain replay logic, and scheduling decision-logic.
+- Contains: Serialization primitives, cryptographic envelope formatting, CDC chunking, control-chain replay logic, Crockford-base32 ULID codec, and scheduling decision-logic.
 - Depends on: Crypto libraries (`blake3`, `chacha20poly1305`, `ed25519-dalek`, `hkdf`, `zeroize`), compression (`zstd`), serialization (`serde`).
 - Used by: `engram-module`, `engram-worker` (without client-side feature flags).
 
@@ -72,11 +72,12 @@
 
 **Account Genesis & Enrollment:**
 
-1. Generate BMK, device key, recovery key/code, and recovery wrapper locally — `engram-core/src/account.rs`
-2. Seal the recovery wrapper using the recovery key — `engram-core/src/wrapper.rs`
-3. Construct `GENESIS_CREATE` signed request and send it along with the wrapper — `engram-core/src/client_ops.rs` & `engram-module/src/cloud.rs`
-4. Verify the engram-enable attestation from the `x-engram-enable-attestation` request header at the Worker edge, forward the verified bootstrap authority details to the Account DO, and store the genesis control record to establish the identity roster — `engram-worker/src/account_do.rs`, `engram-worker/src/auth.rs`, and `engram-core/src/cloud/gateway.rs`
-5. Keystore file is written locally with 0600 permissions to persist enrollment — `engram-module/src/keystore.rs`
+1. Enrollment adopts the identity from the `accountJwt` parameter or the `jwtPath` configuration file, or self-mints a random ID when `localOnly: true` (which runs without the cloud plane) — `engram-module/src/main.rs`.
+2. Generate BMK, device key, recovery key/code, and recovery wrapper locally — `engram-core/src/account.rs`
+3. Seal the recovery wrapper using the recovery key — `engram-core/src/wrapper.rs`
+4. Construct `GENESIS_CREATE` signed request and send it along with the wrapper — `engram-core/src/client_ops.rs` & `engram-module/src/cloud.rs`
+5. The Worker edge decodes the Crockford-base32 account ULID subject to 32 lowercase hex characters in one place (`auth::account_hex_from_sub`). If attestation enforcement is active, verify the engram-enable attestation from the `x-engram-enable-attestation` request header, requiring the attestation to bind the specific wrapper (locator and content hash match). Forward the verified bootstrap authority details to the Account DO, and store the genesis control record to establish the identity roster — `engram-worker/src/account_do.rs`, `engram-worker/src/auth.rs`, `engram-worker/src/wrapper_routes.rs`, and `engram-core/src/cloud/gateway.rs`
+6. Keystore file is written locally with 0600 permissions to persist enrollment — `engram-module/src/keystore.rs`
 
 **Garbage Collection:**
 
@@ -120,7 +121,7 @@
 **Session Gateway & Lease:**
 - Purpose: Enforces exclusive lease acquisition, token Check-And-Set (CAS), and outbox message settlement for a device's session.
 - Location: `engram-core/src/cloud/session_gateway.rs`, `engram-worker/src/session_do.rs`, `engram-module/src/session/lease_driver.rs`, `engram-module/src/session/writer.rs`
-- Pattern: Leased writer pattern where `LeaseDriver` maintains a pure state machine lease over cloud session Durable Objects (`EngramSessionDo`). The `WriterLoop` acts as a barrier-first loop flushing state to cloud tails.
+- Pattern: Leased writer pattern where `LeaseDriver` maintains a pure state machine lease over cloud session Durable Objects (`EngramSessionDo`). The `WriterLoop` acts as a barrier-first loop flushing state to cloud tails, packing WAL sequences under a 3 MiB budget. The lease transitions from `TakeoverVerify` to `Active` (opening the writer gate) only after completing verification against the roster and verifying remaining quota headroom. Token CAS requests containing a `FoldMarker` archive prior header intervals in `header_archives` (excluding the fold header to avoid self-referential sealed archives), and clear the interval to start a new one. The N8 outstanding-op loop is resolved by returning the authorization sequence from the publisher and using it as the next CAS's `ack_through_seq`. Settlements update both the session index and its load-checked recovery records mirror atomically.
 
 **Garbage Collection WAL:**
 - Purpose: Ensures atomicity and durability of garbage collection phases across local and cloud state transitions.
