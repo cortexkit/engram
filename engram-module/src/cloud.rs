@@ -89,7 +89,7 @@ impl CloudTarget {
         let body = client_ops::device_auth(
             &key,
             &context,
-            "worker",
+            "engram-worker",
             900,
             idempotency,
             Self::nonce(),

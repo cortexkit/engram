@@ -86,7 +86,11 @@ pub(crate) fn content_length_exceeds(declared: Option<u64>, limit: u64) -> bool 
 
 #[cfg(test)]
 mod guard_tests {
-    use super::{classify_edge_route, content_length_exceeds, EdgeRoute, MAX_PUT_BYTES};
+    use super::{
+        classify_edge_route, content_length_exceeds, operation_credential_denial, EdgeRoute,
+        MAX_PUT_BYTES,
+    };
+    use crate::auth::CredentialProfile;
     use worker::Method;
 
     #[test]
@@ -119,6 +123,24 @@ mod guard_tests {
             classify_edge_route(&Method::Get, &segments),
             EdgeRoute::NotFound
         );
+    }
+
+    #[test]
+    fn every_operation_has_the_exact_worker_token_capability_split() {
+        for operation in 0..=20 {
+            let worker_expected = matches!(operation, 0 | 12 | 13 | 16 | 17)
+                .then_some("worker_token_forbidden");
+            assert_eq!(
+                operation_credential_denial(CredentialProfile::WorkerToken, operation),
+                worker_expected,
+                "worker-token policy for operation byte {operation}"
+            );
+            assert_eq!(
+                operation_credential_denial(CredentialProfile::AccountJwt, operation),
+                None,
+                "account-JWT policy for operation byte {operation}"
+            );
+        }
     }
 
     #[test]
@@ -258,6 +280,18 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     }
 }
 
+/// Return the credential-layer denial for an operation before the request is
+/// sent to the account DO. The signed operation remains the DO's authority;
+/// this only expresses the worker-token capability boundary.
+pub(crate) fn operation_credential_denial(
+    profile: auth::CredentialProfile,
+    operation: u8,
+) -> Option<&'static str> {
+    (profile == auth::CredentialProfile::WorkerToken
+        && matches!(operation, 0 | 12 | 13 | 16 | 17))
+        .then_some("worker_token_forbidden")
+}
+
 /// Route a request to the account's DO instance. The JWT gate runs
 /// HERE (Worker edge) so the DO only ever sees authenticated traffic;
 /// the DO then runs the §2A signed-request verification that actually
@@ -322,11 +356,11 @@ async fn forward_to_account_do(
                 body.get(4..4 + length)
                     .and_then(engram_core::signed_req::req_from_bytes)
             })
-            .is_some_and(|request| matches!(request.operation as u8, 0 | 12 | 13 | 16 | 17));
-        if forbidden {
-            return Ok(Response::from_json(&serde_json::json!({
-                "code": "worker_token_forbidden"
-            }))?.with_status(403));
+            .and_then(|request| {
+                operation_credential_denial(claims.profile, request.operation as u8)
+            });
+        if let Some(code) = forbidden {
+            return Ok(Response::from_json(&serde_json::json!({"code": code}))?.with_status(403));
         }
         let mut init = RequestInit::new();
         init.with_method(Method::Post);

@@ -1889,6 +1889,12 @@ impl Gateway {
         if !suffix.is_ascii() {
             return Err(GatewayError::Malformed);
         }
+        let suffix = std::str::from_utf8(suffix).map_err(|_| GatewayError::Malformed)?;
+        if suffix != "engram-worker" {
+            return Err(GatewayError::Precondition(
+                "unsupported worker token audience",
+            ));
+        }
         let requested_ttl_s = u32::from_le_bytes(
             op_body[1 + suffix_len..].try_into().map_err(|_| GatewayError::Malformed)?,
         ) as u64;
@@ -1901,7 +1907,7 @@ impl Gateway {
             .ok_or(GatewayError::Req(ReqError::UnauthorizedSigner))?;
         let mut jti = [0u8; 16];
         OsRng.fill_bytes(&mut jti);
-        let token = crate::worker_token::mint(
+        let token = crate::worker_token::mint_for_audience_suffix(
             seed,
             req.account_id,
             device_pseudonym,
@@ -1909,6 +1915,7 @@ impl Gateway {
             now_do_ms,
             ttl_s,
             jti,
+            suffix,
         );
         self.consume_authorization_nonce(req, now_do_ms)?;
         let exp_ms = now_do_ms.saturating_add(ttl_s.saturating_mul(1_000));
@@ -4751,8 +4758,8 @@ mod tests {
     #[test]
     fn device_auth_mints_clamped_worker_token_and_persists_receipt() {
         let (mut gateway, device, head) = fresh_with_genesis();
-        let mut op_body = vec![6];
-        op_body.extend_from_slice(b"worker");
+        let mut op_body = vec![13];
+        op_body.extend_from_slice(b"engram-worker");
         op_body.extend_from_slice(&1u32.to_le_bytes());
         let request = signed(&device, Operation::DeviceAuth, [0; 32], &op_body, head, 41);
         let seed = [0x77; 32];
@@ -4761,13 +4768,18 @@ mod tests {
         };
         let signing = SigningKey::from_bytes(&seed);
         let jwks = vec![crate::jwt::JwksKey {
-            kid: blake3::hash(&signing.verifying_key().to_bytes()).as_bytes()[..4]
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect(),
+            kid: format!(
+                "ewt-{}",
+                blake3::hash(&signing.verifying_key().to_bytes()).as_bytes()[..4]
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            ),
             key: signing.verifying_key(),
         }];
         let claims = crate::worker_token::verify(&jwks, &token, 1_001).unwrap();
+        assert_eq!(claims.iss, "engram-worker");
+        assert_eq!(claims.aud, "cortexkit-engram-worker");
         assert_eq!(claims.sub, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
         assert_eq!(claims.device_pseudonym, [1; 16]);
         assert_eq!(claims.exp_ms - claims.iat_ms, 60_000);
@@ -4776,9 +4788,25 @@ mod tests {
     }
 
     #[test]
+    fn device_auth_refuses_unsupported_audience_suffix() {
+        let (mut gateway, device, head) = fresh_with_genesis();
+        let mut op_body = vec![5];
+        op_body.extend_from_slice(b"other");
+        op_body.extend_from_slice(&60u32.to_le_bytes());
+        let request = signed(&device, Operation::DeviceAuth, [0; 32], &op_body, head, 42);
+        assert_eq!(
+            gateway.process_with_seed(&request, 1_000, Some([0x77; 32])),
+            Err(GatewayError::Precondition(
+                "unsupported worker token audience"
+            ))
+        );
+    }
+
+    #[test]
     fn device_auth_fails_closed_without_worker_seed() {
         let (mut gateway, device, head) = fresh_with_genesis();
-        let mut op_body = vec![0];
+        let mut op_body = vec![13];
+        op_body.extend_from_slice(b"engram-worker");
         op_body.extend_from_slice(&60u32.to_le_bytes());
         let request = signed(&device, Operation::DeviceAuth, [0; 32], &op_body, head, 42);
         assert_eq!(

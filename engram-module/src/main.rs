@@ -9349,10 +9349,13 @@ mod tests {
             let signing = ed25519_dalek::SigningKey::from_bytes(&[0xD1; 32]);
             let key = signing.verifying_key();
             let jwks = [engram_core::jwt::JwksKey {
-                kid: blake3::hash(&key.to_bytes()).as_bytes()[..4]
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect(),
+                kid: format!(
+                    "ewt-{}",
+                    blake3::hash(&key.to_bytes()).as_bytes()[..4]
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>()
+                ),
                 key,
             }];
             let typ = bearer

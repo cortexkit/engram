@@ -97,10 +97,13 @@ pub fn worker_token_keys(env: &Env) -> std::result::Result<Vec<JwksKey>, String>
 }
 
 pub fn worker_kid(key: &ed25519_dalek::VerifyingKey) -> String {
-    blake3::hash(&key.to_bytes()).as_bytes()[..4]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    format!(
+        "ewt-{}",
+        blake3::hash(&key.to_bytes()).as_bytes()[..4]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    )
 }
 
 fn decode_hex<const N: usize>(value: &str) -> Option<[u8; N]> {

@@ -9,10 +9,14 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use crate::jwt::{b64url_decode, b64url_encode, JwksKey};
 
 pub const WORKER_TOKEN_TYP: &str = "engram-wt+jwt";
+pub const WORKER_TOKEN_ISS: &str = "engram-worker";
+pub const WORKER_TOKEN_AUD: &str = "cortexkit-engram-worker";
 pub const MAX_TTL_S: u64 = 1_800;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerTokenClaims {
+    pub iss: String,
+    pub aud: String,
     pub sub: String,
     pub device_pseudonym: [u8; 16],
     pub generation: u32,
@@ -51,7 +55,7 @@ fn hex_decode<const N: usize>(value: &str) -> Option<[u8; N]> {
 }
 
 fn key_id(key: &VerifyingKey) -> String {
-    hex(&blake3::hash(&key.to_bytes()).as_bytes()[..4])
+    format!("ewt-{}", hex(&blake3::hash(&key.to_bytes()).as_bytes()[..4]))
 }
 
 /// Mint a compact JWS.  JWT NumericDate values are seconds; the public API
@@ -65,6 +69,55 @@ pub fn mint(
     ttl_s: u64,
     jti16: [u8; 16],
 ) -> String {
+    mint_for_audience(
+        seed32,
+        account_id16,
+        device_pseudonym16,
+        generation,
+        now_ms,
+        ttl_s,
+        jti16,
+        WORKER_TOKEN_AUD,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Mint a token whose audience includes the suffix requested by DEVICE_AUTH.
+/// The gateway validates and normalizes that suffix according to the v1
+/// audience rules before calling this helper.
+pub fn mint_for_audience_suffix(
+    seed32: [u8; 32],
+    account_id16: [u8; 16],
+    device_pseudonym16: [u8; 16],
+    generation: u32,
+    now_ms: u64,
+    ttl_s: u64,
+    jti16: [u8; 16],
+    aud_suffix: &str,
+) -> String {
+    mint_for_audience(
+        seed32,
+        account_id16,
+        device_pseudonym16,
+        generation,
+        now_ms,
+        ttl_s,
+        jti16,
+        &format!("cortexkit-{aud_suffix}"),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mint_for_audience(
+    seed32: [u8; 32],
+    account_id16: [u8; 16],
+    device_pseudonym16: [u8; 16],
+    generation: u32,
+    now_ms: u64,
+    ttl_s: u64,
+    jti16: [u8; 16],
+    audience: &str,
+) -> String {
     let signing_key = SigningKey::from_bytes(&seed32);
     let kid = key_id(&signing_key.verifying_key());
     let iat = now_ms / 1_000;
@@ -76,8 +129,10 @@ pub fn mint(
     );
     let payload = b64url_encode(
         serde_json::json!({
+            "iss": WORKER_TOKEN_ISS,
+            "aud": audience,
             "sub": hex(&account_id16),
-            "device": hex(&device_pseudonym16),
+            "dev": hex(&device_pseudonym16),
             "gen": generation,
             "iat": iat,
             "exp": exp,
@@ -135,9 +190,14 @@ pub fn verify(
     let payload: serde_json::Value =
         serde_json::from_slice(&b64url_decode(payload_wire).ok_or(WorkerTokenError::Malformed)?)
             .map_err(|_| WorkerTokenError::Malformed)?;
+    if payload["iss"] != WORKER_TOKEN_ISS || payload["aud"] != WORKER_TOKEN_AUD {
+        return Err(WorkerTokenError::BadClaim);
+    }
+    let iss = payload["iss"].as_str().ok_or(WorkerTokenError::BadClaim)?;
+    let aud = payload["aud"].as_str().ok_or(WorkerTokenError::BadClaim)?;
     let sub = payload["sub"].as_str().ok_or(WorkerTokenError::BadClaim)?;
     let device_pseudonym = hex_decode(
-        payload["device"]
+        payload["dev"]
             .as_str()
             .ok_or(WorkerTokenError::BadClaim)?,
     )
@@ -155,6 +215,8 @@ pub fn verify(
         return Err(WorkerTokenError::TtlTooLong);
     }
     Ok(WorkerTokenClaims {
+        iss: iss.to_string(),
+        aud: aud.to_string(),
         sub: sub.to_string(),
         device_pseudonym,
         generation,
@@ -189,11 +251,32 @@ mod tests {
             [4u8; 16],
         );
         let claims = verify(&keys(seed), &token, 1_700_000_124_000).unwrap();
+        assert_eq!(claims.iss, WORKER_TOKEN_ISS);
+        assert_eq!(claims.aud, WORKER_TOKEN_AUD);
         assert_eq!(claims.sub, "01010101010101010101010101010101");
         assert_eq!(claims.device_pseudonym, [2u8; 16]);
         assert_eq!(claims.generation, 3);
         assert_eq!(claims.jti, [4u8; 16]);
         assert_eq!(claims.exp_ms - claims.iat_ms, 900_000);
+    }
+
+    #[test]
+    fn rejects_wrong_audience_and_oversized_ttl() {
+        let seed = [8u8; 32];
+        let token = mint_for_audience_suffix(
+            seed,
+            [1u8; 16],
+            [2u8; 16],
+            0,
+            1_000_000,
+            60,
+            [3u8; 16],
+            "other-worker",
+        );
+        assert_eq!(
+            verify(&keys(seed), &token, 1_000_001),
+            Err(WorkerTokenError::BadClaim)
+        );
     }
 
     #[test]
