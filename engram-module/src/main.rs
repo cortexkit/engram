@@ -369,32 +369,46 @@ impl RunKind {
 /// One module-level guard covers every flow that can change the local or
 /// remote restore surface. Holding the mutex for the whole synchronous run
 /// prevents scheduler work from interleaving with a manual restore.
+/// Serializes engram runs by SLOT VALUE, never by a held lock. The mutex is
+/// locked only for microseconds inside acquire/set_kind/drop — holding the
+/// MutexGuard across a minutes-long run (the original shape) turned every
+/// other `.lock()` caller into a thread parked for the run's duration: the
+/// 30s session tick blocked a tokio WORKER THREAD that way, and with upload
+/// traffic churning task placement this stranded the frame loop — health
+/// probes went unanswered and the supervisor tore the module down mid-run
+/// (three production kills with the same ~100s signature: first tick ≤30s
+/// in + three ~35s probe deadlines).
 struct RunGuard<'a> {
-    slot: std::sync::MutexGuard<'a, Option<RunKind>>,
+    run_slot: &'a std::sync::Mutex<Option<RunKind>>,
     active_run: &'a std::sync::atomic::AtomicU8,
 }
 
 impl<'a> RunGuard<'a> {
     fn acquire(state: &'a EngramState, kind: RunKind) -> Result<Self, (String, String)> {
-        let mut slot = state
-            .run_slot
-            .lock()
-            .map_err(|_| ("busy".into(), "run guard is poisoned".into()))?;
-        if slot.is_some() {
-            return Err(("busy".into(), "another engram run is already active".into()));
+        {
+            let mut slot = state
+                .run_slot
+                .lock()
+                .map_err(|_| ("busy".into(), "run guard is poisoned".into()))?;
+            if slot.is_some() {
+                return Err(("busy".into(), "another engram run is already active".into()));
+            }
+            *slot = Some(kind);
+            // Guard dropped here: the slot VALUE carries the claim.
         }
-        *slot = Some(kind);
         state
             .active_run
             .store(kind.metric_code(), std::sync::atomic::Ordering::Release);
         Ok(Self {
-            slot,
+            run_slot: &state.run_slot,
             active_run: &state.active_run,
         })
     }
 
     fn set_kind(&mut self, kind: RunKind) {
-        *self.slot = Some(kind);
+        if let Ok(mut slot) = self.run_slot.lock() {
+            *slot = Some(kind);
+        }
         self.active_run
             .store(kind.metric_code(), std::sync::atomic::Ordering::Release);
     }
@@ -402,7 +416,9 @@ impl<'a> RunGuard<'a> {
 
 impl Drop for RunGuard<'_> {
     fn drop(&mut self) {
-        *self.slot = None;
+        if let Ok(mut slot) = self.run_slot.lock() {
+            *slot = None;
+        }
         self.active_run
             .store(0, std::sync::atomic::Ordering::Release);
     }
@@ -6848,7 +6864,12 @@ async fn session_scheduler_loop(state: Arc<EngramState>) {
     loop {
         ticker.tick().await;
         ticks = ticks.wrapping_add(1);
-        state.session_scheduler_tick();
+        // The tick does store reads and possibly blocking HTTP
+        // (takeover-verify). Never run that on an async worker thread —
+        // a blocked worker is exactly the starvation class that let
+        // health probes miss their 5s deadline under load.
+        let tick_state = Arc::clone(&state);
+        let _ = tokio::task::spawn_blocking(move || tick_state.session_scheduler_tick()).await;
         if ticks.is_multiple_of(20) {
             // A live writer consumes this sweep through its fold trigger; the
             // scheduler only wakes the session lane and never invents a fold.
@@ -8169,28 +8190,32 @@ mod tests {
 
     #[test]
     fn run_guard_serializes_gc_and_restore_runs() {
+        // The guard's contract is a TYPED IMMEDIATE REFUSAL, never a
+        // blocking wait: every dispatch site propagates "busy" to the
+        // caller (the scheduler retries next tick). The original guard
+        // held the mutex for the whole run, which silently BLOCKED
+        // concurrent acquirers for minutes — parking whatever thread
+        // they ran on (a tokio worker, in the production teardown).
         let state = Arc::new(EngramState::default());
-        let started = Arc::new(std::sync::Barrier::new(2));
-        let worker_state = Arc::clone(&state);
-        let worker_started = Arc::clone(&started);
-        let worker = std::thread::spawn(move || {
-            let _guard = RunGuard::acquire(&worker_state, RunKind::GarbageCollection).unwrap();
-            worker_started.wait();
-            std::thread::sleep(std::time::Duration::from_millis(50));
+        let guard = RunGuard::acquire(&state, RunKind::GarbageCollection).unwrap();
+
+        // Concurrent acquire refuses immediately with the typed error.
+        let refused_state = Arc::clone(&state);
+        let refused = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let result = RunGuard::acquire(&refused_state, RunKind::Restore);
+            (result.err().map(|(code, _)| code), started.elapsed())
         });
-        started.wait();
-        let acquired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let restore_state = Arc::clone(&state);
-        let restore_acquired = Arc::clone(&acquired);
-        let restore = std::thread::spawn(move || {
-            let _guard = RunGuard::acquire(&restore_state, RunKind::Restore).unwrap();
-            restore_acquired.store(true, std::sync::atomic::Ordering::Release);
-        });
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        assert!(!acquired.load(std::sync::atomic::Ordering::Acquire));
-        worker.join().unwrap();
-        restore.join().unwrap();
-        assert!(acquired.load(std::sync::atomic::Ordering::Acquire));
+        let (code, waited) = refused.join().unwrap();
+        assert_eq!(code.as_deref(), Some("busy"));
+        assert!(
+            waited < std::time::Duration::from_millis(100),
+            "refusal must be immediate, not run-length blocking ({waited:?})"
+        );
+
+        // Releasing the slot admits the next run.
+        drop(guard);
+        let _next = RunGuard::acquire(&state, RunKind::Restore).unwrap();
     }
 
     #[test]

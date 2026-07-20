@@ -151,7 +151,11 @@ async fn connect_consumer(connection_file_path: &Path) -> TcpStream {
 }
 
 async fn read_frame_timeout(stream: &mut TcpStream) -> subc_core::Frame {
-    timeout(READ_TIMEOUT, async {
+    read_frame_timeout_with(stream, READ_TIMEOUT).await
+}
+
+async fn read_frame_timeout_with(stream: &mut TcpStream, wait: Duration) -> subc_core::Frame {
+    timeout(wait, async {
         read_frame(stream).await.unwrap().expect("connection should stay open")
     })
     .await
@@ -1211,4 +1215,154 @@ async fn fleet_discovery_backup() {
     );
     let restored = std::fs::read(restore_root.join("alphamod_docs/readme.md")).unwrap();
     assert_eq!(restored, b"alpha docs\n");
+}
+
+
+/// Repro for the production teardown class (three health kills on
+/// 2026-07-20): the supervisor's health probe must answer within its 5s
+/// deadline WHILE a wire-driven publish is in flight. The mock cloud
+/// parks the publish's first HTTP call for ~15 seconds, longer than the
+/// probe deadline — with the read loop parked (pre-8360fd2) every probe
+/// in that window dies; with concurrent dispatch they must all answer.
+#[tokio::test]
+async fn health_probe_answers_while_a_wire_publish_is_in_flight() {
+    let (daemon, _module, mut consumer, route) = open_engram_route_with_storage().await;
+
+    // Enroll + stage one local generation so backup.publish has work.
+    let frame = route_request(
+        &mut consumer,
+        route,
+        60,
+        serde_json::json!({ "method": "engram.enroll", "params": {"localOnly": true} }),
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Response);
+
+    let src = daemon.temp_dir.join("probe-src");
+    std::fs::create_dir_all(src.join("tree")).unwrap();
+    std::fs::write(src.join("tree/data.bin"), vec![7u8; 256 * 1024]).unwrap();
+    let descriptor_path = daemon.temp_dir.join("probe-catalog.json");
+    std::fs::write(
+        &descriptor_path,
+        r#"{"schema_version":1,"module_id":"probe","entries":[
+            {"entry_id":"probe/tree","class":"portable","mechanism":"filetree","path":"tree"}
+        ]}"#,
+    )
+    .unwrap();
+    let frame = route_request(
+        &mut consumer,
+        route,
+        61,
+        serde_json::json!({ "method": "backup.run", "params": {
+            "descriptorPath": descriptor_path.to_string_lossy(),
+            "sourceRoot": src.to_string_lossy(),
+            "captureOnly": true,
+        }}),
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Response);
+
+    // A cloud that accepts one TCP connection and then just sits on it:
+    // the publish's first HTTP call blocks in flight until the mock
+    // drops ~15s later. No protocol fidelity needed — the point is a
+    // long-lived in-flight management op, not a successful publish.
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let cloud_url = format!("http://{}", listener.local_addr().unwrap());
+    let mock = std::thread::spawn(move || {
+        let mut held = Vec::new();
+        // Hold PAST the module's 30s session-scheduler tick: the prod
+        // kills began exactly one tick after publish start, so the probe
+        // window must cross at least two ticks to be evidence.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(75);
+        listener.set_nonblocking(true).unwrap();
+        while std::time::Instant::now() < deadline {
+            if let Ok((stream, _)) = listener.accept() {
+                held.push(stream); // never answered; reqwest waits
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    });
+
+    // Wiring sanity: the probe must answer instantly while the module
+    // is idle — otherwise the hammer below measures test plumbing, not
+    // the defect.
+    let mut probe_stream = connect_consumer(&daemon.connection_file_path).await;
+    let started = Instant::now();
+    let frame = control_rpc(
+        &mut probe_stream,
+        99,
+        serde_json::json!({ "op": "supervisor.health_probe", "module_id": MODULE_ID }),
+    )
+    .await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "idle probe must answer: {}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    assert!(started.elapsed() < Duration::from_secs(5), "idle probe was already slow");
+    eprintln!("[repro] idle probe ok in {:?}", started.elapsed());
+
+    // Fire backup.publish WITHOUT waiting for its response.
+    let (route_channel, route_epoch) = route;
+    let publish = subc_core::Frame::build(
+        FrameType::Request,
+        Flags::new(false, Priority::Interactive, false),
+        route_channel,
+        route_epoch,
+        62,
+        serde_json::to_vec(&serde_json::json!({ "method": "backup.publish", "params": {
+            "workerUrl": cloud_url,
+            "accountJwt": "probe-jwt",
+        }}))
+        .unwrap(),
+    )
+    .unwrap();
+    write_frame(&mut consumer, &publish).await.unwrap();
+
+    // Hammer supervisor health probes through the daemon while the
+    // publish sits in flight. Every probe must answer well inside the
+    // 5s supervisor deadline; three misses is a production teardown.
+    for i in 0u64..35 {
+        sleep(Duration::from_millis(2000)).await;
+        let started = Instant::now();
+        let frame = control_rpc(
+            &mut probe_stream,
+            100 + i,
+            serde_json::json!({ "op": "supervisor.health_probe", "module_id": MODULE_ID }),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        eprintln!("[repro] probe {i} answered as {:?} in {elapsed:?}", frame.header.ty);
+        assert_eq!(
+            frame.header.ty,
+            FrameType::Response,
+            "probe {i} errored while a publish was in flight: {}",
+            String::from_utf8_lossy(&frame.body)
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "probe {i} took {elapsed:?} — the supervisor would have counted a failure"
+        );
+    }
+
+    // The publish eventually fails against the dead mock — that error
+    // (not a hang, not a dropped frame) must still arrive on the wire.
+    // The mock parks connections for ~20s and reqwest waits out its own
+    // timeouts, so allow well past the probe window.
+    eprintln!("[repro] probes done; awaiting publish terminal frame");
+    let frame = timeout(Duration::from_secs(200), async {
+        loop {
+            let frame = read_frame_timeout_with(&mut consumer, Duration::from_secs(190)).await;
+            if frame.header.corr == 62
+                && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
+            {
+                break frame;
+            }
+        }
+    })
+    .await
+    .expect("publish must terminate on the wire, never hang");
+    assert_eq!(frame.header.ty, FrameType::Error, "mock cloud cannot succeed");
+    mock.join().unwrap();
 }
