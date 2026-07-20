@@ -4363,12 +4363,11 @@ fn cloud_target_for_publish(
             )));
         }
         (Some(base_url), None, Some(jwt_path)) => {
-            let jwt = config::read_jwt(std::path::Path::new(jwt_path)).map_err(|error| {
-                (
-                    "cloud_credential_failed".into(),
-                    format!("reading {jwt_path}: {error}"),
-                )
-            })?;
+            // A missing/unreadable JWT file is NOT fatal: the device-auth
+            // mint covers every non-bootstrap op, so the target starts with
+            // an empty bearer and only bootstrap-class calls (which read
+            // the jwt field directly) fail — typed, at their call site.
+            let jwt = config::read_jwt(std::path::Path::new(jwt_path)).unwrap_or_default();
             return Ok(Some(cloud::CloudTarget::new(
                 base_url.trim_end_matches('/').to_string(),
                 jwt,
@@ -4398,12 +4397,9 @@ fn cloud_target_for_publish(
         "cloud_config_invalid".into(),
         "workerUrl is configured without jwtPath".into(),
     ))?;
-    let jwt = config::read_jwt(&jwt_path).map_err(|error| {
-        (
-            "cloud_credential_failed".into(),
-            format!("reading {}: {error}", jwt_path.display()),
-        )
-    })?;
+    // Same tolerance as the explicit-params arm: an absent JWT file means
+    // "worker-token only" — the standing-auth path — not a dead target.
+    let jwt = config::read_jwt(&jwt_path).unwrap_or_default();
     Ok(Some(cloud::CloudTarget::new(
         base_url.trim_end_matches('/').to_string(),
         jwt,

@@ -384,7 +384,7 @@ impl CloudTarget {
         let resp = self
             .client()
             .get(&url)
-            .bearer_auth(&self.jwt)
+            .bearer_auth(self.bearer())
             .send()
             .map_err(|e| CloudError::Http(e.to_string()))?;
         match resp.status().as_u16() {
@@ -584,7 +584,7 @@ impl CloudTarget {
         let response = self
             .client()
             .get(url)
-            .bearer_auth(&self.jwt)
+            .bearer_auth(self.bearer())
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
         let status = response.status().as_u16();
