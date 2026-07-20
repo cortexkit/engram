@@ -374,11 +374,25 @@ async fn forward_to_account_do(
         let stub = ns.id_from_name(account_id)?.get_stub()?;
         return stub.fetch_with_request(forwarded).await;
     }
-    req.headers_mut()?.set("x-engram-edge-request", "1")?;
-
+    // Incoming requests are immutable in the Workers runtime — build a
+    // fresh internal request (same method, query string for cursor'd
+    // reads, body for the POST routes) instead of mutating the inbound
+    // one. The WT /op branch above does the same after its policy parse.
+    let query = req.url()?.query().map(|q| format!("?{q}")).unwrap_or_default();
+    let mut init = RequestInit::new();
+    init.with_method(req.method());
+    if !matches!(req.method(), Method::Get | Method::Head) {
+        let body = req.bytes().await?;
+        init.with_body(Some(body.into()));
+    }
+    let mut forwarded = Request::new_with_init(
+        &format!("https://do/account/{account_id}/{route}{query}"),
+        &init,
+    )?;
+    forwarded.headers_mut()?.set("x-engram-edge-request", "1")?;
     let ns = env.durable_object("ENGRAM_ACCOUNT")?;
     let stub = ns.id_from_name(account_id)?.get_stub()?;
-    stub.fetch_with_request(req).await
+    stub.fetch_with_request(forwarded).await
 }
 
 async fn forward_to_session_do(

@@ -21,6 +21,18 @@ struct TokenState {
     exp_unix: u64,
 }
 
+/// Everything needed to re-mint a worker token without a keystore in
+/// hand. Captured on the first ensure_worker_token call so that
+/// `bearer()` can self-refresh MID-RUN: a publish can outlive any
+/// single token, and the §2A possession proof is mintable at will.
+#[derive(Clone)]
+struct MintCreds {
+    device_seed: [u8; 32],
+    account_id: [u8; 16],
+    control_head: [u8; 32],
+    account_generation: u32,
+}
+
 #[derive(Clone)]
 pub struct CloudTarget {
     pub base_url: String,
@@ -37,6 +49,7 @@ pub struct CloudTarget {
     /// connect-phase hang wedged a publish for 30+ minutes).
     client: std::sync::Arc<std::sync::OnceLock<reqwest::blocking::Client>>,
     token: std::sync::Arc<std::sync::Mutex<Option<TokenState>>>,
+    mint_creds: std::sync::Arc<std::sync::Mutex<Option<MintCreds>>>,
 }
 
 impl CloudTarget {
@@ -47,10 +60,35 @@ impl CloudTarget {
             attestation,
             client: std::sync::Arc::new(std::sync::OnceLock::new()),
             token: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            mint_creds: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
+    /// The bearer for non-bootstrap calls: a live worker token when one
+    /// is cached or mintable, else the account JWT. SELF-REFRESHING —
+    /// within 90s of expiry it re-mints from the captured creds, so a
+    /// long publish never outlives its token (the drill failure mode:
+    /// 15-min token, 17-min run, 401 at the tail).
     fn bearer(&self) -> String {
+        let now = now_ms() / 1_000;
+        let cached = self
+            .token
+            .lock()
+            .expect("worker token mutex")
+            .as_ref()
+            .filter(|state| state.exp_unix >= now.saturating_add(90))
+            .map(|state| state.token.clone());
+        if let Some(token) = cached {
+            return token;
+        }
+        let creds = self.mint_creds.lock().expect("mint creds mutex").clone();
+        if let Some(creds) = creds {
+            if let Ok(token) = self.mint_worker_token(&creds) {
+                return token;
+            }
+        }
+        // No creds (bootstrap-era target) or mint refused: the JWT is
+        // the only remaining credential; callers get its typed errors.
         self.token
             .lock()
             .expect("worker token mutex")
@@ -65,6 +103,13 @@ impl CloudTarget {
         &self,
         keystore: &crate::keystore::Keystore,
     ) -> Result<String, CloudError> {
+        let creds = MintCreds {
+            device_seed: keystore.device_seed,
+            account_id: keystore.account_id,
+            control_head: keystore.control_head,
+            account_generation: 0,
+        };
+        *self.mint_creds.lock().expect("mint creds mutex") = Some(creds.clone());
         let now = now_ms() / 1_000;
         if let Some(cached) = self
             .token
@@ -76,14 +121,20 @@ impl CloudTarget {
         {
             return Ok(cached.token);
         }
-        let key = ed25519_dalek::SigningKey::from_bytes(&keystore.device_seed);
+        self.mint_worker_token(&creds)
+    }
+
+    /// POST the §2A possession proof to the bearer-less mint route and
+    /// cache the returned token. Pure client-side: no JWT involved.
+    fn mint_worker_token(&self, creds: &MintCreds) -> Result<String, CloudError> {
+        let key = ed25519_dalek::SigningKey::from_bytes(&creds.device_seed);
         let mut idempotency = [0u8; 16];
         getrandom::getrandom(&mut idempotency)
             .map_err(|error| CloudError::Http(error.to_string()))?;
         let context = OpContext {
-            account_id: keystore.account_id,
-            control_head: keystore.control_head,
-            account_generation: 0,
+            account_id: creds.account_id,
+            control_head: creds.control_head,
+            account_generation: creds.account_generation,
             expiry_do_ms: now_ms().saturating_add(120_000),
         };
         let body = client_ops::device_auth(
@@ -94,7 +145,7 @@ impl CloudTarget {
             idempotency,
             Self::nonce(),
         );
-        let url = format!("{}/account/{}/device-auth", self.base_url, hex(&keystore.account_id));
+        let url = format!("{}/account/{}/device-auth", self.base_url, hex(&creds.account_id));
         let response = self
             .client()
             .post(url)
