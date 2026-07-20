@@ -438,6 +438,21 @@ impl Drop for GcLeaseGuard<'_> {
     }
 }
 
+/// Last-known module state served on the health lane. The supervisor's
+/// health probe has a 5s deadline and runs while long operations hold the
+/// store, so the health path must NEVER touch SQLite, the keystore file,
+/// or config on disk (Health-Path-Rule v2: a busy-but-alive module reads
+/// degraded-at-worst, never unresponsive). The cache refreshes at startup,
+/// after every run, and on scheduler ticks — all off the probe path.
+#[derive(Default, Clone)]
+struct HealthSnapshot {
+    enrolled: bool,
+    staged: u64,
+    staged_unpublished: u64,
+    last_published: Option<u64>,
+    cloud_configured: bool,
+}
+
 #[derive(Default)]
 struct EngramState {
     store: Option<engram_store::EngramStore>,
@@ -445,6 +460,7 @@ struct EngramState {
     connection_file_path: PathBuf,
     run_slot: std::sync::Mutex<Option<RunKind>>,
     active_run: std::sync::atomic::AtomicU8,
+    health_cache: std::sync::RwLock<HealthSnapshot>,
 }
 
 impl EngramState {
@@ -454,37 +470,62 @@ impl EngramState {
             .and_then(|kf| kf.load().ok().flatten())
     }
 
+    /// Health answers from the cached snapshot + atomics ONLY — no store,
+    /// keystore, or config I/O. A probe during a long run must return
+    /// last-known state within the supervisor's 5s deadline (the overnight
+    /// auto-disable and the mid-publish teardown were both health reads
+    /// blocking on the store while a publish held it).
     fn health_report(&self) -> (String, serde_json::Value) {
+        let snap = self
+            .health_cache
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        let captures_running = (self
+            .active_run
+            .load(std::sync::atomic::Ordering::Acquire)
+            == RunKind::Backup.metric_code()) as u8;
+        let last_published = snap
+            .last_published
+            .map(|generation| generation.to_string())
+            .unwrap_or_else(|| "none".into());
+        let detail = format!(
+            "enrolled={} staged={} lastPublished={} cloudConfigured={}",
+            if snap.enrolled { "yes" } else { "no" },
+            snap.staged,
+            last_published,
+            if snap.cloud_configured { "yes" } else { "no" },
+        );
+        (
+            detail,
+            json!({
+                "enrolled": snap.enrolled,
+                "capturesRunning": captures_running,
+                "stagedUnpublished": snap.staged_unpublished,
+            }),
+        )
+    }
+
+    /// Recompute the health snapshot from real state. Runs at startup,
+    /// after every run completes, and on scheduler ticks — never on the
+    /// health probe path.
+    fn refresh_health_cache(&self) {
         let enrolled = self.enrollment().is_some();
         let stats = self
             .store
             .as_ref()
             .and_then(|store| store.generation_stats().ok())
             .unwrap_or_default();
-        let captures_running = (self
-            .active_run
-            .load(std::sync::atomic::Ordering::Acquire)
-            == RunKind::Backup.metric_code()) as u8;
-        let cloud = cloud_configured(&json!({}));
-        let last_published = stats
-            .last_published
-            .map(|generation| generation.to_string())
-            .unwrap_or_else(|| "none".into());
-        let detail = format!(
-            "enrolled={} staged={} lastPublished={} cloudConfigured={}",
-            if enrolled { "yes" } else { "no" },
-            stats.staged,
-            last_published,
-            if cloud { "yes" } else { "no" },
-        );
-        (
-            detail,
-            json!({
-                "enrolled": enrolled,
-                "capturesRunning": captures_running,
-                "stagedUnpublished": stats.staged_unpublished,
-            }),
-        )
+        let snapshot = HealthSnapshot {
+            enrolled,
+            staged: stats.staged,
+            staged_unpublished: stats.staged_unpublished,
+            last_published: stats.last_published,
+            cloud_configured: cloud_configured(&json!({})),
+        };
+        if let Ok(mut guard) = self.health_cache.write() {
+            *guard = snapshot;
+        }
     }
 
     /// `backup.status` — the design's status contract (§13/§15 of
@@ -4744,7 +4785,11 @@ impl EngramState {
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
         let _guard = RunGuard::acquire(self, RunKind::Backup)?;
-        self.backup_run_inner(params)
+        let result = self.backup_run_inner(params);
+        // Health serves from a cache (never a store read on the probe
+        // lane); fold this run's outcome in while we still hold the guard.
+        self.refresh_health_cache();
+        result
     }
 
     /// `backup.publish` resumes the cloud half for an unpublished staged
@@ -4754,6 +4799,15 @@ impl EngramState {
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
         let _guard = RunGuard::acquire(self, RunKind::Publish)?;
+        let result = self.backup_publish_inner(params);
+        self.refresh_health_cache();
+        result
+    }
+
+    fn backup_publish_inner(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
         if self.enrollment().is_none() {
             return Err(("not_enrolled".into(), "run engram.enroll first".into()));
         }
@@ -5402,6 +5456,9 @@ impl EngramState {
                     key_epoch: generation.key_epoch,
                     encoding_id: 1,
                 },
+                progress_path: Some(
+                    staging_dir.join(format!("uploaded-{}-0.hex", hex16(&generation.pub_id))),
+                ),
             },
         );
         let (response, advanced_cursor) = match result {
@@ -6736,7 +6793,9 @@ where
         connection_file_path: config.connection_file_path.clone(),
         run_slot: Default::default(),
         active_run: Default::default(),
+        health_cache: Default::default(),
     });
+    state.refresh_health_cache();
 
     // Boot-time plaintext hygiene sweep (§7): stranded WholeDb
     // snapshots and definite-incomplete staging dirs from a crashed
@@ -6808,6 +6867,43 @@ async fn session_scheduler_loop(state: Arc<EngramState>) {
 /// capture ships — there is no increment-only mechanism yet, so
 /// battery time simply stays idle within the hard bound, which the
 /// bound then overrides at 24h exactly as §14 specifies).
+/// True when the configured JWT file holds an unexpired token. The
+/// scheduler's cloud arms (D pass) skip QUIETLY on a stale token instead of
+/// spamming the worker with doomed 401 requests every tick — the account
+/// JWT is interactive-TTL (15 min) and routinely stale between publishes.
+fn cloud_jwt_is_fresh() -> bool {
+    let Some(path) = config::default_path() else {
+        return false;
+    };
+    let Ok(Some(cfg)) = config::load(&path) else {
+        return false;
+    };
+    let Some(jwt_path) = cfg.jwt_path else {
+        return false;
+    };
+    let Ok(jwt) = config::read_jwt(&jwt_path) else {
+        return false;
+    };
+    jwt_unix_expiry(&jwt).is_some_and(|exp| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(u64::MAX);
+        exp > now + 30
+    })
+}
+
+/// Best-effort exp claim read (no verification — freshness gating only;
+/// the worker verifies for real).
+fn jwt_unix_expiry(jwt: &str) -> Option<u64> {
+    let payload = jwt.split('.').nth(1)?;
+    let bytes = cloud::base64url_decode(payload.trim())?;
+    serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()?
+        .get("exp")?
+        .as_u64()
+}
+
 async fn scheduler_loop(state: Arc<EngramState>) {
     const SAMPLE_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
     loop {
@@ -6858,6 +6954,7 @@ async fn scheduler_loop(state: Arc<EngramState>) {
             engram_core::scheduler::upload_gate(&inputs),
             engram_core::scheduler::UploadGate::Upload
         ) && cloud_target(&json!({"phase":"d"})).is_some()
+            && cloud_jwt_is_fresh()
         {
             let state = Arc::clone(&state);
             let outcome =
@@ -7854,6 +7951,9 @@ mod tests {
                     (metadata.len(), metadata.modified().unwrap()),
                 )
             })
+            // The upload-progress sidecar is publish bookkeeping, not
+            // staged data; its append during publish is expected.
+            .filter(|(name, _)| !name.starts_with("uploaded-"))
             .collect()
     }
 
@@ -8274,6 +8374,7 @@ mod tests {
                 connection_file_path,
                 run_slot: Default::default(),
                 active_run: Default::default(),
+                health_cache: Default::default(),
             },
         )
     }

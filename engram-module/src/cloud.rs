@@ -197,6 +197,62 @@ pub struct PublishArgs {
     pub pins: Vec<[u8; 16]>,
     pub expected_head: Option<WireRefOwned>,
     pub new_head: WireRefOwned,
+    /// Durable upload-progress sidecar (staging dir). Confirmed PUTs are
+    /// appended (fsync'd) so a publish killed mid-upload — supervisor
+    /// teardown, credential expiry, crash — resumes WITHOUT re-transferring
+    /// banked objects' bytes. Server-side write-once makes re-PUT safe but
+    /// not free: each skipped re-PUT saves the full object transfer.
+    pub progress_path: Option<std::path::PathBuf>,
+}
+
+/// Durable set of already-confirmed upload object ids for one publication
+/// attempt. Plain-text hex lines, appended and fsync'd after each confirmed
+/// PUT; unreadable or partial content degrades to an empty set (worst case:
+/// a redundant re-PUT that the server's write-once path absorbs). Keyed by
+/// (pub_id, attempt) in the filename so a fresh attempt never inherits a
+/// stale set.
+struct UploadProgress {
+    file: Option<std::fs::File>,
+    seen: std::collections::HashSet<[u8; 16]>,
+}
+
+impl UploadProgress {
+    fn open(path: Option<&std::path::Path>) -> Self {
+        let Some(path) = path else {
+            return Self {
+                file: None,
+                seen: Default::default(),
+            };
+        };
+        let mut seen = std::collections::HashSet::new();
+        if let Ok(existing) = std::fs::read_to_string(path) {
+            for line in existing.lines() {
+                if let Some(id) = hex_to_array(line.trim()) {
+                    seen.insert(id);
+                }
+            }
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok();
+        Self { file, seen }
+    }
+
+    fn contains(&self, id: &[u8; 16]) -> bool {
+        self.seen.contains(id)
+    }
+
+    fn record(&mut self, id: &[u8; 16]) {
+        use std::io::Write;
+        if let Some(file) = self.file.as_mut() {
+            if writeln!(file, "{}", hex(id)).is_ok() {
+                let _ = file.sync_data();
+            }
+        }
+        self.seen.insert(*id);
+    }
 }
 
 /// Blocking publish entry point for the module's blocking-pool arms.
@@ -1271,7 +1327,7 @@ fn hex_to_32(s: &str) -> Option<[u8; 32]> {
     Some(result)
 }
 
-fn base64url_decode(value: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64url_decode(value: &str) -> Option<Vec<u8>> {
     let mut bits = 0u32;
     let mut available = 0u8;
     let mut output = Vec::new();
@@ -1466,13 +1522,20 @@ impl CloudTarget {
         self.post_op(&p.account_id, body)?;
 
         // 2. Each PUT is claimed and Worker-registered before success.
+        // Confirmed ids land in the progress sidecar (fsync per append) so
+        // a killed publish resumes past them instead of re-transferring.
+        let mut progress = UploadProgress::open(p.progress_path.as_deref());
         for (object_id, wire) in &p.uploads {
+            if progress.contains(object_id) {
+                continue;
+            }
             self.put_object(
                 object_id,
                 wire,
                 Some((p.pub_id, p.attempt)),
                 account_generation,
             )?;
+            progress.record(object_id);
         }
 
         // 3. PUB_INTENT journal record BEFORE the CAS (§12.4:
