@@ -767,6 +767,21 @@ impl EngramStore {
         self.query_generation(seq, true)
     }
 
+    /// How many staged generations still await publication (scheduler
+    /// backpressure input).
+    pub fn unpublished_count(&self) -> Result<u64, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM generations WHERE published = 0",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+            })
+            .map(|n| n as u64)
+            .map_err(Into::into)
+    }
+
     fn query_generation(
         &self,
         seq: Option<u64>,

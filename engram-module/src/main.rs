@@ -3052,11 +3052,7 @@ impl EngramState {
         let Ok(jwt) = config::read_jwt(&jwt_path) else {
             return;
         };
-        let target = cloud::CloudTarget {
-            base_url: worker_url,
-            jwt,
-            attestation: None,
-        };
+        let target = cloud::CloudTarget::new(worker_url, jwt, None);
         let _ = self.attest_reseed_session_index(&target);
         let Some(ks) = self.enrollment() else {
             return;
@@ -4258,11 +4254,11 @@ fn cloud_target_for_publish(
         params["jwtPath"].as_str(),
     ) {
         (Some(base_url), Some(jwt), None) => {
-            return Ok(Some(cloud::CloudTarget {
-                base_url: base_url.trim_end_matches('/').to_string(),
-                jwt: jwt.to_string(),
-                attestation: params["enableAttestation"].as_str().map(str::to_string),
-            }));
+            return Ok(Some(cloud::CloudTarget::new(
+                base_url.trim_end_matches('/').to_string(),
+                jwt.to_string(),
+                params["enableAttestation"].as_str().map(str::to_string),
+            )));
         }
         (Some(base_url), None, Some(jwt_path)) => {
             let jwt = config::read_jwt(std::path::Path::new(jwt_path)).map_err(|error| {
@@ -4271,11 +4267,11 @@ fn cloud_target_for_publish(
                     format!("reading {jwt_path}: {error}"),
                 )
             })?;
-            return Ok(Some(cloud::CloudTarget {
-                base_url: base_url.trim_end_matches('/').to_string(),
+            return Ok(Some(cloud::CloudTarget::new(
+                base_url.trim_end_matches('/').to_string(),
                 jwt,
-                attestation: params["enableAttestation"].as_str().map(str::to_string),
-            }));
+                params["enableAttestation"].as_str().map(str::to_string),
+            )));
         }
         (None, None, None) => {}
         _ => {
@@ -4306,11 +4302,11 @@ fn cloud_target_for_publish(
             format!("reading {}: {error}", jwt_path.display()),
         )
     })?;
-    Ok(Some(cloud::CloudTarget {
-        base_url: base_url.trim_end_matches('/').to_string(),
+    Ok(Some(cloud::CloudTarget::new(
+        base_url.trim_end_matches('/').to_string(),
         jwt,
-        attestation: params["enableAttestation"].as_str().map(str::to_string),
-    }))
+        params["enableAttestation"].as_str().map(str::to_string),
+    )))
 }
 
 fn cloud_configured(params: &serde_json::Value) -> bool {
@@ -6871,6 +6867,24 @@ async fn scheduler_loop(state: Arc<EngramState>) {
                     eprintln!("engram scheduler: D pass failed [{code}]: {message}");
                 }
             }
+        }
+        // Backpressure: a publish outage must not turn the hourly cadence
+        // into an unbounded staging pile (each capture of the MC catalog
+        // stages ~1.1 GB). One staged-unpublished generation is the normal
+        // pipeline state; at 3+ the scheduler captures nothing further and
+        // says so, until publishes drain the backlog (backup.publish) or
+        // the operator sweeps it.
+        let staged_backlog = state
+            .store
+            .as_ref()
+            .and_then(|s| s.unpublished_count().ok())
+            .unwrap_or(0);
+        if staged_backlog >= 3 {
+            eprintln!(
+                "engram scheduler: {staged_backlog} staged generations await publish; \
+                 skipping capture until the backlog drains"
+            );
+            continue;
         }
         match engram_core::scheduler::decide(&inputs) {
             engram_core::scheduler::Decision::RunFull => {

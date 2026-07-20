@@ -23,6 +23,24 @@ pub struct CloudTarget {
     /// bootstrap ops it authorizes (genesis + wrapper PUT). Short-lived
     /// (~5 min TTL), so it is threaded per-run, never persisted.
     pub attestation: Option<String>,
+    /// One connection pool for the whole target. Built lazily so
+    /// constructing a CloudTarget stays infallible; reused across every
+    /// request because a publication makes thousands of calls and a
+    /// per-call Client pays thread + pool + TLS handshake each time
+    /// (the 4 Mbit/s upload ceiling, and the surface where a
+    /// connect-phase hang wedged a publish for 30+ minutes).
+    client: std::sync::Arc<std::sync::OnceLock<reqwest::blocking::Client>>,
+}
+
+impl CloudTarget {
+    pub fn new(base_url: String, jwt: String, attestation: Option<String>) -> Self {
+        Self {
+            base_url,
+            jwt,
+            attestation,
+            client: std::sync::Arc::new(std::sync::OnceLock::new()),
+        }
+    }
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1286,10 +1304,19 @@ fn now_ms() -> u64 {
 
 impl CloudTarget {
     fn client(&self) -> reqwest::blocking::Client {
-        reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(60))
-            .build()
-            .expect("client builds")
+        self.client
+            .get_or_init(|| {
+                reqwest::blocking::Client::builder()
+                    // A connect that never completes is a publish that never
+                    // fails: the total-request timeout does not reliably cover
+                    // the connect/pool-checkout phase, so bound it explicitly.
+                    .connect_timeout(std::time::Duration::from_secs(20))
+                    .timeout(std::time::Duration::from_secs(120))
+                    .pool_max_idle_per_host(4)
+                    .build()
+                    .expect("TLS backend init")
+            })
+            .clone()
     }
 
     fn post_op(
