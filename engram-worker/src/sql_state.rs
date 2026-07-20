@@ -1,13 +1,19 @@
+use crate::metering::{
+    self, MeterDelta, StorageFoldState, UsageFactKind, UsageFactRow,
+    UsageResource,
+};
 use engram_core::cloud::gateway::{
     ActiveGcPlan, AppliedPlan, DeleteQueueEntry, Gateway, GatewayHydration, GatewayState, GcLease,
     ObjectState, ReconstructionCursor, ReservationRow, RestorePinRow, SessionIndexRow,
     SessionTailLedgerRow, SweepState, UploadBinding,
 };
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::collections::BTreeMap;
-use worker::{Error, Result, SqlStorage, SqlStorageValue, State};
+use worker::{console_error, Error, Result, SqlStorage, SqlStorageValue, State};
 
 pub const V3_SCHEMA: i64 = 3;
+pub const V4_SCHEMA: i64 = 4;
 type StoredReservations =
     std::collections::BTreeMap<String, (Vec<u8>, u64, Vec<String>, u8, u64, Vec<String>)>;
 type StoredIntents = std::collections::BTreeMap<String, Vec<(u64, String, u8)>>;
@@ -261,8 +267,29 @@ struct SessionRecoverySqlRow {
     last_settled_token_seq: Vec<u8>,
 }
 
+#[allow(dead_code)]
+#[derive(Deserialize)]
+struct UsageFactSqlRow {
+    fact_id: String,
+    schema_version: String,
+    account_id: String,
+    service: String,
+    resource: String,
+    quantity: String,
+    unit: String,
+    period_start: String,
+    period_end: String,
+    emitted_at: String,
+    meter_version: String,
+    kind: String,
+    supersedes: Option<String>,
+    reason: Option<String>,
+    state: String,
+    created_at: i64,
+}
+
 const SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS schema_marker (version INTEGER PRIMARY KEY CHECK (version = 3));
+CREATE TABLE IF NOT EXISTS schema_marker (version INTEGER PRIMARY KEY CHECK (version = 4));
 CREATE TABLE IF NOT EXISTS registers (id INTEGER PRIMARY KEY CHECK (id = 1), payload BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS objects (object_id BLOB PRIMARY KEY, object_type INTEGER NOT NULL, state INTEGER NOT NULL CHECK (state IN (0,1,2,3)), wire_bytes BLOB NOT NULL, wire_b3 BLOB NOT NULL, upload_seq BLOB NOT NULL, pin_count INTEGER NOT NULL DEFAULT 0, quarantined_at_ms BLOB, q_plan_digest BLOB, binding BLOB);
 CREATE INDEX IF NOT EXISTS objects_by_state ON objects(state);
@@ -288,6 +315,25 @@ CREATE TABLE IF NOT EXISTS session_index (session_ref BLOB PRIMARY KEY, register
 CREATE TABLE IF NOT EXISTS session_tail_ledger (object_id BLOB PRIMARY KEY, session_ref BLOB NOT NULL, claim_seq BLOB NOT NULL, upload INTEGER NOT NULL, protection INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS session_reseed_unacked (session_ref BLOB PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS session_recovery_records (ordinal INTEGER PRIMARY KEY, session_ref BLOB NOT NULL, registered_at_generation INTEGER NOT NULL, state INTEGER NOT NULL, terminal_root BLOB, last_settled_token_seq BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS usage_facts (
+    fact_id TEXT PRIMARY KEY,
+    schema_version TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    service TEXT NOT NULL CHECK (service = 'engram'),
+    resource TEXT NOT NULL,
+    quantity TEXT NOT NULL,
+    unit TEXT NOT NULL,
+    period_start TEXT NOT NULL,
+    period_end TEXT NOT NULL,
+    emitted_at TEXT NOT NULL,
+    meter_version TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('emission','correction')),
+    supersedes TEXT,
+    reason TEXT,
+    state TEXT NOT NULL CHECK (state IN ('pending','flagged')),
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS usage_facts_by_state ON usage_facts(state, created_at);
 "#;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -322,6 +368,10 @@ struct RegisterState {
         Vec<(Vec<u8>, engram_core::cloud::gateway::SessionRootsAttestInfo)>,
     #[serde(default)]
     unresolved_authorizations: StoredUnresolvedAuthorizations,
+    #[serde(default)]
+    usage_emitted_watermark: u64,
+    #[serde(default)]
+    usage_fold: StorageFoldState,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -329,6 +379,16 @@ enum MigrationDecision {
     Fresh,
     V2,
     Unknown,
+}
+
+fn migrate_v3_schema(sql: &SqlStorage) -> Result<()> {
+    exec(sql, "DROP TABLE schema_marker", vec![])?;
+    exec(
+        sql,
+        "CREATE TABLE schema_marker (version INTEGER PRIMARY KEY CHECK (version = 4))",
+        vec![],
+    )?;
+    exec(sql, "INSERT INTO schema_marker(version) VALUES(4)", vec![])
 }
 
 fn migration_decision(version: Option<u64>, has_gc_state: bool) -> MigrationDecision {
@@ -363,6 +423,22 @@ fn exec(sql: &SqlStorage, query: &str, args: Vec<SqlStorageValue>) -> Result<()>
     let _: Vec<serde_json::Value> = cursor.to_array()?;
     Ok(())
 }
+thread_local! {
+    static LAST_LOAD_ROWS: Cell<u64> = const { Cell::new(0) };
+}
+
+fn reset_load_rows() {
+    LAST_LOAD_ROWS.with(|rows| rows.set(0));
+}
+
+fn add_load_rows(count: usize) {
+    LAST_LOAD_ROWS.with(|rows| rows.set(rows.get().saturating_add(count as u64)));
+}
+
+pub fn take_last_load_rows() -> u64 {
+    LAST_LOAD_ROWS.with(|rows| rows.replace(0))
+}
+
 fn ensure_schema(sql: &SqlStorage) -> Result<()> {
     for statement in SCHEMA.split(';').map(str::trim).filter(|s| !s.is_empty()) {
         exec(sql, statement, vec![])?;
@@ -400,6 +476,7 @@ fn u32_sql(value: i64, label: &str) -> Result<u32> {
 }
 
 pub async fn load(state: &State) -> Result<GatewayState> {
+    reset_load_rows();
     let storage = state.storage();
     let sql = storage.sql();
     ensure_schema(&sql)?;
@@ -423,7 +500,9 @@ pub async fn load(state: &State) -> Result<GatewayState> {
             }
         }
     }
-    if marker[0].version != V3_SCHEMA {
+    if marker[0].version == V3_SCHEMA {
+        migrate_v3_schema(&sql)?;
+    } else if marker[0].version != V4_SCHEMA {
         return Err(err("account DO schema version mismatch"));
     }
     let rows: Vec<RegisterSqlRow> = sql
@@ -431,7 +510,7 @@ pub async fn load(state: &State) -> Result<GatewayState> {
         .to_array()?;
     let register: RegisterState = decode(
         rows.first()
-            .ok_or_else(|| err("v3 registers row is missing"))?
+            .ok_or_else(|| err("v4 registers row is missing"))?
             .payload
             .as_slice(),
     )?;
@@ -762,6 +841,23 @@ pub async fn load(state: &State) -> Result<GatewayState> {
             last_settled_token_seq: u64be(&row.last_settled_token_seq)?,
         });
     }
+    add_load_rows(
+        view.objects.len()
+            + view.retired_ids.len()
+            + view.chain.len()
+            + view.nonces.len()
+            + view.heads.len()
+            + view.head_closures.values().map(|rows| rows.len()).sum::<usize>()
+            + view.reservations.len()
+            + view.pending_r2_delete.len()
+            + view.restore_pins.len()
+            + view.journal_intents.values().map(Vec::len).sum::<usize>()
+            + view.applied_plans.len()
+            + view.session_index.len()
+            + view.session_tail_ledger.len()
+            + view.session_reseed_unacked.len()
+            + view.session_recovery_records.len(),
+    );
     let state = GatewayState::from_hydration(view);
     Gateway::load(state.clone()).map_err(|e| err(format!("gateway hydrate failed: {e:?}")))?;
     Ok(state)
@@ -1004,21 +1100,82 @@ async fn migrate_v2(state: &State) -> Result<GatewayState> {
 }
 
 pub async fn persist(state: &State, gateway: &mut Gateway) -> Result<()> {
+    persist_with_meter(state, gateway, MeterDelta::default(), None).await
+}
+
+/// Persist a gateway drain and its measurement in one DO storage transaction.
+/// `account_id` is optional because a fresh account has no genesis record yet.
+pub async fn persist_with_meter(
+    state: &State,
+    gateway: &mut Gateway,
+    mut meter: MeterDelta,
+    now_ms: Option<i64>,
+) -> Result<()> {
     let prepared = gateway.prepared_drain();
     if !prepared.audit_ran {
         return Err(err("gateway drain audit did not run"));
     }
     let view = prepared.snapshot;
     let mut dirty = prepared.dirty;
-    let marker: Vec<MarkerSqlRow> = state
-        .storage()
-        .sql()
+    let sql = state.storage().sql();
+    let marker: Vec<MarkerSqlRow> = sql
         .exec("SELECT version FROM schema_marker LIMIT 1", None)?
         .to_array()?;
     if marker.is_empty() {
         dirty.bulk_reset = true;
     }
-    let register = RegisterState {
+    let plan_len = generate_delta_plan(&view, &dirty).len() as u64;
+    meter.do_sql_rows_written = meter.do_sql_rows_written.saturating_add(plan_len);
+    meter.add_gateway(dirty.usage);
+    let now_ms = now_ms.unwrap_or(view.last_do_ms as i64);
+    let prior = match load_meter_register(&sql) {
+        Ok(prior) => prior,
+        Err(error) => {
+            console_error!("usage register load skipped: {error}");
+            (StorageFoldState::default(), 0)
+        }
+    };
+    let mut fold = prior.0;
+    let account_id = genesis_account_id(&view);
+    let mut facts = Vec::new();
+    if let Some(account_id) = account_id {
+        for folded in metering::fold_storage(&mut fold, view.used_bytes, now_ms) {
+            facts.push(metering::fact_for(
+                account_id,
+                UsageResource::R2StorageByteHours,
+                folded.quantity,
+                folded.period_start_ms,
+                now_ms,
+                UsageFactKind::Emission,
+                None,
+                folded.reason,
+            ));
+        }
+        facts.extend(counted_facts(account_id, meter, now_ms));
+    }
+    let register = register_state(&view, fold, prior.1);
+    let register_payload = encode(&register)?;
+    let result = state
+        .storage()
+        .transaction(move |_txn| async move {
+            persist_rows(&sql, &view, &dirty, &register_payload, &facts)
+        })
+        .await;
+    match result {
+        Ok(()) => {
+            gateway.drain_committed();
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn register_state(
+    view: &GatewayHydration,
+    usage_fold: StorageFoldState,
+    usage_emitted_watermark: u64,
+) -> RegisterState {
+    RegisterState {
         account_generation: view.account_generation,
         quota_bytes: view.quota_bytes,
         used_bytes: view.used_bytes,
@@ -1060,28 +1217,129 @@ pub async fn persist(state: &State, gateway: &mut Gateway) -> Result<()> {
             .iter()
             .map(|((signer, op_class), seq)| (signer.to_vec(), *op_class, *seq))
             .collect(),
+        usage_emitted_watermark,
+        usage_fold,
+    }
+}
+
+fn genesis_account_id(view: &GatewayHydration) -> Option<[u8; 16]> {
+    view.chain.first().and_then(|wire| {
+        engram_core::control::record_from_bytes(wire).and_then(|record| match record.body {
+            engram_core::control::RecordBody::Genesis { account_id, .. } => Some(account_id),
+            _ => None,
+        })
+    })
+}
+
+fn load_meter_register(sql: &SqlStorage) -> Result<(StorageFoldState, u64)> {
+    let rows: Vec<RegisterSqlRow> = sql
+        .exec("SELECT payload FROM registers WHERE id=1", None)?
+        .to_array()?;
+    let Some(row) = rows.first() else {
+        return Ok((StorageFoldState::default(), 0));
     };
-    let register_payload = encode(&register)?;
-    // Raw SQL BEGIN/COMMIT is rejected by the DO runtime; the blessed
-    // bracket is storage.transaction(), which rolls back everything the
-    // callback wrote (SQL shares the DO's SQLite backing) when it
-    // returns an error. It is a STORAGE await, so the input gate stays
-    // closed across it. All row data is pre-serialized before entering;
-    // the callback performs no fallible encoding.
+    let register: RegisterState = decode(&row.payload)?;
+    Ok((register.usage_fold, register.usage_emitted_watermark))
+}
+
+fn counted_facts(account_id: [u8; 16], meter: MeterDelta, now_ms: i64) -> Vec<UsageFactRow> {
+    meter
+        .values()
+        .into_iter()
+        .filter(|(_, quantity)| *quantity != 0)
+        .map(|(resource, quantity)| {
+            metering::fact_for(
+                account_id,
+                resource,
+                quantity.to_string(),
+                now_ms.div_euclid(metering::HOUR_MS) * metering::HOUR_MS,
+                now_ms,
+                UsageFactKind::Emission,
+                None,
+                None,
+            )
+        })
+        .collect()
+}
+
+/// Record metering for a read-only request without changing gateway state.
+/// Read-only routes use this to persist counters and apply deferred storage
+/// updates without creating a separate in-memory gateway state.
+pub async fn record_metering(
+    state: &State,
+    account_id: [u8; 16],
+    meter: MeterDelta,
+    now_ms: i64,
+) -> Result<()> {
     let sql = state.storage().sql();
+    if let Err(error) = ensure_schema(&sql) {
+        console_error!("usage schema unavailable: {error}");
+        return Ok(());
+    }
+    let marker: Vec<MarkerSqlRow> = sql
+        .exec("SELECT version FROM schema_marker LIMIT 1", None)?
+        .to_array()?;
+    if marker
+        .first()
+        .is_some_and(|marker| marker.version == V3_SCHEMA)
+    {
+        if let Err(error) = migrate_v3_schema(&sql) {
+            console_error!("usage schema migration skipped: {error}");
+            return Ok(());
+        }
+    }
+    let rows: Vec<RegisterSqlRow> = sql
+        .exec("SELECT payload FROM registers WHERE id=1", None)?
+        .to_array()?;
+    let Some(row) = rows.first() else {
+        return Ok(());
+    };
+    let mut register: RegisterState = match decode(&row.payload) {
+        Ok(register) => register,
+        Err(error) => {
+            console_error!("usage register decode skipped: {error}");
+            return Ok(());
+        }
+    };
+    let mut fold = register.usage_fold.clone();
+    let mut facts = Vec::new();
+    for folded in metering::fold_storage(&mut fold, register.used_bytes, now_ms) {
+        facts.push(metering::fact_for(
+            account_id,
+            UsageResource::R2StorageByteHours,
+            folded.quantity,
+            folded.period_start_ms,
+            now_ms,
+            UsageFactKind::Emission,
+            None,
+            folded.reason,
+        ));
+    }
+    facts.extend(counted_facts(account_id, meter, now_ms));
+    register.usage_fold = fold;
+    let register_payload = match encode(&register) {
+        Ok(payload) => payload,
+        Err(error) => {
+            console_error!("usage register encoding skipped: {error}");
+            return Ok(());
+        }
+    };
     let result = state
         .storage()
         .transaction(move |_txn| async move {
-            persist_rows(&sql, &view, &dirty, &register_payload)
+            exec(
+                &sql,
+                "INSERT OR REPLACE INTO registers(id,payload) VALUES(1,?)",
+                vec![register_payload.into()],
+            )?;
+            write_usage_facts_fail_open(&sql, &facts);
+            Ok(())
         })
         .await;
-    match result {
-        Ok(()) => {
-            gateway.drain_committed();
-            Ok(())
-        }
-        Err(e) => Err(e),
+    if let Err(error) = result {
+        console_error!("usage-only transaction skipped: {error}");
     }
+    Ok(())
 }
 
 fn persist_rows(
@@ -1089,12 +1347,16 @@ fn persist_rows(
     view: &GatewayHydration,
     dirty: &engram_core::cloud::gateway::DirtySet,
     register_payload: &[u8],
+    facts: &[UsageFactRow],
 ) -> Result<()> {
     ensure_schema(sql)?;
     if dirty.bulk_reset {
-        return persist_full_rows(sql, view, register_payload);
+        persist_full_rows(sql, view, register_payload)?;
+    } else {
+        persist_delta_rows(sql, view, dirty, register_payload)?;
     }
-    persist_delta_rows(sql, view, dirty, register_payload)
+    write_usage_facts_fail_open(sql, facts);
+    Ok(())
 }
 
 fn persist_full_rows(
@@ -1267,7 +1529,7 @@ fn persist_full_rows(
     }
     exec(
         sql,
-        "INSERT OR REPLACE INTO schema_marker(version) VALUES(3)",
+        "INSERT OR REPLACE INTO schema_marker(version) VALUES(4)",
         vec![],
     )
 }
@@ -1624,8 +1886,97 @@ fn persist_delta_rows(
     }
     exec(
         sql,
-        "INSERT OR REPLACE INTO schema_marker(version) VALUES(3)",
+        "INSERT OR REPLACE INTO schema_marker(version) VALUES(4)",
         vec![],
+    )
+}
+
+fn decimal_add(left: &str, right: &str) -> Result<String> {
+    fn split(value: &str) -> Result<(u128, usize)> {
+        let mut parts = value.split('.');
+        let whole = parts.next().ok_or_else(|| err("empty decimal"))?;
+        let fraction = parts.next().unwrap_or_default();
+        if parts.next().is_some()
+            || whole.is_empty()
+            || !whole.bytes().all(|byte| byte.is_ascii_digit())
+            || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Err(err("invalid decimal quantity"));
+        }
+        let scale = fraction.len();
+        let digits = format!("{whole}{fraction}");
+        let value = digits.parse::<u128>().map_err(|_| err("decimal overflow"))?;
+        Ok((value, scale))
+    }
+    let (left, left_scale) = split(left)?;
+    let (right, right_scale) = split(right)?;
+    let scale = left_scale.max(right_scale);
+    let left = left
+        .checked_mul(10u128.pow((scale - left_scale) as u32))
+        .ok_or_else(|| err("decimal overflow"))?;
+    let right = right
+        .checked_mul(10u128.pow((scale - right_scale) as u32))
+        .ok_or_else(|| err("decimal overflow"))?;
+    let total = left.checked_add(right).ok_or_else(|| err("decimal overflow"))?;
+    if scale == 0 {
+        return Ok(total.to_string());
+    }
+    let divisor = 10u128.pow(scale as u32);
+    let whole = total / divisor;
+    let mut fraction = format!("{:0width$}", total % divisor, width = scale);
+    while fraction.ends_with('0') {
+        fraction.pop();
+    }
+    if fraction.is_empty() {
+        Ok(whole.to_string())
+    } else {
+        Ok(format!("{whole}.{fraction}"))
+    }
+}
+
+fn write_usage_facts_fail_open(sql: &SqlStorage, facts: &[UsageFactRow]) {
+    for row in facts {
+        if let Err(error) = write_usage_fact(sql, row) {
+            console_error!("usage fact skipped: {error}");
+        }
+    }
+}
+
+fn write_usage_fact(sql: &SqlStorage, row: &UsageFactRow) -> Result<()> {
+    let existing: Vec<UsageFactSqlRow> = sql
+        .exec(
+            "SELECT fact_id,schema_version,account_id,service,resource,quantity,unit,period_start,period_end,emitted_at,meter_version,kind,supersedes,reason,state,created_at FROM usage_facts WHERE fact_id=?",
+            vec![row.fact.fact_id.clone().into()],
+        )?
+        .to_array()?;
+    let quantity = match existing.first() {
+        Some(existing) if existing.state == "pending" && existing.kind == "emission" => {
+            decimal_add(&existing.quantity, &row.fact.quantity)?
+        }
+        Some(_) => return Ok(()),
+        None => row.fact.quantity.clone(),
+    };
+    exec(
+        sql,
+        "INSERT OR REPLACE INTO usage_facts(fact_id,schema_version,account_id,service,resource,quantity,unit,period_start,period_end,emitted_at,meter_version,kind,supersedes,reason,state,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        vec![
+            row.fact.fact_id.clone().into(),
+            row.fact.schema_version.clone().into(),
+            row.fact.account_id.clone().into(),
+            row.fact.service.clone().into(),
+            row.fact.resource.clone().into(),
+            quantity.into(),
+            row.fact.unit.clone().into(),
+            row.fact.period_start.clone().into(),
+            row.fact.period_end.clone().into(),
+            row.fact.emitted_at.clone().into(),
+            row.fact.meter_version.clone().into(),
+            row.kind.as_str().into(),
+            row.supersedes.clone().into(),
+            row.reason.clone().into(),
+            row.state.clone().into(),
+            row.created_at.into(),
+        ],
     )
 }
 
@@ -1641,11 +1992,30 @@ mod tests {
     #[derive(Clone)]
     struct SqlSim {
         view: GatewayHydration,
+        usage_facts: BTreeMap<String, UsageFactRow>,
     }
 
     impl SqlSim {
         fn new(view: GatewayHydration) -> Self {
-            Self { view }
+            Self {
+                view,
+                usage_facts: BTreeMap::new(),
+            }
+        }
+
+        fn apply_usage_facts(&mut self, facts: &[UsageFactRow]) {
+            for fact in facts {
+                let key = fact.fact.fact_id.clone();
+                if let Some(existing) = self.usage_facts.get_mut(&key) {
+                    existing.fact.quantity = decimal_add(
+                        &existing.fact.quantity,
+                        &fact.fact.quantity,
+                    )
+                    .expect("SqlSim quantity is canonical");
+                } else {
+                    self.usage_facts.insert(key, fact.clone());
+                }
+            }
         }
 
         fn apply(&mut self, plan: &[DeltaOp], source: &GatewayHydration) {
@@ -1849,6 +2219,34 @@ mod tests {
     }
 
     #[test]
+    fn sqlsim_tracks_usage_fact_upserts_by_fact_id() {
+        let mut sim = SqlSim::new(GatewayHydration::default());
+        let first = metering::fact_for(
+            [1; 16],
+            UsageResource::R2ClassAOps,
+            "2".into(),
+            10 * metering::HOUR_MS,
+            10 * metering::HOUR_MS,
+            UsageFactKind::Emission,
+            None,
+            None,
+        );
+        let second = metering::fact_for(
+            [1; 16],
+            UsageResource::R2ClassAOps,
+            "3".into(),
+            10 * metering::HOUR_MS,
+            10 * metering::HOUR_MS,
+            UsageFactKind::Emission,
+            None,
+            None,
+        );
+        sim.apply_usage_facts(&[first, second]);
+        assert_eq!(sim.usage_facts.len(), 1);
+        assert_eq!(sim.usage_facts.values().next().unwrap().fact.quantity, "5");
+    }
+
+    #[test]
     fn command_prefix_roundtrip_and_rejected_drop() {
         let mut gateway = Gateway::load(GatewayState::from_hydration(GatewayHydration {
             account_generation: 7,
@@ -2010,6 +2408,7 @@ mod tests {
         );
         roundtrip(&mut gateway, &mut sim);
         gateway.put_finalize(0, [0x20; 16], &binding).unwrap();
+        assert_eq!(gateway.prepared_drain().dirty.usage.r2_class_a_ops, 1);
         roundtrip(&mut gateway, &mut sim);
 
         let body = manifest_head_cas(
@@ -2387,6 +2786,21 @@ mod tests {
                 "journal omission {case} was not detected"
             );
         }
+    }
+
+    #[test]
+    fn migrated_register_json_defaults_new_usage_state() {
+        let mut old = serde_json::to_value(register_state(
+            &GatewayHydration::default(),
+            StorageFoldState::default(),
+            0,
+        ))
+        .unwrap();
+        old.as_object_mut().unwrap().remove("usage_emitted_watermark");
+        old.as_object_mut().unwrap().remove("usage_fold");
+        let register: RegisterState = decode(&serde_json::to_vec(&old).unwrap()).unwrap();
+        assert_eq!(register.usage_emitted_watermark, 0);
+        assert_eq!(register.usage_fold, StorageFoldState::default());
     }
 
     #[test]

@@ -32,8 +32,11 @@
 
 use worker::*;
 
+use crate::metering::MeterDelta;
+
 mod account_do;
 mod auth;
+mod metering;
 mod objects;
 mod session_do;
 mod session_sql_state;
@@ -227,8 +230,32 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
 /// the DO then runs the §2A signed-request verification that actually
 /// authorizes mutations (the JWT is transport-level identity, never
 /// mutation authority).
+pub(crate) async fn record_edge_meter(
+    env: &Env,
+    account_id: &str,
+    meter: MeterDelta,
+) -> Result<()> {
+    let ns = env.durable_object("ENGRAM_ACCOUNT")?;
+    let stub = ns.id_from_name(account_id)?.get_stub()?;
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post);
+    init.with_body(Some(serde_json::to_string(&meter)?.into()));
+    let request = Request::new_with_init(
+        &format!("https://do/account/{account_id}/meter"),
+        &init,
+    )?;
+    let response = stub.fetch_with_request(request).await?;
+    if response.status_code() != 200 {
+        return Err(Error::RustError(format!(
+            "edge meter request returned {}",
+            response.status_code()
+        )));
+    }
+    Ok(())
+}
+
 async fn forward_to_account_do(
-    req: Request,
+    mut req: Request,
     env: &Env,
     account_id: &str,
     _route: &str,
@@ -246,6 +273,7 @@ async fn forward_to_account_do(
     if account_hex != account_id {
         return Response::error("account mismatch", 403);
     }
+    req.headers_mut()?.set("x-engram-edge-request", "1")?;
 
     let ns = env.durable_object("ENGRAM_ACCOUNT")?;
     let stub = ns.id_from_name(account_id)?.get_stub()?;
@@ -276,5 +304,18 @@ async fn forward_to_session_do(
     let ns = env.durable_object("ENGRAM_SESSION")?;
     let name = format!("{account_id}:{session_ref}");
     let stub = ns.id_from_name(&name)?.get_stub()?;
-    stub.fetch_with_request(req).await
+    let response = stub.fetch_with_request(req).await?;
+    if let Err(error) = record_edge_meter(
+        env,
+        account_id,
+        MeterDelta {
+            worker_requests: 1,
+            ..Default::default()
+        },
+    )
+    .await
+    {
+        console_error!("session edge measurement skipped: {error}");
+    }
+    Ok(response)
 }

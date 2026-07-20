@@ -90,17 +90,42 @@ pub async fn put_wrapper(mut req: Request, env: &Env, locator: &str) -> Result<R
             .get("ct_b3")
             .cloned()
             .unwrap_or_default();
-        return if existing_digest == digest.to_hex().as_str() {
-            Response::ok("exists")
-        } else {
-            Response::error("locator already bound to different bytes", 409)
-        };
+        if existing_digest == digest.to_hex().as_str() {
+            if let Err(error) = crate::record_edge_meter(
+                env,
+                &account_hex,
+                crate::metering::MeterDelta {
+                    r2_class_b_ops: 1,
+                    worker_requests: 1,
+                    ..Default::default()
+                },
+            )
+            .await
+            {
+                console_error!("wrapper PUT measurement skipped: {error}");
+            }
+            return Response::ok("exists");
+        }
+        return Response::error("locator already bound to different bytes", 409);
     }
     bucket
         .put(&k, body)
         .custom_metadata([("ct_b3".to_string(), digest.to_hex().to_string())])
         .execute()
         .await?;
+    if let Err(error) = crate::record_edge_meter(
+        env,
+        &account_hex,
+        crate::metering::MeterDelta {
+            r2_class_a_ops: 1,
+            worker_requests: 1,
+            ..Default::default()
+        },
+    )
+    .await
+    {
+        console_error!("wrapper PUT measurement skipped: {error}");
+    }
     Response::ok("stored")
 }
 
@@ -123,8 +148,26 @@ pub async fn get_wrapper(req: Request, env: &Env, locator: &str) -> Result<Respo
         .await?
     {
         Some(obj) => {
-            let body = obj.body().expect("get with body");
-            Response::from_stream(body.stream()?)
+            let body = obj
+                .body()
+                .ok_or_else(|| Error::RustError("wrapper R2 object has no body".into()))?
+                .bytes()
+                .await?;
+            if let Err(error) = crate::record_edge_meter(
+                env,
+                &account_hex,
+                crate::metering::MeterDelta {
+                    r2_class_b_ops: 1,
+                    worker_requests: 1,
+                    egress_bytes: body.len() as u64,
+                    ..Default::default()
+                },
+            )
+            .await
+            {
+                console_error!("wrapper GET measurement skipped: {error}");
+            }
+            Response::from_bytes(body)
         }
         None => Response::error("not found", 404),
     }

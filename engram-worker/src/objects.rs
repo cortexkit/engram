@@ -149,7 +149,9 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
     };
     let claim_state = claim["ok"].as_str().unwrap_or_default();
     let key = object_key(&account_hex, object_id);
+    let mut r2_class_b_ops: u64 = 0;
     if claim_state == "already_live" {
+        r2_class_b_ops = 1;
         if !exact_r2_binding(&bucket(env)?, &key, object_type, body.len() as u64, &digest).await? {
             return Response::error("registered object does not match R2 bytes", 409);
         }
@@ -176,17 +178,36 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
             .custom_metadata(metadata)
             .execute()
             .await?;
-        if written.is_none()
-            && !exact_r2_binding(&bucket(env)?, &key, object_type, body.len() as u64, &digest)
-                .await?
-        {
-            return Response::error("object id already bound to different bytes", 409);
+        if written.is_none() {
+            r2_class_b_ops = r2_class_b_ops.saturating_add(1);
+            if !exact_r2_binding(
+                &bucket(env)?,
+                &key,
+                object_type,
+                body.len() as u64,
+                &digest,
+            )
+            .await?
+            {
+                return Response::error("object id already bound to different bytes", 409);
+            }
         }
     } else {
         return Response::error("malformed claim response", 502);
     }
 
-    match do_mutation(env, &account_hex, "put-finalize", &binding).await? {
+    let mut finalize_binding = binding.clone();
+    if let serde_json::Value::Object(fields) = &mut finalize_binding {
+        fields.insert(
+            "workerRequests".to_string(),
+            serde_json::Value::from(1u64),
+        );
+        fields.insert(
+            "r2ClassBOps".to_string(),
+            serde_json::Value::from(r2_class_b_ops),
+        );
+    }
+    match do_mutation(env, &account_hex, "put-finalize", &finalize_binding).await? {
         Ok(_) => Response::ok("stored"),
         Err((status, message)) => Response::error(message, status),
     }
@@ -217,8 +238,24 @@ pub async fn get_gc_plan(
         Some(object) => {
             let body = object
                 .body()
-                .ok_or_else(|| Error::RustError("GC plan object has no body".into()))?;
-            Response::from_stream(body.stream()?)
+                .ok_or_else(|| Error::RustError("GC plan object has no body".into()))?
+                .bytes()
+                .await?;
+            if let Err(error) = crate::record_edge_meter(
+                env,
+                &account_hex,
+                crate::metering::MeterDelta {
+                    r2_class_b_ops: 1,
+                    worker_requests: 1,
+                    egress_bytes: body.len() as u64,
+                    ..Default::default()
+                },
+            )
+            .await
+            {
+                console_error!("GC plan GET measurement skipped: {error}");
+            }
+            Response::from_bytes(body)
         }
         None => Response::error("not found", 404),
     }
@@ -236,8 +273,26 @@ pub async fn get_object(req: Request, env: &Env, object_id: &str) -> Result<Resp
     let key = object_key(&account_hex, object_id);
     match bucket(env)?.get(&key).execute().await? {
         Some(object) => {
-            let body = object.body().expect("get with body");
-            Response::from_stream(body.stream()?)
+            let body = object
+                .body()
+                .ok_or_else(|| Error::RustError("R2 object has no body".into()))?
+                .bytes()
+                .await?;
+            if let Err(error) = crate::record_edge_meter(
+                env,
+                &account_hex,
+                crate::metering::MeterDelta {
+                    r2_class_b_ops: 1,
+                    worker_requests: 1,
+                    egress_bytes: body.len() as u64,
+                    ..Default::default()
+                },
+            )
+            .await
+            {
+                console_error!("object GET measurement skipped: {error}");
+            }
+            Response::from_bytes(body)
         }
         None => Response::error("not found", 404),
     }

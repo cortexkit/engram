@@ -45,6 +45,35 @@ pub mod state {
     use serde::{Deserialize, Serialize};
     use std::collections::{BTreeMap, BTreeSet};
 
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct UsageDelta {
+        pub r2_class_a_ops: u64,
+        pub r2_class_b_ops: u64,
+        pub do_sql_rows_written: u64,
+        pub do_sql_rows_read: u64,
+        pub do_requests: u64,
+        pub worker_requests: u64,
+        pub egress_bytes: u64,
+    }
+
+    impl UsageDelta {
+        pub fn is_zero(self) -> bool {
+            self == Self::default()
+        }
+
+        pub fn add_assign(&mut self, other: Self) {
+            self.r2_class_a_ops = self.r2_class_a_ops.saturating_add(other.r2_class_a_ops);
+            self.r2_class_b_ops = self.r2_class_b_ops.saturating_add(other.r2_class_b_ops);
+            self.do_sql_rows_written = self
+                .do_sql_rows_written
+                .saturating_add(other.do_sql_rows_written);
+            self.do_sql_rows_read = self.do_sql_rows_read.saturating_add(other.do_sql_rows_read);
+            self.do_requests = self.do_requests.saturating_add(other.do_requests);
+            self.worker_requests = self.worker_requests.saturating_add(other.worker_requests);
+            self.egress_bytes = self.egress_bytes.saturating_add(other.egress_bytes);
+        }
+    }
+
     #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
     pub struct DirtySet {
         pub objects: BTreeSet<[u8; 16]>,
@@ -65,6 +94,10 @@ pub mod state {
         pub session_tail_ledger: BTreeSet<[u8; 16]>,
         pub session_reseed_touched: bool,
         pub session_recovery_touched: bool,
+        /// Usage events generated while serving requests or applying gateway
+        /// state transitions. They are included in the same finalized snapshot
+        /// as data-row changes so both are drained together.
+        pub usage: UsageDelta,
     }
 
     impl DirtySet {
@@ -87,6 +120,7 @@ pub mod state {
                 && self.session_tail_ledger.is_empty()
                 && !self.session_reseed_touched
                 && !self.session_recovery_touched
+                && self.usage.is_zero()
         }
 
         pub fn mark_chain(&mut self, seq: u64) {
@@ -280,7 +314,7 @@ pub mod state {
 
 pub use state::{
     AppliedPlan, DirtySet, GatewayState, Hydration as GatewayHydration, PreparedDrain,
-    ReconstructionCursor,
+    ReconstructionCursor, UsageDelta,
 };
 
 /// The account's durable view of a session identity.  Retired rows remain
@@ -939,6 +973,15 @@ pub struct Gateway {
 impl Gateway {
     fn mark_registers(&mut self) {
         self.state.mark_registers();
+    }
+
+    fn mark_r2_class_a(&mut self) {
+        self.state.dirty.usage.r2_class_a_ops = self
+            .state
+            .dirty
+            .usage
+            .r2_class_a_ops
+            .saturating_add(1);
     }
 
     fn mark_object(&mut self, id: [u8; 16]) {
@@ -2500,6 +2543,7 @@ impl Gateway {
             )
         };
         if was_pending {
+            self.mark_r2_class_a();
             self.state.upload_seq_hi = upload_seq;
             let row = self.state.objects.get_mut(&object_id).unwrap();
             row.upload_seq = upload_seq;

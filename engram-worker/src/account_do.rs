@@ -11,6 +11,7 @@
 //! the schema marker together; rejected requests drop the checked-out model
 //! instead of trying to infer validity from an empty journal.
 
+use crate::metering::MeterDelta;
 use crate::sql_state;
 use engram_core::cloud::gateway::{
     BootstrapAuthz, DeleteConfirmOk, DeleteQueueEntry, Gateway, GatewayError, GatewayOk,
@@ -60,6 +61,7 @@ pub struct EngramAccountDo {
     env: Env,
     cache: RefCell<CacheState>,
     reconstruction_account: RefCell<Option<String>>,
+    request_meter: RefCell<MeterDelta>,
 }
 
 impl DurableObject for EngramAccountDo {
@@ -69,11 +71,22 @@ impl DurableObject for EngramAccountDo {
             env,
             cache: RefCell::new(CacheState::Cold),
             reconstruction_account: RefCell::new(None),
+            request_meter: RefCell::new(MeterDelta::default()),
         }
     }
 
     async fn fetch(&self, mut req: Request) -> Result<Response> {
         let path = req.path();
+        if req
+            .headers()
+            .get("x-engram-edge-request")
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            let mut meter = self.request_meter.borrow_mut();
+            meter.worker_requests = meter.worker_requests.saturating_add(1);
+        }
         match (req.method(), path.as_str()) {
             (Method::Post, p) if p.ends_with("/put-claim") => {
                 self.handle_put_mutation(&mut req, false).await
@@ -93,6 +106,9 @@ impl DurableObject for EngramAccountDo {
             (Method::Post, p) if p.ends_with("/gc-delete") => {
                 let account = p.trim_matches('/').split('/').nth(1).unwrap_or_default();
                 self.execute_pending_deletes(account).await
+            }
+            (Method::Post, p) if p.ends_with("/meter") => {
+                self.handle_meter(&mut req).await
             }
             (Method::Post, p) if p.ends_with("/op") => {
                 // §2A.5a: verify any engram-enable attestation at the
@@ -191,8 +207,30 @@ impl DurableObject for EngramAccountDo {
 
     async fn alarm(&self) -> Result<Response> {
         if !self.rebuilding() {
-            let pending = self.load_state().await?.snapshot().reseed_inventory_pending;
-            if !pending {
+            let view = self.load_state().await?.snapshot();
+            if !view.reseed_inventory_pending {
+                if let Some(account_id) = view
+                    .chain
+                    .first()
+                    .and_then(|wire| engram_core::control::record_from_bytes(wire))
+                    .and_then(|record| match record.body {
+                        engram_core::control::RecordBody::Genesis { account_id, .. } => {
+                            Some(account_id)
+                        }
+                        _ => None,
+                    })
+                {
+                    if let Err(error) = sql_state::record_metering(
+                        &self.state,
+                        account_id,
+                        MeterDelta::default(),
+                        Date::now().as_millis() as i64,
+                    )
+                    .await
+                    {
+                        console_error!("usage wake fold skipped: {error}");
+                    }
+                }
                 return Response::ok("no reconstruction pending");
             }
             *self.cache.borrow_mut() = CacheState::Reconstructing;
@@ -235,12 +273,18 @@ impl DurableObject for EngramAccountDo {
             self.ready_gateway(gateway);
             return Response::ok("reconstruction complete");
         }
-        if let Err(error) = self.reconstruct_r2_inventory(&account, &mut gateway).await {
-            self.drop_cache();
-            self.state.storage().set_alarm(1000i64).await?;
-            return Err(error);
-        }
-        if let Err(error) = self.persist_state(&mut gateway).await {
+        let reconstruction_meter = match self.reconstruct_r2_inventory(&account, &mut gateway).await {
+            Ok(meter) => meter,
+            Err(error) => {
+                self.drop_cache();
+                self.state.storage().set_alarm(1000i64).await?;
+                return Err(error);
+            }
+        };
+        if let Err(error) = self
+            .persist_state_uncounted(&mut gateway, reconstruction_meter)
+            .await
+        {
             self.drop_cache();
             self.state.storage().set_alarm(1000i64).await?;
             return Err(error);
@@ -533,6 +577,7 @@ impl EngramAccountDo {
             None
         };
         let gateway = self.checkout_gateway(BootstrapAuthz::default()).await?;
+        let metering_view = gateway.snapshot();
         let server_now_ms = Date::now()
             .as_millis()
             .max(gateway.snapshot().last_do_ms);
@@ -546,6 +591,7 @@ impl EngramAccountDo {
         // (dropping it would force a full rehydrate on the next request;
         // returning early would strand CheckedOut).
         self.ready_gateway(gateway);
+        self.record_read_meter(&metering_view, MeterDelta::default()).await;
         match result {
             Ok(page) => Response::from_json(&gc_snapshot_json(&page)),
             Err(error) => {
@@ -621,6 +667,7 @@ impl EngramAccountDo {
             .to_string();
         let digest = required_hex::<32>(&digest, "plan digest")?;
         let state = self.load_state().await?;
+        let metering_view = state.snapshot();
         let payload = match state.applied_plans.get(&digest) {
             Some(plan) => serde_json::json!({
                 "status": "applied",
@@ -631,6 +678,7 @@ impl EngramAccountDo {
             }),
             None => serde_json::json!({"status": "unknown"}),
         };
+        self.record_read_meter(&metering_view, MeterDelta::default()).await;
         Response::from_json(&payload)
     }
 
@@ -685,6 +733,7 @@ impl EngramAccountDo {
             .await?;
         let objects = listed.objects();
         let mut count = objects.len();
+        let mut r2_class_a_ops = 1u64;
         if count > GC_PLAN_PREIMAGE_CAP / 2 {
             let cutoff = Date::now()
                 .as_millis()
@@ -696,6 +745,7 @@ impl EngramAccountDo {
                     // into a failed request.
                     if bucket.delete(object.key()).await.is_ok() {
                         count = count.saturating_sub(1);
+                        r2_class_a_ops = r2_class_a_ops.saturating_add(1);
                     }
                 }
             }
@@ -703,7 +753,17 @@ impl EngramAccountDo {
         if matches!(preimage_admission(count, is_active_or_applied), Admission::RejectQuota) {
             return Response::error("GC plan preimage quota exceeded", 429);
         }
-        self.persist_plan_preimage(account, digest, &body).await?;
+        if self.persist_plan_preimage(account, digest, &body).await? {
+            r2_class_a_ops = r2_class_a_ops.saturating_add(1);
+        }
+        self.record_read_meter(
+            &view,
+            MeterDelta {
+                r2_class_a_ops,
+                ..Default::default()
+            },
+        )
+        .await;
         Response::from_json(&serde_json::json!({"ok":"preimage_stored","digest":hex(&digest)}))
     }
 }
@@ -723,6 +783,10 @@ struct PutMutation {
     /// for ordinary publication uploads.
     session_ref: Option<String>,
     claim_seq: Option<u64>,
+    #[serde(default)]
+    worker_requests: u64,
+    #[serde(default)]
+    r2_class_b_ops: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -744,6 +808,20 @@ struct PutAbortMutation {
 }
 
 impl EngramAccountDo {
+    async fn handle_meter(&self, request: &mut Request) -> Result<Response> {
+        let meter: MeterDelta = request.json().await?;
+        let account_id = self.account_id_from_state().await?;
+        let now = Date::now().as_millis() as i64;
+        if let Err(error) = sql_state::record_metering(&self.state, account_id, meter, now).await {
+            console_error!("usage meter request skipped: {error}");
+        }
+        Response::from_json(&serde_json::json!({"ok":"metered"}))
+    }
+
+    fn take_request_meter(&self) -> MeterDelta {
+        std::mem::take(&mut *self.request_meter.borrow_mut())
+    }
+
     fn drop_cache(&self) {
         *self.cache.borrow_mut() = CacheState::Cold;
     }
@@ -816,7 +894,78 @@ impl EngramAccountDo {
     }
 
     async fn persist_state(&self, gateway: &mut Gateway) -> Result<()> {
-        sql_state::persist(&self.state, gateway).await
+        self.persist_state_with_meter(gateway, MeterDelta::default()).await
+    }
+
+    async fn persist_state_with_meter(
+        &self,
+        gateway: &mut Gateway,
+        meter: MeterDelta,
+    ) -> Result<()> {
+        self.persist_state_counted(gateway, meter, true).await
+    }
+
+    async fn persist_state_uncounted(
+        &self,
+        gateway: &mut Gateway,
+        meter: MeterDelta,
+    ) -> Result<()> {
+        self.persist_state_counted(gateway, meter, false).await
+    }
+
+    async fn persist_state_counted(
+        &self,
+        gateway: &mut Gateway,
+        mut meter: MeterDelta,
+        count_request: bool,
+    ) -> Result<()> {
+        meter.add_assign(self.take_request_meter());
+        if count_request {
+            meter.do_requests = meter.do_requests.saturating_add(1);
+        }
+        meter.do_sql_rows_read = meter
+            .do_sql_rows_read
+            .saturating_add(sql_state::take_last_load_rows());
+        sql_state::persist_with_meter(
+            &self.state,
+            gateway,
+            meter,
+            Some(Date::now().as_millis() as i64),
+        )
+        .await
+    }
+
+    async fn record_read_meter(
+        &self,
+        view: &engram_core::cloud::gateway::GatewayHydration,
+        mut meter: MeterDelta,
+    ) {
+        meter.add_assign(self.take_request_meter());
+        meter.do_requests = meter.do_requests.saturating_add(1);
+        meter.do_sql_rows_read = meter
+            .do_sql_rows_read
+            .saturating_add(sql_state::take_last_load_rows());
+        let Some(account_id) = view
+            .chain
+            .first()
+            .and_then(|wire| engram_core::control::record_from_bytes(wire))
+            .and_then(|record| match record.body {
+                engram_core::control::RecordBody::Genesis { account_id, .. } => Some(account_id),
+                _ => None,
+            })
+        else {
+            return;
+        };
+        if let Err(error) = sql_state::record_metering(
+            &self.state,
+            account_id,
+            meter,
+            Date::now().as_millis() as i64,
+        )
+        .await
+        {
+            console_error!("usage read measurement skipped: {error}");
+        }
     }
 
     async fn read_generation_marker(&self, account: &str) -> Result<Option<(u32, String)>> {
@@ -884,9 +1033,14 @@ impl EngramAccountDo {
         // visibility artifact never consulted for authorization, so
         // writing it before the request is signature-checked is inert:
         // process() below still rejects an unauthorized or stale plan.
+        let mut request_meter = MeterDelta::default();
         if let Some((digest, plan_body)) = gc_plan_body(body)? {
-            self.persist_plan_preimage(account, digest, plan_body)
-                .await?;
+            if self
+                .persist_plan_preimage(account, digest, plan_body)
+                .await?
+            {
+                request_meter.r2_class_a_ops = request_meter.r2_class_a_ops.saturating_add(1);
+            }
         }
         let is_reseed = do_reseed_body(body)?;
         let mut reseed_attempt = 0;
@@ -895,6 +1049,7 @@ impl EngramAccountDo {
             // await after checkout for a reseed is the CAS write below;
             // persistence then stays inside the storage transaction.
             let marker = if is_reseed {
+                request_meter.r2_class_b_ops = request_meter.r2_class_b_ops.saturating_add(1);
                 self.read_generation_marker(account).await?
             } else {
                 None
@@ -924,6 +1079,9 @@ impl EngramAccountDo {
                                 marker.as_ref().map(|(_, etag)| etag.as_str()),
                             )
                             .await?;
+                        if marker_written {
+                            request_meter.r2_class_a_ops = request_meter.r2_class_a_ops.saturating_add(1);
+                        }
                         if !marker_written {
                             self.drop_cache();
                             if reseed_attempt == 0 {
@@ -941,17 +1099,33 @@ impl EngramAccountDo {
                         // freeze before the first R2 await. A crash or a
                         // concurrent request can therefore never observe an
                         // unfenced, partially rebuilt account.
-                        if let Err(error) = self.persist_state(&mut gateway).await {
+                        if let Err(error) = self
+                            .persist_state_with_meter(&mut gateway, request_meter)
+                            .await
+                        {
                             self.drop_cache();
                             return Err(error);
                         }
+                        request_meter = MeterDelta::default();
                         self.state.storage().set_alarm(1000i64).await?;
-                        if let Err(error) = self.reconstruct_r2_inventory(account, &mut gateway).await {
-                            self.drop_cache();
-                            return Err(error);
-                        }
+                        let reconstruction_meter = match self
+                            .reconstruct_r2_inventory(account, &mut gateway)
+                            .await
+                        {
+                            Ok(meter) => meter,
+                            Err(error) => {
+                                self.drop_cache();
+                                return Err(error);
+                            }
+                        };
+                        request_meter.add_assign(reconstruction_meter);
                     }
-                    if let Err(error) = self.persist_state(&mut gateway).await {
+                    let persist_result = if matches!(ok, GatewayOk::Reseeded { .. }) {
+                        self.persist_state_uncounted(&mut gateway, request_meter).await
+                    } else {
+                        self.persist_state_with_meter(&mut gateway, request_meter).await
+                    };
+                    if let Err(error) = persist_result {
                         self.drop_cache();
                         return Err(error);
                     }
@@ -1137,7 +1311,12 @@ impl EngramAccountDo {
                 }
             }
         };
-        if let Err(error) = self.persist_state(&mut gateway).await {
+        let meter = MeterDelta {
+            worker_requests: mutation.worker_requests,
+            r2_class_b_ops: mutation.r2_class_b_ops,
+            ..Default::default()
+        };
+        if let Err(error) = self.persist_state_with_meter(&mut gateway, meter).await {
             self.drop_cache();
             return Err(error);
         }
@@ -1203,6 +1382,7 @@ impl EngramAccountDo {
             wire_b3: required_hex::<32>(&mutation.wire_b3, "wire digest")?,
         };
         let mut gateway = self.checkout_gateway(BootstrapAuthz::default()).await?;
+        let mut validation_view = None;
         let payload = if confirm {
             let result =
                 match gateway.confirm_r2_delete(mutation.account_generation, object_id, &entry) {
@@ -1229,9 +1409,13 @@ impl EngramAccountDo {
                 self.drop_cache();
                 return Err(internal_gateway_error(error));
             }
+            validation_view = Some(gateway.snapshot());
             serde_json::json!({"ok":"validated"})
         };
         self.ready_gateway(gateway);
+        if let Some(view) = validation_view {
+            self.record_read_meter(&view, MeterDelta::default()).await;
+        }
         Response::from_json(&payload)
     }
 
@@ -1240,7 +1424,7 @@ impl EngramAccountDo {
         account: &str,
         digest: [u8; 32],
         body: &[u8],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let bucket = self.env.bucket("ENGRAM_OBJECTS")?;
         let key = format!("{account}/gc-plan/{}", hex(&digest));
         if let Some(existing) = bucket.get(&key).execute().await? {
@@ -1254,7 +1438,7 @@ impl EngramAccountDo {
                     "GC plan key already bound differently".into(),
                 ));
             }
-            return Ok(());
+            return Ok(false);
         }
         let written = bucket
             .put(&key, body.to_vec())
@@ -1289,13 +1473,18 @@ impl EngramAccountDo {
                 ));
             }
         }
-        Ok(())
+        Ok(true)
     }
 
-    async fn reconstruct_r2_inventory(&self, account: &str, gateway: &mut Gateway) -> Result<()> {
+    async fn reconstruct_r2_inventory(
+        &self,
+        account: &str,
+        gateway: &mut Gateway,
+    ) -> Result<MeterDelta> {
         let bucket = self.env.bucket("ENGRAM_OBJECTS")?;
         let prefix = format!("{account}/");
         let mut all_keys = Vec::new();
+        let mut meter = MeterDelta::default();
         let mut cursor: Option<String> = None;
         loop {
             let mut request = bucket.list().prefix(prefix.clone());
@@ -1303,6 +1492,7 @@ impl EngramAccountDo {
                 request = request.cursor(value.to_string());
             }
             let page = request.execute().await?;
+            meter.r2_class_a_ops = meter.r2_class_a_ops.saturating_add(1);
             all_keys.extend(page.objects().iter().map(|object| object.key().to_string()));
             if !page.truncated() {
                 break;
@@ -1353,6 +1543,7 @@ impl EngramAccountDo {
             if resume_after.is_some_and(|last| object_id <= last) {
                 continue;
             }
+            meter.r2_class_b_ops = meter.r2_class_b_ops.saturating_add(1);
             let bytes = bucket
                 .get(&key)
                 .execute()
@@ -1395,7 +1586,8 @@ impl EngramAccountDo {
                 gateway
                     .set_reconstruction_used_bytes(generation, used_bytes)
                     .map_err(internal_gateway_error)?;
-                self.persist_state(gateway).await?;
+                self.persist_state_uncounted(gateway, meter).await?;
+                meter = MeterDelta::default();
             }
         }
         // A committed D-plan is durable outside the DO. If one of its
@@ -1410,6 +1602,7 @@ impl EngramAccountDo {
                 continue;
             };
             let expected_digest = required_hex::<32>(digest_hex, "plan object digest")?;
+            meter.r2_class_b_ops = meter.r2_class_b_ops.saturating_add(1);
             let body = bucket
                 .get(object_key)
                 .execute()
@@ -1468,7 +1661,7 @@ impl EngramAccountDo {
         gateway
             .complete_reseed_inventory(generation)
             .map_err(internal_gateway_error)?;
-        Ok(())
+        Ok(meter)
     }
 
     async fn execute_pending_deletes(&self, account: &str) -> Result<Response> {
@@ -1488,7 +1681,9 @@ impl EngramAccountDo {
             .into_iter()
             .collect();
         let mut deleted = 0u64;
+        let mut counted_request = false;
         for (object_id, entry) in pending {
+            let mut meter = MeterDelta::default();
             // Re-load and revalidate through the account's current
             // generation immediately before this exact-key delete.
             let gateway = Gateway::load(self.load_state().await?)
@@ -1503,6 +1698,7 @@ impl EngramAccountDo {
                 .execute()
                 .await?
             {
+                meter.r2_class_b_ops = meter.r2_class_b_ops.saturating_add(2);
                 let header_bytes = prefix_object
                     .body()
                     .ok_or_else(|| Error::RustError("R2 range read has no body".into()))?
@@ -1537,6 +1733,7 @@ impl EngramAccountDo {
                     .validate_delete_token(entry.account_generation, object_id, &entry)
                     .map_err(internal_gateway_error)?;
                 bucket.delete(&key).await?;
+                meter.r2_class_a_ops = meter.r2_class_a_ops.saturating_add(1);
                 deleted += 1;
             }
             // The marker survives DO loss between R2 delete and callback,
@@ -1550,12 +1747,18 @@ impl EngramAccountDo {
                 })
                 .execute()
                 .await?;
+            meter.r2_class_a_ops = meter.r2_class_a_ops.saturating_add(1);
             let mut gateway = Gateway::load(self.load_state().await?)
                 .map_err(|_| Error::RustError("gateway load failed".into()))?;
             gateway
                 .confirm_r2_delete(entry.account_generation, object_id, &entry)
                 .map_err(internal_gateway_error)?;
-            self.persist_state(&mut gateway).await?;
+            if counted_request {
+                self.persist_state_uncounted(&mut gateway, meter).await?;
+            } else {
+                self.persist_state_with_meter(&mut gateway, meter).await?;
+                counted_request = true;
+            }
         }
         Response::from_json(
             &serde_json::json!({"ok":"gc_delete_complete","objectsDeleted":deleted}),
@@ -1574,13 +1777,15 @@ impl EngramAccountDo {
             return Response::error("bad object id", 400);
         };
         let gs = self.load_state().await?;
-        let gateway = match Gateway::load(gs) {
+        let gateway = match Gateway::load(gs.clone()) {
             Ok(g) => g,
             Err(_) => return Response::error("gateway load failed", 500),
         };
-        Response::from_json(&serde_json::json!({
+        let response = Response::from_json(&serde_json::json!({
             "authorized": gateway.is_upload_authorized(&oid)
-        }))
+        }))?;
+        self.record_read_meter(&gs, MeterDelta::default()).await;
+        Ok(response)
     }
 
     /// §13 purge execution: DELETE every R2 object under the account
@@ -1638,7 +1843,8 @@ impl EngramAccountDo {
             Some(lease_id) => lease_id,
             None => return Response::error("lease must be 32 hex chars", 400),
         };
-        let gateway = Gateway::load(self.load_state().await?)
+        let metering_view = self.load_state().await?;
+        let gateway = Gateway::load(metering_view.clone())
             .map_err(|_| Error::RustError("gateway load failed".into()))?;
         let rows = gateway
             .inventory(lease_id)
@@ -1660,6 +1866,7 @@ impl EngramAccountDo {
                 })
             })
             .collect::<Vec<_>>();
+        self.record_read_meter(&metering_view, MeterDelta::default()).await;
         Response::from_json(&serde_json::json!({"objects": rows}))
     }
 
@@ -1673,6 +1880,7 @@ impl EngramAccountDo {
         }
         self.drop_cache();
         let gs = self.load_state().await?.snapshot();
+        let metering_view = gs.clone();
         let heads: std::collections::BTreeMap<String, serde_json::Value> = gs
             .heads
             .iter()
@@ -1777,7 +1985,7 @@ impl EngramAccountDo {
                 "retiredCount": attest.retired_count,
                 "rootsDigest": hex(&attest.roots_digest),
             }));
-        Response::from_json(&serde_json::json!({
+        let response = Response::from_json(&serde_json::json!({
             "chainLen": gateway.snapshot().chain.len(),
             "control": control,
             "heads": heads,
@@ -1812,7 +2020,9 @@ impl EngramAccountDo {
                 }))
                 .collect::<Vec<_>>(),
             "sessionLastSettled": session_last_settled,
-        }))
+        }))?;
+        self.record_read_meter(&metering_view, MeterDelta::default()).await;
+        Ok(response)
     }
 
     /// Serve the raw control chain from `seq` onward (wire records,
@@ -1825,8 +2035,8 @@ impl EngramAccountDo {
         }
         self.drop_cache();
         let gs = self.load_state().await?.snapshot();
-        let mut out = Vec::new();
-        for wire in gs.chain.iter().skip(from_seq as usize) {
+        let metering_view = gs.clone();
+        let mut out = Vec::new();        for wire in gs.chain.iter().skip(from_seq as usize) {
             out.extend_from_slice(&(wire.len() as u32).to_le_bytes());
             out.extend_from_slice(wire);
         }
@@ -1846,6 +2056,7 @@ impl EngramAccountDo {
         response
             .headers_mut()
             .set("x-engram-quarantine-count", &quarantine_count.to_string())?;
+        self.record_read_meter(&metering_view, MeterDelta::default()).await;
         Ok(response)
     }
 }
