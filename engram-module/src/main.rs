@@ -8,8 +8,8 @@
 //!      fleet E2E provenance contract;
 //!   2. read `--subc <connection-file>`, HMAC-authenticate to subc;
 //!   3. send `HELLO { manifest }` registering a ManagementSurface
-//!      (`backup.status` query; `backup.run`, `restore.run` mutates —
-//!      wired to engram-core as the capture slices land), await ack;
+//!      (`backup.status` query; `backup.run`, `backup.publish`, and
+//!      `restore.run` mutates), await ack;
 //!   4. serve channel-0 control (route.bind → ack, PING → PONG,
 //!      health.check) and route-channel management requests.
 //!
@@ -51,6 +51,7 @@ use tokio::{
 const DEFAULT_MODULE_ID: &str = "engram";
 const BACKUP_STATUS_OP: &str = "backup.status";
 const BACKUP_RUN_OP: &str = "backup.run";
+const BACKUP_PUBLISH_OP: &str = "backup.publish";
 const RESTORE_RUN_OP: &str = "restore.run";
 const RESTORE_UNIT_OP: &str = "restore.unit";
 const GC_UNQUARANTINE_OP: &str = "gc.unquarantine";
@@ -345,10 +346,24 @@ impl ModuleConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RunKind {
     Backup,
+    Publish,
     Restore,
     GarbageCollection,
     Rescue,
     WalRecovery,
+}
+
+impl RunKind {
+    fn metric_code(self) -> u8 {
+        match self {
+            Self::Backup => 1,
+            Self::Publish => 2,
+            Self::Restore => 3,
+            Self::GarbageCollection => 4,
+            Self::Rescue => 5,
+            Self::WalRecovery => 6,
+        }
+    }
 }
 
 /// One module-level guard covers every flow that can change the local or
@@ -356,6 +371,7 @@ enum RunKind {
 /// prevents scheduler work from interleaving with a manual restore.
 struct RunGuard<'a> {
     slot: std::sync::MutexGuard<'a, Option<RunKind>>,
+    active_run: &'a std::sync::atomic::AtomicU8,
 }
 
 impl<'a> RunGuard<'a> {
@@ -368,17 +384,27 @@ impl<'a> RunGuard<'a> {
             return Err(("busy".into(), "another engram run is already active".into()));
         }
         *slot = Some(kind);
-        Ok(Self { slot })
+        state
+            .active_run
+            .store(kind.metric_code(), std::sync::atomic::Ordering::Release);
+        Ok(Self {
+            slot,
+            active_run: &state.active_run,
+        })
     }
 
     fn set_kind(&mut self, kind: RunKind) {
         *self.slot = Some(kind);
+        self.active_run
+            .store(kind.metric_code(), std::sync::atomic::Ordering::Release);
     }
 }
 
 impl Drop for RunGuard<'_> {
     fn drop(&mut self) {
         *self.slot = None;
+        self.active_run
+            .store(0, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -418,6 +444,7 @@ struct EngramState {
     keystore: Option<keystore::KeystoreFile>,
     connection_file_path: PathBuf,
     run_slot: std::sync::Mutex<Option<RunKind>>,
+    active_run: std::sync::atomic::AtomicU8,
 }
 
 impl EngramState {
@@ -425,6 +452,39 @@ impl EngramState {
         self.keystore
             .as_ref()
             .and_then(|kf| kf.load().ok().flatten())
+    }
+
+    fn health_report(&self) -> (String, serde_json::Value) {
+        let enrolled = self.enrollment().is_some();
+        let stats = self
+            .store
+            .as_ref()
+            .and_then(|store| store.generation_stats().ok())
+            .unwrap_or_default();
+        let captures_running = (self
+            .active_run
+            .load(std::sync::atomic::Ordering::Acquire)
+            == RunKind::Backup.metric_code()) as u8;
+        let cloud = cloud_configured(&json!({}));
+        let last_published = stats
+            .last_published
+            .map(|generation| generation.to_string())
+            .unwrap_or_else(|| "none".into());
+        let detail = format!(
+            "enrolled={} staged={} lastPublished={} cloudConfigured={}",
+            if enrolled { "yes" } else { "no" },
+            stats.staged,
+            last_published,
+            if cloud { "yes" } else { "no" },
+        );
+        (
+            detail,
+            json!({
+                "enrolled": enrolled,
+                "capturesRunning": captures_running,
+                "stagedUnpublished": stats.staged_unpublished,
+            }),
+        )
     }
 
     /// `backup.status` — the design's status contract (§13/§15 of
@@ -440,6 +500,11 @@ impl EngramState {
             .store
             .as_ref()
             .and_then(|s| s.latest_generation().ok().flatten());
+        let generation_stats = self
+            .store
+            .as_ref()
+            .and_then(|store| store.generation_stats().ok())
+            .unwrap_or_default();
         let last_capture_unix = self
             .store
             .as_ref()
@@ -673,7 +738,11 @@ impl EngramState {
                         (Some(_), _) => "enrolled_local_only",
                     }
                 },
-                "resume": "not_available",
+                "resume": if generation_stats.staged_unpublished > 0 {
+                    "backup.publish"
+                } else {
+                    "nothing_to_publish"
+                },
             },
         })
     }
@@ -4162,40 +4231,112 @@ fn account_id_from_jwt_sub(jwt: &str) -> Result<[u8; 16], (String, String)> {
 }
 
 fn cloud_target(params: &serde_json::Value) -> Option<cloud::CloudTarget> {
-    // §14 stage-only gate (metered network without opt-in): no cloud
-    // target this run — capture stages locally, uploads ride the next
-    // unmetered (or opted-in) run.
-    if params["stageOnly"].as_bool() == Some(true) {
-        return None;
-    }
-    if let (Some(base_url), Some(jwt)) =
-        (params["workerUrl"].as_str(), params["accountJwt"].as_str())
-    {
-        return Some(cloud::CloudTarget {
-            base_url: base_url.trim_end_matches('/').to_string(),
-            jwt: jwt.to_string(),
-            attestation: params["enableAttestation"]
-                .as_str()
-                .map(str::to_string),
-        });
-    }
-    let path = config::default_path()?;
-    let cfg = match config::load(&path) {
-        Ok(Some(c)) => c,
-        Ok(None) => return None,
-        Err(e) => {
-            // Fail-loud rule: a written-but-broken config must surface.
-            eprintln!("engram.jsonc invalid, cloud disabled this run: {e:?}");
-            return None;
+    match cloud_target_for_publish(params) {
+        Ok(target) => target,
+        Err((code, detail)) => {
+            eprintln!("engram cloud config unavailable [{code}]: {detail}");
+            None
         }
+    }
+}
+
+/// Construct a cloud target at the point a cloud operation starts. In
+/// particular, this is the only backup-publication path that reads jwtPath;
+/// capture never mints or caches a credential that can expire while staging.
+fn cloud_target_for_publish(
+    params: &serde_json::Value,
+) -> Result<Option<cloud::CloudTarget>, (String, String)> {
+    // §14 stage-only and the explicit offline capture gate suppress cloud
+    // construction entirely. The staged generation remains publishable later.
+    if params["stageOnly"].as_bool() == Some(true) || params["captureOnly"].as_bool() == Some(true)
+    {
+        return Ok(None);
+    }
+    match (
+        params["workerUrl"].as_str(),
+        params["accountJwt"].as_str(),
+        params["jwtPath"].as_str(),
+    ) {
+        (Some(base_url), Some(jwt), None) => {
+            return Ok(Some(cloud::CloudTarget {
+                base_url: base_url.trim_end_matches('/').to_string(),
+                jwt: jwt.to_string(),
+                attestation: params["enableAttestation"].as_str().map(str::to_string),
+            }));
+        }
+        (Some(base_url), None, Some(jwt_path)) => {
+            let jwt = config::read_jwt(std::path::Path::new(jwt_path)).map_err(|error| {
+                (
+                    "cloud_credential_failed".into(),
+                    format!("reading {jwt_path}: {error}"),
+                )
+            })?;
+            return Ok(Some(cloud::CloudTarget {
+                base_url: base_url.trim_end_matches('/').to_string(),
+                jwt,
+                attestation: params["enableAttestation"].as_str().map(str::to_string),
+            }));
+        }
+        (None, None, None) => {}
+        _ => {
+            return Err((
+                "cloud_config_invalid".into(),
+                "workerUrl requires exactly one of accountJwt or jwtPath".into(),
+            ));
+        }
+    }
+    let Some(path) = config::default_path() else {
+        return Ok(None);
     };
-    let base_url = cfg.worker_url?;
-    let jwt = config::read_jwt(&cfg.jwt_path?).ok()?;
-    Some(cloud::CloudTarget {
-        base_url,
+    let Some(cfg) = config::load(&path)
+        .map_err(|error| ("cloud_config_invalid".into(), format!("{error:?}")))?
+    else {
+        return Ok(None);
+    };
+    let Some(base_url) = cfg.worker_url else {
+        return Ok(None);
+    };
+    let jwt_path = cfg.jwt_path.ok_or((
+        "cloud_config_invalid".into(),
+        "workerUrl is configured without jwtPath".into(),
+    ))?;
+    let jwt = config::read_jwt(&jwt_path).map_err(|error| {
+        (
+            "cloud_credential_failed".into(),
+            format!("reading {}: {error}", jwt_path.display()),
+        )
+    })?;
+    Ok(Some(cloud::CloudTarget {
+        base_url: base_url.trim_end_matches('/').to_string(),
         jwt,
         attestation: params["enableAttestation"].as_str().map(str::to_string),
-    })
+    }))
+}
+
+fn cloud_configured(params: &serde_json::Value) -> bool {
+    if params["stageOnly"].as_bool() == Some(true) || params["captureOnly"].as_bool() == Some(true)
+    {
+        return false;
+    }
+    if params["workerUrl"].as_str().is_some()
+        || params["accountJwt"].as_str().is_some()
+        || params["jwtPath"].as_str().is_some()
+    {
+        return params["workerUrl"].as_str().is_some()
+            && (params["accountJwt"].as_str().is_some() ^ params["jwtPath"].as_str().is_some());
+    }
+    config::default_path()
+        .and_then(|path| config::load(&path).ok().flatten())
+        .is_some_and(|cfg| cfg.worker_url.is_some() && cfg.jwt_path.is_some())
+}
+
+fn publish_phase_error(error: (String, String)) -> (String, String) {
+    let (code, detail) = error;
+    if code == "nothing_to_publish" || code == "staging_missing" || code.starts_with("publish_") {
+        (code, detail)
+    } else {
+        (format!("publish_{code}"), detail)
+    }
 }
 
 /// Build and submit a normal signed operation from a verified current chain
@@ -4598,22 +4739,60 @@ impl EngramState {
         }))
     }
 
-    /// `backup.run` — the LOCAL half of a §7 publication, end to end:
-    /// catalog descriptor → capture plan → walk/chunk/seal into
-    /// staging → dedup split → signed §6 commit → journals + the
-    /// generation ledger in the module store. The cloud half (reserve
-    /// → upload → CAS) engages when the Worker deploys; the row stays
-    /// published=0 until then and status reports exactly that.
-    ///
-    /// Params are explicit paths — the design's manifests-are-data
-    /// rule (engram-design-v3.md §9) forbids path guessing:
-    /// { "descriptorPath": "...", "sourceRoot": "..." }.
+    /// `backup.run` captures and durably stages one generation before it
+    /// considers cloud publication. `captureOnly:true` stops at that barrier;
+    /// otherwise a configured cloud target is read fresh and the shared
+    /// publication pipeline runs.
     fn backup_run(
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
         let _guard = RunGuard::acquire(self, RunKind::Backup)?;
         self.backup_run_inner(params)
+    }
+
+    /// `backup.publish` resumes the cloud half for an unpublished staged
+    /// generation without walking or chunking any source path.
+    fn backup_publish(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let _guard = RunGuard::acquire(self, RunKind::Publish)?;
+        if self.enrollment().is_none() {
+            return Err(("not_enrolled".into(), "run engram.enroll first".into()));
+        }
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        let requested = match params.get("generation") {
+            Some(value) if !value.is_null() => Some(value.as_u64().ok_or((
+                "invalid_request".into(),
+                "generation must be an unsigned integer".into(),
+            ))?),
+            _ => None,
+        };
+        let generation = store
+            .unpublished_generation(requested)
+            .map_err(store_error)?
+            .ok_or((
+                "nothing_to_publish".into(),
+                "no staged unpublished generation is available".into(),
+            ))?;
+        let cloud = self
+            .publish_generation(params, &generation)
+            .map_err(publish_phase_error)?
+            .ok_or((
+                "publish_cloud_not_configured".into(),
+                "configure workerUrl/accountJwt or jwtPath before backup.publish".into(),
+            ))?;
+        Ok(json!({
+            "generation": generation.device_seq,
+            "commitHash": hex32(&generation.commit_hash),
+            "published": true,
+            "cloud": cloud,
+            "detail": "published the existing staged generation without recapturing",
+        }))
     }
 
     fn backup_run_inner(
@@ -4623,21 +4802,12 @@ impl EngramState {
         if self.enrollment().is_none() {
             return Err(("not_enrolled".into(), "run engram.enroll first".into()));
         }
-        if self.enrollment().is_some_and(|ks| ks.cloud_purged) && cloud_target(params).is_some() {
-            return Err((
-                "cloud_purged".into(),
-                "cloud backups were purged; run with stageOnly:true for local-only data".into(),
-            ));
-        }
         let Some(store) = self.store.as_ref() else {
             return Err(("no_storage".into(), "no managed storage".into()));
         };
         let Some(kf) = self.keystore.as_ref() else {
             return Err(("no_storage".into(), "no keystore home".into()));
         };
-        if let Some(target) = cloud_target(params) {
-            self.attest_reseed_session_index(&target)?;
-        }
         let ks = self.enrollment().ok_or((
             "keystore_failed".into(),
             "keystore disappeared during backup preflight".into(),
@@ -4877,6 +5047,20 @@ impl EngramState {
             ts,
             expected_head,
         );
+        let planned_expected_head = store
+            .published_generation_before(device_seq)
+            .map_err(store_error)?
+            .map(|previous| engram_core::staging::StagedCommitRef {
+                object_id: previous.manifest_object_id,
+                commit_hash: previous.commit_hash,
+                key_epoch: previous.key_epoch,
+                encoding_id: 1,
+            });
+        journal.publication = Some(engram_core::staging::PublicationPlan {
+            upload_ids: split.upload_ids.clone(),
+            pin_ids: split.pin_ids.clone(),
+            expected_head: planned_expected_head,
+        });
 
         let entry_count = split.entries.len() as u64;
         let commit_hash = commit.commit_hash();
@@ -4915,6 +5099,11 @@ impl EngramState {
                 format!("staging manifest: {e}"),
             )
         })?;
+        // Persist the dedup decision before the ledger row makes this
+        // generation selectable by backup.publish.
+        staging
+            .write_journal(&journal, &mut mint)
+            .map_err(|e| ("capture_failed".to_string(), format!("journal plan: {e:?}")))?;
 
         let seq = store
             .record_generation(
@@ -4961,176 +5150,21 @@ impl EngramState {
         let upload_objects = split.upload_ids.len() as u64 + 1; // + manifest
         let pinned_objects = split.pin_ids.len() as u64;
 
-        // CLOUD HALF (§7 RESERVED→PUBLISHED) when a target is configured:
-        // reserve → upload → commit rows → head CAS (finalizes). Absent
-        // config the generation stays published=0, reported honestly.
-        let mut published = false;
-        let mut cloud_detail = json!(null);
-        if let Some(target) = cloud_target(params) {
-            let device_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
-            // Chain sync FIRST (§2): verify the served chain, prove
-            // descent from our persisted root, advance it. A rollback
-            // refuses every cloud op below.
-            let synced_head = sync_chain(&target, &ks, kf)?;
-            let ks_fresh = self.enrollment().ok_or((
-                "keystore_corrupt".to_string(),
-                "keystore vanished mid-run".to_string(),
-            ))?;
-            let ks = &ks_fresh;
-            let _ = synced_head;
-            // First cloud contact uploads the recovery WRAPPER (the
-            // total-loss promise depends on the cloud copy; write-once
-            // idempotent) and publishes GENESIS (idempotent: an
-            // account that already has it answers 409/precondition,
-            // which we treat as already-done only when the state read
-            // confirms the chain exists).
-            if !ks.wrapper_wire.is_empty() {
-                if let Err(e) = target.put_wrapper(&ks.wrapper_locator, &ks.wrapper_wire) {
-                    return Err(("cloud_wrapper_failed".to_string(), format!("{e:?}")));
-                }
-            }
-            if !ks.genesis_wire.is_empty() {
-                match cloud::publish_genesis_blocking(
-                    &target,
-                    ks.account_id,
-                    ks.device_seed,
-                    ks.genesis_wire.clone(),
-                ) {
-                    Ok(_) => {}
-                    Err(cloud::CloudError::Rejected(409, _)) => {
-                        // Chain already exists (genesis raced an earlier
-                        // successful publish) — proceed; signed ops will
-                        // verify against the real head.
-                    }
-                    Err(e) => {
-                        return Err(("cloud_genesis_failed".to_string(), format!("{e:?}")));
-                    }
-                }
-            }
-            // Uploads: every upload-set chunk + the manifest object.
-            let mut uploads: Vec<([u8; 16], Vec<u8>)> = Vec::new();
-            for (oid, _) in staged_wire
-                .iter()
-                .filter(|(oid, _)| split.upload_ids.contains(oid))
-            {
-                let path = staging_dir.join(hex16(oid));
-                let wire = std::fs::read(&path)
-                    .map_err(|e| ("staging_read_failed".to_string(), format!("{e}")))?;
-                uploads.push((*oid, wire));
-            }
-            let manifest_wire = std::fs::read(staging_dir.join(hex16(&manifest_object_id)))
-                .map_err(|e| ("staging_read_failed".to_string(), format!("{e}")))?;
-            uploads.push((manifest_object_id, manifest_wire));
-
-            // Only a PUBLISHED predecessor exists as the cloud cell
-            // value; a local-only chain publishes from empty. The cell
-            // stores the FULL CommitRef, so the expected value must
-            // carry the real manifest object id from the ledger row.
-            let expected_head =
-                match &latest {
-                    Some((seq_prev, _, true)) => {
-                        store.generation(Some(*seq_prev)).ok().flatten().map(|g| {
-                            cloud::WireRefOwned {
-                                object_id: g.manifest_object_id,
-                                commit_hash: g.commit_hash,
-                                key_epoch: 0,
-                                encoding_id: 1,
-                            }
-                        })
-                    }
-                    _ => None,
-                };
-            // Complete intent bound over the REAL wire set + the SAME
-            // expected_head the CAS below checks (V18): the digest and
-            // the CAS name one head, so a retry with any different
-            // component is refused server-side.
-            let intent = complete_intent(
-                &uploads,
-                &split.pin_ids,
-                manifest_object_id,
-                commit_hash,
-                staging.key_epoch,
-                &expected_head,
-            )
-            .digest();
-            let journal_cursor = store
-                .journal_cursor()
-                .map_err(|e| ("store_failed".to_string(), format!("{e}")))?;
-            let result = cloud::publish_blocking(
-                &target,
-                cloud::PublishArgs {
-                    account_id: ks.account_id,
-                    keyset_id: ks.keyset_id,
-                    bmk: write_bmk,
-                    key_epoch: staging.key_epoch,
-                    journal_cursor,
-                    commit_hash,
-                    control_head: ks.control_head,
-                    device_seed: ks.device_seed,
-                    device_pseudonym: ks.device_pseudonym,
-                    pub_id,
-                    attempt: 0,
-                    intent_digest: intent,
-                    uploads,
-                    pins: split.pin_ids.clone(),
-                    expected_head,
-                    new_head: cloud::WireRefOwned {
-                        object_id: manifest_object_id,
-                        commit_hash,
-                        key_epoch: staging.key_epoch,
-                        encoding_id: 1,
-                    },
-                },
-            );
-            match result {
-                Ok((resp, advanced_cursor)) => {
-                    store
-                        .mark_generation_published(seq)
-                        .map_err(|e| ("store_failed".to_string(), format!("{e}")))?;
-                    // The journal cursor advances only after the records
-                    // are uploaded + indexed (crash-safe: a stale cursor
-                    // re-registers idempotently, never gaps).
-                    store
-                        .advance_journal_cursor(advanced_cursor.0, advanced_cursor.1)
-                        .map_err(|e| ("store_failed".to_string(), format!("{e}")))?;
-                    published = true;
-                    cloud_detail = resp;
-                    // Staged-dir retention: once THIS publication is
-                    // cloud-acked, older published generations' staging
-                    // is redundant (restore falls back to cloud GETs).
-                    // The newest published staging stays as a warm
-                    // cache. Best-effort: a failed delete costs disk,
-                    // never correctness.
-                    if let Ok(old) = store.published_pub_ids_before(seq) {
-                        for pub_id in old {
-                            let dir = kf.data_dir().join("staging").join(hex16(&pub_id));
-                            let _ = std::fs::remove_dir_all(dir);
-                        }
-                    }
-                }
-                Err(cloud::CloudError::Equivocation(detail)) => {
-                    // §2 rollback/equivocation evidence: our device head
-                    // moved to a value only server misbehavior could
-                    // produce. This is NOT a retry — it is a trust
-                    // signal. Stop loudly with a distinct code; staged
-                    // data + the local generation stay untouched.
-                    return Err((
-                        "cloud_equivocation_detected".to_string(),
-                        format!("device head anomaly (possible rollback/equivocation): {detail}"),
-                    ));
-                }
-                Err(e) => {
-                    // Stop-loudly discipline (design §12.2): a failed
-                    // cloud publish never silently drops data — staged
-                    // objects + the local generation stay; the caller
-                    // sees exactly why and retries by re-running.
-                    // CasNotLanded lands here: not durable, not
-                    // published, retryable by re-running.
-                    return Err(("cloud_publish_failed".to_string(), format!("{e:?}")));
-                }
-            }
-            let _ = device_key; // signing happens inside publish_blocking
-        }
+        // Publication starts only after the generation and its complete resume
+        // journal are durable. The helper reads the credential once, now.
+        let generation = engram_store::GenerationRow {
+            device_seq: seq,
+            pub_id,
+            commit_hash,
+            manifest_object_id,
+            key_epoch: staging.key_epoch,
+            published: false,
+        };
+        let cloud_result = self
+            .publish_generation(params, &generation)
+            .map_err(publish_phase_error)?;
+        let published = cloud_result.is_some();
+        let cloud_detail = cloud_result.unwrap_or(serde_json::Value::Null);
 
         // Surface every skipped entry (owner-export / log-stream not
         // wired here) — a backup that silently omits declared data is
@@ -5155,10 +5189,237 @@ impl EngramState {
             "skipped": skipped,
             "detail": if published {
                 "captured, committed, and published to the cloud plane"
+            } else if params["captureOnly"].as_bool() == Some(true) {
+                "captured + committed locally; captureOnly skipped publication"
+            } else if params["stageOnly"].as_bool() == Some(true) {
+                "captured + committed locally; stageOnly deferred publication"
             } else {
-                "captured + committed locally; supply workerUrl/accountJwt params to publish"
+                "captured + committed locally; run backup.publish after configuring cloud credentials"
             },
         }))
+    }
+
+    /// Run the single cloud publication pipeline shared by backup.run and
+    /// backup.publish. The target (and therefore jwtPath) is constructed once,
+    /// after all local staging validation has completed.
+    fn publish_generation(
+        &self,
+        params: &serde_json::Value,
+        generation: &engram_store::GenerationRow,
+    ) -> Result<Option<serde_json::Value>, (String, String)> {
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        let kf = self
+            .keystore
+            .as_ref()
+            .ok_or(("no_storage".into(), "no keystore home".into()))?;
+        let mut ks = self
+            .enrollment()
+            .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+        let bmk = ks.bmk_for_epoch(generation.key_epoch).ok_or((
+            "keystore_corrupt".into(),
+            format!("generation {} BMK is unavailable", generation.device_seq),
+        ))?;
+        let staging_dir = kf
+            .data_dir()
+            .join("staging")
+            .join(hex16(&generation.pub_id));
+        if !staging_dir.is_dir() {
+            return Err((
+                "staging_missing".into(),
+                format!(
+                    "staging for generation {} is missing or was swept; re-run backup.run to capture it again",
+                    generation.device_seq
+                ),
+            ));
+        }
+        let staging = engram_core::staging::Staging {
+            bmk: &bmk,
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            key_epoch: generation.key_epoch,
+            dir: staging_dir.clone(),
+        };
+        let journal = staging.resume().map_err(|error| {
+            (
+                "staging_missing".into(),
+                format!(
+                    "staging for generation {} cannot be resumed ({error:?}); re-run backup.run to capture it again",
+                    generation.device_seq
+                ),
+            )
+        })?;
+
+        // Journals written before resume-publish persisted no cloud plan.
+        // Uploading every local chunk is the safe compatibility fallback;
+        // current journals reuse their immutable split and expected CAS head.
+        let (upload_ids, pin_ids, expected_head) = match &journal.publication {
+            Some(plan) => (
+                plan.upload_ids.clone(),
+                plan.pin_ids.clone(),
+                plan.expected_head.as_ref().map(|head| cloud::WireRefOwned {
+                    object_id: head.object_id,
+                    commit_hash: head.commit_hash,
+                    key_epoch: head.key_epoch,
+                    encoding_id: head.encoding_id,
+                }),
+            ),
+            None => {
+                let mut ids = journal
+                    .entries
+                    .values()
+                    .flatten()
+                    .flat_map(|item| item.chunks.iter().map(|chunk| chunk.object_id))
+                    .collect::<Vec<_>>();
+                ids.sort();
+                ids.dedup();
+                let expected = store
+                    .published_generation_before(generation.device_seq)
+                    .map_err(store_error)?
+                    .map(|previous| cloud::WireRefOwned {
+                        object_id: previous.manifest_object_id,
+                        commit_hash: previous.commit_hash,
+                        key_epoch: previous.key_epoch,
+                        encoding_id: 1,
+                    });
+                (ids, Vec::new(), expected)
+            }
+        };
+
+        // This is the credential cutover point. Everything above is local;
+        // the attestation below is the first possible HTTP request.
+        let Some(target) = cloud_target_for_publish(params)? else {
+            return Ok(None);
+        };
+        if ks.cloud_purged {
+            return Err((
+                "cloud_purged".into(),
+                "cloud backups were purged; captureOnly remains available for local staging".into(),
+            ));
+        }
+        self.attest_reseed_session_index(&target)?;
+        ks = self.enrollment().ok_or((
+            "keystore_corrupt".into(),
+            "keystore vanished after publication attestation".into(),
+        ))?;
+        sync_chain(&target, &ks, kf)?;
+        ks = self.enrollment().ok_or((
+            "keystore_corrupt".into(),
+            "keystore vanished during publication chain sync".into(),
+        ))?;
+
+        if !ks.wrapper_wire.is_empty() {
+            target
+                .put_wrapper(&ks.wrapper_locator, &ks.wrapper_wire)
+                .map_err(|error| ("cloud_wrapper_failed".into(), format!("{error:?}")))?;
+        }
+        if !ks.genesis_wire.is_empty() {
+            match cloud::publish_genesis_blocking(
+                &target,
+                ks.account_id,
+                ks.device_seed,
+                ks.genesis_wire.clone(),
+            ) {
+                Ok(_) | Err(cloud::CloudError::Rejected(409, _)) => {}
+                Err(error) => {
+                    return Err(("cloud_genesis_failed".into(), format!("{error:?}")));
+                }
+            }
+        }
+
+        let mut uploads = Vec::with_capacity(upload_ids.len() + 1);
+        for object_id in &upload_ids {
+            let wire = std::fs::read(staging_dir.join(hex16(object_id))).map_err(|error| {
+                (
+                    "staging_missing".into(),
+                    format!(
+                        "staged object {} for generation {} is missing ({error}); re-run backup.run",
+                        hex16(object_id),
+                        generation.device_seq
+                    ),
+                )
+            })?;
+            uploads.push((*object_id, wire));
+        }
+        let manifest_wire = std::fs::read(staging_dir.join(hex16(&generation.manifest_object_id)))
+            .map_err(|error| {
+                (
+                    "staging_missing".into(),
+                    format!(
+                        "staged manifest for generation {} is missing ({error}); re-run backup.run",
+                        generation.device_seq
+                    ),
+                )
+            })?;
+        uploads.push((generation.manifest_object_id, manifest_wire));
+
+        let intent = complete_intent(
+            &uploads,
+            &pin_ids,
+            generation.manifest_object_id,
+            generation.commit_hash,
+            generation.key_epoch,
+            &expected_head,
+        )
+        .digest();
+        let journal_cursor = store.journal_cursor().map_err(store_error)?;
+        let bmk = ks.bmk_for_epoch(generation.key_epoch).ok_or((
+            "keystore_corrupt".into(),
+            format!("generation {} BMK is unavailable", generation.device_seq),
+        ))?;
+        let result = cloud::publish_blocking(
+            &target,
+            cloud::PublishArgs {
+                account_id: ks.account_id,
+                keyset_id: ks.keyset_id,
+                bmk,
+                key_epoch: generation.key_epoch,
+                journal_cursor,
+                commit_hash: generation.commit_hash,
+                control_head: ks.control_head,
+                device_seed: ks.device_seed,
+                device_pseudonym: ks.device_pseudonym,
+                pub_id: generation.pub_id,
+                attempt: 0,
+                intent_digest: intent,
+                uploads,
+                pins: pin_ids,
+                expected_head,
+                new_head: cloud::WireRefOwned {
+                    object_id: generation.manifest_object_id,
+                    commit_hash: generation.commit_hash,
+                    key_epoch: generation.key_epoch,
+                    encoding_id: 1,
+                },
+            },
+        );
+        let (response, advanced_cursor) = match result {
+            Ok(result) => result,
+            Err(cloud::CloudError::Equivocation(detail)) => {
+                return Err((
+                    "cloud_equivocation_detected".into(),
+                    format!("device head anomaly (possible rollback/equivocation): {detail}"),
+                ));
+            }
+            Err(error) => return Err(("cloud_publish_failed".into(), format!("{error:?}"))),
+        };
+        store
+            .mark_generation_published(generation.device_seq)
+            .map_err(store_error)?;
+        store
+            .advance_journal_cursor(advanced_cursor.0, advanced_cursor.1)
+            .map_err(store_error)?;
+
+        // A published predecessor no longer needs its local cache. The newest
+        // published generation remains warm for restore.
+        if let Ok(old) = store.published_pub_ids_before(generation.device_seq) {
+            for pub_id in old {
+                let _ = std::fs::remove_dir_all(kf.data_dir().join("staging").join(hex16(&pub_id)));
+            }
+        }
+        Ok(Some(response))
     }
 
     /// Resolve the BMK recorded with a generation rather than today's write
@@ -6465,6 +6726,7 @@ where
         keystore,
         connection_file_path: config.connection_file_path.clone(),
         run_slot: Default::default(),
+        active_run: Default::default(),
     });
 
     // Boot-time plaintext hygiene sweep (§7): stranded WholeDb
@@ -6742,7 +7004,7 @@ async fn handle_frame(
         FrameType::Goodbye if frame.header.channel == 0 => Ok(false),
         FrameType::Goodbye => Ok(true), // route goodbye: no per-route state to tear down.
         FrameType::Request if frame.header.channel == 0 => {
-            handle_control_request(frame, writer).await?;
+            handle_control_request(frame, writer, state).await?;
             Ok(true)
         }
         FrameType::Request => {
@@ -6756,6 +7018,7 @@ async fn handle_frame(
 async fn handle_control_request(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
+    state: &Arc<EngramState>,
 ) -> Result<(), ModuleError> {
     let request =
         serde_json::from_slice::<ModuleControlRequest>(&frame.body).map_err(ModuleError::Json)?;
@@ -6765,19 +7028,14 @@ async fn handle_control_request(
             // surface serves the same honest status to every bind.
             ModuleControlResponse::RouteBindAck {}
         }
-        ModuleControlRequest::HealthCheck {} => ModuleControlResponse::HealthCheck {
-            // Spike resting state: the wire loop is alive (this handler
-            // answered) and no capture/publication machinery runs yet, so
-            // there is nothing that can be degraded/failing. Domain health
-            // (staging disk, cloud reachability, lease states) joins as
-            // those subsystems land.
-            status: HealthStatus::Ok,
-            detail: Some("spike surface: wire loop serving; capture/cloud not yet wired".into()),
-            metrics: Some(json!({
-                "enrolled": false,
-                "capturesRunning": 0,
-            })),
-        },
+        ModuleControlRequest::HealthCheck {} => {
+            let (detail, metrics) = state.health_report();
+            ModuleControlResponse::HealthCheck {
+                status: HealthStatus::Ok,
+                detail: Some(detail),
+                metrics: Some(metrics),
+            }
+        }
     };
     let body = serde_json::to_vec(&response_body).map_err(ModuleError::Json)?;
     let response = Frame::build_with_version(
@@ -7050,16 +7308,22 @@ async fn handle_management_request(
                 }
             }
         }
-        BACKUP_RUN_OP => {
+        BACKUP_RUN_OP | BACKUP_PUBLISH_OP => {
             let result = {
                 let state = Arc::clone(state);
                 let params = request.params.clone();
-                // Capture does real file IO + KDF-free crypto; keep the
-                // frame loop responsive (PING) by running it blocking-
-                // pool-side.
-                tokio::task::spawn_blocking(move || state.backup_run(&params))
-                    .await
-                    .map_err(|e| ModuleError::Message(e.to_string()))?
+                let publish_only = request.method == BACKUP_PUBLISH_OP;
+                // Capture and publication both perform blocking file and HTTP
+                // IO; keep the frame loop responsive on the blocking pool.
+                tokio::task::spawn_blocking(move || {
+                    if publish_only {
+                        state.backup_publish(&params)
+                    } else {
+                        state.backup_run(&params)
+                    }
+                })
+                .await
+                .map_err(|e| ModuleError::Message(e.to_string()))?
             };
             match result {
                 Ok(result) => {
@@ -7133,8 +7397,8 @@ async fn handle_management_request(
                 corr,
                 "unknown_method",
                 &format!(
-                    "unknown method '{other}', expected one of \
-                     '{BACKUP_STATUS_OP}', '{BACKUP_RUN_OP}', '{RESTORE_RUN_OP}', \
+                     "unknown method '{other}', expected one of \
+                     '{BACKUP_STATUS_OP}', '{BACKUP_RUN_OP}', '{BACKUP_PUBLISH_OP}', '{RESTORE_RUN_OP}', \
                      '{RESTORE_UNIT_OP}', '{GC_UNQUARANTINE_OP}', '{GC_RUN_OP}', \
                      '{ENROLL_OP}', '{RECOVER_OP}', '{ENROLL_REQUEST_OP}', \
                      '{ENROLL_CHALLENGE_OP}', '{ENROLL_APPROVE_OP}', \
@@ -7204,6 +7468,10 @@ fn manifest(module_id: &str) -> ModuleManifest {
                 },
                 ManagementOperation {
                     name: BACKUP_RUN_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: BACKUP_PUBLISH_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
@@ -7437,10 +7705,10 @@ mod tests {
         assert_ne!(d_first, d_a);
     }
 
-    /// Drive the REAL channel-0 handler with health.check and assert
-    /// the honest spike resting report.
+    /// Drive the real channel-0 handler and assert its store-backed health
+    /// metrics rather than a hardcoded startup string.
     #[tokio::test]
-    async fn health_check_returns_spike_resting_state() {
+    async fn health_check_returns_store_backed_state() {
         let (tx, mut rx) = mpsc::channel::<Frame>(4);
         let request = ModuleControlRequest::HealthCheck {};
         let frame = Frame::build_with_version(
@@ -7454,7 +7722,12 @@ mod tests {
         )
         .unwrap();
 
-        handle_control_request(frame, &tx).await.unwrap();
+        let state = Arc::new(EngramState::default());
+        state.active_run.store(
+            RunKind::Backup.metric_code(),
+            std::sync::atomic::Ordering::Release,
+        );
+        handle_control_request(frame, &tx, &state).await.unwrap();
 
         let response = rx.try_recv().expect("a response frame was sent");
         assert_eq!(response.header.ty, FrameType::Response);
@@ -7469,6 +7742,8 @@ mod tests {
         assert_eq!(status, HealthStatus::Ok);
         let metrics = metrics.expect("metrics present");
         assert_eq!(metrics["enrolled"], json!(false));
+        assert_eq!(metrics["capturesRunning"], json!(1));
+        assert_eq!(metrics["stagedUnpublished"], json!(0));
     }
 
     /// backup.status answers honestly; backup.run refuses with the
@@ -7515,6 +7790,170 @@ mod tests {
         assert_eq!(err.header.ty, FrameType::Error);
         let body: ErrorBody = serde_json::from_slice(&err.body).unwrap();
         assert_eq!(body.code, "unknown_method");
+    }
+
+    fn backup_test_fixture() -> (
+        std::path::PathBuf,
+        EngramState,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        let source = path.join("capture-source");
+        std::fs::create_dir_all(source.join("tree")).unwrap();
+        std::fs::write(source.join("tree/data.bin"), vec![0x5a; 96_000]).unwrap();
+        let descriptor = path.join("capture-catalog.json");
+        std::fs::write(
+            &descriptor,
+            r#"{"schema_version":1,"module_id":"configs","entries":[
+                {"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"}
+            ]}"#,
+        )
+        .unwrap();
+        (path, state, source, descriptor)
+    }
+
+    fn staging_snapshot(
+        dir: &std::path::Path,
+    ) -> std::collections::BTreeMap<String, (u64, std::time::SystemTime)> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let metadata = entry.metadata().unwrap();
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    (metadata.len(), metadata.modified().unwrap()),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn capture_only_is_offline_and_publish_resumes_with_fresh_jwt() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        let jwt_path = path.join("account.jwt");
+        std::fs::write(&jwt_path, "stale-at-capture").unwrap();
+        let mut params = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "workerUrl": cloud.base_url,
+            "jwtPath": jwt_path,
+            "captureOnly": true,
+        });
+
+        let captured = state.backup_run(&params).unwrap();
+        assert_eq!(captured["published"], json!(false));
+        assert_eq!(cloud.request_count(), 0, "captureOnly must perform no HTTP");
+        let (health_detail, health_metrics) = state.health_report();
+        assert_eq!(health_metrics["enrolled"], json!(true));
+        assert_eq!(health_metrics["stagedUnpublished"], json!(1));
+        assert!(health_detail.contains("staged=1"));
+        assert!(health_detail.contains("lastPublished=none"));
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        let staging_dir = path.join("staging").join(hex16(&generation.pub_id));
+        let before = staging_snapshot(&staging_dir);
+
+        std::fs::write(&jwt_path, "fresh-at-publish").unwrap();
+        params["captureOnly"] = json!(false);
+        cloud.set_head(ks.device_pseudonym, generation.commit_hash);
+        let published = state.backup_publish(&params).unwrap();
+        assert_eq!(published["generation"], json!(generation.device_seq));
+        assert_eq!(published["published"], json!(true));
+        assert_eq!(
+            staging_snapshot(&staging_dir),
+            before,
+            "publish must not restage chunks"
+        );
+        assert!(cloud.request_count() > 0);
+        assert!(
+            cloud
+                .bearers()
+                .iter()
+                .all(|bearer| bearer == "fresh-at-publish"),
+            "every cloud request in one publication must use the freshly read token"
+        );
+        let stats = state.store.as_ref().unwrap().generation_stats().unwrap();
+        assert_eq!(stats.staged, 1, "resume publish must not recapture");
+        assert_eq!(stats.staged_unpublished, 0);
+        assert_eq!(
+            state.backup_publish(&params).unwrap_err().0,
+            "nothing_to_publish"
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn backup_run_publish_failure_is_prefixed_and_leaves_staged_generation() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let dead_address = listener.local_addr().unwrap();
+        drop(listener);
+        let error = state
+            .backup_run(&json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "workerUrl": format!("http://{dead_address}"),
+                "accountJwt": "unreachable-test",
+            }))
+            .unwrap_err();
+        assert!(
+            error.0.starts_with("publish_"),
+            "unexpected code: {error:?}"
+        );
+        let status = state.status(&json!({"captureOnly": true}));
+        assert_eq!(status["lastGeneration"]["published"], json!(false));
+        assert_eq!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .generation_stats()
+                .unwrap()
+                .staged_unpublished,
+            1
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn backup_publish_reports_missing_staging_with_recapture_guidance() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        state
+            .backup_run(&json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
+            .unwrap();
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        std::fs::remove_dir_all(path.join("staging").join(hex16(&generation.pub_id))).unwrap();
+        let (code, detail) = state.backup_publish(&json!({})).unwrap_err();
+        assert_eq!(code, "staging_missing");
+        assert!(detail.contains("re-run backup.run"));
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
     }
 
     fn sweeper_test_keystore() -> keystore::Keystore {
@@ -7667,6 +8106,7 @@ mod tests {
             commit_hash: [8; 32],
             manifest_object_id: [9; 16],
             key_epoch: 0,
+            published: false,
         };
         let context = engram_core::envelope::ObjectContext {
             account_id: ks.account_id,
@@ -7806,13 +8246,19 @@ mod tests {
                 keystore: Some(keystore),
                 connection_file_path,
                 run_slot: Default::default(),
+                active_run: Default::default(),
             },
         )
     }
 
+    type SimPublishedHead = std::sync::Arc<std::sync::Mutex<Option<([u8; 16], [u8; 32])>>>;
+
     struct SimCloud {
         base_url: String,
         chain: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+        requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        bearers: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        head: SimPublishedHead,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
@@ -7825,13 +8271,25 @@ mod tests {
             listener.set_nonblocking(true).unwrap();
             let address = listener.local_addr().unwrap();
             let chain = std::sync::Arc::new(std::sync::Mutex::new(chain));
+            let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let bearers = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let head = std::sync::Arc::new(std::sync::Mutex::new(None));
             let stop = std::sync::Arc::new(AtomicBool::new(false));
             let thread_chain = std::sync::Arc::clone(&chain);
+            let thread_requests = std::sync::Arc::clone(&requests);
+            let thread_bearers = std::sync::Arc::clone(&bearers);
+            let thread_head = std::sync::Arc::clone(&head);
             let thread_stop = std::sync::Arc::clone(&stop);
             let thread = std::thread::spawn(move || {
                 while !thread_stop.load(std::sync::atomic::Ordering::Acquire) {
                     match listener.accept() {
-                        Ok((stream, _)) => sim_cloud_serve(stream, &thread_chain),
+                        Ok((stream, _)) => sim_cloud_serve(
+                            stream,
+                            &thread_chain,
+                            &thread_requests,
+                            &thread_bearers,
+                            &thread_head,
+                        ),
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(std::time::Duration::from_millis(1));
                         }
@@ -7845,6 +8303,9 @@ mod tests {
             Self {
                 base_url: format!("http://{address}"),
                 chain,
+                requests,
+                bearers,
+                head,
                 stop,
                 thread: Some(thread),
             }
@@ -7860,6 +8321,18 @@ mod tests {
 
         fn set_chain(&self, chain: Vec<Vec<u8>>) {
             *self.chain.lock().unwrap() = chain;
+        }
+
+        fn request_count(&self) -> usize {
+            self.requests.load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        fn bearers(&self) -> Vec<String> {
+            self.bearers.lock().unwrap().clone()
+        }
+
+        fn set_head(&self, device: [u8; 16], commit: [u8; 32]) {
+            *self.head.lock().unwrap() = Some((device, commit));
         }
     }
 
@@ -7877,6 +8350,9 @@ mod tests {
     fn sim_cloud_serve(
         mut stream: std::net::TcpStream,
         chain: &std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+        requests: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        bearers: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        head: &SimPublishedHead,
     ) {
         use std::io::{Read, Write};
         // BSD-family sockets inherit the listener's non-blocking flag on
@@ -7910,13 +8386,35 @@ mod tests {
             }
         };
         let header = String::from_utf8_lossy(&request[..header_end]);
+        requests.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if let Some(bearer) = header.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("authorization")
+                .then(|| value.trim().strip_prefix("Bearer ").map(str::to_string))
+                .flatten()
+        }) {
+            bearers.lock().unwrap().push(bearer);
+        }
         let path = header
             .lines()
             .next()
             .and_then(|line| line.split_whitespace().nth(1))
             .unwrap_or("");
         let (status, body) = if path.contains("/state") {
-            (200, br#"{"generation":0}"#.to_vec())
+            let heads = head
+                .lock()
+                .unwrap()
+                .map(|(device, commit)| json!({ hex16(&device): { "commitHash": hex32(&commit) } }))
+                .unwrap_or_else(|| json!({}));
+            (
+                200,
+                serde_json::to_vec(&json!({
+                    "generation": 0,
+                    "sessionIndexIncomplete": false,
+                    "heads": heads,
+                }))
+                .unwrap(),
+            )
         } else if path.contains("/chain") {
             let mut body = Vec::new();
             for record in chain.lock().unwrap().iter() {
@@ -7926,22 +8424,21 @@ mod tests {
             (200, body)
         } else if path.contains("/op") {
             let body = &request[header_end..];
-            let record = if body.len() >= 4 {
+            if body.len() >= 4 {
                 let signed_len = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
-                body.get(4 + signed_len..).map(|wire| wire.to_vec())
-            } else {
-                None
-            };
-            match record.filter(|wire| engram_core::control::record_from_bytes(wire).is_some()) {
-                Some(record) => {
+                if let Some(record) = body
+                    .get(4 + signed_len..)
+                    .filter(|wire| engram_core::control::record_from_bytes(wire).is_some())
+                {
                     let mut current = chain.lock().unwrap();
-                    if !current.iter().any(|existing| existing == &record) {
-                        current.push(record);
+                    if !current.iter().any(|existing| existing == record) {
+                        current.push(record.to_vec());
                     }
-                    (200, br#"{}"#.to_vec())
                 }
-                None => (400, br#"{}"#.to_vec()),
             }
+            (200, br#"{"ok":"head_cas"}"#.to_vec())
+        } else if path.contains("/wrapper/") || path.contains("/o/") {
+            (200, br#"{}"#.to_vec())
         } else {
             (404, br#"{}"#.to_vec())
         };
@@ -8548,6 +9045,7 @@ mod tests {
             vec![
                 BACKUP_STATUS_OP,
                 BACKUP_RUN_OP,
+                BACKUP_PUBLISH_OP,
                 RESTORE_RUN_OP,
                 RESTORE_UNIT_OP,
                 GC_UNQUARANTINE_OP,

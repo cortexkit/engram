@@ -116,6 +116,10 @@ fn spawn_engram_module(subc_connection_file: &Path) -> ModuleProcess {
         .arg("--subc")
         .arg(subc_connection_file)
         .env("SUBC_MODULE_ID", MODULE_ID)
+        .env(
+            "XDG_CONFIG_HOME",
+            subc_connection_file.parent().unwrap().join("config"),
+        )
         .stderr(process::Stdio::inherit())
         .kill_on_drop(true);
     let child = command.spawn().expect("spawn ck-engram");
@@ -286,7 +290,7 @@ async fn skeleton_round_trips_backup_status_over_the_wire() {
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(body["result"]["enrolled"], serde_json::json!(false));
     assert_eq!(body["result"]["stage"]["backup"], serde_json::json!("not_enrolled"));
-    assert_eq!(body["result"]["stage"]["resume"], serde_json::json!("not_available"));
+    assert_eq!(body["result"]["stage"]["resume"], serde_json::json!("nothing_to_publish"));
 }
 
 /// Stop-loudly on the wire: mutates refuse with typed errors while
@@ -295,7 +299,11 @@ async fn skeleton_round_trips_backup_status_over_the_wire() {
 async fn skeleton_mutates_refuse_and_unknown_method_names_itself() {
     let (_daemon, _module, mut consumer, route_channel) = open_engram_route().await;
 
-    for (corr, method) in [(10u64, "backup.run"), (11, "restore.run")] {
+    for (corr, method) in [
+        (10u64, "backup.run"),
+        (11, "backup.publish"),
+        (12, "restore.run"),
+    ] {
         let frame = route_request(
             &mut consumer,
             route_channel,
@@ -311,7 +319,7 @@ async fn skeleton_mutates_refuse_and_unknown_method_names_itself() {
     let frame = route_request(
         &mut consumer,
         route_channel,
-        12,
+        13,
         serde_json::json!({ "method": "bogus.op", "params": {} }),
     )
     .await;
@@ -325,7 +333,7 @@ async fn skeleton_mutates_refuse_and_unknown_method_names_itself() {
     let frame = route_request(
         &mut consumer,
         route_channel,
-        13,
+        14,
         serde_json::json!({ "method": "engram.enroll", "params": {"localOnly": true} }),
     )
     .await;
@@ -404,6 +412,7 @@ async fn enroll_and_backup_over_the_wire() {
         serde_json::json!({ "method": "backup.run", "params": {
             "descriptorPath": descriptor_path.to_string_lossy(),
             "sourceRoot": src.to_string_lossy(),
+            "captureOnly": true,
         }}),
     )
     .await;
@@ -430,6 +439,7 @@ async fn enroll_and_backup_over_the_wire() {
         serde_json::json!({ "method": "backup.run", "params": {
             "descriptorPath": descriptor_path.to_string_lossy(),
             "sourceRoot": src.to_string_lossy(),
+            "captureOnly": true,
         }}),
     )
     .await;
@@ -454,6 +464,7 @@ async fn enroll_and_backup_over_the_wire() {
     assert_eq!(body["result"]["enrolled"], serde_json::json!(true));
     assert_eq!(body["result"]["account"], serde_json::json!(account));
     assert_eq!(body["result"]["stage"]["backup"], serde_json::json!("enrolled_local_only"));
+    assert_eq!(body["result"]["stage"]["resume"], serde_json::json!("backup.publish"));
     assert_eq!(body["result"]["lastGeneration"]["generation"], serde_json::json!(2));
     assert_eq!(body["result"]["staleness"], serde_json::json!("fresh"));
 
@@ -636,6 +647,7 @@ async fn selective_restore_filters_entries_and_fails_closed() {
         serde_json::json!({ "method": "backup.run", "params": {
             "descriptorPath": descriptor_path.to_string_lossy(),
             "sourceRoot": src.to_string_lossy(),
+            "captureOnly": true,
         }}),
     )
     .await;
@@ -1058,6 +1070,7 @@ async fn verify_catches_corruption() {
         serde_json::json!({ "method": "backup.run", "params": {
             "descriptorPath": descriptor_path.to_string_lossy(),
             "sourceRoot": src.to_string_lossy(),
+            "captureOnly": true,
         }}),
     )
     .await;
@@ -1153,7 +1166,7 @@ async fn fleet_discovery_backup() {
         &mut consumer,
         route,
         51,
-        serde_json::json!({ "method": "backup.run", "params": {} }),
+        serde_json::json!({ "method": "backup.run", "params": {"captureOnly": true} }),
     )
     .await;
     assert_eq!(

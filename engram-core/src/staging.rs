@@ -43,6 +43,23 @@ pub struct StagedItem {
     pub chunks: Vec<ChunkRef>,
 }
 
+/// Cloud head persisted with a publication plan so retries bind the same CAS.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StagedCommitRef {
+    pub object_id: [u8; 16],
+    pub commit_hash: [u8; 32],
+    pub key_epoch: u32,
+    pub encoding_id: u8,
+}
+
+/// Immutable cloud inputs chosen when the signed generation is built.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PublicationPlan {
+    pub upload_ids: Vec<[u8; 16]>,
+    pub pin_ids: Vec<[u8; 16]>,
+    pub expected_head: Option<StagedCommitRef>,
+}
+
 /// The staging journal: the would-be commit body plus enough state to
 /// resume (§7 STAGED). Serialized, then sealed under the INDEX role.
 #[derive(Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -55,6 +72,11 @@ pub struct Journal {
     /// it and the generation is honestly labelled incomplete-for-these.
     #[serde(default)]
     pub skipped: BTreeMap<String, String>,
+    /// Dedup decision and predecessor persisted with the staged generation.
+    /// A resumed publication must reserve and CAS the same sets even after the
+    /// local cache or cloud head has changed.
+    #[serde(default)]
+    pub publication: Option<PublicationPlan>,
     /// Set only when every object is sealed and fsynced — the STAGED
     /// barrier. An unset flag on resume means CAPTURING crashed:
     /// discard and restart (§7 crash table).

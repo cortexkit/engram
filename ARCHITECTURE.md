@@ -52,13 +52,14 @@
 
 **Publish (Upload & Commit):**
 
-1. Initiate the publication request using the cloud HTTP client — `engram-module/src/cloud.rs`
-2. Request space reservation on the Account DO using device credentials — `engram-core/src/client_ops.rs` & `engram-worker/src/account_do.rs`
-3. Upload actual ciphertext blocks to R2, utilizing the two-step claim-finalize PUT handshake (`/put-claim` and `/put-finalize`) via the Worker edge to verify upload bindings — `engram-worker/src/objects.rs`
-4. Write a signed `PUB_INTENT` journal record (type `KIND_INTENT`) to the cloud journal before committing the manifest head — `engram-module/src/cloud.rs`
-5. Execute the `MANIFEST_HEAD_CAS` request to atomically advance the device's head cell, finalize the reservation, and prune the finalized reservation children — `engram-core/src/cloud/gateway.rs`
-6. Perform readback verification to reconcile the head state (Land vs Retry vs Equivocation) — `engram-module/src/cloud.rs`
-7. Write the `KIND_LANDED` journal record if the publish succeeded, and mark the generation as published in the local SQLite store — `engram-store/src/lib.rs`
+1. After capture is durably staged, read the cloud JWT fresh and publish either inline from `backup.run` or later with `backup.publish` without recapturing — `engram-module/src/main.rs`
+2. Initiate the publication request using the cloud HTTP client — `engram-module/src/cloud.rs`
+3. Request space reservation on the Account DO using device credentials — `engram-core/src/client_ops.rs` & `engram-worker/src/account_do.rs`
+4. Upload actual ciphertext blocks to R2, utilizing the two-step claim-finalize PUT handshake (`/put-claim` and `/put-finalize`) via the Worker edge to verify upload bindings — `engram-worker/src/objects.rs`
+5. Write a signed `PUB_INTENT` journal record (type `KIND_INTENT`) to the cloud journal before committing the manifest head — `engram-module/src/cloud.rs`
+6. Execute the `MANIFEST_HEAD_CAS` request to atomically advance the device's head cell, finalize the reservation, and prune the finalized reservation children — `engram-core/src/cloud/gateway.rs`
+7. Perform readback verification to reconcile the head state (Land vs Retry vs Equivocation) — `engram-module/src/cloud.rs`
+8. Write the `KIND_LANDED` journal record if the publish succeeded, and mark the generation as published in the local SQLite store — `engram-store/src/lib.rs`
 
 **Restore:**
 
@@ -141,7 +142,7 @@
 **ck-engram Daemon:**
 - Location: `engram-module/src/main.rs`
 - Triggers: Spawned by fleet process launcher (`subc`).
-- Responsibilities: Parses CLI arguments, authenticates with subc, handles Hello handshake, registers management status operations (`backup.status`, `backup.run`, `restore.run`, `gc.run`), and loops TCP stream for inbound control messages.
+- Responsibilities: Parses CLI arguments, authenticates with subc, handles Hello handshake, registers management status operations (`backup.status`, `backup.run`, `backup.publish`, `restore.run`, `gc.run`), and loops TCP stream for inbound control messages.
 
 **Cloud Plane Worker Edge:**
 - Location: `engram-worker/src/lib.rs`

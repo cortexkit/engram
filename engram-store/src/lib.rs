@@ -454,6 +454,15 @@ pub struct GenerationRow {
     /// Epoch whose BMK sealed this generation's manifest and chunks.
     /// Legacy rows default to epoch zero during migration.
     pub key_epoch: u32,
+    pub published: bool,
+}
+
+/// Counts used by status and health without loading generation payloads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GenerationStats {
+    pub staged: u64,
+    pub staged_unpublished: u64,
+    pub last_published: Option<u64>,
 }
 
 /// A restore-journal row (§9).
@@ -744,9 +753,25 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
-    /// One generation by seq (latest when None): (device_seq, pub_id,
-    /// commit_hash, manifest_object_id, key_epoch).
+    /// One generation by seq (latest when None).
     pub fn generation(&self, seq: Option<u64>) -> Result<Option<GenerationRow>, EngramStoreError> {
+        self.query_generation(seq, false)
+    }
+
+    /// Select an unpublished generation by sequence, or the newest one when
+    /// no sequence is supplied.
+    pub fn unpublished_generation(
+        &self,
+        seq: Option<u64>,
+    ) -> Result<Option<GenerationRow>, EngramStoreError> {
+        self.query_generation(seq, true)
+    }
+
+    fn query_generation(
+        &self,
+        seq: Option<u64>,
+        unpublished_only: bool,
+    ) -> Result<Option<GenerationRow>, EngramStoreError> {
         let row = self.inner.with_conn(|conn| {
             let map = |r: &rusqlite::Row<'_>| {
                 Ok((
@@ -755,28 +780,46 @@ impl EngramStore {
                     r.get::<_, Vec<u8>>(2)?,
                     r.get::<_, Vec<u8>>(3)?,
                     r.get::<_, i64>(4)? as u32,
+                    r.get::<_, i64>(5)? != 0,
                 ))
             };
-            Ok(match seq {
-                Some(s) => conn
+            let row = match (seq, unpublished_only) {
+                (Some(s), true) => conn
                     .query_row(
-                        "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch
+                        "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, published
+                         FROM generations WHERE device_seq = ?1 AND published = 0",
+                        params![s as i64],
+                        map,
+                    )
+                    .ok(),
+                (Some(s), false) => conn
+                    .query_row(
+                        "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, published
                          FROM generations WHERE device_seq = ?1",
                         params![s as i64],
                         map,
                     )
                     .ok(),
-                None => conn
+                (None, true) => conn
                     .query_row(
-                        "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch
+                        "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, published
+                         FROM generations WHERE published = 0 ORDER BY device_seq DESC LIMIT 1",
+                        [],
+                        map,
+                    )
+                    .ok(),
+                (None, false) => conn
+                    .query_row(
+                        "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, published
                          FROM generations ORDER BY device_seq DESC LIMIT 1",
                         [],
                         map,
                     )
                     .ok(),
-            })
+            };
+            Ok(row)
         })?;
-        Ok(row.map(|(seq, pub_id, hash, moid, key_epoch)| {
+        Ok(row.map(|(seq, pub_id, hash, moid, key_epoch, published)| {
             let mut p = [0u8; 16];
             p.copy_from_slice(&pub_id);
             let mut h = [0u8; 32];
@@ -789,8 +832,53 @@ impl EngramStore {
                 commit_hash: h,
                 manifest_object_id: m,
                 key_epoch,
+                published,
             }
         }))
+    }
+
+    /// The newest published predecessor of `device_seq`, if one exists.
+    pub fn published_generation_before(
+        &self,
+        device_seq: u64,
+    ) -> Result<Option<GenerationRow>, EngramStoreError> {
+        let seq = self.inner.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT MAX(device_seq) FROM generations
+                     WHERE published = 1 AND device_seq < ?1",
+                    params![device_seq as i64],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .ok()
+                .flatten()
+                .map(|value| value as u64))
+        })?;
+        match seq {
+            Some(seq) => self.generation(Some(seq)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn generation_stats(&self) -> Result<GenerationStats, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*),
+                            COALESCE(SUM(CASE WHEN published = 0 THEN 1 ELSE 0 END), 0),
+                            MAX(CASE WHEN published = 1 THEN device_seq END)
+                     FROM generations",
+                    [],
+                    |row| {
+                        Ok(GenerationStats {
+                            staged: row.get::<_, i64>(0)? as u64,
+                            staged_unpublished: row.get::<_, i64>(1)? as u64,
+                            last_published: row.get::<_, Option<i64>>(2)?.map(|value| value as u64),
+                        })
+                    },
+                )
+            })
+            .map_err(Into::into)
     }
 
     /// The latest generation row: (device_seq, commit_hash, published).
@@ -2360,6 +2448,35 @@ mod tests {
         assert!(!published);
         assert_eq!(s.generation(Some(seq1)).unwrap().unwrap().key_epoch, 0);
         assert_eq!(s.generation(Some(seq2)).unwrap().unwrap().key_epoch, 1);
+        assert_eq!(
+            s.unpublished_generation(None).unwrap().unwrap().device_seq,
+            seq2
+        );
+        assert_eq!(
+            s.generation_stats().unwrap(),
+            GenerationStats {
+                staged: 2,
+                staged_unpublished: 2,
+                last_published: None
+            }
+        );
+        s.mark_generation_published(seq1).unwrap();
+        assert_eq!(
+            s.published_generation_before(seq2)
+                .unwrap()
+                .unwrap()
+                .device_seq,
+            seq1
+        );
+        assert_eq!(
+            s.generation_stats().unwrap(),
+            GenerationStats {
+                staged: 2,
+                staged_unpublished: 1,
+                last_published: Some(seq1)
+            }
+        );
+        assert!(s.unpublished_generation(Some(seq1)).unwrap().is_none());
         // Duplicate pub_id refused (one generation per publication).
         assert!(s
             .record_generation([2; 16], [0xA3; 32], [0xB3; 16], 1, 1, 1)
