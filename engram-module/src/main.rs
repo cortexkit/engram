@@ -7287,14 +7287,15 @@ async fn scheduler_loop(state: Arc<EngramState>) {
             .and_then(|s| s.unpublished_count().ok())
             .unwrap_or(0);
         if staged_backlog >= 3 {
-            // Drain, do not just skip: attempt to publish the OLDEST backlog
-            // generation. A healthy one lands and drains; one broken by a
-            // poisoned dedup plan fails stale_dedup_plan and deletes itself
-            // (publish_generation's self-heal), also draining. Without this the
-            // gate would skip capture forever on a backlog of generations that
-            // can never publish (their pins reference never-uploaded objects) —
-            // the deadlock that stranded gens 30-32. Gated on upload/mint so an
-            // offline box just waits.
+            // Drain, do not just skip: walk the backlog OLDEST-first. A healthy
+            // generation publishes and drains; one broken by a poisoned dedup
+            // plan fails stale_dedup_plan and deletes itself (publish_generation's
+            // self-heal), also draining. Without this the gate could skip capture
+            // forever when backlog generations reference never-uploaded objects.
+            // (backup_publish with no generation targets the NEWEST unpublished,
+            // which would retry a healthy fresh capture while broken older ones
+            // pin the count — hence the explicit ascending walk.) Gated on
+            // upload/mint so an offline box just waits.
             let can_publish = matches!(
                 engram_core::scheduler::upload_gate(&inputs),
                 engram_core::scheduler::UploadGate::Upload
@@ -7302,21 +7303,47 @@ async fn scheduler_loop(state: Arc<EngramState>) {
                 .zip(state.enrollment())
                 .is_some_and(|(target, ks)| target.ensure_worker_token(&ks).is_ok());
             if can_publish {
-                let drain_state = Arc::clone(&state);
-                let outcome = tokio::task::spawn_blocking(move || {
-                    drain_state.backup_publish(&serde_json::json!({}))
-                })
-                .await;
-                match outcome {
-                    Ok(Ok(response)) => eprintln!(
-                        "engram scheduler: drained backlog generation {} (published)",
-                        response["generation"]
-                    ),
-                    Ok(Err((code, msg))) => eprintln!(
-                        "engram scheduler: backlog drain failed [{code}]: {msg}"
-                    ),
-                    Err(join) => {
-                        eprintln!("engram scheduler: backlog drain panicked: {join}")
+                // Drain OLDEST-first: backup_publish with no generation targets
+                // the NEWEST unpublished (query_generation is DESC), which would
+                // retry a healthy fresh capture forever while the broken older
+                // generations (poisoned dedup pins) pin the count. Walk the
+                // backlog ascending; a stale_dedup_plan failure self-deletes its
+                // generation (publish_generation's self-heal) and the walk moves
+                // on; any other outcome stops the walk for this tick (a healthy
+                // gen published and drained, or a transient failure to retry
+                // next tick). Either way the count makes progress.
+                let unpublished = state
+                    .store
+                    .as_ref()
+                    .and_then(|s| s.list_unpublished_generations().ok())
+                    .unwrap_or_default();
+                for row in unpublished {
+                    let drain_state = Arc::clone(&state);
+                    let seq = row.device_seq;
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        drain_state.backup_publish(&serde_json::json!({ "generation": seq }))
+                    })
+                    .await;
+                    match outcome {
+                        Ok(Ok(response)) => {
+                            eprintln!(
+                                "engram scheduler: drained backlog generation {} (published)",
+                                response["generation"]
+                            );
+                            break;
+                        }
+                        Ok(Err((code, msg))) => {
+                            eprintln!(
+                                "engram scheduler: backlog drain gen {seq} failed [{code}]: {msg}"
+                            );
+                            if code != "stale_dedup_plan" {
+                                break;
+                            }
+                        }
+                        Err(join) => {
+                            eprintln!("engram scheduler: backlog drain panicked: {join}");
+                            break;
+                        }
                     }
                 }
             }
