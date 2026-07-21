@@ -184,6 +184,26 @@ impl CloudTarget {
     pub fn discard_worker_token(&self) {
         *self.token.lock().expect("worker token mutex") = None;
     }
+
+    /// Structural stale-credential detection for cached worker tokens.
+    /// 401 covers expiry/rejection; the text probes cover the gateway's
+    /// typed refusals whose HTTP status is not 401: stale generation and
+    /// stale control head surface as 403 "request verification failed",
+    /// and reseed freezes as 409 preconditions. All of them mean the
+    /// captured mint credentials or the cached token no longer match the
+    /// account's state, so the token must be dropped and re-minted from
+    /// fresh keystore state rather than retried.
+    pub(crate) fn maybe_discard_stale_token(&self, status: u16, text: &str) {
+        let text = text.to_ascii_lowercase();
+        if status == 401
+            || text.contains("generation mismatch")
+            || text.contains("request verification failed")
+            || text.contains("stale")
+            || text.contains("reseed")
+        {
+            self.discard_worker_token();
+        }
+    }
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -499,9 +519,7 @@ impl CloudTarget {
         if resp.status().as_u16() != 200 {
             let status = resp.status().as_u16();
             let text = resp.text().unwrap_or_default();
-            if status == 401 || text.to_ascii_lowercase().contains("generation mismatch") {
-                self.discard_worker_token();
-            }
+            self.maybe_discard_stale_token(status, &text);
             return Err(CloudError::Rejected(status, text));
         }
 
@@ -551,9 +569,7 @@ impl CloudTarget {
         let status = resp.status().as_u16();
         let text = resp.text().unwrap_or_default();
         if status != 200 {
-            if status == 401 || text.to_ascii_lowercase().contains("generation mismatch") {
-                self.discard_worker_token();
-            }
+            self.maybe_discard_stale_token(status, &text);
             return Err(CloudError::Rejected(status, text));
         }
         serde_json::from_str(&text).map_err(|e| CloudError::Http(format!("bad json: {e}")))
@@ -1579,9 +1595,7 @@ impl CloudTarget {
         let status = resp.status().as_u16();
         let text = resp.text().unwrap_or_default();
         if status != 200 {
-            if status == 401 || text.to_ascii_lowercase().contains("generation mismatch") {
-                self.discard_worker_token();
-            }
+            self.maybe_discard_stale_token(status, &text);
             return Err(CloudError::Rejected(status, text));
         }
         serde_json::from_str(&text).map_err(|e| CloudError::Http(format!("bad json: {e}")))
@@ -1638,9 +1652,7 @@ impl CloudTarget {
         let status = resp.status().as_u16();
         if status != 200 {
             let text = resp.text().unwrap_or_default();
-            if status == 401 || text.to_ascii_lowercase().contains("generation mismatch") {
-                self.discard_worker_token();
-            }
+            self.maybe_discard_stale_token(status, &text);
             return Err(CloudError::Rejected(status, text));
         }
         Ok(())

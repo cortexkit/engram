@@ -843,6 +843,28 @@ pub struct ReservationRow {
     pub expires_do_ms: u64,
 }
 
+/// Server-side ceiling on a signed request's declared freshness window
+/// (§2A: proofs are ~2-minute artifacts). Without this cap a captured
+/// envelope with an attacker-chosen distant `expiry_do_ms` would stay
+/// replayable until that expiry AND pin its nonce in the durable nonce
+/// map for the same unbounded window. A small allowance above the
+/// client's 120s covers clock skew between client mint and DO receipt.
+pub const MAX_ENVELOPE_WINDOW_MS: u64 = 5 * 60 * 1_000;
+
+/// Envelope freshness, both directions: not yet expired (DO clock) and
+/// not declaring a window beyond the server ceiling.
+fn check_envelope_freshness(req: &SignedReq, now_do_ms: u64) -> Result<(), GatewayError> {
+    if now_do_ms >= req.expiry_do_ms {
+        return Err(GatewayError::Expired);
+    }
+    if req.expiry_do_ms.saturating_sub(now_do_ms) > MAX_ENVELOPE_WINDOW_MS {
+        return Err(GatewayError::Precondition(
+            "envelope expiry exceeds the freshness window",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum GatewayError {
     Malformed,
@@ -1598,9 +1620,7 @@ impl Gateway {
             .ok_or(GatewayError::Precondition("no account"))?;
         verify_req(req, op_body, roster, self.state.account_generation)
             .map_err(GatewayError::Req)?;
-        if req.expiry_do_ms <= now_do_ms {
-            return Err(GatewayError::Expired);
-        }
+        check_envelope_freshness(req, now_do_ms)?;
         if !self
             .state
             .session_index
@@ -1853,9 +1873,7 @@ impl Gateway {
         req: &SignedReq,
         now_do_ms: u64,
     ) -> Result<(), GatewayError> {
-        if now_do_ms >= req.expiry_do_ms {
-            return Err(GatewayError::Expired);
-        }
+        check_envelope_freshness(req, now_do_ms)?;
         if self.state.nonces.contains_key(&req.nonce) {
             return Err(GatewayError::NonceReplayed);
         }
@@ -1971,9 +1989,7 @@ impl Gateway {
         }
         let (req_wire, op_body) = rest.split_at(req_len);
         let req = req_from_bytes(req_wire).ok_or(GatewayError::Malformed)?;
-        if now_do_ms >= req.expiry_do_ms {
-            return Err(GatewayError::Expired);
-        }
+        check_envelope_freshness(&req, now_do_ms)?;
         if self.state.nonces.contains_key(&req.nonce) {
             return Err(GatewayError::NonceReplayed);
         }
@@ -4555,6 +4571,24 @@ mod tests {
         head: [u8; 32],
         nonce_seed: u8,
     ) -> Vec<u8> {
+        // In-window for tests running at now <= 100_000; suites that
+        // advance the clock further use signed_at with their real now.
+        signed_at(device, op, resource, op_body, head, nonce_seed, 0)
+    }
+
+    /// Like `signed`, but stamps a fresh in-window expiry relative to the
+    /// caller's simulated clock (the gateway enforces a server-side
+    /// ceiling on the declared window, so far-future expiries refuse).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn signed_at(
+        device: &SigningKey,
+        op: Operation,
+        resource: [u8; 32],
+        op_body: &[u8],
+        head: [u8; 32],
+        nonce_seed: u8,
+        now: u64,
+    ) -> Vec<u8> {
         let req = sign_req(
             device,
             [0xAA; 16],
@@ -4563,7 +4597,7 @@ mod tests {
             op_body,
             [nonce_seed; 16],
             [nonce_seed; 24],
-            1 << 60, // far-future expiry; the expiry test signs its own
+            now + 120_000,
             head,
             0,
         );
@@ -4584,6 +4618,54 @@ mod tests {
             panic!("genesis must create");
         };
         (gw, d, head)
+    }
+
+    /// The server bounds a request's declared freshness window: an
+    /// envelope naming a far-future expiry must refuse BEFORE any nonce
+    /// is inserted (else a captured proof stays replayable — and its
+    /// nonce durably pinned — for an attacker-chosen window).
+    #[test]
+    fn envelope_expiry_window_is_server_capped() {
+        let (mut gw, d, head) = fresh_with_genesis();
+        let lease_id = [0x4C; 16];
+        let req = sign_req(
+            &d,
+            [0xAA; 16],
+            Operation::LeaseAcquire,
+            [0; 32],
+            &lease_id,
+            [0x51; 16],
+            [0x51; 24],
+            200 + MAX_ENVELOPE_WINDOW_MS + 1,
+            head,
+            0,
+        );
+        let body = wire_body(&req, &lease_id);
+        assert_eq!(
+            gw.process(&body, 200),
+            Err(GatewayError::Precondition(
+                "envelope expiry exceeds the freshness window"
+            ))
+        );
+        assert!(
+            !gw.state.nonces.contains_key(&[0x51; 24]),
+            "refused envelope must not pin its nonce"
+        );
+        // The exact ceiling is legal.
+        let req = sign_req(
+            &d,
+            [0xAA; 16],
+            Operation::LeaseAcquire,
+            [0; 32],
+            &lease_id,
+            [0x52; 16],
+            [0x52; 24],
+            200 + MAX_ENVELOPE_WINDOW_MS,
+            head,
+            0,
+        );
+        let body = wire_body(&req, &lease_id);
+        assert!(gw.process(&body, 200).is_ok(), "ceiling-exact window is legal");
     }
 
     /// §2A.5a: with enforcement ON, genesis requires an attestation
@@ -5012,7 +5094,7 @@ mod tests {
         // a lapsed reservation cannot finalize.
         let day = 25 * 3600 * 1000;
         let op = reserve_body(1, 0, 7, 1000, &[obj]);
-        let body = signed(&d, Operation::ObjectReserve, [0; 32], &op, control_head, 25);
+        let body = signed_at(&d, Operation::ObjectReserve, [0; 32], &op, control_head, 25, day);
         assert_eq!(
             gw.process(&body, day).unwrap(),
             GatewayOk::ReservationState(3)
@@ -5020,13 +5102,14 @@ mod tests {
         assert_eq!(gw.state.used_bytes, 0, "expired bytes returned");
         assert_eq!(gw.state.objects[&obj].pin_count, 0, "expired pins released");
         let op = cas_body([0x01; 16], 1, 0, None, 0xE1);
-        let body = signed(
+        let body = signed_at(
             &d,
             Operation::ManifestHeadCas,
             [0; 32],
             &op,
             control_head,
             26,
+            day,
         );
         assert_eq!(
             gw.process(&body, day),
@@ -6218,7 +6301,7 @@ mod tests {
             &op2,
             [83; 16],
             [83; 24],
-            1 << 60,
+            120_000,
             control_head,
             1, // the new generation
         );
@@ -6309,7 +6392,7 @@ mod tests {
             &op,
             [90; 16],
             [90; 24],
-            1 << 60,
+            120_000,
             head2,
             0,
         );
@@ -6344,7 +6427,7 @@ mod tests {
             &op_r,
             [91; 16],
             [91; 24],
-            1 << 60,
+            120_000,
             head2,
             1,
         );
@@ -6371,7 +6454,7 @@ mod tests {
             &cbody,
             [92; 16],
             [92; 24],
-            1 << 60,
+            120_000,
             head2,
             1,
         );
@@ -6396,7 +6479,7 @@ mod tests {
             &op_r,
             [93; 16],
             [93; 24],
-            1 << 60,
+            120_000,
             head2,
             1,
         );
@@ -6602,7 +6685,7 @@ mod recovery_tests {
                 &wire,
                 [90; 16],
                 [90; 24],
-                1 << 60,
+                120_000,
                 control_head,
                 0,
             );
@@ -6623,7 +6706,7 @@ mod recovery_tests {
                 &wire,
                 [91; 16],
                 [91; 24],
-                1 << 60,
+                120_000,
                 control_head,
                 0,
             );
@@ -6685,13 +6768,14 @@ mod gc_tests {
         nonce: u8,
         now: u64,
     ) -> (u64, u64) {
-        let body = signed(
+        let body = signed_at(
             device,
             Operation::LeaseAcquire,
             [0; 32],
             &lease_id,
             head,
             nonce,
+            now,
         );
         let GatewayOk::LeaseAcquired {
             sweep_epoch,
@@ -6731,24 +6815,26 @@ mod gc_tests {
             },
         );
         let record_wire = record_to_bytes(&record);
-        let append = signed(
+        let append = signed_at(
             device,
             Operation::ControlHeadCas,
             head,
             &record_wire,
             head,
             append_nonce,
+            now,
         );
         gw.process(&append, now).unwrap();
         let new_head = record_hash(&record);
         let plan_body = plan.to_body().unwrap();
-        let execute = signed(
+        let execute = signed_at(
             device,
             Operation::GcPlanSubmit,
             plan.plan_digest,
             &plan_body,
             new_head,
             run_nonce,
+            now,
         );
         (new_head, gw.process(&execute, now))
     }
@@ -7156,13 +7242,14 @@ mod gc_tests {
         // The early D record remains in the chain. Release its failed
         // plan's lease, then acquire a fresh lease for a fresh D plan.
         head = d_head;
-        let release = signed(
+        let release = signed_at(
             &device,
             Operation::LeaseRelease,
             [0; 32],
             &d_lease,
             head,
             16,
+            early,
         );
         assert_eq!(
             gw.process(&release, early).unwrap(),
@@ -7248,7 +7335,7 @@ mod gc_tests {
         gw.state.objects.insert(other, row(ObjectType::Chunk, 2));
         gw.state.upload_seq_hi = 2;
         let op = pin_body(0, [8; 16], 3_600_000, &[other]);
-        let body = signed(&device, Operation::RestorePin, [0; 32], &op, head, 22);
+        let body = signed_at(&device, Operation::RestorePin, [0; 32], &op, head, 22, 3_600_101);
         gw.process(&body, 3_600_101).unwrap();
         assert_eq!(gw.state.objects[&id].pin_count, 0);
         assert!(gw.state.gc_protection_generation > generation_before);
@@ -7265,7 +7352,7 @@ mod gc_tests {
             },
         );
         let op = pin_body(0, [9; 16], 3_600_000, &[other]);
-        let body = signed(&device, Operation::RestorePin, [0; 32], &op, head, 23);
+        let body = signed_at(&device, Operation::RestorePin, [0; 32], &op, head, 23, 3_600_102);
         assert_eq!(
             gw.process(&body, 3_600_102),
             Err(GatewayError::Precondition(

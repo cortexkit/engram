@@ -568,7 +568,7 @@ mod tests {
             account_id: [0xAA; 16],
             control_head: [0; 32],
             account_generation: 0,
-            expiry_do_ms: 1 << 60,
+            expiry_do_ms: 120_000,
         };
         let mut nonce_n = 0u8;
         let mut nonce = || {

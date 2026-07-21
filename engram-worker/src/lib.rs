@@ -87,8 +87,8 @@ pub(crate) fn content_length_exceeds(declared: Option<u64>, limit: u64) -> bool 
 #[cfg(test)]
 mod guard_tests {
     use super::{
-        classify_edge_route, content_length_exceeds, operation_credential_denial, EdgeRoute,
-        MAX_PUT_BYTES,
+        account_route_credential_denial, classify_edge_route, content_length_exceeds,
+        operation_credential_denial, EdgeRoute, MAX_PUT_BYTES,
     };
     use crate::auth::CredentialProfile;
     use worker::Method;
@@ -139,6 +139,48 @@ mod guard_tests {
                 operation_credential_denial(CredentialProfile::AccountJwt, operation),
                 None,
                 "account-JWT policy for operation byte {operation}"
+            );
+        }
+    }
+
+    #[test]
+    fn destruction_routes_deny_worker_tokens_and_alias_routes_admit_them() {
+        // DELETE purge classifies onto the AccountDo forwarding path...
+        let segments = ["account", "0123456789abcdef0123456789abcdef", "purge"];
+        assert_eq!(
+            classify_edge_route(&Method::Delete, &segments),
+            EdgeRoute::AccountDo {
+                account_id: "0123456789abcdef0123456789abcdef",
+                route: "purge"
+            }
+        );
+        // ...where the deny table refuses worker tokens on the destruction
+        // class and admits them on the typed alias routes.
+        for route in ["purge", "gc-delete"] {
+            assert_eq!(
+                account_route_credential_denial(CredentialProfile::WorkerToken, route),
+                Some("worker_token_forbidden"),
+                "worker token must be denied on {route}"
+            );
+            assert_eq!(
+                account_route_credential_denial(CredentialProfile::AccountJwt, route),
+                None
+            );
+        }
+        for route in [
+            "op",
+            "authorize-session-op",
+            "session-register",
+            "session-retire",
+            "put-abort",
+            "gc-plan-preimage",
+            "state",
+            "chain",
+        ] {
+            assert_eq!(
+                account_route_credential_denial(CredentialProfile::WorkerToken, route),
+                None,
+                "worker token must stay admitted on {route}"
             );
         }
     }
@@ -292,6 +334,24 @@ pub(crate) fn operation_credential_denial(
         .then_some("worker_token_forbidden")
 }
 
+/// Route-level deny table for the account-DO forwarding path. Worker
+/// tokens are refused on the destruction class: gc-delete performs
+/// irreversible R2 deletion, and DELETE purge triggers the purge sweep
+/// whose only authorization is the purging flag itself (set by a signed
+/// op the worker token cannot carry) — so the edge credential check is
+/// the only profile gate on that trigger. Alias routes (session ops,
+/// put-abort, gc-plan-preimage) stay admitted: each calls a TYPED
+/// gateway method, never the generic op dispatcher, so a forbidden op
+/// byte smuggled onto them cannot reach its executor.
+pub(crate) fn account_route_credential_denial(
+    profile: auth::CredentialProfile,
+    route: &str,
+) -> Option<&'static str> {
+    (profile == auth::CredentialProfile::WorkerToken
+        && matches!(route, "gc-delete" | "purge"))
+        .then_some("worker_token_forbidden")
+}
+
 /// Route a request to the account's DO instance. The JWT gate runs
 /// HERE (Worker edge) so the DO only ever sees authenticated traffic;
 /// the DO then runs the §2A signed-request verification that actually
@@ -340,11 +400,11 @@ async fn forward_to_account_do(
     if account_hex != account_id {
         return Response::error("account mismatch", 403);
     }
-    if claims.is_worker_token() && route == "gc-delete" {
-        return Ok(Response::from_json(&serde_json::json!({
-            "code": "worker_token_forbidden"
-        }))?.with_status(403));
-    }
+        if let Some(code) = account_route_credential_denial(claims.profile, route) {
+            return Ok(Response::from_json(&serde_json::json!({
+                "code": code
+            }))?.with_status(403));
+        }
     if claims.is_worker_token() && route == "op" {
         let body = req.bytes().await?;
         let forbidden = body
@@ -492,5 +552,11 @@ async fn forward_device_auth(
     // The edge marker makes the account DO include this request in its
     // normal worker_requests/do_requests meter delta; no second edge event is
     // emitted here because that would double-count the same request.
-    stub.fetch_with_request(forwarded).await
+    let mut response = stub.fetch_with_request(forwarded).await?;
+    // The success body carries a bearer credential: forbid any cache layer
+    // from retaining it.
+    response
+        .headers_mut()
+        .set("Cache-Control", "no-store")?;
+    Ok(response)
 }

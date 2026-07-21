@@ -2352,7 +2352,9 @@ mod tests {
             account_id: [0xAA; 16],
             control_head: [0; 32],
             account_generation: 0,
-            expiry_do_ms: 1 << 60,
+            // In-window for the simulated clock (the gateway caps the
+            // declared freshness window server-side).
+            expiry_do_ms: 120_000,
         };
         let mut nonce = 0u8;
         let mut next_nonce = || {
@@ -2570,6 +2572,9 @@ mod tests {
         assert_eq!(gateway.process(&body, 100).unwrap(), GatewayOk::Reserved);
         roundtrip(&mut gateway, &mut sim);
         let future = 100 + GC_GRACE_MS + 100;
+        // The clock jumps past the GC grace; stamp an envelope expiry
+        // that is fresh RELATIVE to that clock (server-capped window).
+        context.expiry_do_ms = future + 120_000;
         let body = lease_acquire(&device, &context, [0x56; 16], next_nonce());
         assert!(matches!(
             gateway.process(&body, future),
