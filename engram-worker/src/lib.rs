@@ -145,7 +145,9 @@ mod guard_tests {
 
     #[test]
     fn destruction_routes_deny_worker_tokens_and_alias_routes_admit_them() {
-        // DELETE purge classifies onto the AccountDo forwarding path...
+        // DELETE purge is classified as an AccountDo forwarding route, where
+        // the route-level credential table can reject worker tokens before
+        // the purge trigger reaches the DO.
         let segments = ["account", "0123456789abcdef0123456789abcdef", "purge"];
         assert_eq!(
             classify_edge_route(&Method::Delete, &segments),

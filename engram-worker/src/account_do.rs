@@ -1249,7 +1249,16 @@ impl EngramAccountDo {
                         )
                         .await?;
                     }
-                    return Response::from_json(&payload);
+                    let mut response = Response::from_json(&payload)?;
+                    // A minted token is a bearer credential whichever route
+                    // carried the op (bearer-less /device-auth or a
+                    // WT-renewed /op): no cache layer may retain it.
+                    if payload.get("token").is_some() {
+                        response
+                            .headers_mut()
+                            .set("Cache-Control", "no-store")?;
+                    }
+                    return Ok(response);
                 }
                 Err(error) => {
                     self.drop_cache();

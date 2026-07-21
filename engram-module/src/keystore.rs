@@ -33,6 +33,12 @@ pub struct Keystore {
     /// Last-seen control-chain head + seq (the §2 persisted root).
     pub control_head: [u8; 32],
     pub control_seq: u64,
+    /// Last-known account generation (bumped by DO_RESEED). Signed ops
+    /// carry it and the executor fence demands equality, so the mint
+    /// path must use the live value: a hardcoded 0 would fail-closed
+    /// break unattended publish after any reseed.
+    #[serde(default)]
+    pub account_generation: u32,
     /// The GENESIS record's wire bytes — kept until the cloud half
     /// publishes it (engram.cloud-init), then retained as provenance.
     #[serde(default)]
@@ -156,6 +162,7 @@ impl KeystoreFile {
             wrapper_wire: out.wrapper_wire.clone(),
             roster_devices: vec![(out.device_key.verifying_key().to_bytes(), device_pseudonym)],
             cloud_purged: false,
+            account_generation: 0,
         };
         self.write_new(&ks)
     }
@@ -267,6 +274,23 @@ impl KeystoreFile {
     }
 
     /// Advance the root AND refresh the roster snapshot (chain sync).
+    /// Persist the account generation learned from a successful cloud
+    /// read. The mint path signs with this value (the §2A fence demands
+    /// equality), and post-reseed the daemon has no credential to read
+    /// /state until it can mint — so the persisted value is the only
+    /// bootstrap source after restart.
+    pub fn advance_account_generation(&self, generation: u32) -> Result<(), KeystoreError> {
+        let Some(mut ks) = self.load()? else {
+            return Err(KeystoreError::Malformed);
+        };
+        if ks.account_generation == generation {
+            return Ok(());
+        }
+        ks.account_generation = generation;
+        let body = serde_json::to_vec_pretty(&ks).expect("keystore serializes");
+        self.write_atomic(&body)
+    }
+
     pub fn advance_control_root_with_roster(
         &self,
         head: [u8; 32],
@@ -285,6 +309,12 @@ impl KeystoreFile {
             ks.roster_devices = roster_devices;
         }
         let body = serde_json::to_vec_pretty(&ks).expect("keystore serializes");
+        self.write_atomic(&body)
+    }
+
+    /// 0600 atomic write (temp + fsync + rename) — the single write path
+    /// for every keystore mutation.
+    fn write_atomic(&self, body: &[u8]) -> Result<(), KeystoreError> {
         let tmp = self.path.with_extension("tmp");
         {
             let mut fh = fs::File::create(&tmp)?;
@@ -293,7 +323,7 @@ impl KeystoreFile {
                 use std::os::unix::fs::PermissionsExt;
                 fh.set_permissions(fs::Permissions::from_mode(0o600))?;
             }
-            fh.write_all(&body)?;
+            fh.write_all(body)?;
             fh.sync_all()?;
         }
         fs::rename(&tmp, &self.path)?;

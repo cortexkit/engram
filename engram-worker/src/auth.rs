@@ -178,11 +178,16 @@ pub async fn verify_request_jwt(
         Some(header) => header,
         None => return Err(Response::error("invalid token", 401)),
     };
-    let typ = header["typ"].as_str().unwrap_or_default();
     // Closed two-profile envelope: the worker typ selects the worker
     // verifier; an absent typ or the RFC 7519 default selects the CKCRED
-    // account verifier; every OTHER typ is terminal here (no fallthrough
-    // to a verifier that never reads typ).
+    // account verifier; every OTHER typ — including a present non-string
+    // typ — is terminal here (no fallthrough to a verifier that never
+    // reads typ).
+    let typ = match &header["typ"] {
+        serde_json::Value::Null => "",
+        serde_json::Value::String(value) => value.as_str(),
+        _ => return Err(Response::error("invalid token", 401)),
+    };
     if !typ.is_empty()
         && typ != engram_core::worker_token::WORKER_TOKEN_TYP
         && !typ.eq_ignore_ascii_case("jwt")

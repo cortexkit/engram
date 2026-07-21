@@ -1563,6 +1563,7 @@ impl EngramState {
                 .map(|(pk, ps)| (*pk, *ps))
                 .collect(),
             cloud_purged: false,
+            account_generation: 0,
         };
         kf.store_recovered(&ks)
             .map_err(|e| ("keystore_failed".into(), format!("{e:?}")))?;
@@ -3536,6 +3537,14 @@ fn sync_chain(
         )
         .map_err(|e| ("keystore_failed".to_string(), format!("{e:?}")))?;
     }
+    // Best-effort generation persistence: the worker-token mint signs
+    // with the keystore's persisted generation (the §2A fence demands
+    // equality), so learn reseed bumps here — the one chokepoint every
+    // cloud op sequence passes through. A failed read is fine; the
+    // persisted value stands until a credentialed read succeeds.
+    if let Ok(generation) = target.current_generation(&ks.account_id) {
+        let _ = kf.advance_account_generation(generation);
+    }
     Ok(roster.head)
 }
 
@@ -4843,6 +4852,7 @@ impl EngramState {
                 .map(|(pk, ps)| (*pk, *ps))
                 .collect(),
             cloud_purged: false,
+            account_generation: 0,
         };
         kf.store_recovered(&ks)
             .map_err(|e| ("keystore_failed".to_string(), format!("{e:?}")))?;
@@ -8931,6 +8941,7 @@ mod tests {
             wrapper_wire: Vec::new(),
             roster_devices: Vec::new(),
             cloud_purged: false,
+            account_generation: 0,
         }
     }
 
@@ -9064,6 +9075,7 @@ mod tests {
             wrapper_wire: Vec::new(),
             roster_devices: Vec::new(),
             cloud_purged: false,
+            account_generation: 0,
         };
         let generation = engram_store::GenerationRow {
             device_seq: 7,

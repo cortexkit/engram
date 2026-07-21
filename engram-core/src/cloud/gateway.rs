@@ -1332,6 +1332,11 @@ impl Gateway {
             .get(&session_ref)
             .is_some_and(|existing| existing.state == 0)
         {
+            // The idempotent re-serve is still a signed operation: it must
+            // honor the same freshness window and nonce discipline as the
+            // registering path (a retrying client signs a fresh envelope, so
+            // uniformity costs nothing and keeps every signed op bounded).
+            self.consume_authorization_nonce(req, now_do_ms)?;
             self.refresh_session_index_fence();
             return Ok(GatewayOk::SessionRegistered {
                 session_ref,

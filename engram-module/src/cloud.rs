@@ -90,10 +90,14 @@ impl CloudTarget {
         }
         // No creds (bootstrap-era target) or mint refused: the JWT is
         // the only remaining credential; callers get its typed errors.
+        // A cached token is only usable here if it still has life left —
+        // presenting a known-expired token would trade a typed JWT error
+        // for a guaranteed 401.
         self.token
             .lock()
             .expect("worker token mutex")
             .as_ref()
+            .filter(|state| state.exp_unix > now)
             .map(|state| state.token.clone())
             .unwrap_or_else(|| self.jwt.clone())
     }
@@ -108,7 +112,11 @@ impl CloudTarget {
             device_seed: keystore.device_seed,
             account_id: keystore.account_id,
             control_head: keystore.control_head,
-            account_generation: 0,
+            // The live generation from the keystore: DeviceAuth is a
+            // non-bootstrap op, so the gateway fence demands equality —
+            // a hardcoded 0 would fail-closed break minting (and with it
+            // unattended publish) after the account's first reseed.
+            account_generation: keystore.account_generation,
         };
         *self.mint_creds.lock().expect("mint creds mutex") = Some(creds.clone());
         let now = now_ms() / 1_000;
