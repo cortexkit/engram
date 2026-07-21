@@ -7132,9 +7132,6 @@ where
     // staged-unpublished generation against the current published head and
     // retire the stale ones (row + dependents + staging dir). On a
     // never-published account nothing is swept (fail-safe).
-    if let (Some(kf), Some(store)) = (state.keystore.as_ref(), state.store.as_ref()) {
-        state.sweep_stale_generations(store, kf);
-    }
 
     // §14 scheduler: a background cadence loop sampling OS signals and
     // driving fleet captures. It lives exactly as long as the module
@@ -7261,6 +7258,14 @@ async fn scheduler_loop(state: Arc<EngramState>) {
         // pipeline state; at 3+ the scheduler captures nothing further and
         // says so, until publishes drain the backlog (backup.publish) or
         // the operator sweeps it.
+        // Sweep stale staged generations on every tick, BEFORE the count:
+        // the post-publish + boot sweeps miss generations staged after the
+        // last boot that never published (a publish outage), which would pin
+        // the count at >=3 and deadlock the scheduler. Never destroys on a
+        // never-published account.
+        if let (Some(store), Some(kf)) = (state.store.as_ref(), state.keystore.as_ref()) {
+            state.sweep_stale_generations(store, kf);
+        }
         let staged_backlog = state
             .store
             .as_ref()

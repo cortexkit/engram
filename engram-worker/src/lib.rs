@@ -556,9 +556,13 @@ async fn forward_device_auth(
     // emitted here because that would double-count the same request.
     let mut response = stub.fetch_with_request(forwarded).await?;
     // The success body carries a bearer credential: forbid any cache layer
-    // from retaining it.
-    response
-        .headers_mut()
-        .set("Cache-Control", "no-store")?;
+    // from retaining it. A Durable Object stub response carries IMMUTABLE
+    // headers (the Workers runtime throws "Can't modify immutable headers"
+    // on headers_mut), so rebuild it with a fresh, mutable header set
+    // instead of mutating in place.
+    let status = response.status_code();
+    let resp_body = response.bytes().await?;
+    let mut response = Response::from_bytes(resp_body)?.with_status(status);
+    response.headers_mut().set("Cache-Control", "no-store")?;
     Ok(response)
 }
