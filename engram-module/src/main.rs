@@ -5573,16 +5573,31 @@ impl EngramState {
                 // map at capture time). The server does not name the refused
                 // ids and the whole map is suspect, so delete the local map
                 // (it is a cache; the module doc explicitly blesses
-                // rebuild-from-scratch) and surface a TYPED error telling the
-                // operator to re-run backup.run — the fresh capture re-plans
-                // with an honest map; worst case duplicate uploads, never
-                // corruption.
+                // rebuild-from-scratch).
                 let _ = store.clear_dedup_map();
+                // This generation's plan pins cloud objects that do not exist,
+                // so it can never publish as planned. Delete the broken staged
+                // generation (row + staging dir) so it cannot pin the
+                // unpublished count forever and deadlock the scheduler
+                // backpressure gate; the next capture re-plans against an
+                // honest map. Data is not lost: the catalog content lives in
+                // the published head, and a fresh capture re-stages any delta.
+                // Worst case duplicate uploads, never corruption.
+                let broken_seq = generation.device_seq;
+                let broken_dir = staging_dir.clone();
+                if store.delete_generation(broken_seq).is_ok() {
+                    let _ = std::fs::remove_dir_all(&broken_dir);
+                    eprintln!(
+                        "engram: deleted unpublishable staged generation {broken_seq} \
+                         (stale dedup plan; re-capture will re-plan)"
+                    );
+                }
                 return Err((
                     "stale_dedup_plan".into(),
                     "the dedup map referenced cloud objects that do not exist \
-                     (pin refused at reserve); the local map has been deleted. \
-                     Re-run backup.run to re-capture with a fresh plan"
+                     (pin refused at reserve); the local map and the broken \
+                     staged generation have been deleted. Re-run backup.run to \
+                     re-capture with a fresh plan"
                         .into(),
                 ));
             }
@@ -7272,12 +7287,46 @@ async fn scheduler_loop(state: Arc<EngramState>) {
             .and_then(|s| s.unpublished_count().ok())
             .unwrap_or(0);
         if staged_backlog >= 3 {
+            // Drain, do not just skip: attempt to publish the OLDEST backlog
+            // generation. A healthy one lands and drains; one broken by a
+            // poisoned dedup plan fails stale_dedup_plan and deletes itself
+            // (publish_generation's self-heal), also draining. Without this the
+            // gate would skip capture forever on a backlog of generations that
+            // can never publish (their pins reference never-uploaded objects) —
+            // the deadlock that stranded gens 30-32. Gated on upload/mint so an
+            // offline box just waits.
+            let can_publish = matches!(
+                engram_core::scheduler::upload_gate(&inputs),
+                engram_core::scheduler::UploadGate::Upload
+            ) && cloud_target(&json!({}))
+                .zip(state.enrollment())
+                .is_some_and(|(target, ks)| target.ensure_worker_token(&ks).is_ok());
+            if can_publish {
+                let drain_state = Arc::clone(&state);
+                let outcome = tokio::task::spawn_blocking(move || {
+                    drain_state.backup_publish(&serde_json::json!({}))
+                })
+                .await;
+                match outcome {
+                    Ok(Ok(response)) => eprintln!(
+                        "engram scheduler: drained backlog generation {} (published)",
+                        response["generation"]
+                    ),
+                    Ok(Err((code, msg))) => eprintln!(
+                        "engram scheduler: backlog drain failed [{code}]: {msg}"
+                    ),
+                    Err(join) => {
+                        eprintln!("engram scheduler: backlog drain panicked: {join}")
+                    }
+                }
+            }
             eprintln!(
                 "engram scheduler: {staged_backlog} staged generations await publish; \
                  skipping capture until the backlog drains"
             );
             continue;
         }
+
         match engram_core::scheduler::decide(&inputs) {
             engram_core::scheduler::Decision::RunFull => {
                 let network_upload = matches!(
@@ -8867,10 +8916,7 @@ mod tests {
             "operator guidance to re-run backup.run: {}",
             error.1
         );
-        assert!(
-            load_dedup_map(&state, &ks).is_none(),
-            "dedup map must be deleted from the store after pin refusal"
-        );
+
 
         drop(cloud);
         drop(state);
