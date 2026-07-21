@@ -15,7 +15,7 @@
 **engram-core:**
 - Purpose: Defines deterministic state machines, envelope serialization formats, cryptography algorithms, scheduler cadences, and cloud models.
 - Contains: Pure Rust libraries and E2E simulation suites.
-- Key files: `engram-core/src/lib.rs`, `engram-core/src/envelope.rs`, `engram-core/src/control.rs`, `engram-core/src/restore.rs`.
+- Key files: `engram-core/src/lib.rs`, `engram-core/src/envelope.rs`, `engram-core/src/control.rs`, `engram-core/src/restore.rs`, `engram-core/src/worker_token.rs`.
 
 **engram-module:**
 - Purpose: Serves as the daemon process that coordinates local storage, network operations, subc message exchanges, and filesystem events.
@@ -28,9 +28,9 @@
 - Key files: `engram-store/src/lib.rs`.
 
 **engram-worker:**
-- Purpose: Serves as the cloud backend, validating signed requests, tracking object uploads, and maintaining durable account and session state.
+- Purpose: Serves as the cloud backend, validating signed requests, tracking object uploads, measuring usage, and maintaining durable account and session state.
 - Contains: Cloudflare Worker fetch hooks and account/session Durable Object bindings.
-- Key files: `engram-worker/src/lib.rs`, `engram-worker/src/account_do.rs`, `engram-worker/src/session_do.rs`, `engram-worker/src/sql_state.rs`, `engram-worker/src/session_sql_state.rs`.
+- Key files: `engram-worker/src/lib.rs`, `engram-worker/src/account_do.rs`, `engram-worker/src/session_do.rs`, `engram-worker/src/sql_state.rs`, `engram-worker/src/session_sql_state.rs`, `engram-worker/src/metering.rs`.
 
 ## Key File Locations
 
@@ -49,10 +49,13 @@
 - `engram-core/src/scheduler.rs`: Cadence and network-metering logic.
 - `engram-core/src/ulid.rs`: Strict Crockford-base32 ULID codec mapping CKCRED identities.
 - `engram-core/src/jwt.rs`: JWKS validation, JWT token verification, and engram-enable attestation decoding.
+- `engram-core/src/worker_token.rs`: Standing device-key worker token minting, lifetime management, and claims verification.
 - `engram-core/src/cloud/session_gateway.rs`: Authority for lease, token-CAS, and outbox semantics.
 - `engram-module/src/session/lease_driver.rs`: Durable driver for the session lease machine.
 - `engram-worker/src/auth.rs`: Authentication utilities, JWKS key caching, and attestation enforcement.
+- `engram-worker/src/metering.rs`: Account and worker usage metering buffer and durable SQL persistence.
 - `engram-worker/src/sql_state.rs`: SQLite persistence layout for Account Durable Object state.
+- `engram-worker/METERING.md`: Account-scoped cloud usage metering registry and state specification.
 
 **Tests:**
 - `engram-core/tests/golden_vectors.rs`: Vector assertions matching frozen schema states.

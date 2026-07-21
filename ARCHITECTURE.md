@@ -15,7 +15,7 @@
 **Core Engine (`engram-core`):**
 - Purpose: Implements pure, side-effect-free cryptographic framing, catalog specifications, client operations serialization, Crockford-base32 ULID coding, and cloud plane gateway state machines.
 - Location: `engram-core/`
-- Contains: Serialization primitives, cryptographic envelope formatting, CDC chunking, control-chain replay logic, Crockford-base32 ULID codec, and scheduling decision-logic.
+- Contains: Serialization primitives, cryptographic envelope formatting, CDC chunking, control-chain replay logic, Crockford-base32 ULID codec, worker token minting and validation, and scheduling decision-logic.
 - Depends on: Crypto libraries (`blake3`, `chacha20poly1305`, `ed25519-dalek`, `hkdf`, `zeroize`), compression (`zstd`), serialization (`serde`).
 - Used by: `engram-module`, `engram-worker` (without client-side feature flags).
 
@@ -34,9 +34,9 @@
 - Used by: CortexKit fleet environment.
 
 **Cloud Plane Worker (`engram-worker`):**
-- Purpose: Coordinates the cloud plane operations, JWT verification, object storage uploads/downloads, and Durable Object state persistence.
+- Purpose: Coordinates the cloud plane operations, JWT verification, object storage uploads/downloads, usage metering, and Durable Object state persistence.
 - Location: `engram-worker/`
-- Contains: Cloudflare Worker fetch handlers, Durable Objects (`EngramAccountDo`, `EngramSessionDo`), object storage route endpoints.
+- Contains: Cloudflare Worker fetch handlers, Durable Objects (`EngramAccountDo`, `EngramSessionDo`), object storage route endpoints, usage metering buffer (`metering.rs`).
 - Depends on: `engram-core` (without client feature), `worker` (Cloudflare Worker framework).
 - Used by: `engram-module` (network requests).
 
@@ -45,21 +45,21 @@
 **Capture & Stage:**
 
 1. Discover capture plans by scanning `<data_home>/cortexkit/<module_id>/engram-catalog.json` — `engram-module/src/fleet.rs`
-2. Sample power state and network class to determine capture decisions (`Decision::RunFull` vs `RunIncrements`) and upload gates — `engram-core/src/scheduler.rs`
+2. Sample power state and network class to determine capture decisions (`Decision::RunFull` vs `RunIncrements`) and upload gates — `engram-core/src/scheduler.rs`. Skip capture if 3 or more staged-unpublished generations exist in backpressure (`unpublished_count() >= 3`) — `engram-module/src/main.rs`
 3. Walk catalog file trees, perform CDC chunking, compress via Zstd, encrypt under derived keys, and write encrypted chunks to the staging folder — `engram-core/src/staging.rs`
 4. Encrypt and write staging metadata to the local staging journal — `engram-core/src/staging.rs`
 5. Move the staging journal from the staging folder to the SQLite `staging_journal` table — `engram-store/src/lib.rs`
 
 **Publish (Upload & Commit):**
 
-1. After capture is durably staged, read the cloud JWT fresh and publish either inline from `backup.run` or later with `backup.publish` without recapturing — `engram-module/src/main.rs`
-2. Initiate the publication request using the cloud HTTP client — `engram-module/src/cloud.rs`
+1. After capture is durably staged, acquire worker token authorization (self-minted and re-minted via `bearer()` within 90s of expiry from device credentials, with optional JWT fallback for bootstrap calls) and publish either inline from `backup.run` or later with `backup.publish` without recapturing — `engram-module/src/cloud.rs` & `engram-module/src/main.rs`
+2. Initiate the publication request using the cloud HTTP client (utilizing a single pooled `reqwest::blocking::Client` per `CloudTarget`) — `engram-module/src/cloud.rs`
 3. Request space reservation on the Account DO using device credentials — `engram-core/src/client_ops.rs` & `engram-worker/src/account_do.rs`
-4. Upload actual ciphertext blocks to R2, utilizing the two-step claim-finalize PUT handshake (`/put-claim` and `/put-finalize`) via the Worker edge to verify upload bindings — `engram-worker/src/objects.rs`
+4. Upload actual ciphertext blocks to R2, utilizing the two-step claim-finalize PUT handshake (`/put-claim` and `/put-finalize`) via the Worker edge to verify upload bindings. Resumable uploads track confirmed chunks in an `uploaded-{pub_id}-{attempt}.hex` sidecar to skip already transferred blocks — `engram-worker/src/objects.rs` & `engram-module/src/main.rs`
 5. Write a signed `PUB_INTENT` journal record (type `KIND_INTENT`) to the cloud journal before committing the manifest head — `engram-module/src/cloud.rs`
 6. Execute the `MANIFEST_HEAD_CAS` request to atomically advance the device's head cell, finalize the reservation, and prune the finalized reservation children — `engram-core/src/cloud/gateway.rs`
 7. Perform readback verification to reconcile the head state (Land vs Retry vs Equivocation) — `engram-module/src/cloud.rs`
-8. Write the `KIND_LANDED` journal record if the publish succeeded, and mark the generation as published in the local SQLite store — `engram-store/src/lib.rs`
+8. Write the `KIND_LANDED` journal record if the publish succeeded, mark the generation as published in the local SQLite store, sweep stale staged-unpublished generations whose `expected_head` mismatches the new head, and rebuild the local `DedupMap` strictly from the published manifest entries — `engram-store/src/lib.rs` & `engram-module/src/main.rs`. If reserve fails with pin refusal (409), clear the local dedup map and return a `stale_dedup_plan` error — `engram-module/src/main.rs`
 
 **Restore:**
 
@@ -138,12 +138,22 @@
 - Location: `engram-core/src/staging.rs`
 - Pattern: CDC (Content Defined Chunking) using the Gear hashing algorithm, stream sealing.
 
+**Worker Token & Standing Device Auth:**
+- Purpose: Provides short-lived, self-refreshing Ed25519 JWS worker tokens minted locally from device credentials for non-bootstrap edge requests without requiring continuous reading of an external JWT file.
+- Location: `engram-core/src/worker_token.rs`, `engram-worker/src/auth.rs`, `engram-module/src/cloud.rs`
+- Pattern: Self-refreshing bearer tokens re-minted within 90s of expiry, verifying device pseudonym, account, and control head claims at the Worker edge.
+
+**Health Snapshot & Concurrent Dispatch:**
+- Purpose: Guarantees supervisor health probes receive responses within 5s deadlines regardless of in-flight operations.
+- Location: `engram-module/src/main.rs`
+- Pattern: Non-blocking health probe reads from an in-memory `HealthSnapshot` and atomics without touching SQLite, coupled with concurrent management request task spawning and slot-value `RunGuard` acquisition to keep Tokio worker threads and frame loops unblocked.
+
 ## Entry Points
 
 **ck-engram Daemon:**
 - Location: `engram-module/src/main.rs`
 - Triggers: Spawned by fleet process launcher (`subc`).
-- Responsibilities: Parses CLI arguments, authenticates with subc, handles Hello handshake, registers management status operations (`backup.status`, `backup.run`, `backup.publish`, `restore.run`, `gc.run`), and loops TCP stream for inbound control messages.
+- Responsibilities: Parses CLI arguments, authenticates with subc, handles Hello handshake, registers management status operations (`backup.status`, `backup.run`, `backup.publish`, `restore.run`, `gc.run`), dispatches management requests concurrently in dedicated tasks so the frame loop stays unblocked, and loops TCP stream for inbound control messages.
 
 **Cloud Plane Worker Edge:**
 - Location: `engram-worker/src/lib.rs`
@@ -162,10 +172,10 @@
 
 ## Error Handling
 
-**Strategy:** Fail closed. If a catalog is invalid, a schema version is unsupported, or an integrity check fails, the module fails loudly and skips processing (never fallback to defaults). All payloads retrieved from storage (local SQLite or cloud R2) are integrity-checked via BLAKE3 hashes or verified against signature scopes before decryption or installation. Restore operations write the `Installing` state to SQLite/restore journals BEFORE performing mutating filesystem operations. If a crash occurs, recovery walks the journal, checks if the undo root exists (to avoid destroying pristine original files when no rename swap has run yet), and rolls back intermediate installations. Local SQLite transactions are lease-fenced (`with_conn_fenced`) to prevent parallel writers or split-brain scenarios.
+**Strategy:** Fail closed. If a catalog is invalid, a schema version is unsupported, or an integrity check fails, the module fails loudly and skips processing (never fallback to defaults). All payloads retrieved from storage (local SQLite or cloud R2) are integrity-checked via BLAKE3 hashes or verified against signature scopes before decryption or installation. Restore operations write the `Installing` state to SQLite/restore journals BEFORE performing mutating filesystem operations. If a crash occurs, recovery walks the journal, checks if the undo root exists (to avoid destroying pristine original files when no rename swap has run yet), and rolls back intermediate installations. Local SQLite transactions are lease-fenced (`with_conn_fenced`) to prevent parallel writers or split-brain scenarios. Supervisor health probes answer strictly from an in-memory `HealthSnapshot` and atomics to avoid SQLite lock contention during active runs. Stale staged generations with obsolete head references are swept automatically post-publish and on startup. Pin refusals (409) clear the local `DedupMap` and report `stale_dedup_plan`.
 
 ## Cross-Cutting Concerns
 
 **Logging:** Structured JSON error payloads are reported via the `backup.status` management interface under the `subc` protocol.
-**Caching:** Deduplication cache (`DedupMap`) mapped as a single-row sealed blob in SQLite, matching digest to object reference to prevent redundant cloud uploads.
+**Caching:** Deduplication cache (`DedupMap`) mapped as a single-row sealed blob in SQLite, matching digest to object reference to prevent redundant cloud uploads. Rebuilt strictly from published manifest entries post-publish, and invalidated automatically on 409 pin refusal.
 **Storage:** Local storage uses standard SQLite database file accessed through the lease-based `cortexkit-store` wrapper and the local filesystem staging directory. Cloud storage uses Cloudflare R2 for sealed encrypted objects, and Cloudflare Durable Objects for transaction logging and control state metadata.

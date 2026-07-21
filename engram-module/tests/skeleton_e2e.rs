@@ -1323,28 +1323,40 @@ async fn health_probe_answers_while_a_wire_publish_is_in_flight() {
     // Hammer supervisor health probes through the daemon while the
     // publish sits in flight. Every probe must answer well inside the
     // 5s supervisor deadline; three misses is a production teardown.
-    for i in 0u64..35 {
-        sleep(Duration::from_millis(2000)).await;
-        let started = Instant::now();
-        let frame = control_rpc(
-            &mut probe_stream,
-            100 + i,
-            serde_json::json!({ "op": "supervisor.health_probe", "module_id": MODULE_ID }),
-        )
-        .await;
-        let elapsed = started.elapsed();
-        eprintln!("[repro] probe {i} answered as {:?} in {elapsed:?}", frame.header.ty);
-        assert_eq!(
-            frame.header.ty,
-            FrameType::Response,
-            "probe {i} errored while a publish was in flight: {}",
-            String::from_utf8_lossy(&frame.body)
-        );
+        let mut saw_in_flight_metric = false;
+        for i in 0u64..35 {
+            sleep(Duration::from_millis(2000)).await;
+            let started = Instant::now();
+            let frame = control_rpc(
+                &mut probe_stream,
+                100 + i,
+                serde_json::json!({ "op": "supervisor.health_probe", "module_id": MODULE_ID }),
+            )
+            .await;
+            let elapsed = started.elapsed();
+            eprintln!("[repro] probe {i} answered as {:?} in {elapsed:?}", frame.header.ty);
+            assert_eq!(
+                frame.header.ty,
+                FrameType::Response,
+                "probe {i} errored while a publish was in flight: {}",
+                String::from_utf8_lossy(&frame.body)
+            );
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "probe {i} took {elapsed:?} — the supervisor would have counted a failure"
+            );
+            // The wedged-op metric must surface the stuck publish (name +
+            // age) so `ck health` shows a wedge instead of a waiting client
+            // discovering it.
+            let body = String::from_utf8_lossy(&frame.body);
+            if body.contains("oldestOpMethod") && body.contains("backup.publish") {
+                saw_in_flight_metric = true;
+            }
+        }
         assert!(
-            elapsed < Duration::from_secs(5),
-            "probe {i} took {elapsed:?} — the supervisor would have counted a failure"
+            saw_in_flight_metric,
+            "no probe reported the in-flight backup.publish via oldestOpMethod"
         );
-    }
 
     // The publish eventually fails against the dead mock — that error
     // (not a hang, not a dropped frame) must still arrive on the wire.

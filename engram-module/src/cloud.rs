@@ -24,7 +24,8 @@ struct TokenState {
 /// Everything needed to re-mint a worker token without a keystore in
 /// hand. Captured on the first ensure_worker_token call so that
 /// `bearer()` can self-refresh MID-RUN: a publish can outlive any
-/// single token, and the §2A possession proof is mintable at will.
+/// single token, and the signed possession proof (a device-signed
+/// request built from these credentials) can be recreated at will.
 #[derive(Clone)]
 struct MintCreds {
     device_seed: [u8; 32],
@@ -67,8 +68,8 @@ impl CloudTarget {
     /// The bearer for non-bootstrap calls: a live worker token when one
     /// is cached or mintable, else the account JWT. SELF-REFRESHING —
     /// within 90s of expiry it re-mints from the captured creds, so a
-    /// long publish never outlives its token (the drill failure mode:
-    /// 15-min token, 17-min run, 401 at the tail).
+    /// long publish never outlives its token (a 17-minute upload on a
+    /// 15-minute token would otherwise die 401 at the tail).
     fn bearer(&self) -> String {
         let now = now_ms() / 1_000;
         let cached = self
@@ -124,8 +125,10 @@ impl CloudTarget {
         self.mint_worker_token(&creds)
     }
 
-    /// POST the §2A possession proof to the bearer-less mint route and
-    /// cache the returned token. Pure client-side: no JWT involved.
+    /// POST the possession proof (a device-signed DeviceAuth request
+    /// built from the captured seed, account id, and control head) to
+    /// the bearer-less mint route and cache the returned token. Pure
+    /// client-side: no JWT involved.
     fn mint_worker_token(&self, creds: &MintCreds) -> Result<String, CloudError> {
         let key = ed25519_dalek::SigningKey::from_bytes(&creds.device_seed);
         let mut idempotency = [0u8; 16];

@@ -477,6 +477,12 @@ struct EngramState {
     run_slot: std::sync::Mutex<Option<RunKind>>,
     active_run: std::sync::atomic::AtomicU8,
     health_cache: std::sync::RwLock<HealthSnapshot>,
+    /// In-flight management ops (corr → method + start instant). Health
+    /// reports the oldest entry's age so a wedged op-serving path (e.g.
+    /// the 30-minute reqwest connect hang) is visible in `ck health`
+    /// instead of being discovered by a waiting client. Microsecond
+    /// lock discipline: insert/remove/scan only, never held across work.
+    in_flight_ops: std::sync::Mutex<std::collections::HashMap<u64, (String, std::time::Instant)>>,
 }
 
 impl EngramState {
@@ -501,6 +507,17 @@ impl EngramState {
             .active_run
             .load(std::sync::atomic::Ordering::Acquire)
             == RunKind::Backup.metric_code()) as u8;
+        // Oldest in-flight management op (name + age). A scan under a
+        // microsecond lock — no I/O, safe on the probe path.
+        let oldest_op = self
+            .in_flight_ops
+            .lock()
+            .ok()
+            .and_then(|ops| {
+                ops.values()
+                    .max_by_key(|(_, started)| started.elapsed())
+                    .map(|(method, started)| (method.clone(), started.elapsed().as_millis() as u64))
+            });
         let last_published = snap
             .last_published
             .map(|generation| generation.to_string())
@@ -512,14 +529,16 @@ impl EngramState {
             last_published,
             if snap.cloud_configured { "yes" } else { "no" },
         );
-        (
-            detail,
-            json!({
-                "enrolled": snap.enrolled,
-                "capturesRunning": captures_running,
-                "stagedUnpublished": snap.staged_unpublished,
-            }),
-        )
+        let mut metrics = json!({
+            "enrolled": snap.enrolled,
+            "capturesRunning": captures_running,
+            "stagedUnpublished": snap.staged_unpublished,
+        });
+        if let Some((method, age_ms)) = oldest_op {
+            metrics["oldestOpMethod"] = json!(method);
+            metrics["oldestOpAgeMs"] = json!(age_ms);
+        }
+        (detail, metrics)
     }
 
     /// Recompute the health snapshot from real state. Runs at startup,
@@ -7072,6 +7091,7 @@ where
         run_slot: Default::default(),
         active_run: Default::default(),
         health_cache: Default::default(),
+        in_flight_ops: Default::default(),
     });
     state.refresh_health_cache();
 
@@ -7462,6 +7482,31 @@ struct ManagementRequest {
     params: serde_json::Value,
 }
 
+/// RAII registration of an in-flight management op in the health
+/// metrics. Keyed by corr id (unique per outstanding request on the
+/// wire); removal on drop covers every exit path.
+struct InFlightOp<'a> {
+    state: &'a EngramState,
+    corr: u64,
+}
+
+impl<'a> InFlightOp<'a> {
+    fn track(state: &'a Arc<EngramState>, corr: u64, method: &str) -> Self {
+        if let Ok(mut ops) = state.in_flight_ops.lock() {
+            ops.insert(corr, (method.to_string(), std::time::Instant::now()));
+        }
+        Self { state, corr }
+    }
+}
+
+impl Drop for InFlightOp<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut ops) = self.state.in_flight_ops.lock() {
+            ops.remove(&self.corr);
+        }
+    }
+}
+
 fn session_mutation(
     state: &EngramState,
     method: &str,
@@ -7509,6 +7554,10 @@ async fn handle_management_request(
             .await;
         }
     };
+
+    // Track this op for the health lane's oldest-in-flight metric; the
+    // guard drops on every return path (including early errors).
+    let _in_flight = InFlightOp::track(state, corr, &request.method);
 
     match request.method.as_str() {
         SESSION_STATUS_OP | ROOTS_OP => {
@@ -9164,6 +9213,7 @@ mod tests {
                 run_slot: Default::default(),
                 active_run: Default::default(),
                 health_cache: Default::default(),
+                in_flight_ops: Default::default(),
             },
         )
     }
