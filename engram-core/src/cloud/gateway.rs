@@ -588,12 +588,18 @@ pub const MAX_REGISTRY_BYTES_PER_DEVICE: u64 = 8 * 1024 * 1024;
 pub const MAX_MIGRATION_ENTRIES_PER_DEVICE: usize = 1024;
 /// Maximum candidates in one retire batch (§6.3).
 pub const MAX_RETIRE_BATCH: usize = 256;
+/// Domain separator for account-lifetime ManifestRetire plan digests.
+///
+/// Manifest retirement is not generic object GC: keeping a distinct domain
+/// prevents a valid generic-GC preimage from being replayed as a manifest
+/// retirement claim with the same account and signer context.
+pub const MANIFEST_RETIRE_PLAN_DOMAIN: &[u8] = b"engram/v1/manifest-retire-plan";
+const MANIFEST_RETIRE_PLAN_VERSION: u8 = 1;
 /// Retention window range (§7): 0 (head-only) through 8.
 pub const MAX_RETENTION_N: u8 = 8;
 /// Overage drain progress window: a publication is admitted while a retire
 /// batch executed within 2× the GC grace cycle (§8.5).
 pub const OVERAGE_PROGRESS_WINDOW_MS: u64 = 2 * GC_GRACE_MS;
-
 /// A row exposed by the lease-bound snapshot and the read-only preview.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GcSnapshotRow {
@@ -627,6 +633,56 @@ pub struct GcSnapshotPage {
 const GC_LEASE_TTL_MS: u64 = 15 * 60 * 1000;
 const GC_PLAN_VERSION: u8 = 1;
 const PROTECTED_UNKNOWN: u8 = u8::MAX;
+
+/// Compute the account-bound, domain-separated digest of a ManifestRetire
+/// claim body. The body carries its digest at bytes 1..33; that field is
+/// excluded from the preimage so a signer can construct the request without a
+/// circular hash. The account, generation, signer, phase, lease, chain
+/// anchor, per-device generations, and ordered candidates are all covered.
+pub fn manifest_retire_plan_digest(
+    account_id: [u8; 16],
+    account_generation: u32,
+    signer: [u8; 32],
+    body: &[u8],
+) -> Result<[u8; 32], GatewayError> {
+    const HEADER_LEN: usize = 141;
+    if body.len() < HEADER_LEN {
+        return Err(GatewayError::Malformed);
+    }
+    let phase = body[0];
+    if !matches!(phase, 1 | 2) {
+        return Err(GatewayError::Malformed);
+    }
+    let count = u32::from_le_bytes(
+        body[137..141]
+            .try_into()
+            .map_err(|_| GatewayError::Malformed)?,
+    ) as usize;
+    if count == 0 || count > MAX_RETIRE_BATCH {
+        return Err(GatewayError::Malformed);
+    }
+    let remaining = body.len() - HEADER_LEN;
+    let candidate_len = if remaining == count * 88 {
+        88
+    } else if remaining == count * 80 {
+        80
+    } else {
+        return Err(GatewayError::Malformed);
+    };
+    let mut preimage = Vec::with_capacity(MANIFEST_RETIRE_PLAN_DOMAIN.len() + body.len() + 53);
+    preimage.extend_from_slice(MANIFEST_RETIRE_PLAN_DOMAIN);
+    preimage.push(MANIFEST_RETIRE_PLAN_VERSION);
+    preimage.extend_from_slice(&account_id);
+    preimage.extend_from_slice(&account_generation.to_le_bytes());
+    preimage.extend_from_slice(&signer);
+    preimage.push(phase);
+    // Include the complete body except its self-referential digest. The
+    // framing validation above makes old and generation-bound bodies
+    // unambiguous while retaining the digest's canonical ordering.
+    preimage
+        .extend_from_slice(&body[33..33 + 16 + 8 + 8 + 8 + 32 + 32 + 4 + count * candidate_len]);
+    Ok(*blake3::hash(&preimage).as_bytes())
+}
 
 impl GcPlan {
     fn push_len(out: &mut Vec<u8>, len: usize) {
@@ -1115,7 +1171,9 @@ pub struct RegistryProjectionEntry {
     pub closure_bytes: u64,
     pub registered_at_ms: u64,
     pub quarantined_at_ms: Option<u64>,
+    pub q_plan_digest: Option<[u8; 32]>,
     pub delete_completion: Option<u32>,
+    pub registry_generation: u64,
 }
 
 /// One candidate in a ManifestRetire batch (spec §6.3). Each candidate
@@ -1127,6 +1185,9 @@ struct RetireCandidate {
     manifest_id: [u8; 16],
     quarantined_at_ms: u64,
     q_plan_digest: [u8; 32],
+    /// The generation captured when the claim was built. Legacy test and
+    /// pre-release bodies omitted this field; new claims always carry it.
+    registry_generation: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1253,7 +1314,7 @@ impl Gateway {
     /// Load from the persisted state; an empty state is a fresh DO
     /// awaiting GENESIS_CREATE. A chain that fails verification is
     /// CorruptState — the DO refuses rather than guesses.
-    pub fn load(state: GatewayState) -> Result<Self, GatewayError> {
+    pub fn load(mut state: GatewayState) -> Result<Self, GatewayError> {
         let live_sessions = state
             .session_index
             .iter()
@@ -1359,6 +1420,49 @@ impl Gateway {
                 && entry.account_generation == state.account_generation)
         }) {
             return Err(GatewayError::CorruptState);
+        }
+        // Registry facts are not reconstructible from ciphertext. A missing
+        // attribution or queue row must freeze the owning device rather than
+        // allowing a reload to guess that a DeletePending member is safe.
+        let incomplete_devices: BTreeSet<[u8; 16]> = state
+            .delete_attribution
+            .iter()
+            .filter_map(|(object_id, (device, rank))| {
+                let object_ok = matches!(
+                    state.objects.get(object_id),
+                    Some(ObjectRow {
+                        state: ObjectState::DeletePending,
+                        ..
+                    })
+                ) && state.pending_r2_delete.contains_key(object_id);
+                let entry_ok = state
+                    .generation_registry
+                    .get(&(*device, *rank))
+                    .is_some_and(|entry| entry.state == EntryState::DeletePending);
+                (!object_ok || !entry_ok).then_some(*device)
+            })
+            .collect();
+        state.registry_incomplete.extend(incomplete_devices);
+        let pending_registry: Vec<([u8; 16], u64, u32)> = state
+            .generation_registry
+            .values()
+            .filter_map(|entry| {
+                (entry.state == EntryState::DeletePending).then_some((
+                    entry.device,
+                    entry.rank,
+                    entry.delete_completion?,
+                ))
+            })
+            .collect();
+        for (device, rank, completion) in pending_registry {
+            let attributed = state
+                .delete_attribution
+                .values()
+                .filter(|(owner, owner_rank)| *owner == device && *owner_rank == rank)
+                .count() as u32;
+            if attributed != completion {
+                state.registry_incomplete.insert(device);
+            }
         }
         let mut expected_pin_counts = BTreeMap::<[u8; 16], u32>::new();
         for reservation in state.reservations.values().filter(|row| row.state == 0) {
@@ -2549,24 +2653,52 @@ impl Gateway {
             ));
         }
         // Reuse pins and every reserved upload id are checked before
-        // admission. A retired or non-live member forces a fresh id.
+        // admission. A retired or non-live member forces a fresh id. The
+        // only non-Chunk/Slab pin permitted is a Live manifest explicitly
+        // named in the upload set; that is the head-reuse form of a
+        // publication, and head_cas validates it again before landing.
         for pin in &pins {
             match self.state.objects.get(pin) {
                 Some(ObjectRow {
                     state: ObjectState::Live,
+                    object_type,
                     ..
-                }) => {}
+                }) if ObjectType::is_gc_collectible_u8(*object_type)
+                    || (*object_type == ObjectType::Manifest as u8 && upload_ids.contains(pin)) => {
+                }
+                Some(ObjectRow {
+                    state: ObjectState::DeletePending,
+                    ..
+                }) => return Err(GatewayError::Precondition("delete_pending_reuse")),
+                Some(ObjectRow {
+                    state: ObjectState::Live,
+                    ..
+                }) => {
+                    return Err(GatewayError::Precondition(
+                        "reuse pin must be Chunk or Slab typed",
+                    ))
+                }
                 _ => return Err(GatewayError::Precondition("pin refused")),
             }
         }
-        if upload_ids.iter().any(|id| {
-            self.state.retired_ids.contains(id)
-                || matches!(
-                    self.state.objects.get(id).map(|row| &row.state),
-                    Some(ObjectState::Quarantined { .. } | ObjectState::DeletePending)
-                )
-        }) {
-            return Err(GatewayError::Precondition("upload id cannot be reused"));
+        for id in &upload_ids {
+            if self.state.retired_ids.contains(id) {
+                return Err(GatewayError::Precondition("upload id cannot be reused"));
+            }
+            match self.state.objects.get(id).map(|row| &row.state) {
+                Some(ObjectState::Quarantined { .. }) => {
+                    return Err(GatewayError::Precondition("upload id cannot be reused"))
+                }
+                Some(ObjectState::DeletePending) => {
+                    return Err(GatewayError::Precondition("delete_pending_reuse"))
+                }
+                Some(ObjectState::Live)
+                    if self.state.objects[id].object_type != ObjectType::Manifest as u8 =>
+                {
+                    return Err(GatewayError::Precondition("upload id cannot be reused"))
+                }
+                Some(ObjectState::UploadPending) | None | Some(ObjectState::Live) => {}
+            }
         }
         if self.state.used_bytes + bytes > self.state.quota_bytes {
             return Err(GatewayError::Precondition("quota exceeded"));
@@ -2699,6 +2831,32 @@ impl Gateway {
         if ObjectType::from_u8(binding.object_type).is_none() {
             return Err(GatewayError::Precondition("unknown object type"));
         }
+        // A head-reuse reservation may name an already-live manifest. It is
+        // still bound to this publication before head_cas, so a later CAS can
+        // revalidate that the exact root remains Live and manifest-typed.
+        let existing_reuse = !self.state.upload_bindings.contains_key(&object_id)
+            && matches!(
+                self.state.objects.get(&object_id),
+                Some(ObjectRow {
+                    bytes,
+                    object_type,
+                    wire_b3,
+                    state: ObjectState::Live,
+                    ..
+                }) if *bytes == binding.bytes
+                    && *object_type == ObjectType::Manifest as u8
+                    && *object_type == binding.object_type
+                    && *wire_b3 == binding.wire_b3
+                    && binding.pub_id.is_some()
+            );
+        if self
+            .state
+            .objects
+            .get(&object_id)
+            .is_some_and(|row| matches!(row.state, ObjectState::DeletePending))
+        {
+            return Err(GatewayError::Precondition("delete_pending_reuse"));
+        }
         let existing_pending = if let Some(existing) = self.state.upload_bindings.get(&object_id) {
             if existing != &binding {
                 return Err(GatewayError::Precondition(
@@ -2714,9 +2872,7 @@ impl Gateway {
                     ))
                 }
                 Some(ObjectState::DeletePending) => {
-                    return Err(GatewayError::Precondition(
-                        "delete-pending object id cannot be reused",
-                    ))
+                    return Err(GatewayError::Precondition("delete_pending_reuse"))
                 }
                 None => return Err(GatewayError::CorruptState),
             }
@@ -2808,6 +2964,17 @@ impl Gateway {
 
         if existing_pending {
             return Ok(PutClaimOk::RetryPending);
+        }
+        if existing_reuse {
+            self.state
+                .upload_bindings
+                .insert(object_id, binding.clone());
+            // The object row is unchanged, but the immutable publication
+            // binding must be persisted so a restart cannot forget that this
+            // root was admitted by the open head-reuse reservation.
+            self.mark_object(object_id);
+            self.mark_registers();
+            return Ok(PutClaimOk::AlreadyLive);
         }
         if self.state.objects.contains_key(&object_id) {
             return Err(GatewayError::Precondition(
@@ -3310,6 +3477,17 @@ impl Gateway {
         let object_type = object_type
             .filter(|value| ObjectType::from_u8(*value).is_some())
             .unwrap_or(PROTECTED_UNKNOWN);
+        if let Some(existing) = self.state.objects.get(&object_id) {
+            if existing.bytes != bytes
+                || existing.object_type != object_type
+                || existing.upload_seq != upload_seq
+                || existing.wire_b3 != wire_b3
+                || existing.state != ObjectState::Live
+            {
+                return Err(GatewayError::Precondition("reseed object binding mismatch"));
+            }
+            return Ok(());
+        }
         if object_type == ObjectType::Token as u8 {
             self.state.session_index_incomplete = true;
         }
@@ -3337,8 +3515,15 @@ impl Gateway {
     ) -> Result<(), GatewayError> {
         if account_generation != self.state.account_generation
             || !self.state.reseed_inventory_pending
-            || self.state.objects.contains_key(&object_id)
         {
+            return Err(GatewayError::Precondition(
+                "reseed tombstone is not admissible",
+            ));
+        }
+        if self.state.retired_ids.contains(&object_id) {
+            return Ok(());
+        }
+        if self.state.objects.contains_key(&object_id) {
             return Err(GatewayError::Precondition(
                 "reseed tombstone is not admissible",
             ));
@@ -3449,46 +3634,95 @@ impl Gateway {
             return Ok(DeleteConfirmOk::AlreadyRetired);
         }
         self.validate_delete_token(account_generation, object_id, entry)?;
+        // Validate the registry side of an attributed delete before removing
+        // the object. A missing owner or counter is durable corruption, not a
+        // reason to silently free bytes without completing the entry.
+        let attribution = self.state.delete_attribution.get(&object_id).copied();
+        let owner_entry = attribution.map(|(device, rank)| {
+            self.state
+                .generation_registry
+                .get(&(device, rank))
+                .ok_or(GatewayError::CorruptState)
+                .and_then(|entry| {
+                    (entry.state == EntryState::DeletePending
+                        && entry.delete_completion.is_some_and(|count| count > 0))
+                    .then_some(())
+                    .ok_or(GatewayError::CorruptState)
+                })
+        });
+        if let Some(result) = owner_entry {
+            result?;
+        }
+
         let row = self
             .state
             .objects
-            .remove(&object_id)
+            .get(&object_id)
+            .cloned()
             .ok_or(GatewayError::CorruptState)?;
+        if self.state.used_bytes < row.bytes {
+            return Err(GatewayError::CorruptState);
+        }
+        self.state.objects.remove(&object_id);
         self.state.pending_r2_delete.remove(&object_id);
         self.state.upload_bindings.remove(&object_id);
         self.state.retired_ids.insert(object_id);
-        self.state.used_bytes = self.state.used_bytes.saturating_sub(row.bytes);
+        self.state.used_bytes = self
+            .state
+            .used_bytes
+            .checked_sub(row.bytes)
+            .ok_or(GatewayError::CorruptState)?;
         self.mark_object(object_id);
         self.mark_delete_queue(object_id);
         self.mark_retired(object_id);
 
         // §4.3.4 drain: if this object is attributed to a registry entry,
         // decrement the entry's delete_completion idempotently; at 0 the
-        // entry -> RetiredMetadata, drops closure + attribution rows, bumps
-        // the device generation.
-        if let Some((device, rank)) = self.state.delete_attribution.get(&object_id).copied() {
+        // entry -> RetiredMetadata, drops only that entry's attribution rows,
+        // and bumps the device generation. Filtering by owner is important
+        // for shared closures: another entry may own a sibling's delete.
+        if let Some((device, rank)) = attribution {
             self.state.delete_attribution.remove(&object_id);
             self.mark_delete_attribution(object_id);
-            if let Some(reg_entry) = self.state.generation_registry.get_mut(&(device, rank)) {
-                if let Some(completion) = reg_entry.delete_completion {
-                    let decremented = completion.saturating_sub(1);
-                    if decremented == 0 {
-                        // Entry -> RetiredMetadata; drop closure + attribution rows.
-                        reg_entry.state = EntryState::RetiredMetadata;
-                        reg_entry.delete_completion = None;
-                        let closure = std::mem::take(&mut reg_entry.closure);
-                        for member in &closure {
-                            self.state.delete_attribution.remove(member);
-                            self.mark_delete_attribution(*member);
-                        }
-                        self.mark_generation_registry(device, rank);
-                        // §5.4 device generation bump (completion reaching 0).
-                        self.bump_registry_generation(device)?;
-                    } else {
-                        reg_entry.delete_completion = Some(decremented);
-                        self.mark_generation_registry(device, rank);
-                    }
+            let completed = {
+                let reg_entry = self
+                    .state
+                    .generation_registry
+                    .get_mut(&(device, rank))
+                    .ok_or(GatewayError::CorruptState)?;
+                let completion = reg_entry
+                    .delete_completion
+                    .ok_or(GatewayError::CorruptState)?;
+                let decremented = completion
+                    .checked_sub(1)
+                    .ok_or(GatewayError::CorruptState)?;
+                if decremented == 0 {
+                    reg_entry.state = EntryState::RetiredMetadata;
+                    reg_entry.delete_completion = None;
+                    reg_entry.quarantined_at_ms = None;
+                    reg_entry.q_plan_digest = None;
+                    let _ = std::mem::take(&mut reg_entry.closure);
+                    true
+                } else {
+                    reg_entry.delete_completion = Some(decremented);
+                    false
                 }
+            };
+            self.mark_generation_registry(device, rank);
+            if completed {
+                let owned: Vec<[u8; 16]> = self
+                    .state
+                    .delete_attribution
+                    .iter()
+                    .filter_map(|(member, owner)| (*owner == (device, rank)).then_some(*member))
+                    .collect();
+                for member in owned {
+                    self.state.delete_attribution.remove(&member);
+                    self.mark_delete_attribution(member);
+                }
+                // Completion reaching zero is one device-generation mutation,
+                // even when the batch contained many closure members.
+                self.bump_registry_generation(device)?;
             }
         }
 
@@ -3515,9 +3749,7 @@ impl Gateway {
             .map_err(GatewayError::Req)?;
         self.expire_restore_pins(now_do_ms)?;
         if !self.state.pending_r2_delete.is_empty() {
-            return Err(GatewayError::Precondition(
-                "restore pin refused while physical deletes are pending",
-            ));
+            return Err(GatewayError::Precondition("delete_pending_reuse"));
         }
         let action = *op_body.first().ok_or(GatewayError::Malformed)?;
         let pin_id: [u8; 16] = op_body
@@ -3557,6 +3789,9 @@ impl Gateway {
         for id in &object_ids {
             match self.state.objects.get(id).map(|row| &row.state) {
                 Some(ObjectState::Live | ObjectState::Quarantined { .. }) => {}
+                Some(ObjectState::DeletePending) => {
+                    return Err(GatewayError::Precondition("delete_pending_reuse"))
+                }
                 _ => return Err(GatewayError::Precondition("pin object unavailable")),
             }
         }
@@ -4361,10 +4596,10 @@ impl Gateway {
     ///
     /// Op body:
     ///   phase u8 || plan_digest[32] || lease_id[16] || sweep_epoch u64 ||
-    ///   inventory_cutoff u64 || chain_seq u64 || chain_parent[16] ||
+    ///   inventory_cutoff u64 || chain_seq u64 || chain_parent[32] ||
     ///   q_plan_digest[32] (0 for Q) || candidate_count u32 ||
     ///   (device[16] || rank u64 || manifest_id[16] || quarantined_at_ms u64
-    ///    || q_plan_digest[32])*
+    ///    || q_plan_digest[32] || registry_generation u64)*
     fn manifest_retire(
         &mut self,
         req: &SignedReq,
@@ -4403,9 +4638,8 @@ impl Gateway {
             .try_into()
             .unwrap();
         at += 32;
-        // Domain separation: the plan digest must be domain-separated.
-        // (The caller computes it; we only verify it is not the zero digest
-        // to catch a malformed body.)
+        // The digest is checked against the domain-separated canonical
+        // preimage after the ordered candidate batch is parsed.
         if plan_digest == [0u8; 32] {
             return Err(GatewayError::Malformed);
         }
@@ -4462,10 +4696,19 @@ impl Gateway {
         if candidate_count == 0 || candidate_count > MAX_RETIRE_BATCH {
             return Err(GatewayError::Malformed);
         }
-        let candidate_len = 16 + 8 + 16 + 8 + 32; // device, rank, manifest, q_at_ms, q_digest
-        if op_body.len() != at + candidate_count * candidate_len {
+        // New claims append the target device's registry generation to each
+        // candidate. Accepting the old 80-byte form keeps already-staged
+        // pre-release requests parseable, but only the 88-byte form gets the
+        // normative stale-claim fence.
+        let legacy_candidate_len = 16 + 8 + 16 + 8 + 32;
+        let bound_candidate_len = legacy_candidate_len + 8;
+        let candidate_len = if op_body.len() == at + candidate_count * bound_candidate_len {
+            bound_candidate_len
+        } else if op_body.len() == at + candidate_count * legacy_candidate_len {
+            legacy_candidate_len
+        } else {
             return Err(GatewayError::Malformed);
-        }
+        };
 
         // Parse candidates.
         let mut candidates = Vec::with_capacity(candidate_count);
@@ -4500,16 +4743,40 @@ impl Gateway {
                 .ok_or(GatewayError::Malformed)?
                 .try_into()
                 .unwrap();
+            let registry_generation = (candidate_len == bound_candidate_len).then(|| {
+                u64::from_le_bytes(
+                    op_body
+                        .get(base + 80..base + 88)
+                        .expect("bound candidate length was checked")
+                        .try_into()
+                        .expect("registry generation is eight bytes"),
+                )
+            });
             candidates.push(RetireCandidate {
                 device,
                 rank,
                 manifest_id,
                 quarantined_at_ms,
                 q_plan_digest,
+                registry_generation,
             });
         }
 
-        // Idempotent replay: if the receipt is durable, return it (spec §11).
+        if req.resource_id != plan_digest
+            || manifest_retire_plan_digest(
+                req.account_id,
+                self.state.account_generation,
+                req.signer_pubkey,
+                op_body,
+            )? != plan_digest
+        {
+            return Err(GatewayError::Precondition(
+                "ManifestRetire plan digest mismatch",
+            ));
+        }
+        // Idempotent replay: if the receipt is durable, return it (spec §11)
+        // only after proving that this request still carries the same
+        // canonical digest and framing.
         if let Some(receipt) = self.state.retire_receipts.get(&plan_digest) {
             return Ok(GatewayOk::RetireAlreadyApplied {
                 phase: receipt.phase,
@@ -4524,10 +4791,23 @@ impl Gateway {
 
         // (2) per-target-device registry generation check. Each candidate
         // binds its own device's generation at claim time (D: post-Q).
-        // Since we do not carry the bound generation in the body (the
-        // claim is re-issued by the sweeper each tick), we check that the
-        // entry exists and is in the expected state — the generation
-        // binding is documented inherent liveness (spec §6.2).
+        // A mismatch invalidates the entire batch before any lease or row
+        // transition is attempted.
+        for candidate in &candidates {
+            if let Some(bound) = candidate.registry_generation {
+                let current = self
+                    .state
+                    .retention_registry_generation
+                    .get(&candidate.device)
+                    .copied()
+                    .unwrap_or(0);
+                if current != bound {
+                    return Err(GatewayError::Precondition(
+                        "retire registry generation mismatch",
+                    ));
+                }
+            }
+        }
 
         // (3) lease valid + chain anchor matches.
         let lease = self
@@ -4555,6 +4835,18 @@ impl Gateway {
             || record.signer_pubkey != req.signer_pubkey
         {
             return Err(GatewayError::Precondition("retire chain anchor mismatch"));
+        }
+        match record.body {
+            RecordBody::GcPlan {
+                plan_digest: recorded_digest,
+                sweep_epoch: recorded_epoch,
+                ..
+            } if recorded_digest == plan_digest && recorded_epoch == sweep_epoch => {}
+            _ => {
+                return Err(GatewayError::Precondition(
+                    "matching GC_PLAN record required",
+                ))
+            }
         }
 
         let n = self.state.retention_n;
@@ -4621,6 +4913,36 @@ impl Gateway {
                     ));
                 }
             }
+            if phase == 2 {
+                match self.state.objects.get(&candidate.manifest_id) {
+                    Some(ObjectRow {
+                        object_type: manifest_type,
+                        state:
+                            ObjectState::Quarantined {
+                                plan_digest,
+                                quarantined_at_ms,
+                            },
+                        pin_count,
+                        ..
+                    }) if *manifest_type == ObjectType::Manifest as u8
+                        && *plan_digest == candidate.q_plan_digest
+                        && *quarantined_at_ms == candidate.quarantined_at_ms
+                        && *pin_count == 0 => {}
+                    Some(ObjectRow {
+                        state: ObjectState::DeletePending,
+                        ..
+                    }) => {
+                        return Err(GatewayError::Precondition(
+                            "retire candidate is already delete-pending",
+                        ))
+                    }
+                    _ => {
+                        return Err(GatewayError::Precondition(
+                            "retire candidate manifest lifecycle mismatch",
+                        ))
+                    }
+                }
+            }
             // Window re-check under N in force at execution: the head entry
             // is never eligible (spec §2.1 invariant, §7).
             if self.in_window(candidate.device, candidate.rank, n) {
@@ -4652,6 +4974,7 @@ impl Gateway {
 
         if phase == 1 {
             // Q: RetirementEligible -> Quarantined. Manifest Live -> Quarantined.
+            let mut bumped_devices = BTreeSet::new();
             for candidate in &candidates {
                 let entry = self
                     .state
@@ -4670,8 +4993,12 @@ impl Gateway {
                     };
                     self.mark_object(candidate.manifest_id);
                 }
-                // §5.4 device generation bump (Q transition).
-                self.bump_registry_generation(candidate.device)?;
+                bumped_devices.insert(candidate.device);
+            }
+            // One bump per affected device makes a mixed batch one atomic
+            // registry mutation while still invalidating every bound claim.
+            for device in bumped_devices {
+                self.bump_registry_generation(device)?;
             }
             self.state.sweep.lease = None;
             self.state.retire_receipts.insert(
@@ -4694,6 +5021,7 @@ impl Gateway {
             // transition: Live closure members -> DeletePending + enqueue
             // pending_r2_delete + delete_attribution. Manifest too.
             let account_generation = self.state.account_generation;
+            let mut bumped_devices = BTreeSet::new();
             for candidate in &candidates {
                 let entry = self
                     .state
@@ -4719,7 +5047,10 @@ impl Gateway {
                             // and other registry entries' closures. A member
                             // already attributed (DeletePending) is skipped.
                             !self.state.delete_attribution.contains_key(member)
-                                && !self.is_protected_outside_entry(*member, &closure)
+                                && !self.is_protected_outside_entry(
+                                    *member,
+                                    (candidate.device, candidate.rank),
+                                )
                         }
                         _ => false,
                     };
@@ -4759,37 +5090,42 @@ impl Gateway {
                     }
                 }
 
-                // Manifest object -> DeletePending + attribution.
-                if let Some(row) = self.state.objects.get_mut(&candidate.manifest_id) {
-                    row.state = ObjectState::DeletePending;
-                    let (object_type, bytes, wire_b3) = {
-                        let r = self.state.objects.get(&candidate.manifest_id).unwrap();
-                        (r.object_type, r.bytes, r.wire_b3)
-                    };
-                    let mut material = Vec::with_capacity(84);
-                    material.extend_from_slice(b"engram/delete-token");
-                    material.extend_from_slice(&account_generation.to_le_bytes());
-                    material.extend_from_slice(&plan_digest);
-                    material.extend_from_slice(&candidate.manifest_id);
-                    let hash = blake3::hash(&material);
-                    let delete_token = hash.as_bytes()[..16].try_into().unwrap();
-                    self.state.pending_r2_delete.insert(
-                        candidate.manifest_id,
-                        DeleteQueueEntry {
-                            account_generation,
-                            delete_token,
-                            object_type,
-                            bytes,
-                            wire_b3,
-                        },
-                    );
-                    self.state
-                        .delete_attribution
-                        .insert(candidate.manifest_id, (candidate.device, candidate.rank));
-                    self.mark_object(candidate.manifest_id);
-                    self.mark_delete_queue(candidate.manifest_id);
-                    self.mark_delete_attribution(candidate.manifest_id);
-                }
+                // Manifest object -> DeletePending + attribution. The
+                // execution revalidation above guarantees this row exists;
+                // absence would otherwise strand the completion counter.
+                let row = self
+                    .state
+                    .objects
+                    .get_mut(&candidate.manifest_id)
+                    .ok_or(GatewayError::CorruptState)?;
+                row.state = ObjectState::DeletePending;
+                let (object_type, bytes, wire_b3) = {
+                    let r = self.state.objects.get(&candidate.manifest_id).unwrap();
+                    (r.object_type, r.bytes, r.wire_b3)
+                };
+                let mut material = Vec::with_capacity(84);
+                material.extend_from_slice(b"engram/delete-token");
+                material.extend_from_slice(&account_generation.to_le_bytes());
+                material.extend_from_slice(&plan_digest);
+                material.extend_from_slice(&candidate.manifest_id);
+                let hash = blake3::hash(&material);
+                let delete_token = hash.as_bytes()[..16].try_into().unwrap();
+                self.state.pending_r2_delete.insert(
+                    candidate.manifest_id,
+                    DeleteQueueEntry {
+                        account_generation,
+                        delete_token,
+                        object_type,
+                        bytes,
+                        wire_b3,
+                    },
+                );
+                self.state
+                    .delete_attribution
+                    .insert(candidate.manifest_id, (candidate.device, candidate.rank));
+                self.mark_object(candidate.manifest_id);
+                self.mark_delete_queue(candidate.manifest_id);
+                self.mark_delete_attribution(candidate.manifest_id);
 
                 // §4.3.3: delete_completion = transitioned_count + 1 (manifest).
                 let completion = transitioned_count
@@ -4803,8 +5139,10 @@ impl Gateway {
                 entry.state = EntryState::DeletePending;
                 entry.delete_completion = Some(completion);
                 self.mark_generation_registry(candidate.device, candidate.rank);
-                // §5.4 device generation bump (D transition).
-                self.bump_registry_generation(candidate.device)?;
+                bumped_devices.insert(candidate.device);
+            }
+            for device in bumped_devices {
+                self.bump_registry_generation(device)?;
             }
             self.state.sweep.lease = None;
             self.state.retire_receipts.insert(
@@ -4827,11 +5165,7 @@ impl Gateway {
 
     /// Check whether `member` is protected by any set OTHER than the given
     /// entry's closure (spec §4.3.1 exclusivity predicate).
-    fn is_protected_outside_entry(
-        &self,
-        member: [u8; 16],
-        own_closure: &BTreeSet<[u8; 16]>,
-    ) -> bool {
+    fn is_protected_outside_entry(&self, member: [u8; 16], own_entry: ([u8; 16], u64)) -> bool {
         // Head closures (excluding the entry's own — but head closures are
         // per-device current head; a member in a head closure is protected).
         let in_head_closure = self
@@ -4862,9 +5196,10 @@ impl Gateway {
             return true;
         }
         // Other registry entries' closures (ActiveRetained/RetirementEligible/
-        // Quarantined), excluding this entry's own closure.
-        for entry in self.state.generation_registry.values() {
-            if entry.closure == *own_closure {
+        // Quarantined), excluding this exact entry. Comparing closures would
+        // incorrectly treat two distinct identical-root generations as one.
+        for ((device, rank), entry) in &self.state.generation_registry {
+            if (*device, *rank) == own_entry {
                 continue;
             }
             match entry.state {
@@ -4930,6 +5265,26 @@ impl Gateway {
             return Err(GatewayError::Precondition(
                 "rescue target is not quarantined",
             ));
+        }
+        // The named root must still carry the entry's quarantine metadata;
+        // otherwise a stale rescue could revive a different lifecycle.
+        match self.state.objects.get(&manifest_id) {
+            Some(ObjectRow {
+                object_type,
+                state:
+                    ObjectState::Quarantined {
+                        plan_digest,
+                        quarantined_at_ms,
+                    },
+                ..
+            }) if *object_type == ObjectType::Manifest as u8
+                && entry.q_plan_digest == Some(*plan_digest)
+                && entry.quarantined_at_ms == Some(*quarantined_at_ms) => {}
+            _ => {
+                return Err(GatewayError::Precondition(
+                    "rescue manifest is not quarantined",
+                ))
+            }
         }
         // Fail-closed: every non-manifest closure member must be Live (spec
         // §5.3). The manifest itself is Quarantined (being rescued); the
@@ -5360,6 +5715,7 @@ impl Gateway {
         }
         // §5.4 device generation bump (migration completion).
         self.bump_registry_generation(device)?;
+        self.state.registry_incomplete.remove(&device);
 
         // §8.2: when all devices complete or are excluded, revalidate every
         // registered retained closure (all members Live) and clear the freeze.
@@ -5409,11 +5765,20 @@ impl Gateway {
             .roster
             .as_ref()
             .ok_or(GatewayError::Precondition("no account"))?;
-        // Recovery-authority signature required (spec §8.4: "by the recovery
-        // authority"). verify_req checks roster membership; the recovery
-        // authority is part of the roster state.
-        verify_req(req, op_body, roster, self.state.account_generation)
-            .map_err(GatewayError::Req)?;
+        // Recovery-authority signature required (spec §8.4). This is an
+        // account-management escape hatch, not a device operation: using
+        // verify_req here would let any roster device expose another
+        // device's unregistered history.
+        crate::signed_req::verify_req_by_key(
+            req,
+            op_body,
+            &roster.recovery_authority,
+            self.state.account_generation,
+        )
+        .map_err(GatewayError::Req)?;
+        if req.control_head != roster.head {
+            return Err(GatewayError::Req(ReqError::StaleControlHead));
+        }
         if op_body.len() != 16 {
             return Err(GatewayError::Malformed);
         }
@@ -5464,7 +5829,14 @@ impl Gateway {
                 closure_bytes: entry.closure_bytes,
                 registered_at_ms: entry.registered_at_ms,
                 quarantined_at_ms: entry.quarantined_at_ms,
+                q_plan_digest: entry.q_plan_digest,
                 delete_completion: entry.delete_completion,
+                registry_generation: self
+                    .state
+                    .retention_registry_generation
+                    .get(&device)
+                    .copied()
+                    .unwrap_or(0),
             })
             .take(limit + 1)
             .collect();
@@ -5691,7 +6063,9 @@ impl Gateway {
         // restores those durable facts.
         self.state.generation_registry.clear();
         self.state.delete_attribution.clear();
-        self.state.retire_receipts.clear();
+        // Retirement receipts are account-lifetime idempotency facts. They
+        // survive DO reseed/eviction even though their old generation-bound
+        // requests cannot pass the new generation fence.
         self.state.rank_hi.clear();
         self.state.retention_migration_pending = true;
         self.state.migration_pending_devices = roster.devices.values().copied().collect();
@@ -8137,11 +8511,19 @@ mod tests {
 
         // An EMPTY DO rebuilds. The envelope claims the pre-loss
         // generation (0 here) via account_generation.
-        let mut gw_new = Gateway::load(GatewayState::from_hydration(GatewayHydration {
+        let mut empty_after_eviction = GatewayHydration {
             quota_bytes: 1 << 30,
             ..Default::default()
-        }))
-        .unwrap();
+        };
+        empty_after_eviction.retire_receipts.insert(
+            [0xEE; 32],
+            RetireReceipt {
+                phase: 2,
+                candidate_count: 1,
+                recorded_at_ms: 99,
+            },
+        );
+        let mut gw_new = Gateway::load(GatewayState::from_hydration(empty_after_eviction)).unwrap();
         let body = signed(&d, Operation::DoReseed, [0; 32], &op, control_head, 81);
         assert_eq!(
             gw_new.process(&body, 100).unwrap(),
@@ -8152,6 +8534,7 @@ mod tests {
         );
         assert_eq!(gw_new.state.heads[&pseudonym], head_ref);
         assert_eq!(gw_new.state.journal_intents[&pseudonym].len(), 2);
+        assert_eq!(gw_new.state.retire_receipts[&[0xEE; 32]].phase, 2);
         // §10: reconstruction cannot recover closures, so every replayed
         // head must come back closure-incomplete (GC frozen until the
         // device republishes through head_cas).
@@ -8855,6 +9238,278 @@ mod gc_tests {
     }
 
     #[test]
+    fn manifest_retire_two_phase_batch_binds_generation_and_drains_exact_bytes() {
+        let (mut gw, device, mut control_head) = fresh_with_genesis();
+        let target_device = [0x01; 16];
+        let manifest = [0xB1; 16];
+        let chunk = [0xB2; 16];
+        gw.state.retention_n = 0;
+        gw.state.rank_hi.insert(target_device, 1);
+        gw.state
+            .retention_registry_generation
+            .insert(target_device, 0);
+        gw.state.used_bytes = 300;
+        gw.state.objects.insert(
+            [0xB3; 16],
+            ObjectRow {
+                bytes: 100,
+                pin_count: 0,
+                object_type: ObjectType::Manifest as u8,
+                upload_seq: 3,
+                wire_b3: [3; 32],
+                state: ObjectState::Live,
+            },
+        );
+        gw.state.objects.insert(
+            manifest,
+            ObjectRow {
+                bytes: 100,
+                pin_count: 0,
+                object_type: ObjectType::Manifest as u8,
+                upload_seq: 1,
+                wire_b3: [1; 32],
+                state: ObjectState::Live,
+            },
+        );
+        gw.state.objects.insert(
+            chunk,
+            ObjectRow {
+                bytes: 100,
+                pin_count: 0,
+                object_type: ObjectType::Chunk as u8,
+                upload_seq: 2,
+                wire_b3: [2; 32],
+                state: ObjectState::Live,
+            },
+        );
+        gw.state.generation_registry.insert(
+            (target_device, 1),
+            GenerationEntry {
+                device: target_device,
+                rank: 1,
+                manifest_id: [0xB3; 16],
+                parent_manifest: [0; 16],
+                closure: BTreeSet::from([[0xB3; 16]]),
+                closure_bytes: 100,
+                state: EntryState::ActiveRetained,
+                registered_at_ms: 101,
+                quarantined_at_ms: None,
+                q_plan_digest: None,
+                delete_completion: None,
+            },
+        );
+        gw.state.generation_registry.insert(
+            (target_device, 0),
+            GenerationEntry {
+                device: target_device,
+                rank: 0,
+                manifest_id: manifest,
+                parent_manifest: [0; 16],
+                closure: BTreeSet::from([manifest, chunk]),
+                closure_bytes: 200,
+                state: EntryState::RetirementEligible,
+                registered_at_ms: 100,
+                quarantined_at_ms: None,
+                q_plan_digest: None,
+                delete_completion: None,
+            },
+        );
+
+        let append_record = |gw: &mut Gateway,
+                             head: [u8; 32],
+                             seq: u64,
+                             signer: &SigningKey,
+                             now: u64,
+                             nonce: u8,
+                             sweep_epoch: u64,
+                             plan_digest: [u8; 32]| {
+            let record = sign_record(
+                head,
+                seq,
+                signer,
+                RecordBody::GcPlan {
+                    plan_digest,
+                    sweep_epoch,
+                    ts: now,
+                },
+            );
+            let wire = record_to_bytes(&record);
+            let append = signed_at(
+                signer,
+                Operation::ControlHeadCas,
+                head,
+                &wire,
+                head,
+                nonce,
+                now,
+            );
+            gw.process(&append, now).unwrap();
+            record_hash(&record)
+        };
+        let mut context = crate::client_ops::OpContext {
+            account_id: [0xAA; 16],
+            control_head,
+            account_generation: 0,
+            expiry_do_ms: 1_000,
+        };
+        let (q_epoch, q_cutoff) = acquire(&mut gw, &device, control_head, [0xC1; 16], 30, 200);
+        let q_chain_parent = control_head;
+        let mut q_body = crate::client_ops::manifest_retire(
+            &device,
+            &context,
+            1,
+            [0xC1; 16],
+            q_epoch,
+            q_cutoff,
+            1,
+            q_chain_parent,
+            [0; 32],
+            &[crate::client_ops::RetireClaimCandidate {
+                device: target_device,
+                rank: 0,
+                manifest_id: manifest,
+                quarantined_at_ms: 0,
+                q_plan_digest: [0; 32],
+                registry_generation: 0,
+            }],
+            [32; 24],
+        )
+        .unwrap();
+        let q_request_len = u32::from_le_bytes(q_body[0..4].try_into().unwrap()) as usize;
+        let q_request = crate::signed_req::req_from_bytes(&q_body[4..4 + q_request_len]).unwrap();
+        let q_claim_digest = q_request.resource_id;
+        control_head = append_record(
+            &mut gw,
+            control_head,
+            1,
+            &device,
+            200,
+            31,
+            q_epoch,
+            q_claim_digest,
+        );
+        context.control_head = control_head;
+        q_body = crate::client_ops::manifest_retire(
+            &device,
+            &context,
+            1,
+            [0xC1; 16],
+            q_epoch,
+            q_cutoff,
+            1,
+            q_chain_parent,
+            [0; 32],
+            &[crate::client_ops::RetireClaimCandidate {
+                device: target_device,
+                rank: 0,
+                manifest_id: manifest,
+                quarantined_at_ms: 0,
+                q_plan_digest: [0; 32],
+                registry_generation: 0,
+            }],
+            [32; 24],
+        )
+        .unwrap();
+        let q_result = gw.process(&q_body, 200);
+        assert!(
+            matches!(q_result, Ok(GatewayOk::RetireExecuted { phase: 1, .. })),
+            "{q_result:?}"
+        );
+        let q_digest = gw.state.generation_registry[&(target_device, 0)]
+            .q_plan_digest
+            .unwrap();
+        let q_at = gw.state.generation_registry[&(target_device, 0)]
+            .quarantined_at_ms
+            .unwrap();
+        assert_eq!(gw.state.retention_registry_generation[&target_device], 1);
+
+        let d_now = q_at + GC_GRACE_MS + 100;
+        let (d_epoch, d_cutoff) = acquire(&mut gw, &device, control_head, [0xC2; 16], 33, d_now);
+        let d_chain_parent = control_head;
+        context.expiry_do_ms = d_now + 120_000;
+        let mut d_body = crate::client_ops::manifest_retire(
+            &device,
+            &context,
+            2,
+            [0xC2; 16],
+            d_epoch,
+            d_cutoff,
+            2,
+            d_chain_parent,
+            q_digest,
+            &[crate::client_ops::RetireClaimCandidate {
+                device: target_device,
+                rank: 0,
+                manifest_id: manifest,
+                quarantined_at_ms: q_at,
+                q_plan_digest: q_digest,
+                registry_generation: 1,
+            }],
+            [35; 24],
+        )
+        .unwrap();
+        let d_request_len = u32::from_le_bytes(d_body[0..4].try_into().unwrap()) as usize;
+        let d_request = crate::signed_req::req_from_bytes(&d_body[4..4 + d_request_len]).unwrap();
+        let d_claim_digest = d_request.resource_id;
+        control_head = append_record(
+            &mut gw,
+            control_head,
+            2,
+            &device,
+            d_now,
+            34,
+            d_epoch,
+            d_claim_digest,
+        );
+        context.control_head = control_head;
+        d_body = crate::client_ops::manifest_retire(
+            &device,
+            &context,
+            2,
+            [0xC2; 16],
+            d_epoch,
+            d_cutoff,
+            2,
+            d_chain_parent,
+            q_digest,
+            &[crate::client_ops::RetireClaimCandidate {
+                device: target_device,
+                rank: 0,
+                manifest_id: manifest,
+                quarantined_at_ms: q_at,
+                q_plan_digest: q_digest,
+                registry_generation: 1,
+            }],
+            [35; 24],
+        )
+        .unwrap();
+        let d_result = gw.process(&d_body, d_now);
+        assert!(
+            matches!(d_result, Ok(GatewayOk::RetireExecuted { phase: 2, .. })),
+            "{d_result:?}"
+        );
+        assert_eq!(gw.state.used_bytes, 300);
+        assert_eq!(
+            gw.state.generation_registry[&(target_device, 0)].delete_completion,
+            Some(2)
+        );
+        let chunk_delete = gw.state.pending_r2_delete[&chunk].clone();
+        let manifest_delete = gw.state.pending_r2_delete[&manifest].clone();
+        gw.confirm_r2_delete(0, chunk, &chunk_delete).unwrap();
+        assert_eq!(gw.state.used_bytes, 200);
+        gw.confirm_r2_delete(0, manifest, &manifest_delete).unwrap();
+        assert_eq!(gw.state.used_bytes, 100);
+        assert_eq!(
+            gw.state.generation_registry[&(target_device, 0)].state,
+            EntryState::RetiredMetadata
+        );
+        assert_eq!(
+            gw.confirm_r2_delete(0, manifest, &manifest_delete).unwrap(),
+            DeleteConfirmOk::AlreadyRetired
+        );
+    }
+
+    #[test]
     fn allowlist_and_inventory_cutoff_fail_closed() {
         let (mut gw, device, head) = fresh_with_genesis();
         gw.state
@@ -8922,6 +9577,7 @@ mod gc_tests {
             let dead = [0xD1; 16];
             gw.state.objects.insert(live, row(ObjectType::Chunk, 1));
             gw.state.objects.insert(dead, row(ObjectType::Chunk, 2));
+            gw.state.used_bytes = 200;
             gw.state.upload_seq_hi = 2;
             // This is the closure emitted by the second publication. The
             // resolver may omit `live`, but the gateway must still protect it.
@@ -9419,9 +10075,7 @@ mod gc_tests {
         );
         assert_eq!(
             gw.process(&body, 3_600_102),
-            Err(GatewayError::Precondition(
-                "restore pin refused while physical deletes are pending"
-            ))
+            Err(GatewayError::Precondition("delete_pending_reuse"))
         );
         assert_eq!(
             gw.state.objects[&other].pin_count, 1,
@@ -9960,7 +10614,16 @@ mod gc_tests {
     fn retire_receipt_replay_is_idempotent() {
         let (mut gw, d, control_head) = fresh_with_genesis();
         // Insert a durable receipt manually.
-        let digest = [0x22; 32];
+        let candidates = [([0x01; 16], 0u64, [0; 16], 0u64, [0; 32])];
+        let body_without_digest =
+            retire_body(2, [0; 32], [0; 16], 0, 0, 0, [0; 32], [0; 32], &candidates);
+        let digest = manifest_retire_plan_digest(
+            [0xAA; 16],
+            0,
+            d.verifying_key().to_bytes(),
+            &body_without_digest,
+        )
+        .unwrap();
         gw.state.retire_receipts.insert(
             digest,
             RetireReceipt {
@@ -10098,12 +10761,13 @@ mod gc_tests {
     /// Test 6 (partial): MigrationExclude with a device in the pending set.
     #[test]
     fn migration_exclude_removes_device_from_pending() {
-        let (mut gw, d, control_head) = fresh_with_genesis();
+        let (mut gw, _d, control_head) = fresh_with_genesis();
         let dev = [0x01; 16];
         gw.state.migration_pending_devices.insert(dev);
         gw.state.retention_migration_pending = true;
+        let recovery = key(9);
         let body = signed(
-            &d,
+            &recovery,
             Operation::MigrationExclude,
             [0; 32],
             &dev,
@@ -10275,7 +10939,19 @@ mod gc_tests {
     #[test]
     fn retire_q_receipt_replay_is_idempotent() {
         let (mut gw, d, control_head) = fresh_with_genesis();
-        let digest = [0x33; 32];
+        let candidates = [
+            ([0x01; 16], 0u64, [0; 16], 0u64, [0; 32]),
+            ([0x01; 16], 1u64, [0; 16], 0u64, [0; 32]),
+        ];
+        let body_without_digest =
+            retire_body(1, [0; 32], [0; 16], 0, 0, 0, [0; 32], [0; 32], &candidates);
+        let digest = manifest_retire_plan_digest(
+            [0xAA; 16],
+            0,
+            d.verifying_key().to_bytes(),
+            &body_without_digest,
+        )
+        .unwrap();
         gw.state.retire_receipts.insert(
             digest,
             RetireReceipt {
@@ -10284,10 +10960,6 @@ mod gc_tests {
                 recorded_at_ms: 100,
             },
         );
-        let candidates = [
-            ([0x01; 16], 0u64, [0; 16], 0u64, [0; 32]),
-            ([0x01; 16], 1u64, [0; 16], 0u64, [0; 32]),
-        ];
         let body = retire_body(1, digest, [0; 16], 0, 0, 0, [0; 32], [0; 32], &candidates);
         let body = signed(
             &d,
@@ -10297,12 +10969,13 @@ mod gc_tests {
             control_head,
             220,
         );
+        let result = gw.process(&body, 100);
         assert_eq!(
-            gw.process(&body, 100).unwrap(),
-            GatewayOk::RetireAlreadyApplied {
+            result,
+            Ok(GatewayOk::RetireAlreadyApplied {
                 phase: 1,
                 candidate_count: 2,
-            }
+            })
         );
     }
 

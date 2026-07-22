@@ -176,6 +176,7 @@ mod guard_tests {
             "session-retire",
             "put-abort",
             "gc-plan-preimage",
+            "manifest-retire-preimage",
             "state",
             "chain",
         ] {
@@ -262,6 +263,12 @@ fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRout
             EdgeRoute::AccountDo {
                 account_id,
                 route: "gc-plan-preimage",
+            }
+        }
+        (Method::Put, ["account", account_id, "manifest-retire-preimage", _digest]) => {
+            EdgeRoute::AccountDo {
+                account_id,
+                route: "manifest-retire-preimage",
             }
         }
         (Method::Delete, ["account", account_id, "purge"]) => EdgeRoute::AccountDo {

@@ -225,6 +225,14 @@ pub struct GcStatus {
     pub quarantines: Vec<serde_json::Value>,
     #[serde(rename = "pendingR2Deletes")]
     pub pending_r2_deletes: u64,
+    #[serde(default, rename = "retentionN")]
+    pub retention_n: u8,
+    #[serde(default, rename = "retentionMigrationPending")]
+    pub retention_migration_pending: bool,
+    #[serde(default, rename = "registryIncomplete")]
+    pub registry_incomplete: Vec<String>,
+    #[serde(default, rename = "retirementDeletesPending")]
+    pub retirement_deletes_pending: u64,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -707,6 +715,36 @@ impl CloudTarget {
         Ok(())
     }
 
+    #[allow(dead_code)]
+    pub fn manifest_retire_preimage(
+        &self,
+        account_id: [u8; 16],
+        digest: [u8; 32],
+        body: &[u8],
+    ) -> Result<(), CloudError> {
+        let url = format!(
+            "{}/account/{}/manifest-retire-preimage/{}",
+            self.base_url,
+            hex(&account_id),
+            hex(&digest)
+        );
+        let response = self
+            .client()
+            .put(url)
+            .bearer_auth(self.bearer())
+            .body(body.to_vec())
+            .send()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(CloudError::Rejected(
+                status,
+                response.text().unwrap_or_default(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn gc_delete_drain(&self, account_id: [u8; 16]) -> Result<serde_json::Value, CloudError> {
         let url = format!("{}/account/{}/gc-delete", self.base_url, hex(&account_id));
         let response = self
@@ -824,6 +862,86 @@ impl CloudTarget {
             &account_id,
             client_ops::gc_plan(&key, &context, plan, Self::nonce())
                 .map_err(|error| CloudError::Http(format!("invalid GC plan: {error:?}")))?,
+        )
+    }
+
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub fn manifest_retire_submit(
+        &self,
+        account_id: [u8; 16],
+        device_seed: [u8; 32],
+        control_head: [u8; 32],
+        phase: u8,
+        lease_id: [u8; 16],
+        sweep_epoch: u64,
+        inventory_cutoff: u64,
+        chain_seq: u64,
+        chain_parent: [u8; 32],
+        q_plan_digest: [u8; 32],
+        candidates: &[engram_core::client_ops::RetireClaimCandidate],
+    ) -> Result<serde_json::Value, CloudError> {
+        let context = self.gc_context(account_id, control_head)?;
+        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
+        let body = engram_core::client_ops::manifest_retire(
+            &key,
+            &context,
+            phase,
+            lease_id,
+            sweep_epoch,
+            inventory_cutoff,
+            chain_seq,
+            chain_parent,
+            q_plan_digest,
+            candidates,
+            Self::nonce(),
+        )
+        .map_err(|error| CloudError::Http(format!("invalid retirement claim: {error:?}")))?;
+        self.post_op(&account_id, body)
+    }
+
+    #[allow(dead_code)]
+    pub fn manifest_rescue(
+        &self,
+        account_id: [u8; 16],
+        device_seed: [u8; 32],
+        control_head: [u8; 32],
+        device: [u8; 16],
+        rank: u64,
+        manifest_id: [u8; 16],
+    ) -> Result<serde_json::Value, CloudError> {
+        let context = self.gc_context(account_id, control_head)?;
+        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
+        self.post_op(
+            &account_id,
+            engram_core::client_ops::manifest_rescue(
+                &key,
+                &context,
+                device,
+                rank,
+                manifest_id,
+                Self::nonce(),
+            ),
+        )
+    }
+
+    #[allow(dead_code)]
+    pub fn retention_set(
+        &self,
+        account_id: [u8; 16],
+        device_seed: [u8; 32],
+        control_head: [u8; 32],
+        retention_n: u8,
+    ) -> Result<serde_json::Value, CloudError> {
+        let context = self.gc_context(account_id, control_head)?;
+        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
+        self.post_op(
+            &account_id,
+            engram_core::client_ops::retention_policy_set(
+                &key,
+                &context,
+                retention_n,
+                Self::nonce(),
+            ),
         )
     }
 

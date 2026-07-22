@@ -774,6 +774,10 @@ impl EngramState {
                     "configured": true,
                     "alert": status.gc_alert,
                     "pendingR2Deletes": status.pending_r2_deletes,
+                    "retentionN": status.retention_n,
+                    "retentionMigrationPending": status.retention_migration_pending,
+                    "registryIncomplete": status.registry_incomplete,
+                    "retirementDeletesPending": status.retirement_deletes_pending,
                     "quarantines": status.quarantines,
                     "wal": wal.clone(),
                     "lastSweeps": last_sweeps.clone(),
@@ -5649,7 +5653,10 @@ impl EngramState {
                 ));
             }
             Err(cloud::CloudError::Rejected(409, ref detail))
-                if detail.to_ascii_lowercase().contains("pin refused") =>
+                if {
+                    let detail = detail.to_ascii_lowercase();
+                    detail.contains("pin refused") || detail.contains("delete_pending_reuse")
+                } =>
             {
                 // Pin-refusal self-heal (Bug 2b): the dedup map pointed a
                 // digest at an object_id the cloud does not hold (a
