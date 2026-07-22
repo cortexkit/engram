@@ -5105,7 +5105,7 @@ impl EngramState {
         // Dedup map from the store blob (fail-open to empty — §5.3:
         // a missing/corrupt cache costs duplicate uploads, never
         // correctness).
-        let dedup = store
+        let mut dedup = store
             .get_dedup_map()
             .ok()
             .flatten()
@@ -5124,6 +5124,42 @@ impl EngramState {
                 serde_json::from_slice::<engram_core::dedup::DedupMap>(&body).ok()
             })
             .unwrap_or_default();
+        // Capture-time dedup truth: an EMPTY map with a published head means
+        // the pin-refusal self-heal cleared it (or it was never warmed). Left
+        // alone, this capture would treat the whole catalog as new objects —
+        // re-uploading ~1 GB of duplicates (quota burn + garbage) instead of
+        // the small delta against cloud-live objects. Rebuild from the newest
+        // published manifest and reload before building the publication.
+        if dedup.rows.is_empty() {
+            if let Ok(Some(newest)) = store.newest_published_generation() {
+                self.rebuild_dedup_map_from_published(store, kf, &ks, &newest);
+                if let Some((object_id, blob)) = store.get_dedup_map().ok().flatten() {
+                    let ctx = engram_core::envelope::ObjectContext {
+                        account_id: ks.account_id,
+                        keyset_id: ks.keyset_id,
+                        object_id,
+                        object_type: engram_core::envelope::ObjectType::DedupMap,
+                        key_epoch: 0,
+                        encoding: engram_core::envelope::Encoding::Zstd,
+                    };
+                    if let Some(bmk0) = ks.bmk_for_epoch(0) {
+                        if let Ok(body) = engram_core::envelope::open(&bmk0, &ctx, &blob) {
+                            if let Ok(map) =
+                                serde_json::from_slice::<engram_core::dedup::DedupMap>(&body)
+                            {
+                                eprintln!(
+                                    "engram: rebuilt empty dedup map from published generation {} \
+                                     ({} entries)",
+                                    newest.device_seq,
+                                    map.rows.len()
+                                );
+                                dedup = map;
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // §6 commit: parents = latest local generation (single-parent
         // chain until cloud sync introduces observed sibling heads).
@@ -5259,7 +5295,6 @@ impl EngramState {
         // Warm the dedup map with this generation's entries and seal it
         // back (best-effort: a failed save costs future duplicate
         // uploads, never this publication).
-        let mut dedup = dedup;
         dedup.warm_from_entries(&split.entries);
         let map_body = serde_json::to_vec(&dedup).expect("map serializes");
         let mut map_object_id = [0u8; 16];
@@ -7204,6 +7239,23 @@ async fn session_scheduler_loop(state: Arc<EngramState>) {
 /// capture ships — there is no increment-only mechanism yet, so
 /// battery time simply stays idle within the hard bound, which the
 /// bound then overrides at 24h exactly as §14 specifies).
+/// Log the account's cloud quota (usedBytes / quotaBytes) to stderr.
+/// Diagnostic for "quota exceeded" publish failures: surfaces the real
+/// numbers in the supervisor log instead of guessing whether the account
+/// is genuinely full or the reserve is inflated by duplicate objects from
+/// an empty-map capture.
+fn log_cloud_quota(state: &EngramState) {
+    let Some(ks) = state.enrollment() else { return };
+    let Some(target) = cloud_target(&json!({})) else { return };
+    if let Ok(st) = target.get_state(&ks.account_id) {
+        eprintln!(
+            "engram: cloud quota usedBytes={} quotaBytes={}",
+            st["usedBytes"].as_u64().unwrap_or(0),
+            st["quotaBytes"].as_u64().unwrap_or(0)
+        );
+    }
+}
+
 async fn scheduler_loop(state: Arc<EngramState>) {
     const SAMPLE_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
     loop {
@@ -7336,6 +7388,9 @@ async fn scheduler_loop(state: Arc<EngramState>) {
                             eprintln!(
                                 "engram scheduler: backlog drain gen {seq} failed [{code}]: {msg}"
                             );
+                            if code == "quota_exceeded" || msg.contains("quota exceeded") {
+                                log_cloud_quota(&state);
+                            }
                             if code != "stale_dedup_plan" {
                                 break;
                             }
@@ -7401,6 +7456,9 @@ async fn scheduler_loop(state: Arc<EngramState>) {
                     }
                     Ok(Err((code, msg))) => {
                         eprintln!("engram scheduler: capture failed [{code}]: {msg}");
+                        if code == "quota_exceeded" || msg.contains("quota exceeded") {
+                            log_cloud_quota(&state);
+                        }
                     }
                     Err(join) => eprintln!("engram scheduler: capture panicked: {join}"),
                 }
