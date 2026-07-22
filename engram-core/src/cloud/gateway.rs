@@ -5263,7 +5263,9 @@ impl Gateway {
             .ok_or(GatewayError::Precondition("no account"))?;
         verify_req(req, op_body, roster, self.state.account_generation)
             .map_err(GatewayError::Req)?;
-        // §8.3 freeze scope.
+        // §8.3 freeze scope: while retention migration is pending, rescue
+        // is refused until every device has completed or been excluded —
+        // the registry is not yet authoritative for entry states.
         if self.state.retention_migration_pending {
             return Err(GatewayError::Precondition(
                 "rescue refused while migration is pending",
@@ -5384,7 +5386,9 @@ impl Gateway {
             .ok_or(GatewayError::Precondition("no account"))?;
         verify_req(req, op_body, roster, self.state.account_generation)
             .map_err(GatewayError::Req)?;
-        // §8.3 freeze scope.
+        // §8.3 freeze scope: while retention migration is pending, policy
+        // changes are refused so the retention window cannot move while
+        // devices are still registering their historical generations.
         if self.state.retention_migration_pending {
             return Err(GatewayError::Precondition(
                 "policy change refused while migration is pending",
