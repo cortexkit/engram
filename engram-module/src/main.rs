@@ -56,6 +56,9 @@ const RESTORE_RUN_OP: &str = "restore.run";
 const RESTORE_UNIT_OP: &str = "restore.unit";
 const GC_UNQUARANTINE_OP: &str = "gc.unquarantine";
 const GC_RUN_OP: &str = "gc.run";
+const RETENTION_SET_OP: &str = "engram.retention_set";
+const RETIRE_OP: &str = "engram.retire";
+const RESCUE_OP: &str = "engram.rescue";
 const ENROLL_OP: &str = "engram.enroll";
 const VERIFY_OP: &str = "backup.verify";
 const RECOVER_OP: &str = "engram.recover";
@@ -774,23 +777,53 @@ impl EngramState {
                     "configured": true,
                     "alert": status.gc_alert,
                     "pendingR2Deletes": status.pending_r2_deletes,
-                    "retentionN": status.retention_n,
-                    "retentionMigrationPending": status.retention_migration_pending,
-                    "registryIncomplete": status.registry_incomplete,
-                    "retirementDeletesPending": status.retirement_deletes_pending,
-                    "quarantines": status.quarantines,
+                        "retentionN": status.retention_n,
+                        "retentionWindow": status.retention_n,
+                        "retentionMigrationPending": status.retention_migration_pending,
+                        "registryIncomplete": status.registry_incomplete,
+                        "retirementEligible": status.retirement_eligible,
+                        "retirementQuarantined": status.retirement_quarantined,
+                        "eligibleCount": status.retirement_eligible,
+                        "quarantinedCount": status.retirement_quarantined,
+                        "retirementDeletesPending": status.retirement_deletes_pending,
+                        "retirement_deletes_pending": status.retirement_deletes_pending,
+                        "quarantines": status.quarantines,
                     "wal": wal.clone(),
                     "lastSweeps": last_sweeps.clone(),
                 }),
                 Err(error) => json!({
-                    "configured": true,
-                    "error": format!("{error:?}"),
-                    "account": hex16(&keystore.account_id),
-                    "wal": wal.clone(),
-                    "lastSweeps": last_sweeps.clone(),
+                        "configured": true,
+                        "error": format!("{error:?}"),
+                        "account": hex16(&keystore.account_id),
+                        "retentionN": 0,
+                        "retentionWindow": 0,
+                        "retentionMigrationPending": false,
+                        "registryIncomplete": [],
+                        "retirementEligible": 0,
+                        "retirementQuarantined": 0,
+                        "eligibleCount": 0,
+                        "quarantinedCount": 0,
+                        "retirementDeletesPending": 0,
+                        "retirement_deletes_pending": 0,
+                        "wal": wal.clone(),
+                        "lastSweeps": last_sweeps.clone(),
                 }),
             },
-            _ => json!({"configured": false, "wal": wal.clone(), "lastSweeps": last_sweeps}),
+            _ => json!({
+                "configured": false,
+                "retentionN": 0,
+                "retentionWindow": 0,
+                "retentionMigrationPending": false,
+                "registryIncomplete": [],
+                "retirementEligible": 0,
+                "retirementQuarantined": 0,
+                "eligibleCount": 0,
+                "quarantinedCount": 0,
+                "retirementDeletesPending": 0,
+                "retirement_deletes_pending": 0,
+                "wal": wal.clone(),
+                "lastSweeps": last_sweeps,
+            }),
         };
 
         json!({
@@ -828,6 +861,99 @@ impl EngramState {
                 },
             },
         })
+    }
+
+    fn retention_set(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let _guard = RunGuard::acquire(self, RunKind::GarbageCollection)?;
+        let ks = self
+            .enrollment()
+            .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+        let kf = self
+            .keystore
+            .as_ref()
+            .ok_or(("no_storage".into(), "no keystore home".into()))?;
+        let retention_n = params["retentionN"]
+            .as_u64()
+            .and_then(|value| u8::try_from(value).ok())
+            .ok_or((
+                "invalid_request".into(),
+                "retentionN must be an integer in the range 0..=8".into(),
+            ))?;
+        if retention_n > engram_core::cloud::gateway::MAX_RETENTION_N {
+            return Err((
+                "invalid_request".into(),
+                "retentionN must be in the range 0..=8".into(),
+            ));
+        }
+        let target = cloud_target(params).ok_or((
+            "cloud_unconfigured".into(),
+            "workerUrl and accountJwt are required".into(),
+        ))?;
+        target.ensure_worker_token(&ks).map_err(|error| {
+            (
+                "cloud_credential_failed".into(),
+                format!("worker token minting failed: {error:?}"),
+            )
+        })?;
+        signed_op_fresh(self, &target, kf, |target, current| {
+            target.retention_set(
+                current.account_id,
+                current.device_seed,
+                current.control_head,
+                retention_n,
+            )
+        })
+    }
+
+    fn rescue(&self, params: &serde_json::Value) -> Result<serde_json::Value, (String, String)> {
+        let _guard = RunGuard::acquire(self, RunKind::Rescue)?;
+        let ks = self
+            .enrollment()
+            .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+        let kf = self
+            .keystore
+            .as_ref()
+            .ok_or(("no_storage".into(), "no keystore home".into()))?;
+        let device = params["device"].as_str().and_then(hex_to_16).ok_or((
+            "invalid_request".into(),
+            "device must be 16-byte hex".into(),
+        ))?;
+        let rank = params["rank"].as_u64().ok_or((
+            "invalid_request".into(),
+            "rank must be an unsigned integer".into(),
+        ))?;
+        let manifest_id = params["manifestId"].as_str().and_then(hex_to_16).ok_or((
+            "invalid_request".into(),
+            "manifestId must be 16-byte hex".into(),
+        ))?;
+        let target = cloud_target(params).ok_or((
+            "cloud_unconfigured".into(),
+            "workerUrl and accountJwt are required".into(),
+        ))?;
+        target.ensure_worker_token(&ks).map_err(|error| {
+            (
+                "cloud_credential_failed".into(),
+                format!("worker token minting failed: {error:?}"),
+            )
+        })?;
+        signed_op_fresh(self, &target, kf, |target, current| {
+            target.manifest_rescue(
+                current.account_id,
+                current.device_seed,
+                current.control_head,
+                device,
+                rank,
+                manifest_id,
+            )
+        })
+    }
+
+    fn retire(&self, params: &serde_json::Value) -> Result<serde_json::Value, (String, String)> {
+        let _guard = RunGuard::acquire(self, RunKind::GarbageCollection)?;
+        self.retire_registry(params)
     }
 
     /// `engram.enroll` — the §2.5 genesis ceremony, local half: mint
@@ -4021,6 +4147,215 @@ fn gc_preview_pages(
     }
 }
 
+fn wall_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn registry_projection_pages(
+    target: &cloud::CloudTarget,
+    account_id: [u8; 16],
+    device: [u8; 16],
+) -> Result<Vec<cloud::RegistryProjectionEntry>, String> {
+    let mut after_rank = None;
+    let mut entries = Vec::new();
+    loop {
+        let page = target
+            .registry_projection(
+                account_id,
+                device,
+                after_rank,
+                engram_core::cloud::gateway::MAX_RETIRE_BATCH,
+            )
+            .map_err(|error| format!("{error:?}"))?;
+        entries.extend(page.entries);
+        match page.next_rank {
+            Some(next) if Some(next) != after_rank => after_rank = Some(next),
+            Some(_) => return Err("registry projection cursor did not advance".into()),
+            None => return Ok(entries),
+        }
+    }
+}
+
+fn select_retire_candidates(
+    entries: &mut [cloud::RegistryProjectionEntry],
+    phase: u8,
+    now_ms: u64,
+) -> Result<Vec<engram_core::client_ops::RetireClaimCandidate>, String> {
+    entries.sort_by_key(|entry| entry.rank);
+    let mut selected = Vec::new();
+    if phase == 1 {
+        for entry in entries
+            .iter()
+            .filter(|entry| entry.state == "retirement_eligible")
+            .take(engram_core::cloud::gateway::MAX_RETIRE_BATCH)
+        {
+            selected.push(engram_core::client_ops::RetireClaimCandidate {
+                device: hex_to_16(&entry.device).ok_or("invalid registry device")?,
+                rank: entry.rank,
+                manifest_id: hex_to_16(&entry.manifest_id).ok_or("invalid registry manifest")?,
+                quarantined_at_ms: 0,
+                q_plan_digest: [0; 32],
+                registry_generation: entry.registry_generation,
+            });
+        }
+        return Ok(selected);
+    }
+    if phase != 2 {
+        return Err("retirement phase must be 1 or 2".into());
+    }
+    let eligible = entries.iter().filter(|entry| {
+        entry.state == "quarantined"
+            && entry.quarantined_at_ms.is_some_and(|at| {
+                at.saturating_add(engram_core::cloud::gateway::GC_GRACE_MS) <= now_ms
+            })
+    });
+    let Some(first) = eligible.clone().next() else {
+        return Ok(selected);
+    };
+    let q_digest = first
+        .q_plan_digest
+        .as_deref()
+        .and_then(hex_to_32)
+        .ok_or("quarantined registry entry has no Q digest")?;
+    for entry in eligible
+        .filter(|entry| entry.q_plan_digest.as_deref().and_then(hex_to_32) == Some(q_digest))
+        .take(engram_core::cloud::gateway::MAX_RETIRE_BATCH)
+    {
+        selected.push(engram_core::client_ops::RetireClaimCandidate {
+            device: hex_to_16(&entry.device).ok_or("invalid registry device")?,
+            rank: entry.rank,
+            manifest_id: hex_to_16(&entry.manifest_id).ok_or("invalid registry manifest")?,
+            quarantined_at_ms: entry
+                .quarantined_at_ms
+                .ok_or("quarantined registry entry has no timestamp")?,
+            q_plan_digest: q_digest,
+            registry_generation: entry.registry_generation,
+        });
+    }
+    Ok(selected)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn retire_plan_digest(
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    phase: u8,
+    lease_id: [u8; 16],
+    sweep_epoch: u64,
+    inventory_cutoff: u64,
+    chain_seq: u64,
+    chain_parent: [u8; 32],
+    q_plan_digest: [u8; 32],
+    candidates: &[engram_core::client_ops::RetireClaimCandidate],
+) -> Result<[u8; 32], String> {
+    let account_generation = target
+        .current_generation(&ks.account_id)
+        .map_err(|error| format!("account generation unavailable: {error:?}"))?;
+    let context = engram_core::client_ops::OpContext {
+        account_id: ks.account_id,
+        control_head: ks.control_head,
+        account_generation,
+        expiry_do_ms: wall_now_ms().saturating_add(120_000),
+    };
+    let key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+    let mut nonce = [0u8; 24];
+    getrandom::getrandom(&mut nonce).expect("OS CSPRNG");
+    let wire = engram_core::client_ops::manifest_retire(
+        &key,
+        &context,
+        phase,
+        lease_id,
+        sweep_epoch,
+        inventory_cutoff,
+        chain_seq,
+        chain_parent,
+        q_plan_digest,
+        candidates,
+        nonce,
+    )
+    .map_err(|error| format!("retirement claim encoding failed: {error:?}"))?;
+    let request_len = u32::from_le_bytes(
+        wire.get(..4)
+            .ok_or("retirement claim omitted request length")?
+            .try_into()
+            .map_err(|_| "retirement claim request length is malformed")?,
+    ) as usize;
+    let request = wire
+        .get(4..4 + request_len)
+        .and_then(engram_core::signed_req::req_from_bytes)
+        .ok_or("retirement claim request is malformed")?;
+    Ok(request.resource_id)
+}
+
+fn historical_entry(
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    chain: &[engram_core::control::ControlRecord],
+    generation: &engram_store::GenerationRow,
+    parent_manifest: [u8; 16],
+) -> Result<Option<engram_core::client_ops::HistoricalEntry>, String> {
+    let Some(wire) = target
+        .get_object(&generation.manifest_object_id)
+        .map_err(|error| format!("manifest fetch failed: {error:?}"))?
+    else {
+        return Ok(None);
+    };
+    let header = engram_core::envelope::parse_header(&wire)
+        .map_err(|_| "historical manifest envelope is invalid")?;
+    if header.object_type != engram_core::envelope::ObjectType::Manifest
+        || header.key_epoch != generation.key_epoch
+    {
+        return Err("historical manifest envelope does not match the local ledger".into());
+    }
+    let bmk = ks
+        .bmk_for_epoch(header.key_epoch)
+        .ok_or("historical manifest key epoch is unavailable")?;
+    let context = engram_core::envelope::ObjectContext {
+        account_id: ks.account_id,
+        keyset_id: ks.keyset_id,
+        object_id: generation.manifest_object_id,
+        object_type: header.object_type,
+        key_epoch: header.key_epoch,
+        encoding: header.encoding,
+    };
+    let plaintext = engram_core::envelope::open(&bmk, &context, &wire)
+        .map_err(|_| "historical manifest failed authenticated open")?;
+    let expected = engram_core::commit::CommitRef {
+        object_id: generation.manifest_object_id,
+        commit_hash: generation.commit_hash,
+        key_epoch: generation.key_epoch,
+        encoding_id: header.encoding as u8,
+    };
+    let verified = engram_core::commit::verify_manifest_object_at_chain(
+        generation.manifest_object_id,
+        &plaintext,
+        &expected,
+        None,
+        chain,
+    )
+    .map_err(|error| format!("historical manifest verification failed: {error}"))?;
+    let mut closure = std::collections::BTreeSet::new();
+    closure.insert(generation.manifest_object_id);
+    for reference in verified.references {
+        if target
+            .get_object(&reference.object_id)
+            .map_err(|error| format!("historical closure fetch failed: {error:?}"))?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        closure.insert(reference.object_id);
+    }
+    Ok(Some(engram_core::client_ops::HistoricalEntry {
+        manifest_id: generation.manifest_object_id,
+        parent_manifest,
+        closure: closure.into_iter().collect(),
+    }))
+}
+
 fn resolve_live_set(
     target: &cloud::CloudTarget,
     ks: &keystore::Keystore,
@@ -5377,9 +5712,24 @@ impl EngramState {
             key_epoch: staging.key_epoch,
             published: false,
         };
-        let cloud_result = self
-            .publish_generation(params, &generation)
-            .map_err(publish_phase_error)?;
+        let cloud_result = match self.publish_generation(params, &generation) {
+            Ok(result) => result,
+            Err((code, message))
+                if code == "stale_dedup_plan" && params["staleDedupRetry"] != true =>
+            {
+                // A typed delete-pending/pin refusal invalidates the staged
+                // plan. publish_generation has already removed that row and
+                // its staging files; recapture once so backup.run repairs the
+                // cache in the same management request instead of requiring a
+                // second operator invocation. A second refusal remains typed
+                // and bounded rather than recursing indefinitely.
+                let mut retry_params = params.clone();
+                retry_params["staleDedupRetry"] = json!(true);
+                eprintln!("engram: stale dedup plan; recapturing: {message}");
+                return self.backup_run_inner(&retry_params);
+            }
+            Err(error) => return Err(publish_phase_error(error)),
+        };
         let published = cloud_result.is_some();
         let cloud_detail = cloud_result.unwrap_or(serde_json::Value::Null);
 
@@ -5413,6 +5763,403 @@ impl EngramState {
             } else {
                 "captured + committed locally; run backup.publish after configuring cloud credentials"
             },
+        }))
+    }
+
+    fn retire_registry(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let ks = self
+            .enrollment()
+            .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+        let target = cloud_target(params).ok_or((
+            "cloud_unconfigured".into(),
+            "workerUrl and accountJwt are required".into(),
+        ))?;
+        target.ensure_worker_token(&ks).map_err(|error| {
+            (
+                "cloud_credential_failed".into(),
+                format!("worker token minting failed: {error:?}"),
+            )
+        })?;
+        match params["phase"].as_str().unwrap_or("auto") {
+            "q" => self.retire_registry_phase(&target, 1),
+            "d" => self.retire_registry_phase(&target, 2),
+            "auto" => {
+                let q = self.retire_registry_phase(&target, 1)?;
+                let d = self.retire_registry_phase(&target, 2)?;
+                Ok(json!({"phase":"auto", "q":q, "d":d}))
+            }
+            _ => Err((
+                "invalid_request".into(),
+                "phase must be auto, q, or d".into(),
+            )),
+        }
+    }
+
+    fn retire_registry_phase(
+        &self,
+        target: &cloud::CloudTarget,
+        phase: u8,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let Some(kf) = self.keystore.as_ref() else {
+            return Err(("no_storage".into(), "no keystore home".into()));
+        };
+        let ks = self.enrollment().ok_or((
+            "keystore_failed".into(),
+            "keystore disappeared during retention sweep".into(),
+        ))?;
+        let mut entries = registry_projection_pages(target, ks.account_id, ks.device_pseudonym)
+            .map_err(|error| ("registry_projection_failed".into(), error))?;
+        let now = wall_now_ms();
+        let candidates = select_retire_candidates(&mut entries, phase, now).map_err(|error| {
+            (
+                "registry_projection_failed".into(),
+                format!("invalid authenticated registry projection: {error}"),
+            )
+        })?;
+        if candidates.is_empty() {
+            return Ok(json!({
+                "phase": if phase == 1 { "q" } else { "d" },
+                "planned": 0,
+                "source": "authenticated_registry_projection",
+            }));
+        }
+
+        let mut lease_id = [0u8; 16];
+        getrandom::getrandom(&mut lease_id).expect("OS CSPRNG");
+        let (sweep_epoch, inventory_cutoff) =
+            signed_op_fresh(self, target, kf, |target, current| {
+                target.gc_lease_acquire(
+                    current.account_id,
+                    current.device_seed,
+                    current.control_head,
+                    lease_id,
+                )
+            })
+            .map_err(|(code, message)| {
+                ("retire_lease_failed".into(), format!("{code}: {message}"))
+            })?;
+
+        // Re-read after lease acquisition. The projection is authenticated,
+        // but claims still bind the exact rows and device generation observed
+        // at construction; the gateway performs the final revalidation.
+        let ks = self.enrollment().ok_or((
+            "keystore_failed".into(),
+            "keystore disappeared after retention lease".into(),
+        ))?;
+        entries = registry_projection_pages(target, ks.account_id, ks.device_pseudonym)
+            .map_err(|error| ("registry_projection_failed".into(), error))?;
+        let candidates = match select_retire_candidates(&mut entries, phase, wall_now_ms()) {
+            Ok(candidates) if !candidates.is_empty() => candidates,
+            Ok(_) => {
+                let _ = target.gc_lease_release(
+                    ks.account_id,
+                    ks.device_seed,
+                    ks.control_head,
+                    lease_id,
+                );
+                return Ok(json!({
+                    "phase": if phase == 1 { "q" } else { "d" },
+                    "planned": 0,
+                    "source": "authenticated_registry_projection",
+                }));
+            }
+            Err(error) => {
+                let _ = target.gc_lease_release(
+                    ks.account_id,
+                    ks.device_seed,
+                    ks.control_head,
+                    lease_id,
+                );
+                return Err((
+                    "registry_projection_failed".into(),
+                    format!("invalid authenticated registry projection: {error}"),
+                ));
+            }
+        };
+        let q_plan_digest = candidates
+            .first()
+            .map(|candidate| candidate.q_plan_digest)
+            .unwrap_or([0; 32]);
+        let chain = target
+            .get_chain(&ks.account_id, 0)
+            .map_err(|error| ("chain_unreachable".into(), format!("{error:?}")))?;
+        let records = chain
+            .iter()
+            .map(|wire| engram_core::control::record_from_bytes(wire))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(("chain_invalid".into(), "undecodable control record".into()))?;
+        let chain_seq = records.len() as u64;
+        let chain_parent = records
+            .last()
+            .map(engram_core::control::record_hash)
+            .unwrap_or([0; 32]);
+        let plan_digest = retire_plan_digest(
+            target,
+            &ks,
+            phase,
+            lease_id,
+            sweep_epoch,
+            inventory_cutoff,
+            chain_seq,
+            chain_parent,
+            q_plan_digest,
+            &candidates,
+        )
+        .map_err(|error| ("retire_plan_failed".into(), error))?;
+        let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+        let control_wire =
+            engram_core::control::record_to_bytes(&engram_core::control::sign_record(
+                chain_parent,
+                chain_seq,
+                &signer,
+                engram_core::control::RecordBody::GcPlan {
+                    plan_digest,
+                    sweep_epoch,
+                    ts: wall_now_ms(),
+                },
+            ));
+        let append = match target.gc_append_control_record(
+            ks.account_id,
+            ks.device_seed,
+            ks.control_head,
+            control_wire,
+        ) {
+            Ok(append) => append,
+            Err(error) => {
+                let _ = target.gc_lease_release(
+                    ks.account_id,
+                    ks.device_seed,
+                    ks.control_head,
+                    lease_id,
+                );
+                return Err(("retire_record_failed".into(), format!("{error:?}")));
+            }
+        };
+        let new_head = append["head"].as_str().and_then(hex_to_32).ok_or_else(|| {
+            let _ =
+                target.gc_lease_release(ks.account_id, ks.device_seed, ks.control_head, lease_id);
+            (
+                "retire_record_failed".into(),
+                "append response has no control head".into(),
+            )
+        })?;
+        let result = match target.manifest_retire_submit(
+            ks.account_id,
+            ks.device_seed,
+            new_head,
+            phase,
+            lease_id,
+            sweep_epoch,
+            inventory_cutoff,
+            chain_seq,
+            chain_parent,
+            q_plan_digest,
+            &candidates,
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                let _ = target.gc_lease_release(ks.account_id, ks.device_seed, new_head, lease_id);
+                return Err(("retire_submit_failed".into(), format!("{error:?}")));
+            }
+        };
+        if let Err(error) = sync_chain(target, &ks, kf) {
+            return Err((
+                "retire_sync_failed".into(),
+                format!("retirement applied but control-chain sync failed: {error:?}"),
+            ));
+        }
+        let drain = if phase == 2 {
+            target.gc_delete_drain(ks.account_id).ok()
+        } else {
+            None
+        };
+        if let Some(store) = self.store.as_ref() {
+            store
+                .record_gc_sweep(phase, plan_digest, plan_digest)
+                .map_err(|error| ("retire_sweep_failed".into(), format!("{error}")))?;
+        }
+        Ok(json!({
+            "phase": if phase == 1 { "q" } else { "d" },
+            "planned": candidates.len(),
+            "planDigest": hex32(&plan_digest),
+            "source": "authenticated_registry_projection",
+            "gateway": result,
+            "deleteDrain": drain,
+        }))
+    }
+
+    /// Register the local published history before the first post-upgrade
+    /// publication. The walker attests only manifests and closures it can
+    /// authenticate; a missing historical generation is omitted rather than
+    /// inventing provenance, and the gateway remains the final validator.
+    fn migrate_retention(
+        &self,
+        target: &cloud::CloudTarget,
+        kf: &keystore::KeystoreFile,
+        initial_ks: &keystore::Keystore,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let state = target
+            .get_state(&initial_ks.account_id)
+            .map_err(|error| ("retention_migration_failed".into(), format!("{error:?}")))?;
+        let migration_pending = state["retentionMigrationPending"]
+            .as_bool()
+            .unwrap_or(false);
+        let registry_entries = state["registryEntries"].as_u64().unwrap_or(0);
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        let generations = store.list_published_generations().map_err(|error| {
+            (
+                "retention_migration_failed".into(),
+                format!("published generation ledger: {error}"),
+            )
+        })?;
+        if !migration_pending && (registry_entries != 0 || generations.is_empty()) {
+            return Ok(json!({"migration": "not_pending", "registered": 0}));
+        }
+        if generations.is_empty() {
+            return Err((
+                "retention_migration_failed".into(),
+                "the cloud requests migration but no local published history is available".into(),
+            ));
+        }
+        let ks = self.enrollment().ok_or((
+            "keystore_failed".into(),
+            "keystore disappeared during retention migration".into(),
+        ))?;
+        sync_chain(target, &ks, kf)?;
+        let ks = self.enrollment().ok_or((
+            "keystore_failed".into(),
+            "keystore disappeared after migration chain sync".into(),
+        ))?;
+        let wires = target
+            .get_chain(&ks.account_id, 0)
+            .map_err(|error| ("retention_migration_failed".into(), format!("{error:?}")))?;
+        let chain = wires
+            .iter()
+            .map(|wire| engram_core::control::record_from_bytes(wire))
+            .collect::<Option<Vec<_>>>()
+            .ok_or((
+                "retention_migration_failed".into(),
+                "control chain contains an undecodable record".into(),
+            ))?;
+        engram_core::control::verify_chain(&chain).map_err(|error| {
+            (
+                "retention_migration_failed".into(),
+                format!("control chain verification failed: {error:?}"),
+            )
+        })?;
+        let projection = registry_projection_pages(target, ks.account_id, ks.device_pseudonym)
+            .map_err(|error| ("retention_migration_failed".into(), error))?;
+        let mut registered_by_manifest = std::collections::BTreeMap::<[u8; 16], usize>::new();
+        for entry in projection {
+            let manifest = hex_to_16(&entry.manifest_id).ok_or((
+                "retention_migration_failed".into(),
+                "registry projection contains an invalid manifest id".into(),
+            ))?;
+            *registered_by_manifest.entry(manifest).or_default() += 1;
+        }
+        let current_head = state["heads"][&hex16(&ks.device_pseudonym)]["objectId"]
+            .as_str()
+            .and_then(hex_to_16)
+            .ok_or((
+                "retention_migration_failed".into(),
+                "cloud state has no current head for this device".into(),
+            ))?;
+        let mut historical = Vec::new();
+        let mut parent_manifest = [0u8; 16];
+        let mut omitted = 0u64;
+        let mut already_registered = 0u64;
+        for generation in &generations {
+            let manifest_id = generation.manifest_object_id;
+            if let Some(count) = registered_by_manifest.get_mut(&manifest_id) {
+                if *count > 0 {
+                    *count -= 1;
+                    parent_manifest = manifest_id;
+                    already_registered = already_registered.saturating_add(1);
+                    continue;
+                }
+            }
+            match historical_entry(target, &ks, &chain, generation, parent_manifest) {
+                Ok(Some(entry)) => {
+                    parent_manifest = entry.manifest_id;
+                    historical.push(entry);
+                }
+                Ok(None) => {
+                    // If a manifest or one of its referenced objects is
+                    // missing, record the gap rather than fabricating history.
+                    // Set this manifest as the parent of the next submitted
+                    // entry so the missing generation is explicitly skipped.
+                    parent_manifest = manifest_id;
+                    omitted = omitted.saturating_add(1);
+                }
+                Err(error) => {
+                    return Err(("retention_migration_failed".into(), error));
+                }
+            }
+        }
+        let current_covered = parent_manifest == current_head
+            || historical
+                .iter()
+                .any(|entry| entry.manifest_id == current_head);
+        if !current_covered {
+            return Err((
+                "retention_migration_failed".into(),
+                "the current head could not be authenticated from local history; migration remains incomplete".into(),
+            ));
+        }
+        if already_registered != 0 && !historical.is_empty() {
+            return Err((
+                "retention_migration_failed".into(),
+                "migration has a partial server registration; resume requires the complete oldest-first batch".into(),
+            ));
+        }
+        let mut registered = 0u64;
+        if !historical.is_empty() {
+            let batch = historical.clone();
+            let result = signed_op_fresh(self, target, kf, |target, current| {
+                target.register_historical(
+                    current.account_id,
+                    current.device_seed,
+                    current.control_head,
+                    current.device_pseudonym,
+                    &batch,
+                )
+            })
+            .map_err(|(code, message)| {
+                (
+                    "retention_migration_failed".into(),
+                    format!("{code}: {message}"),
+                )
+            })?;
+            registered = result["registered"]
+                .as_u64()
+                .unwrap_or(historical.len() as u64);
+        }
+        let result = signed_op_fresh(self, target, kf, |target, current| {
+            target.registration_complete(
+                current.account_id,
+                current.device_seed,
+                current.control_head,
+                current.device_pseudonym,
+            )
+        })
+        .map_err(|(code, message)| {
+            (
+                "retention_migration_failed".into(),
+                format!("{code}: {message}"),
+            )
+        })?;
+        Ok(json!({
+            "migration": "completed",
+            "registered": registered,
+            "alreadyRegistered": already_registered,
+            "omitted": omitted,
+            "migrationComplete": result["migrationComplete"].as_bool().unwrap_or(false),
         }))
     }
 
@@ -5553,7 +6300,7 @@ impl EngramState {
                 "worker token minting failed and no usable account JWT is available".into(),
             ));
         }
-        self.attest_reseed_session_index(&target)?;
+        self.migrate_retention(&target, kf, &ks)?;
         ks = self.enrollment().ok_or((
             "keystore_corrupt".into(),
             "keystore vanished after publication attestation".into(),
@@ -7393,15 +8140,23 @@ async fn scheduler_loop(state: Arc<EngramState>) {
             engram_core::scheduler::UploadGate::Upload
         ) && cloud_target(&json!({"phase":"d"})).is_some()
         {
-            let state = Arc::clone(&state);
+            let gc_state = Arc::clone(&state);
             let outcome =
-                tokio::task::spawn_blocking(move || state.gc_run(&json!({"phase":"d"}))).await;
+                tokio::task::spawn_blocking(move || gc_state.gc_run(&json!({"phase":"d"}))).await;
             if let Ok(Err((code, message))) = outcome {
                 if code != "gc_snapshot_failed"
                     && code != "gc_resolver_failed"
                     && code != "cloud_credential_failed"
                 {
                     eprintln!("engram scheduler: D pass failed [{code}]: {message}");
+                }
+            }
+            let state = Arc::clone(&state);
+            let outcome =
+                tokio::task::spawn_blocking(move || state.retire(&json!({"phase":"d"}))).await;
+            if let Ok(Err((code, message))) = outcome {
+                if code != "registry_projection_failed" {
+                    eprintln!("engram scheduler: retention D pass failed [{code}]: {message}");
                 }
             }
         }
@@ -7537,8 +8292,14 @@ async fn scheduler_loop(state: Arc<EngramState>) {
                             && cloud_target(&json!({"phase":"q"})).is_some()
                         {
                             let state = Arc::clone(&state);
-                            let _ = tokio::task::spawn_blocking(move || {
-                                state.gc_run(&json!({"phase":"q"}))
+                            let _ = tokio::task::spawn_blocking({
+                                let state = Arc::clone(&state);
+                                move || state.gc_run(&json!({"phase":"q"}))
+                            })
+                            .await;
+                            let _ = tokio::task::spawn_blocking({
+                                let state = Arc::clone(&state);
+                                move || state.retire(&json!({"phase":"q"}))
                             })
                             .await;
                         }
@@ -7892,6 +8653,40 @@ async fn handle_management_request(
             .map_err(|e| ModuleError::Message(e.to_string()))?;
             send(writer, response).await
         }
+        RETENTION_SET_OP | RETIRE_OP | RESCUE_OP => {
+            let state = Arc::clone(state);
+            let params = request.params.clone();
+            let method = request.method.clone();
+            let result = tokio::task::spawn_blocking(move || match method.as_str() {
+                RETENTION_SET_OP => state.retention_set(&params),
+                RETIRE_OP => state.retire(&params),
+                RESCUE_OP => state.rescue(&params),
+                _ => unreachable!("retention method matched above"),
+            })
+            .await
+            .map_err(|error| ModuleError::Message(error.to_string()))?;
+            match result {
+                Ok(result) => {
+                    let body = serde_json::to_vec(&json!({ "result": result }))
+                        .map_err(ModuleError::Json)?;
+                    let response = Frame::build_with_version(
+                        ver,
+                        FrameType::Response,
+                        Flags::new(false, Priority::Interactive, false),
+                        channel,
+                        epoch,
+                        corr,
+                        body,
+                    )
+                    .map_err(|error| ModuleError::Message(error.to_string()))?;
+                    send(writer, response).await
+                }
+                Err((code, message)) => send_route_error(
+                    writer, ver, channel, epoch, corr, &code, &message,
+                )
+                .await,
+            }
+        }
         ENROLL_REQUEST_OP | ENROLL_CHALLENGE_OP | ENROLL_APPROVE_OP | ENROLL_COMPLETE_OP
         | REVOKE_OP | RECOVERY_CONFIRM_OP | PURGE_OP | QUOTA_SET_OP => {
             let state = Arc::clone(state);
@@ -8180,6 +8975,18 @@ fn manifest(module_id: &str) -> ModuleManifest {
                 },
                 ManagementOperation {
                     name: GC_RUN_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: RETENTION_SET_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: RETIRE_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: RESCUE_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
@@ -10403,6 +11210,9 @@ mod tests {
                 RESTORE_UNIT_OP,
                 GC_UNQUARANTINE_OP,
                 GC_RUN_OP,
+                RETENTION_SET_OP,
+                RETIRE_OP,
+                RESCUE_OP,
                 ENROLL_OP,
                 RECOVER_OP,
                 ENROLL_REQUEST_OP,
@@ -10433,5 +11243,73 @@ mod tests {
         ));
         assert_eq!(identity_scope, &vec![IdentityScope::Project]);
         assert!(m.bindings.storage.owns_schema);
+    }
+
+    fn projected(
+        rank: u64,
+        state: &str,
+        quarantined_at_ms: Option<u64>,
+        q_plan_digest: Option<&str>,
+    ) -> cloud::RegistryProjectionEntry {
+        cloud::RegistryProjectionEntry {
+            device: "11".repeat(16),
+            rank,
+            manifest_id: format!("{rank:032x}"),
+            parent_manifest: "00".repeat(16),
+            state: state.into(),
+            closure_bytes: 1,
+            registered_at_ms: rank,
+            quarantined_at_ms,
+            q_plan_digest: q_plan_digest.map(str::to_owned),
+            delete_completion: None,
+            registry_generation: 7,
+        }
+    }
+
+    #[test]
+    fn registry_retirement_selection_is_oldest_first_and_projection_driven() {
+        let mut entries = vec![
+            projected(4, "active_retained", None, None),
+            projected(2, "retirement_eligible", None, None),
+            projected(1, "retirement_eligible", None, None),
+        ];
+        let candidates = select_retire_candidates(&mut entries, 1, wall_now_ms()).unwrap();
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.rank)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(candidates[0].registry_generation, 7);
+    }
+
+    #[test]
+    fn registry_d_selection_waits_for_grace_and_keeps_one_q_digest_per_batch() {
+        let q_one = "aa".repeat(32);
+        let q_two = "bb".repeat(32);
+        let now = engram_core::cloud::gateway::GC_GRACE_MS + 1_000;
+        let mut entries = vec![
+            projected(3, "quarantined", Some(100), Some(&q_two)),
+            projected(0, "quarantined", Some(100), Some(&q_one)),
+            projected(2, "quarantined", Some(100), Some(&q_one)),
+            projected(
+                1,
+                "quarantined",
+                Some(now.saturating_sub(engram_core::cloud::gateway::GC_GRACE_MS - 1)),
+                Some(&q_one),
+            ),
+        ];
+        let candidates = select_retire_candidates(&mut entries, 2, now).unwrap();
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.rank)
+                .collect::<Vec<_>>(),
+            vec![0, 2]
+        );
+        assert!(candidates
+            .iter()
+            .all(|candidate| candidate.q_plan_digest == [0xaa; 32]));
     }
 }

@@ -1032,6 +1032,49 @@ impl EngramStore {
         }
     }
 
+    /// Every published generation in ascending device_seq order. The
+    /// retention migration uses this durable ledger as its local history
+    /// source, then re-authenticates each manifest through the cloud.
+    pub fn list_published_generations(&self) -> Result<Vec<GenerationRow>, EngramStoreError> {
+        let rows = self.inner.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch
+                 FROM generations WHERE published = 1 ORDER BY device_seq ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? as u64,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                        r.get::<_, Vec<u8>>(3)?,
+                        r.get::<_, i64>(4)? as u32,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })?;
+        Ok(rows
+            .into_iter()
+            .map(|(seq, pub_id, hash, manifest_id, key_epoch)| {
+                let mut p = [0u8; 16];
+                p.copy_from_slice(&pub_id);
+                let mut h = [0u8; 32];
+                h.copy_from_slice(&hash);
+                let mut m = [0u8; 16];
+                m.copy_from_slice(&manifest_id);
+                GenerationRow {
+                    device_seq: seq,
+                    pub_id: p,
+                    commit_hash: h,
+                    manifest_object_id: m,
+                    key_epoch,
+                    published: true,
+                }
+            })
+            .collect())
+    }
+
     /// Every staged-unpublished generation in ascending device_seq order.
     /// The post-publish and boot sweeps walk this list and re-evaluate each
     /// row's sealed-journal plan against the current published head.
