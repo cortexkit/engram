@@ -35,7 +35,11 @@ pub struct Schedule {
 impl Schedule {
     #[allow(clippy::should_implement_trait)] // deliberate name: reads as "next delivery decision"
     pub fn next(&mut self) -> Delivery {
-        let d = self.choices.get(self.cursor).copied().unwrap_or(Delivery::Ok);
+        let d = self
+            .choices
+            .get(self.cursor)
+            .copied()
+            .unwrap_or(Delivery::Ok);
         self.cursor += 1;
         self.used = self.used.max(self.cursor);
         d
@@ -59,10 +63,12 @@ pub fn explore<F: Fn(&mut Schedule)>(points: usize, f: F) {
             n /= 3;
         }
         let printable = format!("{choices:?}");
-        let mut schedule = Schedule { choices, cursor: 0, used: 0 };
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            f(&mut schedule)
-        }));
+        let mut schedule = Schedule {
+            choices,
+            cursor: 0,
+            used: 0,
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut schedule)));
         if let Err(e) = result {
             let msg = e
                 .downcast_ref::<String>()

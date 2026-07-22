@@ -61,7 +61,10 @@ fn snapshot_db(source_db: &Path, dest: &Path, max_wall: Duration) -> Result<(), 
         Backup::new(&src, &mut dst).map_err(|e| DbCaptureError::Backup(format!("init: {e}")))?;
     let deadline = std::time::Instant::now() + max_wall;
     loop {
-        match backup.step(100).map_err(|e| DbCaptureError::Backup(format!("step: {e}")))? {
+        match backup
+            .step(100)
+            .map_err(|e| DbCaptureError::Backup(format!("step: {e}")))?
+        {
             StepResult::Done => break,
             StepResult::More => {}
             StepResult::Busy | StepResult::Locked => {
@@ -158,7 +161,8 @@ mod tests {
         )
         .unwrap();
         for i in 0..rows {
-            conn.execute("INSERT INTO t (v) VALUES (?1)", [format!("row-{i}")]).unwrap();
+            conn.execute("INSERT INTO t (v) VALUES (?1)", [format!("row-{i}")])
+                .unwrap();
         }
     }
 
@@ -215,9 +219,13 @@ mod tests {
         let restored = tmp.join("restored.db");
         fs::write(&restored, &reassembled).unwrap();
         let conn = Connection::open(&restored).unwrap();
-        let n: u32 = conn.query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0)).unwrap();
+        let n: u32 = conn
+            .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(n, 500);
-        let ok: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+        let ok: String = conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(ok, "ok");
     }
 
@@ -232,7 +240,9 @@ mod tests {
         // Keep a writer connection open with an ongoing (committed)
         // write load — the WAL stays hot.
         let writer = Connection::open(&db).unwrap();
-        writer.execute("INSERT INTO t (v) VALUES ('held-open')", []).unwrap();
+        writer
+            .execute("INSERT INTO t (v) VALUES ('held-open')", [])
+            .unwrap();
 
         let wal_mtime_before = fs::metadata(tmp.join("live.db-wal")).ok().map(|m| m.len());
 
@@ -272,6 +282,9 @@ mod tests {
             ),
             "torn DB must fail capture"
         );
-        assert!(!st.dir.join("snapshot").exists(), "no plaintext residue on failure");
+        assert!(
+            !st.dir.join("snapshot").exists(),
+            "no plaintext residue on failure"
+        );
     }
 }

@@ -180,14 +180,8 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
             .await?;
         if written.is_none() {
             r2_class_b_ops = r2_class_b_ops.saturating_add(1);
-            if !exact_r2_binding(
-                &bucket(env)?,
-                &key,
-                object_type,
-                body.len() as u64,
-                &digest,
-            )
-            .await?
+            if !exact_r2_binding(&bucket(env)?, &key, object_type, body.len() as u64, &digest)
+                .await?
             {
                 return Response::error("object id already bound to different bytes", 409);
             }
@@ -198,10 +192,7 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
 
     let mut finalize_binding = binding.clone();
     if let serde_json::Value::Object(fields) = &mut finalize_binding {
-        fields.insert(
-            "workerRequests".to_string(),
-            serde_json::Value::from(1u64),
-        );
+        fields.insert("workerRequests".to_string(), serde_json::Value::from(1u64));
         fields.insert(
             "r2ClassBOps".to_string(),
             serde_json::Value::from(r2_class_b_ops),

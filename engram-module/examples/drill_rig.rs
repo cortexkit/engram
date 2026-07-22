@@ -930,7 +930,8 @@ fn normalize_dir_modes(root: &Path) -> RigResult<()> {
     while let Some(dir) = stack.pop() {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))
             .map_err(|error| format!("normalize {}: {error}", dir.display()))?;
-        for entry in fs::read_dir(&dir).map_err(|error| format!("walk {}: {error}", dir.display()))?
+        for entry in
+            fs::read_dir(&dir).map_err(|error| format!("walk {}: {error}", dir.display()))?
         {
             let entry = entry.map_err(|error| format!("walk {}: {error}", dir.display()))?;
             if entry

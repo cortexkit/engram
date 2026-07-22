@@ -58,6 +58,19 @@ pub enum Operation {
     /// the account can never be stranded over-quota by a bad lower; a
     /// RAISE always admits. Nonce-protected, so a replay is refused.
     QuotaAdjust = 21,
+    /// Account-wide manifest retirement claims. Q and D are phases in the
+    /// signed body; they are intentionally not separate operation values.
+    ManifestRetire = 22,
+    /// Rescue one quarantined manifest registry entry.
+    ManifestRescue = 23,
+    /// Change the account retention window.
+    RetentionPolicySet = 24,
+    /// Register a historical generation during the migration ceremony.
+    RegisterHistorical = 25,
+    /// Complete one device's historical-generation registration.
+    RegistrationComplete = 26,
+    /// Exclude an unreachable device from the migration ceremony.
+    MigrationExclude = 27,
 }
 
 /// The Operation enum defines the account mutation kinds. TokenHeadCas is
@@ -151,7 +164,13 @@ impl Operation {
             | Self::RestorePinRelease
             | Self::SessionRootsAttest
             | Self::DeviceAuth
-            | Self::QuotaAdjust => Ok(None),
+            | Self::QuotaAdjust
+            | Self::ManifestRetire
+            | Self::ManifestRescue
+            | Self::RetentionPolicySet
+            | Self::RegisterHistorical
+            | Self::RegistrationComplete
+            | Self::MigrationExclude => Ok(None),
         }
     }
 }
@@ -181,8 +200,56 @@ impl Operation {
             19 => Self::SessionRootsAttest,
             20 => Self::DeviceAuth,
             21 => Self::QuotaAdjust,
+            22 => Self::ManifestRetire,
+            23 => Self::ManifestRescue,
+            24 => Self::RetentionPolicySet,
+            25 => Self::RegisterHistorical,
+            26 => Self::RegistrationComplete,
+            27 => Self::MigrationExclude,
             _ => return None,
         })
+    }
+
+    /// Return every assigned operation in wire order. Keeping this list next
+    /// to `from_u8` makes protocol closure tests and capability tables share
+    /// one source of truth.
+    pub const fn all() -> &'static [Self] {
+        &[
+            Self::GenesisCreate,
+            Self::ControlHeadCas,
+            Self::ManifestHeadCas,
+            Self::ObjectReserve,
+            Self::ObjectCommit,
+            Self::GcPlanSubmit,
+            Self::GcUnquarantine,
+            Self::LeaseAcquire,
+            Self::LeaseRenew,
+            Self::LeaseRelease,
+            Self::QuotaReserve,
+            Self::JournalIntentAppend,
+            Self::DoReseed,
+            Self::AccountPurgeRequest,
+            Self::RestorePin,
+            Self::TokenHeadCas,
+            Self::ReseedConfirm,
+            Self::ReseedOverride,
+            Self::RestorePinRelease,
+            Self::SessionRootsAttest,
+            Self::DeviceAuth,
+            Self::QuotaAdjust,
+            Self::ManifestRetire,
+            Self::ManifestRescue,
+            Self::RetentionPolicySet,
+            Self::RegisterHistorical,
+            Self::RegistrationComplete,
+            Self::MigrationExclude,
+        ]
+    }
+
+    /// Retirement Q and D are body phases of `ManifestRetire`, not separate
+    /// operation values. This helper documents that wire-level distinction.
+    pub const fn is_manifest_retire(self) -> bool {
+        matches!(self, Self::ManifestRetire)
     }
 
     /// Ops validated by a typed BOOTSTRAP predicate instead of
@@ -616,13 +683,41 @@ mod tests {
         assert!(req_from_bytes(&bad_op).is_none(), "unknown op");
     }
 
-    /// Every closed-enum value round-trips; 22 is out of range.
+    /// Every closed-enum value round-trips; Q and D share ManifestRetire and
+    /// the next byte after the assigned range is rejected.
     #[test]
     fn operation_enum_closed() {
-        for v in 0..=21u8 {
-            assert_eq!(Operation::from_u8(v).map(|o| o as u8), Some(v));
+        let device = key(1);
+        let roster = roster_with(&device);
+        assert_eq!(Operation::all().len(), 28);
+        for (expected, operation) in Operation::all().iter().enumerate() {
+            let value = expected as u8;
+            assert_eq!(Operation::from_u8(value), Some(*operation));
+            assert_eq!(Operation::from_u8(value).map(|o| o as u8), Some(value));
+            let request = sign_req(
+                &device,
+                roster.account_id,
+                *operation,
+                [0x33; 32],
+                b"phase-body",
+                [0x44; 16],
+                [value; 24],
+                1_000_000,
+                roster.head,
+                1,
+            );
+            assert_eq!(req_from_bytes(&req_to_bytes(&request)), Some(request));
+            if *operation == Operation::TokenHeadCas {
+                assert!(operation
+                    .parse_body(&[TokenHeadCasSubtype::ForcedRetire as u8])
+                    .is_ok());
+            } else {
+                assert_eq!(operation.parse_body(b"phase-body"), Ok(None));
+            }
         }
-        assert!(Operation::from_u8(22).is_none());
+        assert!(Operation::from_u8(28).is_none());
+        assert!(Operation::ManifestRetire.is_manifest_retire());
+        assert!(!Operation::ManifestRescue.is_manifest_retire());
         assert!(Operation::GenesisCreate.is_bootstrap());
         assert!(Operation::DoReseed.is_bootstrap());
         assert!(!Operation::TokenHeadCas.is_bootstrap());

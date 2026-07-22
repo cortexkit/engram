@@ -39,7 +39,11 @@ pub fn sample_power() -> Power {
         for name in ["AC", "AC0", "ACAD", "ADP1"] {
             let p = format!("/sys/class/power_supply/{name}/online");
             if let Ok(v) = std::fs::read_to_string(&p) {
-                return if v.trim() == "1" { Power::Ac } else { Power::Battery };
+                return if v.trim() == "1" {
+                    Power::Ac
+                } else {
+                    Power::Battery
+                };
             }
         }
         Power::Unknown
@@ -71,7 +75,11 @@ pub fn sample_network() -> Network {
 }
 
 /// Map samples into scheduler inputs (the Unknown policies above).
-pub fn to_scheduler_flags(power: Power, network: Network, metered_optin: bool) -> (bool, bool, bool) {
+pub fn to_scheduler_flags(
+    power: Power,
+    network: Network,
+    metered_optin: bool,
+) -> (bool, bool, bool) {
     let on_ac = !matches!(power, Power::Battery);
     let metered = matches!(network, Network::Metered);
     (on_ac, metered, metered_optin)
@@ -89,7 +97,10 @@ mod tests {
         assert!(!to_scheduler_flags(Power::Battery, Network::Unknown, false).0);
         // Unknown network → unmetered.
         assert!(!to_scheduler_flags(Power::Ac, Network::Unknown, false).1);
-        assert_eq!(to_scheduler_flags(Power::Ac, Network::Metered, true), (true, true, true));
+        assert_eq!(
+            to_scheduler_flags(Power::Ac, Network::Metered, true),
+            (true, true, true)
+        );
     }
 
     #[test]

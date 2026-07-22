@@ -167,12 +167,15 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
                 // op); every other portable mechanism does.
                 let rel = match (&e.path, e.mechanism) {
                     (None, CaptureMechanism::OwnerExport) => PathBuf::new(),
-                    (None, _) => return Err(CatalogError::Malformed(format!(
-                        "{}: path required for this mechanism",
-                        e.entry_id
-                    ))),
-                    (Some(p), _) => validate_rel_path(p)
-                        .ok_or_else(|| CatalogError::PathEscape(p.clone()))?,
+                    (None, _) => {
+                        return Err(CatalogError::Malformed(format!(
+                            "{}: path required for this mechanism",
+                            e.entry_id
+                        )))
+                    }
+                    (Some(p), _) => {
+                        validate_rel_path(p).ok_or_else(|| CatalogError::PathEscape(p.clone()))?
+                    }
                 };
                 include.push(PlannedEntry {
                     entry_id: e.entry_id,
@@ -190,7 +193,11 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
             }
         }
     }
-    Ok(CapturePlan { module_id: d.module_id, include, excluded })
+    Ok(CapturePlan {
+        module_id: d.module_id,
+        include,
+        excluded,
+    })
 }
 
 /// §9/F21 path rules, applied at declaration time too: root-relative,
@@ -217,9 +224,7 @@ mod tests {
     use super::*;
 
     fn base(entries: &str) -> String {
-        format!(
-            r#"{{"schema_version":1,"module_id":"thalamus","entries":[{entries}]}}"#
-        )
+        format!(r#"{{"schema_version":1,"module_id":"thalamus","entries":[{entries}]}}"#)
     }
 
     #[test]
@@ -238,7 +243,10 @@ mod tests {
         assert_eq!(p.include[0].rel_path, PathBuf::new());
         assert_eq!(
             p.include[0].export_contract,
-            Some(OpContract { op: "engram.export".into(), version: 1 })
+            Some(OpContract {
+                op: "engram.export".into(),
+                version: 1
+            })
         );
         assert_eq!(p.excluded.len(), 2);
         assert_eq!(p.excluded["lease"], Class::DeviceLocal);
@@ -257,19 +265,26 @@ mod tests {
         let p = plan(&json).unwrap();
         assert_eq!(p.include[0].root, EntryRoot::ConfigHome);
         assert_eq!(p.include[1].root, EntryRoot::Data);
-        assert_eq!(p.include[1].writer_interaction, WriterInteraction::BackupApiLive);
+        assert_eq!(
+            p.include[1].writer_interaction,
+            WriterInteraction::BackupApiLive
+        );
     }
 
     #[test]
     fn unknown_schema_fails_closed() {
         let json = r#"{"schema_version":99,"module_id":"x","entries":[]}"#;
-        assert!(matches!(plan(json), Err(CatalogError::UnsupportedSchema(99))));
+        assert!(matches!(
+            plan(json),
+            Err(CatalogError::UnsupportedSchema(99))
+        ));
     }
 
     #[test]
     fn unknown_class_fails_closed() {
         // A future class name must not silently degrade to skip-or-include.
-        let json = base(r#"{"entry_id":"a","class":"portable-v2","mechanism":"whole-db","path":"a.db"}"#);
+        let json =
+            base(r#"{"entry_id":"a","class":"portable-v2","mechanism":"whole-db","path":"a.db"}"#);
         assert!(matches!(plan(&json), Err(CatalogError::Malformed(_))));
     }
 
@@ -280,7 +295,10 @@ mod tests {
                 r#"{{"entry_id":"a","class":"portable","mechanism":"whole-db","path":"{bad}"}}"#
             ));
             assert!(
-                matches!(plan(&json), Err(CatalogError::PathEscape(_)) | Err(CatalogError::Malformed(_))),
+                matches!(
+                    plan(&json),
+                    Err(CatalogError::PathEscape(_)) | Err(CatalogError::Malformed(_))
+                ),
                 "path {bad:?} must be rejected"
             );
         }
@@ -291,6 +309,9 @@ mod tests {
         let json = base(
             r#"{"entry_id":"mid","class":"portable","mechanism":"owner-export","path":"store.db"}"#,
         );
-        assert!(matches!(plan(&json), Err(CatalogError::MissingExportContract(_))));
+        assert!(matches!(
+            plan(&json),
+            Err(CatalogError::MissingExportContract(_))
+        ));
     }
 }

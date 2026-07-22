@@ -6,8 +6,8 @@
 //! transaction is committing.
 
 use engram_core::cloud::session_gateway::{
-    AcquireLedgerRow, BurnedHandle, DirtySet, ExecutionLedgerRow, GatewayState,
-    Hydration, PreparedDrain, SessionGateway, SessionRegisters, SessionRetiredOutboxEntry,
+    AcquireLedgerRow, BurnedHandle, DirtySet, ExecutionLedgerRow, GatewayState, Hydration,
+    PreparedDrain, SessionGateway, SessionRegisters, SessionRetiredOutboxEntry,
     SettlementOutboxEntry,
 };
 use serde::{Deserialize, Serialize};
@@ -160,7 +160,9 @@ fn u64be(value: &[u8]) -> Result<u64> {
 }
 
 fn id<const N: usize>(value: Vec<u8>, label: &str) -> Result<[u8; N]> {
-    value.try_into().map_err(|_| err(format!("invalid {label}")))
+    value
+        .try_into()
+        .map_err(|_| err(format!("invalid {label}")))
 }
 
 fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
@@ -210,7 +212,9 @@ pub async fn load(state: &State) -> Result<GatewayState> {
         last_do_ms: payload.last_do_ms,
         ..Default::default()
     };
-    let blobs: Vec<BlobRow> = sql.exec("SELECT kind,wire FROM token_blobs", None)?.to_array()?;
+    let blobs: Vec<BlobRow> = sql
+        .exec("SELECT kind,wire FROM token_blobs", None)?
+        .to_array()?;
     for row in blobs {
         match row.kind {
             0 => view.current_blob = Some(row.wire),
@@ -219,18 +223,33 @@ pub async fn load(state: &State) -> Result<GatewayState> {
         }
     }
     let headers: Vec<HeaderRow> = sql
-        .exec("SELECT NULL AS archive_id,ordinal,wire FROM header_interval ORDER BY ordinal", None)?
+        .exec(
+            "SELECT NULL AS archive_id,ordinal,wire FROM header_interval ORDER BY ordinal",
+            None,
+        )?
         .to_array()?;
     view.header_interval = headers.into_iter().map(|row| row.wire).collect();
     let archives: Vec<HeaderRow> = sql
-        .exec("SELECT archive_id,ordinal,wire FROM header_archives ORDER BY archive_id,ordinal", None)?
+        .exec(
+            "SELECT archive_id,ordinal,wire FROM header_archives ORDER BY archive_id,ordinal",
+            None,
+        )?
         .to_array()?;
     for row in archives {
-        let archive = id(row.archive_id.ok_or_else(|| err("archive id missing"))?, "archive id")?;
-        view.header_archives.entry(archive).or_default().push(row.wire);
+        let archive = id(
+            row.archive_id.ok_or_else(|| err("archive id missing"))?,
+            "archive id",
+        )?;
+        view.header_archives
+            .entry(archive)
+            .or_default()
+            .push(row.wire);
     }
     let burned: Vec<BurnedRow> = sql
-        .exec("SELECT handle_id,authorization_seq,signer_pseudonym,burned_at_ms FROM burned_handles", None)?
+        .exec(
+            "SELECT handle_id,authorization_seq,signer_pseudonym,burned_at_ms FROM burned_handles",
+            None,
+        )?
         .to_array()?;
     for row in burned {
         let handle_id = id(row.handle_id, "burned handle")?;
@@ -307,12 +326,20 @@ pub async fn load(state: &State) -> Result<GatewayState> {
             },
         );
     }
-    let devices: Vec<DeviceRow> = sql.exec("SELECT pseudonym,verifying_key FROM device_keys", None)?.to_array()?;
+    let devices: Vec<DeviceRow> = sql
+        .exec("SELECT pseudonym,verifying_key FROM device_keys", None)?
+        .to_array()?;
     for row in devices {
-        view.device_keys.insert(id(row.pseudonym, "device pseudonym")?, id(row.verifying_key, "device key")?);
+        view.device_keys.insert(
+            id(row.pseudonym, "device pseudonym")?,
+            id(row.verifying_key, "device key")?,
+        );
     }
     let timestamps: Vec<RegisterRow> = sql
-        .exec("SELECT timestamp_ms AS payload FROM batch_timestamps ORDER BY ordinal", None)?
+        .exec(
+            "SELECT timestamp_ms AS payload FROM batch_timestamps ORDER BY ordinal",
+            None,
+        )?
         .to_array()?;
     view.batch_timestamps = timestamps
         .into_iter()
@@ -325,7 +352,11 @@ pub async fn load(state: &State) -> Result<GatewayState> {
 
 pub async fn persist(state: &State, gateway: &mut SessionGateway) -> Result<()> {
     let prepared = gateway.prepared_drain();
-    let PreparedDrain { snapshot: view, dirty, .. } = prepared;
+    let PreparedDrain {
+        snapshot: view,
+        dirty,
+        ..
+    } = prepared;
     let sql = state.storage().sql();
     ensure_schema(&sql)?;
     let marker: Vec<MarkerRow> = sql
@@ -344,9 +375,17 @@ pub async fn persist(state: &State, gateway: &mut SessionGateway) -> Result<()> 
             ensure_schema(&sql)?;
             if full {
                 for table in [
-                    "registers", "token_blobs", "header_interval", "header_archives",
-                    "burned_handles", "execution_ledger", "acquire_ledger",
-                    "settlement_outbox", "retirement_outbox", "device_keys", "batch_timestamps",
+                    "registers",
+                    "token_blobs",
+                    "header_interval",
+                    "header_archives",
+                    "burned_handles",
+                    "execution_ledger",
+                    "acquire_ledger",
+                    "settlement_outbox",
+                    "retirement_outbox",
+                    "device_keys",
+                    "batch_timestamps",
                 ] {
                     exec(&sql, &format!("DELETE FROM {table}"), vec![])?;
                 }
@@ -354,7 +393,11 @@ pub async fn persist(state: &State, gateway: &mut SessionGateway) -> Result<()> 
             } else {
                 persist_delta(&sql, &snapshot, &dirty, &payload)?;
             }
-            exec(&sql, "INSERT OR REPLACE INTO schema_marker(version) VALUES(1)", vec![])
+            exec(
+                &sql,
+                "INSERT OR REPLACE INTO schema_marker(version) VALUES(1)",
+                vec![],
+            )
         })
         .await?;
     gateway.drain_committed();
@@ -362,18 +405,41 @@ pub async fn persist(state: &State, gateway: &mut SessionGateway) -> Result<()> 
 }
 
 fn persist_all(sql: &SqlStorage, view: &Hydration, payload: &[u8]) -> Result<()> {
-    exec(sql, "INSERT OR REPLACE INTO registers(id,payload) VALUES(1,?)", vec![payload.to_vec().into()])?;
-    for (kind, blob) in [(0, view.current_blob.as_ref()), (1, view.predecessor_blob.as_ref())] {
+    exec(
+        sql,
+        "INSERT OR REPLACE INTO registers(id,payload) VALUES(1,?)",
+        vec![payload.to_vec().into()],
+    )?;
+    for (kind, blob) in [
+        (0, view.current_blob.as_ref()),
+        (1, view.predecessor_blob.as_ref()),
+    ] {
         if let Some(wire) = blob {
-            exec(sql, "INSERT INTO token_blobs(kind,wire) VALUES(?,?)", vec![(kind as i64).into(), wire.clone().into()])?;
+            exec(
+                sql,
+                "INSERT INTO token_blobs(kind,wire) VALUES(?,?)",
+                vec![(kind as i64).into(), wire.clone().into()],
+            )?;
         }
     }
     for (ordinal, wire) in view.header_interval.iter().enumerate() {
-        exec(sql, "INSERT INTO header_interval(ordinal,wire) VALUES(?,?)", vec![(ordinal as i64).into(), wire.clone().into()])?;
+        exec(
+            sql,
+            "INSERT INTO header_interval(ordinal,wire) VALUES(?,?)",
+            vec![(ordinal as i64).into(), wire.clone().into()],
+        )?;
     }
     for (archive, rows) in &view.header_archives {
         for (ordinal, wire) in rows.iter().enumerate() {
-            exec(sql, "INSERT INTO header_archives(archive_id,ordinal,wire) VALUES(?,?,?)", vec![archive.to_vec().into(), (ordinal as i64).into(), wire.clone().into()])?;
+            exec(
+                sql,
+                "INSERT INTO header_archives(archive_id,ordinal,wire) VALUES(?,?,?)",
+                vec![
+                    archive.to_vec().into(),
+                    (ordinal as i64).into(),
+                    wire.clone().into(),
+                ],
+            )?;
         }
     }
     for (id_key, row) in &view.burned_handles {
@@ -392,24 +458,52 @@ fn persist_all(sql: &SqlStorage, view: &Hydration, payload: &[u8]) -> Result<()>
         emit_retirement(sql, row)?;
     }
     for (pseudonym, key) in &view.device_keys {
-        exec(sql, "INSERT INTO device_keys(pseudonym,verifying_key) VALUES(?,?)", vec![pseudonym.to_vec().into(), key.to_vec().into()])?;
+        exec(
+            sql,
+            "INSERT INTO device_keys(pseudonym,verifying_key) VALUES(?,?)",
+            vec![pseudonym.to_vec().into(), key.to_vec().into()],
+        )?;
     }
     for (ordinal, timestamp) in view.batch_timestamps.iter().enumerate() {
-        exec(sql, "INSERT INTO batch_timestamps(ordinal,timestamp_ms) VALUES(?,?)", vec![(ordinal as i64).into(), be(*timestamp).into()])?;
+        exec(
+            sql,
+            "INSERT INTO batch_timestamps(ordinal,timestamp_ms) VALUES(?,?)",
+            vec![(ordinal as i64).into(), be(*timestamp).into()],
+        )?;
     }
     Ok(())
 }
 
-fn persist_delta(sql: &SqlStorage, view: &Hydration, dirty: &DirtySet, payload: &[u8]) -> Result<()> {
+fn persist_delta(
+    sql: &SqlStorage,
+    view: &Hydration,
+    dirty: &DirtySet,
+    payload: &[u8],
+) -> Result<()> {
     if dirty.registers {
-        exec(sql, "INSERT OR REPLACE INTO registers(id,payload) VALUES(1,?)", vec![payload.to_vec().into()])?;
+        exec(
+            sql,
+            "INSERT OR REPLACE INTO registers(id,payload) VALUES(1,?)",
+            vec![payload.to_vec().into()],
+        )?;
     }
     if dirty.current_token || dirty.predecessor_token {
-        for (kind, blob) in [(0, view.current_blob.as_ref()), (1, view.predecessor_blob.as_ref())] {
+        for (kind, blob) in [
+            (0, view.current_blob.as_ref()),
+            (1, view.predecessor_blob.as_ref()),
+        ] {
             if (kind == 0 && dirty.current_token) || (kind == 1 && dirty.predecessor_token) {
-                exec(sql, "DELETE FROM token_blobs WHERE kind=?", vec![(kind as i64).into()])?;
+                exec(
+                    sql,
+                    "DELETE FROM token_blobs WHERE kind=?",
+                    vec![(kind as i64).into()],
+                )?;
                 if let Some(wire) = blob {
-                    exec(sql, "INSERT INTO token_blobs(kind,wire) VALUES(?,?)", vec![(kind as i64).into(), wire.clone().into()])?;
+                    exec(
+                        sql,
+                        "INSERT INTO token_blobs(kind,wire) VALUES(?,?)",
+                        vec![(kind as i64).into(), wire.clone().into()],
+                    )?;
                 }
             }
         }
@@ -418,11 +512,23 @@ fn persist_delta(sql: &SqlStorage, view: &Hydration, dirty: &DirtySet, payload: 
         exec(sql, "DELETE FROM header_interval", vec![])?;
         exec(sql, "DELETE FROM header_archives", vec![])?;
         for (ordinal, wire) in view.header_interval.iter().enumerate() {
-            exec(sql, "INSERT INTO header_interval(ordinal,wire) VALUES(?,?)", vec![(ordinal as i64).into(), wire.clone().into()])?;
+            exec(
+                sql,
+                "INSERT INTO header_interval(ordinal,wire) VALUES(?,?)",
+                vec![(ordinal as i64).into(), wire.clone().into()],
+            )?;
         }
         for (archive, rows) in &view.header_archives {
             for (ordinal, wire) in rows.iter().enumerate() {
-                exec(sql, "INSERT INTO header_archives(archive_id,ordinal,wire) VALUES(?,?,?)", vec![archive.to_vec().into(), (ordinal as i64).into(), wire.clone().into()])?;
+                exec(
+                    sql,
+                    "INSERT INTO header_archives(archive_id,ordinal,wire) VALUES(?,?,?)",
+                    vec![
+                        archive.to_vec().into(),
+                        (ordinal as i64).into(),
+                        wire.clone().into(),
+                    ],
+                )?;
             }
         }
     }
@@ -430,28 +536,44 @@ fn persist_delta(sql: &SqlStorage, view: &Hydration, dirty: &DirtySet, payload: 
         if let Some(row) = view.burned_handles.get(id_key) {
             exec(sql, "INSERT OR REPLACE INTO burned_handles(handle_id,authorization_seq,signer_pseudonym,burned_at_ms) VALUES(?,?,?,?)", vec![id_key.to_vec().into(), be(row.authorization_seq).into(), row.signer_pseudonym.to_vec().into(), be(row.burned_at_do_ms).into()])?;
         } else {
-            exec(sql, "DELETE FROM burned_handles WHERE handle_id=?", vec![id_key.to_vec().into()])?;
+            exec(
+                sql,
+                "DELETE FROM burned_handles WHERE handle_id=?",
+                vec![id_key.to_vec().into()],
+            )?;
         }
     }
     for seq in &dirty.execution_ledger {
         if let Some(row) = view.execution_ledger.get(seq) {
             emit_execution(sql, row)?;
         } else {
-            exec(sql, "DELETE FROM execution_ledger WHERE authorization_seq=?", vec![be(*seq).into()])?;
+            exec(
+                sql,
+                "DELETE FROM execution_ledger WHERE authorization_seq=?",
+                vec![be(*seq).into()],
+            )?;
         }
     }
     for id_key in &dirty.acquire_ledger {
         if let Some(row) = view.acquire_ledger.get(id_key) {
             emit_acquire(sql, row)?;
         } else {
-            exec(sql, "DELETE FROM acquire_ledger WHERE acquire_id=?", vec![id_key.to_vec().into()])?;
+            exec(
+                sql,
+                "DELETE FROM acquire_ledger WHERE acquire_id=?",
+                vec![id_key.to_vec().into()],
+            )?;
         }
     }
     for seq in &dirty.settlement_outbox {
         if let Some(row) = view.settlement_outbox.get(seq) {
             emit_outbox(sql, row)?;
         } else {
-            exec(sql, "DELETE FROM settlement_outbox WHERE token_seq=?", vec![be(*seq).into()])?;
+            exec(
+                sql,
+                "DELETE FROM settlement_outbox WHERE token_seq=?",
+                vec![be(*seq).into()],
+            )?;
         }
     }
     for seq in &dirty.retirement_outbox {
@@ -469,11 +591,19 @@ fn persist_delta(sql: &SqlStorage, view: &Hydration, dirty: &DirtySet, payload: 
     if dirty.registers {
         exec(sql, "DELETE FROM device_keys", vec![])?;
         for (pseudonym, key) in &view.device_keys {
-            exec(sql, "INSERT INTO device_keys(pseudonym,verifying_key) VALUES(?,?)", vec![pseudonym.to_vec().into(), key.to_vec().into()])?;
+            exec(
+                sql,
+                "INSERT INTO device_keys(pseudonym,verifying_key) VALUES(?,?)",
+                vec![pseudonym.to_vec().into(), key.to_vec().into()],
+            )?;
         }
         exec(sql, "DELETE FROM batch_timestamps", vec![])?;
         for (ordinal, timestamp) in view.batch_timestamps.iter().enumerate() {
-            exec(sql, "INSERT INTO batch_timestamps(ordinal,timestamp_ms) VALUES(?,?)", vec![(ordinal as i64).into(), be(*timestamp).into()])?;
+            exec(
+                sql,
+                "INSERT INTO batch_timestamps(ordinal,timestamp_ms) VALUES(?,?)",
+                vec![(ordinal as i64).into(), be(*timestamp).into()],
+            )?;
         }
     }
     Ok(())

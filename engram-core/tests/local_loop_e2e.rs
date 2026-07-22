@@ -45,8 +45,13 @@ struct StagingSource<'a> {
 
 impl ChunkSource for StagingSource<'_> {
     fn fetch(&self, object_id: &[u8; 16]) -> Result<Vec<u8>, RestoreError> {
-        let r = self.refs.get(object_id).ok_or(RestoreError::ObjectCorrupt(*object_id))?;
-        self.staging.read_chunk(r).map_err(|_| RestoreError::ObjectCorrupt(*object_id))
+        let r = self
+            .refs
+            .get(object_id)
+            .ok_or(RestoreError::ObjectCorrupt(*object_id))?;
+        self.staging
+            .read_chunk(r)
+            .map_err(|_| RestoreError::ObjectCorrupt(*object_id))
     }
 }
 
@@ -159,7 +164,10 @@ fn backup_then_restore_round_trips_byte_identical() {
         .flatten()
         .flat_map(|i| i.chunks.iter().map(|c| (c.object_id, c.clone())))
         .collect();
-    let source = StagingSource { staging: &staging, refs };
+    let source = StagingSource {
+        staging: &staging,
+        refs,
+    };
     let live_root = tempdir("live").join("configs-tree");
     let run = RestoreRun {
         targets: BTreeMap::from([("configs/tree".to_string(), live_root.clone())]),
@@ -169,11 +177,18 @@ fn backup_then_restore_round_trips_byte_identical() {
     };
     let mut rj = MemJournal(BTreeMap::new());
     let report = run.prepare(&split.entries, &mut rj).unwrap();
-    assert!(report.is_empty(), "no placeholder events expected: {report:?}");
+    assert!(
+        report.is_empty(),
+        "no placeholder events expected: {report:?}"
+    );
     run.install_entry("configs/tree", &mut rj, &|installed| {
         // Offline hook stands in for an owner validation: the tree must
         // contain the expected file set before commit.
-        if installed.join("a.toml").exists() { Ok(()) } else { Err("missing a.toml".into()) }
+        if installed.join("a.toml").exists() {
+            Ok(())
+        } else {
+            Err("missing a.toml".into())
+        }
     })
     .unwrap();
     assert_eq!(rj.0["configs/tree"], RestoreState::Committed);

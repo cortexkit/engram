@@ -89,14 +89,15 @@ fn capture_stage_resume_roundtrip() {
 /// the source (including the DEVICE-LOCAL file, which must not appear
 /// AT ALL) exists anywhere in the staging dir.
 #[test]
-fn staging_dir_holds_no_plaintext()  {
+fn staging_dir_holds_no_plaintext() {
     let tmp = tempdir();
     let src = tmp.join("src");
     write_tree(&src);
     let bmk = [7u8; 32];
     let stage_dir = tmp.join("stage");
     let st = staging(&bmk, &stage_dir);
-    st.capture_filetrees(&plan(descriptor()).unwrap(), &src, &mut seq_ids()).unwrap();
+    st.capture_filetrees(&plan(descriptor()).unwrap(), &src, &mut seq_ids())
+        .unwrap();
 
     let needles: &[&[u8]] = &[b"alpha = 1", b"LEASE-CHAIN-DEVICE-LOCAL"];
     for f in fs::read_dir(&stage_dir).unwrap() {
@@ -132,7 +133,8 @@ fn tampered_journal_fails_closed() {
     write_tree(&src);
     let bmk = [3u8; 32];
     let st = staging(&bmk, &tmp.join("stage"));
-    st.capture_filetrees(&plan(descriptor()).unwrap(), &src, &mut seq_ids()).unwrap();
+    st.capture_filetrees(&plan(descriptor()).unwrap(), &src, &mut seq_ids())
+        .unwrap();
 
     let jf = st.dir.join("journal.bin");
     let mut bytes = fs::read(&jf).unwrap();

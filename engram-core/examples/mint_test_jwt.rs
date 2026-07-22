@@ -63,8 +63,11 @@ fn main() {
                 "{{\"iss\":\"{ISS}\",\"aud\":\"{AUD}\",\"sub\":\"{sub}\",\"exp\":{}}}",
                 now + ttl
             );
-            let signing_input =
-                format!("{}.{}", b64url(header.as_bytes()), b64url(payload.as_bytes()));
+            let signing_input = format!(
+                "{}.{}",
+                b64url(header.as_bytes()),
+                b64url(payload.as_bytes())
+            );
             let sig = key.sign(signing_input.as_bytes());
             println!("{signing_input}.{}", b64url(&sig.to_bytes()));
         }

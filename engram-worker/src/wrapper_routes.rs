@@ -40,7 +40,8 @@ pub async fn put_wrapper(mut req: Request, env: &Env, locator: &str) -> Result<R
     if claims.is_worker_token() {
         return Ok(Response::from_json(&serde_json::json!({
             "code": "worker_token_forbidden"
-        }))?.with_status(403));
+        }))?
+        .with_status(403));
     }
     let account_hex = match auth::account_hex_from_sub(&claims.sub) {
         Some(hex) => hex,
