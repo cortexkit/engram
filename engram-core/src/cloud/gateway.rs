@@ -677,14 +677,11 @@ pub fn manifest_retire_plan_digest(
     if count == 0 || count > MAX_RETIRE_BATCH {
         return Err(GatewayError::Malformed);
     }
+    const CANDIDATE_LEN: usize = 88;
     let remaining = body.len() - HEADER_LEN;
-    let candidate_len = if remaining == count * 88 {
-        88
-    } else if remaining == count * 80 {
-        80
-    } else {
+    if remaining != count * CANDIDATE_LEN {
         return Err(GatewayError::Malformed);
-    };
+    }
     let mut preimage = Vec::with_capacity(MANIFEST_RETIRE_PLAN_DOMAIN.len() + body.len() + 53);
     preimage.extend_from_slice(MANIFEST_RETIRE_PLAN_DOMAIN);
     preimage.push(MANIFEST_RETIRE_PLAN_VERSION);
@@ -693,10 +690,11 @@ pub fn manifest_retire_plan_digest(
     preimage.extend_from_slice(&signer);
     preimage.push(phase);
     // Include the complete body except its self-referential digest. The
-    // framing validation above makes old and generation-bound bodies
-    // unambiguous while retaining the digest's canonical ordering.
+    // The preceding framing and length checks ensure that the body associated
+    // with this registry generation has one unambiguous byte encoding, so
+    // hashing it produces a stable preimage.
     preimage
-        .extend_from_slice(&body[33..33 + 16 + 8 + 8 + 8 + 32 + 32 + 4 + count * candidate_len]);
+        .extend_from_slice(&body[33..33 + 16 + 8 + 8 + 8 + 32 + 32 + 4 + count * CANDIDATE_LEN]);
     Ok(*blake3::hash(&preimage).as_bytes())
 }
 
@@ -1201,9 +1199,8 @@ struct RetireCandidate {
     manifest_id: [u8; 16],
     quarantined_at_ms: u64,
     q_plan_digest: [u8; 32],
-    /// The generation captured when the claim was built. Legacy test and
-    /// pre-release bodies omitted this field; new claims always carry it.
-    registry_generation: Option<u64>,
+    /// The generation captured when the claim was built.
+    registry_generation: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4712,24 +4709,16 @@ impl Gateway {
         if candidate_count == 0 || candidate_count > MAX_RETIRE_BATCH {
             return Err(GatewayError::Malformed);
         }
-        // New claims append the target device's registry generation to each
-        // candidate. Accepting the old 80-byte form keeps already-staged
-        // pre-release requests parseable, but only the 88-byte form gets the
-        // normative stale-claim fence.
-        let legacy_candidate_len = 16 + 8 + 16 + 8 + 32;
-        let bound_candidate_len = legacy_candidate_len + 8;
-        let candidate_len = if op_body.len() == at + candidate_count * bound_candidate_len {
-            bound_candidate_len
-        } else if op_body.len() == at + candidate_count * legacy_candidate_len {
-            legacy_candidate_len
-        } else {
+        // Every candidate binds the target device's registry generation.
+        const CANDIDATE_LEN: usize = 88;
+        if op_body.len() != at + candidate_count * CANDIDATE_LEN {
             return Err(GatewayError::Malformed);
-        };
+        }
 
         // Parse candidates.
         let mut candidates = Vec::with_capacity(candidate_count);
         for i in 0..candidate_count {
-            let base = at + i * candidate_len;
+            let base = at + i * CANDIDATE_LEN;
             let device: [u8; 16] = op_body
                 .get(base..base + 16)
                 .ok_or(GatewayError::Malformed)?
@@ -4759,15 +4748,13 @@ impl Gateway {
                 .ok_or(GatewayError::Malformed)?
                 .try_into()
                 .unwrap();
-            let registry_generation = (candidate_len == bound_candidate_len).then(|| {
-                u64::from_le_bytes(
-                    op_body
-                        .get(base + 80..base + 88)
-                        .expect("bound candidate length was checked")
-                        .try_into()
-                        .expect("registry generation is eight bytes"),
-                )
-            });
+            let registry_generation = u64::from_le_bytes(
+                op_body
+                    .get(base + 80..base + 88)
+                    .ok_or(GatewayError::Malformed)?
+                    .try_into()
+                    .unwrap(),
+            );
             candidates.push(RetireCandidate {
                 device,
                 rank,
@@ -4810,18 +4797,16 @@ impl Gateway {
         // A mismatch invalidates the entire batch before any lease or row
         // transition is attempted.
         for candidate in &candidates {
-            if let Some(bound) = candidate.registry_generation {
-                let current = self
-                    .state
-                    .retention_registry_generation
-                    .get(&candidate.device)
-                    .copied()
-                    .unwrap_or(0);
-                if current != bound {
-                    return Err(GatewayError::Precondition(
-                        "retire registry generation mismatch",
-                    ));
-                }
+            let current = self
+                .state
+                .retention_registry_generation
+                .get(&candidate.device)
+                .copied()
+                .unwrap_or(0);
+            if current != candidate.registry_generation {
+                return Err(GatewayError::Precondition(
+                    "retire registry generation mismatch",
+                ));
             }
         }
 
@@ -5193,7 +5178,7 @@ impl Gateway {
 
     /// Check whether `member` is protected by any set OTHER than the given
     /// entry's closure (spec §4.3.1 exclusivity predicate).
-    fn is_protected_outside_entry(&self, member: [u8; 16], own_entry: ([u8; 16], u64)) -> bool {
+    fn is_protected_outside_entry(&self, member: [u8; 16], own_entry_key: ([u8; 16], u64)) -> bool {
         // Head closures (excluding the entry's own — but head closures are
         // per-device current head; a member in a head closure is protected).
         let in_head_closure = self
@@ -5227,7 +5212,7 @@ impl Gateway {
         // Quarantined), excluding this exact entry. Comparing closures would
         // incorrectly treat two distinct identical-root generations as one.
         for ((device, rank), entry) in &self.state.generation_registry {
-            if (*device, *rank) == own_entry {
+            if (*device, *rank) == own_entry_key {
                 continue;
             }
             match entry.state {
@@ -9559,6 +9544,110 @@ mod gc_tests {
     }
 
     #[test]
+    fn manifest_retire_d_keys_own_closure_exclusion_by_entry() {
+        let (mut gw, device, control_head) = fresh_with_genesis();
+        let target_device = [0x01; 16];
+        let target_manifest = [0xD2; 16];
+        let other_manifest = [0xD3; 16];
+        let shared_chunk = [0xD4; 16];
+        let q_digest = [0xE2; 32];
+        let q_at = 100;
+        let now = q_at + GC_GRACE_MS + 100;
+        let shared_closure = BTreeSet::from([target_manifest, other_manifest, shared_chunk]);
+
+        gw.state.retention_n = 0;
+        gw.state
+            .retention_registry_generation
+            .insert(target_device, 1);
+        gw.state.rank_hi.insert(target_device, 1);
+        live_object(&mut gw, target_manifest, ObjectType::Manifest, 100);
+        live_object(&mut gw, other_manifest, ObjectType::Manifest, 100);
+        live_object(&mut gw, shared_chunk, ObjectType::Chunk, 100);
+        gw.state.objects.get_mut(&target_manifest).unwrap().state = ObjectState::Quarantined {
+            plan_digest: q_digest,
+            quarantined_at_ms: q_at,
+        };
+        gw.state.generation_registry.insert(
+            (target_device, 0),
+            GenerationEntry {
+                device: target_device,
+                rank: 0,
+                manifest_id: target_manifest,
+                parent_manifest: [0; 16],
+                closure: shared_closure.clone(),
+                closure_bytes: 300,
+                state: EntryState::Quarantined,
+                registered_at_ms: q_at,
+                quarantined_at_ms: Some(q_at),
+                q_plan_digest: Some(q_digest),
+                delete_completion: None,
+            },
+        );
+        gw.state.generation_registry.insert(
+            (target_device, 1),
+            GenerationEntry {
+                device: target_device,
+                rank: 1,
+                manifest_id: other_manifest,
+                parent_manifest: target_manifest,
+                closure: shared_closure,
+                closure_bytes: 300,
+                state: EntryState::ActiveRetained,
+                registered_at_ms: q_at,
+                quarantined_at_ms: None,
+                q_plan_digest: None,
+                delete_completion: None,
+            },
+        );
+
+        let lease_id = [0xD5; 16];
+        let (sweep_epoch, cutoff) = acquire(&mut gw, &device, control_head, lease_id, 240, now);
+        let candidate = crate::client_ops::RetireClaimCandidate {
+            device: target_device,
+            rank: 0,
+            manifest_id: target_manifest,
+            quarantined_at_ms: q_at,
+            q_plan_digest: q_digest,
+            registry_generation: 1,
+        };
+        let (_, result) = commit_manifest_retire(
+            &mut gw,
+            &device,
+            control_head,
+            2,
+            lease_id,
+            sweep_epoch,
+            cutoff,
+            candidate,
+            241,
+            242,
+            now,
+        );
+        assert!(
+            matches!(result, Ok(GatewayOk::RetireExecuted { phase: 2, .. })),
+            "{result:?}"
+        );
+        assert!(matches!(
+            gw.state.objects[&target_manifest].state,
+            ObjectState::DeletePending
+        ));
+        assert!(matches!(
+            gw.state.objects[&other_manifest].state,
+            ObjectState::Live
+        ));
+        assert!(matches!(
+            gw.state.objects[&shared_chunk].state,
+            ObjectState::Live
+        ));
+        assert_eq!(
+            gw.state.generation_registry[&(target_device, 0)].delete_completion,
+            Some(1)
+        );
+        assert!(!gw.state.pending_r2_delete.contains_key(&other_manifest));
+        assert!(!gw.state.pending_r2_delete.contains_key(&shared_chunk));
+    }
+
+    #[test]
     fn allowlist_and_inventory_cutoff_fail_closed() {
         let (mut gw, device, head) = fresh_with_genesis();
         gw.state
@@ -10227,7 +10316,7 @@ mod gc_tests {
         chain_seq: u64,
         chain_parent: [u8; 32],
         q_plan_digest: [u8; 32],
-        candidates: &[([u8; 16], u64, [u8; 16], u64, [u8; 32])],
+        candidates: &[([u8; 16], u64, [u8; 16], u64, [u8; 32], u64)],
     ) -> Vec<u8> {
         let mut op = Vec::new();
         op.push(phase);
@@ -10239,12 +10328,13 @@ mod gc_tests {
         op.extend_from_slice(&chain_parent);
         op.extend_from_slice(&q_plan_digest);
         op.extend_from_slice(&(candidates.len() as u32).to_le_bytes());
-        for (device, rank, manifest, q_at, q_digest) in candidates {
+        for (device, rank, manifest, q_at, q_digest, registry_generation) in candidates {
             op.extend_from_slice(device);
             op.extend_from_slice(&rank.to_le_bytes());
             op.extend_from_slice(manifest);
             op.extend_from_slice(&q_at.to_le_bytes());
             op.extend_from_slice(q_digest);
+            op.extend_from_slice(&registry_generation.to_le_bytes());
         }
         op
     }
@@ -10977,7 +11067,7 @@ mod gc_tests {
     fn retire_receipt_replay_is_idempotent() {
         let (mut gw, d, control_head) = fresh_with_genesis();
         // Insert a durable receipt manually.
-        let candidates = [([0x01; 16], 0u64, [0; 16], 0u64, [0; 32])];
+        let candidates = [([0x01; 16], 0u64, [0; 16], 0u64, [0; 32], 0u64)];
         let body_without_digest =
             retire_body(2, [0; 32], [0; 16], 0, 0, 0, [0; 32], [0; 32], &candidates);
         let digest = manifest_retire_plan_digest(
@@ -10997,7 +11087,7 @@ mod gc_tests {
         );
         // Build a retire body with the same digest — replay must return
         // RetireAlreadyApplied without executing.
-        let candidates = [([0x01; 16], 0u64, [0; 16], 0u64, [0; 32])];
+        let candidates = [([0x01; 16], 0u64, [0; 16], 0u64, [0; 32], 0u64)];
         let body = retire_body(2, digest, [0; 16], 0, 0, 0, [0; 32], [0; 32], &candidates);
         let body = signed(
             &d,
@@ -11016,6 +11106,43 @@ mod gc_tests {
         );
     }
 
+    #[test]
+    fn manifest_retire_rejects_legacy_80_byte_candidates() {
+        let (mut gw, device, control_head) = fresh_with_genesis();
+        let candidates = [([0x01; 16], 0u64, [0xD0; 16], 0u64, [0; 32], 0u64)];
+        let full_body = retire_body(
+            1,
+            [0xE1; 32],
+            [0xD1; 16],
+            0,
+            0,
+            0,
+            [0; 32],
+            [0; 32],
+            &candidates,
+        );
+        let legacy_body = &full_body[..full_body.len() - 8];
+        assert_eq!(
+            manifest_retire_plan_digest(
+                [0xAA; 16],
+                0,
+                device.verifying_key().to_bytes(),
+                legacy_body,
+            ),
+            Err(GatewayError::Malformed)
+        );
+
+        let body = signed(
+            &device,
+            Operation::ManifestRetire,
+            [0xE1; 32],
+            legacy_body,
+            control_head,
+            149,
+        );
+        assert_eq!(gw.process(&body, 100), Err(GatewayError::Malformed));
+    }
+
     /// Test 8.3 freeze: while migration is pending, ManifestRetire and
     /// ManifestRescue and RetentionPolicySet are refused.
     #[test]
@@ -11023,7 +11150,7 @@ mod gc_tests {
         let (mut gw, d, control_head) = fresh_with_genesis();
         gw.state.retention_migration_pending = true;
         // Retire refuses.
-        let candidates = [([0x01; 16], 0u64, [0; 16], 0u64, [0; 32])];
+        let candidates = [([0x01; 16], 0u64, [0; 16], 0u64, [0; 32], 0u64)];
         let body = retire_body(
             1,
             [0xF1; 32],
@@ -11303,8 +11430,8 @@ mod gc_tests {
     fn retire_q_receipt_replay_is_idempotent() {
         let (mut gw, d, control_head) = fresh_with_genesis();
         let candidates = [
-            ([0x01; 16], 0u64, [0; 16], 0u64, [0; 32]),
-            ([0x01; 16], 1u64, [0; 16], 0u64, [0; 32]),
+            ([0x01; 16], 0u64, [0; 16], 0u64, [0; 32], 0u64),
+            ([0x01; 16], 1u64, [0; 16], 0u64, [0; 32], 0u64),
         ];
         let body_without_digest =
             retire_body(1, [0; 32], [0; 16], 0, 0, 0, [0; 32], [0; 32], &candidates);
