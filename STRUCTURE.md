@@ -50,9 +50,10 @@
 - `engram-core/src/ulid.rs`: Strict Crockford-base32 ULID codec mapping CKCRED identities.
 - `engram-core/src/jwt.rs`: JWKS validation, JWT token verification, and engram-enable attestation decoding.
 - `engram-core/src/worker_token.rs`: Standing device-key worker token minting, lifetime management, and claims verification.
+- `engram-module/src/keystore.rs`: Local key custodian storing device keys, BMK, recovery wrappers, and learned account generation for worker token signing.
 - `engram-core/src/cloud/session_gateway.rs`: Authority for lease, token-CAS, and outbox semantics.
 - `engram-module/src/session/lease_driver.rs`: Durable driver for the session lease machine.
-- `engram-worker/src/auth.rs`: Authentication utilities, JWKS key caching, and attestation enforcement.
+- `engram-worker/src/auth.rs`: Authentication utilities, JWKS key caching, envelope freshness window capping, typ header validation, credential denial rules, and attestation enforcement.
 - `engram-worker/src/metering.rs`: Account and worker usage metering buffer and durable SQL persistence.
 - `engram-worker/src/sql_state.rs`: SQLite persistence layout for Account Durable Object state.
 - `engram-worker/METERING.md`: Account-scoped cloud usage metering registry and state specification.

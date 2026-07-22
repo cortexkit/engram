@@ -5594,6 +5594,23 @@ impl EngramState {
                 ),
             },
         );
+        // Quota diagnostic: on ANY publish failure, read the account's real
+        // usedBytes/quotaBytes through the SAME target that just published
+        // (fresh token, the path the wrangler tail proved returns /state 200).
+        // Distinguishes a genuinely-full account from inflated used_bytes
+        // (orphaned R2 bytes charged at claim by aborted uploads, with no
+        // object-map entry — invisible to GC, unreclaimable by the current
+        // protocol) or a misconfigured quota.
+        if result.is_err() {
+            match target.get_state(&ks.account_id) {
+                Ok(st) => eprintln!(
+                    "engram: publish-failure cloud quota usedBytes={} quotaBytes={}",
+                    st["usedBytes"].as_u64().unwrap_or(0),
+                    st["quotaBytes"].as_u64().unwrap_or(0)
+                ),
+                Err(e) => eprintln!("engram: publish-failure quota read failed: {e:?}"),
+            }
+        }
         let (response, advanced_cursor) = match result {
             Ok(result) => result,
             Err(cloud::CloudError::Equivocation(detail)) => {
