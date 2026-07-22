@@ -1238,6 +1238,10 @@ impl EngramAccountDo {
                             "ok":"token_minted",
                             "token":token,
                         }),
+                        GatewayOk::QuotaAdjusted { quota_bytes } => serde_json::json!({
+                            "ok":"quota_adjusted",
+                            "quotaBytes":quota_bytes,
+                        }),
                     };
                     self.ready_gateway(gateway);
                     if let Some((session_ref, generation, key_generation, verifying_key)) = registration {

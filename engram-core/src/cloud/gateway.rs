@@ -955,6 +955,10 @@ pub enum GatewayOk {
     SessionRetired {
         session_ref: [u8; 16],
     },
+    /// Quota-adjust applied; carries the new data quota in bytes.
+    QuotaAdjusted {
+        quota_bytes: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2060,6 +2064,7 @@ impl Gateway {
                 self.session_roots_attest(&req, op_body, now_do_ms)
             }
             Operation::AccountPurgeRequest => self.purge_request(&req, op_body),
+            Operation::QuotaAdjust => self.quota_adjust(&req, op_body),
             other => Err(GatewayError::NotImplemented(other)),
         }?;
 
@@ -3957,6 +3962,45 @@ impl Gateway {
         self.state.purging = true;
         self.mark_registers();
         Ok(GatewayOk::PurgeAccepted)
+    }
+
+    /// QUOTA_ADJUST (arm-(a) bridge primitive): set the account's data
+    /// quota to a new byte count. Roster-device-signed (same authority
+    /// class as purge — `verify_req`), worker-token-refused at the edge.
+    /// Op body = `new_quota_bytes` (u64 LE).
+    ///
+    /// Monotonic floor: a LOWER is refused below current `used_bytes` so
+    /// the account can never be stranded over-quota by a bad lower (the
+    /// reclaim-then-lower round-trip is safe by construction — the lower
+    /// only admits once the reclaim has dropped `used_bytes` below the
+    /// target). A RAISE always admits. Nonce-protected by the envelope,
+    /// so an exact replay is refused (idempotent).
+    fn quota_adjust(
+        &mut self,
+        req: &SignedReq,
+        op_body: &[u8],
+    ) -> Result<GatewayOk, GatewayError> {
+        let roster = self
+            .roster
+            .as_ref()
+            .ok_or(GatewayError::Precondition("no account"))?;
+        verify_req(req, op_body, roster, self.state.account_generation)
+            .map_err(GatewayError::Req)?;
+        let new_quota = u64::from_le_bytes(
+            op_body
+                .try_into()
+                .map_err(|_| GatewayError::Malformed)?,
+        );
+        if new_quota < self.state.used_bytes {
+            return Err(GatewayError::Precondition(
+                "quota cannot be lowered below current used_bytes",
+            ));
+        }
+        self.state.quota_bytes = new_quota;
+        self.mark_registers();
+        Ok(GatewayOk::QuotaAdjusted {
+            quota_bytes: new_quota,
+        })
     }
 
     /// DO_RESEED (design §12.4 rebuild order; REQ-2A-4b predicate c):
@@ -6538,6 +6582,104 @@ mod tests {
             73,
         );
         assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::PurgeAccepted);
+    }
+
+    /// QUOTA_ADJUST: a roster-device-signed op that sets the data quota.
+    /// A RAISE always admits; a LOWER is refused below current `used_bytes`
+    /// (monotonic floor — the account can never be stranded over-quota by a
+    /// bad lower); a LOWER to exactly `used_bytes` admits; an exact replay
+    /// is nonce-refused; and a non-roster signer is refused.
+    #[test]
+    fn quota_adjust_raise_and_lower_floor() {
+        let (mut gw, d, head) = fresh_with_genesis();
+        // genesis quota is 1 GiB; raise to 32 GiB admits.
+        let new_quota = 32u64 << 30;
+        let body = signed_at(
+            &d,
+            Operation::QuotaAdjust,
+            [0; 32],
+            &new_quota.to_le_bytes(),
+            head,
+            90,
+            100,
+        );
+        assert_eq!(
+            gw.process(&body, 100).unwrap(),
+            GatewayOk::QuotaAdjusted {
+                quota_bytes: new_quota
+            }
+        );
+        assert_eq!(gw.state.quota_bytes, new_quota);
+
+        // Charge some used_bytes so the floor is non-trivial.
+        let op = reserve_body(0x61, 0, 0x61, 1000, &[]);
+        let body = signed_at(&d, Operation::ObjectReserve, [0; 32], &op, head, 91, 100);
+        gw.process(&body, 100).unwrap();
+        assert_eq!(gw.state.used_bytes, 1000);
+
+        // LOWER below used_bytes is refused; quota unchanged.
+        let below = 999u64.to_le_bytes();
+        let body = signed_at(&d, Operation::QuotaAdjust, [0; 32], &below, head, 92, 100);
+        assert_eq!(
+            gw.process(&body, 100),
+            Err(GatewayError::Precondition(
+                "quota cannot be lowered below current used_bytes"
+            ))
+        );
+        assert_eq!(gw.state.quota_bytes, new_quota);
+
+        // LOWER to exactly used_bytes admits.
+        let exact = 1000u64.to_le_bytes();
+        let body = signed_at(&d, Operation::QuotaAdjust, [0; 32], &exact, head, 93, 100);
+        assert_eq!(
+            gw.process(&body, 100).unwrap(),
+            GatewayOk::QuotaAdjusted { quota_bytes: 1000 }
+        );
+        assert_eq!(gw.state.quota_bytes, 1000);
+    }
+
+    /// QUOTA_ADJUST is nonce-protected: an exact replay is refused.
+    #[test]
+    fn quota_adjust_replay_is_refused() {
+        let (mut gw, d, head) = fresh_with_genesis();
+        let new_quota = 2u64 << 30;
+        let body = signed_at(
+            &d,
+            Operation::QuotaAdjust,
+            [0; 32],
+            &new_quota.to_le_bytes(),
+            head,
+            94,
+            100,
+        );
+        assert_eq!(
+            gw.process(&body, 100).unwrap(),
+            GatewayOk::QuotaAdjusted {
+                quota_bytes: new_quota
+            }
+        );
+        // Same nonce → replayed.
+        assert_eq!(gw.process(&body, 100), Err(GatewayError::NonceReplayed));
+    }
+
+    /// QUOTA_ADJUST requires a roster-device signature: a stranger's
+    /// signature is refused and the quota is unchanged.
+    #[test]
+    fn quota_adjust_requires_roster_signer() {
+        let (mut gw, _d, head) = fresh_with_genesis();
+        let stranger = key(7);
+        let new_quota = 2u64 << 30;
+        let body = signed_at(
+            &stranger,
+            Operation::QuotaAdjust,
+            [0; 32],
+            &new_quota.to_le_bytes(),
+            head,
+            95,
+            100,
+        );
+        assert!(gw.process(&body, 100).is_err());
+        assert_eq!(gw.state.quota_bytes, 1 << 30);
     }
 
     /// Reseed refuses: chains failing verification, wrong-account

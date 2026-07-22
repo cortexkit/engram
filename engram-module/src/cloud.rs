@@ -938,6 +938,36 @@ impl CloudTarget {
         )
     }
 
+    /// Set the account's data quota (arm-(a) bridge primitive). Like
+    /// purge, this is worker-token-refused, so it rides the account JWT
+    /// (an interactive admin capability, not an unattended one). The
+    /// gateway enforces the monotonic floor (a lower below current
+    /// `used_bytes` is refused).
+    pub fn quota_adjust(
+        &self,
+        account_id: [u8; 16],
+        signer: &ed25519_dalek::SigningKey,
+        control_head: [u8; 32],
+        new_quota_bytes: u64,
+    ) -> Result<serde_json::Value, CloudError> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| CloudError::Http(e.to_string()))?
+            .as_millis() as u64;
+        let ctx = OpContext {
+            account_id,
+            control_head,
+            account_generation: self.current_generation(&account_id)?,
+            expiry_do_ms: now_ms.saturating_add(120_000),
+        };
+        let mut nonce = [0u8; 24];
+        getrandom::getrandom(&mut nonce).map_err(|e| CloudError::Http(e.to_string()))?;
+        self.post_op_with_account_jwt(
+            &account_id,
+            client_ops::quota_adjust(signer, &ctx, new_quota_bytes, nonce),
+        )
+    }
+
     /// Start or resume the Worker-side deletion job.  The current Worker
     /// endpoint performs an idempotent drain and returns `purged`; deployments
     /// that split it into a job return 202 and are polled by `purge_status`.

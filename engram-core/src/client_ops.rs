@@ -250,6 +250,27 @@ pub fn account_purge_request(key: &SigningKey, ctx: &OpContext, nonce: [u8; 24])
     )
 }
 
+/// Set the account's data quota to a new byte count (arm-(a) bridge
+/// primitive). Op body = `new_quota_bytes` (u64 LE). Roster-device-signed
+/// (same authority class as purge); the gateway enforces the monotonic
+/// floor (a lower below current `used_bytes` is refused).
+pub fn quota_adjust(
+    key: &SigningKey,
+    ctx: &OpContext,
+    new_quota_bytes: u64,
+    nonce: [u8; 24],
+) -> Vec<u8> {
+    build(
+        key,
+        ctx,
+        Operation::QuotaAdjust,
+        [0; 32],
+        new_quota_bytes.to_le_bytes().to_vec(),
+        [0; 16],
+        nonce,
+    )
+}
+
 /// Set an explicit-closure restore pin. The caller pins the manifest
 /// alone before its first cloud GET, then releases that pin and installs
 /// a second pin over the resolved payload closure before payload reads.

@@ -66,6 +66,7 @@ const ENROLL_COMPLETE_OP: &str = "engram.enroll_complete";
 const REVOKE_OP: &str = "engram.revoke";
 const RECOVERY_CONFIRM_OP: &str = "engram.recovery_confirm";
 const PURGE_OP: &str = "engram.purge";
+const QUOTA_SET_OP: &str = "engram.quota_set";
 const SESSION_ADMIT_OP: &str = "session.admit";
 const SESSION_STOP_EVAL_OP: &str = "session.stop_eval";
 const SESSION_SEED_FENCE_OP: &str = "session.seed_fence";
@@ -1949,6 +1950,46 @@ impl EngramState {
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
+    }
+
+    /// `engram.quota_set` — set the account's data quota (arm-(a) bridge
+    /// primitive). Params: `{quotaBytes: <u64>}`. Roster-device-signed and
+    /// worker-token-refused, so it rides the account JWT (interactive admin
+    /// capability). The gateway enforces the monotonic floor: a lower below
+    /// current `used_bytes` is refused, so this can never strand the account
+    /// over-quota.
+    fn quota_set(&self, params: &serde_json::Value) -> Result<serde_json::Value, (String, String)> {
+        let new_quota = params["quotaBytes"]
+            .as_u64()
+            .ok_or((
+                "invalid_request".into(),
+                "quotaBytes must be a non-negative integer byte count".into(),
+            ))?;
+        let kf = self
+            .keystore
+            .as_ref()
+            .ok_or(("no_storage".into(), "no keystore home".into()))?;
+        let ks = self
+            .enrollment()
+            .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+        let target = cloud_target(params).ok_or((
+            "cloud_required".into(),
+            "quota_set requires the cloud control plane".into(),
+        ))?;
+        sync_chain(&target, &ks, kf)?;
+        let ks = self.enrollment().ok_or((
+            "keystore_failed".into(),
+            "keystore disappeared during quota_set preflight".into(),
+        ))?;
+        let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+        let result = target
+            .quota_adjust(ks.account_id, &signer, ks.control_head, new_quota)
+            .map_err(cloud_route_error)?;
+        Ok(json!({
+            "ok": true,
+            "quotaBytes": result["quotaBytes"],
+            "detail": "account data quota updated",
+        }))
     }
 
     fn session_ref(params: &serde_json::Value) -> Result<[u8; 16], (String, String)> {
@@ -5833,7 +5874,10 @@ impl EngramState {
                     .collect();
                 let wire = match std::fs::read(staging_dir.join(&manifest_name)) {
                     Ok(w) => w,
-                    Err(_) => return, // neither cloud nor staging usable; map stays as-is
+                    // Neither the cloud response nor the local staging copy
+                    // yielded a readable manifest, so leave the existing map
+                    // unchanged rather than replacing it with incomplete data.
+                    Err(_) => return,
                 };
                 match decode(&wire) {
                     Some(entries) => entries,
@@ -7845,7 +7889,7 @@ async fn handle_management_request(
             send(writer, response).await
         }
         ENROLL_REQUEST_OP | ENROLL_CHALLENGE_OP | ENROLL_APPROVE_OP | ENROLL_COMPLETE_OP
-        | REVOKE_OP | RECOVERY_CONFIRM_OP | PURGE_OP => {
+        | REVOKE_OP | RECOVERY_CONFIRM_OP | PURGE_OP | QUOTA_SET_OP => {
             let state = Arc::clone(state);
             let params = request.params.clone();
             let method = request.method.clone();
@@ -7857,6 +7901,7 @@ async fn handle_management_request(
                 REVOKE_OP => state.revoke(&params),
                 RECOVERY_CONFIRM_OP => state.recovery_confirm(&params),
                 PURGE_OP => state.purge(&params),
+                QUOTA_SET_OP => state.quota_set(&params),
                 _ => unreachable!("lifecycle method matched above"),
             })
             .await

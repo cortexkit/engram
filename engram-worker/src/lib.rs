@@ -127,8 +127,8 @@ mod guard_tests {
 
     #[test]
     fn every_operation_has_the_exact_worker_token_capability_split() {
-        for operation in 0..=20 {
-            let worker_expected = matches!(operation, 0 | 12 | 13 | 16 | 17)
+        for operation in 0..=21 {
+            let worker_expected = matches!(operation, 0 | 12 | 13 | 16 | 17 | 21)
                 .then_some("worker_token_forbidden");
             assert_eq!(
                 operation_credential_denial(CredentialProfile::WorkerToken, operation),
@@ -332,7 +332,7 @@ pub(crate) fn operation_credential_denial(
     operation: u8,
 ) -> Option<&'static str> {
     (profile == auth::CredentialProfile::WorkerToken
-        && matches!(operation, 0 | 12 | 13 | 16 | 17))
+        && matches!(operation, 0 | 12 | 13 | 16 | 17 | 21))
         .then_some("worker_token_forbidden")
 }
 

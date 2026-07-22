@@ -51,6 +51,13 @@ pub enum Operation {
     SessionRootsAttest = 19,
     /// Device possession proof used to mint a short-lived worker token.
     DeviceAuth = 20,
+    /// Fleet-management quota adjustment (arm-(a) bridge primitive): set
+    /// the account's data quota to a new byte count. Roster-device-signed
+    /// (same authority class as purge), worker-token-refused at the edge.
+    /// A LOWER is refused below current `used_bytes` (monotonic floor) so
+    /// the account can never be stranded over-quota by a bad lower; a
+    /// RAISE always admits. Nonce-protected, so a replay is refused.
+    QuotaAdjust = 21,
 }
 
 /// The Operation enum defines the account mutation kinds. TokenHeadCas is
@@ -143,7 +150,8 @@ impl Operation {
             | Self::ReseedOverride
             | Self::RestorePinRelease
             | Self::SessionRootsAttest
-            | Self::DeviceAuth => Ok(None),
+            | Self::DeviceAuth
+            | Self::QuotaAdjust => Ok(None),
         }
     }
 }
@@ -172,6 +180,7 @@ impl Operation {
             18 => Self::RestorePinRelease,
             19 => Self::SessionRootsAttest,
             20 => Self::DeviceAuth,
+            21 => Self::QuotaAdjust,
             _ => return None,
         })
     }
@@ -607,13 +616,13 @@ mod tests {
         assert!(req_from_bytes(&bad_op).is_none(), "unknown op");
     }
 
-    /// Every closed-enum value round-trips; 21 is out of range.
+    /// Every closed-enum value round-trips; 22 is out of range.
     #[test]
     fn operation_enum_closed() {
-        for v in 0..=20u8 {
+        for v in 0..=21u8 {
             assert_eq!(Operation::from_u8(v).map(|o| o as u8), Some(v));
         }
-        assert!(Operation::from_u8(21).is_none());
+        assert!(Operation::from_u8(22).is_none());
         assert!(Operation::GenesisCreate.is_bootstrap());
         assert!(Operation::DoReseed.is_bootstrap());
         assert!(!Operation::TokenHeadCas.is_bootstrap());
