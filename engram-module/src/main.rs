@@ -7248,17 +7248,23 @@ async fn session_scheduler_loop(state: Arc<EngramState>) {
 /// is genuinely full or the reserve is inflated by duplicate objects from
 /// an empty-map capture.
 fn log_cloud_quota(state: &EngramState) {
-    let Some(ks) = state.enrollment() else { return };
-    let Some(target) = cloud_target(&json!({})) else { return };
-    if let Ok(st) = target.get_state(&ks.account_id) {
-        eprintln!(
+    let Some(ks) = state.enrollment() else {
+        eprintln!("engram: quota diagnostic skipped (not enrolled)");
+        return;
+    };
+    let Some(target) = cloud_target(&json!({})) else {
+        eprintln!("engram: quota diagnostic skipped (no cloud target configured)");
+        return;
+    };
+    match target.get_state(&ks.account_id) {
+        Ok(st) => eprintln!(
             "engram: cloud quota usedBytes={} quotaBytes={}",
             st["usedBytes"].as_u64().unwrap_or(0),
             st["quotaBytes"].as_u64().unwrap_or(0)
-        );
+        ),
+        Err(e) => eprintln!("engram: quota diagnostic failed: {e:?}"),
     }
 }
-
 async fn scheduler_loop(state: Arc<EngramState>) {
     const SAMPLE_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
     loop {
