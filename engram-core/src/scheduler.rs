@@ -183,7 +183,11 @@ mod tests {
         i.last_full_capture_ms = i.now_ms - HOURLY_MS + 1;
         assert_eq!(decide(&i), Decision::Idle);
         i.event_trigger_pending = true;
-        assert_eq!(decide(&i), Decision::RunFull, "event trigger runs full on AC");
+        assert_eq!(
+            decide(&i),
+            Decision::RunFull,
+            "event trigger runs full on AC"
+        );
         i.event_trigger_pending = false;
         i.last_full_capture_ms = i.now_ms - HOURLY_MS;
         assert_eq!(decide(&i), Decision::RunFull, "hourly cadence");
@@ -206,7 +210,11 @@ mod tests {
         );
         i.event_trigger_pending = false;
         i.last_full_capture_ms = i.now_ms - HARD_BOUND_MS;
-        assert_eq!(decide(&i), Decision::RunFull, "hard bound overrides battery");
+        assert_eq!(
+            decide(&i),
+            Decision::RunFull,
+            "hard bound overrides battery"
+        );
     }
 
     #[test]
@@ -230,6 +238,10 @@ mod tests {
         i.last_full_capture_ms = i.now_ms - HARD_BOUND_MS;
         assert_eq!(staleness(&i), Staleness::StaleLoud);
         i.last_full_capture_ms = 0;
-        assert_eq!(staleness(&i), Staleness::StaleLoud, "never-captured is loud");
+        assert_eq!(
+            staleness(&i),
+            Staleness::StaleLoud,
+            "never-captured is loud"
+        );
     }
 }

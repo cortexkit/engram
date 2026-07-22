@@ -55,7 +55,10 @@ fn vector_role_keys() {
         ObjectType::Token,
         ObjectType::JournalIntent,
     ] {
-        let ctx = ObjectContext { object_type: ot, ..fixed_ctx() };
+        let ctx = ObjectContext {
+            object_type: ot,
+            ..fixed_ctx()
+        };
         let key = object_key(&bmk, &ctx);
         lines.push_str(&format!("{:?} {}\n", ot, hex(&*key)));
     }
@@ -77,7 +80,10 @@ fn vector_sealed_object_opens_and_rejects_tamper() {
         fs::write(&path, &sealed).unwrap();
     }
     let wire = fs::read(&path).unwrap();
-    assert_eq!(wire, sealed, "seal path must reproduce the committed object byte-exact");
+    assert_eq!(
+        wire, sealed,
+        "seal path must reproduce the committed object byte-exact"
+    );
 
     // Pinned open: committed bytes decrypt to the exact plaintext.
     let out = open(&bmk, &ctx, &wire).unwrap();
@@ -99,19 +105,8 @@ fn vector_sealed_object_opens_and_rejects_tamper() {
 fn vector_bucket_table() {
     let mut lines = String::new();
     for ct in [
-        1u64,
-        4096,
-        4097,
-        65_536,
-        65_537,
-        262_144,
-        262_145,
-        1_048_576,
-        1_048_577,
-        4_194_304,
-        4_194_305,
-        5_242_880,
-        5_242_881,
+        1u64, 4096, 4097, 65_536, 65_537, 262_144, 262_145, 1_048_576, 1_048_577, 4_194_304,
+        4_194_305, 5_242_880, 5_242_881,
     ] {
         lines.push_str(&format!("{} {:?}\n", ct, bucket_ct_len(ct)));
     }
@@ -189,7 +184,9 @@ fn vector_commit_encoding() {
                 mode: 0o600,
                 raw_len: 4096,
                 digest: [0x11; 32],
-                data: vec![DataRef::Whole { obj: obj(0x20, 4096) }],
+                data: vec![DataRef::Whole {
+                    obj: obj(0x20, 4096),
+                }],
                 symlink_target: String::new(),
             }],
         },
@@ -206,7 +203,11 @@ fn vector_commit_encoding() {
                     mode: 0o644,
                     raw_len: 64,
                     digest: [0x22; 32],
-                    data: vec![DataRef::Slice { slab: obj(0x30, 1024), offset: 128, len: 64 }],
+                    data: vec![DataRef::Slice {
+                        slab: obj(0x30, 1024),
+                        offset: 128,
+                        len: 64,
+                    }],
                     symlink_target: String::new(),
                 },
                 Item {
@@ -309,42 +310,66 @@ fn vector_control_chain() {
         let seq = chain.len() as u64;
         chain.push(sign_record(parent, seq, key, body));
     };
-    extend(&mut chain, &d1, RecordBody::RosterAdd {
-        new_pubkey: pk(&d2),
-        device_pseudonym: [0x02; 16],
-        ts: 2,
-    });
-    extend(&mut chain, &d2, RecordBody::RosterRekey {
-        old_pubkey: pk(&d2),
-        new_pubkey: pk(&d2_new),
-        device_pseudonym: [0x02; 16],
-        ts: 3,
-    });
-    extend(&mut chain, &d1, RecordBody::KeyRotate {
-        new_key_epoch: 1,
-        new_wrapper_locator: [0xDD; 32],
-        new_wrapper_ct_hash: [0xEE; 32],
-        new_recovery_authority_pubkey: pk(&rec2),
-        bmk_commitment: bmk_commitment(&[0xBB; 16], 1, &[0x43; 32]),
-        ts: 4,
-    });
-    extend(&mut chain, &d1, RecordBody::GcPlan {
-        plan_digest: [0xF0; 32],
-        sweep_epoch: 1,
-        ts: 5,
-    });
-    extend(&mut chain, &d1, RecordBody::RosterRevoke {
-        revoked_pubkey: pk(&d2_new),
-        reason_class: 1,
-        ts: 6,
-    });
-    extend(&mut chain, &rec2, RecordBody::RecoveryReset {
-        new_device_pubkey: pk(&d3),
-        device_pseudonym: [0x03; 16],
-        recovery_authority_pubkey: pk(&rec2),
-        wrapper_epoch: 2,
-        ts: 7,
-    });
+    extend(
+        &mut chain,
+        &d1,
+        RecordBody::RosterAdd {
+            new_pubkey: pk(&d2),
+            device_pseudonym: [0x02; 16],
+            ts: 2,
+        },
+    );
+    extend(
+        &mut chain,
+        &d2,
+        RecordBody::RosterRekey {
+            old_pubkey: pk(&d2),
+            new_pubkey: pk(&d2_new),
+            device_pseudonym: [0x02; 16],
+            ts: 3,
+        },
+    );
+    extend(
+        &mut chain,
+        &d1,
+        RecordBody::KeyRotate {
+            new_key_epoch: 1,
+            new_wrapper_locator: [0xDD; 32],
+            new_wrapper_ct_hash: [0xEE; 32],
+            new_recovery_authority_pubkey: pk(&rec2),
+            bmk_commitment: bmk_commitment(&[0xBB; 16], 1, &[0x43; 32]),
+            ts: 4,
+        },
+    );
+    extend(
+        &mut chain,
+        &d1,
+        RecordBody::GcPlan {
+            plan_digest: [0xF0; 32],
+            sweep_epoch: 1,
+            ts: 5,
+        },
+    );
+    extend(
+        &mut chain,
+        &d1,
+        RecordBody::RosterRevoke {
+            revoked_pubkey: pk(&d2_new),
+            reason_class: 1,
+            ts: 6,
+        },
+    );
+    extend(
+        &mut chain,
+        &rec2,
+        RecordBody::RecoveryReset {
+            new_device_pubkey: pk(&d3),
+            device_pseudonym: [0x03; 16],
+            recovery_authority_pubkey: pk(&rec2),
+            wrapper_epoch: 2,
+            ts: 7,
+        },
+    );
 
     let state = verify_chain(&chain).unwrap();
 
@@ -359,7 +384,12 @@ fn vector_control_chain() {
             hex(&record_hash(r))
         ));
     }
-    text.push_str(&format!("head={} head_seq={} epoch={}\n", hex(&state.head), state.head_seq, state.key_epoch));
+    text.push_str(&format!(
+        "head={} head_seq={} epoch={}\n",
+        hex(&state.head),
+        state.head_seq,
+        state.key_epoch
+    ));
 
     let path = vec_dir().join("control_chain.txt");
     if !path.exists() {

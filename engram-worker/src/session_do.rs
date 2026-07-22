@@ -94,11 +94,8 @@ impl DurableObject for EngramSessionDo {
         let gateway = SessionGateway::load(state)
             .map_err(|e| Error::RustError(format!("session hydrate failed: {e:?}")))?;
         let pending: Vec<SettlementOutboxEntry> = gateway.outbox().values().cloned().collect();
-        let retired: Vec<SessionRetiredOutboxEntry> = gateway
-            .retirement_outbox()
-            .values()
-            .cloned()
-            .collect();
+        let retired: Vec<SessionRetiredOutboxEntry> =
+            gateway.retirement_outbox().values().cloned().collect();
         if pending.is_empty() && retired.is_empty() {
             self.state.storage().delete_alarm().await?;
             return Response::ok("no settlements pending");

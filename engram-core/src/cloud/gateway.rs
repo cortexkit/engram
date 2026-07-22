@@ -22,10 +22,10 @@
 //! slices land; unknown-but-valid ops answer NotImplemented — typed,
 //! never silent.
 
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
 use ed25519_dalek::SigningKey;
 use rand_core::{OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::envelope::ObjectType;
 
@@ -39,8 +39,9 @@ use crate::signed_req::{req_from_bytes, verify_req, Operation, ReqError, SignedR
 /// reaching through the gateway into its maps.
 pub mod state {
     use super::{
-        DeleteQueueEntry, HeadRef, IntentRow, ObjectRow, ReservationRow, RestorePinRow, SweepState,
-        IssuedToken, SessionIndexRow, SessionRootsAttestInfo, SessionTailLedgerRow, UploadBinding,
+        DeleteQueueEntry, HeadRef, IntentRow, IssuedToken, ObjectRow, ReservationRow,
+        RestorePinRow, SessionIndexRow, SessionRootsAttestInfo, SessionTailLedgerRow, SweepState,
+        UploadBinding,
     };
     use serde::{Deserialize, Serialize};
     use std::collections::{BTreeMap, BTreeSet};
@@ -94,10 +95,64 @@ pub mod state {
         pub session_tail_ledger: BTreeSet<[u8; 16]>,
         pub session_reseed_touched: bool,
         pub session_recovery_touched: bool,
+        pub generation_registry: BTreeSet<([u8; 16], u64)>,
+        pub delete_attribution: BTreeSet<[u8; 16]>,
+        pub retire_receipts: BTreeSet<[u8; 32]>,
+        pub rank_hi: BTreeSet<[u8; 16]>,
         /// Usage events generated while serving requests or applying gateway
         /// state transitions. They are included in the same finalized snapshot
         /// as data-row changes so both are drained together.
         pub usage: UsageDelta,
+    }
+
+    /// Durable state machine for one published generation. The Q and D
+    /// retirement phases are represented by one entry state machine rather
+    /// than by separate operation kinds.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum EntryState {
+        ActiveRetained,
+        RetirementEligible,
+        Quarantined,
+        DeletePending,
+        RetiredMetadata,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct GenerationEntry {
+        pub device: [u8; 16],
+        pub rank: u64,
+        pub manifest_id: [u8; 16],
+        pub parent_manifest: [u8; 16],
+        pub closure: BTreeSet<[u8; 16]>,
+        pub closure_bytes: u64,
+        pub state: EntryState,
+        pub registered_at_ms: u64,
+        pub quarantined_at_ms: Option<u64>,
+        pub q_plan_digest: Option<[u8; 32]>,
+        pub delete_completion: Option<u32>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RetireReceipt {
+        pub phase: u8,
+        pub candidate_count: u32,
+        pub recorded_at_ms: u64,
+    }
+
+    /// The smallest durable attribution needed to finish a D transition after
+    /// a restart. It is intentionally keyed by object id in the hydration.
+    pub type DeleteAttribution = ([u8; 16], u64);
+
+    /// A typed persistence row used by the worker drain. Keeping the row kinds
+    /// explicit prevents new registry state from being silently omitted from
+    /// a delta transaction.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum DirtyRow {
+        Registers,
+        GenerationRegistry { device: [u8; 16], rank: u64 },
+        DeleteAttribution([u8; 16]),
+        RetireReceipt([u8; 32]),
+        RankHi([u8; 16]),
     }
 
     impl DirtySet {
@@ -120,6 +175,10 @@ pub mod state {
                 && self.session_tail_ledger.is_empty()
                 && !self.session_reseed_touched
                 && !self.session_recovery_touched
+                && self.generation_registry.is_empty()
+                && self.delete_attribution.is_empty()
+                && self.retire_receipts.is_empty()
+                && self.rank_hi.is_empty()
                 && self.usage.is_zero()
         }
 
@@ -184,6 +243,15 @@ pub mod state {
         pub session_reseed_unacked: BTreeSet<[u8; 16]>,
         pub session_recovery_records: Vec<SessionIndexRow>,
         pub session_index_incomplete: bool,
+        pub generation_registry: BTreeMap<([u8; 16], u64), GenerationEntry>,
+        pub delete_attribution: BTreeMap<[u8; 16], DeleteAttribution>,
+        pub retire_receipts: BTreeMap<[u8; 32], RetireReceipt>,
+        pub rank_hi: BTreeMap<[u8; 16], u64>,
+        pub retention_n: u8,
+        pub retention_migration_pending: bool,
+        pub migration_pending_devices: BTreeSet<[u8; 16]>,
+        pub retention_registry_generation: BTreeMap<[u8; 16], u64>,
+        pub registry_incomplete: BTreeSet<[u8; 16]>,
         pub session_roots_attested: BTreeMap<[u8; 16], BTreeSet<[u8; 16]>>,
         pub session_roots_attest_info: BTreeMap<[u8; 16], SessionRootsAttestInfo>,
         /// At most one account-issued authorization may remain unresolved for
@@ -299,6 +367,21 @@ pub mod state {
         // The roster-sized reseed set is a table projection, never part of
         // the bounded singleton register payload.
         out.push(u8::from(value.reseed_unconfirmed.is_some()));
+        out.push(value.retention_n);
+        out.push(u8::from(value.retention_migration_pending));
+        out.push(value.migration_pending_devices.len() as u8);
+        for device in &value.migration_pending_devices {
+            out.extend_from_slice(device);
+        }
+        out.push(value.retention_registry_generation.len() as u8);
+        for (device, generation) in &value.retention_registry_generation {
+            out.extend_from_slice(device);
+            put_u64(&mut out, *generation);
+        }
+        out.push(value.registry_incomplete.len() as u8);
+        for device in &value.registry_incomplete {
+            out.extend_from_slice(device);
+        }
         if let Some(cursor) = &value.reconstruction_cursor {
             out.push(1);
             out.extend_from_slice(&cursor.generation.to_be_bytes());
@@ -323,8 +406,8 @@ pub mod state {
 }
 
 pub use state::{
-    AppliedPlan, DirtySet, GatewayState, Hydration as GatewayHydration, PreparedDrain,
-    ReconstructionCursor, UsageDelta,
+    AppliedPlan, DeleteAttribution, DirtyRow, DirtySet, EntryState, GatewayState, GenerationEntry,
+    Hydration as GatewayHydration, PreparedDrain, ReconstructionCursor, RetireReceipt, UsageDelta,
 };
 
 /// The account's durable view of a session identity.  Retired rows remain
@@ -681,7 +764,8 @@ impl GcPlan {
         let chain_seq = u64::from_le_bytes(take(&mut at, 8)?.try_into().unwrap());
         let chain_parent = take(&mut at, 32)?.try_into().unwrap();
         let gc_protection_generation = u64::from_le_bytes(take(&mut at, 8)?.try_into().unwrap());
-        let session_protection_generation = u64::from_le_bytes(take(&mut at, 8)?.try_into().unwrap());
+        let session_protection_generation =
+            u64::from_le_bytes(take(&mut at, 8)?.try_into().unwrap());
         let expected_pin_generation = u64::from_le_bytes(take(&mut at, 8)?.try_into().unwrap());
         let head_count = u32::from_le_bytes(take(&mut at, 4)?.try_into().unwrap()) as usize;
         if head_count > 4096 {
@@ -795,10 +879,7 @@ fn parse_session_ref(body: &[u8]) -> Option<[u8; 16]> {
     }
 }
 
-fn session_op_class(
-    operation: Operation,
-    body: &[u8],
-) -> Result<u8, GatewayError> {
+fn session_op_class(operation: Operation, body: &[u8]) -> Result<u8, GatewayError> {
     match operation {
         Operation::TokenHeadCas => match crate::signed_req::parse_token_head_cas_body(body)
             .map_err(GatewayError::Req)?
@@ -812,7 +893,9 @@ fn session_op_class(
         Operation::LeaseAcquire => Ok(Operation::LeaseAcquire as u8),
         Operation::LeaseRenew => Ok(Operation::LeaseRenew as u8),
         Operation::LeaseRelease => Ok(Operation::LeaseRelease as u8),
-        _ => Err(GatewayError::Precondition("operation is not a session operation")),
+        _ => Err(GatewayError::Precondition(
+            "operation is not a session operation",
+        )),
     }
 }
 
@@ -1023,12 +1106,8 @@ impl Gateway {
     }
 
     fn mark_r2_class_a(&mut self) {
-        self.state.dirty.usage.r2_class_a_ops = self
-            .state
-            .dirty
-            .usage
-            .r2_class_a_ops
-            .saturating_add(1);
+        self.state.dirty.usage.r2_class_a_ops =
+            self.state.dirty.usage.r2_class_a_ops.saturating_add(1);
     }
 
     fn mark_object(&mut self, id: [u8; 16]) {
@@ -1062,16 +1141,17 @@ impl Gateway {
             .session_index
             .iter()
             .filter(|(key, row)| {
-                **key == row.session_ref
-                    && row.state == 0
-                    && row.terminal_root.is_none()
+                **key == row.session_ref && row.state == 0 && row.terminal_root.is_none()
             })
             .count();
         if live_sessions > SESSION_LIVE_CAP
             || state.session_index.iter().any(|(key, row)| {
                 *key != row.session_ref
                     || row.state > 1
-                    || row.terminal_root.as_ref().is_some_and(|root| root.len() != 48)
+                    || row
+                        .terminal_root
+                        .as_ref()
+                        .is_some_and(|root| root.len() != 48)
                     || (row.state == 0 && row.terminal_root.is_some())
             })
             || state.session_reseed_unacked.iter().any(|session| {
@@ -1085,24 +1165,27 @@ impl Gateway {
         }
         if state.session_roots_attested.len() > SESSION_ATTEST_DEVICE_CAP
             || state.session_roots_attest_info.len() != state.session_roots_attested.len()
-            || state.session_roots_attested.iter().any(|(pseudonym, live_refs)| {
-                live_refs.len() > SESSION_LIVE_CAP
-                    || (state.session_index_incomplete
-                        && live_refs.iter().any(|session_ref| {
-                            state
-                                .session_index
-                                .get(session_ref)
-                                .is_some_and(|row| row.state != 0)
-                        }))
-                    || !state
-                        .session_roots_attest_info
-                        .get(pseudonym)
-                        .is_some_and(|attest| {
-                            attest.signer_pseudonym == *pseudonym
-                                && attest.live_count as usize == live_refs.len()
-                                && attest.retired_count as usize <= crate::roots::MAX_ROOTS
-                        })
-            })
+            || state
+                .session_roots_attested
+                .iter()
+                .any(|(pseudonym, live_refs)| {
+                    live_refs.len() > SESSION_LIVE_CAP
+                        || (state.session_index_incomplete
+                            && live_refs.iter().any(|session_ref| {
+                                state
+                                    .session_index
+                                    .get(session_ref)
+                                    .is_some_and(|row| row.state != 0)
+                            }))
+                        || !state
+                            .session_roots_attest_info
+                            .get(pseudonym)
+                            .is_some_and(|attest| {
+                                attest.signer_pseudonym == *pseudonym
+                                    && attest.live_count as usize == live_refs.len()
+                                    && attest.retired_count as usize <= crate::roots::MAX_ROOTS
+                            })
+                })
         {
             return Err(GatewayError::CorruptState);
         }
@@ -1118,15 +1201,19 @@ impl Gateway {
         if state.session_recovery_records.iter().any(|row| {
             !recovery_refs.insert(row.session_ref)
                 || row.state > 1
-                || row.terminal_root.as_ref().is_some_and(|root| root.len() != 48)
+                || row
+                    .terminal_root
+                    .as_ref()
+                    .is_some_and(|root| root.len() != 48)
                 || (row.state == 0 && row.terminal_root.is_some())
         }) {
             return Err(GatewayError::CorruptState);
         }
         if !state.session_recovery_records.is_empty()
-            && state.session_recovery_records.iter().any(|row| {
-                state.session_index.get(&row.session_ref) != Some(row)
-            })
+            && state
+                .session_recovery_records
+                .iter()
+                .any(|row| state.session_index.get(&row.session_ref) != Some(row))
         {
             return Err(GatewayError::CorruptState);
         }
@@ -1180,7 +1267,10 @@ impl Gateway {
             return Err(GatewayError::CorruptState);
         }
         if state.issued_tokens.len() > 64
-            || state.issued_tokens.windows(2).any(|pair| pair[0].iat_ms > pair[1].iat_ms)
+            || state
+                .issued_tokens
+                .windows(2)
+                .any(|pair| pair[0].iat_ms > pair[1].iat_ms)
         {
             return Err(GatewayError::CorruptState);
         }
@@ -1292,16 +1382,14 @@ impl Gateway {
         }
         let generation = self.state.account_generation;
         let row = SessionIndexRow {
-                session_ref,
-                registered_at_generation: generation,
-                state: 0,
-                terminal_root: None,
-                last_settled_token_seq: 0,
-            };
+            session_ref,
+            registered_at_generation: generation,
+            state: 0,
+            terminal_root: None,
+            last_settled_token_seq: 0,
+        };
         self.state.session_index.insert(session_ref, row.clone());
-        self.state
-            .session_recovery_records
-            .push(row);
+        self.state.session_recovery_records.push(row);
         self.state.dirty.session_index.insert(session_ref);
         self.state.dirty.session_recovery_touched = true;
         self.refresh_session_index_fence();
@@ -1481,7 +1569,9 @@ impl Gateway {
                 .state
                 .session_index
                 .get(&root.session_ref)
-                .map_or(self.state.account_generation, |row| row.registered_at_generation);
+                .map_or(self.state.account_generation, |row| {
+                    row.registered_at_generation
+                });
             let row = SessionIndexRow {
                 session_ref: root.session_ref,
                 registered_at_generation,
@@ -1490,7 +1580,9 @@ impl Gateway {
                 last_settled_token_seq: root.terminal_token_seq,
             };
             if self.state.session_index.get(&root.session_ref) != Some(&row) {
-                self.state.session_index.insert(root.session_ref, row.clone());
+                self.state
+                    .session_index
+                    .insert(root.session_ref, row.clone());
                 if let Some(recovery) = self
                     .state
                     .session_recovery_records
@@ -1670,11 +1762,13 @@ impl Gateway {
         if self.state.handle_signing_key == [0; 32] {
             self.mint_handle_key()?;
         }
-        self.state.authorization_seq_hi = self
-            .state
-            .authorization_seq_hi
-            .checked_add(1)
-            .ok_or(GatewayError::Precondition("authorization sequence exhausted"))?;
+        self.state.authorization_seq_hi =
+            self.state
+                .authorization_seq_hi
+                .checked_add(1)
+                .ok_or(GatewayError::Precondition(
+                    "authorization sequence exhausted",
+                ))?;
         let authorization_seq = self.state.authorization_seq_hi;
         if let Some(key) = token_cas_key {
             self.state
@@ -1805,9 +1899,7 @@ impl Gateway {
                     .devices
                     .values()
                     .copied()
-                    .filter(|pseudonym| {
-                        !self.state.session_roots_attested.contains_key(pseudonym)
-                    })
+                    .filter(|pseudonym| !self.state.session_roots_attested.contains_key(pseudonym))
                     .collect()
             })
             .unwrap_or_default()
@@ -1923,11 +2015,13 @@ impl Gateway {
             ));
         }
         let requested_ttl_s = u32::from_le_bytes(
-            op_body[1 + suffix_len..].try_into().map_err(|_| GatewayError::Malformed)?,
+            op_body[1 + suffix_len..]
+                .try_into()
+                .map_err(|_| GatewayError::Malformed)?,
         ) as u64;
         let ttl_s = requested_ttl_s.clamp(60, crate::worker_token::MAX_TTL_S);
-        let seed = worker_token_seed
-            .ok_or(GatewayError::Precondition("token minting unavailable"))?;
+        let seed =
+            worker_token_seed.ok_or(GatewayError::Precondition("token minting unavailable"))?;
         let device_pseudonym = *roster
             .devices
             .get(&req.signer_pubkey)
@@ -2016,8 +2110,7 @@ impl Gateway {
                 | Operation::DoReseed
                 | Operation::SessionRootsAttest
         ) || (req.operation == Operation::TokenHeadCas
-            && op_body.first()
-                == Some(&(crate::signed_req::TokenHeadCasSubtype::Register as u8)));
+            && op_body.first() == Some(&(crate::signed_req::TokenHeadCasSubtype::Register as u8)));
         if (self.state.reseed_inventory_pending
             || self.state.reseed_unconfirmed.is_some()
             || !self.state.session_reseed_unacked.is_empty())
@@ -2030,9 +2123,7 @@ impl Gateway {
 
         let result = match req.operation {
             Operation::GenesisCreate => self.genesis_create(&req, op_body, now_do_ms),
-            Operation::DeviceAuth => {
-                self.device_auth(&req, op_body, now_do_ms, worker_token_seed)
-            },
+            Operation::DeviceAuth => self.device_auth(&req, op_body, now_do_ms, worker_token_seed),
             Operation::ReseedConfirm => self.reseed_confirm(&req, op_body),
             Operation::ReseedOverride => self.reseed_override(&req, op_body),
             Operation::ControlHeadCas => self.control_append(&req, op_body, now_do_ms),
@@ -2060,9 +2151,7 @@ impl Gateway {
             Operation::GcUnquarantine => self.gc_unquarantine(&req, op_body),
             Operation::JournalIntentAppend => self.journal_intent_append(&req, op_body),
             Operation::DoReseed => self.do_reseed(&req, op_body),
-            Operation::SessionRootsAttest => {
-                self.session_roots_attest(&req, op_body, now_do_ms)
-            }
+            Operation::SessionRootsAttest => self.session_roots_attest(&req, op_body, now_do_ms),
             Operation::AccountPurgeRequest => self.purge_request(&req, op_body),
             Operation::QuotaAdjust => self.quota_adjust(&req, op_body),
             other => Err(GatewayError::NotImplemented(other)),
@@ -2447,7 +2536,9 @@ impl Gateway {
                 .copied()
                 .unwrap_or(0)
                 .checked_add(1)
-                .ok_or(GatewayError::Precondition("session claim sequence exhausted"))?;
+                .ok_or(GatewayError::Precondition(
+                    "session claim sequence exhausted",
+                ))?;
             let existing_claim_seq = self
                 .state
                 .session_tail_ledger
@@ -2613,7 +2704,9 @@ impl Gateway {
             },
         );
         if let (Some(session_ref), Some(claim_seq)) = (session_ref, claim_seq) {
-            self.state.session_claim_seq_hi.insert(session_ref, claim_seq);
+            self.state
+                .session_claim_seq_hi
+                .insert(session_ref, claim_seq);
             self.state.session_tail_ledger.insert(
                 object_id,
                 SessionTailLedgerRow {
@@ -2869,8 +2962,9 @@ impl Gateway {
                         plan_digest,
                         quarantined_at_ms,
                     } => (Some(*plan_digest), Some(*quarantined_at_ms)),
-                    ObjectState::DeletePending | ObjectState::UploadPending | ObjectState::Live =>
-                        (None, None),
+                    ObjectState::DeletePending | ObjectState::UploadPending | ObjectState::Live => {
+                        (None, None)
+                    }
                 };
                 GcSnapshotRow {
                     object_id: *object_id,
@@ -2937,10 +3031,7 @@ impl Gateway {
     /// Digest of the complete inventory for a lease. It deliberately covers
     /// all rows, not just the current page, so a dropped page cannot yield an
     /// admissible plan.
-    pub fn snapshot_digest(
-        &self,
-        lease_id: [u8; 16],
-    ) -> Result<[u8; 32], GatewayError> {
+    pub fn snapshot_digest(&self, lease_id: [u8; 16]) -> Result<[u8; 32], GatewayError> {
         let lease = self
             .state
             .sweep
@@ -2986,7 +3077,9 @@ impl Gateway {
         let start = cursor
             .map(|cursor| {
                 let Some(position) = rows.iter().position(|row| row.object_id == cursor) else {
-                    return Err(GatewayError::Precondition("snapshot cursor is not a row boundary"));
+                    return Err(GatewayError::Precondition(
+                        "snapshot cursor is not a row boundary",
+                    ));
                 };
                 Ok(position + 1)
             })
@@ -3563,6 +3656,11 @@ impl Gateway {
                 "session index incomplete after reseed",
             ));
         }
+        if !self.state.registry_incomplete.is_empty() {
+            return Err(GatewayError::Precondition(
+                "retention registry incomplete after reseed",
+            ));
+        }
         let plan = GcPlan::from_body(op_body)?;
         let recomputed = plan.compute_digest(
             req.account_id,
@@ -3975,22 +4073,15 @@ impl Gateway {
     /// only admits once the reclaim has dropped `used_bytes` below the
     /// target). A RAISE always admits. Nonce-protected by the envelope,
     /// so an exact replay is refused (idempotent).
-    fn quota_adjust(
-        &mut self,
-        req: &SignedReq,
-        op_body: &[u8],
-    ) -> Result<GatewayOk, GatewayError> {
+    fn quota_adjust(&mut self, req: &SignedReq, op_body: &[u8]) -> Result<GatewayOk, GatewayError> {
         let roster = self
             .roster
             .as_ref()
             .ok_or(GatewayError::Precondition("no account"))?;
         verify_req(req, op_body, roster, self.state.account_generation)
             .map_err(GatewayError::Req)?;
-        let new_quota = u64::from_le_bytes(
-            op_body
-                .try_into()
-                .map_err(|_| GatewayError::Malformed)?,
-        );
+        let new_quota =
+            u64::from_le_bytes(op_body.try_into().map_err(|_| GatewayError::Malformed)?);
         if new_quota < self.state.used_bytes {
             return Err(GatewayError::Precondition(
                 "quota cannot be lowered below current used_bytes",
@@ -4209,6 +4300,17 @@ impl Gateway {
             .cloned()
             .map(|row| (row.session_ref, row))
             .collect();
+        // Registry entries, rank high-water marks, and delete attribution are
+        // not derivable from ciphertext inventory. Keep the account frozen
+        // for retention and generic GC until the migration/recovery ceremony
+        // restores those durable facts.
+        self.state.generation_registry.clear();
+        self.state.delete_attribution.clear();
+        self.state.retire_receipts.clear();
+        self.state.rank_hi.clear();
+        self.state.retention_migration_pending = true;
+        self.state.migration_pending_devices = roster.devices.values().copied().collect();
+        self.state.registry_incomplete = roster.devices.values().copied().collect();
         self.state.session_recovery_records = recovered_sessions;
         self.state.session_index_incomplete = false;
         self.state.session_roots_attested.clear();
@@ -4548,7 +4650,9 @@ impl Gateway {
         closure.extend(reservation.pins.iter().copied());
         closure.extend(reservation.upload_ids.iter().copied());
         if closure.len() > MAX_CLOSURE_IDS {
-            return Err(GatewayError::Precondition("publication closure exceeds configured cap"));
+            return Err(GatewayError::Precondition(
+                "publication closure exceeds configured cap",
+            ));
         }
         self.state.heads.insert(pseudonym, new_ref);
         self.state.head_closures.insert(pseudonym, closure);
@@ -4714,7 +4818,10 @@ mod tests {
             0,
         );
         let body = wire_body(&req, &lease_id);
-        assert!(gw.process(&body, 200).is_ok(), "ceiling-exact window is legal");
+        assert!(
+            gw.process(&body, 200).is_ok(),
+            "ceiling-exact window is legal"
+        );
     }
 
     /// §2A.5a: with enforcement ON, genesis requires an attestation
@@ -4894,7 +5001,10 @@ mod tests {
         op_body.extend_from_slice(&1u32.to_le_bytes());
         let request = signed(&device, Operation::DeviceAuth, [0; 32], &op_body, head, 41);
         let seed = [0x77; 32];
-        let GatewayOk::TokenMinted { token } = gateway.process_with_seed(&request, 1_000, Some(seed)).unwrap() else {
+        let GatewayOk::TokenMinted { token } = gateway
+            .process_with_seed(&request, 1_000, Some(seed))
+            .unwrap()
+        else {
             panic!("device auth must mint a token");
         };
         let signing = SigningKey::from_bytes(&seed);
@@ -4972,7 +5082,9 @@ mod tests {
             "finalized"
         );
         assert!(gw.state.reservations[&([0x30; 16], 0)].pins.is_empty());
-        assert!(gw.state.reservations[&([0x30; 16], 0)].upload_ids.is_empty());
+        assert!(gw.state.reservations[&([0x30; 16], 0)]
+            .upload_ids
+            .is_empty());
         assert!(gw
             .state
             .dirty
@@ -5143,7 +5255,15 @@ mod tests {
         // a lapsed reservation cannot finalize.
         let day = 25 * 3600 * 1000;
         let op = reserve_body(1, 0, 7, 1000, &[obj]);
-        let body = signed_at(&d, Operation::ObjectReserve, [0; 32], &op, control_head, 25, day);
+        let body = signed_at(
+            &d,
+            Operation::ObjectReserve,
+            [0; 32],
+            &op,
+            control_head,
+            25,
+            day,
+        );
         assert_eq!(
             gw.process(&body, day).unwrap(),
             GatewayOk::ReservationState(3)
@@ -5224,11 +5344,21 @@ mod tests {
                 (index + 2) as u8,
             );
             let result = gateway.process(&wire, 100);
-            assert!(matches!(&result, Ok(GatewayOk::SessionRegistered { .. })), "{result:?}");
+            assert!(
+                matches!(&result, Ok(GatewayOk::SessionRegistered { .. })),
+                "{result:?}"
+            );
         }
         let mut cap_body = vec![2u8];
         cap_body.extend_from_slice(&[0xF0; 16]);
-        let cap = signed(&device, Operation::TokenHeadCas, [0; 32], &cap_body, head, 40);
+        let cap = signed(
+            &device,
+            Operation::TokenHeadCas,
+            [0; 32],
+            &cap_body,
+            head,
+            40,
+        );
         assert_eq!(
             gateway.process(&cap, 100),
             Err(GatewayError::Precondition("live session cap reached"))
@@ -5247,7 +5377,14 @@ mod tests {
         assert_eq!(gateway.snapshot().session_index[&[1; 16]].state, 0);
         let mut reuse_body = vec![2u8];
         reuse_body.extend_from_slice(&[1; 16]);
-        let reuse = signed(&device, Operation::TokenHeadCas, [0; 32], &reuse_body, head, 42);
+        let reuse = signed(
+            &device,
+            Operation::TokenHeadCas,
+            [0; 32],
+            &reuse_body,
+            head,
+            42,
+        );
         assert_eq!(
             gateway.process(&reuse, 100),
             Err(GatewayError::Precondition(
@@ -5264,7 +5401,14 @@ mod tests {
         let session_ref = [0xA1; 16];
         let mut register = vec![2u8];
         register.extend_from_slice(&session_ref);
-        let wire = signed(&device, Operation::TokenHeadCas, [0; 32], &register, head, 50);
+        let wire = signed(
+            &device,
+            Operation::TokenHeadCas,
+            [0; 32],
+            &register,
+            head,
+            50,
+        );
         assert!(matches!(
             gateway.process(&wire, 100),
             Ok(GatewayOk::SessionRegistered { .. })
@@ -5312,7 +5456,14 @@ mod tests {
         let session_ref = [0xA1; 16];
         let mut register = vec![2u8];
         register.extend_from_slice(&session_ref);
-        let wire = signed(&device, Operation::TokenHeadCas, [0; 32], &register, head, 50);
+        let wire = signed(
+            &device,
+            Operation::TokenHeadCas,
+            [0; 32],
+            &register,
+            head,
+            50,
+        );
         assert!(matches!(
             gateway.process(&wire, 100),
             Ok(GatewayOk::SessionRegistered { .. })
@@ -5325,7 +5476,14 @@ mod tests {
             wire_b3: [4; 32],
         };
         gateway
-            .put_claim_with_session(0, [0xB1; 16], binding.clone(), 100, Some(session_ref), Some(1))
+            .put_claim_with_session(
+                0,
+                [0xB1; 16],
+                binding.clone(),
+                100,
+                Some(session_ref),
+                Some(1),
+            )
             .unwrap();
         gateway.put_finalize(0, [0xB1; 16], &binding).unwrap();
         let hydration = gateway.snapshot().clone();
@@ -5357,24 +5515,29 @@ mod tests {
         let session_ref = [0xA1; 16];
         let mut register = vec![2u8];
         register.extend_from_slice(&session_ref);
-        let wire = signed(&device, Operation::TokenHeadCas, [0; 32], &register, head, 50);
-        assert!(matches!(gateway.process(&wire, 100), Ok(GatewayOk::SessionRegistered { .. })));
-
-        let op_body = vec![0u8; 9];
         let wire = signed(
             &device,
-            Operation::LeaseRenew,
+            Operation::TokenHeadCas,
             [0; 32],
-            &op_body,
+            &register,
             head,
-            51,
+            50,
         );
+        assert!(matches!(
+            gateway.process(&wire, 100),
+            Ok(GatewayOk::SessionRegistered { .. })
+        ));
+
+        let op_body = vec![0u8; 9];
+        let wire = signed(&device, Operation::LeaseRenew, [0; 32], &op_body, head, 51);
         let req_len = u32::from_le_bytes(wire[..4].try_into().unwrap()) as usize;
         let req = crate::signed_req::req_from_bytes(&wire[4..4 + req_len]).unwrap();
         let handle = gateway
             .authorize_session_op(&req, &op_body, session_ref, 100)
             .unwrap();
-        assert!(handle.verify(&ed25519_dalek::VerifyingKey::from_bytes(&gateway.handle_verifying_key()).unwrap()));
+        assert!(handle.verify(
+            &ed25519_dalek::VerifyingKey::from_bytes(&gateway.handle_verifying_key()).unwrap()
+        ));
 
         let binding = UploadBinding {
             pub_id: None,
@@ -5385,7 +5548,14 @@ mod tests {
         };
         let used_before = gateway.snapshot().used_bytes;
         gateway
-            .put_claim_with_session(0, [0xB1; 16], binding.clone(), 100, Some(session_ref), Some(1))
+            .put_claim_with_session(
+                0,
+                [0xB1; 16],
+                binding.clone(),
+                100,
+                Some(session_ref),
+                Some(1),
+            )
             .unwrap();
         // Session claims charge quota at claim time (no publication
         // reservation exists to carry the byte hold).
@@ -5406,7 +5576,14 @@ mod tests {
         );
 
         gateway
-            .put_claim_with_session(0, [0xB2; 16], binding.clone(), 100, Some(session_ref), Some(2))
+            .put_claim_with_session(
+                0,
+                [0xB2; 16],
+                binding.clone(),
+                100,
+                Some(session_ref),
+                Some(2),
+            )
             .unwrap();
         gateway.put_finalize(0, [0xB2; 16], &binding).unwrap();
         gateway
@@ -5467,14 +5644,9 @@ mod tests {
                 object_id,
                 encoding: Encoding::Raw,
             };
-            let blob = TokenBlob::seal(
-                object_id,
-                &[0xAB; 32],
-                &context,
-                &[0xBC; 24],
-                &signed_token,
-            )
-            .unwrap();
+            let blob =
+                TokenBlob::seal(object_id, &[0xAB; 32], &context, &[0xBC; 24], &signed_token)
+                    .unwrap();
             let header = AncestryHeader::sign(
                 body.header_body_with_predecessor_hash([0; 32]).unwrap(),
                 blob.wire_b3(),
@@ -5498,8 +5670,18 @@ mod tests {
         let session_ref = [0xA1; 16];
         let mut register = vec![2u8];
         register.extend_from_slice(&session_ref);
-        let wire = signed(&device, Operation::TokenHeadCas, [0; 32], &register, head, 50);
-        assert!(matches!(gateway.process(&wire, 100), Ok(GatewayOk::SessionRegistered { .. })));
+        let wire = signed(
+            &device,
+            Operation::TokenHeadCas,
+            [0; 32],
+            &register,
+            head,
+            50,
+        );
+        assert!(matches!(
+            gateway.process(&wire, 100),
+            Ok(GatewayOk::SessionRegistered { .. })
+        ));
 
         let renew_body = vec![0u8; 9];
         for nonce in [51, 52] {
@@ -5675,14 +5857,7 @@ mod tests {
         mark_reseed_token(&mut gateway);
         assert!(gateway.snapshot().session_index_incomplete);
 
-        let gc_wire = signed(
-            &device,
-            Operation::GcPlanSubmit,
-            [0; 32],
-            &[],
-            head,
-            70,
-        );
+        let gc_wire = signed(&device, Operation::GcPlanSubmit, [0; 32], &[], head, 70);
         assert_eq!(
             gateway.process(&gc_wire, 100),
             Err(GatewayError::Precondition(
@@ -5729,7 +5904,10 @@ mod tests {
         ));
         let snapshot = gateway.snapshot();
         assert!(!snapshot.session_index_incomplete);
-        assert_eq!(snapshot.session_roots_attest_info[&[0x01; 16]].live_count, 1);
+        assert_eq!(
+            snapshot.session_roots_attest_info[&[0x01; 16]].live_count,
+            1
+        );
     }
 
     #[test]
@@ -5779,14 +5957,7 @@ mod tests {
         };
         attest_roots(&mut gateway, &device, head, roots, 74).unwrap();
         assert!(gateway.snapshot().session_index_incomplete);
-        let gc_wire = signed(
-            &device,
-            Operation::GcPlanSubmit,
-            [0; 32],
-            &[],
-            head,
-            75,
-        );
+        let gc_wire = signed(&device, Operation::GcPlanSubmit, [0; 32], &[], head, 75);
         assert_eq!(
             gateway.process(&gc_wire, 100),
             Err(GatewayError::Precondition(
@@ -6258,6 +6429,52 @@ mod tests {
             gw.process(&body, 100),
             Err(GatewayError::NotImplemented(Operation::QuotaReserve))
         );
+        for operation in Operation::all()
+            .iter()
+            .copied()
+            .filter(|operation| (*operation as u8) >= 22)
+        {
+            let body = signed(
+                &d,
+                operation,
+                [0; 32],
+                b"retirement-body",
+                control_head,
+                operation as u8,
+            );
+            assert_eq!(
+                gw.process(&body, 100),
+                Err(GatewayError::NotImplemented(operation)),
+                "reserved operation {operation:?} must remain externally unreachable"
+            );
+        }
+        assert_eq!(
+            Operation::all()
+                .iter()
+                .filter(|operation| operation.is_manifest_retire())
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn retention_registry_incompleteness_freezes_generic_gc() {
+        let (mut gw, d, control_head) = fresh_with_genesis();
+        gw.state.registry_incomplete.insert([0xAA; 16]);
+        let body = signed(
+            &d,
+            Operation::GcPlanSubmit,
+            [0; 32],
+            b"not-a-plan",
+            control_head,
+            15,
+        );
+        assert_eq!(
+            gw.process(&body, 100),
+            Err(GatewayError::Precondition(
+                "retention registry incomplete after reseed"
+            ))
+        );
     }
 
     /// DO_RESEED (§12.4): a lost DO rebuilds from the replayed chain +
@@ -6366,7 +6583,10 @@ mod tests {
         .unwrap();
         let body = signed(&d, Operation::DoReseed, [0; 32], &op, control_head, 85);
         assert_eq!(
-            gw_floored.with_generation_floor(7).process(&body, 100).unwrap(),
+            gw_floored
+                .with_generation_floor(7)
+                .process(&body, 100)
+                .unwrap(),
             GatewayOk::Reseeded {
                 account_generation: 8,
                 heads: 1
@@ -7087,7 +7307,9 @@ mod gc_tests {
             gw.state.upload_seq_hi = 2;
             // This is the closure emitted by the second publication. The
             // resolver may omit `live`, but the gateway must still protect it.
-            gw.state.heads.insert([0x01; 16], ([0xE1; 16], [0xE2; 32], 0, 1));
+            gw.state
+                .heads
+                .insert([0x01; 16], ([0xE1; 16], [0xE2; 32], 0, 1));
             gw.state.head_closures.insert([0x01; 16], [live].into());
             (gw, live, dead)
         };
@@ -7097,7 +7319,8 @@ mod gc_tests {
         let (mut gw, live, dead) = setup(fresh);
         let gen2_payload = b"generation-two-byte-identical-payload".to_vec();
         let dead_payload = b"superseded-generation-one-payload".to_vec();
-        let mut simulated_cloud = BTreeMap::from([(live, gen2_payload.clone()), (dead, dead_payload)]);
+        let mut simulated_cloud =
+            BTreeMap::from([(live, gen2_payload.clone()), (dead, dead_payload)]);
 
         let (epoch, cutoff) = acquire(&mut gw, &device, head, [0x11; 16], 200, 100);
         let q = plan(
@@ -7117,9 +7340,15 @@ mod gc_tests {
             None,
         );
         let (head_after_q, result) = commit_and_run(&mut gw, &device, head, q, 201, 202, 100);
-        assert!(matches!(result, Ok(GatewayOk::Quarantined { count: 1, .. })));
+        assert!(matches!(
+            result,
+            Ok(GatewayOk::Quarantined { count: 1, .. })
+        ));
         assert!(matches!(gw.state.objects[&live].state, ObjectState::Live));
-        assert!(matches!(gw.state.objects[&dead].state, ObjectState::Quarantined { .. }));
+        assert!(matches!(
+            gw.state.objects[&dead].state,
+            ObjectState::Quarantined { .. }
+        ));
         let q_digest = match gw.state.objects[&dead].state {
             ObjectState::Quarantined { plan_digest, .. } => plan_digest,
             _ => unreachable!(),
@@ -7160,21 +7389,39 @@ mod gc_tests {
             205,
             GC_GRACE_MS + 200,
         );
-        assert!(matches!(result, Ok(GatewayOk::DeletePending { count: 1, .. })));
-        assert!(matches!(gw.state.objects[&dead].state, ObjectState::DeletePending));
+        assert!(matches!(
+            result,
+            Ok(GatewayOk::DeletePending { count: 1, .. })
+        ));
+        assert!(matches!(
+            gw.state.objects[&dead].state,
+            ObjectState::DeletePending
+        ));
         assert!(matches!(gw.state.objects[&live].state, ObjectState::Live));
         let delete_entry = gw.state.pending_r2_delete[&dead].clone();
         assert_eq!(gw.state.chain.len(), 3, "genesis + Q + D control records");
-        assert_eq!(head_after_d, record_hash(&crate::control::record_from_bytes(gw.state.chain.last().unwrap()).unwrap()));
+        assert_eq!(
+            head_after_d,
+            record_hash(
+                &crate::control::record_from_bytes(gw.state.chain.last().unwrap()).unwrap()
+            )
+        );
         assert_eq!(
             gw.confirm_r2_delete(0, dead, &delete_entry).unwrap(),
             DeleteConfirmOk::Retired { freed_bytes: 100 }
         );
         assert!(!gw.state.objects.contains_key(&dead));
         simulated_cloud.remove(&dead);
-        assert_eq!(simulated_cloud.len(), 1, "exactly the dead chunk was deleted");
+        assert_eq!(
+            simulated_cloud.len(),
+            1,
+            "exactly the dead chunk was deleted"
+        );
         assert_eq!(simulated_cloud.get(&live), Some(&gen2_payload));
-        assert!(gw.state.objects.contains_key(&live), "gen2 restore closure survived GC");
+        assert!(
+            gw.state.objects.contains_key(&live),
+            "gen2 restore closure survived GC"
+        );
 
         // Sabotage the resolver by naming the live gen2 member as garbage.
         // The structural head closure, not the client walk, is the refusal
@@ -7199,14 +7446,22 @@ mod gc_tests {
             None,
         );
         let (_, result) = commit_and_run(&mut sabotaged, &device, head, bad, 207, 208, 100);
-        assert_eq!(result, Err(GatewayError::Precondition("GC candidate is protected")));
-        assert!(matches!(sabotaged.state.objects[&live].state, ObjectState::Live));
+        assert_eq!(
+            result,
+            Err(GatewayError::Precondition("GC candidate is protected"))
+        );
+        assert!(matches!(
+            sabotaged.state.objects[&live].state,
+            ObjectState::Live
+        ));
     }
 
     #[test]
     fn gc_preview_is_read_only_and_does_not_create_a_lease() {
         let (mut gw, _device, _head) = fresh_with_genesis();
-        gw.state.objects.insert([0x2A; 16], row(ObjectType::Chunk, 1));
+        gw.state
+            .objects
+            .insert([0x2A; 16], row(ObjectType::Chunk, 1));
         gw.state.upload_seq_hi = 1;
         let before = gw.state.clone();
         let page = gw.gc_preview(None, [0; 32], 16, 100).unwrap();
@@ -7247,7 +7502,9 @@ mod gc_tests {
         assert_eq!(dropped.snapshot_digest, third.snapshot_digest);
         assert!(matches!(
             gw.gc_snapshot(lease_id, Some([0xFF; 16]), second.page_digest, 1, 100),
-            Err(GatewayError::Precondition("snapshot cursor is not a row boundary"))
+            Err(GatewayError::Precondition(
+                "snapshot cursor is not a row boundary"
+            ))
         ));
     }
 
@@ -7255,7 +7512,9 @@ mod gc_tests {
     fn m5_rescue_between_q_and_d_invalidates_stale_cycle() {
         let (mut gw, device, head) = fresh_with_genesis();
         let object_id = [0xB7; 16];
-        gw.state.objects.insert(object_id, row(ObjectType::Chunk, 1));
+        gw.state
+            .objects
+            .insert(object_id, row(ObjectType::Chunk, 1));
         gw.state.upload_seq_hi = 1;
         let (epoch, cutoff) = acquire(&mut gw, &device, head, [0x21; 16], 210, 100);
         let q = plan(
@@ -7292,11 +7551,21 @@ mod gc_tests {
             head_after_q,
             213,
         );
-        assert_eq!(gw.process(&rescue, 100).unwrap(), GatewayOk::Unquarantined { count: 1 });
+        assert_eq!(
+            gw.process(&rescue, 100).unwrap(),
+            GatewayOk::Unquarantined { count: 1 }
+        );
 
         // The client may still hold the old D candidate, but the server binds
         // every D row to the exact Q cycle and refuses the rescued object.
-        let (d_epoch, d_cutoff) = acquire(&mut gw, &device, head_after_q, [0x22; 16], 214, GC_GRACE_MS + 200);
+        let (d_epoch, d_cutoff) = acquire(
+            &mut gw,
+            &device,
+            head_after_q,
+            [0x22; 16],
+            214,
+            GC_GRACE_MS + 200,
+        );
         let d = plan(
             &gw,
             2,
@@ -7313,9 +7582,23 @@ mod gc_tests {
             }],
             Some(q_digest),
         );
-        let (_, result) = commit_and_run(&mut gw, &device, head_after_q, d, 215, 216, GC_GRACE_MS + 200);
-        assert_eq!(result, Err(GatewayError::Precondition("GC lifecycle mismatch")));
-        assert!(matches!(gw.state.objects[&object_id].state, ObjectState::Live));
+        let (_, result) = commit_and_run(
+            &mut gw,
+            &device,
+            head_after_q,
+            d,
+            215,
+            216,
+            GC_GRACE_MS + 200,
+        );
+        assert_eq!(
+            result,
+            Err(GatewayError::Precondition("GC lifecycle mismatch"))
+        );
+        assert!(matches!(
+            gw.state.objects[&object_id].state,
+            ObjectState::Live
+        ));
     }
 
     #[test]
@@ -7482,7 +7765,15 @@ mod gc_tests {
         gw.state.objects.insert(other, row(ObjectType::Chunk, 2));
         gw.state.upload_seq_hi = 2;
         let op = pin_body(0, [8; 16], 3_600_000, &[other]);
-        let body = signed_at(&device, Operation::RestorePin, [0; 32], &op, head, 22, 3_600_101);
+        let body = signed_at(
+            &device,
+            Operation::RestorePin,
+            [0; 32],
+            &op,
+            head,
+            22,
+            3_600_101,
+        );
         gw.process(&body, 3_600_101).unwrap();
         assert_eq!(gw.state.objects[&id].pin_count, 0);
         assert!(gw.state.gc_protection_generation > generation_before);
@@ -7499,7 +7790,15 @@ mod gc_tests {
             },
         );
         let op = pin_body(0, [9; 16], 3_600_000, &[other]);
-        let body = signed_at(&device, Operation::RestorePin, [0; 32], &op, head, 23, 3_600_102);
+        let body = signed_at(
+            &device,
+            Operation::RestorePin,
+            [0; 32],
+            &op,
+            head,
+            23,
+            3_600_102,
+        );
         assert_eq!(
             gw.process(&body, 3_600_102),
             Err(GatewayError::Precondition(

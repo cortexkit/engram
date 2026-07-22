@@ -5,9 +5,7 @@
 //! before choosing a verifier so neither profile can fall through to the
 //! other verifier.
 
-use engram_core::jwt::{
-    parse_jwks, verify_attestation, verify_jwt, Attestation, Claims, JwksKey,
-};
+use engram_core::jwt::{parse_jwks, verify_attestation, verify_jwt, Attestation, Claims, JwksKey};
 use engram_core::worker_token::{verify as verify_worker_token, WorkerTokenClaims};
 use worker::*;
 
@@ -84,8 +82,13 @@ pub fn worker_token_keys(env: &Env) -> std::result::Result<Vec<JwksKey>, String>
         .var("WORKER_TOKEN_PUBKEYS_EXTRA")
         .map(|value| value.to_string())
         .unwrap_or_default();
-    for value in extras.split(',').map(str::trim).filter(|value| !value.is_empty()) {
-        let bytes = decode_hex::<32>(value).ok_or_else(|| "invalid extra worker pubkey".to_string())?;
+    for value in extras
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let bytes =
+            decode_hex::<32>(value).ok_or_else(|| "invalid extra worker pubkey".to_string())?;
         let key = ed25519_dalek::VerifyingKey::from_bytes(&bytes)
             .map_err(|_| "invalid extra worker pubkey".to_string())?;
         let kid = worker_kid(&key);
@@ -170,7 +173,10 @@ pub async fn verify_request_jwt(
     env: &Env,
 ) -> std::result::Result<AuthenticatedRequest, Result<Response>> {
     let token = bearer_token(req)?;
-    let header = token.split('.').next().and_then(engram_core::jwt::b64url_decode);
+    let header = token
+        .split('.')
+        .next()
+        .and_then(engram_core::jwt::b64url_decode);
     let header: serde_json::Value = match header
         .as_deref()
         .and_then(|bytes| serde_json::from_slice(bytes).ok())
@@ -202,12 +208,8 @@ pub async fn verify_request_jwt(
                 return Err(Response::error("identity backend unavailable", 503));
             }
         };
-        let claims = verify_worker_token(
-            &keys,
-            &token,
-            Date::now().as_millis(),
-        )
-        .map_err(|_| Response::error("invalid token", 401))?;
+        let claims = verify_worker_token(&keys, &token, Date::now().as_millis())
+            .map_err(|_| Response::error("invalid token", 401))?;
         return Ok(AuthenticatedRequest {
             sub: claims.sub.clone(),
             profile: CredentialProfile::WorkerToken,

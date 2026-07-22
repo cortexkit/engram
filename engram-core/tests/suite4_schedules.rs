@@ -16,7 +16,9 @@ use std::collections::BTreeSet;
 
 use engram_core::cloud::account::{AccountDo, OpResult};
 use engram_core::cloud::explore::{explore, Delivery, Schedule};
-use engram_core::cloud::session_gateway::{AcquireResult, LeaseClient, LeaseState, SessionDo, Token};
+use engram_core::cloud::session_gateway::{
+    AcquireResult, LeaseClient, LeaseState, SessionDo, Token,
+};
 use engram_core::cloud::types::{CommitRef, Envelope};
 
 const DEV_A: u64 = 1;

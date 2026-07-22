@@ -1,11 +1,10 @@
 use crate::metering::{
-    self, MeterDelta, StorageFoldState, UsageFactKind, UsageFactRow,
-    UsageResource,
+    self, MeterDelta, StorageFoldState, UsageFactKind, UsageFactRow, UsageResource,
 };
 use engram_core::cloud::gateway::{
-    ActiveGcPlan, AppliedPlan, DeleteQueueEntry, Gateway, GatewayHydration, GatewayState, GcLease,
-    ObjectState, ReconstructionCursor, ReservationRow, RestorePinRow, SessionIndexRow,
-    SessionTailLedgerRow, SweepState, UploadBinding,
+    ActiveGcPlan, AppliedPlan, DeleteQueueEntry, EntryState, Gateway, GatewayHydration,
+    GatewayState, GcLease, GenerationEntry, ObjectState, ReconstructionCursor, ReservationRow,
+    RestorePinRow, RetireReceipt, SessionIndexRow, SessionTailLedgerRow, SweepState, UploadBinding,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
@@ -14,6 +13,18 @@ use worker::{console_error, Error, Result, SqlStorage, SqlStorageValue, State};
 
 pub const V3_SCHEMA: i64 = 3;
 pub const V4_SCHEMA: i64 = 4;
+/// The database schema version before applying the reclamation migrations
+/// (versions 5–7).
+pub const CURRENT_MIGRATIONS_HEAD: i64 = V4_SCHEMA;
+/// Migration versions 5–7 reserved for incoming reclamation feature updates.
+/// New reclamation migrations consume their designated version in sequence
+/// rather than allocating a higher version.
+pub const MIGRATIONS: &[i64] = &[5, 6, 7];
+pub const MIGRATIONS_HEAD: i64 = 7;
+const _: () = {
+    assert!(MIGRATIONS[0] == CURRENT_MIGRATIONS_HEAD + 1);
+    assert!(MIGRATIONS[MIGRATIONS.len() - 1] == MIGRATIONS_HEAD);
+};
 type StoredReservations =
     std::collections::BTreeMap<String, (Vec<u8>, u64, Vec<String>, u8, u64, Vec<String>)>;
 type StoredIntents = std::collections::BTreeMap<String, Vec<(u64, String, u8)>>;
@@ -266,6 +277,54 @@ struct SessionRecoverySqlRow {
     #[serde(with = "serde_bytes")]
     last_settled_token_seq: Vec<u8>,
 }
+#[derive(Deserialize)]
+struct GenerationRegistrySqlRow {
+    #[serde(with = "serde_bytes")]
+    device_pseudonym: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    rank: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    manifest_id: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    parent_manifest: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    closure: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    closure_bytes: Vec<u8>,
+    state: i64,
+    #[serde(with = "serde_bytes")]
+    registered_at_ms: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    quarantined_at_ms: Option<Vec<u8>>,
+    #[serde(with = "serde_bytes")]
+    q_plan_digest: Option<Vec<u8>>,
+    delete_completion: Option<i64>,
+}
+#[derive(Deserialize)]
+struct DeleteAttributionSqlRow {
+    #[serde(with = "serde_bytes")]
+    object_id: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    device_pseudonym: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    rank: Vec<u8>,
+}
+#[derive(Deserialize)]
+struct RetireReceiptSqlRow {
+    #[serde(with = "serde_bytes")]
+    plan_digest: Vec<u8>,
+    phase: i64,
+    candidate_count: i64,
+    #[serde(with = "serde_bytes")]
+    recorded_at_ms: Vec<u8>,
+}
+#[derive(Deserialize)]
+struct RankHiSqlRow {
+    #[serde(with = "serde_bytes")]
+    device_pseudonym: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    rank_hi: Vec<u8>,
+}
 
 #[allow(dead_code)]
 #[derive(Deserialize)]
@@ -315,6 +374,13 @@ CREATE TABLE IF NOT EXISTS session_index (session_ref BLOB PRIMARY KEY, register
 CREATE TABLE IF NOT EXISTS session_tail_ledger (object_id BLOB PRIMARY KEY, session_ref BLOB NOT NULL, claim_seq BLOB NOT NULL, upload INTEGER NOT NULL, protection INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS session_reseed_unacked (session_ref BLOB PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS session_recovery_records (ordinal INTEGER PRIMARY KEY, session_ref BLOB NOT NULL, registered_at_generation INTEGER NOT NULL, state INTEGER NOT NULL, terminal_root BLOB, last_settled_token_seq BLOB NOT NULL);
+-- Retention registry rows are additive to the v4 schema. The migration
+-- reservation constants above assign their ceremony versions centrally.
+CREATE TABLE IF NOT EXISTS generation_registry (device_pseudonym BLOB NOT NULL, rank BLOB NOT NULL, manifest_id BLOB NOT NULL, parent_manifest BLOB NOT NULL, closure BLOB NOT NULL, closure_bytes BLOB NOT NULL, state INTEGER NOT NULL, registered_at_ms BLOB NOT NULL, quarantined_at_ms BLOB, q_plan_digest BLOB, delete_completion INTEGER, PRIMARY KEY (device_pseudonym, rank));
+CREATE INDEX IF NOT EXISTS generation_registry_by_manifest ON generation_registry(manifest_id);
+CREATE TABLE IF NOT EXISTS delete_attribution (object_id BLOB PRIMARY KEY, device_pseudonym BLOB NOT NULL, rank BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS retire_receipts (plan_digest BLOB PRIMARY KEY, phase INTEGER NOT NULL, candidate_count INTEGER NOT NULL, recorded_at_ms BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS rank_hi (device_pseudonym BLOB PRIMARY KEY, rank_hi BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS usage_facts (
     fact_id TEXT PRIMARY KEY,
     schema_version TEXT NOT NULL,
@@ -364,8 +430,7 @@ struct RegisterState {
     #[serde(default)]
     session_roots_attested: Vec<(Vec<u8>, Vec<Vec<u8>>)>,
     #[serde(default)]
-    session_roots_attest_info:
-        Vec<(Vec<u8>, engram_core::cloud::gateway::SessionRootsAttestInfo)>,
+    session_roots_attest_info: Vec<(Vec<u8>, engram_core::cloud::gateway::SessionRootsAttestInfo)>,
     #[serde(default)]
     unresolved_authorizations: StoredUnresolvedAuthorizations,
     #[serde(default)]
@@ -374,6 +439,20 @@ struct RegisterState {
     usage_emitted_watermark: u64,
     #[serde(default)]
     usage_fold: StorageFoldState,
+    #[serde(default = "default_retention_n")]
+    retention_n: u8,
+    #[serde(default)]
+    retention_migration_pending: bool,
+    #[serde(default)]
+    migration_pending_devices: Vec<Vec<u8>>,
+    #[serde(default)]
+    retention_registry_generation: Vec<(Vec<u8>, u64)>,
+    #[serde(default)]
+    registry_incomplete: Vec<Vec<u8>>,
+}
+
+fn default_retention_n() -> u8 {
+    1
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -516,6 +595,9 @@ pub async fn load(state: &State) -> Result<GatewayState> {
             .payload
             .as_slice(),
     )?;
+    if register.retention_n > 8 {
+        return Err(err("retention window is outside the supported range"));
+    }
     let mut view = GatewayHydration {
         account_generation: register.account_generation,
         quota_bytes: register.quota_bytes,
@@ -554,9 +636,7 @@ pub async fn load(state: &State) -> Result<GatewayState> {
         session_roots_attest_info: register
             .session_roots_attest_info
             .into_iter()
-            .map(|(pseudonym, info)| {
-                Ok((id(pseudonym, "roots attest summary pseudonym")?, info))
-            })
+            .map(|(pseudonym, info)| Ok((id(pseudonym, "roots attest summary pseudonym")?, info)))
             .collect::<Result<_>>()?,
         unresolved_authorizations: register
             .unresolved_authorizations
@@ -569,6 +649,23 @@ pub async fn load(state: &State) -> Result<GatewayState> {
             })
             .collect::<Result<_>>()?,
         issued_tokens: register.issued_tokens,
+        retention_n: register.retention_n,
+        retention_migration_pending: register.retention_migration_pending,
+        migration_pending_devices: register
+            .migration_pending_devices
+            .into_iter()
+            .map(|device| id(device, "pending migration device"))
+            .collect::<Result<_>>()?,
+        retention_registry_generation: register
+            .retention_registry_generation
+            .into_iter()
+            .map(|(device, generation)| Ok((id(device, "registry generation device")?, generation)))
+            .collect::<Result<_>>()?,
+        registry_incomplete: register
+            .registry_incomplete
+            .into_iter()
+            .map(|device| id(device, "incomplete registry device"))
+            .collect::<Result<_>>()?,
         ..Default::default()
     };
     let object_rows: Vec<ObjectSqlRow> = sql
@@ -797,33 +894,48 @@ pub async fn load(state: &State) -> Result<GatewayState> {
         if state > 1 {
             return Err(err("invalid session index state"));
         }
-        let terminal_root = row.terminal_root.map(|root| {
-            if root.len() != 48 {
-                Err(err("invalid terminal session root"))
-            } else {
-                Ok(root)
-            }
-        }).transpose()?;
-        view.session_index.insert(session_ref, SessionIndexRow {
+        let terminal_root = row
+            .terminal_root
+            .map(|root| {
+                if root.len() != 48 {
+                    Err(err("invalid terminal session root"))
+                } else {
+                    Ok(root)
+                }
+            })
+            .transpose()?;
+        view.session_index.insert(
             session_ref,
-            registered_at_generation: u32_sql(row.registered_at_generation, "session generation")?,
-            state,
-            terminal_root,
-            last_settled_token_seq: u64be(&row.last_settled_token_seq)?,
-        });
+            SessionIndexRow {
+                session_ref,
+                registered_at_generation: u32_sql(
+                    row.registered_at_generation,
+                    "session generation",
+                )?,
+                state,
+                terminal_root,
+                last_settled_token_seq: u64be(&row.last_settled_token_seq)?,
+            },
+        );
     }
     let tails: Vec<SessionTailSqlRow> = sql
-        .exec("SELECT object_id,session_ref,claim_seq,upload,protection FROM session_tail_ledger", None)?
+        .exec(
+            "SELECT object_id,session_ref,claim_seq,upload,protection FROM session_tail_ledger",
+            None,
+        )?
         .to_array()?;
     for row in tails {
         let object_id = id(row.object_id, "session tail object")?;
-        view.session_tail_ledger.insert(object_id, SessionTailLedgerRow {
+        view.session_tail_ledger.insert(
             object_id,
-            session_ref: id(row.session_ref, "session tail session")?,
-            claim_seq: u64be(&row.claim_seq)?,
-            upload: u8_sql(row.upload, "session upload state")?,
-            protection: u8_sql(row.protection, "session protection state")?,
-        });
+            SessionTailLedgerRow {
+                object_id,
+                session_ref: id(row.session_ref, "session tail session")?,
+                claim_seq: u64be(&row.claim_seq)?,
+                upload: u8_sql(row.upload, "session upload state")?,
+                protection: u8_sql(row.protection, "session protection state")?,
+            },
+        );
     }
     let pending: Vec<SessionReseedSqlRow> = sql
         .exec("SELECT session_ref FROM session_reseed_unacked", None)?
@@ -844,13 +956,121 @@ pub async fn load(state: &State) -> Result<GatewayState> {
             last_settled_token_seq: u64be(&row.last_settled_token_seq)?,
         });
     }
+    let registry_rows: Vec<GenerationRegistrySqlRow> = sql
+        .exec("SELECT device_pseudonym,rank,manifest_id,parent_manifest,closure,closure_bytes,state,registered_at_ms,quarantined_at_ms,q_plan_digest,delete_completion FROM generation_registry ORDER BY device_pseudonym,rank", None)?
+        .to_array()?;
+    view.generation_registry.clear();
+    for row in registry_rows {
+        let device = id(row.device_pseudonym, "generation registry device")?;
+        let rank = u64be(&row.rank)?;
+        let state = match row.state {
+            0 => EntryState::ActiveRetained,
+            1 => EntryState::RetirementEligible,
+            2 => EntryState::Quarantined,
+            3 => EntryState::DeletePending,
+            4 => EntryState::RetiredMetadata,
+            _ => return Err(err("unknown generation registry lifecycle")),
+        };
+        let entry = GenerationEntry {
+            device,
+            rank,
+            manifest_id: id(row.manifest_id, "generation manifest")?,
+            parent_manifest: id(row.parent_manifest, "generation parent manifest")?,
+            closure: decode(&row.closure)?,
+            closure_bytes: u64be(&row.closure_bytes)?,
+            state,
+            registered_at_ms: u64be(&row.registered_at_ms)?,
+            quarantined_at_ms: row.quarantined_at_ms.as_deref().map(u64be).transpose()?,
+            q_plan_digest: row
+                .q_plan_digest
+                .map(|digest| id(digest, "generation Q digest"))
+                .transpose()?,
+            delete_completion: row
+                .delete_completion
+                .map(|count| u32_sql(count, "generation delete completion"))
+                .transpose()?,
+        };
+        view.generation_registry.insert((device, rank), entry);
+    }
+    let attribution_rows: Vec<DeleteAttributionSqlRow> = sql
+        .exec(
+            "SELECT object_id,device_pseudonym,rank FROM delete_attribution",
+            None,
+        )?
+        .to_array()?;
+    view.delete_attribution.clear();
+    for row in attribution_rows {
+        view.delete_attribution.insert(
+            id(row.object_id, "delete attribution object")?,
+            (
+                id(row.device_pseudonym, "delete attribution device")?,
+                u64be(&row.rank)?,
+            ),
+        );
+    }
+    let receipt_rows: Vec<RetireReceiptSqlRow> = sql
+        .exec(
+            "SELECT plan_digest,phase,candidate_count,recorded_at_ms FROM retire_receipts",
+            None,
+        )?
+        .to_array()?;
+    view.retire_receipts.clear();
+    for row in receipt_rows {
+        view.retire_receipts.insert(
+            id(row.plan_digest, "retirement receipt digest")?,
+            RetireReceipt {
+                phase: u8_sql(row.phase, "retirement receipt phase")?,
+                candidate_count: u32_sql(row.candidate_count, "retirement receipt count")?,
+                recorded_at_ms: u64be(&row.recorded_at_ms)?,
+            },
+        );
+    }
+    let rank_rows: Vec<RankHiSqlRow> = sql
+        .exec("SELECT device_pseudonym,rank_hi FROM rank_hi", None)?
+        .to_array()?;
+    view.rank_hi.clear();
+    for row in rank_rows {
+        view.rank_hi.insert(
+            id(row.device_pseudonym, "rank high-water device")?,
+            u64be(&row.rank_hi)?,
+        );
+    }
+    // A DeletePending entry is safe to serve only when its durable
+    // attribution is complete. Reseed cannot infer ownership from R2 bytes;
+    // mark the affected device incomplete instead of guessing and widening
+    // either deletion or generic-GC authority.
+    let pending_registry: Vec<([u8; 16], u64, u32)> = view
+        .generation_registry
+        .values()
+        .filter_map(|entry| {
+            (entry.state == EntryState::DeletePending).then_some((
+                entry.device,
+                entry.rank,
+                entry.delete_completion?,
+            ))
+        })
+        .collect();
+    for (device, rank, completion) in pending_registry {
+        let attributed = view
+            .delete_attribution
+            .values()
+            .filter(|(owner, owner_rank)| *owner == device && *owner_rank == rank)
+            .count() as u32;
+        if attributed != completion {
+            view.registry_incomplete.insert(device);
+        }
+    }
     add_load_rows(
         view.objects.len()
             + view.retired_ids.len()
             + view.chain.len()
             + view.nonces.len()
             + view.heads.len()
-            + view.head_closures.values().map(|rows| rows.len()).sum::<usize>()
+            + view
+                .head_closures
+                .values()
+                .map(|rows| rows.len())
+                .sum::<usize>()
             + view.reservations.len()
             + view.pending_r2_delete.len()
             + view.restore_pins.len()
@@ -859,7 +1079,11 @@ pub async fn load(state: &State) -> Result<GatewayState> {
             + view.session_index.len()
             + view.session_tail_ledger.len()
             + view.session_reseed_unacked.len()
-            + view.session_recovery_records.len(),
+            + view.session_recovery_records.len()
+            + view.generation_registry.len()
+            + view.delete_attribution.len()
+            + view.retire_receipts.len()
+            + view.rank_hi.len(),
     );
     let state = GatewayState::from_hydration(view);
     Gateway::load(state.clone()).map_err(|e| err(format!("gateway hydrate failed: {e:?}")))?;
@@ -1206,7 +1430,10 @@ fn register_state(
             .map(|(pseudonym, live_refs)| {
                 (
                     pseudonym.to_vec(),
-                    live_refs.iter().map(|session_ref| session_ref.to_vec()).collect(),
+                    live_refs
+                        .iter()
+                        .map(|session_ref| session_ref.to_vec())
+                        .collect(),
                 )
             })
             .collect(),
@@ -1223,6 +1450,33 @@ fn register_state(
         issued_tokens: view.issued_tokens.clone(),
         usage_emitted_watermark,
         usage_fold,
+        retention_n: view.retention_n,
+        retention_migration_pending: view.retention_migration_pending,
+        migration_pending_devices: view
+            .migration_pending_devices
+            .iter()
+            .map(|device| device.to_vec())
+            .collect(),
+        retention_registry_generation: view
+            .retention_registry_generation
+            .iter()
+            .map(|(device, generation)| (device.to_vec(), *generation))
+            .collect(),
+        registry_incomplete: view
+            .registry_incomplete
+            .iter()
+            .map(|device| device.to_vec())
+            .collect(),
+    }
+}
+
+fn entry_state_sql(state: EntryState) -> i64 {
+    match state {
+        EntryState::ActiveRetained => 0,
+        EntryState::RetirementEligible => 1,
+        EntryState::Quarantined => 2,
+        EntryState::DeletePending => 3,
+        EntryState::RetiredMetadata => 4,
     }
 }
 
@@ -1389,6 +1643,10 @@ fn persist_full_rows(
         "session_tail_ledger",
         "session_reseed_unacked",
         "session_recovery_records",
+        "generation_registry",
+        "delete_attribution",
+        "retire_receipts",
+        "rank_hi",
     ] {
         exec(sql, &format!("DELETE FROM {table}"), vec![])?;
     }
@@ -1526,10 +1784,45 @@ fn persist_full_rows(
         exec(sql, "INSERT INTO session_tail_ledger(object_id,session_ref,claim_seq,upload,protection) VALUES(?,?,?,?,?)", vec![object_id.to_vec().into(), row.session_ref.to_vec().into(), be(row.claim_seq).into(), (row.upload as i64).into(), (row.protection as i64).into()])?;
     }
     for session_ref in &view.session_reseed_unacked {
-        exec(sql, "INSERT INTO session_reseed_unacked(session_ref) VALUES(?)", vec![session_ref.to_vec().into()])?;
+        exec(
+            sql,
+            "INSERT INTO session_reseed_unacked(session_ref) VALUES(?)",
+            vec![session_ref.to_vec().into()],
+        )?;
     }
     for (ordinal, row) in view.session_recovery_records.iter().enumerate() {
         exec(sql, "INSERT INTO session_recovery_records(ordinal,session_ref,registered_at_generation,state,terminal_root,last_settled_token_seq) VALUES(?,?,?,?,?,?)", vec![(ordinal as i64).into(), row.session_ref.to_vec().into(), (row.registered_at_generation as i64).into(), (row.state as i64).into(), row.terminal_root.clone().into(), be(row.last_settled_token_seq).into()])?;
+    }
+    for ((device, rank), entry) in &view.generation_registry {
+        exec(sql, "INSERT INTO generation_registry(device_pseudonym,rank,manifest_id,parent_manifest,closure,closure_bytes,state,registered_at_ms,quarantined_at_ms,q_plan_digest,delete_completion) VALUES(?,?,?,?,?,?,?,?,?,?,?)", vec![
+            device.to_vec().into(), be(*rank).into(), entry.manifest_id.to_vec().into(),
+            entry.parent_manifest.to_vec().into(), encode(&entry.closure)?.into(),
+            be(entry.closure_bytes).into(), entry_state_sql(entry.state).into(),
+            be(entry.registered_at_ms).into(), entry.quarantined_at_ms.map(be).into(),
+            entry.q_plan_digest.map(|digest| digest.to_vec()).into(),
+            entry.delete_completion.map(|count| count as i64).into(),
+        ])?;
+    }
+    for (object_id, (device, rank)) in &view.delete_attribution {
+        exec(
+            sql,
+            "INSERT INTO delete_attribution(object_id,device_pseudonym,rank) VALUES(?,?,?)",
+            vec![
+                object_id.to_vec().into(),
+                device.to_vec().into(),
+                be(*rank).into(),
+            ],
+        )?;
+    }
+    for (digest, receipt) in &view.retire_receipts {
+        exec(sql, "INSERT INTO retire_receipts(plan_digest,phase,candidate_count,recorded_at_ms) VALUES(?,?,?,?)", vec![digest.to_vec().into(), (receipt.phase as i64).into(), (receipt.candidate_count as i64).into(), be(receipt.recorded_at_ms).into()])?;
+    }
+    for (device, rank) in &view.rank_hi {
+        exec(
+            sql,
+            "INSERT INTO rank_hi(device_pseudonym,rank_hi) VALUES(?,?)",
+            vec![device.to_vec().into(), be(*rank).into()],
+        )?;
     }
     exec(
         sql,
@@ -1722,6 +2015,10 @@ enum DeltaOp {
     SessionTail([u8; 16]),
     SessionReseed,
     SessionRecovery,
+    GenerationRegistry(([u8; 16], u64)),
+    DeleteAttribution([u8; 16]),
+    RetireReceipt([u8; 32]),
+    RankHi([u8; 16]),
 }
 
 fn generate_delta_plan(
@@ -1739,14 +2036,48 @@ fn generate_delta_plan(
             .copied()
             .map(DeltaOp::ReservationParent),
     );
-    plan.extend(dirty.session_index.iter().copied().map(DeltaOp::SessionIndex));
-    plan.extend(dirty.session_tail_ledger.iter().copied().map(DeltaOp::SessionTail));
+    plan.extend(
+        dirty
+            .session_index
+            .iter()
+            .copied()
+            .map(DeltaOp::SessionIndex),
+    );
+    plan.extend(
+        dirty
+            .session_tail_ledger
+            .iter()
+            .copied()
+            .map(DeltaOp::SessionTail),
+    );
     if dirty.session_reseed_touched {
         plan.push(DeltaOp::SessionReseed);
     }
     if dirty.session_recovery_touched {
         plan.push(DeltaOp::SessionRecovery);
     }
+    plan.extend(
+        dirty
+            .generation_registry
+            .iter()
+            .copied()
+            .map(DeltaOp::GenerationRegistry),
+    );
+    plan.extend(
+        dirty
+            .delete_attribution
+            .iter()
+            .copied()
+            .map(DeltaOp::DeleteAttribution),
+    );
+    plan.extend(
+        dirty
+            .retire_receipts
+            .iter()
+            .copied()
+            .map(DeltaOp::RetireReceipt),
+    );
+    plan.extend(dirty.rank_hi.iter().copied().map(DeltaOp::RankHi));
     plan.extend(
         dirty
             .reservation_children
@@ -1864,26 +2195,93 @@ fn persist_delta_rows(
                 if let Some(row) = view.session_index.get(&session_ref) {
                     exec(sql, "INSERT OR REPLACE INTO session_index(session_ref,registered_at_generation,state,terminal_root,last_settled_token_seq) VALUES(?,?,?,?,?)", vec![session_ref.to_vec().into(), (row.registered_at_generation as i64).into(), (row.state as i64).into(), row.terminal_root.clone().into(), be(row.last_settled_token_seq).into()])?;
                 } else {
-                    exec(sql, "DELETE FROM session_index WHERE session_ref=?", vec![session_ref.to_vec().into()])?;
+                    exec(
+                        sql,
+                        "DELETE FROM session_index WHERE session_ref=?",
+                        vec![session_ref.to_vec().into()],
+                    )?;
                 }
             }
             DeltaOp::SessionTail(object_id) => {
                 if let Some(row) = view.session_tail_ledger.get(&object_id) {
                     exec(sql, "INSERT OR REPLACE INTO session_tail_ledger(object_id,session_ref,claim_seq,upload,protection) VALUES(?,?,?,?,?)", vec![object_id.to_vec().into(), row.session_ref.to_vec().into(), be(row.claim_seq).into(), (row.upload as i64).into(), (row.protection as i64).into()])?;
                 } else {
-                    exec(sql, "DELETE FROM session_tail_ledger WHERE object_id=?", vec![object_id.to_vec().into()])?;
+                    exec(
+                        sql,
+                        "DELETE FROM session_tail_ledger WHERE object_id=?",
+                        vec![object_id.to_vec().into()],
+                    )?;
                 }
             }
             DeltaOp::SessionReseed => {
                 exec(sql, "DELETE FROM session_reseed_unacked", vec![])?;
                 for session_ref in &view.session_reseed_unacked {
-                    exec(sql, "INSERT INTO session_reseed_unacked(session_ref) VALUES(?)", vec![session_ref.to_vec().into()])?;
+                    exec(
+                        sql,
+                        "INSERT INTO session_reseed_unacked(session_ref) VALUES(?)",
+                        vec![session_ref.to_vec().into()],
+                    )?;
                 }
             }
             DeltaOp::SessionRecovery => {
                 exec(sql, "DELETE FROM session_recovery_records", vec![])?;
                 for (ordinal, row) in view.session_recovery_records.iter().enumerate() {
                     exec(sql, "INSERT INTO session_recovery_records(ordinal,session_ref,registered_at_generation,state,terminal_root,last_settled_token_seq) VALUES(?,?,?,?,?,?)", vec![(ordinal as i64).into(), row.session_ref.to_vec().into(), (row.registered_at_generation as i64).into(), (row.state as i64).into(), row.terminal_root.clone().into(), be(row.last_settled_token_seq).into()])?;
+                }
+            }
+            DeltaOp::GenerationRegistry((device, rank)) => {
+                if let Some(entry) = view.generation_registry.get(&(device, rank)) {
+                    exec(sql, "INSERT OR REPLACE INTO generation_registry(device_pseudonym,rank,manifest_id,parent_manifest,closure,closure_bytes,state,registered_at_ms,quarantined_at_ms,q_plan_digest,delete_completion) VALUES(?,?,?,?,?,?,?,?,?,?,?)", vec![
+                        device.to_vec().into(), be(rank).into(), entry.manifest_id.to_vec().into(),
+                        entry.parent_manifest.to_vec().into(), encode(&entry.closure)?.into(),
+                        be(entry.closure_bytes).into(), entry_state_sql(entry.state).into(),
+                        be(entry.registered_at_ms).into(), entry.quarantined_at_ms.map(be).into(),
+                        entry.q_plan_digest.map(|digest| digest.to_vec()).into(),
+                        entry.delete_completion.map(|count| count as i64).into(),
+                    ])?;
+                } else {
+                    exec(
+                        sql,
+                        "DELETE FROM generation_registry WHERE device_pseudonym=? AND rank=?",
+                        vec![device.to_vec().into(), be(rank).into()],
+                    )?;
+                }
+            }
+            DeltaOp::DeleteAttribution(object_id) => {
+                if let Some((device, rank)) = view.delete_attribution.get(&object_id) {
+                    exec(sql, "INSERT OR REPLACE INTO delete_attribution(object_id,device_pseudonym,rank) VALUES(?,?,?)", vec![object_id.to_vec().into(), device.to_vec().into(), be(*rank).into()])?;
+                } else {
+                    exec(
+                        sql,
+                        "DELETE FROM delete_attribution WHERE object_id=?",
+                        vec![object_id.to_vec().into()],
+                    )?;
+                }
+            }
+            DeltaOp::RetireReceipt(digest) => {
+                if let Some(receipt) = view.retire_receipts.get(&digest) {
+                    exec(sql, "INSERT OR REPLACE INTO retire_receipts(plan_digest,phase,candidate_count,recorded_at_ms) VALUES(?,?,?,?)", vec![digest.to_vec().into(), (receipt.phase as i64).into(), (receipt.candidate_count as i64).into(), be(receipt.recorded_at_ms).into()])?;
+                } else {
+                    exec(
+                        sql,
+                        "DELETE FROM retire_receipts WHERE plan_digest=?",
+                        vec![digest.to_vec().into()],
+                    )?;
+                }
+            }
+            DeltaOp::RankHi(device) => {
+                if let Some(rank) = view.rank_hi.get(&device) {
+                    exec(
+                        sql,
+                        "INSERT OR REPLACE INTO rank_hi(device_pseudonym,rank_hi) VALUES(?,?)",
+                        vec![device.to_vec().into(), be(*rank).into()],
+                    )?;
+                } else {
+                    exec(
+                        sql,
+                        "DELETE FROM rank_hi WHERE device_pseudonym=?",
+                        vec![device.to_vec().into()],
+                    )?;
                 }
             }
         }
@@ -1909,7 +2307,9 @@ fn decimal_add(left: &str, right: &str) -> Result<String> {
         }
         let scale = fraction.len();
         let digits = format!("{whole}{fraction}");
-        let value = digits.parse::<u128>().map_err(|_| err("decimal overflow"))?;
+        let value = digits
+            .parse::<u128>()
+            .map_err(|_| err("decimal overflow"))?;
         Ok((value, scale))
     }
     let (left, left_scale) = split(left)?;
@@ -1921,7 +2321,9 @@ fn decimal_add(left: &str, right: &str) -> Result<String> {
     let right = right
         .checked_mul(10u128.pow((scale - right_scale) as u32))
         .ok_or_else(|| err("decimal overflow"))?;
-    let total = left.checked_add(right).ok_or_else(|| err("decimal overflow"))?;
+    let total = left
+        .checked_add(right)
+        .ok_or_else(|| err("decimal overflow"))?;
     if scale == 0 {
         return Ok(total.to_string());
     }
@@ -2011,11 +2413,9 @@ mod tests {
             for fact in facts {
                 let key = fact.fact.fact_id.clone();
                 if let Some(existing) = self.usage_facts.get_mut(&key) {
-                    existing.fact.quantity = decimal_add(
-                        &existing.fact.quantity,
-                        &fact.fact.quantity,
-                    )
-                    .expect("SqlSim quantity is canonical");
+                    existing.fact.quantity =
+                        decimal_add(&existing.fact.quantity, &fact.fact.quantity)
+                            .expect("SqlSim quantity is canonical");
                 } else {
                     self.usage_facts.insert(key, fact.clone());
                 }
@@ -2041,15 +2441,22 @@ mod tests {
                         self.view.handle_signing_key = source.handle_signing_key;
                         self.view.handle_key_generation = source.handle_key_generation;
                         self.view.authorization_seq_hi = source.authorization_seq_hi;
-                        self.view.session_protection_generation = source.session_protection_generation;
+                        self.view.session_protection_generation =
+                            source.session_protection_generation;
                         self.view.session_index_incomplete = source.session_index_incomplete;
-                        self.view.session_roots_attested =
-                            source.session_roots_attested.clone();
+                        self.view.session_roots_attested = source.session_roots_attested.clone();
                         self.view.session_roots_attest_info =
                             source.session_roots_attest_info.clone();
                         self.view.unresolved_authorizations =
                             source.unresolved_authorizations.clone();
                         self.view.issued_tokens = source.issued_tokens.clone();
+                        self.view.retention_n = source.retention_n;
+                        self.view.retention_migration_pending = source.retention_migration_pending;
+                        self.view.migration_pending_devices =
+                            source.migration_pending_devices.clone();
+                        self.view.retention_registry_generation =
+                            source.retention_registry_generation.clone();
+                        self.view.registry_incomplete = source.registry_incomplete.clone();
                     }
                     DeltaOp::Object(key) => {
                         match source.objects.get(key) {
@@ -2202,7 +2609,39 @@ mod tests {
                         self.view.session_reseed_unacked = source.session_reseed_unacked.clone();
                     }
                     DeltaOp::SessionRecovery => {
-                        self.view.session_recovery_records = source.session_recovery_records.clone();
+                        self.view.session_recovery_records =
+                            source.session_recovery_records.clone();
+                    }
+                    DeltaOp::GenerationRegistry((device, rank)) => {
+                        let key = (*device, *rank);
+                        if let Some(entry) = source.generation_registry.get(&key) {
+                            self.view.generation_registry.insert(key, entry.clone());
+                        } else {
+                            self.view.generation_registry.remove(&key);
+                        }
+                    }
+                    DeltaOp::DeleteAttribution(object_id) => {
+                        if let Some(attribution) = source.delete_attribution.get(object_id) {
+                            self.view
+                                .delete_attribution
+                                .insert(*object_id, *attribution);
+                        } else {
+                            self.view.delete_attribution.remove(object_id);
+                        }
+                    }
+                    DeltaOp::RetireReceipt(digest) => {
+                        if let Some(receipt) = source.retire_receipts.get(digest) {
+                            self.view.retire_receipts.insert(*digest, *receipt);
+                        } else {
+                            self.view.retire_receipts.remove(digest);
+                        }
+                    }
+                    DeltaOp::RankHi(device) => {
+                        if let Some(rank) = source.rank_hi.get(device) {
+                            self.view.rank_hi.insert(*device, *rank);
+                        } else {
+                            self.view.rank_hi.remove(device);
+                        }
                     }
                 }
             }
@@ -2286,7 +2725,10 @@ mod tests {
             .unwrap();
         roundtrip(&mut gateway, &mut sim);
         assert!(sim.hydrate().session_index_incomplete);
-        assert_eq!(sim.hydrate().session_roots_attested, gateway.snapshot().session_roots_attested);
+        assert_eq!(
+            sim.hydrate().session_roots_attested,
+            gateway.snapshot().session_roots_attested
+        );
         assert_eq!(
             sim.hydrate().session_roots_attest_info,
             gateway.snapshot().session_roots_attest_info
@@ -2806,7 +3248,9 @@ mod tests {
             0,
         ))
         .unwrap();
-        old.as_object_mut().unwrap().remove("usage_emitted_watermark");
+        old.as_object_mut()
+            .unwrap()
+            .remove("usage_emitted_watermark");
         old.as_object_mut().unwrap().remove("usage_fold");
         let register: RegisterState = decode(&serde_json::to_vec(&old).unwrap()).unwrap();
         assert_eq!(register.usage_emitted_watermark, 0);
@@ -2852,6 +3296,78 @@ mod tests {
         dirty.objects.insert([7; 16]);
         dirty.nonces_touched.insert([8; 24]);
         assert_eq!(super::generate_delta_plan(&view, &dirty).len(), 3);
+    }
+
+    #[test]
+    fn reclamation_migrations_are_reserved_after_the_recorded_v4_head() {
+        assert_eq!(CURRENT_MIGRATIONS_HEAD, V4_SCHEMA);
+        assert_eq!(MIGRATIONS, &[5, 6, 7]);
+        assert_eq!(MIGRATIONS_HEAD, *MIGRATIONS.last().unwrap());
+    }
+
+    #[test]
+    fn registry_rows_round_trip_through_the_sealed_delta_plan() {
+        let device = [1; 16];
+        let manifest = [2; 16];
+        let key = (device, 9);
+        let entry = GenerationEntry {
+            device,
+            rank: key.1,
+            manifest_id: manifest,
+            parent_manifest: [3; 16],
+            closure: BTreeSet::from([[4; 16], manifest]),
+            closure_bytes: 44,
+            state: EntryState::DeletePending,
+            registered_at_ms: 55,
+            quarantined_at_ms: Some(66),
+            q_plan_digest: Some([7; 32]),
+            delete_completion: Some(2),
+        };
+        let mut target = GatewayHydration::default();
+        target.generation_registry.insert(key, entry.clone());
+        target.delete_attribution.insert([4; 16], (device, key.1));
+        target.retire_receipts.insert(
+            [8; 32],
+            RetireReceipt {
+                phase: 2,
+                candidate_count: 1,
+                recorded_at_ms: 77,
+            },
+        );
+        target.rank_hi.insert(device, key.1);
+        target.retention_n = 1;
+        target.retention_migration_pending = true;
+        target.migration_pending_devices.insert(device);
+        target.retention_registry_generation.insert(device, 3);
+        target.registry_incomplete.insert(device);
+
+        let mut dirty = DirtySet::default();
+        dirty.generation_registry.insert(key);
+        dirty.delete_attribution.insert([4; 16]);
+        dirty.retire_receipts.insert([8; 32]);
+        dirty.rank_hi.insert(device);
+        let plan = super::generate_delta_plan(&target, &dirty);
+        assert!(plan
+            .iter()
+            .any(|op| matches!(op, DeltaOp::GenerationRegistry(key) if *key == (device, 9))));
+        assert!(plan
+            .iter()
+            .any(|op| matches!(op, DeltaOp::DeleteAttribution(id) if *id == [4; 16])));
+        assert!(plan
+            .iter()
+            .any(|op| matches!(op, DeltaOp::RetireReceipt(digest) if *digest == [8; 32])));
+        assert!(plan
+            .iter()
+            .any(|op| matches!(op, DeltaOp::RankHi(id) if *id == device)));
+
+        let mut sim = SqlSim::new(GatewayHydration::default());
+        sim.apply(&plan, &target);
+        assert_eq!(sim.hydrate().generation_registry.get(&key), Some(&entry));
+        assert_eq!(sim.hydrate().delete_attribution[&[4; 16]], (device, key.1));
+        assert_eq!(sim.hydrate().retire_receipts[&[8; 32]].phase, 2);
+        assert_eq!(sim.hydrate().rank_hi[&device], key.1);
+        assert!(sim.hydrate().retention_migration_pending);
+        assert!(sim.hydrate().registry_incomplete.contains(&device));
     }
 
     #[test]
@@ -2935,7 +3451,9 @@ mod tests {
                 expires_do_ms: 10,
             },
         );
-        source.head_closures.insert([3; 16], BTreeSet::from([[7; 16]]));
+        source
+            .head_closures
+            .insert([3; 16], BTreeSet::from([[7; 16]]));
         let mut hydrated = GatewayHydration::default();
         hydrated.reservations.insert(
             key,

@@ -504,21 +504,15 @@ impl EngramState {
             .read()
             .map(|guard| guard.clone())
             .unwrap_or_default();
-        let captures_running = (self
-            .active_run
-            .load(std::sync::atomic::Ordering::Acquire)
+        let captures_running = (self.active_run.load(std::sync::atomic::Ordering::Acquire)
             == RunKind::Backup.metric_code()) as u8;
         // Oldest in-flight management op (name + age). A scan under a
         // microsecond lock — no I/O, safe on the probe path.
-        let oldest_op = self
-            .in_flight_ops
-            .lock()
-            .ok()
-            .and_then(|ops| {
-                ops.values()
-                    .max_by_key(|(_, started)| started.elapsed())
-                    .map(|(method, started)| (method.clone(), started.elapsed().as_millis() as u64))
-            });
+        let oldest_op = self.in_flight_ops.lock().ok().and_then(|ops| {
+            ops.values()
+                .max_by_key(|(_, started)| started.elapsed())
+                .map(|(method, started)| (method.clone(), started.elapsed().as_millis() as u64))
+        });
         let last_published = snap
             .last_published
             .map(|generation| generation.to_string())
@@ -665,7 +659,8 @@ impl EngramState {
             "d": self.store.as_ref().and_then(|store| store.latest_gc_sweep(2).ok().flatten()).map(|row| row.completed_at),
         });
         let account_state = enrollment.as_ref().and_then(|ks| {
-            cloud_worker_target(params, ks).and_then(|target| target.account_state(ks.account_id).ok())
+            cloud_worker_target(params, ks)
+                .and_then(|target| target.account_state(ks.account_id).ok())
         });
         let cloud_purged = enrollment.as_ref().is_some_and(|ks| ks.cloud_purged)
             || self
@@ -1959,12 +1954,10 @@ impl EngramState {
     /// current `used_bytes` is refused, so this can never strand the account
     /// over-quota.
     fn quota_set(&self, params: &serde_json::Value) -> Result<serde_json::Value, (String, String)> {
-        let new_quota = params["quotaBytes"]
-            .as_u64()
-            .ok_or((
-                "invalid_request".into(),
-                "quotaBytes must be a non-negative integer byte count".into(),
-            ))?;
+        let new_quota = params["quotaBytes"].as_u64().ok_or((
+            "invalid_request".into(),
+            "quotaBytes must be a non-negative integer byte count".into(),
+        ))?;
         let kf = self
             .keystore
             .as_ref()
@@ -2459,9 +2452,9 @@ impl EngramState {
             .ok_or(("not_found".into(), "session has not been registered".into()))?;
         let classification =
             if let (Some(ks), Some(target)) = (self.enrollment(), cloud_target(params)) {
-                target.ensure_worker_token(&ks).map_err(|error| {
-                    ("cloud_credential_failed".into(), format!("{error:?}"))
-                })?;
+                target
+                    .ensure_worker_token(&ks)
+                    .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;
                 let generation = target
                     .current_generation(&ks.account_id)
                     .map_err(|error| ("generation_unavailable".into(), format!("{error:?}")))?;
@@ -2516,11 +2509,11 @@ impl EngramState {
             .ok_or(("not_found".into(), "session has not been registered".into()))?;
         let (ks, target) = match (self.enrollment(), cloud_target(params)) {
             (Some(ks), Some(target)) => {
-                target.ensure_worker_token(&ks).map_err(|error| {
-                    ("cloud_credential_failed".into(), format!("{error:?}"))
-                })?;
+                target
+                    .ensure_worker_token(&ks)
+                    .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;
                 (ks, target)
-            },
+            }
             _ => {
                 return Err((
                     "cloud_target_required".into(),
@@ -2657,11 +2650,11 @@ impl EngramState {
         }
         let (ks, target) = match (self.enrollment(), cloud_target(params)) {
             (Some(ks), Some(target)) => {
-                target.ensure_worker_token(&ks).map_err(|error| {
-                    ("cloud_credential_failed".into(), format!("{error:?}"))
-                })?;
+                target
+                    .ensure_worker_token(&ks)
+                    .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;
                 (ks, target)
-            },
+            }
             _ => {
                 return Err((
                     "cloud_target_required".into(),
@@ -2817,11 +2810,11 @@ impl EngramState {
         }
         let (ks, target) = match (self.enrollment(), cloud_target(params)) {
             (Some(ks), Some(target)) => {
-                target.ensure_worker_token(&ks).map_err(|error| {
-                    ("cloud_credential_failed".into(), format!("{error:?}"))
-                })?;
+                target
+                    .ensure_worker_token(&ks)
+                    .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;
                 (ks, target)
-            },
+            }
             _ => {
                 return Err((
                     "cloud_target_required".into(),
@@ -2907,9 +2900,9 @@ impl EngramState {
         };
         if !already_registered {
             if let (Some(ks), Some(target)) = (self.enrollment(), cloud_target(params)) {
-                target.ensure_worker_token(&ks).map_err(|error| {
-                    ("cloud_credential_failed".into(), format!("{error:?}"))
-                })?;
+                target
+                    .ensure_worker_token(&ks)
+                    .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;
                 let generation = target
                     .current_generation(&ks.account_id)
                     .map_err(|error| ("generation_unavailable".into(), format!("{error:?}")))?;
@@ -2978,11 +2971,11 @@ impl EngramState {
 
         let (ks, target) = match (self.enrollment(), cloud_target(params)) {
             (Some(ks), Some(target)) => {
-                target.ensure_worker_token(&ks).map_err(|error| {
-                    ("cloud_credential_failed".into(), format!("{error:?}"))
-                })?;
+                target
+                    .ensure_worker_token(&ks)
+                    .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;
                 (ks, target)
-            },
+            }
             _ => {
                 return Err((
                     "cloud_target_required".into(),
@@ -5179,7 +5172,7 @@ impl EngramState {
         // No published head (never-published account): keep the loaded map.
         if let Ok(Some(newest)) = store.newest_published_generation() {
             let rebuild_target = cloud_target_for_publish(params).ok().flatten();
-                self.rebuild_dedup_map_from_published(store, kf, &ks, &newest, rebuild_target.as_ref());
+            self.rebuild_dedup_map_from_published(store, kf, &ks, &newest, rebuild_target.as_ref());
             if let Some((object_id, blob)) = store.get_dedup_map().ok().flatten() {
                 let ctx = engram_core::envelope::ObjectContext {
                     account_id: ks.account_id,
@@ -5758,7 +5751,7 @@ impl EngramState {
             Some(journal) => match &journal.publication {
                 None => false, // legacy journal: never stale by this predicate
                 Some(plan) => match (&plan.expected_head, newest_published) {
-                    (None, None) => false, // planned against empty head, still empty → matches
+                    (None, None) => false,   // planned against empty head, still empty → matches
                     (None, Some(_)) => true, // planned against empty head, now a head exists → stale
                     (Some(_), None) => true, // planned against a head, none exists now → stale
                     (Some(planned), Some(pub_row)) => {
@@ -5793,19 +5786,20 @@ impl EngramState {
         for generation in &unpublished {
             // Read the sealed staging journal the same way publish_generation
             // does: resume under the generation's capture-time BMK + epoch.
-            let staging_dir = kf.data_dir().join("staging").join(hex16(&generation.pub_id));
-            let journal = ks
-                .bmk_for_epoch(generation.key_epoch)
-                .and_then(|bmk| {
-                    let staging = engram_core::staging::Staging {
-                        bmk: &bmk,
-                        account_id: ks.account_id,
-                        keyset_id: ks.keyset_id,
-                        key_epoch: generation.key_epoch,
-                        dir: staging_dir.clone(),
-                    };
-                    staging.resume().ok()
-                });
+            let staging_dir = kf
+                .data_dir()
+                .join("staging")
+                .join(hex16(&generation.pub_id));
+            let journal = ks.bmk_for_epoch(generation.key_epoch).and_then(|bmk| {
+                let staging = engram_core::staging::Staging {
+                    bmk: &bmk,
+                    account_id: ks.account_id,
+                    keyset_id: ks.keyset_id,
+                    key_epoch: generation.key_epoch,
+                    dir: staging_dir.clone(),
+                };
+                staging.resume().ok()
+            });
             if !Self::generation_is_stale(journal.as_ref(), newest_published.as_ref()) {
                 continue;
             }
@@ -5866,7 +5860,10 @@ impl EngramState {
         let entries = match cloud_entries {
             Some(entries) => entries,
             None => {
-                let staging_dir = kf.data_dir().join("staging").join(hex16(&generation.pub_id));
+                let staging_dir = kf
+                    .data_dir()
+                    .join("staging")
+                    .join(hex16(&generation.pub_id));
                 let manifest_name: String = generation
                     .manifest_object_id
                     .iter()
@@ -7504,8 +7501,8 @@ async fn scheduler_loop(state: Arc<EngramState>) {
                     engram_core::scheduler::UploadGate::Upload
                 );
                 let upload = network_upload
-                    && cloud_target(&json!({})).zip(state
-                        .enrollment())
+                    && cloud_target(&json!({}))
+                        .zip(state.enrollment())
                         .is_some_and(|(target, ks)| target.ensure_worker_token(&ks).is_ok());
                 let run_state = Arc::clone(&state);
                 // Blocking pool — same as the wire-driven path.
@@ -8335,10 +8332,7 @@ mod tests {
     fn account_identity_is_adopted_from_jwt_sub() {
         let payload = |sub: &str| {
             let body = serde_json::json!({ "sub": sub }).to_string();
-            format!(
-                "h.{}.s",
-                engram_core::jwt::b64url_encode(body.as_bytes())
-            )
+            format!("h.{}.s", engram_core::jwt::b64url_encode(body.as_bytes()))
         };
         // Prod shape: a production-format ULID decodes to 16 raw bytes
         // and round-trips through the encoder.
@@ -8708,28 +8702,48 @@ mod tests {
             .unwrap()
             .unwrap();
         let gen2_staging = path.join("staging").join(hex16(&gen2.pub_id));
-        assert!(gen2_staging.is_dir(), "gen 2 staging dir exists before sweep");
+        assert!(
+            gen2_staging.is_dir(),
+            "gen 2 staging dir exists before sweep"
+        );
 
         // Publish gen 1. The post-publish sweep re-evaluates gen 2: its
         // expected_head (None) no longer matches the new published head
         // (gen 1's manifest) → stale → swept.
         cloud.set_head(ks.device_pseudonym, gen1.commit_hash);
-        let published = state.backup_publish(&json!({
-            "workerUrl": cloud.base_url,
-            "jwtPath": jwt_path,
-            "generation": gen1.device_seq,
-        })).unwrap();
+        let published = state
+            .backup_publish(&json!({
+                "workerUrl": cloud.base_url,
+                "jwtPath": jwt_path,
+                "generation": gen1.device_seq,
+            }))
+            .unwrap();
         assert_eq!(published["published"], json!(true));
 
         // Gen 2's row is gone and its staging dir is removed.
         assert!(
-            state.store.as_ref().unwrap().generation(Some(gen2.device_seq)).unwrap().is_none(),
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .generation(Some(gen2.device_seq))
+                .unwrap()
+                .is_none(),
             "stale sibling generation row must be swept"
         );
-        assert!(!gen2_staging.exists(), "stale sibling staging dir must be removed");
+        assert!(
+            !gen2_staging.exists(),
+            "stale sibling staging dir must be removed"
+        );
         // Gen 1 (published) remains warm.
         assert!(
-            state.store.as_ref().unwrap().generation(Some(gen1.device_seq)).unwrap().is_some(),
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .generation(Some(gen1.device_seq))
+                .unwrap()
+                .is_some(),
             "published generation row must remain"
         );
 
@@ -8767,11 +8781,13 @@ mod tests {
             .unwrap()
             .unwrap();
         cloud.set_head(ks.device_pseudonym, gen1.commit_hash);
-        state.backup_publish(&json!({
-            "workerUrl": cloud.base_url,
-            "jwtPath": jwt_path,
-            "generation": gen1.device_seq,
-        })).unwrap();
+        state
+            .backup_publish(&json!({
+                "workerUrl": cloud.base_url,
+                "jwtPath": jwt_path,
+                "generation": gen1.device_seq,
+            }))
+            .unwrap();
 
         // Gen 2: captured AFTER gen 1 published. Its expected_head chains
         // onto gen 1's manifest (published_generation_before(2) = gen 1).
@@ -8793,10 +8809,19 @@ mod tests {
             state.keystore.as_ref().unwrap(),
         );
         assert!(
-            state.store.as_ref().unwrap().generation(Some(gen2.device_seq)).unwrap().is_some(),
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .generation(Some(gen2.device_seq))
+                .unwrap()
+                .is_some(),
             "chaining sibling must survive the sweep"
         );
-        assert!(gen2_staging.is_dir(), "chaining sibling staging dir must remain");
+        assert!(
+            gen2_staging.is_dir(),
+            "chaining sibling staging dir must remain"
+        );
 
         drop(cloud);
         drop(state);
@@ -8845,11 +8870,23 @@ mod tests {
             state.keystore.as_ref().unwrap(),
         );
         assert!(
-            state.store.as_ref().unwrap().generation(Some(gen1.device_seq)).unwrap().is_some(),
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .generation(Some(gen1.device_seq))
+                .unwrap()
+                .is_some(),
             "no published head → gen 1 must NOT be swept"
         );
         assert!(
-            state.store.as_ref().unwrap().generation(Some(gen2.device_seq)).unwrap().is_some(),
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .generation(Some(gen2.device_seq))
+                .unwrap()
+                .is_some(),
             "no published head → gen 2 must NOT be swept"
         );
 
@@ -8857,11 +8894,13 @@ mod tests {
         // = None ≠ gen 1's manifest). The boot sweep (called directly, as
         // the boot path does) retires gen 2.
         cloud.set_head(ks.device_pseudonym, gen1.commit_hash);
-        state.backup_publish(&json!({
-            "workerUrl": cloud.base_url,
-            "jwtPath": jwt_path,
-            "generation": gen1.device_seq,
-        })).unwrap();
+        state
+            .backup_publish(&json!({
+                "workerUrl": cloud.base_url,
+                "jwtPath": jwt_path,
+                "generation": gen1.device_seq,
+            }))
+            .unwrap();
         // After the publish, the post-publish sweep already retired gen 2.
         // Stage a fresh stale sibling to exercise the boot path directly:
         // capture gen 3 (expected_head = gen 1's manifest, since gen 1 is
@@ -8918,7 +8957,13 @@ mod tests {
             state.keystore.as_ref().unwrap(),
         );
         assert!(
-            state.store.as_ref().unwrap().generation(Some(gen3.device_seq)).unwrap().is_none(),
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .generation(Some(gen3.device_seq))
+                .unwrap()
+                .is_none(),
             "unreadable journal + published head → gen 3 must be swept"
         );
         assert!(!gen3_staging.exists(), "swept gen 3 staging dir removed");
@@ -9023,11 +9068,13 @@ mod tests {
         // Publish gen 1. The post-publish sweep retires gen 2 (stale), and
         // the dedup map is rebuilt from EXACTLY gen 1's manifest entries.
         cloud.set_head(ks.device_pseudonym, gen1.commit_hash);
-        state.backup_publish(&json!({
-            "workerUrl": cloud.base_url,
-            "jwtPath": jwt_path,
-            "generation": gen1.device_seq,
-        })).unwrap();
+        state
+            .backup_publish(&json!({
+                "workerUrl": cloud.base_url,
+                "jwtPath": jwt_path,
+                "generation": gen1.device_seq,
+            }))
+            .unwrap();
 
         let map_after = load_dedup_map(&state, &ks).unwrap_or_default();
         assert!(
@@ -9071,24 +9118,28 @@ mod tests {
             .unpublished_generation(None)
             .unwrap()
             .unwrap();
-        assert!(load_dedup_map(&state, &ks).is_some(), "map exists after capture");
+        assert!(
+            load_dedup_map(&state, &ks).is_some(),
+            "map exists after capture"
+        );
 
         // Configure the cloud to refuse the reserve with "pin refused".
         cloud.set_op_reject(409, "pin refused: object not found");
         cloud.set_head(ks.device_pseudonym, gen1.commit_hash);
 
-        let error = state.backup_publish(&json!({
-            "workerUrl": cloud.base_url,
-            "jwtPath": jwt_path,
-            "generation": gen1.device_seq,
-        })).unwrap_err();
+        let error = state
+            .backup_publish(&json!({
+                "workerUrl": cloud.base_url,
+                "jwtPath": jwt_path,
+                "generation": gen1.device_seq,
+            }))
+            .unwrap_err();
         assert_eq!(error.0, "stale_dedup_plan", "typed error code");
         assert!(
             error.1.to_ascii_lowercase().contains("re-run backup.run"),
             "operator guidance to re-run backup.run: {}",
             error.1
         );
-
 
         drop(cloud);
         drop(state);
@@ -9134,11 +9185,13 @@ mod tests {
             .unwrap()
             .unwrap();
         cloud.set_head(ks.device_pseudonym, gen1.commit_hash);
-        state.backup_publish(&json!({
-            "workerUrl": cloud.base_url,
-            "jwtPath": jwt_path,
-            "generation": gen1.device_seq,
-        })).unwrap();
+        state
+            .backup_publish(&json!({
+                "workerUrl": cloud.base_url,
+                "jwtPath": jwt_path,
+                "generation": gen1.device_seq,
+            }))
+            .unwrap();
         assert_eq!(
             state.store.as_ref().unwrap().unpublished_count().unwrap(),
             0,
@@ -9677,7 +9730,10 @@ mod tests {
                     900,
                     jti,
                 );
-                (200, serde_json::to_vec(&json!({"ok":"token_minted","token":token})).unwrap())
+                (
+                    200,
+                    serde_json::to_vec(&json!({"ok":"token_minted","token":token})).unwrap(),
+                )
             }
         } else if path.contains("/state") {
             let heads = head

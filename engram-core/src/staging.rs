@@ -316,9 +316,8 @@ impl Staging<'_> {
             // is NOT deleted (e.g. sealed under an older key epoch:
             // deleting would destroy a possibly-unpublished backup);
             // it is left for the capture path to report loudly.
-            let definite_incomplete = !dir.join("journal.bin").exists()
-                || !dir.join("journal.id").exists()
-                || {
+            let definite_incomplete =
+                !dir.join("journal.bin").exists() || !dir.join("journal.id").exists() || {
                     let staging = Staging {
                         bmk,
                         account_id,
@@ -376,9 +375,12 @@ impl Staging<'_> {
         let id_bytes = fs::read(&idf)?;
         let object_id: [u8; 16] = id_bytes.try_into().map_err(|_| StageError::Incomplete)?;
         let wire = fs::read(&jf)?;
-        let body = open(self.bmk, &self.ctx(object_id, ObjectType::StagingJournal), &wire)?;
-        let journal: Journal =
-            serde_json::from_slice(&body).map_err(|_| StageError::Incomplete)?;
+        let body = open(
+            self.bmk,
+            &self.ctx(object_id, ObjectType::StagingJournal),
+            &wire,
+        )?;
+        let journal: Journal = serde_json::from_slice(&body).map_err(|_| StageError::Incomplete)?;
         if !journal.complete {
             return Err(StageError::Incomplete);
         }
@@ -511,7 +513,9 @@ mod whole_db_tests {
             .query_row("PRAGMA integrity_check", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ok, "ok");
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM rows", [], |r| r.get(0)).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM rows", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(count, 2);
     }
 }
@@ -598,10 +602,16 @@ mod sweep_tests {
 
         let removed = Staging::sweep_staging_root(&root, &bmk, [1; 16], [2; 16], 0);
 
-        assert!(complete.join("journal.bin").exists(), "complete staging survives");
+        assert!(
+            complete.join("journal.bin").exists(),
+            "complete staging survives"
+        );
         assert!(!snap.exists(), "plaintext snapshot swept");
         assert!(!crashed.exists(), "journal-less staging swept");
-        assert!(foreign.join("journal.bin").exists(), "undecryptable journal KEPT");
+        assert!(
+            foreign.join("journal.bin").exists(),
+            "undecryptable journal KEPT"
+        );
         assert_eq!(removed.len(), 2);
     }
 

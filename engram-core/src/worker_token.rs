@@ -55,7 +55,10 @@ fn hex_decode<const N: usize>(value: &str) -> Option<[u8; N]> {
 }
 
 fn key_id(key: &VerifyingKey) -> String {
-    format!("ewt-{}", hex(&blake3::hash(&key.to_bytes()).as_bytes()[..4]))
+    format!(
+        "ewt-{}",
+        hex(&blake3::hash(&key.to_bytes()).as_bytes()[..4])
+    )
 }
 
 /// Mint a compact JWS.  JWT NumericDate values are seconds; the public API
@@ -196,12 +199,8 @@ pub fn verify(
     let iss = payload["iss"].as_str().ok_or(WorkerTokenError::BadClaim)?;
     let aud = payload["aud"].as_str().ok_or(WorkerTokenError::BadClaim)?;
     let sub = payload["sub"].as_str().ok_or(WorkerTokenError::BadClaim)?;
-    let device_pseudonym = hex_decode(
-        payload["dev"]
-            .as_str()
-            .ok_or(WorkerTokenError::BadClaim)?,
-    )
-    .ok_or(WorkerTokenError::BadClaim)?;
+    let device_pseudonym = hex_decode(payload["dev"].as_str().ok_or(WorkerTokenError::BadClaim)?)
+        .ok_or(WorkerTokenError::BadClaim)?;
     let generation = payload["gen"].as_u64().ok_or(WorkerTokenError::BadClaim)?;
     let generation = u32::try_from(generation).map_err(|_| WorkerTokenError::BadClaim)?;
     let iat = payload["iat"].as_u64().ok_or(WorkerTokenError::BadClaim)?;

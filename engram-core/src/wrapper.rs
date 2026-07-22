@@ -124,13 +124,20 @@ impl Default for ArgonParams {
     /// The write floor is the default; creation calibrates UP from
     /// here to ≥1s on the creating device (§4.5), never down.
     fn default() -> Self {
-        Self { m_kib: ARGON_M_FLOOR_KIB, t: ARGON_T_FLOOR, p: ARGON_P_FLOOR }
+        Self {
+            m_kib: ARGON_M_FLOOR_KIB,
+            t: ARGON_T_FLOOR,
+            p: ARGON_P_FLOOR,
+        }
     }
 }
 
-fn kek(code_canonical: &str, salt: &[u8; 16], p: ArgonParams) -> Result<Zeroizing<[u8; 32]>, WrapperError> {
-    let params =
-        Params::new(p.m_kib, p.t, p.p, Some(32)).map_err(|_| WrapperError::Kdf)?;
+fn kek(
+    code_canonical: &str,
+    salt: &[u8; 16],
+    p: ArgonParams,
+) -> Result<Zeroizing<[u8; 32]>, WrapperError> {
+    let params = Params::new(p.m_kib, p.t, p.p, Some(32)).map_err(|_| WrapperError::Kdf)?;
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut out = Zeroizing::new([0u8; 32]);
     argon
@@ -180,7 +187,13 @@ pub fn seal_wrapper(
 
     let cipher = XChaCha20Poly1305::new(key.as_ref().into());
     let ct = cipher
-        .encrypt(XNonce::from_slice(&nonce), Payload { msg: payload, aad: &aad })
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: payload,
+                aad: &aad,
+            },
+        )
         .map_err(|_| WrapperError::OpenFailed)?;
 
     let mut wire = frame;
@@ -237,7 +250,13 @@ pub fn open_wrapper(
 
     let cipher = XChaCha20Poly1305::new(key.as_ref().into());
     let pt = cipher
-        .decrypt(XNonce::from_slice(&nonce), Payload { msg: &wire[WRAPPER_FRAME_LEN..], aad: &aad })
+        .decrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: &wire[WRAPPER_FRAME_LEN..],
+                aad: &aad,
+            },
+        )
         .map_err(|_| WrapperError::OpenFailed)?;
     Ok((wrapper_epoch, pt))
 }
@@ -250,17 +269,16 @@ mod tests {
     /// exercise the CODE and FRAME paths with a reduced-memory profile
     /// via the internal functions (floors are asserted separately).
     fn fast() -> ArgonParams {
-        ArgonParams { m_kib: 8 * 1024, t: 1, p: 1 }
+        ArgonParams {
+            m_kib: 8 * 1024,
+            t: 1,
+            p: 1,
+        }
     }
 
     /// Test-only seal that bypasses the write-floor check to keep the
     /// suite fast; the floor checks themselves are covered below.
-    fn seal_fast(
-        code: &str,
-        account: &[u8; 16],
-        keyset: &[u8; 16],
-        payload: &[u8],
-    ) -> Vec<u8> {
+    fn seal_fast(code: &str, account: &[u8; 16], keyset: &[u8; 16], payload: &[u8]) -> Vec<u8> {
         let canonical = normalize_code(code).unwrap();
         let salt = [0x51; 16];
         let nonce = [0x52; 24];
@@ -271,7 +289,13 @@ mod tests {
         aad.extend_from_slice(keyset);
         let cipher = XChaCha20Poly1305::new(key.as_ref().into());
         let ct = cipher
-            .encrypt(XNonce::from_slice(&nonce), Payload { msg: payload, aad: &aad })
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: payload,
+                    aad: &aad,
+                },
+            )
             .unwrap();
         let mut wire = frame;
         wire.extend_from_slice(&ct);
@@ -313,7 +337,13 @@ mod tests {
         aad.extend_from_slice(keyset);
         let cipher = XChaCha20Poly1305::new(key.as_ref().into());
         cipher
-            .decrypt(XNonce::from_slice(&nonce), Payload { msg: &wire[WRAPPER_FRAME_LEN..], aad: &aad })
+            .decrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: &wire[WRAPPER_FRAME_LEN..],
+                    aad: &aad,
+                },
+            )
             .map_err(|_| WrapperError::OpenFailed)
     }
 
@@ -346,7 +376,10 @@ mod tests {
     fn wrapper_roundtrip_and_wrong_code() {
         let code = generate_code(&[7; 16]);
         let wire = seal_fast(&code, &[1; 16], &[2; 16], b"bmk-payload");
-        assert_eq!(open_fast(&code, &[1; 16], &[2; 16], &wire).unwrap(), b"bmk-payload");
+        assert_eq!(
+            open_fast(&code, &[1; 16], &[2; 16], &wire).unwrap(),
+            b"bmk-payload"
+        );
 
         let wrong = generate_code(&[8; 16]);
         assert_eq!(

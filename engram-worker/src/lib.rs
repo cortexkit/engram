@@ -127,8 +127,8 @@ mod guard_tests {
 
     #[test]
     fn every_operation_has_the_exact_worker_token_capability_split() {
-        for operation in 0..=21 {
-            let worker_expected = matches!(operation, 0 | 12 | 13 | 16 | 17 | 21)
+        for operation in 0..=27 {
+            let worker_expected = matches!(operation, 0 | 12 | 13 | 16 | 17 | 21..=27)
                 .then_some("worker_token_forbidden");
             assert_eq!(
                 operation_credential_denial(CredentialProfile::WorkerToken, operation),
@@ -309,9 +309,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         EdgeRoute::AccountDo { account_id, route } => {
             forward_to_account_do(req, &env, account_id, route).await
         }
-        EdgeRoute::DeviceAuth { account_id } => {
-            forward_device_auth(req, &env, account_id).await
-        }
+        EdgeRoute::DeviceAuth { account_id } => forward_device_auth(req, &env, account_id).await,
         EdgeRoute::SessionDo {
             account_id,
             session_ref,
@@ -332,8 +330,8 @@ pub(crate) fn operation_credential_denial(
     operation: u8,
 ) -> Option<&'static str> {
     (profile == auth::CredentialProfile::WorkerToken
-        && matches!(operation, 0 | 12 | 13 | 16 | 17 | 21))
-        .then_some("worker_token_forbidden")
+        && matches!(operation, 0 | 12 | 13 | 16 | 17 | 21..=27))
+    .then_some("worker_token_forbidden")
 }
 
 /// Route-level deny table for the account-DO forwarding path. Worker
@@ -349,8 +347,7 @@ pub(crate) fn account_route_credential_denial(
     profile: auth::CredentialProfile,
     route: &str,
 ) -> Option<&'static str> {
-    (profile == auth::CredentialProfile::WorkerToken
-        && matches!(route, "gc-delete" | "purge"))
+    (profile == auth::CredentialProfile::WorkerToken && matches!(route, "gc-delete" | "purge"))
         .then_some("worker_token_forbidden")
 }
 
@@ -369,10 +366,7 @@ pub(crate) async fn record_edge_meter(
     let mut init = RequestInit::new();
     init.with_method(Method::Post);
     init.with_body(Some(serde_json::to_string(&meter)?.into()));
-    let request = Request::new_with_init(
-        &format!("https://do/account/{account_id}/meter"),
-        &init,
-    )?;
+    let request = Request::new_with_init(&format!("https://do/account/{account_id}/meter"), &init)?;
     let response = stub.fetch_with_request(request).await?;
     if response.status_code() != 200 {
         return Err(Error::RustError(format!(
@@ -402,11 +396,12 @@ async fn forward_to_account_do(
     if account_hex != account_id {
         return Response::error("account mismatch", 403);
     }
-        if let Some(code) = account_route_credential_denial(claims.profile, route) {
-            return Ok(Response::from_json(&serde_json::json!({
-                "code": code
-            }))?.with_status(403));
-        }
+    if let Some(code) = account_route_credential_denial(claims.profile, route) {
+        return Ok(Response::from_json(&serde_json::json!({
+            "code": code
+        }))?
+        .with_status(403));
+    }
     if claims.is_worker_token() && route == "op" {
         let body = req.bytes().await?;
         let forbidden = body
@@ -427,10 +422,8 @@ async fn forward_to_account_do(
         let mut init = RequestInit::new();
         init.with_method(Method::Post);
         init.with_body(Some(body.into()));
-        let mut forwarded = Request::new_with_init(
-            &format!("https://do/account/{account_id}/{route}"),
-            &init,
-        )?;
+        let mut forwarded =
+            Request::new_with_init(&format!("https://do/account/{account_id}/{route}"), &init)?;
         forwarded.headers_mut()?.set("x-engram-edge-request", "1")?;
         let ns = env.durable_object("ENGRAM_ACCOUNT")?;
         let stub = ns.id_from_name(account_id)?.get_stub()?;
@@ -440,7 +433,11 @@ async fn forward_to_account_do(
     // fresh internal request (same method, query string for cursor'd
     // reads, body for the POST routes) instead of mutating the inbound
     // one. The WT /op branch above does the same after its policy parse.
-    let query = req.url()?.query().map(|q| format!("?{q}")).unwrap_or_default();
+    let query = req
+        .url()?
+        .query()
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
     let mut init = RequestInit::new();
     init.with_method(req.method());
     if !matches!(req.method(), Method::Get | Method::Head) {
@@ -500,11 +497,7 @@ async fn forward_to_session_do(
 /// Forward the bearer-less device-auth edge route after cheap structural
 /// checks. The account DO remains the authority for the signature, roster,
 /// nonce, generation, and global lifecycle fences.
-async fn forward_device_auth(
-    mut req: Request,
-    env: &Env,
-    account_id: &str,
-) -> Result<Response> {
+async fn forward_device_auth(mut req: Request, env: &Env, account_id: &str) -> Result<Response> {
     if let Some(response) = precheck_content_length(&req, 4096) {
         return response;
     }
@@ -544,10 +537,8 @@ async fn forward_device_auth(
     let mut init = RequestInit::new();
     init.with_method(Method::Post);
     init.with_body(Some(body.into()));
-    let mut forwarded = Request::new_with_init(
-        &format!("https://do/account/{account_id}/op"),
-        &init,
-    )?;
+    let mut forwarded =
+        Request::new_with_init(&format!("https://do/account/{account_id}/op"), &init)?;
     forwarded.headers_mut()?.set("x-engram-edge-request", "1")?;
     let ns = env.durable_object("ENGRAM_ACCOUNT")?;
     let stub = ns.id_from_name(account_id)?.get_stub()?;

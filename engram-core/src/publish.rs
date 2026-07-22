@@ -91,7 +91,11 @@ pub fn journal_to_entries(
     entries.sort_by(|a, b| a.entry_id.cmp(&b.entry_id));
     pin_ids.sort();
     pin_ids.dedup();
-    DedupSplit { entries, upload_ids, pin_ids }
+    DedupSplit {
+        entries,
+        upload_ids,
+        pin_ids,
+    }
 }
 
 /// Everything the reservation binds (§7 RESERVED). `upload_set` is
@@ -229,14 +233,28 @@ mod tests {
                 path: "a.toml".into(),
                 raw_len: 10,
                 digest: [1; 32],
-                chunks: vec![ChunkRef { object_id: [2; 16], digest: [3; 32], raw_len: 10 }],
+                chunks: vec![ChunkRef {
+                    object_id: [2; 16],
+                    digest: [3; 32],
+                    raw_len: 10,
+                }],
             }],
         );
-        Journal { module_id: "configs".into(), entries, complete: true, ..Default::default() }
+        Journal {
+            module_id: "configs".into(),
+            entries,
+            complete: true,
+            ..Default::default()
+        }
     }
 
     fn head(fill: u8) -> CommitRef {
-        CommitRef { object_id: [fill; 16], commit_hash: [fill; 32], key_epoch: 0, encoding_id: 1 }
+        CommitRef {
+            object_id: [fill; 16],
+            commit_hash: [fill; 32],
+            key_epoch: 0,
+            encoding_id: 1,
+        }
     }
 
     fn header() -> CommitHeader {
@@ -374,7 +392,12 @@ mod tests {
         let mut j = journal();
         j.entries.insert(
             "alfonso/docs".to_string(),
-            vec![StagedItem { path: "d.md".into(), raw_len: 1, digest: [4; 32], chunks: vec![] }],
+            vec![StagedItem {
+                path: "d.md".into(),
+                raw_len: 1,
+                digest: [4; 32],
+                chunks: vec![],
+            }],
         );
         let split = journal_to_entries(&j, &DedupMap::default(), 0, 1);
         let ids: Vec<_> = split.entries.iter().map(|e| e.entry_id.as_str()).collect();

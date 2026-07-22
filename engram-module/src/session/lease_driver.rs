@@ -225,11 +225,8 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
                 Ok(reply)
             }
             Err(error) => {
-                self.state = session_lease::transition(
-                    self.state,
-                    LeaseEvent::AcquireTimedOut,
-                )
-                .state;
+                self.state =
+                    session_lease::transition(self.state, LeaseEvent::AcquireTimedOut).state;
                 self.persist()?;
                 Err(DriverError::Transport(error))
             }
@@ -697,13 +694,8 @@ impl TailUploader for CloudTailUploader {
         nonce_material.extend_from_slice(&upload.claim_seq.to_le_bytes());
         let nonce_digest = blake3::hash(&nonce_material);
         let nonce: [u8; 24] = nonce_digest.as_bytes()[..24].try_into().unwrap();
-        upload.bytes = engram_core::envelope::seal(
-            &self.bmk,
-            &context,
-            &nonce,
-            &upload.bytes,
-        )
-        .map_err(|error| UploadError::Rejected(format!("tail sealing failed: {error:?}")))?;
+        upload.bytes = engram_core::envelope::seal(&self.bmk, &context, &nonce, &upload.bytes)
+            .map_err(|error| UploadError::Rejected(format!("tail sealing failed: {error:?}")))?;
         self.target
             .put_session_tail(self.account_id, self.account_generation, &upload)
             .map_err(|error| upload_cloud_error(error, false))

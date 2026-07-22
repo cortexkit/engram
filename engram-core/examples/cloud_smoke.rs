@@ -307,7 +307,12 @@ fn main() {
         nonce(),
     );
     let (code, resp) = post(&format!("/account/{account_hex}/op"), &body);
-    assert_eq!(code, 200, "reserve gen2: {}", String::from_utf8_lossy(&resp));
+    assert_eq!(
+        code,
+        200,
+        "reserve gen2: {}",
+        String::from_utf8_lossy(&resp)
+    );
     let oid2_hex = hex(&object_id2);
     let tmp2 = std::env::temp_dir().join(format!("engram-smoke-put2-{}", std::process::id()));
     std::fs::write(&tmp2, &wire2).unwrap();
@@ -344,7 +349,12 @@ fn main() {
         nonce(),
     );
     let (code, resp) = post(&format!("/account/{account_hex}/op"), &body);
-    assert_eq!(code, 200, "head cas gen2: {}", String::from_utf8_lossy(&resp));
+    assert_eq!(
+        code,
+        200,
+        "head cas gen2: {}",
+        String::from_utf8_lossy(&resp)
+    );
     println!("gen2 publish OK (chunk1 is now unreferenced)");
 
     // Q-pass: lease → snapshot → preimage → GC_PLAN record → submit.
@@ -359,11 +369,13 @@ fn main() {
     let (code, resp) = curl(&[
         "-H",
         &auth,
-        &format!("{base}/account/{account_hex}/gc-snapshot?lease={}", hex(&lease_id)),
+        &format!(
+            "{base}/account/{account_hex}/gc-snapshot?lease={}",
+            hex(&lease_id)
+        ),
     ]);
     assert_eq!(code, 200, "snapshot: {}", String::from_utf8_lossy(&resp));
-    let snapshot: serde_json::Value =
-        serde_json::from_slice(&resp).expect("snapshot is JSON");
+    let snapshot: serde_json::Value = serde_json::from_slice(&resp).expect("snapshot is JSON");
     assert_eq!(snapshot["terminal"], true, "single-page snapshot expected");
     let snapshot_digest: [u8; 32] = {
         let mut out = [0u8; 32];
@@ -382,13 +394,16 @@ fn main() {
         .iter()
         .find(|row| row["objectId"] == oid2_hex.as_str())
         .expect("chunk2 in snapshot");
-    assert_eq!(row1["gcProtected"], false, "chunk1 must be unprotected garbage");
-    assert_eq!(row2["gcProtected"], true, "chunk2 must be head-closure protected");
-    let mut expected_heads = std::collections::BTreeMap::new();
-    expected_heads.insert(
-        [0x01; 16],
-        (object_id2, [0x22; 32], 0u32, 1u8),
+    assert_eq!(
+        row1["gcProtected"], false,
+        "chunk1 must be unprotected garbage"
     );
+    assert_eq!(
+        row2["gcProtected"], true,
+        "chunk2 must be head-closure protected"
+    );
+    let mut expected_heads = std::collections::BTreeMap::new();
+    expected_heads.insert([0x01; 16], (object_id2, [0x22; 32], 0u32, 1u8));
     let mut plan = engram_core::cloud::gateway::GcPlan {
         snapshot_digest,
         phase: 1,
@@ -398,7 +413,9 @@ fn main() {
         chain_seq: 1,
         chain_parent: ctx.control_head,
         gc_protection_generation: snapshot["gcProtectionGeneration"].as_u64().unwrap(),
-        session_protection_generation: snapshot["sessionProtectionGeneration"].as_u64().unwrap_or(0),
+        session_protection_generation: snapshot["sessionProtectionGeneration"]
+            .as_u64()
+            .unwrap_or(0),
         expected_pin_generation: snapshot["pinGeneration"].as_u64().unwrap(),
         expected_heads: expected_heads.clone(),
         candidates: vec![engram_core::cloud::gateway::GcCandidate {
@@ -420,7 +437,10 @@ fn main() {
     let preimage = plan.to_body().unwrap();
     let (code, resp) = send(
         "PUT",
-        &format!("/account/{account_hex}/gc-plan-preimage/{}", hex(&plan.plan_digest)),
+        &format!(
+            "/account/{account_hex}/gc-plan-preimage/{}",
+            hex(&plan.plan_digest)
+        ),
         &preimage,
     );
     assert_eq!(code, 200, "preimage: {}", String::from_utf8_lossy(&resp));
@@ -452,7 +472,10 @@ fn main() {
     let (code, resp) = curl(&[
         "-H",
         &auth,
-        &format!("{base}/account/{account_hex}/gc-plan-status/{}", hex(&plan.plan_digest)),
+        &format!(
+            "{base}/account/{account_hex}/gc-plan-status/{}",
+            hex(&plan.plan_digest)
+        ),
     ]);
     assert_eq!(code, 200);
     assert!(
@@ -472,7 +495,10 @@ fn main() {
     let (code, resp) = curl(&[
         "-H",
         &auth,
-        &format!("{base}/account/{account_hex}/gc-snapshot?lease={}", hex(&lease_id2)),
+        &format!(
+            "{base}/account/{account_hex}/gc-snapshot?lease={}",
+            hex(&lease_id2)
+        ),
     ]);
     assert_eq!(code, 200);
     let snapshot2: serde_json::Value = serde_json::from_slice(&resp).unwrap();
@@ -492,7 +518,9 @@ fn main() {
         chain_seq: 2,
         chain_parent: ctx.control_head,
         gc_protection_generation: snapshot2["gcProtectionGeneration"].as_u64().unwrap(),
-        session_protection_generation: snapshot2["sessionProtectionGeneration"].as_u64().unwrap_or(0),
+        session_protection_generation: snapshot2["sessionProtectionGeneration"]
+            .as_u64()
+            .unwrap_or(0),
         expected_pin_generation: snapshot2["pinGeneration"].as_u64().unwrap(),
         expected_heads,
         candidates: vec![engram_core::cloud::gateway::GcCandidate {

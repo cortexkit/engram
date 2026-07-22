@@ -247,7 +247,9 @@ pub fn seal(
 
     let payload: Vec<u8> = match ctx.encoding {
         Encoding::Raw => content.to_vec(),
-        Encoding::Zstd => zstd::bulk::compress(content, 12).map_err(|_| EnvelopeError::Malformed)?,
+        Encoding::Zstd => {
+            zstd::bulk::compress(content, 12).map_err(|_| EnvelopeError::Malformed)?
+        }
     };
     let encoded_len = payload.len() as u64;
 
@@ -258,8 +260,7 @@ pub fn seal(
     let target_ct = bucket_ct_len(unpadded_ct).ok_or(EnvelopeError::OverCap)?;
     let pad = (target_ct - unpadded_ct) as usize;
 
-    let mut plaintext =
-        Vec::with_capacity(fmt::PLAINTEXT_PREFIX_LEN + payload.len() + pad);
+    let mut plaintext = Vec::with_capacity(fmt::PLAINTEXT_PREFIX_LEN + payload.len() + pad);
     plaintext.extend_from_slice(&encoded_len.to_le_bytes());
     plaintext.extend_from_slice(&raw_len.to_le_bytes());
     plaintext.extend_from_slice(&payload);
@@ -274,7 +275,10 @@ pub fn seal(
     let ciphertext = cipher
         .encrypt(
             XNonce::from_slice(nonce),
-            Payload { msg: &plaintext, aad: &header },
+            Payload {
+                msg: &plaintext,
+                aad: &header,
+            },
         )
         .map_err(|_| EnvelopeError::ObjectCorrupt)?;
 
@@ -333,7 +337,13 @@ pub fn parse_header(wire: &[u8]) -> Result<Header, EnvelopeError> {
     if fmt::OBJECT_HEADER_LEN as u64 + ct_len > wire_cap(object_type) {
         return Err(EnvelopeError::OverCap);
     }
-    Ok(Header { object_type, key_epoch, encoding, nonce, ct_len })
+    Ok(Header {
+        object_type,
+        key_epoch,
+        encoding,
+        nonce,
+        ct_len,
+    })
 }
 
 /// Decode one object under the MANDATORY order (§4.3): parse header →
@@ -369,7 +379,10 @@ pub fn open(
     let cipher = XChaCha20Poly1305::new(key.as_ref().into());
     let aad = &wire[..fmt::OBJECT_HEADER_LEN];
     let plaintext = cipher
-        .decrypt(XNonce::from_slice(&header.nonce), Payload { msg: body, aad })
+        .decrypt(
+            XNonce::from_slice(&header.nonce),
+            Payload { msg: body, aad },
+        )
         .map_err(|_| EnvelopeError::ObjectCorrupt)?;
 
     // Canonical length framing (V13/REQ-ENV-PAD): consume exactly
@@ -441,7 +454,11 @@ mod tests {
         let c = ctx(ObjectType::Chunk, Encoding::Raw);
         let wire = seal(&BMK, &c, &NONCE, &content).unwrap();
         let h = parse_header(&wire).unwrap();
-        assert_eq!(bucket_ct_len(h.ct_len).unwrap(), h.ct_len, "padded to boundary");
+        assert_eq!(
+            bucket_ct_len(h.ct_len).unwrap(),
+            h.ct_len,
+            "padded to boundary"
+        );
     }
 
     #[test]
@@ -450,8 +467,11 @@ mod tests {
         let c = ctx(ObjectType::Chunk, Encoding::Raw);
         let mut wire = seal(&BMK, &c, &NONCE, &content).unwrap();
         wire[6] ^= 1; // flip a key_epoch bit
-        // Tampered epoch = context mismatch = ObjectCorrupt (collapsed).
-        assert_eq!(open(&BMK, &c, &wire).unwrap_err(), EnvelopeError::ObjectCorrupt);
+                      // Tampered epoch = context mismatch = ObjectCorrupt (collapsed).
+        assert_eq!(
+            open(&BMK, &c, &wire).unwrap_err(),
+            EnvelopeError::ObjectCorrupt
+        );
     }
 
     #[test]
@@ -463,7 +483,10 @@ mod tests {
         c_b.object_id = [0xCD; 16];
         // Same header bytes, different expected id → different key → tag
         // failure. This is REQ-4-1's "server swaps blob A for B" case.
-        assert_eq!(open(&BMK, &c_b, &wire).unwrap_err(), EnvelopeError::ObjectCorrupt);
+        assert_eq!(
+            open(&BMK, &c_b, &wire).unwrap_err(),
+            EnvelopeError::ObjectCorrupt
+        );
     }
 
     #[test]
@@ -477,7 +500,10 @@ mod tests {
         let mut wire = seal(&BMK, &c, &NONCE, &content).unwrap();
         let last = wire.len() - 1;
         wire[last] ^= 0xFF; // break the tag
-        assert_eq!(open(&BMK, &c, &wire).unwrap_err(), EnvelopeError::ObjectCorrupt);
+        assert_eq!(
+            open(&BMK, &c, &wire).unwrap_err(),
+            EnvelopeError::ObjectCorrupt
+        );
     }
 
     #[test]
@@ -486,14 +512,23 @@ mod tests {
         let c = ctx(ObjectType::Chunk, Encoding::Raw);
         let mut wire = seal(&BMK, &c, &NONCE, &content).unwrap();
         wire[4] = 2; // fmt=2
-        assert_eq!(open(&BMK, &c, &wire).unwrap_err(), EnvelopeError::UnknownCritical);
+        assert_eq!(
+            open(&BMK, &c, &wire).unwrap_err(),
+            EnvelopeError::UnknownCritical
+        );
     }
 
     #[test]
     fn role_separation_distinct_keys() {
         let c_chunk = ctx(ObjectType::Chunk, Encoding::Raw);
-        let c_manifest = ObjectContext { object_type: ObjectType::Manifest, ..ctx(ObjectType::Chunk, Encoding::Raw) };
-        assert_ne!(object_key(&BMK, &c_chunk).as_ref(), object_key(&BMK, &c_manifest).as_ref());
+        let c_manifest = ObjectContext {
+            object_type: ObjectType::Manifest,
+            ..ctx(ObjectType::Chunk, Encoding::Raw)
+        };
+        assert_ne!(
+            object_key(&BMK, &c_chunk).as_ref(),
+            object_key(&BMK, &c_manifest).as_ref()
+        );
     }
 
     #[test]

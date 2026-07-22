@@ -94,9 +94,7 @@ impl DurableObject for EngramAccountDo {
             (Method::Post, p) if p.ends_with("/put-finalize") => {
                 self.handle_put_mutation(&mut req, true).await
             }
-            (Method::Post, p) if p.ends_with("/put-abort") => {
-                self.handle_put_abort(&mut req).await
-            }
+            (Method::Post, p) if p.ends_with("/put-abort") => self.handle_put_abort(&mut req).await,
             (Method::Post, p) if p.ends_with("/delete-validate") => {
                 self.handle_delete_mutation(&mut req, false).await
             }
@@ -107,9 +105,7 @@ impl DurableObject for EngramAccountDo {
                 let account = p.trim_matches('/').split('/').nth(1).unwrap_or_default();
                 self.execute_pending_deletes(account).await
             }
-            (Method::Post, p) if p.ends_with("/meter") => {
-                self.handle_meter(&mut req).await
-            }
+            (Method::Post, p) if p.ends_with("/meter") => self.handle_meter(&mut req).await,
             (Method::Post, p) if p.ends_with("/op") => {
                 let account = p
                     .trim_matches('/')
@@ -119,7 +115,9 @@ impl DurableObject for EngramAccountDo {
                     .to_string();
                 let body = req.bytes().await?;
                 let is_device_auth = split_signed_wire(&body)
-                    .map(|(request, _)| request.operation == engram_core::signed_req::Operation::DeviceAuth)
+                    .map(|(request, _)| {
+                        request.operation == engram_core::signed_req::Operation::DeviceAuth
+                    })
                     .unwrap_or(false);
                 // Device-auth is the one bearer-less signed route. It is
                 // already bound to a roster device key, so the bootstrap
@@ -166,9 +164,15 @@ impl DurableObject for EngramAccountDo {
                 self.authorize_upload(oid).await
             }
             (Method::Get, p) if p.ends_with("/state") => self.read_view().await,
-            (Method::Get, p) if p.ends_with("/gc-snapshot") => self.read_gc_snapshot(&req, true).await,
-            (Method::Get, p) if p.ends_with("/gc-preview") => self.read_gc_snapshot(&req, false).await,
-            (Method::Get, p) if p.contains("/gc-plan-status/") => self.read_gc_plan_status(&req).await,
+            (Method::Get, p) if p.ends_with("/gc-snapshot") => {
+                self.read_gc_snapshot(&req, true).await
+            }
+            (Method::Get, p) if p.ends_with("/gc-preview") => {
+                self.read_gc_snapshot(&req, false).await
+            }
+            (Method::Get, p) if p.contains("/gc-plan-status/") => {
+                self.read_gc_plan_status(&req).await
+            }
             (Method::Put, p) if p.contains("/gc-plan-preimage/") => {
                 let account = p.trim_matches('/').split('/').nth(1).unwrap_or_default();
                 let digest = p.trim_matches('/').split('/').nth(3).unwrap_or_default();
@@ -207,7 +211,6 @@ impl DurableObject for EngramAccountDo {
             _ => Response::error("not found", 404),
         }
     }
-
 
     async fn alarm(&self) -> Result<Response> {
         if !self.rebuilding() {
@@ -277,7 +280,8 @@ impl DurableObject for EngramAccountDo {
             self.ready_gateway(gateway);
             return Response::ok("reconstruction complete");
         }
-        let reconstruction_meter = match self.reconstruct_r2_inventory(&account, &mut gateway).await {
+        let reconstruction_meter = match self.reconstruct_r2_inventory(&account, &mut gateway).await
+        {
             Ok(meter) => meter,
             Err(error) => {
                 self.drop_cache();
@@ -394,7 +398,8 @@ impl EngramAccountDo {
             account_generation,
             handle_key_generation,
             handle_verifying_key,
-        } = result else {
+        } = result
+        else {
             self.drop_cache();
             return Response::error("session registration failed", 500);
         };
@@ -410,7 +415,9 @@ impl EngramAccountDo {
             handle_verifying_key,
         )
         .await?;
-        Response::from_json(&serde_json::json!({"ok":"session_registered","sessionRef":hex(&session_ref)}))
+        Response::from_json(
+            &serde_json::json!({"ok":"session_registered","sessionRef":hex(&session_ref)}),
+        )
     }
 
     async fn handle_session_retire(&self, request: &mut Request) -> Result<Response> {
@@ -491,14 +498,15 @@ impl EngramAccountDo {
             for (pseudonym, device_key) in &roster {
                 let mut device_init = RequestInit::new();
                 device_init.with_method(Method::Post);
-                device_init.with_body(Some(serde_json::to_string(&serde_json::json!({
-                    "pseudonym": hex(pseudonym),
-                    "verifyingKey": hex(device_key),
-                }))?.into()));
-                let device_request = Request::new_with_init(
-                    "https://do/session/register-device",
-                    &device_init,
-                )?;
+                device_init.with_body(Some(
+                    serde_json::to_string(&serde_json::json!({
+                        "pseudonym": hex(pseudonym),
+                        "verifyingKey": hex(device_key),
+                    }))?
+                    .into(),
+                ));
+                let device_request =
+                    Request::new_with_init("https://do/session/register-device", &device_init)?;
                 if stub.fetch_with_request(device_request).await?.status_code() != 200 {
                     installed = false;
                     break;
@@ -507,10 +515,8 @@ impl EngramAccountDo {
             if !installed {
                 continue;
             }
-            let status_request = Request::new_with_init(
-                "https://do/session/status",
-                &RequestInit::new(),
-            )?;
+            let status_request =
+                Request::new_with_init("https://do/session/status", &RequestInit::new())?;
             let mut status = stub.fetch_with_request(status_request).await?;
             if status.status_code() != 200 {
                 continue;
@@ -582,9 +588,7 @@ impl EngramAccountDo {
         };
         let gateway = self.checkout_gateway(BootstrapAuthz::default()).await?;
         let metering_view = gateway.snapshot();
-        let server_now_ms = Date::now()
-            .as_millis()
-            .max(gateway.snapshot().last_do_ms);
+        let server_now_ms = Date::now().as_millis().max(gateway.snapshot().last_do_ms);
         let result = match lease {
             Some(lease) => {
                 gateway.gc_snapshot(lease, cursor, previous_digest, page_size, server_now_ms)
@@ -595,7 +599,8 @@ impl EngramAccountDo {
         // (dropping it would force a full rehydrate on the next request;
         // returning early would strand CheckedOut).
         self.ready_gateway(gateway);
-        self.record_read_meter(&metering_view, MeterDelta::default()).await;
+        self.record_read_meter(&metering_view, MeterDelta::default())
+            .await;
         match result {
             Ok(page) => Response::from_json(&gc_snapshot_json(&page)),
             Err(error) => {
@@ -622,21 +627,21 @@ impl EngramAccountDo {
             })
             .ok_or_else(|| Error::RustError("account genesis is missing".into()))?;
         let ns = self.env.durable_object("ENGRAM_SESSION")?;
-        let pending_sessions: Vec<[u8; 16]> = gateway
-            .pending_session_reseed()
-            .iter()
-            .copied()
-            .collect();
+        let pending_sessions: Vec<[u8; 16]> =
+            gateway.pending_session_reseed().iter().copied().collect();
         for session_ref in pending_sessions {
             let name = format!("{}:{}", hex(&account_id), hex(&session_ref));
             let stub = ns.id_from_name(&name)?.get_stub()?;
             let mut init = RequestInit::new();
             init.with_method(Method::Post);
-            init.with_body(Some(serde_json::to_string(&serde_json::json!({
-                "generation": view.account_generation,
-                "keyGeneration": view.handle_key_generation,
-                "verifyingKey": hex(&gateway.handle_verifying_key()),
-            }))?.into()));
+            init.with_body(Some(
+                serde_json::to_string(&serde_json::json!({
+                    "generation": view.account_generation,
+                    "keyGeneration": view.handle_key_generation,
+                    "verifyingKey": hex(&gateway.handle_verifying_key()),
+                }))?
+                .into(),
+            ));
             let request = Request::new_with_init("https://do/session/install-key", &init)?;
             let response = stub.fetch_with_request(request).await?;
             if response.status_code() != 200 {
@@ -682,7 +687,8 @@ impl EngramAccountDo {
             }),
             None => serde_json::json!({"status": "unknown"}),
         };
-        self.record_read_meter(&metering_view, MeterDelta::default()).await;
+        self.record_read_meter(&metering_view, MeterDelta::default())
+            .await;
         Response::from_json(&payload)
     }
 
@@ -754,7 +760,10 @@ impl EngramAccountDo {
                 }
             }
         }
-        if matches!(preimage_admission(count, is_active_or_applied), Admission::RejectQuota) {
+        if matches!(
+            preimage_admission(count, is_active_or_applied),
+            Admission::RejectQuota
+        ) {
             return Response::error("GC plan preimage quota exceeded", 429);
         }
         if self.persist_plan_preimage(account, digest, &body).await? {
@@ -898,7 +907,8 @@ impl EngramAccountDo {
     }
 
     async fn persist_state(&self, gateway: &mut Gateway) -> Result<()> {
-        self.persist_state_with_meter(gateway, MeterDelta::default()).await
+        self.persist_state_with_meter(gateway, MeterDelta::default())
+            .await
     }
 
     async fn persist_state_with_meter(
@@ -1061,10 +1071,7 @@ impl EngramAccountDo {
             } else {
                 None
             };
-            let mut gateway = match self
-                .checkout_gateway(bootstrap.clone())
-                .await
-            {
+            let mut gateway = match self.checkout_gateway(bootstrap.clone()).await {
                 Ok(gateway) if is_reseed => gateway.with_generation_floor(
                     marker.as_ref().map_or(0, |(generation, _)| *generation),
                 ),
@@ -1075,8 +1082,7 @@ impl EngramAccountDo {
             match gateway.process_with_seed(body, now, worker_token_seed) {
                 Ok(ok) => {
                     if let GatewayOk::Reseeded {
-                        account_generation,
-                        ..
+                        account_generation, ..
                     } = &ok
                     {
                         let marker_written = self
@@ -1087,7 +1093,8 @@ impl EngramAccountDo {
                             )
                             .await?;
                         if marker_written {
-                            request_meter.r2_class_a_ops = request_meter.r2_class_a_ops.saturating_add(1);
+                            request_meter.r2_class_a_ops =
+                                request_meter.r2_class_a_ops.saturating_add(1);
                         }
                         if !marker_written {
                             self.drop_cache();
@@ -1115,22 +1122,22 @@ impl EngramAccountDo {
                         }
                         request_meter = MeterDelta::default();
                         self.state.storage().set_alarm(1000i64).await?;
-                        let reconstruction_meter = match self
-                            .reconstruct_r2_inventory(account, &mut gateway)
-                            .await
-                        {
-                            Ok(meter) => meter,
-                            Err(error) => {
-                                self.drop_cache();
-                                return Err(error);
-                            }
-                        };
+                        let reconstruction_meter =
+                            match self.reconstruct_r2_inventory(account, &mut gateway).await {
+                                Ok(meter) => meter,
+                                Err(error) => {
+                                    self.drop_cache();
+                                    return Err(error);
+                                }
+                            };
                         request_meter.add_assign(reconstruction_meter);
                     }
                     let persist_result = if matches!(ok, GatewayOk::Reseeded { .. }) {
-                        self.persist_state_uncounted(&mut gateway, request_meter).await
+                        self.persist_state_uncounted(&mut gateway, request_meter)
+                            .await
                     } else {
-                        self.persist_state_with_meter(&mut gateway, request_meter).await
+                        self.persist_state_with_meter(&mut gateway, request_meter)
+                            .await
                     };
                     if let Err(error) = persist_result {
                         self.drop_cache();
@@ -1189,7 +1196,10 @@ impl EngramAccountDo {
                         GatewayOk::DeletePending { count, plan_digest } => {
                             serde_json::json!({"ok":"delete_pending","count":count,"planDigest":hex(&plan_digest),"retry":"POST /account/<account-id>/gc-delete"})
                         }
-                        GatewayOk::GcPlanAlreadyApplied { phase, affected_count } => {
+                        GatewayOk::GcPlanAlreadyApplied {
+                            phase,
+                            affected_count,
+                        } => {
                             serde_json::json!({"ok":"gc_plan_already_applied","phase":phase,"count":affected_count})
                         }
                         GatewayOk::Unquarantined { count } => {
@@ -1244,7 +1254,9 @@ impl EngramAccountDo {
                         }),
                     };
                     self.ready_gateway(gateway);
-                    if let Some((session_ref, generation, key_generation, verifying_key)) = registration {
+                    if let Some((session_ref, generation, key_generation, verifying_key)) =
+                        registration
+                    {
                         self.push_session_registration(
                             session_ref,
                             generation,
@@ -1258,9 +1270,7 @@ impl EngramAccountDo {
                     // carried the op (bearer-less /device-auth or a
                     // WT-renewed /op): no cache layer may retain it.
                     if payload.get("token").is_some() {
-                        response
-                            .headers_mut()
-                            .set("Cache-Control", "no-store")?;
+                        response.headers_mut().set("Cache-Control", "no-store")?;
                     }
                     return Ok(response);
                 }
@@ -1292,7 +1302,10 @@ impl EngramAccountDo {
             wire_b3: required_hex::<32>(&mutation.wire_b3, "wire digest")?,
         };
         if mutation.session_ref.is_some() != mutation.claim_seq.is_some() {
-            return Response::error("session reference and claim sequence must be supplied together", 400);
+            return Response::error(
+                "session reference and claim sequence must be supplied together",
+                400,
+            );
         }
         let session_ref = mutation
             .session_ref
@@ -1373,9 +1386,12 @@ impl EngramAccountDo {
         let stub = ns.id_from_name(&name)?.get_stub()?;
         let mut init = RequestInit::new();
         init.with_method(Method::Post);
-        init.with_body(Some(serde_json::to_string(&serde_json::json!({
-            "claimSeq": claim_seq,
-        }))?.into()));
+        init.with_body(Some(
+            serde_json::to_string(&serde_json::json!({
+                "claimSeq": claim_seq,
+            }))?
+            .into(),
+        ));
         let request = Request::new_with_init("https://do/session/claim-seq", &init)?;
         let response = stub.fetch_with_request(request).await?;
         if response.status_code() != 200 {
@@ -1890,7 +1906,8 @@ impl EngramAccountDo {
                 })
             })
             .collect::<Vec<_>>();
-        self.record_read_meter(&metering_view, MeterDelta::default()).await;
+        self.record_read_meter(&metering_view, MeterDelta::default())
+            .await;
         Response::from_json(&serde_json::json!({"objects": rows}))
     }
 
@@ -1990,25 +2007,29 @@ impl EngramAccountDo {
         let session_roots_attests = gateway_view
             .session_roots_attest_info
             .values()
-            .map(|attest| serde_json::json!({
-                "signerPseudonym": hex(&attest.signer_pseudonym),
-                "receivedAtMs": attest.received_at_ms,
-                "liveCount": attest.live_count,
-                "retiredCount": attest.retired_count,
-                "rootsDigest": hex(&attest.roots_digest),
-            }))
+            .map(|attest| {
+                serde_json::json!({
+                    "signerPseudonym": hex(&attest.signer_pseudonym),
+                    "receivedAtMs": attest.received_at_ms,
+                    "liveCount": attest.live_count,
+                    "retiredCount": attest.retired_count,
+                    "rootsDigest": hex(&attest.roots_digest),
+                })
+            })
             .collect::<Vec<_>>();
         let last_session_roots_attest = gateway_view
             .session_roots_attest_info
             .values()
             .max_by_key(|attest| attest.received_at_ms)
-            .map(|attest| serde_json::json!({
-                "signerPseudonym": hex(&attest.signer_pseudonym),
-                "receivedAtMs": attest.received_at_ms,
-                "liveCount": attest.live_count,
-                "retiredCount": attest.retired_count,
-                "rootsDigest": hex(&attest.roots_digest),
-            }));
+            .map(|attest| {
+                serde_json::json!({
+                    "signerPseudonym": hex(&attest.signer_pseudonym),
+                    "receivedAtMs": attest.received_at_ms,
+                    "liveCount": attest.live_count,
+                    "retiredCount": attest.retired_count,
+                    "rootsDigest": hex(&attest.roots_digest),
+                })
+            });
         let response = Response::from_json(&serde_json::json!({
             "chainLen": gateway.snapshot().chain.len(),
             "control": control,
@@ -2045,7 +2066,8 @@ impl EngramAccountDo {
                 .collect::<Vec<_>>(),
             "sessionLastSettled": session_last_settled,
         }))?;
-        self.record_read_meter(&metering_view, MeterDelta::default()).await;
+        self.record_read_meter(&metering_view, MeterDelta::default())
+            .await;
         Ok(response)
     }
 
@@ -2060,7 +2082,8 @@ impl EngramAccountDo {
         self.drop_cache();
         let gs = self.load_state().await?.snapshot();
         let metering_view = gs.clone();
-        let mut out = Vec::new();        for wire in gs.chain.iter().skip(from_seq as usize) {
+        let mut out = Vec::new();
+        for wire in gs.chain.iter().skip(from_seq as usize) {
             out.extend_from_slice(&(wire.len() as u32).to_le_bytes());
             out.extend_from_slice(wire);
         }
@@ -2080,7 +2103,8 @@ impl EngramAccountDo {
         response
             .headers_mut()
             .set("x-engram-quarantine-count", &quarantine_count.to_string())?;
-        self.record_read_meter(&metering_view, MeterDelta::default()).await;
+        self.record_read_meter(&metering_view, MeterDelta::default())
+            .await;
         Ok(response)
     }
 }
@@ -2233,10 +2257,11 @@ fn hex_to_array<const N: usize>(s: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
-
 #[cfg(test)]
 mod tests {
-    use super::{preimage_admission, Admission};
+    use super::{gateway_error, preimage_admission, Admission};
+    use engram_core::cloud::gateway::GatewayError;
+    use engram_core::signed_req::Operation;
 
     #[test]
     fn preimage_admission_enforces_count_cap_but_exempts_live_receipts() {
@@ -2245,5 +2270,27 @@ mod tests {
         assert_eq!(preimage_admission(64, false), Admission::RejectQuota);
         assert_eq!(preimage_admission(128, false), Admission::RejectQuota);
         assert_eq!(preimage_admission(64, true), Admission::Exempt);
+    }
+
+    #[test]
+    fn reserved_retirement_operations_are_typed_not_implemented_responses() {
+        for operation in Operation::all()
+            .iter()
+            .copied()
+            .filter(|operation| (*operation as u8) >= 22)
+        {
+            assert_eq!(
+                gateway_error(&GatewayError::NotImplemented(operation)),
+                ("operation not yet available".into(), 501)
+            );
+        }
+        assert!(Operation::ManifestRetire.is_manifest_retire());
+        assert_eq!(
+            Operation::all()
+                .iter()
+                .filter(|op| op.is_manifest_retire())
+                .count(),
+            1
+        );
     }
 }

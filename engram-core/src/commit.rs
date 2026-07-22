@@ -424,12 +424,24 @@ mod decode {
         for _ in 0..data_count {
             data.push(match c.u8()? {
                 0 => DataRef::Whole { obj: objref(c)? },
-                1 => DataRef::Slice { slab: objref(c)?, offset: c.u64()?, len: c.u64()? },
+                1 => DataRef::Slice {
+                    slab: objref(c)?,
+                    offset: c.u64()?,
+                    len: c.u64()?,
+                },
                 _ => return None,
             });
         }
         let symlink_target = c.string()?;
-        Some(Item { path, kind, mode, raw_len, digest, data, symlink_target })
+        Some(Item {
+            path,
+            kind,
+            mode,
+            raw_len,
+            digest,
+            data,
+            symlink_target,
+        })
     }
 
     pub fn entry(c: &mut Cursor) -> Option<Entry> {
@@ -449,7 +461,14 @@ mod decode {
         for _ in 0..item_count {
             items.push(item(c)?);
         }
-        Some(Entry { entry_id, adapter_version, class, capture_stamp, cursor_authority, items })
+        Some(Entry {
+            entry_id,
+            adapter_version,
+            class,
+            capture_stamp,
+            cursor_authority,
+            items,
+        })
     }
 }
 
@@ -590,7 +609,11 @@ impl DataRef {
                 key_epoch: obj.key_epoch,
                 raw_len: obj.raw_len,
             }),
-            Self::Slice { slab, offset: _, len: _ } => visit(ManifestRef {
+            Self::Slice {
+                slab,
+                offset: _,
+                len: _,
+            } => visit(ManifestRef {
                 object_id: slab.object_id,
                 object_type: crate::envelope::ObjectType::Slab,
                 digest: slab.digest,
@@ -756,19 +779,16 @@ pub fn verify_manifest_plaintext_at_chain(
     chain: &[ControlRecord],
 ) -> Result<VerifiedManifest, ManifestResolveError> {
     let control_head = manifest_control_head(plaintext)?;
-    let roster = roster_at(chain, control_head)
-        .map_err(|_| ManifestResolveError::ControlHeadNotFound)?;
+    let roster =
+        roster_at(chain, control_head).map_err(|_| ManifestResolveError::ControlHeadNotFound)?;
     let authorized_keys: Vec<VerifyingKey> = roster
         .devices
         .keys()
-        .map(|key| VerifyingKey::from_bytes(key).map_err(|_| ManifestResolveError::UnauthorizedSignature))
+        .map(|key| {
+            VerifyingKey::from_bytes(key).map_err(|_| ManifestResolveError::UnauthorizedSignature)
+        })
         .collect::<Result<_, _>>()?;
-    verify_manifest_plaintext(
-        plaintext,
-        expected,
-        expected_control_head,
-        &authorized_keys,
-    )
+    verify_manifest_plaintext(plaintext, expected, expected_control_head, &authorized_keys)
 }
 
 /// Object-id-bound historical variant of [`verify_manifest_object`].
@@ -935,7 +955,10 @@ mod tests {
 
     #[test]
     fn canonical_reencode_is_byte_identical() {
-        let entries = vec![entry("a", vec![item("x", 1)]), entry("b", vec![item("y", 2)])];
+        let entries = vec![
+            entry("a", vec![item("x", 1)]),
+            entry("b", vec![item("y", 2)]),
+        ];
         let one = encode_body(&entries);
         let two = encode_body(&entries.clone());
         assert_eq!(one, two);
@@ -948,7 +971,10 @@ mod tests {
         assert!(sc.verify(&key().verifying_key()));
         assert!(sc.body_matches(&entries));
         // Header record = {header, sig}: verification needs NO body.
-        let pruned = SignedCommit { header: sc.header.clone(), sig: sc.sig };
+        let pruned = SignedCommit {
+            header: sc.header.clone(),
+            sig: sc.sig,
+        };
         assert!(pruned.verify(&key().verifying_key()));
     }
 
@@ -972,10 +998,19 @@ mod tests {
     /// sensitive to any item change.
     #[test]
     fn state_root_deterministic_and_sensitive() {
-        let a = vec![entry("a", vec![item("x", 1)]), entry("b", vec![item("y", 2)])];
-        let b = vec![entry("a", vec![item("x", 1)]), entry("b", vec![item("y", 2)])];
+        let a = vec![
+            entry("a", vec![item("x", 1)]),
+            entry("b", vec![item("y", 2)]),
+        ];
+        let b = vec![
+            entry("a", vec![item("x", 1)]),
+            entry("b", vec![item("y", 2)]),
+        ];
         assert_eq!(state_root(&a), state_root(&b));
-        let c = vec![entry("a", vec![item("x", 1)]), entry("b", vec![item("y", 3)])];
+        let c = vec![
+            entry("a", vec![item("x", 1)]),
+            entry("b", vec![item("y", 3)]),
+        ];
         assert_ne!(state_root(&a), state_root(&c));
     }
 
@@ -1127,7 +1162,11 @@ mod decode_tests {
         let key = SigningKey::from_bytes(&[0x42; 32]);
         assert!(back_sc.verify(&key.verifying_key()));
         assert!(back_sc.body_matches(&back_entries));
-        assert_eq!(back_sc.to_manifest_plaintext(&back_entries), wire, "re-encode identity");
+        assert_eq!(
+            back_sc.to_manifest_plaintext(&back_entries),
+            wire,
+            "re-encode identity"
+        );
 
         for cut in 0..wire.len() {
             assert!(
@@ -1137,7 +1176,10 @@ mod decode_tests {
         }
         let mut extended = wire.clone();
         extended.push(0);
-        assert!(decode_manifest_plaintext(&extended).is_none(), "trailing byte rejects");
+        assert!(
+            decode_manifest_plaintext(&extended).is_none(),
+            "trailing byte rejects"
+        );
     }
 
     /// Body decode enforces the reserved-variant and bound rules.

@@ -1014,9 +1014,7 @@ impl EngramStore {
     /// or None when no generation has ever reached the cloud. This is the
     /// post-publish "current head" the staleness predicate compares every
     /// staged-unpublished generation's planned `expected_head` against.
-    pub fn newest_published_generation(
-        &self,
-    ) -> Result<Option<GenerationRow>, EngramStoreError> {
+    pub fn newest_published_generation(&self) -> Result<Option<GenerationRow>, EngramStoreError> {
         let seq = self.inner.with_conn(|conn| {
             Ok(conn
                 .query_row(
@@ -1037,24 +1035,24 @@ impl EngramStore {
     /// Every staged-unpublished generation in ascending device_seq order.
     /// The post-publish and boot sweeps walk this list and re-evaluate each
     /// row's sealed-journal plan against the current published head.
-    pub fn list_unpublished_generations(
-        &self,
-    ) -> Result<Vec<GenerationRow>, EngramStoreError> {
+    pub fn list_unpublished_generations(&self) -> Result<Vec<GenerationRow>, EngramStoreError> {
         let rows = self.inner.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, published
                  FROM generations WHERE published = 0 ORDER BY device_seq ASC",
             )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)? as u64,
-                    r.get::<_, Vec<u8>>(1)?,
-                    r.get::<_, Vec<u8>>(2)?,
-                    r.get::<_, Vec<u8>>(3)?,
-                    r.get::<_, i64>(4)? as u32,
-                    r.get::<_, i64>(5)? != 0,
-                ))
-            })?.collect::<Result<Vec<_>, _>>()?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? as u64,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                        r.get::<_, Vec<u8>>(3)?,
+                        r.get::<_, i64>(4)? as u32,
+                        r.get::<_, i64>(5)? != 0,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         })?;
         Ok(rows

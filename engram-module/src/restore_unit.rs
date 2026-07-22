@@ -195,7 +195,8 @@ fn outcome_is_terminal(outcome: &Value) -> bool {
 
 fn prior_owner_is_terminal(outcomes: &[Value], module: &str) -> bool {
     outcomes.iter().any(|outcome| {
-        outcome.get("module").and_then(Value::as_str) == Some(module) && outcome_is_terminal(outcome)
+        outcome.get("module").and_then(Value::as_str) == Some(module)
+            && outcome_is_terminal(outcome)
     })
 }
 
@@ -205,9 +206,9 @@ fn replace_owner_outcome(outcomes: &mut Vec<Value>, outcome: Value) {
         .and_then(Value::as_str)
         .map(str::to_owned);
     if let Some(existing) = module.as_deref().and_then(|module| {
-        outcomes.iter_mut().find(|outcome| {
-            outcome.get("module").and_then(Value::as_str) == Some(module)
-        })
+        outcomes
+            .iter_mut()
+            .find(|outcome| outcome.get("module").and_then(Value::as_str) == Some(module))
     }) {
         *existing = outcome;
     } else {
@@ -620,8 +621,7 @@ fn execute_with_caller(
         }
         prepared.push((participant, root, source));
     }
-    verify_private_tree(&temp_root)
-        .map_err(|error| ("materialization_failed".into(), error))?;
+    verify_private_tree(&temp_root).map_err(|error| ("materialization_failed".into(), error))?;
 
     store
         .update_restore_unit_run(
@@ -708,7 +708,10 @@ fn verify_private_tree(root: &Path) -> Result<(), String> {
             .map_err(|error| format!("inspect private restore tree: {error}"))?;
         let mode = metadata.permissions().mode() & 0o7777;
         if metadata.file_type().is_symlink() {
-            return Err(format!("private restore tree contains symlink {}", path.display()));
+            return Err(format!(
+                "private restore tree contains symlink {}",
+                path.display()
+            ));
         }
         if metadata.is_dir() {
             if mode != 0o700 {
@@ -734,7 +737,10 @@ fn verify_private_tree(root: &Path) -> Result<(), String> {
                 ));
             }
         } else {
-            return Err(format!("private restore tree contains special file {}", path.display()));
+            return Err(format!(
+                "private restore tree contains special file {}",
+                path.display()
+            ));
         }
     }
     Ok(())

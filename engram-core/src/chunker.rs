@@ -73,7 +73,11 @@ impl Gear {
     /// feed's length buffered), identical boundaries to
     /// `chunk_lengths` on the concatenated input.
     pub fn stream(&self) -> StreamChunker<'_> {
-        StreamChunker { gear: self, buf: Vec::with_capacity(TARGET_CHUNK), out: Vec::new() }
+        StreamChunker {
+            gear: self,
+            buf: Vec::with_capacity(TARGET_CHUNK),
+            out: Vec::new(),
+        }
     }
 
     /// One FastCDC cut point on `data` (length of the first chunk).
@@ -194,7 +198,10 @@ mod tests {
         let d = data(16 * 1024 * 1024, 7);
         let a = gear(1).chunk_lengths(&d);
         let b = gear(2).chunk_lengths(&d);
-        assert_ne!(a, b, "keyed gear must decorrelate boundaries across accounts");
+        assert_ne!(
+            a, b,
+            "keyed gear must decorrelate boundaries across accounts"
+        );
     }
 
     /// Boundary-shift resilience — the reason CDC exists: inserting

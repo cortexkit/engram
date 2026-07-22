@@ -75,7 +75,10 @@ async fn start_daemon_inner(with_storage: bool) -> TestDaemon {
     let connection_file_path = temp_dir.join("subc-conn.json");
     let conn = ConnectionInfo {
         schema: SCHEMA_VERSION,
-        endpoints: vec![Endpoint { host: Ipv4Addr::LOCALHOST.to_string(), port }],
+        endpoints: vec![Endpoint {
+            host: Ipv4Addr::LOCALHOST.to_string(),
+            port,
+        }],
         key: generate_key().unwrap(),
         daemon_id: generate_daemon_id().unwrap(),
         pid: process::id(),
@@ -87,15 +90,21 @@ async fn start_daemon_inner(with_storage: bool) -> TestDaemon {
     let registry = std::sync::Arc::new(Registry::default());
     let mut control = ControlHandler::new(std::sync::Arc::clone(&registry));
     if with_storage {
-        control = control.with_storage_config(Some(
-            subc_core::daemon_config::StorageConfig::Sqlite { data_home: temp_dir.join("data") },
-        ));
+        control =
+            control.with_storage_config(Some(subc_core::daemon_config::StorageConfig::Sqlite {
+                data_home: temp_dir.join("data"),
+            }));
     }
     let router = std::sync::Arc::new(Router::with_control_handler(std::sync::Arc::new(control)));
     let auth = ServerAuth::new(conn.key, conn.daemon_id, conn.daemon_ver);
     let task = tokio::spawn(serve_listener(listener, router, auth));
 
-    TestDaemon { registry, connection_file_path, temp_dir, task }
+    TestDaemon {
+        registry,
+        connection_file_path,
+        temp_dir,
+        task,
+    }
 }
 
 // ---- the real module process ------------------------------------------------
@@ -145,8 +154,12 @@ async fn wait_for_registration(registry: &Registry, module_id: &str, wait: Durat
 async fn connect_consumer(connection_file_path: &Path) -> TcpStream {
     let conn = connection_file::read(connection_file_path).unwrap();
     let endpoint = conn.endpoints.first().unwrap();
-    let mut stream = TcpStream::connect((endpoint.host.as_str(), endpoint.port)).await.unwrap();
-    authenticate_client(&mut stream, &conn, Duration::from_secs(2)).await.unwrap();
+    let mut stream = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
+        .await
+        .unwrap();
+    authenticate_client(&mut stream, &conn, Duration::from_secs(2))
+        .await
+        .unwrap();
     stream
 }
 
@@ -156,7 +169,10 @@ async fn read_frame_timeout(stream: &mut TcpStream) -> subc_core::Frame {
 
 async fn read_frame_timeout_with(stream: &mut TcpStream, wait: Duration) -> subc_core::Frame {
     timeout(wait, async {
-        read_frame(stream).await.unwrap().expect("connection should stay open")
+        read_frame(stream)
+            .await
+            .unwrap()
+            .expect("connection should stay open")
     })
     .await
     .expect("timed out waiting for a frame")
@@ -192,7 +208,9 @@ async fn catalog_list(stream: &mut TcpStream, corr: u64) -> Vec<Value> {
 }
 
 async fn route_open(stream: &mut TcpStream, project_root: &Path, corr: u64) -> (u16, u32) {
-    let target = RouteTarget::ManagementSurface { module_id: MODULE_ID.to_string() };
+    let target = RouteTarget::ManagementSurface {
+        module_id: MODULE_ID.to_string(),
+    };
     let identity = BindIdentity {
         project_root: project_root.to_path_buf(),
         harness: "engram-e2e".to_string(),
@@ -293,8 +311,14 @@ async fn skeleton_round_trips_backup_status_over_the_wire() {
     assert_eq!(frame.header.ty, FrameType::Response);
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(body["result"]["enrolled"], serde_json::json!(false));
-    assert_eq!(body["result"]["stage"]["backup"], serde_json::json!("not_enrolled"));
-    assert_eq!(body["result"]["stage"]["resume"], serde_json::json!("nothing_to_publish"));
+    assert_eq!(
+        body["result"]["stage"]["backup"],
+        serde_json::json!("not_enrolled")
+    );
+    assert_eq!(
+        body["result"]["stage"]["resume"],
+        serde_json::json!("nothing_to_publish")
+    );
 }
 
 /// Stop-loudly on the wire: mutates refuse with typed errors while
@@ -431,7 +455,11 @@ async fn enroll_and_backup_over_the_wire() {
     assert_eq!(body["result"]["entries"], serde_json::json!(1));
     assert_eq!(body["result"]["published"], serde_json::json!(false));
     assert!(body["result"]["totalChunks"].as_u64().unwrap() >= 2);
-    assert_eq!(body["result"]["pinnedObjects"], serde_json::json!(0), "first run: nothing to pin");
+    assert_eq!(
+        body["result"]["pinnedObjects"],
+        serde_json::json!(0),
+        "first run: nothing to pin"
+    );
 
     // Run again: device_seq advances (the §6 per-device chain), and
     // the dedup map warmed by run 1 turns every unchanged chunk into a
@@ -450,11 +478,14 @@ async fn enroll_and_backup_over_the_wire() {
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(body["result"]["generation"], serde_json::json!(2));
     assert_eq!(
-        body["result"]["pinnedObjects"],
-        body["result"]["totalChunks"],
+        body["result"]["pinnedObjects"], body["result"]["totalChunks"],
         "unchanged content must dedup fully on the second run: {body}"
     );
-    assert_eq!(body["result"]["uploadObjects"], serde_json::json!(1), "only the manifest uploads");
+    assert_eq!(
+        body["result"]["uploadObjects"],
+        serde_json::json!(1),
+        "only the manifest uploads"
+    );
 
     // Status now: enrolled, same account.
     let frame = route_request(
@@ -467,9 +498,18 @@ async fn enroll_and_backup_over_the_wire() {
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(body["result"]["enrolled"], serde_json::json!(true));
     assert_eq!(body["result"]["account"], serde_json::json!(account));
-    assert_eq!(body["result"]["stage"]["backup"], serde_json::json!("enrolled_local_only"));
-    assert_eq!(body["result"]["stage"]["resume"], serde_json::json!("backup.publish"));
-    assert_eq!(body["result"]["lastGeneration"]["generation"], serde_json::json!(2));
+    assert_eq!(
+        body["result"]["stage"]["backup"],
+        serde_json::json!("enrolled_local_only")
+    );
+    assert_eq!(
+        body["result"]["stage"]["resume"],
+        serde_json::json!("backup.publish")
+    );
+    assert_eq!(
+        body["result"]["lastGeneration"]["generation"],
+        serde_json::json!(2)
+    );
     assert_eq!(body["result"]["staleness"], serde_json::json!("fresh"));
 
     // restore.run generation 1 into a fresh root: the ORIGINAL bytes
@@ -491,7 +531,10 @@ async fn enroll_and_backup_over_the_wire() {
     .await;
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(body["result"]["dryRun"], serde_json::json!(true));
-    assert_eq!(body["result"]["plan"][0]["action"], serde_json::json!("add"));
+    assert_eq!(
+        body["result"]["plan"][0]["action"],
+        serde_json::json!("add")
+    );
     assert!(!restore_root.exists(), "dry run must write nothing");
 
     let frame = route_request(
@@ -512,9 +555,15 @@ async fn enroll_and_backup_over_the_wire() {
     );
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(body["result"]["generation"], serde_json::json!(1));
-    assert_eq!(body["result"]["restored"], serde_json::json!(["configs/tree"]));
+    assert_eq!(
+        body["result"]["restored"],
+        serde_json::json!(["configs/tree"])
+    );
     let restored = std::fs::read(restore_root.join("configs_tree/a.toml")).unwrap();
-    assert_eq!(restored, b"alpha = 1\n", "generation-1 bytes, not the mutated file");
+    assert_eq!(
+        restored, b"alpha = 1\n",
+        "generation-1 bytes, not the mutated file"
+    );
     let big = std::fs::read(restore_root.join("configs_tree/b.bin")).unwrap();
     assert_eq!(big, vec![7u8; 100_000]);
 
@@ -590,7 +639,12 @@ async fn enroll_and_backup_over_the_wire() {
         }}),
     )
     .await;
-    assert_eq!(frame.header.ty, FrameType::Response, "{}", String::from_utf8_lossy(&frame.body));
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "{}",
+        String::from_utf8_lossy(&frame.body)
+    );
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
     let backup = body["result"]["preRestoreBackup"].as_str().unwrap();
     assert_eq!(
@@ -655,7 +709,12 @@ async fn selective_restore_filters_entries_and_fails_closed() {
         }}),
     )
     .await;
-    assert_eq!(frame.header.ty, FrameType::Response, "{}", String::from_utf8_lossy(&frame.body));
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "{}",
+        String::from_utf8_lossy(&frame.body)
+    );
 
     // Remove the large unselected payload from local staging. A selective
     // restore must not ask StagingSource for it.
@@ -677,7 +736,10 @@ async fn selective_restore_filters_entries_and_fails_closed() {
         })
         .map(|path| std::fs::remove_file(path).unwrap())
         .count();
-    assert!(removed > 0, "the unselected random WAL should have staged chunks");
+    assert!(
+        removed > 0,
+        "the unselected random WAL should have staged chunks"
+    );
 
     let selected_root = daemon.temp_dir.join("selected-restore");
     let frame = route_request(
@@ -691,10 +753,21 @@ async fn selective_restore_filters_entries_and_fails_closed() {
         }}),
     )
     .await;
-    assert_eq!(frame.header.ty, FrameType::Response, "{}", String::from_utf8_lossy(&frame.body));
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "{}",
+        String::from_utf8_lossy(&frame.body)
+    );
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
-    assert_eq!(body["result"]["paths"], serde_json::json!(["wal/selected.wal"]));
-    assert_eq!(body["result"]["restored"], serde_json::json!(["wal/selected.wal"]));
+    assert_eq!(
+        body["result"]["paths"],
+        serde_json::json!(["wal/selected.wal"])
+    );
+    assert_eq!(
+        body["result"]["restored"],
+        serde_json::json!(["wal/selected.wal"])
+    );
     assert_eq!(
         std::fs::read(selected_root.join("wal_selected.wal/selected.wal")).unwrap(),
         b"selected wal\n"
@@ -714,10 +787,18 @@ async fn selective_restore_filters_entries_and_fails_closed() {
         }}),
     )
     .await;
-    assert_eq!(frame.header.ty, FrameType::Response, "{}", String::from_utf8_lossy(&frame.body));
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "{}",
+        String::from_utf8_lossy(&frame.body)
+    );
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(body["result"]["dryRun"], serde_json::json!(true));
-    assert_eq!(body["result"]["paths"], serde_json::json!(["wal/selected.wal"]));
+    assert_eq!(
+        body["result"]["paths"],
+        serde_json::json!(["wal/selected.wal"])
+    );
     assert!(body["result"]["plan"]
         .as_array()
         .unwrap()
@@ -742,8 +823,14 @@ async fn selective_restore_filters_entries_and_fails_closed() {
     assert_eq!(frame.header.ty, FrameType::Error);
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(body["code"], serde_json::json!("restore_paths_unmatched"));
-    assert!(body["message"].as_str().unwrap().contains("wal/missing.wal"));
-    assert_eq!(std::fs::read(unmatched_root.join("sentinel")).unwrap(), b"keep");
+    assert!(body["message"]
+        .as_str()
+        .unwrap()
+        .contains("wal/missing.wal"));
+    assert_eq!(
+        std::fs::read(unmatched_root.join("sentinel")).unwrap(),
+        b"keep"
+    );
 
     let empty_root = daemon.temp_dir.join("empty-restore");
     std::fs::create_dir_all(&empty_root).unwrap();
@@ -830,8 +917,16 @@ async fn live_cloud_backup_publishes() {
         String::from_utf8_lossy(&frame.body)
     );
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
-    assert_eq!(body["result"]["published"], serde_json::json!(true), "{body}");
-    assert_eq!(body["result"]["cloud"]["ok"], serde_json::json!("head_cas"), "{body}");
+    assert_eq!(
+        body["result"]["published"],
+        serde_json::json!(true),
+        "{body}"
+    );
+    assert_eq!(
+        body["result"]["cloud"]["ok"],
+        serde_json::json!("head_cas"),
+        "{body}"
+    );
 
     // THE POINT OF THE PRODUCT: delete every locally staged object
     // (simulating a fresh machine that only holds the keystore +
@@ -860,7 +955,10 @@ async fn live_cloud_backup_publishes() {
         String::from_utf8_lossy(&frame.body)
     );
     let restored = std::fs::read(restore_root.join("configs_tree/live.txt")).unwrap();
-    assert_eq!(restored, b"live cloud bytes\n", "cloud round trip is byte-identical");
+    assert_eq!(
+        restored, b"live cloud bytes\n",
+        "cloud round trip is byte-identical"
+    );
 
     // ---- STAGED-DIR RETENTION ----------------------------------------
     // A second cloud publication sweeps the FIRST generation's staging
@@ -879,7 +977,12 @@ async fn live_cloud_backup_publishes() {
         }}),
     )
     .await;
-    assert_eq!(frame.header.ty, FrameType::Response, "{}", String::from_utf8_lossy(&frame.body));
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "{}",
+        String::from_utf8_lossy(&frame.body)
+    );
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(body["result"]["published"], serde_json::json!(true));
     let staging_root2 = daemon.temp_dir.join("data/cortexkit/engram/staging");
@@ -887,7 +990,11 @@ async fn live_cloud_backup_publishes() {
         .map(|rd| rd.flatten().count())
         .into_iter()
         .collect();
-    assert_eq!(remaining, vec![1], "only the newest published staging dir survives");
+    assert_eq!(
+        remaining,
+        vec![1],
+        "only the newest published staging dir survives"
+    );
 
     let g1_root = daemon.temp_dir.join("g1-after-retention");
     let frame = route_request(
@@ -1097,12 +1204,20 @@ async fn verify_catches_corruption() {
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(body["result"]["ok"], serde_json::json!(true));
     assert!(body["result"]["chunksChecked"].as_u64().unwrap() >= 1);
-    assert!(body["result"]["scope"].as_str().unwrap().starts_with("FULL"));
+    assert!(body["result"]["scope"]
+        .as_str()
+        .unwrap()
+        .starts_with("FULL"));
 
     // Corrupt one staged chunk on disk (flip a ciphertext byte —
     // stock storage would serve it happily; the AEAD must not).
     let staging_root = daemon.temp_dir.join("data/cortexkit/engram/staging");
-    let pub_dir = std::fs::read_dir(&staging_root).unwrap().next().unwrap().unwrap().path();
+    let pub_dir = std::fs::read_dir(&staging_root)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
     let chunk = std::fs::read_dir(&pub_dir)
         .unwrap()
         .flatten()
@@ -1125,7 +1240,11 @@ async fn verify_catches_corruption() {
     )
     .await;
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
-    assert_eq!(body["result"]["ok"], serde_json::json!(false), "corruption must fail verify");
+    assert_eq!(
+        body["result"]["ok"],
+        serde_json::json!(false),
+        "corruption must fail verify"
+    );
     let failures = body["result"]["failures"].as_array().unwrap();
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0]["path"], serde_json::json!("data.bin"));
@@ -1180,7 +1299,11 @@ async fn fleet_discovery_backup() {
         String::from_utf8_lossy(&frame.body)
     );
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
-    assert_eq!(body["result"]["entries"], serde_json::json!(1), "alpha's docs entry");
+    assert_eq!(
+        body["result"]["entries"],
+        serde_json::json!(1),
+        "alpha's docs entry"
+    );
     let fleet = body["result"]["fleet"].as_array().unwrap();
     let statuses: Vec<(String, String)> = fleet
         .iter()
@@ -1216,7 +1339,6 @@ async fn fleet_discovery_backup() {
     let restored = std::fs::read(restore_root.join("alphamod_docs/readme.md")).unwrap();
     assert_eq!(restored, b"alpha docs\n");
 }
-
 
 /// Repro for the production teardown class (three health kills on
 /// 2026-07-20): the supervisor's health probe must answer within its 5s
@@ -1300,7 +1422,10 @@ async fn health_probe_answers_while_a_wire_publish_is_in_flight() {
         "idle probe must answer: {}",
         String::from_utf8_lossy(&frame.body)
     );
-    assert!(started.elapsed() < Duration::from_secs(5), "idle probe was already slow");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "idle probe was already slow"
+    );
     eprintln!("[repro] idle probe ok in {:?}", started.elapsed());
 
     // Fire backup.publish WITHOUT waiting for its response.
@@ -1323,40 +1448,43 @@ async fn health_probe_answers_while_a_wire_publish_is_in_flight() {
     // Hammer supervisor health probes through the daemon while the
     // publish sits in flight. Every probe must answer well inside the
     // 5s supervisor deadline; three misses is a production teardown.
-        let mut saw_in_flight_metric = false;
-        for i in 0u64..35 {
-            sleep(Duration::from_millis(2000)).await;
-            let started = Instant::now();
-            let frame = control_rpc(
-                &mut probe_stream,
-                100 + i,
-                serde_json::json!({ "op": "supervisor.health_probe", "module_id": MODULE_ID }),
-            )
-            .await;
-            let elapsed = started.elapsed();
-            eprintln!("[repro] probe {i} answered as {:?} in {elapsed:?}", frame.header.ty);
-            assert_eq!(
-                frame.header.ty,
-                FrameType::Response,
-                "probe {i} errored while a publish was in flight: {}",
-                String::from_utf8_lossy(&frame.body)
-            );
-            assert!(
-                elapsed < Duration::from_secs(5),
-                "probe {i} took {elapsed:?} — the supervisor would have counted a failure"
-            );
-            // The wedged-op metric must surface the stuck publish (name +
-            // age) so `ck health` shows a wedge instead of a waiting client
-            // discovering it.
-            let body = String::from_utf8_lossy(&frame.body);
-            if body.contains("oldestOpMethod") && body.contains("backup.publish") {
-                saw_in_flight_metric = true;
-            }
-        }
-        assert!(
-            saw_in_flight_metric,
-            "no probe reported the in-flight backup.publish via oldestOpMethod"
+    let mut saw_in_flight_metric = false;
+    for i in 0u64..35 {
+        sleep(Duration::from_millis(2000)).await;
+        let started = Instant::now();
+        let frame = control_rpc(
+            &mut probe_stream,
+            100 + i,
+            serde_json::json!({ "op": "supervisor.health_probe", "module_id": MODULE_ID }),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        eprintln!(
+            "[repro] probe {i} answered as {:?} in {elapsed:?}",
+            frame.header.ty
         );
+        assert_eq!(
+            frame.header.ty,
+            FrameType::Response,
+            "probe {i} errored while a publish was in flight: {}",
+            String::from_utf8_lossy(&frame.body)
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "probe {i} took {elapsed:?} — the supervisor would have counted a failure"
+        );
+        // The wedged-op metric must surface the stuck publish (name +
+        // age) so `ck health` shows a wedge instead of a waiting client
+        // discovering it.
+        let body = String::from_utf8_lossy(&frame.body);
+        if body.contains("oldestOpMethod") && body.contains("backup.publish") {
+            saw_in_flight_metric = true;
+        }
+    }
+    assert!(
+        saw_in_flight_metric,
+        "no probe reported the in-flight backup.publish via oldestOpMethod"
+    );
 
     // The publish eventually fails against the dead mock — that error
     // (not a hang, not a dropped frame) must still arrive on the wire.
@@ -1375,6 +1503,10 @@ async fn health_probe_answers_while_a_wire_publish_is_in_flight() {
     })
     .await
     .expect("publish must terminate on the wire, never hang");
-    assert_eq!(frame.header.ty, FrameType::Error, "mock cloud cannot succeed");
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Error,
+        "mock cloud cannot succeed"
+    );
     mock.join().unwrap();
 }

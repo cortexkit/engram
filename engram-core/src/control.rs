@@ -133,12 +133,20 @@ pub fn encode_record(parent: &[u8; 32], seq: u64, signer: &[u8; 32], body: &Reco
             e.extend_from_slice(wrapper_locator);
             e.extend_from_slice(&ts.to_le_bytes());
         }
-        RecordBody::RosterAdd { new_pubkey, device_pseudonym, ts } => {
+        RecordBody::RosterAdd {
+            new_pubkey,
+            device_pseudonym,
+            ts,
+        } => {
             e.extend_from_slice(new_pubkey);
             e.extend_from_slice(device_pseudonym);
             e.extend_from_slice(&ts.to_le_bytes());
         }
-        RecordBody::RosterRevoke { revoked_pubkey, reason_class, ts } => {
+        RecordBody::RosterRevoke {
+            revoked_pubkey,
+            reason_class,
+            ts,
+        } => {
             e.extend_from_slice(revoked_pubkey);
             e.push(*reason_class);
             e.extend_from_slice(&ts.to_le_bytes());
@@ -171,12 +179,21 @@ pub fn encode_record(parent: &[u8; 32], seq: u64, signer: &[u8; 32], body: &Reco
             e.extend_from_slice(&wrapper_epoch.to_le_bytes());
             e.extend_from_slice(&ts.to_le_bytes());
         }
-        RecordBody::GcPlan { plan_digest, sweep_epoch, ts } => {
+        RecordBody::GcPlan {
+            plan_digest,
+            sweep_epoch,
+            ts,
+        } => {
             e.extend_from_slice(plan_digest);
             e.extend_from_slice(&sweep_epoch.to_le_bytes());
             e.extend_from_slice(&ts.to_le_bytes());
         }
-        RecordBody::RosterRekey { old_pubkey, new_pubkey, device_pseudonym, ts } => {
+        RecordBody::RosterRekey {
+            old_pubkey,
+            new_pubkey,
+            device_pseudonym,
+            ts,
+        } => {
             e.extend_from_slice(old_pubkey);
             e.extend_from_slice(new_pubkey);
             e.extend_from_slice(device_pseudonym);
@@ -304,7 +321,13 @@ pub fn record_from_bytes(wire: &[u8]) -> Option<ControlRecord> {
     }
 
     let sig: [u8; 64] = sig_bytes.try_into().ok()?;
-    let record = ControlRecord { parent, seq, signer_pubkey, body, sig };
+    let record = ControlRecord {
+        parent,
+        seq,
+        signer_pubkey,
+        body,
+        sig,
+    };
     // Round-trip guarantee: the wire we accept re-encodes byte-equal.
     if record_to_bytes(&record) != wire {
         return None;
@@ -322,7 +345,13 @@ pub fn sign_record(
     let signer_pubkey = key.verifying_key().to_bytes();
     let canonical = encode_record(&parent, seq, &signer_pubkey, &body);
     let sig = key.sign(&record_digest(&canonical)).to_bytes();
-    ControlRecord { parent, seq, signer_pubkey, body, sig }
+    ControlRecord {
+        parent,
+        seq,
+        signer_pubkey,
+        body,
+        sig,
+    }
 }
 
 /// The roster state after replaying a verified chain prefix.
@@ -345,18 +374,34 @@ pub struct RosterState {
 pub enum ChainError {
     /// First record is not GENESIS, or GENESIS appears later.
     BadGenesis,
-    SeqGap { expected: u64, got: u64 },
-    ParentMismatch { seq: u64 },
-    BadSignature { seq: u64 },
+    SeqGap {
+        expected: u64,
+        got: u64,
+    },
+    ParentMismatch {
+        seq: u64,
+    },
+    BadSignature {
+        seq: u64,
+    },
     /// Signer not authorized for this record type at this seq.
-    UnauthorizedSigner { seq: u64 },
+    UnauthorizedSigner {
+        seq: u64,
+    },
     /// ROSTER_REKEY violations: wrong signer, changed pseudonym,
     /// rekey of a revoked/unknown key.
-    BadRekey { seq: u64 },
+    BadRekey {
+        seq: u64,
+    },
     /// Structural rule violations (epoch regression, duplicate key...).
-    Invalid { seq: u64, why: &'static str },
+    Invalid {
+        seq: u64,
+        why: &'static str,
+    },
     /// The requested historical control head is not present in the chain.
-    HeadNotFound { head: [u8; 32] },
+    HeadNotFound {
+        head: [u8; 32],
+    },
 }
 
 /// Replay a chain once, optionally retaining the roster at one record hash.
@@ -373,7 +418,10 @@ fn replay_chain(
     for (i, r) in records.iter().enumerate() {
         let seq = i as u64;
         if r.seq != seq {
-            return Err(ChainError::SeqGap { expected: seq, got: r.seq });
+            return Err(ChainError::SeqGap {
+                expected: seq,
+                got: r.seq,
+            });
         }
         if r.parent != expected_parent {
             return Err(ChainError::ParentMismatch { seq });
@@ -388,8 +436,7 @@ fn replay_chain(
         let digest = record_digest(&canonical);
         let vk = VerifyingKey::from_bytes(&r.signer_pubkey)
             .map_err(|_| ChainError::BadSignature { seq })?;
-        let sig =
-            Signature::from_slice(&r.sig).map_err(|_| ChainError::BadSignature { seq })?;
+        let sig = Signature::from_slice(&r.sig).map_err(|_| ChainError::BadSignature { seq })?;
         if vk.verify(&digest, &sig).is_err() {
             return Err(ChainError::BadSignature { seq });
         }
@@ -416,15 +463,25 @@ fn replay_chain(
                 state.wrapper_locator = *wrapper_locator;
                 state.key_epoch = 0;
             }
-            RecordBody::RosterAdd { new_pubkey, device_pseudonym, .. } => {
+            RecordBody::RosterAdd {
+                new_pubkey,
+                device_pseudonym,
+                ..
+            } => {
                 if !state.devices.contains_key(&r.signer_pubkey) {
                     return Err(ChainError::UnauthorizedSigner { seq });
                 }
                 if state.devices.contains_key(new_pubkey) {
-                    return Err(ChainError::Invalid { seq, why: "key already enrolled" });
+                    return Err(ChainError::Invalid {
+                        seq,
+                        why: "key already enrolled",
+                    });
                 }
                 if state.devices.values().any(|p| p == device_pseudonym) {
-                    return Err(ChainError::Invalid { seq, why: "pseudonym already bound" });
+                    return Err(ChainError::Invalid {
+                        seq,
+                        why: "pseudonym already bound",
+                    });
                 }
                 state.devices.insert(*new_pubkey, *device_pseudonym);
             }
@@ -433,7 +490,10 @@ fn replay_chain(
                     return Err(ChainError::UnauthorizedSigner { seq });
                 }
                 if state.devices.remove(revoked_pubkey).is_none() {
-                    return Err(ChainError::Invalid { seq, why: "revoking unknown key" });
+                    return Err(ChainError::Invalid {
+                        seq,
+                        why: "revoking unknown key",
+                    });
                 }
                 // A device may revoke itself (lost-device flow runs
                 // from another device; self-revoke is decommission).
@@ -449,11 +509,16 @@ fn replay_chain(
                     return Err(ChainError::UnauthorizedSigner { seq });
                 }
                 if *new_key_epoch != state.key_epoch + 1 {
-                    return Err(ChainError::Invalid { seq, why: "epoch must advance by one" });
+                    return Err(ChainError::Invalid {
+                        seq,
+                        why: "epoch must advance by one",
+                    });
                 }
                 state.key_epoch = *new_key_epoch;
                 state.recovery_authority = *new_recovery_authority_pubkey;
-                state.bmk_commitments.insert(*new_key_epoch, *bmk_commitment);
+                state
+                    .bmk_commitments
+                    .insert(*new_key_epoch, *bmk_commitment);
                 state.wrapper_locator = *new_wrapper_locator;
             }
             RecordBody::RecoveryReset {
@@ -469,10 +534,16 @@ fn replay_chain(
                     return Err(ChainError::UnauthorizedSigner { seq });
                 }
                 if *recovery_authority_pubkey != state.recovery_authority {
-                    return Err(ChainError::Invalid { seq, why: "audit field must name the verifying authority" });
+                    return Err(ChainError::Invalid {
+                        seq,
+                        why: "audit field must name the verifying authority",
+                    });
                 }
                 if state.devices.values().any(|p| p == device_pseudonym) {
-                    return Err(ChainError::Invalid { seq, why: "reset pseudonym must be fresh" });
+                    return Err(ChainError::Invalid {
+                        seq,
+                        why: "reset pseudonym must be fresh",
+                    });
                 }
                 state.devices.insert(*new_device_pubkey, *device_pseudonym);
             }
@@ -481,7 +552,12 @@ fn replay_chain(
                     return Err(ChainError::UnauthorizedSigner { seq });
                 }
             }
-            RecordBody::RosterRekey { old_pubkey, new_pubkey, device_pseudonym, .. } => {
+            RecordBody::RosterRekey {
+                old_pubkey,
+                new_pubkey,
+                device_pseudonym,
+                ..
+            } => {
                 // Signed by the OLD key (possession continuity); the
                 // old key leaves the roster, the new key inherits the
                 // SAME pseudonym.
@@ -495,7 +571,10 @@ fn replay_chain(
                     return Err(ChainError::BadRekey { seq }); // pseudonym must not change
                 }
                 if state.devices.contains_key(new_pubkey) {
-                    return Err(ChainError::Invalid { seq, why: "rekey target already enrolled" });
+                    return Err(ChainError::Invalid {
+                        seq,
+                        why: "rekey target already enrolled",
+                    });
                 }
                 state.devices.remove(old_pubkey);
                 state.devices.insert(*new_pubkey, *device_pseudonym);
@@ -580,47 +659,75 @@ mod tests {
         let d3 = key(4); // recovery-reset device
 
         let mut chain = vec![genesis(&d1, &rec1)];
-        extend(&mut chain, &d1, RecordBody::RosterAdd {
-            new_pubkey: pk(&d2),
-            device_pseudonym: [0x02; 16],
-            ts: 2,
-        });
-        extend(&mut chain, &d2, RecordBody::RosterRekey {
-            old_pubkey: pk(&d2),
-            new_pubkey: pk(&d2_new),
-            device_pseudonym: [0x02; 16],
-            ts: 3,
-        });
-        extend(&mut chain, &d1, RecordBody::KeyRotate {
-            new_key_epoch: 1,
-            new_wrapper_locator: [0xDD; 32],
-            new_wrapper_ct_hash: [0xEE; 32],
-            new_recovery_authority_pubkey: pk(&rec2),
-            bmk_commitment: bmk_commitment(&[0xBB; 16], 1, &[0x43; 32]),
-            ts: 4,
-        });
-        extend(&mut chain, &d1, RecordBody::GcPlan {
-            plan_digest: [0xF0; 32],
-            sweep_epoch: 1,
-            ts: 5,
-        });
-        extend(&mut chain, &d1, RecordBody::RosterRevoke {
-            revoked_pubkey: pk(&d2_new),
-            reason_class: 1,
-            ts: 6,
-        });
-        extend(&mut chain, &rec2, RecordBody::RecoveryReset {
-            new_device_pubkey: pk(&d3),
-            device_pseudonym: [0x03; 16],
-            recovery_authority_pubkey: pk(&rec2),
-            wrapper_epoch: 2,
-            ts: 7,
-        });
+        extend(
+            &mut chain,
+            &d1,
+            RecordBody::RosterAdd {
+                new_pubkey: pk(&d2),
+                device_pseudonym: [0x02; 16],
+                ts: 2,
+            },
+        );
+        extend(
+            &mut chain,
+            &d2,
+            RecordBody::RosterRekey {
+                old_pubkey: pk(&d2),
+                new_pubkey: pk(&d2_new),
+                device_pseudonym: [0x02; 16],
+                ts: 3,
+            },
+        );
+        extend(
+            &mut chain,
+            &d1,
+            RecordBody::KeyRotate {
+                new_key_epoch: 1,
+                new_wrapper_locator: [0xDD; 32],
+                new_wrapper_ct_hash: [0xEE; 32],
+                new_recovery_authority_pubkey: pk(&rec2),
+                bmk_commitment: bmk_commitment(&[0xBB; 16], 1, &[0x43; 32]),
+                ts: 4,
+            },
+        );
+        extend(
+            &mut chain,
+            &d1,
+            RecordBody::GcPlan {
+                plan_digest: [0xF0; 32],
+                sweep_epoch: 1,
+                ts: 5,
+            },
+        );
+        extend(
+            &mut chain,
+            &d1,
+            RecordBody::RosterRevoke {
+                revoked_pubkey: pk(&d2_new),
+                reason_class: 1,
+                ts: 6,
+            },
+        );
+        extend(
+            &mut chain,
+            &rec2,
+            RecordBody::RecoveryReset {
+                new_device_pubkey: pk(&d3),
+                device_pseudonym: [0x03; 16],
+                recovery_authority_pubkey: pk(&rec2),
+                wrapper_epoch: 2,
+                ts: 7,
+            },
+        );
 
         let state = verify_chain(&chain).unwrap();
         assert_eq!(state.key_epoch, 1);
         assert_eq!(state.recovery_authority, pk(&rec2));
-        assert_eq!(state.devices.len(), 2, "d1 + reset device (d2 lineage revoked)");
+        assert_eq!(
+            state.devices.len(),
+            2,
+            "d1 + reset device (d2 lineage revoked)"
+        );
         assert_eq!(state.devices[&pk(&d1)], [0x01; 16]);
         assert_eq!(state.devices[&pk(&d3)], [0x03; 16]);
         assert_eq!(state.head_seq, 6);
@@ -634,16 +741,24 @@ mod tests {
         let recovery = key(9);
         let mut chain = vec![genesis(&d1, &recovery)];
         let h1 = record_hash(&chain[0]);
-        extend(&mut chain, &d1, RecordBody::RosterAdd {
-            new_pubkey: pk(&d2),
-            device_pseudonym: [0x02; 16],
-            ts: 2,
-        });
-        extend(&mut chain, &d2, RecordBody::RosterRevoke {
-            revoked_pubkey: pk(&d1),
-            reason_class: 1,
-            ts: 3,
-        });
+        extend(
+            &mut chain,
+            &d1,
+            RecordBody::RosterAdd {
+                new_pubkey: pk(&d2),
+                device_pseudonym: [0x02; 16],
+                ts: 2,
+            },
+        );
+        extend(
+            &mut chain,
+            &d2,
+            RecordBody::RosterRevoke {
+                revoked_pubkey: pk(&d1),
+                reason_class: 1,
+                ts: 3,
+            },
+        );
         let historical = roster_at(&chain, h1).unwrap();
         assert!(historical.devices.contains_key(&pk(&d1)));
         assert!(!verify_chain(&chain).unwrap().devices.contains_key(&pk(&d1)));
@@ -660,22 +775,30 @@ mod tests {
         let d1_new = key(5);
         let rec = key(9);
         let mut chain = vec![genesis(&d1, &rec)];
-        extend(&mut chain, &d1, RecordBody::RosterRekey {
-            old_pubkey: pk(&d1),
-            new_pubkey: pk(&d1_new),
-            device_pseudonym: [0x01; 16],
-            ts: 2,
-        });
+        extend(
+            &mut chain,
+            &d1,
+            RecordBody::RosterRekey {
+                old_pubkey: pk(&d1),
+                new_pubkey: pk(&d1_new),
+                device_pseudonym: [0x01; 16],
+                ts: 2,
+            },
+        );
         let state = verify_chain(&chain).unwrap();
         assert_eq!(state.devices[&pk(&d1_new)], [0x01; 16], "same pseudonym");
         assert!(!state.devices.contains_key(&pk(&d1)));
 
         // The OLD key signing anything after its rekey fails.
-        extend(&mut chain, &d1, RecordBody::GcPlan {
-            plan_digest: [1; 32],
-            sweep_epoch: 1,
-            ts: 3,
-        });
+        extend(
+            &mut chain,
+            &d1,
+            RecordBody::GcPlan {
+                plan_digest: [1; 32],
+                sweep_epoch: 1,
+                ts: 3,
+            },
+        );
         assert_eq!(
             verify_chain(&chain),
             Err(ChainError::UnauthorizedSigner { seq: 2 })
@@ -692,47 +815,71 @@ mod tests {
 
         // (a) signed by a key other than old_pubkey
         let mut chain = vec![genesis(&d1, &rec)];
-        extend(&mut chain, &d1, RecordBody::RosterAdd {
-            new_pubkey: pk(&d2),
-            device_pseudonym: [0x02; 16],
-            ts: 2,
-        });
-        extend(&mut chain, &d2, RecordBody::RosterRekey {
-            old_pubkey: pk(&d1), // claims d1, signed by d2
-            new_pubkey: pk(&d1_new),
-            device_pseudonym: [0x01; 16],
-            ts: 3,
-        });
+        extend(
+            &mut chain,
+            &d1,
+            RecordBody::RosterAdd {
+                new_pubkey: pk(&d2),
+                device_pseudonym: [0x02; 16],
+                ts: 2,
+            },
+        );
+        extend(
+            &mut chain,
+            &d2,
+            RecordBody::RosterRekey {
+                old_pubkey: pk(&d1), // claims d1, signed by d2
+                new_pubkey: pk(&d1_new),
+                device_pseudonym: [0x01; 16],
+                ts: 3,
+            },
+        );
         assert_eq!(verify_chain(&chain), Err(ChainError::BadRekey { seq: 2 }));
 
         // (b) changed pseudonym
         let mut chain = vec![genesis(&d1, &rec)];
-        extend(&mut chain, &d1, RecordBody::RosterRekey {
-            old_pubkey: pk(&d1),
-            new_pubkey: pk(&d1_new),
-            device_pseudonym: [0x77; 16], // not d1's pseudonym
-            ts: 2,
-        });
+        extend(
+            &mut chain,
+            &d1,
+            RecordBody::RosterRekey {
+                old_pubkey: pk(&d1),
+                new_pubkey: pk(&d1_new),
+                device_pseudonym: [0x77; 16], // not d1's pseudonym
+                ts: 2,
+            },
+        );
         assert_eq!(verify_chain(&chain), Err(ChainError::BadRekey { seq: 1 }));
 
         // (c) rekey of a revoked key
         let mut chain = vec![genesis(&d1, &rec)];
-        extend(&mut chain, &d1, RecordBody::RosterAdd {
-            new_pubkey: pk(&d2),
-            device_pseudonym: [0x02; 16],
-            ts: 2,
-        });
-        extend(&mut chain, &d1, RecordBody::RosterRevoke {
-            revoked_pubkey: pk(&d2),
-            reason_class: 0,
-            ts: 3,
-        });
-        extend(&mut chain, &d2, RecordBody::RosterRekey {
-            old_pubkey: pk(&d2),
-            new_pubkey: pk(&d1_new),
-            device_pseudonym: [0x02; 16],
-            ts: 4,
-        });
+        extend(
+            &mut chain,
+            &d1,
+            RecordBody::RosterAdd {
+                new_pubkey: pk(&d2),
+                device_pseudonym: [0x02; 16],
+                ts: 2,
+            },
+        );
+        extend(
+            &mut chain,
+            &d1,
+            RecordBody::RosterRevoke {
+                revoked_pubkey: pk(&d2),
+                reason_class: 0,
+                ts: 3,
+            },
+        );
+        extend(
+            &mut chain,
+            &d2,
+            RecordBody::RosterRekey {
+                old_pubkey: pk(&d2),
+                new_pubkey: pk(&d1_new),
+                device_pseudonym: [0x02; 16],
+                ts: 4,
+            },
+        );
         assert_eq!(verify_chain(&chain), Err(ChainError::BadRekey { seq: 3 }));
     }
 
@@ -746,42 +893,68 @@ mod tests {
 
         // Revoked key's later record fails at ITS seq.
         let mut chain = vec![genesis(&d1, &rec1)];
-        extend(&mut chain, &d1, RecordBody::RosterAdd {
-            new_pubkey: pk(&d2),
-            device_pseudonym: [0x02; 16],
-            ts: 2,
-        });
-        extend(&mut chain, &d1, RecordBody::RosterRevoke {
-            revoked_pubkey: pk(&d2),
-            reason_class: 0,
-            ts: 3,
-        });
-        extend(&mut chain, &d2, RecordBody::GcPlan {
-            plan_digest: [1; 32],
-            sweep_epoch: 1,
-            ts: 4,
-        });
-        assert_eq!(verify_chain(&chain), Err(ChainError::UnauthorizedSigner { seq: 3 }));
+        extend(
+            &mut chain,
+            &d1,
+            RecordBody::RosterAdd {
+                new_pubkey: pk(&d2),
+                device_pseudonym: [0x02; 16],
+                ts: 2,
+            },
+        );
+        extend(
+            &mut chain,
+            &d1,
+            RecordBody::RosterRevoke {
+                revoked_pubkey: pk(&d2),
+                reason_class: 0,
+                ts: 3,
+            },
+        );
+        extend(
+            &mut chain,
+            &d2,
+            RecordBody::GcPlan {
+                plan_digest: [1; 32],
+                sweep_epoch: 1,
+                ts: 4,
+            },
+        );
+        assert_eq!(
+            verify_chain(&chain),
+            Err(ChainError::UnauthorizedSigner { seq: 3 })
+        );
 
         // RECOVERY_RESET by a ROTATED-OUT authority fails; by the
         // current one succeeds (tested in the all-types chain).
         let mut chain = vec![genesis(&d1, &rec1)];
-        extend(&mut chain, &d1, RecordBody::KeyRotate {
-            new_key_epoch: 1,
-            new_wrapper_locator: [0xDD; 32],
-            new_wrapper_ct_hash: [0xEE; 32],
-            new_recovery_authority_pubkey: pk(&rec2),
-            bmk_commitment: bmk_commitment(&[0xBB; 16], 1, &[0x43; 32]),
-            ts: 2,
-        });
-        extend(&mut chain, &rec1, RecordBody::RecoveryReset {
-            new_device_pubkey: pk(&d3),
-            device_pseudonym: [0x03; 16],
-            recovery_authority_pubkey: pk(&rec1),
-            wrapper_epoch: 2,
-            ts: 3,
-        });
-        assert_eq!(verify_chain(&chain), Err(ChainError::UnauthorizedSigner { seq: 2 }));
+        extend(
+            &mut chain,
+            &d1,
+            RecordBody::KeyRotate {
+                new_key_epoch: 1,
+                new_wrapper_locator: [0xDD; 32],
+                new_wrapper_ct_hash: [0xEE; 32],
+                new_recovery_authority_pubkey: pk(&rec2),
+                bmk_commitment: bmk_commitment(&[0xBB; 16], 1, &[0x43; 32]),
+                ts: 2,
+            },
+        );
+        extend(
+            &mut chain,
+            &rec1,
+            RecordBody::RecoveryReset {
+                new_device_pubkey: pk(&d3),
+                device_pseudonym: [0x03; 16],
+                recovery_authority_pubkey: pk(&rec1),
+                wrapper_epoch: 2,
+                ts: 3,
+            },
+        );
+        assert_eq!(
+            verify_chain(&chain),
+            Err(ChainError::UnauthorizedSigner { seq: 2 })
+        );
     }
 
     #[test]
@@ -793,42 +966,65 @@ mod tests {
         assert_eq!(verify_chain(&[]), Err(ChainError::BadGenesis));
 
         // Non-genesis first record.
-        let stray = sign_record([0; 32], 0, &d1, RecordBody::GcPlan {
-            plan_digest: [1; 32],
-            sweep_epoch: 1,
-            ts: 1,
-        });
+        let stray = sign_record(
+            [0; 32],
+            0,
+            &d1,
+            RecordBody::GcPlan {
+                plan_digest: [1; 32],
+                sweep_epoch: 1,
+                ts: 1,
+            },
+        );
         assert_eq!(verify_chain(&[stray]), Err(ChainError::BadGenesis));
 
         // Seq gap.
         let g = genesis(&d1, &rec);
-        let mut r2 = sign_record(record_hash(&g), 2, &d1, RecordBody::GcPlan {
-            plan_digest: [1; 32],
-            sweep_epoch: 1,
-            ts: 2,
-        });
+        let mut r2 = sign_record(
+            record_hash(&g),
+            2,
+            &d1,
+            RecordBody::GcPlan {
+                plan_digest: [1; 32],
+                sweep_epoch: 1,
+                ts: 2,
+            },
+        );
         assert_eq!(
             verify_chain(&[g.clone(), r2.clone()]),
-            Err(ChainError::SeqGap { expected: 1, got: 2 })
+            Err(ChainError::SeqGap {
+                expected: 1,
+                got: 2
+            })
         );
 
         // Parent mismatch.
-        r2 = sign_record([0x11; 32], 1, &d1, RecordBody::GcPlan {
-            plan_digest: [1; 32],
-            sweep_epoch: 1,
-            ts: 2,
-        });
+        r2 = sign_record(
+            [0x11; 32],
+            1,
+            &d1,
+            RecordBody::GcPlan {
+                plan_digest: [1; 32],
+                sweep_epoch: 1,
+                ts: 2,
+            },
+        );
         assert_eq!(
             verify_chain(&[g.clone(), r2]),
             Err(ChainError::ParentMismatch { seq: 1 })
         );
 
         // Tampered body → bad signature.
-        let mut r3 = sign_record(record_hash(&g), 1, &d1, RecordBody::GcPlan {
-            plan_digest: [1; 32],
-            sweep_epoch: 1,
-            ts: 2,
-        });
+        let mut r3 = sign_record(
+            record_hash(&g),
+            1,
+            &d1,
+            RecordBody::GcPlan {
+                plan_digest: [1; 32],
+                sweep_epoch: 1,
+                ts: 2,
+            },
+        );
         if let RecordBody::GcPlan { sweep_epoch, .. } = &mut r3.body {
             *sweep_epoch = 99;
         }
@@ -839,14 +1035,18 @@ mod tests {
 
         // Epoch regression / skip.
         let mut chain = vec![g];
-        extend(&mut chain, &d1, RecordBody::KeyRotate {
-            new_key_epoch: 5, // must be 1
-            new_wrapper_locator: [0xDD; 32],
-            new_wrapper_ct_hash: [0xEE; 32],
-            new_recovery_authority_pubkey: pk(&rec),
-            bmk_commitment: [0; 32],
-            ts: 2,
-        });
+        extend(
+            &mut chain,
+            &d1,
+            RecordBody::KeyRotate {
+                new_key_epoch: 5, // must be 1
+                new_wrapper_locator: [0xDD; 32],
+                new_wrapper_ct_hash: [0xEE; 32],
+                new_recovery_authority_pubkey: pk(&rec),
+                bmk_commitment: [0; 32],
+                ts: 2,
+            },
+        );
         assert!(matches!(
             verify_chain(&chain),
             Err(ChainError::Invalid { seq: 1, .. })
@@ -886,8 +1086,16 @@ mod wire_tests {
                 wrapper_locator: [6; 32],
                 ts: 7,
             },
-            RecordBody::RosterAdd { new_pubkey: [8; 32], device_pseudonym: [9; 16], ts: 10 },
-            RecordBody::RosterRevoke { revoked_pubkey: [11; 32], reason_class: 2, ts: 12 },
+            RecordBody::RosterAdd {
+                new_pubkey: [8; 32],
+                device_pseudonym: [9; 16],
+                ts: 10,
+            },
+            RecordBody::RosterRevoke {
+                revoked_pubkey: [11; 32],
+                reason_class: 2,
+                ts: 12,
+            },
             RecordBody::KeyRotate {
                 new_key_epoch: 3,
                 new_wrapper_locator: [13; 32],
@@ -903,7 +1111,11 @@ mod wire_tests {
                 wrapper_epoch: 4,
                 ts: 21,
             },
-            RecordBody::GcPlan { plan_digest: [22; 32], sweep_epoch: 23, ts: 24 },
+            RecordBody::GcPlan {
+                plan_digest: [22; 32],
+                sweep_epoch: 23,
+                ts: 24,
+            },
             RecordBody::RosterRekey {
                 old_pubkey: [25; 32],
                 new_pubkey: [26; 32],
@@ -926,10 +1138,17 @@ mod wire_tests {
             [0x42; 32],
             9,
             &d,
-            RecordBody::GcPlan { plan_digest: [22; 32], sweep_epoch: 23, ts: 24 },
+            RecordBody::GcPlan {
+                plan_digest: [22; 32],
+                sweep_epoch: 23,
+                ts: 24,
+            },
         );
         let wire = record_to_bytes(&r);
-        assert!(record_from_bytes(&wire[..wire.len() - 1]).is_none(), "truncated");
+        assert!(
+            record_from_bytes(&wire[..wire.len() - 1]).is_none(),
+            "truncated"
+        );
         let mut extended = wire.clone();
         extended.push(0);
         assert!(record_from_bytes(&extended).is_none(), "trailing byte");

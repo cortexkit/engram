@@ -132,8 +132,7 @@ impl DedupMap {
     ) -> Self {
         let load_inner = || -> Result<Self, StageError> {
             let id_bytes = fs::read(dir.join("dedup.id"))?;
-            let object_id: [u8; 16] =
-                id_bytes.try_into().map_err(|_| StageError::Incomplete)?;
+            let object_id: [u8; 16] = id_bytes.try_into().map_err(|_| StageError::Incomplete)?;
             let wire = fs::read(dir.join("dedup.bin"))?;
             let ctx = ObjectContext {
                 account_id,
@@ -156,7 +155,12 @@ mod tests {
     use crate::commit::{Item, ItemKind};
 
     fn row(fill: u8) -> MapRow {
-        MapRow { object_id: [fill; 16], encoding_id: 1, key_epoch: 0, raw_len: 100 }
+        MapRow {
+            object_id: [fill; 16],
+            encoding_id: 1,
+            key_epoch: 0,
+            raw_len: 100,
+        }
     }
 
     fn tempdir() -> std::path::PathBuf {
@@ -185,9 +189,7 @@ mod tests {
         // No plaintext digest hex on disk.
         let bytes = fs::read(dir.join("dedup.bin")).unwrap();
         let needle = hexd(&[1; 32]);
-        assert!(!bytes
-            .windows(needle.len())
-            .any(|w| w == needle.as_bytes()));
+        assert!(!bytes.windows(needle.len()).any(|w| w == needle.as_bytes()));
     }
 
     /// Cache discipline: tamper (or wrong key) loads as EMPTY, never an
@@ -205,7 +207,10 @@ mod tests {
         let mid = bytes.len() / 2;
         bytes[mid] ^= 1;
         fs::write(dir.join("dedup.bin"), &bytes).unwrap();
-        assert_eq!(DedupMap::load(&bmk, [1; 16], [2; 16], 0, &dir), DedupMap::default());
+        assert_eq!(
+            DedupMap::load(&bmk, [1; 16], [2; 16], 0, &dir),
+            DedupMap::default()
+        );
         assert_eq!(
             DedupMap::load(&bmk, [1; 16], [2; 16], 0, &tempdir()),
             DedupMap::default()

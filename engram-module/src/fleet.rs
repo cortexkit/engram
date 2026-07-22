@@ -36,8 +36,11 @@ pub fn discover(cortexkit_data_home: &Path) -> Vec<ModuleCatalog> {
     let Ok(entries) = std::fs::read_dir(cortexkit_data_home) else {
         return out;
     };
-    let mut dirs: Vec<PathBuf> =
-        entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
     dirs.sort();
     for dir in dirs {
         let module_id = dir
@@ -70,7 +73,11 @@ pub fn discover(cortexkit_data_home: &Path) -> Vec<ModuleCatalog> {
                             ),
                         }
                     } else {
-                        ModuleCatalog::Enrolled { module_id, data_dir: dir, plan }
+                        ModuleCatalog::Enrolled {
+                            module_id,
+                            data_dir: dir,
+                            plan,
+                        }
                     }
                 }
             },
@@ -129,8 +136,12 @@ mod tests {
 
         let found = discover(&home);
         assert_eq!(found.len(), 4);
-        assert!(matches!(&found[0], ModuleCatalog::NotEnrolled { module_id } if module_id == "bare"));
-        assert!(matches!(&found[1], ModuleCatalog::Invalid { module_id, .. } if module_id == "broken"));
+        assert!(
+            matches!(&found[0], ModuleCatalog::NotEnrolled { module_id } if module_id == "bare")
+        );
+        assert!(
+            matches!(&found[1], ModuleCatalog::Invalid { module_id, .. } if module_id == "broken")
+        );
         assert!(
             matches!(&found[2], ModuleCatalog::Invalid { module_id, error } if module_id == "evilmod" && error.contains("does not match")),
             "mismatch must fail loud: {:?}",

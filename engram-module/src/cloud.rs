@@ -156,7 +156,11 @@ impl CloudTarget {
             idempotency,
             Self::nonce(),
         );
-        let url = format!("{}/account/{}/device-auth", self.base_url, hex(&creds.account_id));
+        let url = format!(
+            "{}/account/{}/device-auth",
+            self.base_url,
+            hex(&creds.account_id)
+        );
         let response = self
             .client()
             .post(url)
@@ -1646,11 +1650,7 @@ impl CloudTarget {
         attestation: Option<&str>,
     ) -> Result<serde_json::Value, CloudError> {
         let url = format!("{}/account/{}/op", self.base_url, hex(account_id));
-        let mut request = self
-            .client()
-            .post(url)
-            .bearer_auth(&self.jwt)
-            .body(body);
+        let mut request = self.client().post(url).bearer_auth(&self.jwt).body(body);
         if let Some(attestation) = attestation {
             request = request.header("x-engram-enable-attestation", attestation);
         }

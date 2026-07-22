@@ -28,8 +28,14 @@ fn fixture() -> (Vec<engram_core::jwt::JwksKey>, serde_json::Value) {
 #[test]
 fn valid_sample_verifies_with_expected_sub() {
     let (jwks, samples) = fixture();
-    let claims = verify_jwt(samples["valid"].as_str().unwrap(), &jwks, ISS, AUD, NOW_UNIX)
-        .expect("CKCRED's valid sample must verify");
+    let claims = verify_jwt(
+        samples["valid"].as_str().unwrap(),
+        &jwks,
+        ISS,
+        AUD,
+        NOW_UNIX,
+    )
+    .expect("CKCRED's valid sample must verify");
     assert_eq!(claims.sub, "01SAMPLEACCOUNTID0000000000");
     // The ent claim is absent by design (unbuilt entitlement plane):
     // sub-presence gating is the contract until it ships.
@@ -39,16 +45,28 @@ fn valid_sample_verifies_with_expected_sub() {
 #[test]
 fn expired_sample_rejects_on_expiry() {
     let (jwks, samples) = fixture();
-    let err = verify_jwt(samples["expired"].as_str().unwrap(), &jwks, ISS, AUD, NOW_UNIX)
-        .expect_err("expired sample must reject");
+    let err = verify_jwt(
+        samples["expired"].as_str().unwrap(),
+        &jwks,
+        ISS,
+        AUD,
+        NOW_UNIX,
+    )
+    .expect_err("expired sample must reject");
     assert_eq!(err, JwtError::Expired);
 }
 
 #[test]
 fn wrong_aud_sample_rejects_on_audience() {
     let (jwks, samples) = fixture();
-    let err = verify_jwt(samples["wrong_aud"].as_str().unwrap(), &jwks, ISS, AUD, NOW_UNIX)
-        .expect_err("link-token audience must reject");
+    let err = verify_jwt(
+        samples["wrong_aud"].as_str().unwrap(),
+        &jwks,
+        ISS,
+        AUD,
+        NOW_UNIX,
+    )
+    .expect_err("link-token audience must reject");
     assert_eq!(err, JwtError::WrongAudience);
 }
 
@@ -133,8 +151,12 @@ fn expired_attestation_rejects() {
 #[test]
 fn resting_account_jwt_rejected_as_attestation() {
     let (jwks, samples) = attest_fixture();
-    let err =
-        verify_attestation(samples["resting_account_jwt"].as_str().unwrap(), &jwks, ISS, NOW_UNIX)
-            .expect_err("a resting account JWT must never authorize genesis");
+    let err = verify_attestation(
+        samples["resting_account_jwt"].as_str().unwrap(),
+        &jwks,
+        ISS,
+        NOW_UNIX,
+    )
+    .expect_err("a resting account JWT must never authorize genesis");
     assert_eq!(err, JwtError::WrongAudience);
 }
