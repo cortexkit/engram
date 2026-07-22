@@ -5137,7 +5137,8 @@ impl EngramState {
         // dedup is acceptable (duplicate uploads are waste, never incorrect).
         // No published head (never-published account): keep the loaded map.
         if let Ok(Some(newest)) = store.newest_published_generation() {
-            self.rebuild_dedup_map_from_published(store, kf, &ks, &newest);
+            let rebuild_target = cloud_target_for_publish(params).ok().flatten();
+                self.rebuild_dedup_map_from_published(store, kf, &ks, &newest, rebuild_target.as_ref());
             if let Some((object_id, blob)) = store.get_dedup_map().ok().flatten() {
                 let ctx = engram_core::envelope::ObjectContext {
                     account_id: ks.account_id,
@@ -5594,13 +5595,7 @@ impl EngramState {
                 ),
             },
         );
-        // Quota diagnostic: on ANY publish failure, read the account's real
-        // usedBytes/quotaBytes through the SAME target that just published
-        // (fresh token, the path the wrangler tail proved returns /state 200).
-        // Distinguishes a genuinely-full account from inflated used_bytes
-        // (orphaned R2 bytes charged at claim by aborted uploads, with no
-        // object-map entry — invisible to GC, unreclaimable by the current
-        // protocol) or a misconfigured quota.
+
         if result.is_err() {
             match target.get_state(&ks.account_id) {
                 Ok(st) => eprintln!(
@@ -5687,7 +5682,7 @@ impl EngramState {
         // the complete cloud-live reusable set. This REPLACES (not merges) the
         // previous map, which was warmed at capture time from every staged
         // generation — including ones that never publish.
-        self.rebuild_dedup_map_from_published(store, kf, &ks, generation);
+        self.rebuild_dedup_map_from_published(store, kf, &ks, generation, Some(&target));
 
         Ok(Some(response))
     }
@@ -5797,19 +5792,10 @@ impl EngramState {
         kf: &keystore::KeystoreFile,
         ks: &keystore::Keystore,
         generation: &engram_store::GenerationRow,
+        target: Option<&cloud::CloudTarget>,
     ) {
         let Some(bmk) = ks.bmk_for_epoch(generation.key_epoch) else {
             return;
-        };
-        let staging_dir = kf.data_dir().join("staging").join(hex16(&generation.pub_id));
-        let manifest_name: String = generation
-            .manifest_object_id
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let manifest_wire = match std::fs::read(staging_dir.join(&manifest_name)) {
-            Ok(w) => w,
-            Err(_) => return, // staging already swept or missing; map stays as-is
         };
         let manifest_ctx = engram_core::envelope::ObjectContext {
             account_id: ks.account_id,
@@ -5819,15 +5805,41 @@ impl EngramState {
             key_epoch: generation.key_epoch,
             encoding: engram_core::envelope::Encoding::Zstd,
         };
-        let manifest_plaintext = match engram_core::envelope::open(&bmk, &manifest_ctx, &manifest_wire)
-        {
-            Ok(p) => p,
-            Err(_) => return,
+        // Resolve the published manifest to its decoded entries. CLOUD (R2) is
+        // the canonical source whenever a target is available; the local
+        // staging copy is a fallback used only when cloud is unreachable OR
+        // returns something that does not decode (a transient R2 error or a
+        // mock that answers 200 with a non-manifest body). Validating the
+        // cloud body by actually decoding it — before trusting it — is what
+        // keeps cloud-as-truth sound: a garbage/error body falls through to
+        // staging instead of poisoning the map or leaving it empty. The
+        // published head's staging is always retained (warm cache), so the
+        // fallback is complete, not partial.
+        let decode = |wire: &Vec<u8>| -> Option<Vec<engram_core::commit::Entry>> {
+            let plaintext = engram_core::envelope::open(&bmk, &manifest_ctx, wire).ok()?;
+            engram_core::commit::decode_manifest_plaintext(&plaintext).map(|(_c, e)| e)
         };
-        let (_commit, entries) = match engram_core::commit::decode_manifest_plaintext(&manifest_plaintext)
-        {
-            Some(decoded) => decoded,
-            None => return,
+        let cloud_entries = target
+            .and_then(|t| t.get_object(&generation.manifest_object_id).ok().flatten())
+            .and_then(|wire| decode(&wire));
+        let entries = match cloud_entries {
+            Some(entries) => entries,
+            None => {
+                let staging_dir = kf.data_dir().join("staging").join(hex16(&generation.pub_id));
+                let manifest_name: String = generation
+                    .manifest_object_id
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                let wire = match std::fs::read(staging_dir.join(&manifest_name)) {
+                    Ok(w) => w,
+                    Err(_) => return, // neither cloud nor staging usable; map stays as-is
+                };
+                match decode(&wire) {
+                    Some(entries) => entries,
+                    None => return,
+                }
+            }
         };
         // Fresh map from EXACTLY this generation's entries (replaces, not merges).
         let mut dedup = engram_core::dedup::DedupMap::default();
