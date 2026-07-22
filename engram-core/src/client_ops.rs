@@ -545,6 +545,118 @@ pub fn gc_plan(
     ))
 }
 
+/// One ordered candidate in a batched ManifestRetire claim. The registry
+/// generation is captured per target device, so activity on another device
+/// cannot starve this claim while activity on its owner invalidates it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetireClaimCandidate {
+    pub device: [u8; 16],
+    pub rank: u64,
+    pub manifest_id: [u8; 16],
+    pub quarantined_at_ms: u64,
+    pub q_plan_digest: [u8; 32],
+    pub registry_generation: u64,
+}
+
+/// Build a domain-separated, generation-bound ManifestRetire Q or D claim.
+/// The digest is calculated over the body with its digest field zeroed, then
+/// inserted into both the signed resource id and the body.
+#[allow(clippy::too_many_arguments)]
+pub fn manifest_retire(
+    key: &SigningKey,
+    ctx: &OpContext,
+    phase: u8,
+    lease_id: [u8; 16],
+    sweep_epoch: u64,
+    inventory_cutoff: u64,
+    chain_seq: u64,
+    chain_parent: [u8; 32],
+    q_plan_digest: [u8; 32],
+    candidates: &[RetireClaimCandidate],
+    nonce: [u8; 24],
+) -> Result<Vec<u8>, crate::cloud::gateway::GatewayError> {
+    if !matches!(phase, 1 | 2)
+        || candidates.is_empty()
+        || candidates.len() > crate::cloud::gateway::MAX_RETIRE_BATCH
+    {
+        return Err(crate::cloud::gateway::GatewayError::Malformed);
+    }
+    let mut body = Vec::with_capacity(141 + candidates.len() * 88);
+    body.push(phase);
+    body.extend_from_slice(&[0; 32]);
+    body.extend_from_slice(&lease_id);
+    body.extend_from_slice(&sweep_epoch.to_le_bytes());
+    body.extend_from_slice(&inventory_cutoff.to_le_bytes());
+    body.extend_from_slice(&chain_seq.to_le_bytes());
+    body.extend_from_slice(&chain_parent);
+    body.extend_from_slice(&q_plan_digest);
+    body.extend_from_slice(&(candidates.len() as u32).to_le_bytes());
+    for candidate in candidates {
+        body.extend_from_slice(&candidate.device);
+        body.extend_from_slice(&candidate.rank.to_le_bytes());
+        body.extend_from_slice(&candidate.manifest_id);
+        body.extend_from_slice(&candidate.quarantined_at_ms.to_le_bytes());
+        body.extend_from_slice(&candidate.q_plan_digest);
+        body.extend_from_slice(&candidate.registry_generation.to_le_bytes());
+    }
+    let digest = crate::cloud::gateway::manifest_retire_plan_digest(
+        ctx.account_id,
+        ctx.account_generation,
+        key.verifying_key().to_bytes(),
+        &body,
+    )?;
+    body[1..33].copy_from_slice(&digest);
+    Ok(build(
+        key,
+        ctx,
+        Operation::ManifestRetire,
+        digest,
+        body,
+        lease_id,
+        nonce,
+    ))
+}
+
+pub fn manifest_rescue(
+    key: &SigningKey,
+    ctx: &OpContext,
+    device: [u8; 16],
+    rank: u64,
+    manifest_id: [u8; 16],
+    nonce: [u8; 24],
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(40);
+    body.extend_from_slice(&device);
+    body.extend_from_slice(&rank.to_le_bytes());
+    body.extend_from_slice(&manifest_id);
+    build(
+        key,
+        ctx,
+        Operation::ManifestRescue,
+        [0; 32],
+        body,
+        manifest_id,
+        nonce,
+    )
+}
+
+pub fn retention_policy_set(
+    key: &SigningKey,
+    ctx: &OpContext,
+    retention_n: u8,
+    nonce: [u8; 24],
+) -> Vec<u8> {
+    build(
+        key,
+        ctx,
+        Operation::RetentionPolicySet,
+        [0; 32],
+        vec![retention_n],
+        [retention_n; 16],
+        nonce,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

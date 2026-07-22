@@ -178,6 +178,12 @@ impl DurableObject for EngramAccountDo {
                 let digest = p.trim_matches('/').split('/').nth(3).unwrap_or_default();
                 self.put_gc_plan_preimage(account, digest, &mut req).await
             }
+            (Method::Put, p) if p.contains("/manifest-retire-preimage/") => {
+                let account = p.trim_matches('/').split('/').nth(1).unwrap_or_default();
+                let digest = p.trim_matches('/').split('/').nth(3).unwrap_or_default();
+                self.put_manifest_retire_preimage(account, digest, &mut req)
+                    .await
+            }
             (Method::Get, p) if p.ends_with("/inventory") => {
                 let lease = req
                     .url()?
@@ -779,6 +785,89 @@ impl EngramAccountDo {
         .await;
         Response::from_json(&serde_json::json!({"ok":"preimage_stored","digest":hex(&digest)}))
     }
+
+    async fn put_manifest_retire_preimage(
+        &self,
+        account: &str,
+        digest: &str,
+        request: &mut Request,
+    ) -> Result<Response> {
+        let digest = required_hex::<32>(digest, "retirement plan digest")?;
+        if request
+            .headers()
+            .get("content-length")?
+            .and_then(|value| value.parse::<u64>().ok())
+            .is_none_or(|length| length > MAX_GC_PLAN_PREIMAGE_BYTES)
+        {
+            return Response::error("retirement plan preimage exceeds size cap", 413);
+        }
+        let body = request.bytes().await?;
+        if body.len() as u64 > MAX_GC_PLAN_PREIMAGE_BYTES {
+            return Response::error("retirement plan preimage exceeds size cap", 413);
+        }
+        if body.len() < 33 || body[1..33] != digest {
+            return Response::error("retirement plan digest mismatch", 400);
+        }
+        if engram_core::cloud::gateway::manifest_retire_plan_digest([0; 16], 0, [0; 32], &body)
+            .is_err()
+        {
+            return Response::error("malformed retirement plan preimage", 400);
+        }
+        let view = self.load_state().await?.snapshot();
+        let is_active_or_applied = view.retire_receipts.contains_key(&digest)
+            || view
+                .sweep
+                .current_plan
+                .as_ref()
+                .is_some_and(|plan| plan.plan_digest == digest);
+        let bucket = self.env.bucket("ENGRAM_OBJECTS")?;
+        let prefix = format!("{account}/manifest-retire/");
+        let listed = bucket
+            .list()
+            .prefix(prefix)
+            .limit((GC_PLAN_PREIMAGE_CAP + 1) as u32)
+            .execute()
+            .await?;
+        let mut count = listed.objects().len();
+        let mut r2_class_a_ops = 1u64;
+        if count > GC_PLAN_PREIMAGE_CAP / 2 {
+            let cutoff = Date::now()
+                .as_millis()
+                .saturating_sub(GC_PLAN_PREIMAGE_SWEEP_AGE_MS);
+            for object in listed.objects().iter().take(GC_PLAN_PREIMAGE_CAP + 1) {
+                if object.uploaded().as_millis() <= cutoff
+                    && bucket.delete(object.key()).await.is_ok()
+                {
+                    count = count.saturating_sub(1);
+                    r2_class_a_ops = r2_class_a_ops.saturating_add(1);
+                }
+            }
+        }
+        if matches!(
+            preimage_admission(count, is_active_or_applied),
+            Admission::RejectQuota
+        ) {
+            return Response::error("retirement plan preimage quota exceeded", 429);
+        }
+        if self
+            .persist_manifest_retire_preimage(account, digest, &body)
+            .await?
+        {
+            r2_class_a_ops = r2_class_a_ops.saturating_add(1);
+        }
+        self.record_read_meter(
+            &view,
+            MeterDelta {
+                r2_class_a_ops,
+                ..Default::default()
+            },
+        )
+        .await;
+        Response::from_json(&serde_json::json!({
+            "ok": "preimage_stored",
+            "digest": hex(&digest),
+        }))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1059,6 +1148,14 @@ impl EngramAccountDo {
                 request_meter.r2_class_a_ops = request_meter.r2_class_a_ops.saturating_add(1);
             }
         }
+        if let Some((digest, plan_body)) = manifest_retire_body(body)? {
+            if self
+                .persist_manifest_retire_preimage(account, digest, plan_body)
+                .await?
+            {
+                request_meter.r2_class_a_ops = request_meter.r2_class_a_ops.saturating_add(1);
+            }
+        }
         let is_reseed = do_reseed_body(body)?;
         let mut reseed_attempt = 0;
         loop {
@@ -1310,8 +1407,10 @@ impl EngramAccountDo {
                                     "state":e.state as u8,
                                     "closureBytes":e.closure_bytes,
                                     "registeredAtMs":e.registered_at_ms,
-                                    "quarantinedAtMs":e.quarantined_at_ms,
-                                    "deleteCompletion":e.delete_completion,
+                                     "quarantinedAtMs":e.quarantined_at_ms,
+                                     "qPlanDigest":e.q_plan_digest.map(|digest| hex(&digest)),
+                                     "deleteCompletion":e.delete_completion,
+                                     "registryGeneration":e.registry_generation,
                                 })).collect::<Vec<_>>(),
                                 "nextRank":next_rank,
                             })
@@ -1529,17 +1628,38 @@ impl EngramAccountDo {
         digest: [u8; 32],
         body: &[u8],
     ) -> Result<bool> {
+        self.persist_preimage(account, "gc-plan", digest, body)
+            .await
+    }
+
+    async fn persist_manifest_retire_preimage(
+        &self,
+        account: &str,
+        digest: [u8; 32],
+        body: &[u8],
+    ) -> Result<bool> {
+        self.persist_preimage(account, "manifest-retire", digest, body)
+            .await
+    }
+
+    async fn persist_preimage(
+        &self,
+        account: &str,
+        class: &str,
+        digest: [u8; 32],
+        body: &[u8],
+    ) -> Result<bool> {
         let bucket = self.env.bucket("ENGRAM_OBJECTS")?;
-        let key = format!("{account}/gc-plan/{}", hex(&digest));
+        let key = format!("{account}/{class}/{}", hex(&digest));
         if let Some(existing) = bucket.get(&key).execute().await? {
             let existing = existing
                 .body()
-                .ok_or_else(|| Error::RustError("GC plan object has no body".into()))?
+                .ok_or_else(|| Error::RustError("plan object has no body".into()))?
                 .bytes()
                 .await?;
             if existing != body {
                 return Err(Error::RustError(
-                    "GC plan key already bound differently".into(),
+                    "plan key already bound differently".into(),
                 ));
             }
             return Ok(false);
@@ -1556,6 +1676,7 @@ impl EngramAccountDo {
                     "wire_b3".to_string(),
                     blake3::hash(body).to_hex().to_string(),
                 ),
+                ("plan_class".to_string(), class.to_string()),
             ])
             .execute()
             .await?;
@@ -1564,16 +1685,14 @@ impl EngramAccountDo {
                 .get(&key)
                 .execute()
                 .await?
-                .ok_or_else(|| {
-                    Error::RustError("GC plan create race lost without an object".into())
-                })?
+                .ok_or_else(|| Error::RustError("plan create race lost without an object".into()))?
                 .body()
-                .ok_or_else(|| Error::RustError("GC plan object has no body".into()))?
+                .ok_or_else(|| Error::RustError("plan object has no body".into()))?
                 .bytes()
                 .await?;
             if existing != body {
                 return Err(Error::RustError(
-                    "GC plan key already bound differently".into(),
+                    "plan key already bound differently".into(),
                 ));
             }
         }
@@ -2094,6 +2213,19 @@ impl EngramAccountDo {
                     "rootsDigest": hex(&attest.roots_digest),
                 })
             });
+        let registry_entries = gateway_view.generation_registry.len();
+        let registry_eligible = gateway_view
+            .generation_registry
+            .values()
+            .filter(|entry| {
+                entry.state == engram_core::cloud::gateway::EntryState::RetirementEligible
+            })
+            .count();
+        let registry_quarantined = gateway_view
+            .generation_registry
+            .values()
+            .filter(|entry| entry.state == engram_core::cloud::gateway::EntryState::Quarantined)
+            .count();
         let response = Response::from_json(&serde_json::json!({
             "chainLen": gateway.snapshot().chain.len(),
             "control": control,
@@ -2105,6 +2237,22 @@ impl EngramAccountDo {
             "gcPlanSigner": signer,
             "quarantines": quarantines,
             "pendingR2Deletes": gateway.snapshot().pending_r2_delete.len(),
+            "retentionN": gateway_view.retention_n,
+            "retentionMigrationPending": gateway_view.retention_migration_pending,
+            "migrationPendingDevices": gateway_view
+                .migration_pending_devices
+                .iter()
+                .map(|device| hex(device))
+                .collect::<Vec<_>>(),
+            "registryIncomplete": gateway_view
+                .registry_incomplete
+                .iter()
+                .map(|device| hex(device))
+                .collect::<Vec<_>>(),
+            "registryEntries": registry_entries,
+            "retirementEligible": registry_eligible,
+            "retirementQuarantined": registry_quarantined,
+            "retirementDeletesPending": gateway_view.delete_attribution.len(),
             "sessionReseedUnacked": pending_ack_sessions.clone(),
             "pendingReseedAckSessions": pending_ack_sessions.clone(),
             "pendingAckSessions": pending_ack_sessions,
@@ -2234,6 +2382,43 @@ fn gc_plan_body(body: &[u8]) -> Result<Option<([u8; 32], &[u8])>> {
     let plan = engram_core::cloud::gateway::GcPlan::from_body(plan_body)
         .map_err(internal_gateway_error)?;
     Ok(Some((plan.plan_digest, plan_body)))
+}
+
+fn manifest_retire_body(body: &[u8]) -> Result<Option<([u8; 32], &[u8])>> {
+    if body.len() < 4 {
+        return Ok(None);
+    }
+    let request_len = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
+    let request_wire = body
+        .get(4..4 + request_len)
+        .ok_or_else(|| Error::RustError("malformed signed request".into()))?;
+    let request = engram_core::signed_req::req_from_bytes(request_wire)
+        .ok_or_else(|| Error::RustError("malformed signed request".into()))?;
+    if request.operation != engram_core::signed_req::Operation::ManifestRetire {
+        return Ok(None);
+    }
+    let plan_body = body
+        .get(4 + request_len..)
+        .ok_or_else(|| Error::RustError("retirement plan body missing".into()))?;
+    if plan_body.len() < 33 {
+        return Err(Error::RustError("retirement plan body is malformed".into()));
+    }
+    let digest: [u8; 32] = plan_body[1..33]
+        .try_into()
+        .map_err(|_| Error::RustError("retirement plan digest is malformed".into()))?;
+    engram_core::cloud::gateway::manifest_retire_plan_digest(
+        request.account_id,
+        request.account_generation,
+        request.signer_pubkey,
+        plan_body,
+    )
+    .map_err(internal_gateway_error)?;
+    if request.resource_id != digest {
+        return Err(Error::RustError(
+            "retirement plan resource digest mismatch".into(),
+        ));
+    }
+    Ok(Some((digest, plan_body)))
 }
 
 fn internal_gateway_error(error: GatewayError) -> Error {
