@@ -64,6 +64,11 @@ jobs:
         with:
           workspaces: engram
 
+      - name: Formatting
+        run: |
+          rustup component add rustfmt
+          cargo fmt --all -- --check
+
       - name: Build
         run: cargo build --workspace --all-targets
 

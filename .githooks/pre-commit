@@ -1,0 +1,11 @@
+#!/bin/sh
+# Pre-commit: refuse commits that are not rustfmt-clean.
+# The workspace was fully normalized at the slice-A merge; this hook keeps
+# feature diffs free of formatting churn. Bypass (emergencies only):
+#   git commit --no-verify
+set -e
+if ! cargo fmt --all -- --check >/dev/null 2>&1; then
+    echo "pre-commit: rustfmt check failed. Run 'cargo fmt --all' and re-stage." >&2
+    cargo fmt --all -- --check 2>&1 | head -20 >&2
+    exit 1
+fi
