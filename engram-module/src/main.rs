@@ -7341,16 +7341,14 @@ async fn scheduler_loop(state: Arc<EngramState>) {
             .as_ref()
             .and_then(|s| s.unpublished_count().ok())
             .unwrap_or(0);
-        if staged_backlog >= 3 {
-            // Drain, do not just skip: walk the backlog OLDEST-first. A healthy
-            // generation publishes and drains; one broken by a poisoned dedup
-            // plan fails stale_dedup_plan and deletes itself (publish_generation's
-            // self-heal), also draining. Without this the gate could skip capture
-            // forever when backlog generations reference never-uploaded objects.
-            // (backup_publish with no generation targets the NEWEST unpublished,
-            // which would retry a healthy fresh capture while broken older ones
-            // pin the count — hence the explicit ascending walk.) Gated on
-            // upload/mint so an offline box just waits.
+        // Drain ANY backlog (>=1) every tick, oldest-first, independently of
+        // the capture-backpressure threshold. A generation that staged but did
+        // not publish inline (a transient publish failure, or one stranded by a
+        // publish outage) would otherwise wait for the next cadence-driven
+        // capture — and at a count below the backpressure threshold nothing
+        // would ever publish it (the count=2 idle deadlock). Gated on
+        // upload/mint so an offline box just waits.
+        if staged_backlog >= 1 {
             let can_publish = matches!(
                 engram_core::scheduler::upload_gate(&inputs),
                 engram_core::scheduler::UploadGate::Upload
@@ -7403,11 +7401,21 @@ async fn scheduler_loop(state: Arc<EngramState>) {
                     }
                 }
             }
-            eprintln!(
-                "engram scheduler: {staged_backlog} staged generations await publish; \
-                 skipping capture until the backlog drains"
-            );
-            continue;
+            // Re-check after draining: capture stays gated at >=3 (backpressure
+            // against an unbounded staging pile). Below that, fall through to
+            // the normal cadence capture.
+            let staged_backlog = state
+                .store
+                .as_ref()
+                .and_then(|s| s.unpublished_count().ok())
+                .unwrap_or(0);
+            if staged_backlog >= 3 {
+                eprintln!(
+                    "engram scheduler: {staged_backlog} staged generations await publish; \
+                     skipping capture until the backlog drains"
+                );
+                continue;
+            }
         }
 
         match engram_core::scheduler::decide(&inputs) {
