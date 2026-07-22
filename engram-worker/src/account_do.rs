@@ -1252,6 +1252,70 @@ impl EngramAccountDo {
                             "ok":"quota_adjusted",
                             "quotaBytes":quota_bytes,
                         }),
+                        GatewayOk::RetireExecuted {
+                            phase,
+                            candidate_count,
+                            plan_digest,
+                        } => serde_json::json!({
+                            "ok":"retire_executed",
+                            "phase":phase,
+                            "candidateCount":candidate_count,
+                            "planDigest":hex(&plan_digest),
+                        }),
+                        GatewayOk::RetireAlreadyApplied {
+                            phase,
+                            candidate_count,
+                        } => serde_json::json!({
+                            "ok":"retire_already_applied",
+                            "phase":phase,
+                            "candidateCount":candidate_count,
+                        }),
+                        GatewayOk::ManifestRescued { device, rank } => serde_json::json!({
+                            "ok":"manifest_rescued",
+                            "device":hex(&device),
+                            "rank":rank,
+                        }),
+                        GatewayOk::RetentionPolicySet { retention_n } => serde_json::json!({
+                            "ok":"retention_policy_set",
+                            "retentionN":retention_n,
+                        }),
+                        GatewayOk::RegisterHistorical { registered } => serde_json::json!({
+                            "ok":"register_historical",
+                            "registered":registered,
+                        }),
+                        GatewayOk::RegistrationComplete {
+                            device,
+                            migration_complete,
+                        } => serde_json::json!({
+                            "ok":"registration_complete",
+                            "device":hex(&device),
+                            "migrationComplete":migration_complete,
+                        }),
+                        GatewayOk::MigrationExcluded {
+                            device,
+                            migration_complete,
+                        } => serde_json::json!({
+                            "ok":"migration_excluded",
+                            "device":hex(&device),
+                            "migrationComplete":migration_complete,
+                        }),
+                        GatewayOk::RegistryProjection { entries, next_rank } => {
+                            serde_json::json!({
+                                "ok":"registry_projection",
+                                "entries":entries.iter().map(|e| serde_json::json!({
+                                    "device":hex(&e.device),
+                                    "rank":e.rank,
+                                    "manifestId":hex(&e.manifest_id),
+                                    "parentManifest":hex(&e.parent_manifest),
+                                    "state":e.state as u8,
+                                    "closureBytes":e.closure_bytes,
+                                    "registeredAtMs":e.registered_at_ms,
+                                    "quarantinedAtMs":e.quarantined_at_ms,
+                                    "deleteCompletion":e.delete_completion,
+                                })).collect::<Vec<_>>(),
+                                "nextRank":next_rank,
+                            })
+                        }
                     };
                     self.ready_gateway(gateway);
                     if let Some((session_ref, generation, key_generation, verifying_key)) =
