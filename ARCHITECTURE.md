@@ -91,6 +91,15 @@
 8. In Phase 2, quarantined candidates older than the grace period (`GC_GRACE_MS` = 21 days) are added to R2 delete queue (`pending_r2_delete`) and deleted in batches via `/gc-delete` edge endpoint — `engram-worker/src/account_do.rs`
 9. Write-Ahead recovery is performed at startup: WAL rows in non-terminal states are replayed/drained to completion or marked `Abandoned` / `Orphaned` — `engram-module/src/main.rs`
 
+**Retention Migration & Registry Retirement:**
+
+1. Before a staged generation can publish, the module walks its durable published-generation ledger oldest-first, authenticates each manifest and referenced object through the cloud, and submits one `REGISTER_HISTORICAL` attestation batch followed by `REGISTRATION_COMPLETE`. Missing historical objects are reported as honest pre-spec exposure rather than synthesized closure membership — `engram-module/src/main.rs`, `engram-core/src/client_ops.rs`.
+2. The module reads `GET /account/<id>/registry-projection?device=<pseudonym>&after=<rank>&limit=<n>`, an authenticated paginated projection of the server registry. It never derives manifest-retirement candidates from the generic GC inventory.
+3. `engram.retire` and the scheduler select oldest `retirement_eligible` entries for Q, and grace-complete `quarantined` entries grouped by their Q digest for D. Each claim binds the projected device generation; the Account DO revalidates heads, pins, roots, state, window, grace, lease, and chain anchor at execution time.
+4. The management protocol maps `engram.retention_set` `{retentionN}` to `RETENTION_POLICY_SET`, `engram.retire` `{phase:q|d|auto}` to batched `MANIFEST_RETIRE`, and `engram.rescue` `{device,rank,manifestId}` to `MANIFEST_RESCUE`. `backup.status.gc` reports `retentionN`/`retentionWindow`, `retirementEligible`/`eligibleCount`, `retirementQuarantined`/`quarantinedCount`, `retirementDeletesPending`, `retentionMigrationPending`, and `registryIncomplete`.
+5. A typed `delete_pending_reuse` or reserve pin refusal is surfaced as `stale_dedup_plan`; the module clears the dedup cache, deletes the staged generation, and recaptures once for `backup.run` (or defers to the scheduler for a staged publish). The generic `Chunk|Slab` GC allowlist remains unchanged — `engram-module/src/main.rs`.
+6. The 23 normative retention obligations are covered by the named gateway schedule tests in `engram-core/src/cloud/gateway.rs` and the module manifest/status/scheduler tests; all are run by the workspace Rust gate.
+
 **Reseed & Reconstruction:**
 
 1. Initiate the account recovery or device replacement reseed locally. The new device generates a signed `DoReseed` record.

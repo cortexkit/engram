@@ -657,6 +657,84 @@ pub fn retention_policy_set(
     )
 }
 
+/// One client-attested historical generation for the retention migration.
+/// The server validates every object and assigns the dense rank; the module
+/// supplies only the authenticated manifest identity and closure membership.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoricalEntry {
+    pub manifest_id: [u8; 16],
+    pub parent_manifest: [u8; 16],
+    pub closure: Vec<[u8; 16]>,
+}
+
+/// REGISTER_HISTORICAL (Operation 25): oldest-first migration batch.
+pub fn register_historical(
+    key: &SigningKey,
+    ctx: &OpContext,
+    device: [u8; 16],
+    entries: &[HistoricalEntry],
+    nonce: [u8; 24],
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&device);
+    body.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for entry in entries {
+        body.extend_from_slice(&entry.manifest_id);
+        body.extend_from_slice(&entry.parent_manifest);
+        body.extend_from_slice(&(entry.closure.len() as u32).to_le_bytes());
+        for object_id in &entry.closure {
+            body.extend_from_slice(object_id);
+        }
+    }
+    build(
+        key,
+        ctx,
+        Operation::RegisterHistorical,
+        [0; 32],
+        body,
+        [0; 16],
+        nonce,
+    )
+}
+
+/// REGISTRATION_COMPLETE (Operation 26): finish one device's migration.
+pub fn registration_complete(
+    key: &SigningKey,
+    ctx: &OpContext,
+    device: [u8; 16],
+    nonce: [u8; 24],
+) -> Vec<u8> {
+    build(
+        key,
+        ctx,
+        Operation::RegistrationComplete,
+        [0; 32],
+        device.to_vec(),
+        [0; 16],
+        nonce,
+    )
+}
+
+/// MIGRATION_EXCLUDE (Operation 27): recovery-authority exclusion of an
+/// unreachable device. The module normally uses the registration path; this
+/// builder remains available to the recovery ceremony.
+pub fn migration_exclude(
+    recovery_key: &SigningKey,
+    ctx: &OpContext,
+    device: [u8; 16],
+    nonce: [u8; 24],
+) -> Vec<u8> {
+    build(
+        recovery_key,
+        ctx,
+        Operation::MigrationExclude,
+        [0; 32],
+        device.to_vec(),
+        [0; 16],
+        nonce,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

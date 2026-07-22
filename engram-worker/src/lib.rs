@@ -179,6 +179,7 @@ mod guard_tests {
             "manifest-retire-preimage",
             "state",
             "chain",
+            "registry-projection",
         ] {
             assert_eq!(
                 account_route_credential_denial(CredentialProfile::WorkerToken, route),
@@ -253,7 +254,12 @@ fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRout
         ) => EdgeRoute::AccountDo { account_id, route },
         (
             Method::Get,
-            ["account", account_id, route @ ("state" | "inventory" | "gc-snapshot" | "gc-preview" | "chain")],
+            ["account", account_id, route @ ("state"
+            | "inventory"
+            | "gc-snapshot"
+            | "gc-preview"
+            | "chain"
+            | "registry-projection")],
         ) => EdgeRoute::AccountDo { account_id, route },
         (Method::Get, ["account", account_id, "gc-plan-status", _digest]) => EdgeRoute::AccountDo {
             account_id,

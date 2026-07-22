@@ -448,6 +448,10 @@ struct RegisterState {
     #[serde(default)]
     retention_registry_generation: Vec<(Vec<u8>, u64)>,
     #[serde(default)]
+    last_retire_executed_at_ms: Vec<(Vec<u8>, u64)>,
+    #[serde(default)]
+    migration_overage_devices: Vec<Vec<u8>>,
+    #[serde(default)]
     registry_incomplete: Vec<Vec<u8>>,
 }
 
@@ -660,6 +664,16 @@ pub async fn load(state: &State) -> Result<GatewayState> {
             .retention_registry_generation
             .into_iter()
             .map(|(device, generation)| Ok((id(device, "registry generation device")?, generation)))
+            .collect::<Result<_>>()?,
+        last_retire_executed_at_ms: register
+            .last_retire_executed_at_ms
+            .into_iter()
+            .map(|(device, timestamp)| Ok((id(device, "retire progress device")?, timestamp)))
+            .collect::<Result<_>>()?,
+        migration_overage_devices: register
+            .migration_overage_devices
+            .into_iter()
+            .map(|device| id(device, "migration overage device"))
             .collect::<Result<_>>()?,
         registry_incomplete: register
             .registry_incomplete
@@ -1461,6 +1475,16 @@ fn register_state(
             .retention_registry_generation
             .iter()
             .map(|(device, generation)| (device.to_vec(), *generation))
+            .collect(),
+        last_retire_executed_at_ms: view
+            .last_retire_executed_at_ms
+            .iter()
+            .map(|(device, timestamp)| (device.to_vec(), *timestamp))
+            .collect(),
+        migration_overage_devices: view
+            .migration_overage_devices
+            .iter()
+            .map(|device| device.to_vec())
             .collect(),
         registry_incomplete: view
             .registry_incomplete

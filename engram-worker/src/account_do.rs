@@ -170,6 +170,9 @@ impl DurableObject for EngramAccountDo {
             (Method::Get, p) if p.ends_with("/gc-preview") => {
                 self.read_gc_snapshot(&req, false).await
             }
+            (Method::Get, p) if p.ends_with("/registry-projection") => {
+                self.read_registry_projection(&req).await
+            }
             (Method::Get, p) if p.contains("/gc-plan-status/") => {
                 self.read_gc_plan_status(&req).await
             }
@@ -614,6 +617,76 @@ impl EngramAccountDo {
                 Response::error(message, status)
             }
         }
+    }
+
+    async fn read_registry_projection(&self, request: &Request) -> Result<Response> {
+        let url = request.url()?;
+        let mut query = url.query_pairs();
+        let device = query
+            .clone()
+            .find(|(key, _)| key == "device")
+            .map(|(_, value)| value.into_owned())
+            .ok_or_else(|| Error::RustError("registry projection requires device".into()))?;
+        let device = required_hex::<16>(&device, "registry projection device")?;
+        let after_rank = query
+            .clone()
+            .find(|(key, _)| key == "after")
+            .map(|(_, value)| value.into_owned())
+            .map(|value| {
+                value
+                    .parse::<u64>()
+                    .map_err(|_| Error::RustError("bad registry projection cursor".into()))
+            })
+            .transpose()?;
+        let limit = query
+            .find(|(key, _)| key == "limit")
+            .map(|(_, value)| value.into_owned())
+            .map(|value| {
+                value
+                    .parse::<usize>()
+                    .map_err(|_| Error::RustError("bad registry projection limit".into()))
+            })
+            .transpose()?
+            .unwrap_or(engram_core::cloud::gateway::MAX_RETIRE_BATCH)
+            .clamp(1, engram_core::cloud::gateway::MAX_RETIRE_BATCH);
+
+        let gateway = self.checkout_gateway(BootstrapAuthz::default()).await?;
+        let metering_view = gateway.snapshot();
+        let result = gateway.registry_projection(device, after_rank, limit);
+        self.ready_gateway(gateway);
+        self.record_read_meter(&metering_view, MeterDelta::default())
+            .await;
+        let result = result.map_err(|error| {
+            let (message, status) = gateway_error(&error);
+            Error::RustError(format!("registry projection failed ({status}): {message}"))
+        })?;
+        let GatewayOk::RegistryProjection { entries, next_rank } = result else {
+            return Err(Error::RustError(
+                "registry projection returned wrong result".into(),
+            ));
+        };
+        Response::from_json(&serde_json::json!({
+            "entries": entries.iter().map(|entry| serde_json::json!({
+                "device": hex(&entry.device),
+                "rank": entry.rank,
+                "manifestId": hex(&entry.manifest_id),
+                "parentManifest": hex(&entry.parent_manifest),
+                "state": match entry.state {
+                    engram_core::cloud::gateway::EntryState::ActiveRetained => "active_retained",
+                    engram_core::cloud::gateway::EntryState::RetirementEligible => "retirement_eligible",
+                    engram_core::cloud::gateway::EntryState::Quarantined => "quarantined",
+                    engram_core::cloud::gateway::EntryState::DeletePending => "delete_pending",
+                    engram_core::cloud::gateway::EntryState::RetiredMetadata => "retired_metadata",
+                },
+                "closureBytes": entry.closure_bytes,
+                "registeredAtMs": entry.registered_at_ms,
+                "quarantinedAtMs": entry.quarantined_at_ms,
+                "qPlanDigest": entry.q_plan_digest.map(|digest| hex(&digest)),
+                "deleteCompletion": entry.delete_completion,
+                "registryGeneration": entry.registry_generation,
+            })).collect::<Vec<_>>(),
+            "nextRank": next_rank,
+        }))
     }
 
     async fn push_reseed_sessions(&self) -> Result<()> {

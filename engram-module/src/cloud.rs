@@ -233,6 +233,41 @@ pub struct GcStatus {
     pub registry_incomplete: Vec<String>,
     #[serde(default, rename = "retirementDeletesPending")]
     pub retirement_deletes_pending: u64,
+    #[serde(default, rename = "retirementEligible")]
+    pub retirement_eligible: u64,
+    #[serde(default, rename = "retirementQuarantined")]
+    pub retirement_quarantined: u64,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[allow(dead_code)]
+pub struct RegistryProjectionEntry {
+    pub device: String,
+    pub rank: u64,
+    #[serde(rename = "manifestId")]
+    pub manifest_id: String,
+    #[serde(rename = "parentManifest")]
+    pub parent_manifest: String,
+    pub state: String,
+    #[serde(rename = "closureBytes")]
+    pub closure_bytes: u64,
+    #[serde(rename = "registeredAtMs")]
+    pub registered_at_ms: u64,
+    #[serde(rename = "quarantinedAtMs")]
+    pub quarantined_at_ms: Option<u64>,
+    #[serde(rename = "qPlanDigest")]
+    pub q_plan_digest: Option<String>,
+    #[serde(rename = "deleteCompletion")]
+    pub delete_completion: Option<u32>,
+    #[serde(rename = "registryGeneration")]
+    pub registry_generation: u64,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct RegistryProjectionPage {
+    pub entries: Vec<RegistryProjectionEntry>,
+    #[serde(rename = "nextRank")]
+    pub next_rank: Option<u64>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -602,6 +637,43 @@ impl CloudTarget {
             .map_err(|error| CloudError::Http(format!("bad GC status: {error}")))
     }
 
+    /// Read the authenticated, bounded registry projection used by the
+    /// retention sweeper. This endpoint deliberately does not expose generic
+    /// GC inventory candidates; the account DO remains the execution-time
+    /// authority for every selected entry.
+    pub fn registry_projection(
+        &self,
+        account_id: [u8; 16],
+        device: [u8; 16],
+        after_rank: Option<u64>,
+        limit: usize,
+    ) -> Result<RegistryProjectionPage, CloudError> {
+        let mut url = format!(
+            "{}/account/{}/registry-projection?device={}",
+            self.base_url,
+            hex(&account_id),
+            hex(&device)
+        );
+        if let Some(after) = after_rank {
+            url.push_str(&format!("&after={after}"));
+        }
+        url.push_str(&format!("&limit={}", limit.max(1)));
+        let response = self
+            .client()
+            .get(url)
+            .bearer_auth(self.bearer())
+            .send()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let status = response.status().as_u16();
+        let text = response.text().unwrap_or_default();
+        if status != 200 {
+            self.maybe_discard_stale_token(status, &text);
+            return Err(CloudError::Rejected(status, text));
+        }
+        serde_json::from_str(&text)
+            .map_err(|error| CloudError::Http(format!("bad registry projection: {error}")))
+    }
+
     pub fn gc_snapshot(
         &self,
         account_id: [u8; 16],
@@ -942,6 +1014,59 @@ impl CloudTarget {
                 retention_n,
                 Self::nonce(),
             ),
+        )
+    }
+
+    pub fn register_historical(
+        &self,
+        account_id: [u8; 16],
+        device_seed: [u8; 32],
+        control_head: [u8; 32],
+        device: [u8; 16],
+        entries: &[engram_core::client_ops::HistoricalEntry],
+    ) -> Result<serde_json::Value, CloudError> {
+        let context = self.gc_context(account_id, control_head)?;
+        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
+        self.post_op(
+            &account_id,
+            engram_core::client_ops::register_historical(
+                &key,
+                &context,
+                device,
+                entries,
+                Self::nonce(),
+            ),
+        )
+    }
+
+    pub fn registration_complete(
+        &self,
+        account_id: [u8; 16],
+        device_seed: [u8; 32],
+        control_head: [u8; 32],
+        device: [u8; 16],
+    ) -> Result<serde_json::Value, CloudError> {
+        let context = self.gc_context(account_id, control_head)?;
+        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
+        self.post_op(
+            &account_id,
+            engram_core::client_ops::registration_complete(&key, &context, device, Self::nonce()),
+        )
+    }
+
+    #[allow(dead_code)]
+    pub fn migration_exclude(
+        &self,
+        account_id: [u8; 16],
+        recovery_seed: [u8; 32],
+        control_head: [u8; 32],
+        device: [u8; 16],
+    ) -> Result<serde_json::Value, CloudError> {
+        let context = self.gc_context(account_id, control_head)?;
+        let key = ed25519_dalek::SigningKey::from_bytes(&recovery_seed);
+        self.post_op(
+            &account_id,
+            engram_core::client_ops::migration_exclude(&key, &context, device, Self::nonce()),
         )
     }
 

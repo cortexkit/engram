@@ -251,6 +251,13 @@ pub mod state {
         pub retention_migration_pending: bool,
         pub migration_pending_devices: BTreeSet<[u8; 16]>,
         pub retention_registry_generation: BTreeMap<[u8; 16], u64>,
+        /// Last successful ManifestRetire execution per target device. This
+        /// durable timestamp gates publication while migration overage is
+        /// being drained.
+        pub last_retire_executed_at_ms: BTreeMap<[u8; 16], u64>,
+        /// Devices whose registry was admitted above the steady-state cap by
+        /// REGISTER_HISTORICAL and therefore remain in migration overage.
+        pub migration_overage_devices: BTreeSet<[u8; 16]>,
         pub registry_incomplete: BTreeSet<[u8; 16]>,
         pub session_roots_attested: BTreeMap<[u8; 16], BTreeSet<[u8; 16]>>,
         pub session_roots_attest_info: BTreeMap<[u8; 16], SessionRootsAttestInfo>,
@@ -377,6 +384,15 @@ pub mod state {
         for (device, generation) in &value.retention_registry_generation {
             out.extend_from_slice(device);
             put_u64(&mut out, *generation);
+        }
+        out.push(value.last_retire_executed_at_ms.len() as u8);
+        for (device, timestamp) in &value.last_retire_executed_at_ms {
+            out.extend_from_slice(device);
+            put_u64(&mut out, *timestamp);
+        }
+        out.push(value.migration_overage_devices.len() as u8);
+        for device in &value.migration_overage_devices {
+            out.extend_from_slice(device);
         }
         out.push(value.registry_incomplete.len() as u8);
         for device in &value.registry_incomplete {
@@ -4997,9 +5013,15 @@ impl Gateway {
             }
             // One bump per affected device makes a mixed batch one atomic
             // registry mutation while still invalidating every bound claim.
-            for device in bumped_devices {
-                self.bump_registry_generation(device)?;
+            for device in &bumped_devices {
+                self.bump_registry_generation(*device)?;
             }
+            for device in bumped_devices {
+                self.state
+                    .last_retire_executed_at_ms
+                    .insert(device, now_do_ms);
+            }
+            self.mark_registers();
             self.state.sweep.lease = None;
             self.state.retire_receipts.insert(
                 plan_digest,
@@ -5141,9 +5163,15 @@ impl Gateway {
                 self.mark_generation_registry(candidate.device, candidate.rank);
                 bumped_devices.insert(candidate.device);
             }
-            for device in bumped_devices {
-                self.bump_registry_generation(device)?;
+            for device in &bumped_devices {
+                self.bump_registry_generation(*device)?;
             }
+            for device in bumped_devices {
+                self.state
+                    .last_retire_executed_at_ms
+                    .insert(device, now_do_ms);
+            }
+            self.mark_registers();
             self.state.sweep.lease = None;
             self.state.retire_receipts.insert(
                 plan_digest,
@@ -5530,7 +5558,6 @@ impl Gateway {
         if existing_count + entry_count > MAX_MIGRATION_ENTRIES_PER_DEVICE {
             return Err(GatewayError::Precondition("migration entry cap exceeded"));
         }
-
         // §8.2: the LAST entry's manifest_id must be the device's current head.
         let current_head_id = self
             .state
@@ -5594,6 +5621,7 @@ impl Gateway {
             self.state.retention_migration_pending = true;
         }
         self.state.migration_pending_devices.insert(device);
+        self.mark_registers();
 
         let mut registered: u32 = 0;
         for (i, (manifest_id, parent_manifest, closure)) in entries.iter().enumerate() {
@@ -5663,6 +5691,12 @@ impl Gateway {
             );
             self.mark_generation_registry(device, rank);
             registered += 1;
+        }
+        if existing_count + entry_count > MAX_REGISTRY_ENTRIES_PER_DEVICE {
+            // This marker is durable because a post-migration publication may
+            // only proceed while retirement keeps reducing the overage risk.
+            self.state.migration_overage_devices.insert(device);
+            self.mark_registers();
         }
 
         // Update rank_hi to the last assigned rank.
@@ -6577,9 +6611,10 @@ impl Gateway {
             0
         };
 
-        // §3.5 / §8.5 registry backpressure: steady-state devices hit the
-        // hard 64-entry cap. The overage regime (§8.5) is migration-only;
-        // a live publication on a full steady-state registry refuses.
+        // §3.5 / §8.5 registry backpressure. A steady-state device keeps the
+        // hard cap. Migration may temporarily admit more entries, but only
+        // while a recent ManifestRetire execution proves that the overage is
+        // actively draining; a stalled drain closes the publication gate.
         let device_entry_count = self
             .state
             .generation_registry
@@ -6587,9 +6622,19 @@ impl Gateway {
             .filter(|((dev, _), _)| *dev == pseudonym)
             .count();
         if device_entry_count >= MAX_REGISTRY_ENTRIES_PER_DEVICE {
-            return Err(GatewayError::Precondition(
-                "registry entry cap reached; retire before publishing",
-            ));
+            let drain_progressing = self.state.migration_overage_devices.contains(&pseudonym)
+                && self
+                    .state
+                    .last_retire_executed_at_ms
+                    .get(&pseudonym)
+                    .is_some_and(|last| {
+                        *last <= now_do_ms && now_do_ms - *last <= OVERAGE_PROGRESS_WINDOW_MS
+                    });
+            if !drain_progressing {
+                return Err(GatewayError::Precondition(
+                    "registry entry cap reached; retire before publishing",
+                ));
+            }
         }
 
         // The prior head manifest id (parent_manifest); [0;16] if none.
@@ -10103,9 +10148,6 @@ mod gc_tests {
         gw.mark_object(id);
     }
 
-    /// Publish one generation for the genesis device: reserve, claim, finalize,
-    /// head_cas. The closure is one manifest + one chunk. Returns the manifest
-    /// id and chunk id.
     fn publish_generation(
         gw: &mut Gateway,
         device: &SigningKey,
@@ -10113,6 +10155,18 @@ mod gc_tests {
         pub_id: u8,
         nonce: u8,
         expected: Option<u8>,
+    ) -> ([u8; 16], [u8; 16]) {
+        publish_generation_at(gw, device, control_head, pub_id, nonce, expected, 100)
+    }
+
+    fn publish_generation_at(
+        gw: &mut Gateway,
+        device: &SigningKey,
+        control_head: [u8; 32],
+        pub_id: u8,
+        nonce: u8,
+        expected: Option<u8>,
+        now: u64,
     ) -> ([u8; 16], [u8; 16]) {
         let manifest_id = [pub_id; 16];
         let chunk_id = [pub_id ^ 0x80; 16];
@@ -10125,8 +10179,7 @@ mod gc_tests {
             control_head,
             nonce,
         );
-        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::Reserved);
-        // Claim + finalize the manifest.
+        assert_eq!(gw.process(&body, now).unwrap(), GatewayOk::Reserved);
         let m_binding = UploadBinding {
             pub_id: Some([pub_id; 16]),
             attempt: 0,
@@ -10134,10 +10187,9 @@ mod gc_tests {
             bytes: 500,
             wire_b3: [pub_id; 32],
         };
-        gw.put_claim(0, manifest_id, m_binding.clone(), 100)
+        gw.put_claim(0, manifest_id, m_binding.clone(), now)
             .unwrap();
         gw.put_finalize(0, manifest_id, &m_binding).unwrap();
-        // Claim + finalize the chunk.
         let c_binding = UploadBinding {
             pub_id: Some([pub_id; 16]),
             attempt: 0,
@@ -10145,9 +10197,8 @@ mod gc_tests {
             bytes: 500,
             wire_b3: [pub_id ^ 0x80; 32],
         };
-        gw.put_claim(0, chunk_id, c_binding.clone(), 100).unwrap();
+        gw.put_claim(0, chunk_id, c_binding.clone(), now).unwrap();
         gw.put_finalize(0, chunk_id, &c_binding).unwrap();
-        // Head CAS.
         let cas = cas_body([0x01; 16], pub_id, 0, expected, pub_id);
         let body = signed(
             device,
@@ -10157,7 +10208,7 @@ mod gc_tests {
             control_head,
             nonce + 1,
         );
-        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::HeadCasOk);
+        assert_eq!(gw.process(&body, now).unwrap(), GatewayOk::HeadCasOk);
         (manifest_id, chunk_id)
     }
 
@@ -10192,6 +10243,176 @@ mod gc_tests {
             op.extend_from_slice(q_digest);
         }
         op
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_manifest_retire(
+        gw: &mut Gateway,
+        device: &SigningKey,
+        head: [u8; 32],
+        phase: u8,
+        lease_id: [u8; 16],
+        sweep_epoch: u64,
+        cutoff: u64,
+        candidate: crate::client_ops::RetireClaimCandidate,
+        append_nonce: u8,
+        run_nonce: u8,
+        now: u64,
+    ) -> ([u8; 32], Result<GatewayOk, GatewayError>) {
+        let context = crate::client_ops::OpContext {
+            account_id: [0xAA; 16],
+            control_head: head,
+            account_generation: gw.state.account_generation,
+            expiry_do_ms: now.saturating_add(120_000),
+        };
+        let q_plan_digest = candidate.q_plan_digest;
+        let mut body = crate::client_ops::manifest_retire(
+            device,
+            &context,
+            phase,
+            lease_id,
+            sweep_epoch,
+            cutoff,
+            gw.state.chain.len() as u64,
+            head,
+            q_plan_digest,
+            &[candidate],
+            [run_nonce; 24],
+        )
+        .unwrap();
+        let request_len = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
+        let request = crate::signed_req::req_from_bytes(&body[4..4 + request_len]).unwrap();
+        let plan_digest = request.resource_id;
+        let record = sign_record(
+            head,
+            gw.state.chain.len() as u64,
+            device,
+            RecordBody::GcPlan {
+                plan_digest,
+                sweep_epoch,
+                ts: now,
+            },
+        );
+        let record_wire = record_to_bytes(&record);
+        let append = signed_at(
+            device,
+            Operation::ControlHeadCas,
+            head,
+            &record_wire,
+            head,
+            append_nonce,
+            now,
+        );
+        gw.process(&append, now).unwrap();
+        let new_head = record_hash(&record);
+        let context = crate::client_ops::OpContext {
+            control_head: new_head,
+            ..context
+        };
+        body = crate::client_ops::manifest_retire(
+            device,
+            &context,
+            phase,
+            lease_id,
+            sweep_epoch,
+            cutoff,
+            gw.state.chain.len() as u64 - 1,
+            head,
+            q_plan_digest,
+            &[candidate],
+            [run_nonce; 24],
+        )
+        .unwrap();
+        (new_head, gw.process(&body, now))
+    }
+
+    #[test]
+    fn head_reuse_reservation_blocks_q_until_expiry() {
+        let (mut gw, device, control_head) = fresh_with_genesis();
+        gw.state.retention_n = 0;
+        let (manifest, _) = publish_generation(&mut gw, &device, control_head, 0xA0, 30, None);
+        publish_generation(&mut gw, &device, control_head, 0xA1, 32, Some(0xA0));
+        assert_eq!(
+            gw.state.generation_registry[&([0x01; 16], 0)].state,
+            EntryState::RetirementEligible
+        );
+
+        let reservation = reserve_body_with_uploads(0xB0, 0, 0xB0, 100, &[], &[manifest]);
+        let reserve = signed(
+            &device,
+            Operation::ObjectReserve,
+            [0; 32],
+            &reservation,
+            control_head,
+            40,
+        );
+        assert_eq!(gw.process(&reserve, 200).unwrap(), GatewayOk::Reserved);
+        let (epoch, cutoff) = acquire(&mut gw, &device, control_head, [0xB1; 16], 41, 200);
+        let candidate = crate::client_ops::RetireClaimCandidate {
+            device: [0x01; 16],
+            rank: 0,
+            manifest_id: manifest,
+            quarantined_at_ms: 0,
+            q_plan_digest: [0; 32],
+            registry_generation: gw.state.retention_registry_generation[&[0x01; 16]],
+        };
+        let (head_after_refusal, refused) = commit_manifest_retire(
+            &mut gw,
+            &device,
+            control_head,
+            1,
+            [0xB1; 16],
+            epoch,
+            cutoff,
+            candidate,
+            42,
+            43,
+            200,
+        );
+        assert_eq!(
+            refused,
+            Err(GatewayError::Precondition(
+                "retire candidate has an open reservation"
+            ))
+        );
+
+        let release = signed_at(
+            &device,
+            Operation::LeaseRelease,
+            [0; 32],
+            &[0xB1; 16],
+            head_after_refusal,
+            44,
+            201,
+        );
+        assert_eq!(gw.process(&release, 201).unwrap(), GatewayOk::LeaseReleased);
+        gw.expire_reservations(201 + 24 * 60 * 60 * 1000 + 1)
+            .unwrap();
+        let (epoch, cutoff) = acquire(
+            &mut gw,
+            &device,
+            head_after_refusal,
+            [0xB2; 16],
+            45,
+            201 + 24 * 60 * 60 * 1000 + 1,
+        );
+        let (_, admitted) = commit_manifest_retire(
+            &mut gw,
+            &device,
+            head_after_refusal,
+            1,
+            [0xB2; 16],
+            epoch,
+            cutoff,
+            candidate,
+            46,
+            47,
+            201 + 24 * 60 * 60 * 1000 + 1,
+        );
+        assert!(matches!(
+            admitted,
+            Ok(GatewayOk::RetireExecuted { phase: 1, .. })
+        ));
     }
 
     /// Test 11: Window boundary — genesis retains {0}; head_rank=1,N=1
@@ -10334,6 +10555,144 @@ mod gc_tests {
         );
         assert_eq!(
             gw.process(&body, 100),
+            Err(GatewayError::Precondition(
+                "registry entry cap reached; retire before publishing"
+            ))
+        );
+    }
+
+    #[test]
+    fn overage_progress_window_admits_then_stalls() {
+        let (mut gw, device, control_head) = fresh_with_genesis();
+        let target = [0x01; 16];
+        let mut expected = None;
+        for i in 0..MAX_REGISTRY_ENTRIES_PER_DEVICE {
+            let pub_id = 0x80 + i as u8;
+            publish_generation(
+                &mut gw,
+                &device,
+                control_head,
+                pub_id,
+                50 + i as u8 * 2,
+                expected,
+            );
+            expected = Some(pub_id);
+        }
+
+        // Model the durable result of REGISTER_HISTORICAL admitting one
+        // migration overage entry: the current head and rank are now 64 while
+        // the registry contains 65 entries.
+        let migration_manifest = [0xC0; 16];
+        live_object(&mut gw, migration_manifest, ObjectType::Manifest, 500);
+        gw.state.generation_registry.insert(
+            (target, MAX_REGISTRY_ENTRIES_PER_DEVICE as u64),
+            GenerationEntry {
+                device: target,
+                rank: MAX_REGISTRY_ENTRIES_PER_DEVICE as u64,
+                manifest_id: migration_manifest,
+                parent_manifest: [0xBF; 16],
+                closure: BTreeSet::from([migration_manifest]),
+                closure_bytes: 500,
+                state: EntryState::ActiveRetained,
+                registered_at_ms: 100,
+                quarantined_at_ms: None,
+                q_plan_digest: None,
+                delete_completion: None,
+            },
+        );
+        gw.state
+            .rank_hi
+            .insert(target, MAX_REGISTRY_ENTRIES_PER_DEVICE as u64);
+        gw.state
+            .heads
+            .insert(target, (migration_manifest, [0xC0; 32], 0, 1));
+        gw.state.migration_overage_devices.insert(target);
+        // REGISTER_HISTORICAL also bumps the device generation for the
+        // overage entry, before the Q execution below binds its candidate.
+        gw.state
+            .retention_registry_generation
+            .insert(target, MAX_REGISTRY_ENTRIES_PER_DEVICE as u64 + 1);
+        let (q_epoch, q_cutoff) = acquire(&mut gw, &device, control_head, [0xC1; 16], 200, 100);
+        let q_candidate = crate::client_ops::RetireClaimCandidate {
+            device: target,
+            rank: 0,
+            manifest_id: [0x80; 16],
+            quarantined_at_ms: 0,
+            q_plan_digest: [0; 32],
+            registry_generation: MAX_REGISTRY_ENTRIES_PER_DEVICE as u64 + 1,
+        };
+        let (control_head, q_result) = commit_manifest_retire(
+            &mut gw,
+            &device,
+            control_head,
+            1,
+            [0xC1; 16],
+            q_epoch,
+            q_cutoff,
+            q_candidate,
+            201,
+            202,
+            100,
+        );
+        assert!(matches!(
+            q_result,
+            Ok(GatewayOk::RetireExecuted { phase: 1, .. })
+        ));
+        assert_eq!(gw.state.last_retire_executed_at_ms.get(&target), Some(&100));
+
+        // A recent ManifestRetire execution keeps the overage publication gate open.
+        publish_generation_at(&mut gw, &device, control_head, 0xD0, 203, Some(0xC0), 100);
+
+        // Once OVERAGE_PROGRESS_WINDOW_MS elapses since the last
+        // ManifestRetire execution, this over-capacity registry is no longer
+        // exempt from the publication cap.
+        let stale_now = 100 + OVERAGE_PROGRESS_WINDOW_MS + 1;
+        let stale_pub =
+            reserve_body_with_uploads(0xD1, 0, 0xD1, 1000, &[], &[[0xD1; 16], [0x51; 16]]);
+        let reserve = signed_at(
+            &device,
+            Operation::ObjectReserve,
+            [0; 32],
+            &stale_pub,
+            control_head,
+            205,
+            stale_now,
+        );
+        assert_eq!(
+            gw.process(&reserve, stale_now).unwrap(),
+            GatewayOk::Reserved
+        );
+        let manifest_binding = UploadBinding {
+            pub_id: Some([0xD1; 16]),
+            attempt: 0,
+            object_type: ObjectType::Manifest as u8,
+            bytes: 500,
+            wire_b3: [0xD1; 32],
+        };
+        gw.put_claim(0, [0xD1; 16], manifest_binding.clone(), stale_now)
+            .unwrap();
+        gw.put_finalize(0, [0xD1; 16], &manifest_binding).unwrap();
+        let chunk_binding = UploadBinding {
+            pub_id: Some([0xD1; 16]),
+            attempt: 0,
+            object_type: ObjectType::Chunk as u8,
+            bytes: 500,
+            wire_b3: [0x51; 32],
+        };
+        gw.put_claim(0, [0x51; 16], chunk_binding.clone(), stale_now)
+            .unwrap();
+        gw.put_finalize(0, [0x51; 16], &chunk_binding).unwrap();
+        let stale_cas = signed_at(
+            &device,
+            Operation::ManifestHeadCas,
+            [0; 32],
+            &cas_body(target, 0xD1, 0, Some(0xD0), 0xD1),
+            control_head,
+            206,
+            stale_now,
+        );
+        assert_eq!(
+            gw.process(&stale_cas, stale_now),
             Err(GatewayError::Precondition(
                 "registry entry cap reached; retire before publishing"
             ))
