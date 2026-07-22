@@ -5124,37 +5124,40 @@ impl EngramState {
                 serde_json::from_slice::<engram_core::dedup::DedupMap>(&body).ok()
             })
             .unwrap_or_default();
-        // Capture-time dedup truth: an EMPTY map with a published head means
-        // the pin-refusal self-heal cleared it (or it was never warmed). Left
-        // alone, this capture would treat the whole catalog as new objects —
-        // re-uploading ~1 GB of duplicates (quota burn + garbage) instead of
-        // the small delta against cloud-live objects. Rebuild from the newest
-        // published manifest and reload before building the publication.
-        if dedup.rows.is_empty() {
-            if let Ok(Some(newest)) = store.newest_published_generation() {
-                self.rebuild_dedup_map_from_published(store, kf, &ks, &newest);
-                if let Some((object_id, blob)) = store.get_dedup_map().ok().flatten() {
-                    let ctx = engram_core::envelope::ObjectContext {
-                        account_id: ks.account_id,
-                        keyset_id: ks.keyset_id,
-                        object_id,
-                        object_type: engram_core::envelope::ObjectType::DedupMap,
-                        key_epoch: 0,
-                        encoding: engram_core::envelope::Encoding::Zstd,
-                    };
-                    if let Some(bmk0) = ks.bmk_for_epoch(0) {
-                        if let Ok(body) = engram_core::envelope::open(&bmk0, &ctx, &blob) {
-                            if let Ok(map) =
-                                serde_json::from_slice::<engram_core::dedup::DedupMap>(&body)
-                            {
-                                eprintln!(
-                                    "engram: rebuilt empty dedup map from published generation {} \
-                                     ({} entries)",
-                                    newest.device_seq,
-                                    map.rows.len()
-                                );
-                                dedup = map;
-                            }
+        // Capture-time dedup truth: ALWAYS reset the map to the newest
+        // published head's manifest entries before building the publication.
+        // The map is warmed with this capture's own just-minted object ids and
+        // persisted BEFORE the publish runs; if that publish then fails for any
+        // reason other than stale_dedup_plan (e.g. quota exceeded, transient
+        // network), those unpublished ids stay in the map and poison the next
+        // capture (pin refused at reserve). Resetting to published truth every
+        // capture makes the map reflect ONLY cloud-live objects, so a failed
+        // publish can never corrupt the next one. The cost is one local
+        // manifest read per capture; the lost cross-unpublished-generation
+        // dedup is acceptable (duplicate uploads are waste, never incorrect).
+        // No published head (never-published account): keep the loaded map.
+        if let Ok(Some(newest)) = store.newest_published_generation() {
+            self.rebuild_dedup_map_from_published(store, kf, &ks, &newest);
+            if let Some((object_id, blob)) = store.get_dedup_map().ok().flatten() {
+                let ctx = engram_core::envelope::ObjectContext {
+                    account_id: ks.account_id,
+                    keyset_id: ks.keyset_id,
+                    object_id,
+                    object_type: engram_core::envelope::ObjectType::DedupMap,
+                    key_epoch: 0,
+                    encoding: engram_core::envelope::Encoding::Zstd,
+                };
+                if let Some(bmk0) = ks.bmk_for_epoch(0) {
+                    if let Ok(body) = engram_core::envelope::open(&bmk0, &ctx, &blob) {
+                        if let Ok(map) =
+                            serde_json::from_slice::<engram_core::dedup::DedupMap>(&body)
+                        {
+                            eprintln!(
+                                "engram: reset dedup map to published generation {} ({} entries)",
+                                newest.device_seq,
+                                map.rows.len()
+                            );
+                            dedup = map;
                         }
                     }
                 }
@@ -7388,9 +7391,7 @@ async fn scheduler_loop(state: Arc<EngramState>) {
                             eprintln!(
                                 "engram scheduler: backlog drain gen {seq} failed [{code}]: {msg}"
                             );
-                            if code == "quota_exceeded" || msg.contains("quota exceeded") {
-                                log_cloud_quota(&state);
-                            }
+                            log_cloud_quota(&state);
                             if code != "stale_dedup_plan" {
                                 break;
                             }
@@ -7456,9 +7457,7 @@ async fn scheduler_loop(state: Arc<EngramState>) {
                     }
                     Ok(Err((code, msg))) => {
                         eprintln!("engram scheduler: capture failed [{code}]: {msg}");
-                        if code == "quota_exceeded" || msg.contains("quota exceeded") {
-                            log_cloud_quota(&state);
-                        }
+                        log_cloud_quota(&state);
                     }
                     Err(join) => eprintln!("engram scheduler: capture panicked: {join}"),
                 }
