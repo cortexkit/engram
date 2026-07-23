@@ -1374,6 +1374,114 @@ struct RetireCandidate {
     registry_generation: u64,
 }
 
+/// One D-batch snapshot of the sets that can protect a closure member.
+///
+/// The member count plus the active-entry key set let a query subtract the
+/// candidate's own closure contribution exactly as the reference predicate
+/// does. D transitions remove an entry from this index immediately, matching
+/// the sequential state changes in the batch.
+#[derive(Debug)]
+struct ProtectiveIndex {
+    fixed_members: BTreeSet<[u8; 16]>,
+    registry_member_counts: BTreeMap<[u8; 16], usize>,
+    protective_registry_entries: BTreeSet<([u8; 16], u64)>,
+}
+
+impl ProtectiveIndex {
+    fn new(state: &GatewayState) -> Self {
+        let mut fixed_members = BTreeSet::new();
+        fixed_members.extend(
+            state
+                .head_closures
+                .values()
+                .flat_map(|closure| closure.iter().copied()),
+        );
+        fixed_members.extend(
+            state
+                .restore_pins
+                .values()
+                .flat_map(|pin| pin.object_ids.iter().copied()),
+        );
+        fixed_members.extend(
+            state
+                .reservations
+                .values()
+                .filter(|reservation| reservation.state == 0)
+                .flat_map(|reservation| {
+                    reservation
+                        .upload_ids
+                        .iter()
+                        .chain(reservation.pins.iter())
+                        .copied()
+                }),
+        );
+
+        let mut registry_member_counts = BTreeMap::new();
+        let mut protective_registry_entries = BTreeSet::new();
+        for (key, entry) in &state.generation_registry {
+            if matches!(
+                entry.state,
+                EntryState::ActiveRetained
+                    | EntryState::RetirementEligible
+                    | EntryState::Quarantined
+            ) {
+                protective_registry_entries.insert(*key);
+                for member in &entry.closure {
+                    *registry_member_counts.entry(*member).or_default() += 1;
+                }
+            }
+        }
+
+        Self {
+            fixed_members,
+            registry_member_counts,
+            protective_registry_entries,
+        }
+    }
+
+    fn is_protected_outside_entry(
+        &self,
+        member: [u8; 16],
+        own_entry_key: ([u8; 16], u64),
+        own_closure: &BTreeSet<[u8; 16]>,
+    ) -> bool {
+        if self.fixed_members.contains(&member) {
+            return true;
+        }
+        let count = self
+            .registry_member_counts
+            .get(&member)
+            .copied()
+            .unwrap_or(0);
+        let own_contribution = self.protective_registry_entries.contains(&own_entry_key)
+            && own_closure.contains(&member);
+        count > usize::from(own_contribution)
+    }
+
+    fn remove_protective_entry(
+        &mut self,
+        entry_key: ([u8; 16], u64),
+        closure: &BTreeSet<[u8; 16]>,
+    ) {
+        if !self.protective_registry_entries.remove(&entry_key) {
+            return;
+        }
+        for member in closure {
+            let remove_member = {
+                let count = self
+                    .registry_member_counts
+                    .get_mut(member)
+                    .expect("protective registry entry must have been indexed");
+                *count -= 1;
+                *count == 0
+            };
+            if remove_member {
+                self.registry_member_counts.remove(member);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PutClaimOk {
     Claimed,
@@ -5204,6 +5312,7 @@ impl Gateway {
             // transition: Live closure members -> DeletePending + enqueue
             // pending_r2_delete + delete_attribution. Manifest too.
             let account_generation = self.state.account_generation;
+            let mut protective_index = ProtectiveIndex::new(&self.state);
             let mut bumped_devices = BTreeSet::new();
             for candidate in &candidates {
                 let entry = self
@@ -5230,9 +5339,10 @@ impl Gateway {
                             // and other registry entries' closures. A member
                             // already attributed (DeletePending) is skipped.
                             !self.state.delete_attribution.contains_key(member)
-                                && !self.is_protected_outside_entry(
+                                && !protective_index.is_protected_outside_entry(
                                     *member,
                                     (candidate.device, candidate.rank),
+                                    &closure,
                                 )
                         }
                         _ => false,
@@ -5322,6 +5432,8 @@ impl Gateway {
                 entry.state = EntryState::DeletePending;
                 entry.delete_completion = Some(completion);
                 self.mark_generation_registry(candidate.device, candidate.rank);
+                protective_index
+                    .remove_protective_entry((candidate.device, candidate.rank), &closure);
                 bumped_devices.insert(candidate.device);
             }
             for device in &bumped_devices {
@@ -5354,6 +5466,7 @@ impl Gateway {
 
     /// Check whether `member` is protected by any set OTHER than the given
     /// entry's closure (spec §4.3.1 exclusivity predicate).
+    #[cfg(test)]
     fn is_protected_outside_entry(&self, member: [u8; 16], own_entry_key: ([u8; 16], u64)) -> bool {
         // Head closures (excluding the entry's own — but head closures are
         // per-device current head; a member in a head closure is protected).
@@ -9888,6 +10001,207 @@ mod gc_tests {
         );
         assert!(!gw.state.pending_r2_delete.contains_key(&other_manifest));
         assert!(!gw.state.pending_r2_delete.contains_key(&shared_chunk));
+    }
+
+    fn assert_protective_index_matches_reference(
+        gw: &Gateway,
+        index: &ProtectiveIndex,
+        members: &[[u8; 16]],
+    ) {
+        for (entry_key, entry) in &gw.state.generation_registry {
+            for member in members {
+                let indexed = index.is_protected_outside_entry(*member, *entry_key, &entry.closure);
+                let reference = gw.is_protected_outside_entry(*member, *entry_key);
+                assert_eq!(
+                    indexed, reference,
+                    "predicate diverged for member {member:?}, entry {entry_key:?}"
+                );
+
+                let indexed_exclusive = matches!(
+                    gw.state.objects.get(member),
+                    Some(ObjectRow {
+                        state: ObjectState::Live,
+                        ..
+                    })
+                ) && !gw.state.delete_attribution.contains_key(member)
+                    && !indexed;
+                let reference_exclusive = matches!(
+                    gw.state.objects.get(member),
+                    Some(ObjectRow {
+                        state: ObjectState::Live,
+                        ..
+                    })
+                ) && !gw.state.delete_attribution.contains_key(member)
+                    && !reference;
+                assert_eq!(
+                    indexed_exclusive, reference_exclusive,
+                    "D exclusivity diverged for member {member:?}, entry {entry_key:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn protective_index_matches_reference_through_seeded_d_transitions() {
+        const CASES: usize = 384;
+        let mut seed = 0xD1FF_EA5E_CAFE_BABEu64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed
+        };
+
+        for case in 0..CASES {
+            let (mut gw, _, _) = fresh_with_genesis();
+            let members: Vec<[u8; 16]> = (0..24)
+                .map(|slot| {
+                    let mut id = [0u8; 16];
+                    id[..8].copy_from_slice(&((case * 24 + slot) as u64).to_le_bytes());
+                    id[15] = slot as u8;
+                    id
+                })
+                .collect();
+            for (slot, member) in members.iter().enumerate() {
+                let state = match slot % 4 {
+                    0 => ObjectState::DeletePending,
+                    1 => ObjectState::UploadPending,
+                    _ => ObjectState::Live,
+                };
+                gw.state.objects.insert(
+                    *member,
+                    ObjectRow {
+                        bytes: 1,
+                        pin_count: 0,
+                        object_type: ObjectType::Chunk as u8,
+                        upload_seq: slot as u64 + 1,
+                        wire_b3: [slot as u8; 32],
+                        state,
+                    },
+                );
+                if slot % 7 == 0 {
+                    gw.state
+                        .delete_attribution
+                        .insert(*member, ([0xA5; 16], slot as u64));
+                }
+            }
+
+            for head in 0..3 {
+                let closure = members
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(slot, member)| {
+                        ((next() & 3) == 0 || slot == head).then_some(*member)
+                    })
+                    .collect();
+                gw.state.head_closures.insert([head as u8; 16], closure);
+            }
+            for pin in 0..3 {
+                let object_ids = members
+                    .iter()
+                    .filter_map(|member| ((next() & 7) == 0).then_some(*member))
+                    .collect();
+                gw.state.restore_pins.insert(
+                    [pin as u8; 16],
+                    RestorePinRow {
+                        object_ids,
+                        expires_do_ms: u64::MAX,
+                    },
+                );
+            }
+            for reservation in 0..4 {
+                let upload_ids = members
+                    .iter()
+                    .filter_map(|member| ((next() & 7) == 0).then_some(*member))
+                    .collect();
+                let pins = members
+                    .iter()
+                    .filter_map(|member| ((next() & 7) == 0).then_some(*member))
+                    .collect();
+                gw.state.reservations.insert(
+                    ([reservation as u8; 16], 0),
+                    ReservationRow {
+                        pub_id: [reservation as u8; 16],
+                        attempt: 0,
+                        intent_digest: [0; 32],
+                        bytes: 0,
+                        pins,
+                        upload_ids,
+                        state: if reservation % 3 == 0 { 0 } else { 1 },
+                        expires_do_ms: u64::MAX,
+                    },
+                );
+            }
+
+            for entry_index in 0..10 {
+                let mut closure: BTreeSet<[u8; 16]> = members
+                    .iter()
+                    .filter_map(|member| ((next() & 3) == 0).then_some(*member))
+                    .collect();
+                closure.insert(members[entry_index % members.len()]);
+                if entry_index % 2 == 0 {
+                    closure.insert(members[0]);
+                }
+                let state = match entry_index % 5 {
+                    0 => EntryState::ActiveRetained,
+                    1 => EntryState::RetirementEligible,
+                    2 => EntryState::Quarantined,
+                    3 => EntryState::DeletePending,
+                    _ => EntryState::RetiredMetadata,
+                };
+                let device = [entry_index as u8 % 3 + 1; 16];
+                let rank = entry_index as u64;
+                gw.state.generation_registry.insert(
+                    (device, rank),
+                    GenerationEntry {
+                        device,
+                        rank,
+                        manifest_id: members[(entry_index + 1) % members.len()],
+                        parent_manifest: [0; 16],
+                        closure,
+                        closure_bytes: 0,
+                        state,
+                        registered_at_ms: 0,
+                        quarantined_at_ms: None,
+                        q_plan_digest: None,
+                        delete_completion: None,
+                    },
+                );
+            }
+
+            let mut index = ProtectiveIndex::new(&gw.state);
+            assert_protective_index_matches_reference(&gw, &index, &members);
+
+            let d_entries: Vec<_> = gw
+                .state
+                .generation_registry
+                .iter()
+                .filter(|(_, entry)| entry.state == EntryState::Quarantined)
+                .map(|(key, entry)| (*key, entry.closure.clone()))
+                .collect();
+            for (entry_key, closure) in d_entries {
+                for member in &closure {
+                    if matches!(
+                        gw.state.objects.get(member),
+                        Some(ObjectRow {
+                            state: ObjectState::Live,
+                            ..
+                        })
+                    ) {
+                        gw.state.objects.get_mut(member).unwrap().state =
+                            ObjectState::DeletePending;
+                        gw.state.delete_attribution.insert(*member, entry_key);
+                    }
+                }
+                gw.state
+                    .generation_registry
+                    .get_mut(&entry_key)
+                    .unwrap()
+                    .state = EntryState::DeletePending;
+                index.remove_protective_entry(entry_key, &closure);
+                assert_protective_index_matches_reference(&gw, &index, &members);
+            }
+        }
     }
 
     #[test]
