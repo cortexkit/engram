@@ -10345,16 +10345,70 @@ mod tests {
         assert!(echo_restore_paths(json!({}), None).get("paths").is_none());
     }
 
-    /// The manifest declares the complete management surface with the
-    /// right kinds — the shape subc's catalog surfaces to consumers.
+    fn ceremony_test_dir_path(at_micros: u64) -> std::path::PathBuf {
+        // Parallel test threads share a PID and can observe one clock tick.
+        // The counter removes that race; entropy also avoids stale-path reuse.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+        let mut entropy = [0u8; 8];
+        getrandom::getrandom(&mut entropy).expect("OS CSPRNG");
+        std::env::temp_dir().join(format!(
+            "engram-ceremony-test-{}-{}-{}-{}",
+            std::process::id(),
+            at_micros,
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            hex_bytes(&entropy),
+        ))
+    }
+
+    fn ceremony_test_dir() -> std::path::PathBuf {
+        let path = ceremony_test_dir_path(now_micros());
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn ceremony_test_dirs_are_unique_under_parallel_allocation() {
+        use std::collections::BTreeSet;
+        use std::sync::{Arc, Barrier};
+
+        const THREADS: usize = 16;
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    ceremony_test_dir()
+                })
+            })
+            .collect();
+        let parallel: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("fixture allocation thread panicked"))
+            .collect();
+        assert!(parallel.iter().all(|path| path.is_dir()));
+        assert_eq!(parallel.iter().collect::<BTreeSet<_>>().len(), THREADS);
+
+        let first_same_tick = ceremony_test_dir_path(0);
+        let second_same_tick = ceremony_test_dir_path(0);
+        assert_ne!(first_same_tick, second_same_tick);
+        let sequential: Vec<_> = (0..10_000).map(|_| ceremony_test_dir_path(0)).collect();
+        assert_eq!(
+            sequential.iter().collect::<BTreeSet<_>>().len(),
+            sequential.len(),
+            "fixture directory allocator must not reuse a same-tick path"
+        );
+
+        for path in parallel {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+
+    /// Opens a test store and keystore under one isolated fixture directory.
     fn ceremony_test_state() -> (std::path::PathBuf, EngramState) {
         use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
-        let path = std::env::temp_dir().join(format!(
-            "engram-ceremony-test-{}-{}",
-            std::process::id(),
-            now_micros()
-        ));
-        std::fs::create_dir_all(&path).unwrap();
+        let path = ceremony_test_dir();
         let store = engram_store::EngramStore::open(&StorageDescriptor {
             module_id: "engram-ceremony-test".into(),
             storage_namespace: "engram".into(),
