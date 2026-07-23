@@ -539,6 +539,19 @@ fn replay_chain(
                         why: "audit field must name the verifying authority",
                     });
                 }
+                // A reset admits a FRESH device key. Reusing a key that is
+                // already enrolled would not add a device: the insert below
+                // overwrites the map entry, silently re-binding that existing
+                // key to a new pseudonym and orphaning its old one (the roster
+                // pubkey→pseudonym binding is stable identity — it keys each
+                // device's cloud head cell and journal records). Refuse the
+                // collision, exactly as ROSTER_ADD and ROSTER_REKEY do.
+                if state.devices.contains_key(new_device_pubkey) {
+                    return Err(ChainError::Invalid {
+                        seq,
+                        why: "reset key already enrolled",
+                    });
+                }
                 if state.devices.values().any(|p| p == device_pseudonym) {
                     return Err(ChainError::Invalid {
                         seq,
@@ -954,6 +967,115 @@ mod tests {
         assert_eq!(
             verify_chain(&chain),
             Err(ChainError::UnauthorizedSigner { seq: 2 })
+        );
+    }
+
+    /// A recovery reset must admit a FRESH device key. Naming a key that is
+    /// already enrolled used to slip through replay and silently rebind that
+    /// key to a new pseudonym (the insert overwrites the roster entry); it is
+    /// now refused, matching ROSTER_ADD and ROSTER_REKEY.
+    #[test]
+    fn recovery_reset_refuses_an_already_enrolled_key() {
+        let d1 = key(1);
+        let d2 = key(2);
+        let rec = key(9);
+
+        let mut chain = vec![genesis(&d1, &rec)];
+        extend(
+            &mut chain,
+            &d1,
+            RecordBody::RosterAdd {
+                new_pubkey: pk(&d2),
+                device_pseudonym: [0x02; 16],
+                ts: 2,
+            },
+        );
+        extend(
+            &mut chain,
+            &rec,
+            RecordBody::RecoveryReset {
+                new_device_pubkey: pk(&d2),   // already enrolled
+                device_pseudonym: [0x09; 16], // fresh pseudonym
+                recovery_authority_pubkey: pk(&rec),
+                wrapper_epoch: 0,
+                ts: 3,
+            },
+        );
+        assert_eq!(
+            verify_chain(&chain),
+            Err(ChainError::Invalid {
+                seq: 2,
+                why: "reset key already enrolled"
+            })
+        );
+
+        // The overwrite the guard prevents: inserting an existing roster key
+        // replaces its bound pseudonym without adding a device — the silent
+        // rebind that replay used to accept.
+        let mut devices = BTreeMap::new();
+        devices.insert(pk(&d2), [0x02; 16]);
+        devices.insert(pk(&d2), [0x09; 16]);
+        assert_eq!(devices.len(), 1, "no new device was added");
+        assert_eq!(devices[&pk(&d2)], [0x09; 16], "old pseudonym was orphaned");
+    }
+
+    /// A recovery reset with a genuinely fresh key + fresh pseudonym still
+    /// succeeds and grows the roster by one.
+    #[test]
+    fn recovery_reset_with_a_fresh_key_still_succeeds() {
+        let d1 = key(1);
+        let rec = key(9);
+        let d3 = key(4);
+
+        let mut chain = vec![genesis(&d1, &rec)];
+        extend(
+            &mut chain,
+            &rec,
+            RecordBody::RecoveryReset {
+                new_device_pubkey: pk(&d3),
+                device_pseudonym: [0x03; 16],
+                recovery_authority_pubkey: pk(&rec),
+                wrapper_epoch: 0,
+                ts: 2,
+            },
+        );
+        let state = verify_chain(&chain).unwrap();
+        assert_eq!(state.devices.len(), 2, "genesis device + reset device");
+        assert_eq!(state.devices[&pk(&d3)], [0x03; 16]);
+        assert_eq!(
+            state.devices[&pk(&d1)],
+            [0x01; 16],
+            "genesis binding intact"
+        );
+    }
+
+    /// The pre-existing pseudonym-freshness refusal still fires after the
+    /// key-uniqueness guard: a fresh key reusing an already-bound pseudonym is
+    /// refused on the pseudonym, not the key.
+    #[test]
+    fn recovery_reset_still_refuses_a_reused_pseudonym() {
+        let d1 = key(1);
+        let rec = key(9);
+        let d3 = key(4);
+
+        let mut chain = vec![genesis(&d1, &rec)];
+        extend(
+            &mut chain,
+            &rec,
+            RecordBody::RecoveryReset {
+                new_device_pubkey: pk(&d3),   // fresh key
+                device_pseudonym: [0x01; 16], // d1's pseudonym — already bound
+                recovery_authority_pubkey: pk(&rec),
+                wrapper_epoch: 0,
+                ts: 2,
+            },
+        );
+        assert_eq!(
+            verify_chain(&chain),
+            Err(ChainError::Invalid {
+                seq: 1,
+                why: "reset pseudonym must be fresh"
+            })
         );
     }
 
