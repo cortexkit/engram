@@ -1955,17 +1955,24 @@ impl CloudTarget {
         &self,
         account_id: [u8; 16],
         account_generation: u32,
-        upload: &crate::session::writer::TailUpload,
+        upload: crate::session::writer::TailUpload,
     ) -> Result<(), CloudError> {
-        let url = format!("{}/o/{}", self.base_url, hex(&upload.object_id));
+        let crate::session::writer::TailUpload {
+            object_id,
+            session_ref,
+            claim_seq,
+            bytes,
+            ..
+        } = upload;
+        let url = format!("{}/o/{}", self.base_url, hex(&object_id));
         let response = self
             .client()
             .put(url)
             .bearer_auth(self.bearer())
             .header("x-engram-generation", account_generation.to_string())
-            .header("x-engram-session-ref", hex(&upload.session_ref))
-            .header("x-engram-claim-seq", upload.claim_seq.to_string())
-            .body(upload.bytes.clone())
+            .header("x-engram-session-ref", hex(&session_ref))
+            .header("x-engram-claim-seq", claim_seq.to_string())
+            .body(bytes)
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
         if response.status().as_u16() != 200 {

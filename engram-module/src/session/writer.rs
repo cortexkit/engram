@@ -2,7 +2,6 @@
 
 //! Barrier-first writer loop for session tails and checkpoint tokens.
 
-use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use ed25519_dalek::SigningKey;
@@ -37,7 +36,7 @@ pub struct BarrierResult {
     pub queued_increments: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct TailUpload {
     pub object_id: [u8; 16],
     pub session_ref: [u8; 16],
@@ -45,6 +44,19 @@ pub struct TailUpload {
     pub first_seq: u64,
     pub last_seq: u64,
     pub bytes: Vec<u8>,
+}
+
+/// Metadata retained after a tail is uploaded. The plaintext is no longer
+/// needed once its digest and length have been recorded for the token CAS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletedTail {
+    pub object_id: [u8; 16],
+    pub session_ref: [u8; 16],
+    pub claim_seq: u64,
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub len: u64,
+    pub digest: [u8; 32],
 }
 
 pub trait WalSource {
@@ -130,8 +142,7 @@ pub struct WriterLoop<W, U> {
     session_ref: [u8; 16],
     next_upload_seq: u64,
     durable_watermark: u64,
-    pending: VecDeque<SealedIncrement>,
-    completed_uploads: Vec<TailUpload>,
+    completed_uploads: Vec<CompletedTail>,
     next_claim_seq: u64,
     barrier_count_since_fold: u64,
     tail_bytes_since_fold: u64,
@@ -199,7 +210,6 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
             session_ref,
             next_upload_seq: uploaded_through.saturating_add(1),
             durable_watermark: uploaded_through,
-            pending: VecDeque::new(),
             completed_uploads: Vec::new(),
             next_claim_seq: last_claim_seq.saturating_add(1),
             barrier_count_since_fold: fold_state.barrier_count,
@@ -290,7 +300,7 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
         store.put_writer_uploaded_through(self.session_ref, self.uploaded_through())
     }
 
-    pub fn take_completed_uploads(&mut self) -> Vec<TailUpload> {
+    pub fn take_completed_uploads(&mut self) -> Vec<CompletedTail> {
         std::mem::take(&mut self.completed_uploads)
     }
 
@@ -306,9 +316,6 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
     ) -> Result<(), engram_store::EngramStoreError> {
         store.put_durable_watermark(self.session_ref, self.durable_watermark)
     }
-    pub fn pending(&self) -> &VecDeque<SealedIncrement> {
-        &self.pending
-    }
     pub fn debounce(&self) -> Duration {
         self.debounce
     }
@@ -317,7 +324,7 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
     }
 
     /// The barrier has no network dependency. It only fsyncs and records the
-    /// bounded work item for the uploader to coalesce later.
+    /// watermark; the uploader consumes one packed tail at a time.
     pub fn barrier(&mut self) -> Result<BarrierResult, WriterError> {
         let watermark = self
             .wal
@@ -330,16 +337,17 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
         self.barrier_count_since_fold = self.barrier_count_since_fold.saturating_add(1);
         Ok(BarrierResult {
             watermark,
-            queued_increments: self.pending.len(),
+            queued_increments: 0,
         })
     }
 
-    /// Upload only fsynced data. A failed batch-floor response leaves the
-    /// queue untouched and widens debounce; no tail is marked complete.
+    /// Upload only fsynced data. Each tail is packed and sent before reading
+    /// the next one, so an offline backlog cannot be materialized in memory.
     pub fn upload_after_barrier(&mut self, now: Instant) -> Result<usize, WriterError> {
         if self.retry_after.is_some_and(|until| now < until) {
             return Ok(0);
         }
+        let mut uploaded = 0;
         while self.next_upload_seq <= self.durable_watermark {
             // Pack forward seq-by-seq under the tail byte budget. One
             // oversized read covering a long idle backlog would exceed the
@@ -361,44 +369,48 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
                 increment.last_seq = next.last_seq;
                 through = next.last_seq;
             }
-            self.next_upload_seq = increment.last_seq.saturating_add(1);
-            self.pending.push_back(increment);
-        }
-        let mut uploaded = 0;
-        while let Some(increment) = self.pending.front().cloned() {
+
             let claim_seq = self.next_claim_seq;
-            let upload = TailUpload {
+            let completed = CompletedTail {
                 object_id: tail_object_id(self.session_ref, claim_seq, &increment),
                 session_ref: self.session_ref,
                 claim_seq,
                 first_seq: increment.first_seq,
                 last_seq: increment.last_seq,
-                bytes: increment.bytes.clone(),
+                len: increment.bytes.len() as u64,
+                digest: *blake3::hash(&increment.bytes).as_bytes(),
             };
-            match self.uploader.put_tail(upload.clone()) {
-                Ok(()) => {
-                    match self.uploader.finalize_tail(self.session_ref, claim_seq) {
-                        Ok(()) => {}
-                        Err(UploadError::BatchFloor { retry_after_do_ms }) => {
-                            self.debounce = (self.debounce * 2).min(Duration::from_secs(30));
-                            self.retry_after = Some(now + Duration::from_millis(retry_after_do_ms));
-                            return if uploaded == 0 {
-                                Err(WriterError::Backpressure(retry_after_do_ms))
-                            } else {
-                                Ok(uploaded)
-                            };
-                        }
-                        Err(error) => return Err(WriterError::Upload(error)),
+            let tail_len = completed.len;
+            let upload = TailUpload {
+                object_id: completed.object_id,
+                session_ref: completed.session_ref,
+                claim_seq: completed.claim_seq,
+                first_seq: completed.first_seq,
+                last_seq: completed.last_seq,
+                bytes: increment.bytes,
+            };
+            match self.uploader.put_tail(upload) {
+                Ok(()) => match self.uploader.finalize_tail(self.session_ref, claim_seq) {
+                    Ok(()) => {
+                        self.next_upload_seq = completed.last_seq.saturating_add(1);
+                        self.completed_uploads.push(completed);
+                        self.next_claim_seq = self.next_claim_seq.saturating_add(1);
+                        self.tail_bytes_since_fold =
+                            self.tail_bytes_since_fold.saturating_add(tail_len);
+                        uploaded += 1;
+                        self.retry_after = None;
                     }
-                    self.pending.pop_front();
-                    self.completed_uploads.push(upload);
-                    self.next_claim_seq = self.next_claim_seq.saturating_add(1);
-                    self.tail_bytes_since_fold = self
-                        .tail_bytes_since_fold
-                        .saturating_add(increment.bytes.len() as u64);
-                    uploaded += 1;
-                    self.retry_after = None;
-                }
+                    Err(UploadError::BatchFloor { retry_after_do_ms }) => {
+                        self.debounce = (self.debounce * 2).min(Duration::from_secs(30));
+                        self.retry_after = Some(now + Duration::from_millis(retry_after_do_ms));
+                        return if uploaded == 0 {
+                            Err(WriterError::Backpressure(retry_after_do_ms))
+                        } else {
+                            Ok(uploaded)
+                        };
+                    }
+                    Err(error) => return Err(WriterError::Upload(error)),
+                },
                 Err(UploadError::BatchFloor { retry_after_do_ms }) => {
                     self.debounce = (self.debounce * 2).min(Duration::from_secs(30));
                     self.retry_after = Some(now + Duration::from_millis(retry_after_do_ms));
@@ -582,6 +594,7 @@ impl AuthorizedOperation {
 mod tests {
     use super::*;
     use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
+    use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
 
     struct Wal {
@@ -602,6 +615,29 @@ mod tests {
             })
         }
     }
+    struct SizedWal {
+        watermark: u64,
+        record_bytes: usize,
+    }
+
+    impl WalSource for SizedWal {
+        type Error = String;
+
+        fn fsync_watermark(&mut self) -> Result<u64, Self::Error> {
+            Ok(self.watermark)
+        }
+
+        fn read_sealed(&self, from: u64, through: u64) -> Result<SealedIncrement, Self::Error> {
+            assert_eq!(from, through);
+            assert!(through <= self.watermark);
+            Ok(SealedIncrement {
+                first_seq: from,
+                last_seq: through,
+                bytes: vec![1; self.record_bytes],
+            })
+        }
+    }
+
     struct Upload {
         calls: usize,
         floor: bool,
@@ -618,6 +654,26 @@ mod tests {
             }
         }
     }
+    struct FloorOnceUpload {
+        calls: usize,
+        floor_on_call: usize,
+        attempts: Vec<(u64, u64)>,
+    }
+
+    impl TailUploader for FloorOnceUpload {
+        fn put_tail(&mut self, upload: TailUpload) -> Result<(), UploadError> {
+            self.calls += 1;
+            self.attempts.push((upload.first_seq, upload.last_seq));
+            if self.calls == self.floor_on_call {
+                Err(UploadError::BatchFloor {
+                    retry_after_do_ms: 20,
+                })
+            } else {
+                Ok(())
+            }
+        }
+    }
+
     #[derive(Clone)]
     struct RecordingUpload {
         events: Arc<Mutex<Vec<String>>>,
@@ -671,7 +727,7 @@ mod tests {
         .unwrap();
         (dir, store)
     }
-    fn test_token_request(seq: u64, upload: &TailUpload) -> TokenCasRequest {
+    fn test_token_request(seq: u64, upload: &CompletedTail) -> TokenCasRequest {
         use engram_core::cloud::token::{ObjRef, TokenHints, TOKEN_FMT};
         let key = SigningKey::from_bytes(&[7; 32]);
         let body = TokenBody {
@@ -690,15 +746,15 @@ mod tests {
             folded_commit: None,
             tails: vec![ObjRef {
                 object_id: upload.object_id,
-                digest: *blake3::hash(&upload.bytes).as_bytes(),
+                digest: upload.digest,
                 encoding_id: Encoding::Raw as u8,
                 key_epoch: 1,
-                raw_len: upload.bytes.len() as u64,
+                raw_len: upload.len,
             }],
             hints: TokenHints {
                 segment_id: upload.object_id,
                 end_offset: upload.last_seq,
-                end_hash: *blake3::hash(&upload.bytes).as_bytes(),
+                end_hash: upload.digest,
             },
         };
         let token = build_checkpoint_token(
@@ -804,8 +860,8 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(first.bytes, b"first");
-        assert_eq!(second.bytes, b"second");
+        assert_eq!(first.digest, *blake3::hash(b"first").as_bytes());
+        assert_eq!(second.digest, *blake3::hash(b"second").as_bytes());
         assert_eq!(
             *events.lock().unwrap(),
             vec![
@@ -820,7 +876,7 @@ mod tests {
     }
 
     #[test]
-    fn uploader_is_after_watermark_and_floor_keeps_queue() {
+    fn uploader_is_after_watermark_and_floor_retries_from_the_same_sequence() {
         let now = Instant::now();
         let mut writer = WriterLoop::new(
             [1; 16],
@@ -836,9 +892,161 @@ mod tests {
             writer.upload_after_barrier(now),
             Err(WriterError::Backpressure(20))
         ));
-        assert_eq!(writer.pending().len(), 1); // increment is retained until the retry succeeds
+        assert_eq!(writer.uploaded_through(), 0);
+        assert!(writer.take_completed_uploads().is_empty());
         assert!(writer.debounce() > Duration::from_millis(250));
     }
+    #[test]
+    fn batch_floor_mid_backlog_retries_only_the_unuploaded_tail() {
+        let now = Instant::now();
+        let mut writer = WriterLoop::new(
+            [3; 16],
+            SizedWal {
+                watermark: 3,
+                record_bytes: TAIL_BYTE_BUDGET,
+            },
+            FloorOnceUpload {
+                calls: 0,
+                floor_on_call: 2,
+                attempts: Vec::new(),
+            },
+            now,
+        );
+        writer.barrier().unwrap();
+
+        assert_eq!(writer.upload_after_barrier(now).unwrap(), 1);
+        assert_eq!(writer.uploaded_through(), 1);
+        assert_eq!(writer.take_completed_uploads().len(), 1);
+        assert_eq!(
+            writer
+                .upload_after_barrier(now + Duration::from_millis(20))
+                .unwrap(),
+            2
+        );
+        let (_, uploader) = writer.into_parts();
+        assert_eq!(uploader.attempts, vec![(1, 1), (2, 2), (2, 2), (3, 3)]);
+    }
+
+    #[derive(Default)]
+    struct ReadMeter {
+        outstanding: BTreeMap<u64, usize>,
+        max_outstanding_bytes: usize,
+    }
+
+    struct CountingWal {
+        records: Vec<Vec<u8>>,
+        meter: Arc<Mutex<ReadMeter>>,
+    }
+
+    impl WalSource for CountingWal {
+        type Error = String;
+
+        fn fsync_watermark(&mut self) -> Result<u64, Self::Error> {
+            Ok(self.records.len() as u64)
+        }
+
+        fn read_sealed(&self, from: u64, through: u64) -> Result<SealedIncrement, Self::Error> {
+            assert_eq!(from, through);
+            let bytes = self.records[(from - 1) as usize].clone();
+            let mut meter = self.meter.lock().unwrap();
+            meter.outstanding.entry(from).or_insert(bytes.len());
+            let outstanding_bytes = meter.outstanding.values().sum();
+            meter.max_outstanding_bytes = meter.max_outstanding_bytes.max(outstanding_bytes);
+            Ok(SealedIncrement {
+                first_seq: from,
+                last_seq: through,
+                bytes,
+            })
+        }
+    }
+
+    struct CountingUpload {
+        meter: Arc<Mutex<ReadMeter>>,
+        tails: Arc<Mutex<Vec<(u64, u64, usize)>>>,
+    }
+
+    impl TailUploader for CountingUpload {
+        fn put_tail(&mut self, upload: TailUpload) -> Result<(), UploadError> {
+            self.tails.lock().unwrap().push((
+                upload.first_seq,
+                upload.last_seq,
+                upload.bytes.len(),
+            ));
+            let mut meter = self.meter.lock().unwrap();
+            for seq in upload.first_seq..=upload.last_seq {
+                meter.outstanding.remove(&seq);
+            }
+            Ok(())
+        }
+    }
+
+    fn legacy_tail_layout(records: &[Vec<u8>]) -> Vec<(u64, u64, usize)> {
+        let mut next = 0usize;
+        let mut tails = Vec::new();
+        while next < records.len() {
+            let first = next;
+            let mut len = records[next].len();
+            next += 1;
+            while next < records.len() && len + records[next].len() <= TAIL_BYTE_BUDGET {
+                len += records[next].len();
+                next += 1;
+            }
+            tails.push((first as u64 + 1, next as u64, len));
+        }
+        tails
+    }
+
+    #[test]
+    fn writer_streams_large_backlog_without_prebuffering_or_changing_tail_layout() {
+        let sizes = [
+            1024 * 1024,
+            768 * 1024,
+            2 * 1024 * 1024,
+            512 * 1024,
+            1536 * 1024,
+            TAIL_BYTE_BUDGET + 64,
+        ];
+        let records = sizes
+            .iter()
+            .copied()
+            .cycle()
+            .take(20)
+            .map(|size| vec![7; size])
+            .collect::<Vec<_>>();
+        let largest_record = records.iter().map(Vec::len).max().unwrap();
+        let expected = legacy_tail_layout(&records);
+        let meter = Arc::new(Mutex::new(ReadMeter::default()));
+        let tails = Arc::new(Mutex::new(Vec::new()));
+        let now = Instant::now();
+        let mut writer = WriterLoop::new(
+            [4; 16],
+            CountingWal {
+                records,
+                meter: Arc::clone(&meter),
+            },
+            CountingUpload {
+                meter: Arc::clone(&meter),
+                tails: Arc::clone(&tails),
+            },
+            now,
+        );
+
+        writer.barrier().unwrap();
+        assert_eq!(writer.upload_after_barrier(now).unwrap(), expected.len());
+        assert_eq!(*tails.lock().unwrap(), expected);
+        let completed = writer.take_completed_uploads();
+        assert_eq!(
+            completed
+                .iter()
+                .map(|tail| (tail.first_seq, tail.last_seq, tail.len as usize))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        // The one-record lookahead can coexist with a full tail, but later
+        // backlog tails must not accumulate before the first upload starts.
+        assert!(meter.lock().unwrap().max_outstanding_bytes <= TAIL_BYTE_BUDGET + largest_record);
+    }
+
     #[test]
     fn all_fold_thresholds_are_independent() {
         let now = Instant::now();
