@@ -76,6 +76,7 @@ impl Gear {
         StreamChunker {
             gear: self,
             buf: Vec::with_capacity(TARGET_CHUNK),
+            start: 0,
             out: Vec::new(),
         }
     }
@@ -112,42 +113,66 @@ impl Gear {
 
 /// Incremental CDC (design §5.1 over a stream): the memory-bounded
 /// front end for capture paths that must not read whole files —
-/// `feed` buffers at most MAX_CHUNK before emitting, `finish` flushes
-/// the sub-minimum tail. Boundary-identical to the batch path because
-/// `cut` only ever needs MAX_CHUNK bytes of lookahead.
+/// `feed` emits once the UNREAD region (`buf[start..]`) holds more than
+/// MAX_CHUNK bytes of lookahead, `finish` flushes the sub-minimum tail.
+/// Boundary-identical to the batch path because `cut` only ever needs
+/// MAX_CHUNK bytes of lookahead.
+///
+/// Emitted chunks are sliced off a read cursor (`start`) rather than
+/// peeled from the front of the Vec: front-removal via `Vec::split_off`
+/// copied the still-pinned ~4 MiB tail into a fresh allocation on every
+/// ~1 MiB emission. The cursor advances in place and the dead prefix is
+/// dropped by an amortized compaction only once it crosses MAX_CHUNK, so
+/// the tail moves at most once per several MiB. Total buffering stays
+/// bounded (≤ ~2×MAX_CHUNK plus one feed between compactions).
 pub struct StreamChunker<'a> {
     gear: &'a Gear,
     buf: Vec<u8>,
+    /// Read cursor: `buf[..start]` is already-emitted (dead) prefix,
+    /// `buf[start..]` is the unread region `cut` runs over.
+    start: usize,
     out: Vec<Vec<u8>>,
 }
 
 impl StreamChunker<'_> {
     /// Feed more bytes; returns complete chunks ready to seal (may be
-    /// empty). A chunk is emitted only when the buffer holds enough
-    /// lookahead (MAX_CHUNK past the candidate cut) OR the cut is
-    /// unconditionally final (buffer ≥ 2×MAX_CHUNK guarantees at least
-    /// one emission).
+    /// empty). A chunk is emitted only once the unread region
+    /// (`buf[start..]`) holds more than MAX_CHUNK bytes of lookahead, so
+    /// the cut point cannot change with more input.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
         self.buf.extend_from_slice(bytes);
         // Emit while a cut decision cannot change with more input: the
-        // batch `cut` inspects at most MAX_CHUNK bytes, so any cut
-        // found while the buffer holds > MAX_CHUNK bytes is final.
-        while self.buf.len() > MAX_CHUNK {
-            let len = self.gear.cut(&self.buf);
-            let rest = self.buf.split_off(len);
-            let chunk = std::mem::replace(&mut self.buf, rest);
-            self.out.push(chunk);
+        // batch `cut` inspects at most MAX_CHUNK bytes, so any cut found
+        // while the UNREAD region (buf[start..]) holds > MAX_CHUNK bytes
+        // is final. The lookahead rule applies to the unread length
+        // (buf.len() - start), not buf.len() — the dead prefix must not
+        // count toward it or boundaries shift near a feed-cycle end.
+        while self.buf.len() - self.start > MAX_CHUNK {
+            let len = self.gear.cut(&self.buf[self.start..]);
+            self.out
+                .push(self.buf[self.start..self.start + len].to_vec());
+            self.start += len;
+            // Amortized compaction (see struct docs): drop the dead
+            // prefix only once it crosses MAX_CHUNK, so the tail is moved
+            // at most once per several MiB instead of once per chunk.
+            if self.start > MAX_CHUNK {
+                self.buf.drain(..self.start);
+                self.start = 0;
+            }
         }
         std::mem::take(&mut self.out)
     }
 
     /// End of stream: flush remaining buffered bytes as final chunks.
     pub fn finish(mut self) -> Vec<Vec<u8>> {
-        while !self.buf.is_empty() {
-            let len = self.gear.cut(&self.buf);
-            let rest = self.buf.split_off(len);
-            let chunk = std::mem::replace(&mut self.buf, rest);
-            self.out.push(chunk);
+        // Flush the unread region as final chunks. No compaction here:
+        // `cut` returns the whole region once it is ≤ MIN_CHUNK, so the
+        // cursor reaches buf.len() and the buffer is dropped on return.
+        while self.start < self.buf.len() {
+            let len = self.gear.cut(&self.buf[self.start..]);
+            self.out
+                .push(self.buf[self.start..self.start + len].to_vec());
+            self.start += len;
         }
         self.out
     }
@@ -277,5 +302,57 @@ mod tests {
             all.extend_from_slice(&c);
         }
         assert_eq!(all, d);
+    }
+
+    /// Adversarial parity: total input a few bytes past the emission
+    /// threshold (MAX_CHUNK) delivered one byte at a time. This walks the
+    /// cursor across the exact feed-cycle boundary where a miscounted
+    /// lookahead (buf.len() vs the unread buf.len() - start) would shift a
+    /// boundary. Chunk-for-chunk identical to the batch path.
+    #[test]
+    fn one_byte_feeds_around_emission_threshold_match_batch() {
+        let g = gear(7);
+        let d = data(MAX_CHUNK + 1_000, 21);
+        let batch = g.chunk_lengths(&d);
+
+        let mut s = g.stream();
+        let mut lens = Vec::new();
+        for byte in &d {
+            for c in s.feed(std::slice::from_ref(byte)) {
+                lens.push(c.len());
+            }
+        }
+        for c in s.finish() {
+            lens.push(c.len());
+        }
+        assert_eq!(lens, batch, "1-byte feeds diverged from batch");
+        assert_eq!(lens.iter().sum::<usize>(), d.len());
+    }
+
+    /// Adversarial parity: a single feed of >= 3×MAX_CHUNK forces several
+    /// emissions (and a mid-loop compaction) inside one `feed` call.
+    /// Chunk-for-chunk identical to the batch path.
+    #[test]
+    fn single_oversized_feed_multi_emission_matches_batch() {
+        let g = gear(8);
+        let d = data(3 * MAX_CHUNK + 12_345, 22);
+        let batch = g.chunk_lengths(&d);
+
+        let mut s = g.stream();
+        let mut lens = Vec::new();
+        for c in s.feed(&d) {
+            lens.push(c.len());
+        }
+        for c in s.finish() {
+            lens.push(c.len());
+        }
+        assert_eq!(lens, batch, "single oversized feed diverged from batch");
+        assert_eq!(lens.iter().sum::<usize>(), d.len());
+        // The oversized feed must actually emit more than one chunk.
+        assert!(
+            lens.len() >= 3,
+            "expected multiple emissions, got {}",
+            lens.len()
+        );
     }
 }
