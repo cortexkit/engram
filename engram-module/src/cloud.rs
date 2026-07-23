@@ -409,9 +409,14 @@ pub struct PublishArgs {
     pub pub_id: [u8; 16],
     pub attempt: u32,
     pub intent_digest: [u8; 32],
-    /// (object_id, wire bytes) for every upload-set object, manifest
+    /// (object_id, wire_len) for every upload-set object, manifest
     /// INCLUDED (the caller orders; the manifest must be present).
-    pub uploads: Vec<([u8; 16], Vec<u8>)>,
+    /// Wire bytes stay on disk under `staging_dir` (content-addressed
+    /// `hex16(id)` files) and are read one-at-a-time at PUT so peak RSS
+    /// is O(largest object) rather than O(total upload bytes).
+    pub upload_set: Vec<([u8; 16], u64)>,
+    /// Directory holding staged wire files named by object id hex.
+    pub staging_dir: std::path::PathBuf,
     pub pins: Vec<[u8; 16]>,
     pub expected_head: Option<WireRefOwned>,
     pub new_head: WireRefOwned,
@@ -1744,6 +1749,10 @@ pub enum CloudError {
     /// third value is impossible absent server misbehavior — surface it
     /// loudly, never silently continue. (§7 AMBIGUOUS case 3.)
     Equivocation(#[allow(dead_code)] String),
+    /// A staged wire file could not be read at PUT time (deleted under
+    /// us, swept, or never written). Caller maps this to the typed
+    /// `staging_missing` route error so the operator re-runs capture.
+    StagingMissing(#[allow(dead_code)] String),
 }
 
 fn hex(b: &[u8]) -> String {
@@ -1911,7 +1920,7 @@ impl CloudTarget {
     fn put_object(
         &self,
         object_id: &[u8; 16],
-        wire: &[u8],
+        wire: Vec<u8>,
         reservation: Option<([u8; 16], u32)>,
         account_generation: u32,
     ) -> Result<(), CloudError> {
@@ -1927,7 +1936,7 @@ impl CloudTarget {
                 .header("x-engram-attempt", attempt.to_string());
         }
         let resp = request
-            .body(wire.to_vec())
+            .body(wire)
             .send()
             .map_err(|e| CloudError::Http(e.to_string()))?;
         let status = resp.status().as_u16();
@@ -2004,8 +2013,8 @@ impl CloudTarget {
         // 1. RESERVE (admission = the only quota check). The reservation
         // authorizes exactly this publication's upload object-ids
         // (audit #2b) — every PUT below is checked against them.
-        let total: u64 = p.uploads.iter().map(|(_, w)| w.len() as u64).sum();
-        let upload_ids: Vec<[u8; 16]> = p.uploads.iter().map(|(id, _)| *id).collect();
+        let total: u64 = p.upload_set.iter().map(|(_, len)| *len).sum();
+        let upload_ids: Vec<[u8; 16]> = p.upload_set.iter().map(|(id, _)| *id).collect();
         let body = client_ops::object_reserve(
             device_key,
             &ctx,
@@ -2022,11 +2031,20 @@ impl CloudTarget {
         // 2. Each PUT is claimed and Worker-registered before success.
         // Confirmed ids land in the progress sidecar (fsync per append) so
         // a killed publish resumes past them instead of re-transferring.
+        // Wire bytes are read from disk only for ids not already confirmed
+        // — resume stays cheap and peak memory is one object at a time.
         let mut progress = UploadProgress::open(p.progress_path.as_deref());
-        for (object_id, wire) in &p.uploads {
+        for (object_id, _len) in &p.upload_set {
             if progress.contains(object_id) {
                 continue;
             }
+            let wire_path = p.staging_dir.join(hex(object_id));
+            let wire = std::fs::read(&wire_path).map_err(|error| {
+                CloudError::StagingMissing(format!(
+                    "staged object {} is missing ({error}); re-run backup.run",
+                    hex(object_id)
+                ))
+            })?;
             self.put_object(
                 object_id,
                 wire,

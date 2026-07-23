@@ -4885,17 +4885,14 @@ where
 /// publications differing only in their target head collided to one
 /// digest, defeating the reservation's complete-binding (audit #5).
 fn complete_intent(
-    uploads: &[([u8; 16], Vec<u8>)],
+    upload_set: &[([u8; 16], u64)],
     pins: &[[u8; 16]],
     manifest_object_id: [u8; 16],
     commit_hash: [u8; 32],
     key_epoch: u32,
     expected_head: &Option<cloud::WireRefOwned>,
 ) -> engram_core::publish::PublicationIntent {
-    let upload_set: Vec<([u8; 16], u64)> = uploads
-        .iter()
-        .map(|(id, wire)| (*id, wire.len() as u64))
-        .collect();
+    let upload_set = upload_set.to_vec();
     let total_bytes = upload_set.iter().map(|(_, l)| l).sum();
     let object_count = upload_set.len() as u64;
     // A first publication (no predecessor) binds the all-zero CommitRef
@@ -6311,9 +6308,12 @@ impl EngramState {
             "keystore vanished during publication chain sync".into(),
         ))?;
 
-        let mut uploads = Vec::with_capacity(upload_ids.len() + 1);
+        // Lengths only — wire bytes stay on disk and are streamed one
+        // object at a time inside CloudTarget::publish at PUT time.
+        let mut upload_set = Vec::with_capacity(upload_ids.len() + 1);
         for object_id in &upload_ids {
-            let wire = std::fs::read(staging_dir.join(hex16(object_id))).map_err(|error| {
+            let path = staging_dir.join(hex16(object_id));
+            let len = std::fs::metadata(&path).map(|m| m.len()).map_err(|error| {
                 (
                     "staging_missing".into(),
                     format!(
@@ -6323,9 +6323,11 @@ impl EngramState {
                     ),
                 )
             })?;
-            uploads.push((*object_id, wire));
+            upload_set.push((*object_id, len));
         }
-        let manifest_wire = std::fs::read(staging_dir.join(hex16(&generation.manifest_object_id)))
+        let manifest_path = staging_dir.join(hex16(&generation.manifest_object_id));
+        let manifest_len = std::fs::metadata(&manifest_path)
+            .map(|m| m.len())
             .map_err(|error| {
                 (
                     "staging_missing".into(),
@@ -6335,10 +6337,10 @@ impl EngramState {
                     ),
                 )
             })?;
-        uploads.push((generation.manifest_object_id, manifest_wire));
+        upload_set.push((generation.manifest_object_id, manifest_len));
 
         let intent = complete_intent(
-            &uploads,
+            &upload_set,
             &pin_ids,
             generation.manifest_object_id,
             generation.commit_hash,
@@ -6366,7 +6368,8 @@ impl EngramState {
                 pub_id: generation.pub_id,
                 attempt: 0,
                 intent_digest: intent,
-                uploads,
+                upload_set,
+                staging_dir: staging_dir.clone(),
                 pins: pin_ids,
                 expected_head,
                 new_head: cloud::WireRefOwned {
@@ -6393,6 +6396,9 @@ impl EngramState {
         }
         let (response, advanced_cursor) = match result {
             Ok(result) => result,
+            Err(cloud::CloudError::StagingMissing(detail)) => {
+                return Err(("staging_missing".into(), detail));
+            }
             Err(cloud::CloudError::Equivocation(detail)) => {
                 return Err((
                     "cloud_equivocation_detected".into(),
@@ -9169,7 +9175,7 @@ mod tests {
     /// reserved pub_id. This test would FAIL against the old stub.
     #[test]
     fn complete_intent_binds_expected_head() {
-        let uploads = vec![([1u8; 16], vec![0u8; 100]), ([2u8; 16], vec![0u8; 200])];
+        let upload_set = vec![([1u8; 16], 100u64), ([2u8; 16], 200u64)];
         let pins = vec![[9u8; 16]];
         let manifest = [7u8; 16];
         let commit = [8u8; 32];
@@ -9187,17 +9193,17 @@ mod tests {
             encoding_id: 1,
         });
 
-        let d_a = complete_intent(&uploads, &pins, manifest, commit, 0, &head_a).digest();
-        let d_b = complete_intent(&uploads, &pins, manifest, commit, 0, &head_b).digest();
+        let d_a = complete_intent(&upload_set, &pins, manifest, commit, 0, &head_a).digest();
+        let d_b = complete_intent(&upload_set, &pins, manifest, commit, 0, &head_b).digest();
         assert_ne!(d_a, d_b, "different expected heads must not collide");
 
         // And it matches engram-core's canonical digest over the same
         // fields (module and gateway model bind identically).
-        let intent = complete_intent(&uploads, &pins, manifest, commit, 0, &head_a);
+        let intent = complete_intent(&upload_set, &pins, manifest, commit, 0, &head_a);
         assert_eq!(intent.digest(), d_a);
         // A first publication (no predecessor) is stable and distinct
         // from any predecessor-bound one.
-        let d_first = complete_intent(&uploads, &pins, manifest, commit, 0, &None).digest();
+        let d_first = complete_intent(&upload_set, &pins, manifest, commit, 0, &None).digest();
         assert_ne!(d_first, d_a);
     }
 
@@ -9451,6 +9457,60 @@ mod tests {
         assert_eq!(code, "staging_missing");
         assert!(detail.contains("re-run backup.run"));
 
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// Mid-stream PUT read: metadata/intent bind while every wire is present,
+    /// then one upload-set object file is yanked at reserve time. Publish must
+    /// surface typed `staging_missing` from the on-disk read (not panic / not
+    /// a generic cloud failure).
+    #[test]
+    fn publish_missing_one_upload_wire_is_staging_missing() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        state
+            .backup_run(&json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
+            .unwrap();
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        let staging_dir = path.join("staging").join(hex16(&generation.pub_id));
+        let manifest_name = hex16(&generation.manifest_object_id);
+        // Pick one content-addressed wire that is not the manifest; yank it
+        // only when reserve (/op) runs so local metadata binding still succeeds.
+        let victim = std::fs::read_dir(&staging_dir)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .find(|e| {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                name.len() == 32
+                    && name.chars().all(|c| c.is_ascii_hexdigit())
+                    && name != manifest_name
+                    && e.file_type().unwrap().is_file()
+            })
+            .expect("staged capture must leave at least one non-manifest wire");
+        cloud.set_delete_on_first_op(victim.path());
+        cloud.set_head(ks.device_pseudonym, generation.commit_hash);
+
+        let (code, detail) = state.backup_publish(&cloud.params()).unwrap_err();
+        assert_eq!(code, "staging_missing", "detail={detail}");
+        assert!(
+            detail.contains("re-run backup.run"),
+            "expected recapture guidance, got: {detail}"
+        );
+
+        drop(cloud);
         drop(state);
         let _ = std::fs::remove_dir_all(path);
     }
@@ -10323,6 +10383,8 @@ mod tests {
     type SimPublishedHead = std::sync::Arc<std::sync::Mutex<Option<([u8; 16], [u8; 32])>>>;
     type SimReject = std::sync::Arc<std::sync::Mutex<Option<(u16, String)>>>;
 
+    type SimDeleteOnOp = std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>;
+
     struct SimCloud {
         base_url: String,
         chain: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
@@ -10334,6 +10396,10 @@ mod tests {
         /// ops in the same ceremony succeed. Used to simulate the cloud DO
         /// refusing a pin on a stale dedup map ("pin refused").
         op_reject: SimReject,
+        /// When set, the first `/op` POST also deletes this path (one-shot).
+        /// Used to yank a staged wire after intent/metadata binding but
+        /// before the PUT loop reads it — the mid-stream staging_missing path.
+        delete_on_first_op: SimDeleteOnOp,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
@@ -10350,12 +10416,14 @@ mod tests {
             let bearers = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let head = std::sync::Arc::new(std::sync::Mutex::new(None));
             let op_reject = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let delete_on_first_op = std::sync::Arc::new(std::sync::Mutex::new(None));
             let stop = std::sync::Arc::new(AtomicBool::new(false));
             let thread_chain = std::sync::Arc::clone(&chain);
             let thread_requests = std::sync::Arc::clone(&requests);
             let thread_bearers = std::sync::Arc::clone(&bearers);
             let thread_head = std::sync::Arc::clone(&head);
             let thread_reject = std::sync::Arc::clone(&op_reject);
+            let thread_delete = std::sync::Arc::clone(&delete_on_first_op);
             let thread_stop = std::sync::Arc::clone(&stop);
             let thread = std::thread::spawn(move || {
                 while !thread_stop.load(std::sync::atomic::Ordering::Acquire) {
@@ -10367,6 +10435,7 @@ mod tests {
                             &thread_bearers,
                             &thread_head,
                             &thread_reject,
+                            &thread_delete,
                         ),
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -10385,6 +10454,7 @@ mod tests {
                 bearers,
                 head,
                 op_reject,
+                delete_on_first_op,
                 stop,
                 thread: Some(thread),
             }
@@ -10419,6 +10489,12 @@ mod tests {
         fn set_op_reject(&self, status: u16, body: &str) {
             *self.op_reject.lock().unwrap() = Some((status, body.to_string()));
         }
+
+        /// Delete `path` when the first `/op` arrives (after local metadata
+        /// binding, before object PUTs). One-shot.
+        fn set_delete_on_first_op(&self, path: std::path::PathBuf) {
+            *self.delete_on_first_op.lock().unwrap() = Some(path);
+        }
     }
 
     impl Drop for SimCloud {
@@ -10439,6 +10515,7 @@ mod tests {
         bearers: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         head: &SimPublishedHead,
         op_reject: &SimReject,
+        delete_on_first_op: &SimDeleteOnOp,
     ) {
         use std::io::{Read, Write};
         // BSD-family sockets inherit the listener's non-blocking flag on
@@ -10572,6 +10649,11 @@ mod tests {
             }
             (200, body)
         } else if path.contains("/op") {
+            // Test injection: yank a staged wire after intent binding so the
+            // subsequent PUT loop exercises mid-stream staging_missing.
+            if let Some(path) = delete_on_first_op.lock().unwrap().take() {
+                let _ = std::fs::remove_file(path);
+            }
             // Test injection: a configured one-shot rejection (e.g. a 409
             // "pin refused" at reserve) surfaces before the normal 200 path.
             if let Some((status, body)) = op_reject.lock().unwrap().take() {
