@@ -3392,9 +3392,17 @@ impl Gateway {
     }
 
     /// Abort a session claim that has never been referenced by a token.
-    /// Finalized or token-referenced rows cannot be reclaimed by expiry; only
-    /// only a caller-confirmed check that no token references this claim may
-    /// mark its provisional row safe for garbage collection.
+    /// Finalized or token-referenced rows cannot be aborted, and an already
+    /// aborted row is refused so a retry is visible rather than silently
+    /// refunding the same bytes a second time.
+    ///
+    /// The abort is the quota refund point (the object never became Live). It
+    /// also removes the provisional object row and its upload binding: leaving
+    /// the binding behind let a re-claim of the same object id slip through the
+    /// existing-binding retry path and finalize Live storage that was never
+    /// counted in `used_bytes`, and let a repeated abort refund again. With the
+    /// row gone the refund is exact and a re-claim re-runs the fresh-claim
+    /// quota gate; the ledger row stays (ABORTED/RELEASED) as the audit record.
     pub fn abort_session_claim(
         &mut self,
         session_ref: [u8; 16],
@@ -3413,13 +3421,20 @@ impl Gateway {
                 "finalized or referenced session claim cannot be aborted",
             ));
         }
+        if row.upload == SESSION_UPLOAD_ABORTED {
+            return Err(GatewayError::Precondition("session claim already aborted"));
+        }
         row.upload = SESSION_UPLOAD_ABORTED;
         row.protection = SESSION_PROTECTION_RELEASED;
-        // The claim charged quota for its bound byte count; the abort is
-        // the refund point (the object never became Live).
-        if let Some(object) = self.state.objects.get(&object_id) {
+        // Refund the bound byte count and drop the provisional object row plus
+        // its upload binding. The refund is gated on the row being present so
+        // it stays exact; removing the row is what forces a re-claim to pay
+        // quota again and makes a repeated abort a structural no-op.
+        if let Some(object) = self.state.objects.remove(&object_id) {
             self.state.used_bytes = self.state.used_bytes.saturating_sub(object.bytes);
         }
+        self.state.upload_bindings.remove(&object_id);
+        self.mark_object(object_id);
         self.state.dirty.session_tail_ledger.insert(object_id);
         self.state.session_protection_generation = self
             .state
@@ -7844,6 +7859,169 @@ mod tests {
         if let Err(error) = Gateway::load(GatewayState::from_hydration(hydration)) {
             panic!("reload after settlement failed: {error:?}");
         }
+    }
+
+    fn register_live_session(
+        gateway: &mut Gateway,
+        device: &SigningKey,
+        head: [u8; 32],
+        session_ref: [u8; 16],
+    ) {
+        let mut register = vec![2u8];
+        register.extend_from_slice(&session_ref);
+        let wire = signed(
+            device,
+            Operation::TokenHeadCas,
+            [0; 32],
+            &register,
+            head,
+            50,
+        );
+        assert!(matches!(
+            gateway.process(&wire, 100),
+            Ok(GatewayOk::SessionRegistered { .. })
+        ));
+    }
+
+    fn slab_binding(bytes: u64, wire_b3: [u8; 32]) -> UploadBinding {
+        UploadBinding {
+            pub_id: None,
+            attempt: 0,
+            object_type: ObjectType::Slab as u8,
+            bytes,
+            wire_b3,
+        }
+    }
+
+    // Regression: abort removes the provisional object row and its binding, so
+    // a re-claim of the same object id re-runs the fresh-claim quota charge
+    // instead of slipping through the existing-binding retry path. Before the
+    // fix the re-claim returned RetryPending without charging, and finalize
+    // left used_bytes at 0 for a now-Live object.
+    #[test]
+    fn aborted_session_claim_reclaim_charges_quota_exactly_once() {
+        let (mut gateway, device, head) = fresh_with_genesis();
+        let session_ref = [0xA1; 16];
+        register_live_session(&mut gateway, &device, head, session_ref);
+        let object_id = [0xB1; 16];
+        let binding = slab_binding(10, [4; 32]);
+
+        gateway
+            .put_claim_with_session(
+                0,
+                object_id,
+                binding.clone(),
+                100,
+                Some(session_ref),
+                Some(1),
+            )
+            .unwrap();
+        assert_eq!(gateway.state.used_bytes, 10);
+
+        gateway.abort_session_claim(session_ref, object_id).unwrap();
+        assert_eq!(gateway.state.used_bytes, 0);
+
+        // Same object id and claim seq: the writer derives both
+        // deterministically, so this is the realistic re-upload after an abort.
+        gateway
+            .put_claim_with_session(
+                0,
+                object_id,
+                binding.clone(),
+                100,
+                Some(session_ref),
+                Some(1),
+            )
+            .unwrap();
+        gateway.put_finalize(0, object_id, &binding).unwrap();
+        assert_eq!(
+            gateway.state.used_bytes, 10,
+            "re-claimed then finalized tail must be counted exactly once"
+        );
+    }
+
+    // Regression: abort is safe against repetition. A second abort of an
+    // already aborted claim is refused rather than refunding the same bytes
+    // again. Before the fix the second abort passed the guard (only
+    // TOKEN_REFERENCED / FINALIZED were rejected) and saturating_sub drove
+    // used_bytes below the surviving claim's contribution.
+    #[test]
+    fn aborted_session_claim_double_abort_refunds_exactly_once() {
+        let (mut gateway, device, head) = fresh_with_genesis();
+        let session_ref = [0xA1; 16];
+        register_live_session(&mut gateway, &device, head, session_ref);
+
+        let first = [0xB1; 16];
+        let second = [0xB2; 16];
+        gateway
+            .put_claim_with_session(
+                0,
+                first,
+                slab_binding(10, [4; 32]),
+                100,
+                Some(session_ref),
+                Some(1),
+            )
+            .unwrap();
+        gateway
+            .put_claim_with_session(
+                0,
+                second,
+                slab_binding(10, [5; 32]),
+                100,
+                Some(session_ref),
+                Some(2),
+            )
+            .unwrap();
+        assert_eq!(gateway.state.used_bytes, 20);
+
+        gateway.abort_session_claim(session_ref, first).unwrap();
+        assert_eq!(gateway.state.used_bytes, 10);
+
+        // The second claim still occupies 10 bytes; a double abort of `first`
+        // must not refund it again.
+        assert_eq!(
+            gateway.abort_session_claim(session_ref, first),
+            Err(GatewayError::Precondition("session claim already aborted"))
+        );
+        assert_eq!(
+            gateway.state.used_bytes, 10,
+            "double abort must not drive used_bytes below the surviving claim"
+        );
+    }
+
+    // Regression: because abort removes the binding, a re-claim takes the
+    // fresh-claim path and re-runs the quota gate. Before the fix the leftover
+    // binding made the re-claim an unchecked RetryPending, so it succeeded even
+    // when the account no longer had room.
+    #[test]
+    fn aborted_session_claim_reclaim_reruns_quota_gate() {
+        let (mut gateway, device, head) = fresh_with_genesis();
+        let session_ref = [0xA1; 16];
+        register_live_session(&mut gateway, &device, head, session_ref);
+        let object_id = [0xB1; 16];
+        let binding = slab_binding(10, [4; 32]);
+
+        gateway
+            .put_claim_with_session(
+                0,
+                object_id,
+                binding.clone(),
+                100,
+                Some(session_ref),
+                Some(1),
+            )
+            .unwrap();
+        gateway.abort_session_claim(session_ref, object_id).unwrap();
+        assert_eq!(gateway.state.used_bytes, 0);
+
+        // Tighten quota below the tail's size after the refund; the re-claim
+        // must hit the quota gate again now that the binding is gone.
+        gateway.state.quota_bytes = 5;
+        assert_eq!(
+            gateway.put_claim_with_session(0, object_id, binding, 100, Some(session_ref), Some(1)),
+            Err(GatewayError::Precondition("quota exceeded"))
+        );
     }
 
     #[test]
