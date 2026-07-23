@@ -10674,6 +10674,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // test-harness plumbing, not an API
     fn sim_cloud_serve(
         mut stream: std::net::TcpStream,
         chain: &std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
