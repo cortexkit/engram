@@ -3248,17 +3248,39 @@ impl Gateway {
                         ));
                     }
                     if !existing_pending {
-                        let already_claimed = self
-                            .state
-                            .upload_bindings
-                            .values()
-                            .filter(|claimed| {
-                                claimed.pub_id == Some(pub_id) && claimed.attempt == binding.attempt
-                            })
-                            .try_fold(0u64, |total, claimed| total.checked_add(claimed.bytes))
-                            .ok_or(GatewayError::Precondition(
-                                "publication byte total overflow",
-                            ))?;
+                        // Sum the bytes already claimed against THIS reservation
+                        // by walking only the object ids this reservation
+                        // authorizes (res.upload_ids), not every binding in the
+                        // account. This matches a full upload_bindings scan: a
+                        // publication-class binding is inserted only after the
+                        // res.upload_ids.contains(&object_id) check above
+                        // succeeds, and head_cas clears upload_ids and flips
+                        // res.state != 0 before any later binding for
+                        // (pub_id, attempt) could attach -- while this gate only
+                        // runs for an open reservation (res.state == 0, checked
+                        // above) whose upload_ids are still intact. So every
+                        // binding matching (pub_id, attempt) is keyed by an id in
+                        // res.upload_ids during the window this check runs, and
+                        // looking up only res.upload_ids in upload_bindings
+                        // yields the same total. Bounded by this publication's
+                        // authorized set instead of O(account live objects). The
+                        // pub_id/attempt predicate is retained so an id
+                        // authorized here but bound under another attempt is
+                        // never counted.
+                        let mut already_claimed = 0u64;
+                        for id in &res.upload_ids {
+                            if let Some(claimed) = self.state.upload_bindings.get(id) {
+                                if claimed.pub_id == Some(pub_id)
+                                    && claimed.attempt == binding.attempt
+                                {
+                                    already_claimed = already_claimed
+                                        .checked_add(claimed.bytes)
+                                        .ok_or(GatewayError::Precondition(
+                                            "publication byte total overflow",
+                                        ))?;
+                                }
+                            }
+                        }
                         if already_claimed
                             .checked_add(binding.bytes)
                             .is_none_or(|total| total > res.bytes)
@@ -7646,6 +7668,148 @@ mod tests {
             gw.put_claim(0, oid, binding, 100).unwrap(),
             PutClaimOk::AlreadyLive,
             "same-binding PUT retry must survive a lost finalize response"
+        );
+    }
+
+    /// The publication byte gate in put_claim_with_session must sum only the
+    /// bindings keyed by THIS reservation's authorized ids (res.upload_ids),
+    /// not every binding in the account. This differential test pins both
+    /// halves of that claim:
+    ///   * equivalence -- with only realistic state present, summing over
+    ///     upload_ids ∩ upload_bindings equals the old full-map scan; and
+    ///   * boundedness -- a stray binding that merely MATCHES the
+    ///     (pub_id, attempt) predicate but is keyed by an id OUTSIDE
+    ///     upload_ids is ignored by the gate (the old full scan would have
+    ///     counted it), so unrelated account state cannot inflate the budget.
+    #[test]
+    fn put_claim_byte_gate_is_bounded_to_reservation_uploads() {
+        let (mut gw, d, control_head) = fresh_with_genesis();
+
+        // Reservation (P, attempt 0) authorizes four ids with a 1000-byte budget.
+        let pub_id = [0x21; 16];
+        let ids: Vec<[u8; 16]> = (0..4u8).map(|i| [0x40 + i; 16]).collect();
+        let op = reserve_body_with_uploads(0x21, 0, 0x21, 1000, &[], &ids);
+        let body = signed(&d, Operation::ObjectReserve, [0; 32], &op, control_head, 95);
+        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::Reserved);
+
+        let binding = |bytes: u64, wire_b3: [u8; 32]| UploadBinding {
+            pub_id: Some(pub_id),
+            attempt: 0,
+            object_type: ObjectType::Chunk as u8,
+            bytes,
+            wire_b3,
+        };
+        // Claim two authorized ids: 100 + 200 = 300 bytes against (P, 0).
+        assert_eq!(
+            gw.put_claim(0, ids[0], binding(100, [1; 32]), 100).unwrap(),
+            PutClaimOk::Claimed
+        );
+        assert_eq!(
+            gw.put_claim(0, ids[1], binding(200, [2; 32]), 100).unwrap(),
+            PutClaimOk::Claimed
+        );
+
+        // Unrelated account state: a binding for ANOTHER publication, a binding
+        // for another attempt of P, and a Live object carrying no binding. None
+        // belongs to (P, attempt 0).
+        gw.state.upload_bindings.insert(
+            [0x70; 16],
+            UploadBinding {
+                pub_id: Some([0x99; 16]),
+                attempt: 0,
+                object_type: ObjectType::Chunk as u8,
+                bytes: 5000,
+                wire_b3: [7; 32],
+            },
+        );
+        gw.state.upload_bindings.insert(
+            [0x71; 16],
+            UploadBinding {
+                pub_id: Some(pub_id),
+                attempt: 7,
+                object_type: ObjectType::Chunk as u8,
+                bytes: 4000,
+                wire_b3: [8; 32],
+            },
+        );
+        gw.state.objects.insert(
+            [0x72; 16],
+            ObjectRow {
+                bytes: 9000,
+                pin_count: 0,
+                object_type: ObjectType::Chunk as u8,
+                upload_seq: 1,
+                wire_b3: [9; 32],
+                state: ObjectState::Live,
+            },
+        );
+
+        // Equivalence under the realistic invariant: the bounded sum over the
+        // reservation's authorized ids equals the old full upload_bindings scan
+        // (both exclude the unrelated state by the pub_id/attempt predicate).
+        let full_scan: u64 = gw
+            .state
+            .upload_bindings
+            .values()
+            .filter(|b| b.pub_id == Some(pub_id) && b.attempt == 0)
+            .map(|b| b.bytes)
+            .sum();
+        let bounded: u64 = gw.state.reservations[&(pub_id, 0)]
+            .upload_ids
+            .iter()
+            .filter_map(|id| gw.state.upload_bindings.get(id))
+            .filter(|b| b.pub_id == Some(pub_id) && b.attempt == 0)
+            .map(|b| b.bytes)
+            .sum();
+        assert_eq!(full_scan, 300, "only this reservation's claims count");
+        assert_eq!(
+            bounded, full_scan,
+            "bounded sum must equal the full-map scan"
+        );
+
+        // Boundedness: a stray binding that MATCHES (P, 0) but is keyed by an id
+        // outside upload_ids. The old full scan would now count it (5300); the
+        // bounded gate must still see only 300.
+        gw.state
+            .upload_bindings
+            .insert([0x80; 16], binding(5000, [3; 32]));
+        let full_scan_with_stray: u64 = gw
+            .state
+            .upload_bindings
+            .values()
+            .filter(|b| b.pub_id == Some(pub_id) && b.attempt == 0)
+            .map(|b| b.bytes)
+            .sum();
+        let bounded_with_stray: u64 = gw.state.reservations[&(pub_id, 0)]
+            .upload_ids
+            .iter()
+            .filter_map(|id| gw.state.upload_bindings.get(id))
+            .filter(|b| b.pub_id == Some(pub_id) && b.attempt == 0)
+            .map(|b| b.bytes)
+            .sum();
+        assert_eq!(
+            full_scan_with_stray, 5300,
+            "full scan would count the stray"
+        );
+        assert_eq!(bounded_with_stray, 300, "bounded gate ignores the stray id");
+
+        // The production gate follows the bounded value: a 700-byte claim fills
+        // the 1000 budget exactly (300 + 700) and is ADMITTED. Had the gate
+        // scanned all bindings it would have summed 5300 + 700 and refused.
+        assert_eq!(
+            gw.put_claim(0, ids[2], binding(700, [4; 32]), 100).unwrap(),
+            PutClaimOk::Claimed,
+            "unrelated/stray bindings must not inflate the byte gate"
+        );
+
+        // The budget is still enforced on the bounded total: 300 + 700 = 1000
+        // is claimed, so one more byte exceeds the reservation and is refused.
+        assert_eq!(
+            gw.put_claim(0, ids[3], binding(1, [5; 32]), 100),
+            Err(GatewayError::Precondition(
+                "publication uploads exceed reserved bytes"
+            )),
+            "over-budget claim is still refused"
         );
     }
 
