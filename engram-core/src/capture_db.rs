@@ -257,6 +257,65 @@ mod tests {
         drop(writer);
     }
 
+    /// The STAGED barrier covers WholeDb chunks too. A whole-db capture
+    /// routed through `capture_filetrees` (the production path) leaves
+    /// every sealed chunk present and decryptable on disk, with the on
+    /// disk chunk set exactly matching the journal's references and the
+    /// journal committed last. WholeDb seals via `stage_file`, and its
+    /// chunks land in the journal identically to filetree chunks, so the
+    /// single barrier in `capture_filetrees` fsyncs them. Fsync ordering
+    /// is reasoning-level (see the filetree barrier test in
+    /// tests/staging_pipeline.rs); this asserts the observable
+    /// consequences.
+    #[test]
+    fn whole_db_chunks_are_covered_by_the_staged_barrier() {
+        let tmp = tempdir("barrier");
+        let src = tmp.join("src");
+        fs::create_dir_all(&src).unwrap();
+        make_db(&src.join("state.db"), 200);
+
+        let bmk = [8u8; 32];
+        let st = staging(&bmk, &tmp.join("stage"));
+        let descriptor = r#"{"schema_version":1,"module_id":"dbmod","entries":[
+            {"entry_id":"dbmod/db","class":"portable","mechanism":"whole-db","path":"state.db"}
+        ]}"#;
+        let p = crate::catalog::plan(descriptor).unwrap();
+        let journal = st.capture_filetrees(&p, &src, &mut seq_ids()).unwrap();
+        assert!(journal.complete);
+
+        let items = &journal.entries["dbmod/db"];
+        assert_eq!(items.len(), 1);
+        assert!(!items[0].chunks.is_empty());
+
+        // Every sealed chunk is present on disk and decrypts byte-exact.
+        let mut referenced = std::collections::BTreeSet::new();
+        for c in &items[0].chunks {
+            let bytes = st.read_chunk(c).unwrap();
+            assert_eq!(bytes.len() as u64, c.raw_len);
+            referenced.insert(
+                c.object_id
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>(),
+            );
+        }
+        // On-disk chunk files are exactly the referenced set (the
+        // journal files are the commit marker, not chunks; the plaintext
+        // snapshot subdir was deleted by capture_whole_db).
+        let mut on_disk = std::collections::BTreeSet::new();
+        for e in fs::read_dir(&st.dir).unwrap() {
+            let name = e.unwrap().file_name().to_string_lossy().into_owned();
+            if name == "journal.bin" || name == "journal.id" {
+                continue;
+            }
+            on_disk.insert(name);
+        }
+        assert_eq!(on_disk, referenced, "barrier fsync set == staged chunk set");
+
+        // Journal committed last; resume accepts.
+        assert_eq!(st.resume().unwrap(), journal);
+    }
+
     /// A corrupted source fails the integrity gate and leaves no
     /// snapshot residue.
     #[test]

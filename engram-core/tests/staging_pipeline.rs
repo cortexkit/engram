@@ -145,14 +145,77 @@ fn tampered_journal_fails_closed() {
 }
 
 fn tempdir() -> std::path::PathBuf {
+    // Atomic counter guarantees uniqueness within this test process; the
+    // nanos keep distinct processes (parallel cargo test binaries) apart.
+    // Nanos alone collided under parallel test threads, sharing a staging
+    // dir between two tests and corrupting one another's journal.
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let d = std::env::temp_dir().join(format!(
-        "engram-staging-test-{}-{}",
+        "engram-staging-test-{}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos(),
+        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     fs::create_dir_all(&d).unwrap();
     d
+}
+
+/// The STAGED durability barrier fsyncs exactly the staged set. After
+/// `capture_filetrees` returns: every chunk the journal references is
+/// present on disk and decrypts byte-exact (the barrier reopened and
+/// fsynced each one), the chunk files on disk are EXACTLY the referenced
+/// set (nothing orphaned that the journal does not know, nothing
+/// missing), and `resume` accepts the journal — proving the journal
+/// commit point was written last, after the barrier.
+///
+/// Fsync ORDERING itself (chunk data durable before the journal commit)
+/// is a reasoning-level guarantee of `Staging::sync_staged_chunks`; an
+/// in-process test reads through the page cache and cannot observe it,
+/// so this asserts the observable consequences (presence + decodability
+/// + journal-last) rather than faking a crash-durability check.
+#[test]
+fn staged_barrier_covers_exactly_the_sealed_chunk_set() {
+    let tmp = tempdir();
+    let src = tmp.join("src");
+    write_tree(&src); // a.toml + 3 MiB sub/big.bin (multi-chunk) + device-local lease
+    let bmk = [11u8; 32];
+    let st = staging(&bmk, &tmp.join("stage"));
+    let journal = st
+        .capture_filetrees(&plan(descriptor()).unwrap(), &src, &mut seq_ids())
+        .unwrap();
+    assert!(journal.complete);
+
+    let hex16 = |id: &[u8; 16]| id.iter().map(|b| format!("{b:02x}")).collect::<String>();
+
+    // Every referenced chunk is present on disk and decrypts byte-exact.
+    let mut referenced = std::collections::BTreeSet::new();
+    for item in journal.entries.values().flatten() {
+        for c in &item.chunks {
+            let bytes = st.read_chunk(c).unwrap();
+            assert_eq!(bytes.len() as u64, c.raw_len);
+            referenced.insert(hex16(&c.object_id));
+        }
+    }
+    assert!(referenced.len() >= 2, "multi-chunk capture expected");
+
+    // The chunk files on disk are EXACTLY the referenced set: the
+    // barrier's fsync set (derived from the journal) covers precisely
+    // the staged files. journal.bin and journal.id are the commit
+    // marker, not chunks.
+    let mut on_disk = std::collections::BTreeSet::new();
+    for e in fs::read_dir(&st.dir).unwrap() {
+        let name = e.unwrap().file_name().to_string_lossy().into_owned();
+        if name == "journal.bin" || name == "journal.id" {
+            continue;
+        }
+        on_disk.insert(name);
+    }
+    assert_eq!(on_disk, referenced, "barrier fsync set == staged chunk set");
+
+    // The journal commit point was written last and is the resume
+    // authority.
+    assert_eq!(st.resume().unwrap(), journal);
 }

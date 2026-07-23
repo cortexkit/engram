@@ -200,12 +200,22 @@ impl Staging<'_> {
             }
         }
 
+        // STAGED durability barrier: every sealed chunk (and the staging
+        // directory) is fsynced BEFORE the journal commit point below, so
+        // a durable journal always implies durable chunks. See
+        // `sync_staged_chunks` for the crash contract.
+        self.sync_staged_chunks(&journal)?;
+
         journal.complete = true;
         self.write_journal(&journal, mint_object_id)?;
         Ok(journal)
     }
 
-    /// Seal one complete chunk into staging (write + fsync).
+    /// Seal one complete chunk into staging (write only). Durability is
+    /// NOT per-chunk: the ciphertext lands in the page cache here and is
+    /// flushed in one batch by `sync_staged_chunks` before the journal
+    /// commit point — see that method for the crash contract. (Inlining
+    /// an fsync per chunk serialized ~1000 syscalls per GB of capture.)
     fn seal_chunk(
         &self,
         piece: &[u8],
@@ -221,12 +231,47 @@ impl Staging<'_> {
         let f = self.dir.join(hex(&object_id));
         let mut fh = fs::File::create(&f)?;
         fh.write_all(&wire)?;
-        fh.sync_all()?;
         Ok(ChunkRef {
             object_id,
             digest: *blake3::hash(piece).as_bytes(),
             raw_len: piece.len() as u64,
         })
+    }
+
+    /// STAGED durability barrier. Fsyncs every sealed chunk file the
+    /// journal references, then fsyncs the staging directory so the
+    /// freshly-created chunk dentries are durable too. Called once,
+    /// after ALL chunks are sealed and BEFORE the journal commit point
+    /// is written by `write_journal`.
+    ///
+    /// Crash contract (unchanged from the old per-chunk fsync): the
+    /// journal is the commit point. Once `write_journal`'s fsyncs make
+    /// the journal durable, every chunk it references is provably
+    /// durable as well, because this barrier ran first. A crash before
+    /// the journal write leaves no/incomplete journal, which `resume`
+    /// discards — so the chunks (fsynced or not) are irrelevant on that
+    /// side. Batching the fsyncs here instead of one-per-chunk inline
+    /// lets the filesystem pipeline the writebacks.
+    fn sync_staged_chunks(&self, journal: &Journal) -> Result<(), StageError> {
+        for item in journal.entries.values().flatten() {
+            for chunk in &item.chunks {
+                let fh = fs::File::open(self.dir.join(hex(&chunk.object_id)))?;
+                fh.sync_all()?;
+            }
+        }
+        // Fsync the staging directory itself so the chunk dentries are
+        // durable alongside their data (a file-data fsync does not
+        // guarantee the directory entry that names the file — a latent
+        // gap the old per-chunk path never closed). Unix-only: opening
+        // a directory for fsync is not portable (Windows/wasm); the
+        // chunk-data fsyncs above are the load-bearing guarantee and run
+        // on every platform.
+        #[cfg(unix)]
+        {
+            let dir = fs::File::open(&self.dir)?;
+            dir.sync_all()?;
+        }
+        Ok(())
     }
 
     /// Stage one source stream INCREMENTALLY (the flat-memory path:
