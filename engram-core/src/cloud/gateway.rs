@@ -3352,6 +3352,7 @@ impl Gateway {
         account_generation: u32,
         object_id: [u8; 16],
         binding: &UploadBinding,
+        now_do_ms: u64,
     ) -> Result<u64, GatewayError> {
         if account_generation != self.state.account_generation {
             return Err(GatewayError::Precondition("upload generation mismatch"));
@@ -3386,6 +3387,30 @@ impl Gateway {
             )
         };
         if was_pending {
+            // A publication upload spends the bytes its reservation charged
+            // upfront at reserve time. If that reservation has already lapsed,
+            // expire_reservations refunded those bytes, so moving the object
+            // Live now would leave its bytes out of used_bytes (the spend would
+            // be un-counted). Refuse a lapsed reservation exactly as head_cas
+            // does -- its sibling finalization guard -- so the two spend points
+            // stay symmetric. Session claims carry no reservation, and an
+            // already-Live re-finalize re-spends nothing, so neither reaches
+            // this check. The clock is advanced from the Worker-stamped time
+            // first so a late finalize cannot be judged against a stale,
+            // pre-expiry now.
+            if let Some(pub_id) = binding.pub_id {
+                self.state.last_do_ms = self.state.last_do_ms.max(now_do_ms);
+                let admissible = self
+                    .state
+                    .reservations
+                    .get(&(pub_id, binding.attempt))
+                    .is_some_and(|reservation| {
+                        reservation.state == 0 && reservation.expires_do_ms > self.state.last_do_ms
+                    });
+                if !admissible {
+                    return Err(GatewayError::Precondition("upload reservation lapsed"));
+                }
+            }
             self.mark_r2_class_a();
             self.state.upload_seq_hi = upload_seq;
             let row = self.state.objects.get_mut(&object_id).unwrap();
@@ -7441,7 +7466,7 @@ mod tests {
             wire_b3: [pub_id; 32],
         };
         gw.put_claim(0, object_id, binding.clone(), 100).unwrap();
-        gw.put_finalize(0, object_id, &binding).unwrap();
+        gw.put_finalize(0, object_id, &binding, 100).unwrap();
     }
 
     #[test]
@@ -7556,7 +7581,7 @@ mod tests {
             wire_b3: [2; 32],
         };
         gw.put_claim(0, object_id, binding.clone(), 100).unwrap();
-        gw.put_finalize(0, object_id, &binding).unwrap();
+        gw.put_finalize(0, object_id, &binding, 100).unwrap();
         let op = cas_body([0x01; 16], 0x31, 0, None, 0xE2);
         let body = signed(
             &d,
@@ -7602,7 +7627,7 @@ mod tests {
             wire_b3: [1; 32],
         };
         gw.put_claim(0, oid, binding.clone(), 100).unwrap();
-        gw.put_finalize(0, oid, &binding).unwrap();
+        gw.put_finalize(0, oid, &binding, 100).unwrap();
         let op = cas_body([0x01; 16], 0x21, 0, None, 0xD7);
         let body = signed(
             &d,
@@ -7737,6 +7762,145 @@ mod tests {
         );
     }
 
+    // Regression: a publication reservation charges its bytes upfront at
+    // reserve time, and a claim only creates an UploadPending row + binding
+    // (it never advances the reservation state). If the reservation lapses
+    // before head CAS, expire_reservations refunds those bytes but leaves the
+    // UploadPending row and binding intact. A put_finalize arriving after the
+    // lapse must refuse: without the guard it moved the object Live whose
+    // bytes had already been refunded, so used_bytes under-counted Live
+    // storage (a quota under-count). head_cas already carried this guard;
+    // put_finalize is the sibling spend point and now matches it.
+    #[test]
+    fn put_finalize_refuses_after_reservation_expiry() {
+        let (mut gw, d, control_head) = fresh_with_genesis();
+        let object_id = [0xC1; 16];
+        let op = reserve_body_with_uploads(0x41, 0, 0x41, 1000, &[], &[object_id]);
+        let body = signed_at(
+            &d,
+            Operation::ObjectReserve,
+            [0; 32],
+            &op,
+            control_head,
+            60,
+            100,
+        );
+        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::Reserved);
+        assert_eq!(gw.state.used_bytes, 1000, "reserve charges upfront");
+        let binding = UploadBinding {
+            pub_id: Some([0x41; 16]),
+            attempt: 0,
+            object_type: ObjectType::Manifest as u8,
+            bytes: 1000,
+            wire_b3: [9; 32],
+        };
+        gw.put_claim(0, object_id, binding.clone(), 100).unwrap();
+
+        // Lapse the reservation and run the expiry sweep that refunds it.
+        let expired_now = 100 + 24 * 3600 * 1000 + 1;
+        gw.expire_reservations(expired_now).unwrap();
+        assert_eq!(gw.state.used_bytes, 0, "lapsed reservation bytes refunded");
+
+        // A late finalize must refuse; the object stays UploadPending and its
+        // bytes stay out of used_bytes (already refunded, never re-charged).
+        assert_eq!(
+            gw.put_finalize(0, object_id, &binding, expired_now),
+            Err(GatewayError::Precondition("upload reservation lapsed"))
+        );
+        assert!(matches!(
+            gw.state.objects[&object_id].state,
+            ObjectState::UploadPending
+        ));
+        assert_eq!(gw.state.used_bytes, 0, "no un-counted Live bytes admitted");
+    }
+
+    // Happy path is unchanged: finalize within the reservation TTL succeeds
+    // and the upfront reservation charge stays counted exactly once.
+    #[test]
+    fn put_finalize_within_ttl_keeps_reservation_bytes_counted() {
+        let (mut gw, d, control_head) = fresh_with_genesis();
+        let object_id = [0xC3; 16];
+        let op = reserve_body_with_uploads(0x43, 0, 0x43, 1000, &[], &[object_id]);
+        let body = signed_at(
+            &d,
+            Operation::ObjectReserve,
+            [0; 32],
+            &op,
+            control_head,
+            62,
+            100,
+        );
+        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::Reserved);
+        assert_eq!(gw.state.used_bytes, 1000);
+        let binding = UploadBinding {
+            pub_id: Some([0x43; 16]),
+            attempt: 0,
+            object_type: ObjectType::Manifest as u8,
+            bytes: 1000,
+            wire_b3: [9; 32],
+        };
+        gw.put_claim(0, object_id, binding.clone(), 100).unwrap();
+        gw.put_finalize(0, object_id, &binding, 100).unwrap();
+        assert!(matches!(
+            gw.state.objects[&object_id].state,
+            ObjectState::Live
+        ));
+        assert_eq!(
+            gw.state.used_bytes, 1000,
+            "reservation charge counted exactly once"
+        );
+    }
+
+    // Sibling symmetry pin: even when the member finalized Live in time, a
+    // head CAS arriving after the reservation lapsed is still refused by
+    // head_cas's pre-existing guard. Together with the put_finalize guard this
+    // keeps both publication spend points closed once the reservation lapses.
+    #[test]
+    fn head_cas_still_refuses_after_expiry_when_finalize_landed_in_time() {
+        let (mut gw, d, control_head) = fresh_with_genesis();
+        let object_id = [0xC4; 16];
+        let op = reserve_body_with_uploads(0x44, 0, 0x44, 1000, &[], &[object_id]);
+        let body = signed_at(
+            &d,
+            Operation::ObjectReserve,
+            [0; 32],
+            &op,
+            control_head,
+            63,
+            100,
+        );
+        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::Reserved);
+        let binding = UploadBinding {
+            pub_id: Some([0x44; 16]),
+            attempt: 0,
+            object_type: ObjectType::Manifest as u8,
+            bytes: 1000,
+            wire_b3: [9; 32],
+        };
+        gw.put_claim(0, object_id, binding.clone(), 100).unwrap();
+        gw.put_finalize(0, object_id, &binding, 100).unwrap();
+        assert!(matches!(
+            gw.state.objects[&object_id].state,
+            ObjectState::Live
+        ));
+
+        let expired_now = 100 + 24 * 3600 * 1000 + 1;
+        let cas = cas_body([0x01; 16], 0x44, 0, None, 0xC4);
+        let body = signed_at(
+            &d,
+            Operation::ManifestHeadCas,
+            [0; 32],
+            &cas,
+            control_head,
+            64,
+            expired_now,
+        );
+        assert_eq!(
+            gw.process(&body, expired_now),
+            Err(GatewayError::Precondition("reservation not admissible"))
+        );
+    }
+
     #[test]
     fn worker_claim_is_immutable_and_finalize_registers_live_row() {
         let (mut gw, d, control_head) = fresh_with_genesis();
@@ -7769,7 +7933,7 @@ mod tests {
                 "object id already has another binding"
             ))
         );
-        assert_eq!(gw.put_finalize(0, object_id, &binding).unwrap(), 1);
+        assert_eq!(gw.put_finalize(0, object_id, &binding, 100).unwrap(), 1);
         assert!(matches!(
             gw.state.objects[&object_id].state,
             ObjectState::Live
@@ -7936,7 +8100,7 @@ mod tests {
                 Some(1),
             )
             .unwrap();
-        gateway.put_finalize(0, [0xB1; 16], &binding).unwrap();
+        gateway.put_finalize(0, [0xB1; 16], &binding, 100).unwrap();
         let hydration = gateway.snapshot().clone();
         if let Err(error) = Gateway::load(GatewayState::from_hydration(hydration)) {
             panic!("reload after finalized session tail failed: {error:?}");
@@ -8031,7 +8195,7 @@ mod tests {
                 Some(1),
             )
             .unwrap();
-        gateway.put_finalize(0, object_id, &binding).unwrap();
+        gateway.put_finalize(0, object_id, &binding, 100).unwrap();
         assert_eq!(
             gateway.state.used_bytes, 10,
             "re-claimed then finalized tail must be counted exactly once"
@@ -8174,7 +8338,7 @@ mod tests {
         // Session claims charge quota at claim time (no publication
         // reservation exists to carry the byte hold).
         assert_eq!(gateway.snapshot().used_bytes, used_before + 10);
-        gateway.put_finalize(0, [0xB1; 16], &binding).unwrap();
+        gateway.put_finalize(0, [0xB1; 16], &binding, 100).unwrap();
         gateway
             .apply_session_settlement(&SettlementOutboxEntry {
                 session_ref,
@@ -8199,7 +8363,7 @@ mod tests {
                 Some(2),
             )
             .unwrap();
-        gateway.put_finalize(0, [0xB2; 16], &binding).unwrap();
+        gateway.put_finalize(0, [0xB2; 16], &binding, 100).unwrap();
         gateway
             .apply_session_settlement(&SettlementOutboxEntry {
                 session_ref,
@@ -11115,7 +11279,7 @@ mod gc_tests {
         };
         gw.put_claim(0, manifest_id, m_binding.clone(), now)
             .unwrap();
-        gw.put_finalize(0, manifest_id, &m_binding).unwrap();
+        gw.put_finalize(0, manifest_id, &m_binding, now).unwrap();
         let c_binding = UploadBinding {
             pub_id: Some([pub_id; 16]),
             attempt: 0,
@@ -11124,7 +11288,7 @@ mod gc_tests {
             wire_b3: [pub_id ^ 0x80; 32],
         };
         gw.put_claim(0, chunk_id, c_binding.clone(), now).unwrap();
-        gw.put_finalize(0, chunk_id, &c_binding).unwrap();
+        gw.put_finalize(0, chunk_id, &c_binding, now).unwrap();
         let cas = cas_body([0x01; 16], pub_id, 0, expected, pub_id);
         let body = signed(
             device,
@@ -11461,7 +11625,7 @@ mod gc_tests {
             wire_b3: [0xFF; 32],
         };
         gw.put_claim(0, [0xFF; 16], m_binding.clone(), 100).unwrap();
-        gw.put_finalize(0, [0xFF; 16], &m_binding).unwrap();
+        gw.put_finalize(0, [0xFF; 16], &m_binding, 100).unwrap();
         let c_binding = UploadBinding {
             pub_id: Some([0xFF; 16]),
             attempt: 0,
@@ -11470,7 +11634,7 @@ mod gc_tests {
             wire_b3: [0x7F; 32],
         };
         gw.put_claim(0, [0x7F; 16], c_binding.clone(), 100).unwrap();
-        gw.put_finalize(0, [0x7F; 16], &c_binding).unwrap();
+        gw.put_finalize(0, [0x7F; 16], &c_binding, 100).unwrap();
         let cas = cas_body([0x01; 16], 0xFF, 0, expected, 0xFF);
         let body = signed(
             &d,
@@ -11598,7 +11762,8 @@ mod gc_tests {
         };
         gw.put_claim(0, [0xD1; 16], manifest_binding.clone(), stale_now)
             .unwrap();
-        gw.put_finalize(0, [0xD1; 16], &manifest_binding).unwrap();
+        gw.put_finalize(0, [0xD1; 16], &manifest_binding, stale_now)
+            .unwrap();
         let chunk_binding = UploadBinding {
             pub_id: Some([0xD1; 16]),
             attempt: 0,
@@ -11608,7 +11773,8 @@ mod gc_tests {
         };
         gw.put_claim(0, [0x51; 16], chunk_binding.clone(), stale_now)
             .unwrap();
-        gw.put_finalize(0, [0x51; 16], &chunk_binding).unwrap();
+        gw.put_finalize(0, [0x51; 16], &chunk_binding, stale_now)
+            .unwrap();
         let stale_cas = signed_at(
             &device,
             Operation::ManifestHeadCas,
@@ -11667,7 +11833,7 @@ mod gc_tests {
         };
         gw.put_claim(0, manifest_id, m_binding.clone(), 100)
             .unwrap();
-        gw.put_finalize(0, manifest_id, &m_binding).unwrap();
+        gw.put_finalize(0, manifest_id, &m_binding, 100).unwrap();
         // Claim + finalize the HeaderArchive (type 3, not Chunk/Slab).
         let a_binding = UploadBinding {
             pub_id: Some([0xE0; 16]),
@@ -11677,7 +11843,7 @@ mod gc_tests {
             wire_b3: [0x60; 32],
         };
         gw.put_claim(0, archive_id, a_binding.clone(), 100).unwrap();
-        gw.put_finalize(0, archive_id, &a_binding).unwrap();
+        gw.put_finalize(0, archive_id, &a_binding, 100).unwrap();
         // Head CAS must refuse: HeaderArchive is not Chunk/Slab.
         let cas = cas_body([0x01; 16], 0xE0, 0, None, 0xE0);
         let body = signed(
@@ -11814,7 +11980,7 @@ mod gc_tests {
             wire_b3: [0x11; 32],
         };
         gw.put_claim(0, [0x11; 16], m_binding.clone(), 100).unwrap();
-        gw.put_finalize(0, [0x11; 16], &m_binding).unwrap();
+        gw.put_finalize(0, [0x11; 16], &m_binding, 100).unwrap();
         let c_binding = UploadBinding {
             pub_id: Some([0x11; 16]),
             attempt: 0,
@@ -11823,7 +11989,7 @@ mod gc_tests {
             wire_b3: [0x91; 32],
         };
         gw.put_claim(0, [0x91; 16], c_binding.clone(), 100).unwrap();
-        gw.put_finalize(0, [0x91; 16], &c_binding).unwrap();
+        gw.put_finalize(0, [0x91; 16], &c_binding, 100).unwrap();
         let cas = cas_body(dev, 0x11, 0, None, 0x11);
         let body = signed(
             &d,

@@ -836,7 +836,7 @@ mod tests {
             gw.put_claim(0, [0x20; 16], binding.clone(), 100).unwrap(),
             PutClaimOk::Claimed
         );
-        gw.put_finalize(0, [0x20; 16], &binding).unwrap();
+        gw.put_finalize(0, [0x20; 16], &binding, 100).unwrap();
         let new_head = WireRef {
             object_id: [0x20; 16],
             commit_hash: [0x21; 32],

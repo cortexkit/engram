@@ -2966,7 +2966,7 @@ mod tests {
             PutClaimOk::Claimed
         );
         roundtrip(&mut gateway, &mut sim);
-        gateway.put_finalize(0, [0x20; 16], &binding).unwrap();
+        gateway.put_finalize(0, [0x20; 16], &binding, 100).unwrap();
         assert_eq!(gateway.prepared_drain().dirty.usage.r2_class_a_ops, 1);
         roundtrip(&mut gateway, &mut sim);
 
@@ -3020,7 +3020,7 @@ mod tests {
         );
         roundtrip(&mut gateway, &mut sim);
         gateway
-            .put_finalize(0, [0x30; 16], &journal_binding)
+            .put_finalize(0, [0x30; 16], &journal_binding, 100)
             .unwrap();
         roundtrip(&mut gateway, &mut sim);
         let body =
