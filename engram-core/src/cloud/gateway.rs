@@ -274,7 +274,13 @@ pub mod state {
     /// value synchronously while constructing SQL statements.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct PreparedDrain {
+        /// On the normal path this contains only the rows named by `dirty`,
+        /// plus the bounded register projection. `prepared_full_drain` is the
+        /// sole accessor that returns a complete hydration for bulk reset.
         pub snapshot: Hydration,
+        /// Sequence number represented by `snapshot.chain[0]` when this is a
+        /// delta drain. A full drain leaves it unset.
+        pub chain_start: Option<u64>,
         pub dirty: DirtySet,
         pub register_payload: Vec<u8>,
         pub audit_ran: bool,
@@ -321,8 +327,173 @@ pub mod state {
         }
 
         pub(super) fn prepared_drain(&self) -> PreparedDrain {
+            let source = &self.snapshot;
+            let dirty = self.dirty.clone();
+            // Keep the register projection complete because it is persisted as
+            // one bounded row. All cardinality-bearing tables below are copied
+            // only when their key appears in the dirty journal.
+            let mut snapshot = Hydration {
+                account_generation: source.account_generation,
+                quota_bytes: source.quota_bytes,
+                used_bytes: source.used_bytes,
+                sweep: source.sweep.clone(),
+                upload_seq_hi: source.upload_seq_hi,
+                pin_generation: source.pin_generation,
+                gc_protection_generation: source.gc_protection_generation,
+                last_do_ms: source.last_do_ms,
+                purging: source.purging,
+                reseed_inventory_pending: source.reseed_inventory_pending,
+                reconstruction_cursor: source.reconstruction_cursor.clone(),
+                session_claim_seq_hi: source.session_claim_seq_hi.clone(),
+                handle_signing_key: source.handle_signing_key,
+                handle_key_generation: source.handle_key_generation,
+                authorization_seq_hi: source.authorization_seq_hi,
+                session_protection_generation: source.session_protection_generation,
+                session_index_incomplete: source.session_index_incomplete,
+                session_roots_attested: source.session_roots_attested.clone(),
+                session_roots_attest_info: source.session_roots_attest_info.clone(),
+                unresolved_authorizations: source.unresolved_authorizations.clone(),
+                issued_tokens: source.issued_tokens.clone(),
+                retention_n: source.retention_n,
+                retention_migration_pending: source.retention_migration_pending,
+                migration_pending_devices: source.migration_pending_devices.clone(),
+                retention_registry_generation: source.retention_registry_generation.clone(),
+                last_retire_executed_at_ms: source.last_retire_executed_at_ms.clone(),
+                migration_overage_devices: source.migration_overage_devices.clone(),
+                registry_incomplete: source.registry_incomplete.clone(),
+                ..Default::default()
+            };
+            for key in &dirty.objects {
+                if let Some(row) = source.objects.get(key) {
+                    snapshot.objects.insert(*key, row.clone());
+                }
+                if let Some(binding) = source.upload_bindings.get(key) {
+                    snapshot.upload_bindings.insert(*key, binding.clone());
+                }
+            }
+            for key in &dirty.retired {
+                if source.retired_ids.contains(key) {
+                    snapshot.retired_ids.insert(*key);
+                }
+            }
+            for key in &dirty.heads {
+                if let Some(head) = source.heads.get(key) {
+                    snapshot.heads.insert(*key, *head);
+                }
+                if let Some(closure) = source.head_closures.get(key) {
+                    snapshot.head_closures.insert(*key, closure.clone());
+                }
+                if source.closure_incomplete.contains(key) {
+                    snapshot.closure_incomplete.insert(*key);
+                }
+            }
+            for key in dirty
+                .reservation_parents
+                .iter()
+                .chain(&dirty.reservation_children)
+            {
+                if let Some(row) = source.reservations.get(key) {
+                    snapshot.reservations.insert(*key, row.clone());
+                }
+            }
+            for &(device, seq) in &dirty.intents {
+                if let Some((_, object, kind)) = source
+                    .journal_intents
+                    .get(&device)
+                    .and_then(|rows| rows.iter().find(|(row_seq, _, _)| *row_seq == seq))
+                {
+                    snapshot
+                        .journal_intents
+                        .entry(device)
+                        .or_default()
+                        .push((seq, *object, *kind));
+                }
+            }
+            let chain_start = dirty.chain_appended_from;
+            if let Some(start) = chain_start {
+                snapshot.chain = source
+                    .chain
+                    .get(start as usize..)
+                    .unwrap_or_default()
+                    .to_vec();
+                for seq in start..source.chain.len() as u64 {
+                    if let Some(at) = source.chain_committed_at.get(&seq) {
+                        snapshot.chain_committed_at.insert(seq, *at);
+                    }
+                }
+            }
+            for key in &dirty.nonces_touched {
+                if let Some(expiry) = source.nonces.get(key) {
+                    snapshot.nonces.insert(*key, *expiry);
+                }
+            }
+            for key in &dirty.delete_queue {
+                if let Some(row) = source.pending_r2_delete.get(key) {
+                    snapshot.pending_r2_delete.insert(*key, row.clone());
+                }
+            }
+            for key in &dirty.pins {
+                if let Some(row) = source.restore_pins.get(key) {
+                    snapshot.restore_pins.insert(*key, row.clone());
+                }
+            }
+            for key in &dirty.applied_plans {
+                if let Some(row) = source.applied_plans.get(key) {
+                    snapshot.applied_plans.insert(*key, row.clone());
+                }
+            }
+            for key in &dirty.session_index {
+                if let Some(row) = source.session_index.get(key) {
+                    snapshot.session_index.insert(*key, row.clone());
+                }
+            }
+            for key in &dirty.session_tail_ledger {
+                if let Some(row) = source.session_tail_ledger.get(key) {
+                    snapshot.session_tail_ledger.insert(*key, row.clone());
+                }
+            }
+            if dirty.session_reseed_touched {
+                snapshot.session_reseed_unacked = source.session_reseed_unacked.clone();
+            }
+            if dirty.session_recovery_touched {
+                snapshot.session_recovery_records = source.session_recovery_records.clone();
+            }
+            for key in &dirty.generation_registry {
+                if let Some(row) = source.generation_registry.get(key) {
+                    snapshot.generation_registry.insert(*key, row.clone());
+                }
+            }
+            for key in &dirty.delete_attribution {
+                if let Some(row) = source.delete_attribution.get(key) {
+                    snapshot.delete_attribution.insert(*key, *row);
+                }
+            }
+            for key in &dirty.retire_receipts {
+                if let Some(row) = source.retire_receipts.get(key) {
+                    snapshot.retire_receipts.insert(*key, *row);
+                }
+            }
+            for key in &dirty.rank_hi {
+                if let Some(rank) = source.rank_hi.get(key) {
+                    snapshot.rank_hi.insert(*key, *rank);
+                }
+            }
+            if dirty.reseed_unconfirmed_touched {
+                snapshot.reseed_unconfirmed = source.reseed_unconfirmed.clone();
+            }
+            PreparedDrain {
+                register_payload: encode_registers(&snapshot),
+                snapshot,
+                chain_start,
+                dirty,
+                audit_ran: true,
+            }
+        }
+
+        pub(super) fn prepared_full_drain(&self) -> PreparedDrain {
             PreparedDrain {
                 snapshot: self.snapshot.clone(),
+                chain_start: None,
                 dirty: self.dirty.clone(),
                 register_payload: encode_registers(&self.snapshot),
                 audit_ran: true,
@@ -1537,6 +1708,11 @@ impl Gateway {
     /// payload before entering a storage transaction.
     pub fn prepared_drain(&self) -> PreparedDrain {
         self.state.prepared_drain()
+    }
+
+    /// Prepare a complete snapshot for the exceptional schema-reset write.
+    pub fn prepared_full_drain(&self) -> PreparedDrain {
+        self.state.prepared_full_drain()
     }
 
     /// Mark the prepared drain as durably committed and forget its journal.
@@ -9068,6 +9244,45 @@ mod tests {
         gateway.process(&body, 100).unwrap();
         let drain = gateway.prepared_drain();
         assert!(drain.dirty.registers);
+    }
+
+    #[test]
+    fn prepared_drain_omits_undirtied_object_rows() {
+        let (mut gateway, device, head) = fresh_with_genesis();
+        gateway.drain_committed();
+        let object = |upload_seq| ObjectRow {
+            bytes: 100,
+            pin_count: 0,
+            object_type: ObjectType::Chunk as u8,
+            upload_seq,
+            wire_b3: [upload_seq as u8; 32],
+            state: ObjectState::Live,
+        };
+        for value in 0..64u8 {
+            gateway
+                .state
+                .objects
+                .insert([value; 16], object(value as u64 + 1));
+        }
+        gateway.state.upload_seq_hi = 64;
+        let pinned = [0xFF; 16];
+        gateway.state.objects.insert(pinned, object(65));
+        gateway.state.upload_seq_hi = 65;
+        let mut pin_body = vec![0];
+        pin_body.extend_from_slice(&[0xA5; 16]);
+        pin_body.extend_from_slice(&3_600_000u64.to_le_bytes());
+        pin_body.extend_from_slice(&1u32.to_le_bytes());
+        pin_body.extend_from_slice(&pinned);
+        let body = signed(&device, Operation::RestorePin, [0; 32], &pin_body, head, 94);
+        assert!(matches!(
+            gateway.process(&body, 100),
+            Ok(GatewayOk::PinSet { .. })
+        ));
+
+        let drain = gateway.prepared_drain();
+        assert_eq!(drain.snapshot.objects.len(), 1);
+        assert!(drain.snapshot.objects.contains_key(&pinned));
+        assert_eq!(drain.snapshot.restore_pins.len(), 1);
     }
 }
 

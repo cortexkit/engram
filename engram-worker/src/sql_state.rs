@@ -1352,20 +1352,28 @@ pub async fn persist_with_meter(
     mut meter: MeterDelta,
     now_ms: Option<i64>,
 ) -> Result<()> {
-    let prepared = gateway.prepared_drain();
-    if !prepared.audit_ran {
-        return Err(err("gateway drain audit did not run"));
-    }
-    let view = prepared.snapshot;
-    let mut dirty = prepared.dirty;
     let sql = state.storage().sql();
     let marker: Vec<MarkerSqlRow> = sql
         .exec("SELECT version FROM schema_marker LIMIT 1", None)?
         .to_array()?;
+    // The schema marker decides whether persistence needs every table row.
+    // Decide it before preparing the drain so ordinary mutations copy only
+    // their dirty rows, while a missing marker still receives the full reset.
+    let prepared = if marker.is_empty() {
+        gateway.prepared_full_drain()
+    } else {
+        gateway.prepared_drain()
+    };
+    if !prepared.audit_ran {
+        return Err(err("gateway drain audit did not run"));
+    }
+    let view = prepared.snapshot;
+    let chain_start = prepared.chain_start;
+    let mut dirty = prepared.dirty;
     if marker.is_empty() {
         dirty.bulk_reset = true;
     }
-    let plan_len = generate_delta_plan(&view, &dirty).len() as u64;
+    let plan_len = generate_delta_plan(&view, &dirty, chain_start).len() as u64;
     meter.do_sql_rows_written = meter.do_sql_rows_written.saturating_add(plan_len);
     meter.add_gateway(dirty.usage);
     let now_ms = now_ms.unwrap_or(view.last_do_ms as i64);
@@ -1399,7 +1407,7 @@ pub async fn persist_with_meter(
     let result = state
         .storage()
         .transaction(move |_txn| async move {
-            persist_rows(&sql, &view, &dirty, &register_payload, &facts)
+            persist_rows(&sql, &view, &dirty, chain_start, &register_payload, &facts)
         })
         .await;
     match result {
@@ -1628,6 +1636,7 @@ fn persist_rows(
     sql: &SqlStorage,
     view: &GatewayHydration,
     dirty: &engram_core::cloud::gateway::DirtySet,
+    chain_start: Option<u64>,
     register_payload: &[u8],
     facts: &[UsageFactRow],
 ) -> Result<()> {
@@ -1635,7 +1644,7 @@ fn persist_rows(
     if dirty.bulk_reset {
         persist_full_rows(sql, view, register_payload)?;
     } else {
-        persist_delta_rows(sql, view, dirty, register_payload)?;
+        persist_delta_rows(sql, view, dirty, chain_start, register_payload)?;
     }
     write_usage_facts_fail_open(sql, facts);
     Ok(())
@@ -2048,6 +2057,7 @@ enum DeltaOp {
 fn generate_delta_plan(
     view: &GatewayHydration,
     dirty: &engram_core::cloud::gateway::DirtySet,
+    chain_start: Option<u64>,
 ) -> Vec<DeltaOp> {
     let mut plan = vec![DeltaOp::Registers];
     plan.extend(dirty.objects.iter().copied().map(DeltaOp::Object));
@@ -2110,7 +2120,9 @@ fn generate_delta_plan(
             .map(DeltaOp::ReservationChildren),
     );
     plan.extend(dirty.intents.iter().copied().map(DeltaOp::Intent));
-    if let Some(from) = dirty.chain_appended_from {
+    if let Some(start) = chain_start {
+        plan.extend((0..view.chain.len()).map(|offset| DeltaOp::Chain(start + offset as u64)));
+    } else if let Some(from) = dirty.chain_appended_from {
         plan.extend((from as usize..view.chain.len()).map(|seq| DeltaOp::Chain(seq as u64)));
     }
     plan.extend(dirty.nonces_touched.iter().copied().map(DeltaOp::Nonce));
@@ -2133,9 +2145,10 @@ fn persist_delta_rows(
     sql: &SqlStorage,
     view: &GatewayHydration,
     dirty: &engram_core::cloud::gateway::DirtySet,
+    chain_start: Option<u64>,
     register_payload: &[u8],
 ) -> Result<()> {
-    for operation in generate_delta_plan(view, dirty) {
+    for operation in generate_delta_plan(view, dirty, chain_start) {
         match operation {
             DeltaOp::Registers => exec(
                 sql,
@@ -2167,7 +2180,9 @@ fn persist_delta_rows(
                 "INSERT OR REPLACE INTO control_chain(seq,wire,committed_at_ms) VALUES(?,?,?)",
                 vec![
                     be(seq).into(),
-                    view.chain[seq as usize].clone().into(),
+                    view.chain[chain_start.map_or(seq, |start| seq - start) as usize]
+                        .clone()
+                        .into(),
                     view.chain_committed_at.get(&seq).copied().map(be).into(),
                 ],
             )?,
@@ -2446,7 +2461,7 @@ mod tests {
             }
         }
 
-        fn apply(&mut self, plan: &[DeltaOp], source: &GatewayHydration) {
+        fn apply(&mut self, plan: &[DeltaOp], source: &GatewayHydration, chain_start: Option<u64>) {
             for operation in plan {
                 match operation {
                     DeltaOp::Registers => {
@@ -2572,12 +2587,13 @@ mod tests {
                         }
                     }
                     DeltaOp::Chain(seq) => {
-                        let index = *seq as usize;
-                        if let Some(wire) = source.chain.get(index) {
-                            if self.view.chain.len() <= index {
-                                self.view.chain.resize(index + 1, Vec::new());
+                        let source_index = chain_start.map_or(*seq, |start| *seq - start) as usize;
+                        let target_index = *seq as usize;
+                        if let Some(wire) = source.chain.get(source_index) {
+                            if self.view.chain.len() <= target_index {
+                                self.view.chain.resize(target_index + 1, Vec::new());
                             }
-                            self.view.chain[index] = wire.clone();
+                            self.view.chain[target_index] = wire.clone();
                             if let Some(at) = source.chain_committed_at.get(seq) {
                                 self.view.chain_committed_at.insert(*seq, *at);
                             }
@@ -2679,8 +2695,9 @@ mod tests {
     fn roundtrip(gateway: &mut Gateway, sim: &mut SqlSim) {
         let prepared = gateway.prepared_drain();
         sim.apply(
-            &super::generate_delta_plan(&prepared.snapshot, &prepared.dirty),
+            &super::generate_delta_plan(&prepared.snapshot, &prepared.dirty, prepared.chain_start),
             &prepared.snapshot,
+            prepared.chain_start,
         );
         gateway.drain_committed();
         assert_eq!(sim.hydrate(), gateway.snapshot());
@@ -2712,6 +2729,75 @@ mod tests {
         sim.apply_usage_facts(&[first, second]);
         assert_eq!(sim.usage_facts.len(), 1);
         assert_eq!(sim.usage_facts.values().next().unwrap().fact.quantity, "5");
+    }
+
+    #[test]
+    fn delta_drain_matches_full_drain_for_put_claim() {
+        use ed25519_dalek::SigningKey;
+        use engram_core::control::{record_to_bytes, sign_record, RecordBody};
+        use engram_core::envelope::ObjectType;
+
+        let device = SigningKey::from_bytes(&[1; 32]);
+        let recovery = SigningKey::from_bytes(&[9; 32]);
+        let genesis = sign_record(
+            [0; 32],
+            0,
+            &device,
+            RecordBody::Genesis {
+                account_id: [0xAA; 16],
+                keyset_id: [0xBB; 16],
+                device_pseudonym: [1; 16],
+                recovery_authority_pubkey: recovery.verifying_key().to_bytes(),
+                bmk_commitment: [0; 32],
+                wrapper_locator: [0xCC; 32],
+                ts: 1,
+            },
+        );
+        let object_id = [0x20; 16];
+        let reservation = ReservationRow {
+            pub_id: [0x10; 16],
+            attempt: 0,
+            intent_digest: [0x77; 32],
+            bytes: 4096,
+            pins: Vec::new(),
+            upload_ids: vec![object_id],
+            state: 0,
+            expires_do_ms: 10_000,
+        };
+        let mut gateway = Gateway::load(GatewayState::from_hydration(GatewayHydration {
+            chain: vec![record_to_bytes(&genesis)],
+            quota_bytes: 1 << 30,
+            reservations: BTreeMap::from([(
+                (reservation.pub_id, reservation.attempt),
+                reservation,
+            )]),
+            ..Default::default()
+        }))
+        .unwrap();
+        gateway.drain_committed();
+        let before = gateway.snapshot();
+        let binding = UploadBinding {
+            pub_id: Some([0x10; 16]),
+            attempt: 0,
+            object_type: ObjectType::Chunk as u8,
+            bytes: 4096,
+            wire_b3: [3; 32],
+        };
+        assert!(matches!(
+            gateway.put_claim(0, object_id, binding, 100),
+            Ok(PutClaimOk::Claimed)
+        ));
+
+        let full = gateway.prepared_full_drain();
+        let delta = gateway.prepared_drain();
+        let mut full_sim = SqlSim::new(before.clone());
+        let full_plan = generate_delta_plan(&full.snapshot, &full.dirty, full.chain_start);
+        full_sim.apply(&full_plan, &full.snapshot, full.chain_start);
+        let mut delta_sim = SqlSim::new(before);
+        let delta_plan = generate_delta_plan(&delta.snapshot, &delta.dirty, delta.chain_start);
+        delta_sim.apply(&delta_plan, &delta.snapshot, delta.chain_start);
+
+        assert_eq!(delta_sim.hydrate(), full_sim.hydrate());
     }
 
     #[test]
@@ -3251,11 +3337,11 @@ mod tests {
                 _ => unreachable!(),
             }
             let mut sim = SqlSim::new(base.clone());
-            let mut plan = super::generate_delta_plan(&target, &omitted);
+            let mut plan = super::generate_delta_plan(&target, &omitted, None);
             if case == "registers" {
                 plan.retain(|operation| !matches!(operation, super::DeltaOp::Registers));
             }
-            sim.apply(&plan, &target);
+            sim.apply(&plan, &target, None);
             assert_ne!(
                 sim.hydrate(),
                 target,
@@ -3319,7 +3405,7 @@ mod tests {
         let mut dirty = engram_core::cloud::gateway::DirtySet::default();
         dirty.objects.insert([7; 16]);
         dirty.nonces_touched.insert([8; 24]);
-        assert_eq!(super::generate_delta_plan(&view, &dirty).len(), 3);
+        assert_eq!(super::generate_delta_plan(&view, &dirty, None).len(), 3);
     }
 
     #[test]
@@ -3370,7 +3456,7 @@ mod tests {
         dirty.delete_attribution.insert([4; 16]);
         dirty.retire_receipts.insert([8; 32]);
         dirty.rank_hi.insert(device);
-        let plan = super::generate_delta_plan(&target, &dirty);
+        let plan = super::generate_delta_plan(&target, &dirty, None);
         assert!(plan
             .iter()
             .any(|op| matches!(op, DeltaOp::GenerationRegistry(key) if *key == (device, 9))));
@@ -3385,7 +3471,7 @@ mod tests {
             .any(|op| matches!(op, DeltaOp::RankHi(id) if *id == device)));
 
         let mut sim = SqlSim::new(GatewayHydration::default());
-        sim.apply(&plan, &target);
+        sim.apply(&plan, &target, None);
         assert_eq!(sim.hydrate().generation_registry.get(&key), Some(&entry));
         assert_eq!(sim.hydrate().delete_attribution[&[4; 16]], (device, key.1));
         assert_eq!(sim.hydrate().retire_receipts[&[8; 32]].phase, 2);
@@ -3439,14 +3525,14 @@ mod tests {
         dirty.reservation_parents.insert(reservation_key);
         dirty.reservation_children.insert(reservation_key);
         dirty.heads.insert([3; 16]);
-        let plan = super::generate_delta_plan(&target, &dirty);
+        let plan = super::generate_delta_plan(&target, &dirty, None);
         assert!(
             plan.len() < 10,
             "delta plan unexpectedly scales with state: {}",
             plan.len()
         );
         let mut sim = SqlSim::new(GatewayHydration::default());
-        sim.apply(&plan, &target);
+        sim.apply(&plan, &target, None);
         assert_eq!(
             sim.hydrate().objects.get(&[1; 16]),
             target.objects.get(&[1; 16])
@@ -3491,9 +3577,9 @@ mod tests {
         dirty.reservation_parents.insert(key);
         dirty.reservation_children.insert(key);
         dirty.heads.insert([3; 16]);
-        let plan = super::generate_delta_plan(&source, &dirty);
+        let plan = super::generate_delta_plan(&source, &dirty, None);
         let mut sim = SqlSim::new(hydrated);
-        sim.apply(&plan, &source);
+        sim.apply(&plan, &source, None);
         let result = sim.hydrate();
         assert!(result.reservations[&key].pins.is_empty());
         assert!(result.reservations[&key].upload_ids.is_empty());
@@ -3517,7 +3603,7 @@ mod tests {
         dirty.pins.insert([8; 16]);
         dirty.reseed_unconfirmed_touched = true;
         dirty.applied_plans.insert([9; 32]);
-        let plan = super::generate_delta_plan(&view, &dirty);
+        let plan = super::generate_delta_plan(&view, &dirty, None);
         assert!(plan
             .iter()
             .any(|op| matches!(op, super::DeltaOp::ReseedUnconfirmed)));
