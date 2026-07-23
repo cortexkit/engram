@@ -270,6 +270,30 @@ pub mod state {
         pub issued_tokens: Vec<IssuedToken>,
     }
 
+    impl Hydration {
+        /// Count the objects currently held back from deletion: those in the
+        /// `Quarantined` or `DeletePending` lifecycle states. This is exactly
+        /// the population `Gateway::active_quarantines` reports, computed
+        /// straight from the hydration without building a `Gateway`.
+        ///
+        /// Building a `Gateway` via `Gateway::load` re-decodes and
+        /// signature-verifies the entire control chain and re-scans all state,
+        /// so callers that only need this count (the plaintext chain-read path
+        /// sets it as a response header) must use this instead of loading a
+        /// gateway just to measure it.
+        pub fn quarantine_count(&self) -> usize {
+            self.objects
+                .values()
+                .filter(|row| {
+                    matches!(
+                        row.state,
+                        super::ObjectState::Quarantined { .. } | super::ObjectState::DeletePending
+                    )
+                })
+                .count()
+        }
+    }
+
     /// A snapshot plus its coalesced write intent. The worker consumes this
     /// value synchronously while constructing SQL statements.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -7109,6 +7133,80 @@ mod tests {
             panic!("genesis must create");
         };
         (gw, d, head)
+    }
+
+    /// The plaintext chain-read path reports the quarantine count as a response
+    /// header via `Hydration::quarantine_count`, which must stay in lockstep
+    /// with the full `Gateway::active_quarantines` view it replaced. Build a
+    /// lifecycle mix and assert the cheap count equals the gateway view's
+    /// length (and is non-zero, so a filter that matched nothing would fail).
+    #[test]
+    fn quarantine_count_matches_active_quarantines() {
+        fn row(state: ObjectState, object_type: u8, seed: u8) -> ObjectRow {
+            ObjectRow {
+                bytes: seed as u64 * 10,
+                pin_count: 0,
+                object_type,
+                upload_seq: 0,
+                wire_b3: [seed; 32],
+                state,
+            }
+        }
+        // Two Quarantined + one DeletePending are held back; Live and
+        // UploadPending must not be counted.
+        let mut objects = std::collections::BTreeMap::new();
+        objects.insert(
+            [1; 16],
+            row(
+                ObjectState::Quarantined {
+                    plan_digest: [7; 32],
+                    quarantined_at_ms: 100,
+                },
+                1,
+                1,
+            ),
+        );
+        objects.insert(
+            [2; 16],
+            row(
+                ObjectState::Quarantined {
+                    plan_digest: [8; 32],
+                    quarantined_at_ms: 200,
+                },
+                2,
+                2,
+            ),
+        );
+        objects.insert([3; 16], row(ObjectState::DeletePending, 3, 3));
+        objects.insert([4; 16], row(ObjectState::Live, 1, 4));
+        objects.insert([5; 16], row(ObjectState::UploadPending, 1, 5));
+
+        // Gateway::load requires a matching pending R2 delete entry for every
+        // DeletePending object and none for the others.
+        let mut pending_r2_delete = std::collections::BTreeMap::new();
+        pending_r2_delete.insert(
+            [3; 16],
+            DeleteQueueEntry {
+                account_generation: 0,
+                delete_token: [9; 16],
+                object_type: 3,
+                bytes: 30,
+                wire_b3: [3; 32],
+            },
+        );
+
+        let hydration = GatewayHydration {
+            objects,
+            pending_r2_delete,
+            ..Default::default()
+        };
+        assert_eq!(hydration.quarantine_count(), 3);
+
+        let gateway = Gateway::load(GatewayState::from_hydration(hydration.clone())).unwrap();
+        assert_eq!(
+            gateway.active_quarantines().len(),
+            hydration.quarantine_count()
+        );
     }
 
     /// The server bounds a request's declared freshness window: an

@@ -2364,19 +2364,22 @@ impl EngramAccountDo {
         if self.rebuilding() {
             return self.rebuilding_response();
         }
-        self.drop_cache();
         let gs = self.load_state().await?.snapshot();
-        let metering_view = gs.clone();
+        // The quarantine count rides two response headers so the daemon can
+        // alert on GC pressure. It depends only on the object lifecycle states
+        // already in the hydration, so read it directly instead of loading a
+        // full Gateway: that load re-verifies every control-chain signature
+        // and re-scans all state, and the cache eviction that used to
+        // accompany it forced the next mutating request to re-hydrate from
+        // scratch. A plaintext read mutates nothing, so the warm gateway stays
+        // cached.
+        let quarantine_count = gs.quarantine_count();
         let mut out = Vec::new();
         for wire in gs.chain.iter().skip(from_seq as usize) {
             out.extend_from_slice(&(wire.len() as u32).to_le_bytes());
             out.extend_from_slice(wire);
         }
         let mut response = Response::from_bytes(out)?;
-        let quarantine_count = Gateway::load(GatewayState::from_hydration(gs))
-            .map_err(|_| Error::RustError("gateway load failed".into()))?
-            .active_quarantines()
-            .len();
         response.headers_mut().set(
             "x-engram-gc-alert",
             if quarantine_count == 0 {
@@ -2388,8 +2391,7 @@ impl EngramAccountDo {
         response
             .headers_mut()
             .set("x-engram-quarantine-count", &quarantine_count.to_string())?;
-        self.record_read_meter(&metering_view, MeterDelta::default())
-            .await;
+        self.record_read_meter(&gs, MeterDelta::default()).await;
         Ok(response)
     }
 }
