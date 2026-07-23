@@ -19,6 +19,7 @@ use engram_core::client_ops::{self, OpContext, WireRef};
 struct TokenState {
     token: String,
     exp_unix: u64,
+    credentials: MintCreds,
 }
 
 /// Everything needed to re-mint a worker token without a keystore in
@@ -26,7 +27,7 @@ struct TokenState {
 /// `bearer()` can self-refresh MID-RUN: a publish can outlive any
 /// single token, and the signed possession proof (a device-signed
 /// request built from these credentials) can be recreated at will.
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct MintCreds {
     device_seed: [u8; 32],
     account_id: [u8; 16],
@@ -72,32 +73,39 @@ impl CloudTarget {
     /// 15-minute token would otherwise die 401 at the tail).
     fn bearer(&self) -> String {
         let now = now_ms() / 1_000;
+        let creds = self.mint_creds.lock().expect("mint creds mutex").clone();
+        let credentials_match = |state: &TokenState| {
+            creds
+                .as_ref()
+                .is_none_or(|current| state.credentials == *current)
+        };
         let cached = self
             .token
             .lock()
             .expect("worker token mutex")
             .as_ref()
             .filter(|state| state.exp_unix >= now.saturating_add(90))
+            .filter(|state| credentials_match(state))
             .map(|state| state.token.clone());
         if let Some(token) = cached {
             return token;
         }
-        let creds = self.mint_creds.lock().expect("mint creds mutex").clone();
-        if let Some(creds) = creds {
-            if let Ok(token) = self.mint_worker_token(&creds) {
+        if let Some(creds) = creds.as_ref() {
+            if let Ok(token) = self.mint_worker_token(creds) {
                 return token;
             }
         }
         // No creds (bootstrap-era target) or mint refused: the JWT is
         // the only remaining credential; callers get its typed errors.
-        // A cached token is only usable here if it still has life left —
-        // presenting a known-expired token would trade a typed JWT error
-        // for a guaranteed 401.
+        // A cached token is only usable here if it still has life left and
+        // was minted with the same control head and generation. Presenting a
+        // mismatched token would trade a typed JWT error for a guaranteed 401.
         self.token
             .lock()
             .expect("worker token mutex")
             .as_ref()
             .filter(|state| state.exp_unix > now)
+            .filter(|state| credentials_match(state))
             .map(|state| state.token.clone())
             .unwrap_or_else(|| self.jwt.clone())
     }
@@ -126,6 +134,7 @@ impl CloudTarget {
             .expect("worker token mutex")
             .as_ref()
             .filter(|state| state.exp_unix >= now.saturating_add(60))
+            .filter(|state| state.credentials == creds)
             .cloned()
         {
             return Ok(cached.token);
@@ -189,6 +198,7 @@ impl CloudTarget {
         *self.token.lock().expect("worker token mutex") = Some(TokenState {
             token: token.clone(),
             exp_unix,
+            credentials: creds.clone(),
         });
         Ok(token)
     }

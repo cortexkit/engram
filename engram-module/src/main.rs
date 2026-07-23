@@ -868,9 +868,6 @@ impl EngramState {
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
         let _guard = RunGuard::acquire(self, RunKind::GarbageCollection)?;
-        let ks = self
-            .enrollment()
-            .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
         let kf = self
             .keystore
             .as_ref()
@@ -892,12 +889,6 @@ impl EngramState {
             "cloud_unconfigured".into(),
             "workerUrl and accountJwt are required".into(),
         ))?;
-        target.ensure_worker_token(&ks).map_err(|error| {
-            (
-                "cloud_credential_failed".into(),
-                format!("worker token minting failed: {error:?}"),
-            )
-        })?;
         signed_op_fresh(self, &target, kf, |target, current| {
             target.retention_set(
                 current.account_id,
@@ -910,9 +901,6 @@ impl EngramState {
 
     fn rescue(&self, params: &serde_json::Value) -> Result<serde_json::Value, (String, String)> {
         let _guard = RunGuard::acquire(self, RunKind::Rescue)?;
-        let ks = self
-            .enrollment()
-            .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
         let kf = self
             .keystore
             .as_ref()
@@ -933,12 +921,6 @@ impl EngramState {
             "cloud_unconfigured".into(),
             "workerUrl and accountJwt are required".into(),
         ))?;
-        target.ensure_worker_token(&ks).map_err(|error| {
-            (
-                "cloud_credential_failed".into(),
-                format!("worker token minting failed: {error:?}"),
-            )
-        })?;
         signed_op_fresh(self, &target, kf, |target, current| {
             target.manifest_rescue(
                 current.account_id,
@@ -4859,6 +4841,12 @@ where
             "keystore_failed".into(),
             "keystore disappeared during signed operation".into(),
         ))?;
+        target.ensure_worker_token(&current).map_err(|error| {
+            (
+                "cloud_credential_failed".into(),
+                format!("worker token minting failed: {error:?}"),
+            )
+        })?;
         match build(target, &current) {
             Ok(value) => return Ok(value),
             Err(cloud::CloudError::Rejected(status, detail))
@@ -5767,19 +5755,10 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
-        let ks = self
-            .enrollment()
-            .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
         let target = cloud_target(params).ok_or((
             "cloud_unconfigured".into(),
             "workerUrl and accountJwt are required".into(),
         ))?;
-        target.ensure_worker_token(&ks).map_err(|error| {
-            (
-                "cloud_credential_failed".into(),
-                format!("worker token minting failed: {error:?}"),
-            )
-        })?;
         match params["phase"].as_str().unwrap_or("auto") {
             "q" => self.retire_registry_phase(&target, 1),
             "d" => self.retire_registry_phase(&target, 2),
@@ -7321,12 +7300,6 @@ impl EngramState {
             "cloud_unconfigured".to_string(),
             "workerUrl and accountJwt are required".to_string(),
         ))?;
-        if let Err(error) = target.ensure_worker_token(&ks) {
-            return Err((
-                "cloud_credential_failed".into(),
-                format!("worker token minting failed: {error:?}"),
-            ));
-        }
         let dry_run = params["dryRun"].as_bool().unwrap_or(false);
         let phase = match params["phase"].as_str().unwrap_or("auto") {
             "auto" => "auto",
@@ -9294,6 +9267,89 @@ mod tests {
         assert_eq!(body.code, "unknown_method");
     }
 
+    fn chain_with_remote_advance(ks: &keystore::Keystore) -> (Vec<Vec<u8>>, [u8; 32]) {
+        let genesis = engram_core::control::record_from_bytes(&ks.genesis_wire).unwrap();
+        let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+        let advanced = engram_core::control::sign_record(
+            engram_core::control::record_hash(&genesis),
+            1,
+            &signer,
+            engram_core::control::RecordBody::GcPlan {
+                plan_digest: [0xA5; 32],
+                sweep_epoch: 1,
+                ts: 1,
+            },
+        );
+        let head = engram_core::control::record_hash(&advanced);
+        (
+            vec![
+                ks.genesis_wire.clone(),
+                engram_core::control::record_to_bytes(&advanced),
+            ],
+            head,
+        )
+    }
+
+    #[test]
+    fn retention_set_syncs_before_minting_worker_token() {
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        let stale = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![stale.genesis_wire.clone()]);
+        let (chain, remote_head) = chain_with_remote_advance(&stale);
+        cloud.set_chain(chain);
+        cloud.set_generation(1);
+
+        let result = state.retention_set(&json!({
+            "workerUrl": cloud.base_url,
+            "accountJwt": "sim-test-jwt",
+            "retentionN": 1,
+        }));
+        assert!(
+            result.is_ok(),
+            "stale device must sync before DeviceAuth: {result:?}"
+        );
+        let current = state.enrollment().unwrap();
+        assert_eq!(current.control_head, remote_head);
+        assert_eq!(current.account_generation, 1);
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn worker_token_cache_is_bound_to_mint_credentials() {
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        let initial = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![initial.genesis_wire.clone()]);
+        let target = cloud_target(&cloud.params()).unwrap();
+        let first = target.ensure_worker_token(&initial).unwrap();
+
+        let (chain, remote_head) = chain_with_remote_advance(&initial);
+        cloud.set_chain(chain);
+        cloud.set_generation(1);
+        let keystore = state.keystore.as_ref().unwrap();
+        keystore
+            .advance_control_root_with_roster(remote_head, 1, Vec::new())
+            .unwrap();
+        keystore.advance_account_generation(1).unwrap();
+        let updated = state.enrollment().unwrap();
+        let requests_before_remint = cloud.request_count();
+
+        let second = target.ensure_worker_token(&updated).unwrap();
+        assert_eq!(cloud.request_count(), requests_before_remint + 1);
+        assert_ne!(
+            first, second,
+            "the changed generation must mint a new token"
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
     fn backup_test_fixture() -> (
         std::path::PathBuf,
         EngramState,
@@ -10436,6 +10492,7 @@ mod tests {
 
     type SimPublishedHead = std::sync::Arc<std::sync::Mutex<Option<([u8; 16], [u8; 32])>>>;
     type SimReject = std::sync::Arc<std::sync::Mutex<Option<(u16, String)>>>;
+    type SimGeneration = std::sync::Arc<std::sync::atomic::AtomicU32>;
 
     type SimDeleteOnOp = std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>;
 
@@ -10445,6 +10502,7 @@ mod tests {
         requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         bearers: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         head: SimPublishedHead,
+        generation: SimGeneration,
         /// When set, the next `/op` POST (the reserve call) returns this
         /// (status, body) instead of 200. Cleared after one use so subsequent
         /// ops in the same ceremony succeed. Used to simulate the cloud DO
@@ -10469,6 +10527,7 @@ mod tests {
             let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let bearers = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let head = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let generation = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
             let op_reject = std::sync::Arc::new(std::sync::Mutex::new(None));
             let delete_on_first_op = std::sync::Arc::new(std::sync::Mutex::new(None));
             let stop = std::sync::Arc::new(AtomicBool::new(false));
@@ -10476,6 +10535,7 @@ mod tests {
             let thread_requests = std::sync::Arc::clone(&requests);
             let thread_bearers = std::sync::Arc::clone(&bearers);
             let thread_head = std::sync::Arc::clone(&head);
+            let thread_generation = std::sync::Arc::clone(&generation);
             let thread_reject = std::sync::Arc::clone(&op_reject);
             let thread_delete = std::sync::Arc::clone(&delete_on_first_op);
             let thread_stop = std::sync::Arc::clone(&stop);
@@ -10488,6 +10548,7 @@ mod tests {
                             &thread_requests,
                             &thread_bearers,
                             &thread_head,
+                            &thread_generation,
                             &thread_reject,
                             &thread_delete,
                         ),
@@ -10507,6 +10568,7 @@ mod tests {
                 requests,
                 bearers,
                 head,
+                generation,
                 op_reject,
                 delete_on_first_op,
                 stop,
@@ -10524,6 +10586,11 @@ mod tests {
 
         fn set_chain(&self, chain: Vec<Vec<u8>>) {
             *self.chain.lock().unwrap() = chain;
+        }
+
+        fn set_generation(&self, generation: u32) {
+            self.generation
+                .store(generation, std::sync::atomic::Ordering::Release);
         }
 
         fn request_count(&self) -> usize {
@@ -10568,6 +10635,7 @@ mod tests {
         requests: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
         bearers: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         head: &SimPublishedHead,
+        generation: &SimGeneration,
         op_reject: &SimReject,
         delete_on_first_op: &SimDeleteOnOp,
     ) {
@@ -10661,8 +10729,28 @@ mod tests {
                 .nth(1)
                 .and_then(hex_to_16)
                 .unwrap_or([0; 16]);
-            if chain.lock().unwrap().is_empty() {
+            let current = chain.lock().unwrap();
+            let expected_head = current
+                .last()
+                .and_then(|wire| engram_core::control::record_from_bytes(wire))
+                .map(|record| engram_core::control::record_hash(&record));
+            let signed = request
+                .get(header_end..)
+                .and_then(|body| body.get(..4))
+                .and_then(|prefix| prefix.try_into().ok())
+                .map(u32::from_le_bytes)
+                .map(|length| length as usize)
+                .and_then(|length| request.get(header_end + 4..header_end + 4 + length))
+                .and_then(engram_core::signed_req::req_from_bytes);
+            let valid = signed.is_some_and(|request| {
+                Some(request.control_head) == expected_head
+                    && request.account_generation
+                        == generation.load(std::sync::atomic::Ordering::Acquire)
+            });
+            if current.is_empty() {
                 (409, br#"{"code":"account_not_bootstrapped"}"#.to_vec())
+            } else if !valid {
+                (403, br#"{"code":"stale_device_auth"}"#.to_vec())
             } else {
                 let mut jti = [0u8; 16];
                 jti[0] = 1;
@@ -10670,7 +10758,7 @@ mod tests {
                     [0xD1; 32],
                     account_id,
                     [0; 16],
-                    0,
+                    generation.load(std::sync::atomic::Ordering::Acquire),
                     now_micros() / 1_000,
                     900,
                     jti,
@@ -10689,7 +10777,7 @@ mod tests {
             (
                 200,
                 serde_json::to_vec(&json!({
-                    "generation": 0,
+                    "generation": generation.load(std::sync::atomic::Ordering::Acquire),
                     "sessionIndexIncomplete": false,
                     "heads": heads,
                 }))
