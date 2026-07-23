@@ -697,7 +697,7 @@ impl TailUploader for CloudTailUploader {
         upload.bytes = engram_core::envelope::seal(&self.bmk, &context, &nonce, &upload.bytes)
             .map_err(|error| UploadError::Rejected(format!("tail sealing failed: {error:?}")))?;
         self.target
-            .put_session_tail(self.account_id, self.account_generation, &upload)
+            .put_session_tail(self.account_id, self.account_generation, upload)
             .map_err(|error| upload_cloud_error(error, false))
     }
 }

@@ -2406,16 +2406,16 @@ impl EngramState {
         for upload in &completed {
             body.tails.push(engram_core::cloud::token::ObjRef {
                 object_id: upload.object_id,
-                digest: *blake3::hash(&upload.bytes).as_bytes(),
+                digest: upload.digest,
                 encoding_id: engram_core::envelope::Encoding::Raw as u8,
                 key_epoch,
-                raw_len: upload.bytes.len() as u64,
+                raw_len: upload.len,
             });
         }
         if let Some(last) = completed.last() {
             body.hints.segment_id = last.object_id;
             body.hints.end_offset = last.last_seq;
-            body.hints.end_hash = *blake3::hash(&last.bytes).as_bytes();
+            body.hints.end_hash = last.digest;
         }
         let root_hash = body
             .plaintext_hash()
@@ -2502,7 +2502,7 @@ impl EngramState {
                         .map_err(store_error)?;
                 }
                 target
-                    .put_session_tail(ks.account_id, account_generation, &archive_upload)
+                    .put_session_tail(ks.account_id, account_generation, archive_upload)
                     .map_err(|error| ("writer_fold_failed".into(), format!("{error:?}")))?;
                 fold_marker = Some(
                     engram_core::cloud::token::FoldMarker::new(archive_ref, cumulative_index)
