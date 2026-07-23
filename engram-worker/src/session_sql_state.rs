@@ -185,6 +185,18 @@ fn ensure_schema(sql: &SqlStorage) -> Result<()> {
     Ok(())
 }
 
+/// Whether a persist must (re)create the durable schema before writing rows.
+///
+/// A non-empty `schema_marker` row at the current version proves a prior full
+/// persist completed and created every table, so re-running the whole DDL batch
+/// is pure redundant work. The DDL is needed only when the marker is absent (a
+/// fresh session) or a full reset is forced — never on a warm delta persist.
+/// Kept pure so the warm-path skip is unit testable without a live `SqlStorage`
+/// (the wasm32-only DO binding, which the host test target cannot construct).
+fn schema_ddl_required(schema_present: bool, bulk_reset: bool) -> bool {
+    !schema_present || bulk_reset
+}
+
 pub async fn load(state: &State) -> Result<GatewayState> {
     let sql = state.storage().sql();
     ensure_schema(&sql)?;
@@ -358,10 +370,13 @@ pub async fn persist(state: &State, gateway: &mut SessionGateway) -> Result<()> 
         ..
     } = prepared;
     let sql = state.storage().sql();
-    ensure_schema(&sql)?;
+    // load() runs ensure_schema on a cold start, so the marker table exists by
+    // the time persist reads it; read the marker first so a warm persist can
+    // skip the full DDL batch. A missing row means fresh/reset.
     let marker: Vec<MarkerRow> = sql
         .exec("SELECT version FROM schema_marker LIMIT 1", None)?
         .to_array()?;
+    let schema_present = marker.first().is_some_and(|m| m.version == SCHEMA_VERSION);
     let full = marker.is_empty() || dirty.bulk_reset;
     let payload = encode(&RegisterPayload {
         registers: view.registers.clone(),
@@ -372,7 +387,12 @@ pub async fn persist(state: &State, gateway: &mut SessionGateway) -> Result<()> 
     state
         .storage()
         .transaction(move |_txn| async move {
-            ensure_schema(&sql)?;
+            // The durable schema_marker proves the schema exists, so the full
+            // DDL batch runs only when it is absent (fresh/reset); a warm delta
+            // persist skips it entirely (see schema_ddl_required).
+            if schema_ddl_required(schema_present, dirty.bulk_reset) {
+                ensure_schema(&sql)?;
+            }
             if full {
                 for table in [
                     "registers",
@@ -668,5 +688,21 @@ mod tests {
     fn rejected_session_operation_has_no_drain() {
         let gateway = SessionGateway::fresh();
         assert!(gateway.prepared_drain().dirty.is_empty());
+    }
+
+    #[test]
+    fn schema_ddl_is_skipped_on_warm_persist_and_run_on_fresh_or_reset() {
+        // Warm delta persist: the durable schema_marker is present and no full
+        // reset is forced, so re-running the DDL batch is redundant -> skipped
+        // (the "ran=false on the second persist" case: the first persist writes
+        // the marker, every later warm persist sees schema_present=true).
+        assert!(!schema_ddl_required(true, false));
+        // Fresh session: no marker row exists yet, so the DDL must create the
+        // schema before the first full persist writes any rows (ran=true).
+        assert!(schema_ddl_required(false, false));
+        // Forced full reset (bulk_reset) re-runs the DDL even with a marker
+        // present; harmless (every statement is IF NOT EXISTS) and correct.
+        assert!(schema_ddl_required(true, true));
+        assert!(schema_ddl_required(false, true));
     }
 }
