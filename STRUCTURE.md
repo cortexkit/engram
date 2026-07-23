@@ -57,6 +57,7 @@
 - `engram-worker/src/metering.rs`: Account and worker usage metering buffer and durable SQL persistence.
 - `engram-worker/src/sql_state.rs`: SQLite persistence layout for Account Durable Object state.
 - `engram-worker/METERING.md`: Account-scoped cloud usage metering registry and state specification.
+- `RETENTION_TRACEABILITY.md`: Traceability matrix mapping all 23 retention contract obligations to gateway schedule tests and module surfaces.
 
 **Tests:**
 - `engram-core/tests/golden_vectors.rs`: Vector assertions matching frozen schema states.
@@ -65,7 +66,9 @@
 - `engram-core/tests/stage2_core.rs`: Core token, lease, and session state machine validation.
 - `engram-core/tests/suite4_gc.rs`: Integration tests for transactional garbage collection.
 - `engram-core/tests/suite4_reseed_ancestry.rs`: Integration tests for post-reseed freeze, recovery, and ancestry tracking.
+- `engram-core/tests/suite4_schedules.rs`: Retention schedule and gateway state machine test suite.
 - `engram-core/tests/suite4_takeover.rs`: Session takeover and active writer gate transitions.
+- `engram-core/tests/device_lifecycle_e2e.rs`: End-to-end device identity lifecycle test suite.
 - `engram-core/tests/staging_pipeline.rs`: Stage files and CDC pipeline tests.
 - `engram-module/tests/skeleton_e2e.rs`: Handshake loop integration verification.
 
