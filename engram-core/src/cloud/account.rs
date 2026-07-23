@@ -359,8 +359,34 @@ impl AccountDo {
         {
             return self.record(env, OpResult::Denied(Denied::PreconditionFailed as u8));
         }
+        // A publication upload spends the bytes its reservation charged
+        // upfront; if that reservation already lapsed those bytes were
+        // refunded, so refuse to move the object Live (mirrors the gateway
+        // spend-point guard and head_cas's admissibility check here). Session
+        // claims carry no reservation, and an already-Live re-finalize
+        // re-spends nothing, so neither reaches this check.
+        let is_pending = matches!(
+            self.objects.get(&object_id).map(|row| row.state),
+            Some(ObjectState::UploadPending)
+        );
+        if is_pending {
+            if let Some(pub_id) = binding.pub_id {
+                let admissible = self
+                    .reservations
+                    .get(&(pub_id, binding.attempt))
+                    .is_some_and(|reservation| {
+                        matches!(
+                            reservation.state,
+                            ReservationState::Reserved | ReservationState::Uploading
+                        ) && reservation.expires_at > self.clock
+                    });
+                if !admissible {
+                    return self.record(env, OpResult::Denied(Denied::PreconditionFailed as u8));
+                }
+            }
+        }
         let row = self.objects.get_mut(&object_id).unwrap();
-        if matches!(row.state, ObjectState::UploadPending) {
+        if is_pending {
             self.upload_seq_hi += 1;
             row.upload_seq = self.upload_seq_hi;
             row.state = ObjectState::Live;

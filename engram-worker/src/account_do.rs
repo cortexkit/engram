@@ -1553,7 +1553,12 @@ impl EngramAccountDo {
         // rejections carry typed HTTP status (a write-once/binding
         // conflict is a 409, not an opaque 500).
         let payload = if finalize {
-            match gateway.put_finalize(mutation.account_generation, object_id, &binding) {
+            match gateway.put_finalize(
+                mutation.account_generation,
+                object_id,
+                &binding,
+                mutation.now_do_ms,
+            ) {
                 Ok(upload_seq) => serde_json::json!({"ok":"registered","uploadSeq":upload_seq}),
                 Err(error) => {
                     let (message, status) = gateway_error(&error);
