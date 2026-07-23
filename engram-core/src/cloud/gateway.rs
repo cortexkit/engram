@@ -5700,6 +5700,32 @@ impl Gateway {
         Ok(GatewayOk::RegisterHistorical { registered })
     }
 
+    /// Revalidate the retained closures before the migration freeze lifts.
+    /// This runs before any completion state changes so a failed revalidation
+    /// leaves the device pending and the registry freeze intact.
+    fn revalidate_retained_closures(&self) -> Result<(), GatewayError> {
+        for entry in self.state.generation_registry.values() {
+            if entry.state == EntryState::ActiveRetained
+                || entry.state == EntryState::RetirementEligible
+            {
+                for member in &entry.closure {
+                    match self.state.objects.get(member) {
+                        Some(ObjectRow {
+                            state: ObjectState::Live,
+                            ..
+                        }) => {}
+                        _ => {
+                            return Err(GatewayError::Precondition(
+                                "migration completion revalidation failed: closure member not live",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// REGISTRATION_COMPLETE (Operation 26): complete one device's
     /// historical-generation registration (spec §8.2). When all devices
     /// complete or are excluded, the server atomically revalidates every
@@ -5731,39 +5757,28 @@ impl Gateway {
             ));
         }
         // The device must have been in the migration-pending set.
-        if !self.state.migration_pending_devices.remove(&device) {
+        if !self.state.migration_pending_devices.contains(&device) {
             return Err(GatewayError::Precondition(
                 "device was not in migration pending set",
             ));
         }
+        self.state
+            .retention_registry_generation
+            .get(&device)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(GatewayError::Precondition("registry generation exhausted"))?;
+        let migration_complete = self.state.migration_pending_devices.len() == 1;
+        if migration_complete {
+            self.revalidate_retained_closures()?;
+        }
+
+        self.state.migration_pending_devices.remove(&device);
         // §5.4 device generation bump (migration completion).
         self.bump_registry_generation(device)?;
         self.state.registry_incomplete.remove(&device);
-
-        // §8.2: when all devices complete or are excluded, revalidate every
-        // registered retained closure (all members Live) and clear the freeze.
-        let migration_complete = self.state.migration_pending_devices.is_empty();
         if migration_complete {
-            // Revalidate every registered retained closure.
-            for entry in self.state.generation_registry.values() {
-                if entry.state == EntryState::ActiveRetained
-                    || entry.state == EntryState::RetirementEligible
-                {
-                    for member in &entry.closure {
-                        match self.state.objects.get(member) {
-                            Some(ObjectRow {
-                                state: ObjectState::Live,
-                                ..
-                            }) => {}
-                            _ => {
-                                return Err(GatewayError::Precondition(
-                                    "migration completion revalidation failed: closure member not live",
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
             self.state.retention_migration_pending = false;
         }
         self.mark_registers();
@@ -5806,14 +5821,27 @@ impl Gateway {
             return Err(GatewayError::Malformed);
         }
         let device: [u8; 16] = op_body.get(0..16).unwrap().try_into().unwrap();
-        if !self.state.migration_pending_devices.remove(&device) {
+        if !self.state.migration_pending_devices.contains(&device) {
             return Err(GatewayError::Precondition(
                 "device was not in migration pending set",
             ));
         }
+        self.state
+            .retention_registry_generation
+            .get(&device)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(GatewayError::Precondition("registry generation exhausted"))?;
+        let migration_complete = self.state.migration_pending_devices.len() == 1;
+        if migration_complete {
+            self.revalidate_retained_closures()?;
+        }
+
+        self.state.migration_pending_devices.remove(&device);
         // §5.4 device generation bump (migration exclusion).
         self.bump_registry_generation(device)?;
-        let migration_complete = self.state.migration_pending_devices.is_empty();
+        self.state.registry_incomplete.remove(&device);
         if migration_complete {
             self.state.retention_migration_pending = false;
         }
@@ -11248,31 +11276,121 @@ mod gc_tests {
         assert!(!gw.root_is_exclusive(dev, 1, entry0_manifest));
     }
 
-    /// Test 6 (partial): MigrationExclude with a device in the pending set.
     #[test]
-    fn migration_exclude_removes_device_from_pending() {
-        let (mut gw, _d, control_head) = fresh_with_genesis();
-        let dev = [0x01; 16];
-        gw.state.migration_pending_devices.insert(dev);
+    fn migration_exclude_clears_reseed_registry_freeze() {
+        let (mut gw, device, control_head) = fresh_with_genesis();
+        let survivor = [0x01; 16];
+        let unreachable = [0x02; 16];
+        // do_reseed initializes both independent fences for every roster device.
+        gw.state.migration_pending_devices = BTreeSet::from([survivor, unreachable]);
+        gw.state.registry_incomplete = BTreeSet::from([survivor, unreachable]);
         gw.state.retention_migration_pending = true;
-        let recovery = key(9);
-        let body = signed(
-            &recovery,
-            Operation::MigrationExclude,
+
+        let complete = signed(
+            &device,
+            Operation::RegistrationComplete,
             [0; 32],
-            &dev,
+            &survivor,
             control_head,
             170,
         );
         assert_eq!(
-            gw.process(&body, 100).unwrap(),
+            gw.process(&complete, 100).unwrap(),
+            GatewayOk::RegistrationComplete {
+                device: survivor,
+                migration_complete: false,
+            }
+        );
+        assert_eq!(gw.state.registry_incomplete, BTreeSet::from([unreachable]));
+
+        let recovery = key(9);
+        let exclude = signed(
+            &recovery,
+            Operation::MigrationExclude,
+            [0; 32],
+            &unreachable,
+            control_head,
+            171,
+        );
+        assert_eq!(
+            gw.process(&exclude, 100).unwrap(),
             GatewayOk::MigrationExcluded {
-                device: dev,
+                device: unreachable,
                 migration_complete: true,
             }
         );
         assert!(!gw.state.retention_migration_pending);
-        assert!(!gw.state.migration_pending_devices.contains(&dev));
+        assert!(gw.state.migration_pending_devices.is_empty());
+        assert!(gw.state.registry_incomplete.is_empty());
+
+        let gc = signed(
+            &device,
+            Operation::GcPlanSubmit,
+            [0; 32],
+            b"not-a-plan",
+            control_head,
+            172,
+        );
+        assert_eq!(gw.process(&gc, 100), Err(GatewayError::Malformed));
+        let retire = signed(
+            &device,
+            Operation::ManifestRetire,
+            [0; 32],
+            b"not-a-retire-claim",
+            control_head,
+            173,
+        );
+        assert_eq!(gw.process(&retire, 100), Err(GatewayError::Malformed));
+    }
+
+    #[test]
+    fn migration_exclude_last_revalidates_before_unfreezing() {
+        let (mut gw, _device, control_head) = fresh_with_genesis();
+        let survivor = [0x01; 16];
+        let unreachable = [0x02; 16];
+        let missing_member = [0xD0; 16];
+        gw.state.migration_pending_devices.insert(unreachable);
+        gw.state.registry_incomplete.insert(unreachable);
+        gw.state.retention_migration_pending = true;
+        gw.state.generation_registry.insert(
+            (survivor, 0),
+            GenerationEntry {
+                device: survivor,
+                rank: 0,
+                manifest_id: [0xD1; 16],
+                parent_manifest: [0; 16],
+                closure: BTreeSet::from([missing_member]),
+                closure_bytes: 100,
+                state: EntryState::ActiveRetained,
+                registered_at_ms: 100,
+                quarantined_at_ms: None,
+                q_plan_digest: None,
+                delete_completion: None,
+            },
+        );
+
+        let recovery = key(9);
+        let exclude = signed(
+            &recovery,
+            Operation::MigrationExclude,
+            [0; 32],
+            &unreachable,
+            control_head,
+            174,
+        );
+        assert_eq!(
+            gw.process(&exclude, 100),
+            Err(GatewayError::Precondition(
+                "migration completion revalidation failed: closure member not live"
+            ))
+        );
+        assert!(gw.state.retention_migration_pending);
+        assert!(gw.state.migration_pending_devices.contains(&unreachable));
+        assert!(gw.state.registry_incomplete.contains(&unreachable));
+        assert!(!gw
+            .state
+            .retention_registry_generation
+            .contains_key(&unreachable));
     }
 
     /// Test 17 (partial): gap-tolerant linearity — interior lost generation
