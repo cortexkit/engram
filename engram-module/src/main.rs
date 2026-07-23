@@ -935,7 +935,14 @@ impl EngramState {
 
     fn retire(&self, params: &serde_json::Value) -> Result<serde_json::Value, (String, String)> {
         let _guard = RunGuard::acquire(self, RunKind::GarbageCollection)?;
-        self.retire_registry(params)
+        let kf = self
+            .keystore
+            .as_ref()
+            .ok_or(("no_storage".into(), "no keystore home".into()))?;
+        let target = cloud_target(params)
+            .ok_or(("cloud_unconfigured".into(), "workerUrl is required".into()))?;
+        sync_and_mint(self, &target, kf)?;
+        self.retire_registry(&target, params)
     }
 
     /// `engram.enroll` — the §2.5 genesis ceremony, local half: mint
@@ -4757,11 +4764,20 @@ fn cloud_target_for_publish(
                 params["enableAttestation"].as_str().map(str::to_string),
             )));
         }
+        // Worker-token-only deployments have no account JWT path at all.
+        // The caller must mint before its first bearer-authenticated read.
+        (Some(base_url), None, None) => {
+            return Ok(Some(cloud::CloudTarget::new(
+                base_url.trim_end_matches('/').to_string(),
+                String::new(),
+                params["enableAttestation"].as_str().map(str::to_string),
+            )));
+        }
         (None, None, None) => {}
         _ => {
             return Err((
                 "cloud_config_invalid".into(),
-                "workerUrl requires exactly one of accountJwt or jwtPath".into(),
+                "workerUrl accepts at most one of accountJwt or jwtPath".into(),
             ));
         }
     }
@@ -4776,13 +4792,14 @@ fn cloud_target_for_publish(
     let Some(base_url) = cfg.worker_url else {
         return Ok(None);
     };
-    let jwt_path = cfg.jwt_path.ok_or((
-        "cloud_config_invalid".into(),
-        "workerUrl is configured without jwtPath".into(),
-    ))?;
-    // Same tolerance as the explicit-params arm: an absent JWT file means
-    // "worker-token only" — the standing-auth path — not a dead target.
-    let jwt = config::read_jwt(&jwt_path).unwrap_or_default();
+    // A configured worker URL is sufficient for standing worker-token auth.
+    // If a JWT path is present, use it only for the bootstrap paths that need
+    // an account JWT.
+    let jwt = cfg
+        .jwt_path
+        .as_deref()
+        .and_then(|jwt_path| config::read_jwt(jwt_path).ok())
+        .unwrap_or_default();
     Ok(Some(cloud::CloudTarget::new(
         base_url.trim_end_matches('/').to_string(),
         jwt,
@@ -4800,11 +4817,11 @@ fn cloud_configured(params: &serde_json::Value) -> bool {
         || params["jwtPath"].as_str().is_some()
     {
         return params["workerUrl"].as_str().is_some()
-            && (params["accountJwt"].as_str().is_some() ^ params["jwtPath"].as_str().is_some());
+            && !(params["accountJwt"].as_str().is_some() && params["jwtPath"].as_str().is_some());
     }
     config::default_path()
         .and_then(|path| config::load(&path).ok().flatten())
-        .is_some_and(|cfg| cfg.worker_url.is_some() && cfg.jwt_path.is_some())
+        .is_some_and(|cfg| cfg.worker_url.is_some())
 }
 
 fn publish_phase_error(error: (String, String)) -> (String, String) {
@@ -4820,6 +4837,31 @@ fn publish_phase_error(error: (String, String)) -> (String, String) {
     }
 }
 
+/// Refresh the persisted control state before minting a worker token. Reads
+/// that precede a signed operation need this because the account JWT may be
+/// absent after bootstrap.
+fn sync_and_mint(
+    state: &EngramState,
+    target: &cloud::CloudTarget,
+    kf: &keystore::KeystoreFile,
+) -> Result<keystore::Keystore, (String, String)> {
+    let ks = state
+        .enrollment()
+        .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+    sync_chain(target, &ks, kf)?;
+    let current = state.enrollment().ok_or((
+        "keystore_failed".into(),
+        "keystore disappeared during cloud credential refresh".into(),
+    ))?;
+    target.ensure_worker_token(&current).map_err(|error| {
+        (
+            "cloud_credential_failed".into(),
+            format!("worker token minting failed: {error:?}"),
+        )
+    })?;
+    Ok(current)
+}
+
 /// Build and submit a normal signed operation from a verified current chain
 /// and generation. Only a HeadStale response is retried, and only once;
 /// chain-position-bound GC-plan records intentionally do not use this helper.
@@ -4833,20 +4875,7 @@ where
     F: FnMut(&cloud::CloudTarget, &keystore::Keystore) -> Result<T, cloud::CloudError>,
 {
     for attempt in 0..=1 {
-        let ks = state
-            .enrollment()
-            .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
-        sync_chain(target, &ks, kf)?;
-        let current = state.enrollment().ok_or((
-            "keystore_failed".into(),
-            "keystore disappeared during signed operation".into(),
-        ))?;
-        target.ensure_worker_token(&current).map_err(|error| {
-            (
-                "cloud_credential_failed".into(),
-                format!("worker token minting failed: {error:?}"),
-            )
-        })?;
+        let current = sync_and_mint(state, target, kf)?;
         match build(target, &current) {
             Ok(value) => return Ok(value),
             Err(cloud::CloudError::Rejected(status, detail))
@@ -5753,18 +5782,15 @@ impl EngramState {
 
     fn retire_registry(
         &self,
+        target: &cloud::CloudTarget,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
-        let target = cloud_target(params).ok_or((
-            "cloud_unconfigured".into(),
-            "workerUrl and accountJwt are required".into(),
-        ))?;
         match params["phase"].as_str().unwrap_or("auto") {
-            "q" => self.retire_registry_phase(&target, 1),
-            "d" => self.retire_registry_phase(&target, 2),
+            "q" => self.retire_registry_phase(target, 1),
+            "d" => self.retire_registry_phase(target, 2),
             "auto" => {
-                let q = self.retire_registry_phase(&target, 1)?;
-                let d = self.retire_registry_phase(&target, 2)?;
+                let q = self.retire_registry_phase(target, 1)?;
+                let d = self.retire_registry_phase(target, 2)?;
                 Ok(json!({"phase":"auto", "q":q, "d":d}))
             }
             _ => Err((
@@ -7293,13 +7319,15 @@ impl EngramState {
 
     fn gc_run(&self, params: &serde_json::Value) -> Result<serde_json::Value, (String, String)> {
         let mut guard = RunGuard::acquire(self, RunKind::GarbageCollection)?;
-        let Some(ks) = self.enrollment() else {
-            return Err(("not_enrolled".into(), "run engram.enroll first".into()));
-        };
+        let kf = self
+            .keystore
+            .as_ref()
+            .ok_or(("no_storage".into(), "no keystore home".into()))?;
         let target = cloud_target(params).ok_or((
             "cloud_unconfigured".to_string(),
-            "workerUrl and accountJwt are required".to_string(),
+            "workerUrl is required".to_string(),
         ))?;
+        let mut ks = sync_and_mint(self, &target, kf)?;
         let dry_run = params["dryRun"].as_bool().unwrap_or(false);
         let phase = match params["phase"].as_str().unwrap_or("auto") {
             "auto" => "auto",
@@ -7335,9 +7363,9 @@ impl EngramState {
             return Ok(json!({"phase":"d", "planned": 0, "eligible": false, "drain": drained}));
         }
         if dry_run {
-            // Preview is deliberately the only source for dryRun. In
-            // particular, do not sync the chain, touch the keystore, acquire
-            // a lease, or create a local WAL row on this path.
+            // Preview is deliberately the only source for dryRun. The shared
+            // preflight has already refreshed the credentials required to read
+            // it, but dryRun never acquires a lease or creates a local WAL row.
             let (rows, page) = gc_preview_pages(&target, ks.account_id)
                 .map_err(|error| ("gc_preview_failed".into(), error))?;
             let live_set = resolve_live_set(&target, &ks, &page)
@@ -7362,14 +7390,6 @@ impl EngramState {
                 "candidates": candidates,
             }));
         }
-        let Some(kf) = self.keystore.as_ref() else {
-            return Err(("no_storage".into(), "no keystore home".into()));
-        };
-        let _ = sync_chain(&target, &ks, kf)?;
-        let mut ks = self.enrollment().ok_or((
-            "keystore_failed".into(),
-            "keystore disappeared after chain sync".into(),
-        ))?;
         let alert = target
             .gc_status()
             .map_err(|error| ("gc_status_failed".into(), format!("{error:?}")))?;
@@ -9319,6 +9339,31 @@ mod tests {
     }
 
     #[test]
+    fn retire_projection_uses_worker_token_without_account_jwt() {
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+
+        let result = state.retire(&json!({
+            "workerUrl": cloud.base_url,
+            "phase": "q",
+        }));
+        assert!(
+            result.is_ok(),
+            "worker-token-only retire must reach projection: {result:?}"
+        );
+        assert!(
+            cloud.bearers().iter().any(|bearer| !bearer.is_empty()),
+            "registry projection must receive a minted worker bearer"
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
     fn worker_token_cache_is_bound_to_mint_credentials() {
         let (path, state) = ceremony_test_state();
         state.enroll(&json!({"localOnly": true})).unwrap();
@@ -10722,6 +10767,24 @@ mod tests {
                 return;
             }
         }
+        let has_worker_bearer = header
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("authorization")
+                    .then(|| value.trim().strip_prefix("Bearer ").map(str::to_string))
+                    .flatten()
+            })
+            .and_then(|bearer| {
+                bearer
+                    .split('.')
+                    .next()
+                    .and_then(engram_core::jwt::b64url_decode)
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                    .and_then(|header| header["typ"].as_str().map(str::to_string))
+            })
+            .as_deref()
+            == Some(engram_core::worker_token::WORKER_TOKEN_TYP);
         let (status, body) = if path.contains("/device-auth") {
             let account_id = path
                 .trim_matches('/')
@@ -10766,6 +10829,15 @@ mod tests {
                 (
                     200,
                     serde_json::to_vec(&json!({"ok":"token_minted","token":token})).unwrap(),
+                )
+            }
+        } else if path.contains("/registry-projection") {
+            if !has_worker_bearer {
+                (401, br#"{"code":"worker_token_required"}"#.to_vec())
+            } else {
+                (
+                    200,
+                    serde_json::to_vec(&json!({"entries": [], "nextRank": null})).unwrap(),
                 )
             }
         } else if path.contains("/state") {
