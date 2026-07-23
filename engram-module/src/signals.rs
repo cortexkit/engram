@@ -8,8 +8,6 @@
 //! failure for a backup product — both mappings are visible in
 //! backup.status, never silent).
 
-use std::process::Command;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Power {
     Ac,
@@ -22,7 +20,9 @@ pub enum Power {
 pub fn sample_power() -> Power {
     #[cfg(target_os = "macos")]
     {
-        let out = Command::new("/usr/bin/pmset").args(["-g", "batt"]).output();
+        let out = std::process::Command::new("/usr/bin/pmset")
+            .args(["-g", "batt"])
+            .output();
         if let Ok(out) = out {
             let text = String::from_utf8_lossy(&out.stdout);
             if text.contains("AC Power") {
