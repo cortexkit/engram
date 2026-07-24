@@ -4410,37 +4410,20 @@ fn resolve_live_set(
                     return Err("conflicting metadata for one manifest reference".into());
                 }
             }
-            let referenced_wire = target
-                .get_object(&reference.object_id)
-                .map_err(|error| format!("referenced object fetch failed: {error:?}"))?
-                .ok_or("referenced object is unavailable")?;
-            let referenced_header = engram_core::envelope::parse_header(&referenced_wire)
-                .map_err(|_| "referenced object envelope is invalid")?;
-            if referenced_header.object_type != reference.object_type
-                || referenced_header.key_epoch != reference.key_epoch
-                || referenced_header.encoding as u8 != reference.encoding_id
-            {
-                return Err("manifest reference metadata does not bind its object".into());
-            }
-            let referenced_bmk = ks
-                .bmk_for_epoch(reference.key_epoch)
-                .ok_or("referenced object key epoch is not present")?;
-            let referenced_context = engram_core::envelope::ObjectContext {
-                account_id: ks.account_id,
-                keyset_id: ks.keyset_id,
-                key_epoch: reference.key_epoch,
-                object_type: reference.object_type,
-                object_id: reference.object_id,
-                encoding: referenced_header.encoding,
-            };
-            let referenced_plaintext =
-                engram_core::envelope::open(&referenced_bmk, &referenced_context, &referenced_wire)
-                    .map_err(|_| "referenced object failed authenticated open")?;
-            if referenced_plaintext.len() as u64 != reference.raw_len
-                || *blake3::hash(&referenced_plaintext).as_bytes() != reference.digest
-            {
-                return Err("referenced object digest or length mismatch".into());
-            }
+            // The manifest was AEAD-opened under the account's own key and
+            // signature-verified against the roster at its control head above,
+            // so its reference ids are authenticated statements by an
+            // authorized device about what its generation references. Liveness
+            // is the question of which ids are referenced, and the manifest is
+            // the authority on that, so insert them directly. Whether the
+            // referenced ciphertext is currently readable is an integrity
+            // question, not a liveness one, and already has a home in
+            // backup.verify (the user-facing restorability check). Re-answering
+            // it here would download, decrypt and hash the entire live dataset
+            // on a path that runs every few minutes. A referenced object that
+            // is missing or corrupt stays in the live set, so GC can never
+            // propose deleting it: that is the conservative direction, and an
+            // object absent from cloud storage cannot be deleted again anyway.
             live.insert(reference.object_id);
         }
     }
@@ -10533,6 +10516,346 @@ mod tests {
                 in_flight_ops: Default::default(),
             },
         )
+    }
+
+    /// A minimal mock cloud for driving `resolve_live_set` directly. It serves
+    /// only the three endpoints the resolver touches: the control chain
+    /// (`/account/<id>/chain`), the account state (`/account/<id>/state`,
+    /// answered with no sessions so the session superset walk is skipped), and
+    /// object GETs (`/o/<id>`, 200 with the registered wire or 404 when
+    /// absent). Auth is ignored — the resolver presents the account JWT and the
+    /// mock never checks it.
+    struct LiveSetMock {
+        base_url: String,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl LiveSetMock {
+        fn new(chain: Vec<Vec<u8>>, objects: Vec<([u8; 16], Vec<u8>)>) -> Self {
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let address = listener.local_addr().unwrap();
+            let chain = std::sync::Arc::new(std::sync::Mutex::new(chain));
+            let objects = std::sync::Arc::new(std::sync::Mutex::new(
+                objects
+                    .into_iter()
+                    .collect::<std::collections::HashMap<[u8; 16], Vec<u8>>>(),
+            ));
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let thread_stop = std::sync::Arc::clone(&stop);
+            let thread = std::thread::spawn(move || {
+                while !thread_stop.load(std::sync::atomic::Ordering::Acquire) {
+                    let (mut stream, _) = match listener.accept() {
+                        Ok(pair) => pair,
+                        Err(_) => {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                            continue;
+                        }
+                    };
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    // These are all GETs, so once the header terminator is seen
+                    // there is no body left to drain.
+                    let mut request = Vec::new();
+                    let header_end = loop {
+                        let mut chunk = [0u8; 4096];
+                        match stream.read(&mut chunk) {
+                            Ok(0) => break None,
+                            Err(_) => break None,
+                            Ok(count) => request.extend_from_slice(&chunk[..count]),
+                        }
+                        if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(end + 4);
+                        }
+                    };
+                    let Some(header_end) = header_end else {
+                        continue;
+                    };
+                    let header = String::from_utf8_lossy(&request[..header_end]);
+                    let path = header
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    let (status, body) = if path.contains("/chain") {
+                        let mut body = Vec::new();
+                        for record in chain.lock().unwrap().iter() {
+                            body.extend_from_slice(&(record.len() as u32).to_le_bytes());
+                            body.extend_from_slice(record);
+                        }
+                        (200, body)
+                    } else if path.contains("/state") {
+                        // No "sessions" key, so the resolver skips the session
+                        // superset walk and the live set is exactly the manifest
+                        // head plus its references.
+                        (200, br#"{}"#.to_vec())
+                    } else if path.contains("/o/") {
+                        let id = path
+                            .trim_start_matches('/')
+                            .strip_prefix("o/")
+                            .and_then(|rest| rest.split('?').next())
+                            .and_then(hex_to_16);
+                        match id.and_then(|id| objects.lock().unwrap().get(&id).cloned()) {
+                            Some(wire) => (200, wire),
+                            None => (404, Vec::new()),
+                        }
+                    } else {
+                        (404, Vec::new())
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.write_all(&body);
+                }
+            });
+            Self {
+                base_url: format!("http://{address}"),
+                stop,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for LiveSetMock {
+        fn drop(&mut self) {
+            use std::net::TcpStream;
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            let _ = TcpStream::connect(self.base_url.trim_start_matches("http://"));
+            if let Some(thread) = self.thread.take() {
+                thread.join().unwrap();
+            }
+        }
+    }
+
+    /// Everything needed to point `resolve_live_set` at one authenticated
+    /// manifest: a real enrolled keystore, the control chain that authorizes
+    /// it, the sealed manifest envelope, and the referenced chunk objects.
+    struct LiveSetFixture {
+        ks: keystore::Keystore,
+        chain: Vec<Vec<u8>>,
+        manifest_id: [u8; 16],
+        manifest_wire: Vec<u8>,
+        commit_hash: [u8; 32],
+        key_epoch: u32,
+        /// (object_id, sealed chunk wire) for every reference, in order.
+        ref_wires: Vec<([u8; 16], Vec<u8>)>,
+    }
+
+    impl LiveSetFixture {
+        fn ref_ids(&self) -> Vec<[u8; 16]> {
+            self.ref_wires.iter().map(|(id, _)| *id).collect()
+        }
+
+        /// Build a manifest that references `ref_ids`, sealing each referenced
+        /// chunk under the account's current BMK so the fixture is a genuinely
+        /// healthy account: the pre-fix resolver would have fetched, opened and
+        /// digest-checked every one of these objects and accepted them, then
+        /// produced exactly the head-plus-reference id set this fixture asserts.
+        fn build(ref_ids: &[[u8; 16]]) -> Self {
+            use engram_core::commit::{
+                CommitHeader, DataRef, Entry, Item, ItemKind, ObjRef, SignedCommit,
+            };
+            use engram_core::envelope::{Encoding, ObjectContext, ObjectType};
+
+            let (_path, state) = ceremony_test_state();
+            state.enroll(&json!({"localOnly": true})).unwrap();
+            let ks = state.enrollment().unwrap();
+
+            let genesis = engram_core::control::record_from_bytes(&ks.genesis_wire).unwrap();
+            let control_head = engram_core::control::record_hash(&genesis);
+            let genesis_wire = ks.genesis_wire.clone();
+            let (epoch, bmk) = ks.write_key().unwrap();
+            let signing = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+
+            // Seal every referenced chunk and record its plaintext digest and
+            // length in the manifest reference, exactly as a real publish does.
+            let mut ref_wires = Vec::new();
+            let mut data = Vec::new();
+            for (index, id) in ref_ids.iter().enumerate() {
+                let plaintext = format!("referenced chunk {index}").into_bytes();
+                let digest = *blake3::hash(&plaintext).as_bytes();
+                let raw_len = plaintext.len() as u64;
+                let ctx = ObjectContext {
+                    account_id: ks.account_id,
+                    keyset_id: ks.keyset_id,
+                    key_epoch: epoch,
+                    object_type: ObjectType::Chunk,
+                    object_id: *id,
+                    encoding: Encoding::Raw,
+                };
+                let wire = engram_core::envelope::seal(&bmk, &ctx, &[index as u8; 24], &plaintext)
+                    .unwrap();
+                ref_wires.push((*id, wire));
+                data.push(DataRef::Whole {
+                    obj: ObjRef {
+                        object_id: *id,
+                        digest,
+                        encoding_id: Encoding::Raw as u8,
+                        key_epoch: epoch,
+                        raw_len,
+                    },
+                });
+            }
+
+            let entries = vec![Entry {
+                entry_id: "e/live".into(),
+                adapter_version: 1,
+                class: 0,
+                capture_stamp: 1,
+                cursor_authority: 1,
+                items: vec![Item {
+                    path: "f".into(),
+                    kind: ItemKind::File,
+                    mode: 0o644,
+                    raw_len: 0,
+                    digest: [0; 32],
+                    data,
+                    symlink_target: String::new(),
+                }],
+            }];
+            let header = CommitHeader {
+                fmt_features: 0,
+                writer_device_id: ks.device_pseudonym,
+                writer_device_seq: 1,
+                control_head,
+                parents: Vec::new(),
+                key_epoch: epoch,
+                entries_hash: [0; 32],
+                state_root: [0; 32],
+                checkpoint: false,
+                checkpoint_anchors: Vec::new(),
+                header_archives: Vec::new(),
+            };
+            let signed = SignedCommit::build(header, &entries, &signing);
+            let commit_hash = signed.commit_hash();
+            let plaintext = signed.to_manifest_plaintext(&entries);
+
+            let manifest_id = [0x77; 16];
+            let ctx = ObjectContext {
+                account_id: ks.account_id,
+                keyset_id: ks.keyset_id,
+                key_epoch: epoch,
+                object_type: ObjectType::Manifest,
+                object_id: manifest_id,
+                encoding: Encoding::Raw,
+            };
+            let manifest_wire =
+                engram_core::envelope::seal(&bmk, &ctx, &[0x5A; 24], &plaintext).unwrap();
+
+            Self {
+                ks,
+                chain: vec![genesis_wire],
+                manifest_id,
+                manifest_wire,
+                commit_hash,
+                key_epoch: epoch,
+                ref_wires,
+            }
+        }
+
+        /// The snapshot page whose single head points at the manifest.
+        fn page(&self) -> cloud::GcSnapshotPage {
+            let mut heads = std::collections::BTreeMap::new();
+            heads.insert(
+                "h0".to_string(),
+                cloud::GcSnapshotHead {
+                    object_id: hex16(&self.manifest_id),
+                    commit_hash: hex32(&self.commit_hash),
+                    key_epoch: self.key_epoch,
+                    encoding_id: engram_core::envelope::Encoding::Raw as u8,
+                },
+            );
+            cloud::GcSnapshotPage {
+                pin_generation: 0,
+                gc_protection_generation: 0,
+                session_protection_generation: 0,
+                sweep_epoch: 1,
+                inventory_cutoff: 0,
+                server_now_ms: 0,
+                heads,
+                rows: Vec::new(),
+                next_cursor: None,
+                terminal: true,
+                total_count: 0,
+                page_digest: String::new(),
+                snapshot_digest: String::new(),
+            }
+        }
+
+        fn target(&self, mock: &LiveSetMock) -> cloud::CloudTarget {
+            cloud::CloudTarget::new(mock.base_url.clone(), "live-set-test-jwt".into(), None)
+        }
+    }
+
+    /// The live set is exactly the manifest head id plus every reference id the
+    /// authenticated manifest carries — nothing more, nothing less. For a
+    /// healthy account this is the very set the pre-fix resolver produced (it
+    /// inserted the same head id and the same reference ids); the fix only
+    /// stops it from downloading, decrypting and hashing each referenced object
+    /// to learn ids the manifest had already authenticated.
+    #[test]
+    fn live_set_is_head_plus_authenticated_manifest_references() {
+        let refs = [[0x11; 16], [0x22; 16], [0x33; 16]];
+        let fixture = LiveSetFixture::build(&refs);
+        // A healthy account: the chain, the manifest, and every referenced
+        // chunk are all present and valid.
+        let mut objects = vec![(fixture.manifest_id, fixture.manifest_wire.clone())];
+        objects.extend(fixture.ref_wires.clone());
+        let mock = LiveSetMock::new(fixture.chain.clone(), objects);
+        let target = fixture.target(&mock);
+        let page = fixture.page();
+
+        let live =
+            resolve_live_set(&target, &fixture.ks, &page).expect("a healthy account resolves");
+
+        let expected: std::collections::BTreeSet<[u8; 16]> = std::iter::once(fixture.manifest_id)
+            .chain(fixture.ref_ids())
+            .collect();
+        assert_eq!(live, expected, "live set is exactly head + references");
+    }
+
+    /// A referenced object that is absent from cloud storage no longer aborts
+    /// the GC pass, and its id stays in the live set so a subsequent plan can
+    /// never target it. Against the pre-fix resolver this exact run returned
+    /// Err("referenced object is unavailable"): it GETted every referenced
+    /// object and treated a miss as fatal. That is the regression this test
+    /// pins down.
+    #[test]
+    fn missing_referenced_object_stays_live_and_does_not_abort_gc() {
+        let refs = [[0x11; 16], [0x22; 16], [0x33; 16]];
+        let fixture = LiveSetFixture::build(&refs);
+        let missing = fixture.ref_wires[1].0;
+        // Serve the chain, the manifest, and every referenced chunk EXCEPT the
+        // missing one — the cloud simply no longer has it.
+        let mut objects = vec![(fixture.manifest_id, fixture.manifest_wire.clone())];
+        objects.extend(
+            fixture
+                .ref_wires
+                .iter()
+                .filter(|(id, _)| *id != missing)
+                .cloned(),
+        );
+        let mock = LiveSetMock::new(fixture.chain.clone(), objects);
+        let target = fixture.target(&mock);
+        let page = fixture.page();
+
+        let live = resolve_live_set(&target, &fixture.ks, &page)
+            .expect("a missing referenced object must not abort the pass");
+
+        assert!(
+            live.contains(&missing),
+            "the missing object's id stays live so GC can never target it"
+        );
+        let expected: std::collections::BTreeSet<[u8; 16]> = std::iter::once(fixture.manifest_id)
+            .chain(fixture.ref_ids())
+            .collect();
+        assert_eq!(live, expected, "every referenced id stays live");
     }
 
     type SimPublishedHead = std::sync::Arc<std::sync::Mutex<Option<([u8; 16], [u8; 32])>>>;
