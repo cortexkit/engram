@@ -6777,13 +6777,45 @@ impl Gateway {
         let mut freed = 0u64;
         let mut released = Vec::new();
         let mut expired_keys = Vec::new();
-        for (key, reservation) in self.state.reservations.iter_mut() {
-            if reservation.state == 0 && reservation.expires_do_ms <= now_do_ms {
-                reservation.state = 3;
-                freed = freed.saturating_add(reservation.bytes);
-                released.extend(reservation.pins.iter().copied());
-                expired_keys.push(*key);
+        // Collect the open reservations past their deadline first so the
+        // refund accounting below can read the object table without holding a
+        // mutable borrow of the reservation map.
+        let expiring: Vec<([u8; 16], u32)> = self
+            .state
+            .reservations
+            .iter()
+            .filter(|(_, reservation)| {
+                reservation.state == 0 && reservation.expires_do_ms <= now_do_ms
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        for key in expiring {
+            // A lapsed reservation refunds only the share of its charge that
+            // never became Live. The reserve charged the whole reservation
+            // upfront, and that charge is the permanent charge for any object
+            // that finalized Live under it, so bytes still backing a Live
+            // object must stay counted until that object is actually deleted.
+            // Refunding them here would leave Live storage un-counted and let
+            // a later delete subtract the same bytes a second time. An
+            // UploadPending row never spent anything beyond the reserve, so
+            // its share is refunded. Only this reservation's authorized ids
+            // are inspected (the same bounded traversal put_claim uses); an id
+            // can only be UploadPending or Live at this point because GC
+            // refuses to collect any id that still belongs to an open
+            // reservation.
+            let mut live_bytes = 0u64;
+            for id in &self.state.reservations[&key].upload_ids {
+                if let Some(row) = self.state.objects.get(id) {
+                    if matches!(row.state, ObjectState::Live) {
+                        live_bytes = live_bytes.saturating_add(row.bytes);
+                    }
+                }
             }
+            let reservation = self.state.reservations.get_mut(&key).unwrap();
+            reservation.state = 3;
+            freed = freed.saturating_add(reservation.bytes.saturating_sub(live_bytes));
+            released.extend(reservation.pins.iter().copied());
+            expired_keys.push(key);
         }
         self.state.used_bytes = self.state.used_bytes.saturating_sub(freed);
         for pin in &released {
@@ -8159,6 +8191,115 @@ mod tests {
         assert_eq!(
             gw.process(&body, expired_now),
             Err(GatewayError::Precondition("reservation not admissible"))
+        );
+    }
+
+    // A publication reservation that lapses after some of its objects already
+    // finalized Live must keep those Live bytes counted. The reserve charged
+    // the whole reservation upfront and a finalize spends that charge, so the
+    // expiry refund may only release the share that never became Live.
+    // Refunding the whole reservation left the Live objects un-counted: a
+    // device could drive a quota bypass by reserve -> upload -> finalize ->
+    // never head_cas -> wait out the TTL.
+    #[test]
+    fn expired_reservation_retains_bytes_backing_live_objects() {
+        let (mut gw, d, control_head) = fresh_with_genesis();
+        let object_id = [0xC6; 16];
+        let op = reserve_body_with_uploads(0x46, 0, 0x46, 1000, &[], &[object_id]);
+        let body = signed_at(
+            &d,
+            Operation::ObjectReserve,
+            [0; 32],
+            &op,
+            control_head,
+            80,
+            100,
+        );
+        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::Reserved);
+        assert_eq!(gw.state.used_bytes, 1000, "reserve charges upfront");
+        let binding = UploadBinding {
+            pub_id: Some([0x46; 16]),
+            attempt: 0,
+            object_type: ObjectType::Manifest as u8,
+            bytes: 1000,
+            wire_b3: [9; 32],
+        };
+        gw.put_claim(0, object_id, binding.clone(), 100).unwrap();
+        gw.put_finalize(0, object_id, &binding, 100).unwrap();
+        assert!(matches!(
+            gw.state.objects[&object_id].state,
+            ObjectState::Live
+        ));
+        assert_eq!(
+            gw.state.used_bytes, 1000,
+            "finalize spends the reserve charge"
+        );
+
+        // Never head_cas: the reservation stays open and lapses at the TTL.
+        let expired_now = 100 + 24 * 3600 * 1000 + 1;
+        gw.expire_reservations(expired_now).unwrap();
+        assert_eq!(
+            gw.state.used_bytes, 1000,
+            "lapsed reservation keeps the bytes backing the Live object"
+        );
+    }
+
+    // When only part of a reservation finalized Live before the lapse, the
+    // expiry refund releases exactly the unfinalized share and retains the
+    // share backing the Live object.
+    #[test]
+    fn expired_reservation_refunds_only_the_unfinalized_share() {
+        let (mut gw, d, control_head) = fresh_with_genesis();
+        let live_id = [0xC7; 16];
+        let pending_id = [0xC8; 16];
+        let op = reserve_body_with_uploads(0x47, 0, 0x47, 1000, &[], &[live_id, pending_id]);
+        let body = signed_at(
+            &d,
+            Operation::ObjectReserve,
+            [0; 32],
+            &op,
+            control_head,
+            81,
+            100,
+        );
+        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::Reserved);
+        assert_eq!(gw.state.used_bytes, 1000);
+
+        // Finalize only live_id (600 bytes) within the TTL; claim pending_id
+        // (400 bytes) but leave it UploadPending.
+        let live_binding = UploadBinding {
+            pub_id: Some([0x47; 16]),
+            attempt: 0,
+            object_type: ObjectType::Manifest as u8,
+            bytes: 600,
+            wire_b3: [1; 32],
+        };
+        gw.put_claim(0, live_id, live_binding.clone(), 100).unwrap();
+        gw.put_finalize(0, live_id, &live_binding, 100).unwrap();
+        let pending_binding = UploadBinding {
+            pub_id: Some([0x47; 16]),
+            attempt: 0,
+            object_type: ObjectType::Manifest as u8,
+            bytes: 400,
+            wire_b3: [2; 32],
+        };
+        gw.put_claim(0, pending_id, pending_binding.clone(), 100)
+            .unwrap();
+        assert!(matches!(
+            gw.state.objects[&live_id].state,
+            ObjectState::Live
+        ));
+        assert!(matches!(
+            gw.state.objects[&pending_id].state,
+            ObjectState::UploadPending
+        ));
+        assert_eq!(gw.state.used_bytes, 1000);
+
+        let expired_now = 100 + 24 * 3600 * 1000 + 1;
+        gw.expire_reservations(expired_now).unwrap();
+        assert_eq!(
+            gw.state.used_bytes, 600,
+            "only the unfinalized 400-byte share is refunded; the 600 Live bytes stay counted"
         );
     }
 
@@ -10326,6 +10467,118 @@ mod gc_tests {
             q_plan_digest,
             plan_digest: [0; 32],
         }
+    }
+
+    // The delete-time wedge: an orphaned Live object (finalized, never
+    // head_cas'd, reservation lapsed) is in no head closure, so once the
+    // reservation lapses GC legitimately collects it. With the Live bytes
+    // still counted after expiry, confirm_r2_delete subtracts them exactly
+    // once and lands at zero. Under the old unconditional refund used_bytes
+    // was already 0 here, so the fail-closed guard tripped CorruptState and
+    // the object wedged in pending_r2_delete forever.
+    #[test]
+    fn expired_reservation_live_bytes_delete_exactly_once() {
+        let (mut gw, d, control_head) = fresh_with_genesis();
+        let object_id = [0xC9; 16];
+        let op = reserve_body_with_uploads(0x49, 0, 0x49, 1000, &[], &[object_id]);
+        let body = signed_at(
+            &d,
+            Operation::ObjectReserve,
+            [0; 32],
+            &op,
+            control_head,
+            82,
+            100,
+        );
+        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::Reserved);
+        assert_eq!(gw.state.used_bytes, 1000);
+        // A Chunk so the orphaned Live object is GC-collectible once the
+        // reservation lapses (only Chunk/Slab are remotely reclaimable).
+        let binding = UploadBinding {
+            pub_id: Some([0x49; 16]),
+            attempt: 0,
+            object_type: ObjectType::Chunk as u8,
+            bytes: 1000,
+            wire_b3: [9; 32],
+        };
+        gw.put_claim(0, object_id, binding.clone(), 100).unwrap();
+        gw.put_finalize(0, object_id, &binding, 100).unwrap();
+        assert!(matches!(
+            gw.state.objects[&object_id].state,
+            ObjectState::Live
+        ));
+
+        // Never head_cas; lapse the reservation. The Live bytes stay counted.
+        let expired_now = 100 + 24 * 3600 * 1000 + 1;
+        gw.expire_reservations(expired_now).unwrap();
+        assert_eq!(gw.state.used_bytes, 1000, "Live bytes survive expiry");
+
+        // Drive the normal two-phase quarantine -> delete -> confirm path.
+        let upload_seq = gw.state.objects[&object_id].upload_seq;
+        let (q_epoch, q_cutoff) = acquire(&mut gw, &d, control_head, [0x11; 16], 83, expired_now);
+        let q = plan(
+            &gw,
+            1,
+            [0x11; 16],
+            q_epoch,
+            q_cutoff,
+            control_head,
+            vec![GcCandidate {
+                object_id,
+                object_type: ObjectType::Chunk as u8,
+                upload_seq,
+                quarantined_at_ms: None,
+                q_plan_digest: None,
+            }],
+            None,
+        );
+        let (head_after_q, result) =
+            commit_and_run(&mut gw, &d, control_head, q, 84, 85, expired_now);
+        assert!(matches!(
+            result,
+            Ok(GatewayOk::Quarantined { count: 1, .. })
+        ));
+        let (q_digest, q_at) = match gw.state.objects[&object_id].state {
+            ObjectState::Quarantined {
+                plan_digest,
+                quarantined_at_ms,
+            } => (plan_digest, quarantined_at_ms),
+            _ => panic!("object not quarantined"),
+        };
+
+        let d_now = q_at + GC_GRACE_MS + 1;
+        let (d_epoch, d_cutoff) = acquire(&mut gw, &d, head_after_q, [0x12; 16], 86, d_now);
+        let d_plan = plan(
+            &gw,
+            2,
+            [0x12; 16],
+            d_epoch,
+            d_cutoff,
+            head_after_q,
+            vec![GcCandidate {
+                object_id,
+                object_type: ObjectType::Chunk as u8,
+                upload_seq,
+                quarantined_at_ms: Some(q_at),
+                q_plan_digest: Some(q_digest),
+            }],
+            Some(q_digest),
+        );
+        let (_, result) = commit_and_run(&mut gw, &d, head_after_q, d_plan, 87, 88, d_now);
+        assert!(matches!(
+            result,
+            Ok(GatewayOk::DeletePending { count: 1, .. })
+        ));
+
+        let delete_entry = gw.state.pending_r2_delete[&object_id].clone();
+        assert_eq!(
+            gw.confirm_r2_delete(0, object_id, &delete_entry).unwrap(),
+            DeleteConfirmOk::Retired { freed_bytes: 1000 }
+        );
+        assert_eq!(
+            gw.state.used_bytes, 0,
+            "delete subtracts the Live bytes exactly once"
+        );
     }
 
     #[test]
