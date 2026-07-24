@@ -1144,6 +1144,64 @@ fn parse_head_ref(body: &[u8]) -> Result<HeadRef, GatewayError> {
     ))
 }
 
+/// Build one `GcSnapshotRow` from a table row plus its resolved protection
+/// flag. Shared by the paged snapshot and the standalone inventory enumeration
+/// so both expose an identical row shape for the same underlying object.
+fn snapshot_row_from(object_id: [u8; 16], row: &ObjectRow, gc_protected: bool) -> GcSnapshotRow {
+    let (q_plan_digest, quarantined_at_ms) = match &row.state {
+        ObjectState::Quarantined {
+            plan_digest,
+            quarantined_at_ms,
+        } => (Some(*plan_digest), Some(*quarantined_at_ms)),
+        ObjectState::DeletePending | ObjectState::UploadPending | ObjectState::Live => (None, None),
+    };
+    GcSnapshotRow {
+        object_id,
+        object_type: row.object_type,
+        state: row.state.clone(),
+        wire_bytes: row.bytes,
+        upload_seq: row.upload_seq,
+        gc_protected,
+        q_plan_digest,
+        quarantined_at_ms,
+        delete_not_before_ms: quarantined_at_ms.map(|at| at.saturating_add(GC_GRACE_MS)),
+    }
+}
+
+/// Append one admitted row's contribution to the full-inventory snapshot
+/// digest preimage. This is the single source of truth for the per-row digest
+/// encoding, shared by the standalone inventory digest and the paged snapshot's
+/// single-pass digest so the two cannot diverge byte-for-byte.
+#[allow(clippy::too_many_arguments)]
+fn append_snapshot_digest_row(
+    out: &mut Vec<u8>,
+    object_id: &[u8; 16],
+    object_type: u8,
+    wire_bytes: u64,
+    upload_seq: u64,
+    gc_protected: bool,
+    state: &ObjectState,
+) {
+    out.extend_from_slice(object_id);
+    out.push(object_type);
+    out.extend_from_slice(&wire_bytes.to_le_bytes());
+    out.extend_from_slice(&upload_seq.to_le_bytes());
+    out.push(u8::from(gc_protected));
+    match state {
+        ObjectState::UploadPending => out.push(0),
+        ObjectState::Live => out.push(1),
+        ObjectState::Quarantined {
+            plan_digest,
+            quarantined_at_ms,
+        } => {
+            out.push(2);
+            out.extend_from_slice(plan_digest);
+            out.extend_from_slice(&quarantined_at_ms.to_le_bytes());
+        }
+        ObjectState::DeletePending => out.push(3),
+    }
+}
+
 fn parse_session_ref(body: &[u8]) -> Option<[u8; 16]> {
     match body.len() {
         16 => body.try_into().ok(),
@@ -3632,27 +3690,7 @@ impl Gateway {
             .iter()
             .filter(|(_, row)| row.upload_seq != 0 && row.upload_seq <= cutoff)
             .map(|(object_id, row)| {
-                let (q_plan_digest, quarantined_at_ms) = match &row.state {
-                    ObjectState::Quarantined {
-                        plan_digest,
-                        quarantined_at_ms,
-                    } => (Some(*plan_digest), Some(*quarantined_at_ms)),
-                    ObjectState::DeletePending | ObjectState::UploadPending | ObjectState::Live => {
-                        (None, None)
-                    }
-                };
-                GcSnapshotRow {
-                    object_id: *object_id,
-                    object_type: row.object_type,
-                    state: row.state.clone(),
-                    wire_bytes: row.bytes,
-                    upload_seq: row.upload_seq,
-                    gc_protected: protected.contains(object_id),
-                    q_plan_digest,
-                    quarantined_at_ms,
-                    delete_not_before_ms: quarantined_at_ms
-                        .map(|at| at.saturating_add(GC_GRACE_MS)),
-                }
+                snapshot_row_from(*object_id, row, protected.contains(object_id))
             })
             .collect()
     }
@@ -3681,24 +3719,15 @@ impl Gateway {
         }
         out.extend_from_slice(&(rows.len() as u64).to_le_bytes());
         for row in rows {
-            out.extend_from_slice(&row.object_id);
-            out.push(row.object_type);
-            out.extend_from_slice(&row.wire_bytes.to_le_bytes());
-            out.extend_from_slice(&row.upload_seq.to_le_bytes());
-            out.push(u8::from(row.gc_protected));
-            match row.state {
-                ObjectState::UploadPending => out.push(0),
-                ObjectState::Live => out.push(1),
-                ObjectState::Quarantined {
-                    plan_digest,
-                    quarantined_at_ms,
-                } => {
-                    out.push(2);
-                    out.extend_from_slice(&plan_digest);
-                    out.extend_from_slice(&quarantined_at_ms.to_le_bytes());
-                }
-                ObjectState::DeletePending => out.push(3),
-            }
+            append_snapshot_digest_row(
+                &mut out,
+                &row.object_id,
+                row.object_type,
+                row.wire_bytes,
+                row.upload_seq,
+                row.gc_protected,
+                &row.state,
+            );
         }
         out
     }
@@ -3747,23 +3776,101 @@ impl Gateway {
             }
             None => (self.state.sweep.sweep_epoch, self.state.upload_seq_hi),
         };
-        let rows = self.snapshot_rows(cutoff);
         let page_size = page_size.clamp(1, GC_SNAPSHOT_PAGE_SIZE);
-        let start = cursor
-            .map(|cursor| {
-                let Some(position) = rows.iter().position(|row| row.object_id == cursor) else {
-                    return Err(GatewayError::Precondition(
-                        "snapshot cursor is not a row boundary",
-                    ));
-                };
-                Ok(position + 1)
-            })
-            .transpose()?
-            .unwrap_or(0);
-        let end = (start + page_size).min(rows.len());
-        let page_rows = rows[start..end].to_vec();
-        let next_cursor = (end < rows.len()).then(|| rows[end - 1].object_id);
+
+        // A caller-supplied cursor must name an exact row boundary: an object
+        // that is present in the table AND admitted by the cutoff filter. The
+        // table is a BTreeMap keyed by object_id, so this direct lookup is
+        // O(log N) and refuses near-misses exactly like the old linear scan did
+        // -- an id that is absent or filtered out is never accepted as a hit.
+        if let Some(cursor_id) = cursor {
+            let is_boundary = self
+                .state
+                .objects
+                .get(&cursor_id)
+                .is_some_and(|row| row.upload_seq != 0 && row.upload_seq <= cutoff);
+            if !is_boundary {
+                return Err(GatewayError::Precondition(
+                    "snapshot cursor is not a row boundary",
+                ));
+            }
+        }
+
+        // Build the protection set once for this request. It is bounded by the
+        // protection state (closures, restore pins, open reservations, journal
+        // intents, pinned objects, session tail), not by the object table.
+        let protected = self.snapshot_protected_ids();
+
+        // Begin the full-inventory digest preimage. It deliberately covers
+        // every admitted row, not just this page, so a dropped page cannot
+        // yield an admissible plan. The row count is patched in once the single
+        // pass below has counted every admitted row.
+        let mut digest_material = Vec::new();
+        digest_material.extend_from_slice(b"engram/gc-snapshot");
+        digest_material.push(1);
+        digest_material.extend_from_slice(&sweep_epoch.to_le_bytes());
+        digest_material.extend_from_slice(&cutoff.to_le_bytes());
+        digest_material.extend_from_slice(&self.state.pin_generation.to_le_bytes());
+        digest_material.extend_from_slice(&self.state.gc_protection_generation.to_le_bytes());
+        digest_material.extend_from_slice(&self.state.session_protection_generation.to_le_bytes());
+        digest_material.extend_from_slice(&(self.state.heads.len() as u32).to_le_bytes());
+        for (device, head) in &self.state.heads {
+            digest_material.extend_from_slice(device);
+            push_head_ref(&mut digest_material, head);
+        }
+        let count_offset = digest_material.len();
+        digest_material.extend_from_slice(&0u64.to_le_bytes());
+
+        // Single ordered pass over the object table (BTreeMap yields ascending
+        // object_id). For every admitted row we feed the digest and count it,
+        // and only while inside the requested page window do we materialize a
+        // full snapshot row. The window opens just past the cursor, so serving
+        // one page costs O(page + digest pass) rather than rebuilding and
+        // cloning the whole inventory twice.
+        let mut total_count: u64 = 0;
+        let mut page_rows: Vec<GcSnapshotRow> = Vec::with_capacity(page_size);
+        let mut past_cursor = cursor.is_none();
+        let mut last_page_row_id: Option<[u8; 16]> = None;
+        let mut has_row_after_page = false;
+        for (object_id, row) in &self.state.objects {
+            if row.upload_seq == 0 || row.upload_seq > cutoff {
+                continue;
+            }
+            let gc_protected = protected.contains(object_id);
+            append_snapshot_digest_row(
+                &mut digest_material,
+                object_id,
+                row.object_type,
+                row.bytes,
+                row.upload_seq,
+                gc_protected,
+                &row.state,
+            );
+            total_count += 1;
+            if !past_cursor {
+                // The cursor is an admitted row (validated above), so it is met
+                // exactly once here; the page begins with the row after it.
+                if Some(*object_id) == cursor {
+                    past_cursor = true;
+                }
+                continue;
+            }
+            if page_rows.len() < page_size {
+                page_rows.push(snapshot_row_from(*object_id, row, gc_protected));
+                last_page_row_id = Some(*object_id);
+            } else {
+                // The page is already full and another admitted row follows.
+                has_row_after_page = true;
+            }
+        }
+        digest_material[count_offset..count_offset + 8].copy_from_slice(&total_count.to_le_bytes());
+        let snapshot_digest = *blake3::hash(&digest_material).as_bytes();
+
+        // The next cursor is the last row of this page, present only when a
+        // later admitted row exists; otherwise this page is terminal.
+        let next_cursor = has_row_after_page.then_some(last_page_row_id).flatten();
         let terminal = next_cursor.is_none();
+
         let mut page_material = Vec::new();
         page_material.extend_from_slice(b"engram/gc-snapshot-page");
         page_material.extend_from_slice(&previous_page_digest);
@@ -3775,17 +3882,7 @@ impl Gateway {
             page_material.push(u8::from(row.gc_protected));
         }
         let page_digest = *blake3::hash(&page_material).as_bytes();
-        let snapshot_digest = match lease {
-            Some(lease_id) => self.snapshot_digest(lease_id)?,
-            None => *blake3::hash(&self.snapshot_digest_material(
-                sweep_epoch,
-                cutoff,
-                self.state.pin_generation,
-                self.state.gc_protection_generation,
-                self.state.session_protection_generation,
-            ))
-            .as_bytes(),
-        };
+
         Ok(GcSnapshotPage {
             pin_generation: self.state.pin_generation,
             gc_protection_generation: self.state.gc_protection_generation,
@@ -3797,7 +3894,7 @@ impl Gateway {
             rows: page_rows,
             next_cursor,
             terminal,
-            total_count: rows.len() as u64,
+            total_count,
             page_digest,
             snapshot_digest,
         })
@@ -11079,6 +11176,414 @@ mod gc_tests {
                 "snapshot cursor is not a row boundary"
             ))
         ));
+    }
+
+    /// Ordered, distinct object ids: BTreeMap key order equals numeric order.
+    fn obj_id(i: u64) -> [u8; 16] {
+        let mut id = [0u8; 16];
+        id[..8].copy_from_slice(&i.to_be_bytes());
+        id
+    }
+
+    fn obj_row(object_type: u8, upload_seq: u64, state: ObjectState, pin_count: u32) -> ObjectRow {
+        ObjectRow {
+            bytes: 100 + upload_seq,
+            pin_count,
+            object_type,
+            upload_seq,
+            wire_b3: [upload_seq as u8; 32],
+            state,
+        }
+    }
+
+    /// Pre-optimization oracle for `snapshot_page_inner`: collect every
+    /// admitted row, re-find the cursor with a linear scan, slice the page,
+    /// and hash the whole inventory through the standalone digest material.
+    /// The optimized single-pass implementation must reproduce this exactly.
+    fn reference_snapshot_page(
+        gw: &Gateway,
+        lease: Option<[u8; 16]>,
+        cursor: Option<[u8; 16]>,
+        previous_page_digest: [u8; 32],
+        page_size: usize,
+        server_now_ms: u64,
+    ) -> Result<GcSnapshotPage, GatewayError> {
+        let (sweep_epoch, cutoff) = match lease {
+            Some(lease_id) => {
+                let l = gw
+                    .state
+                    .sweep
+                    .lease
+                    .as_ref()
+                    .filter(|l| l.lease_id == lease_id && l.expires_do_ms > server_now_ms)
+                    .ok_or(GatewayError::Precondition("no matching active GC lease"))?;
+                (l.sweep_epoch, l.inventory_cutoff)
+            }
+            None => (gw.state.sweep.sweep_epoch, gw.state.upload_seq_hi),
+        };
+        let rows = gw.snapshot_rows(cutoff);
+        let page_size = page_size.clamp(1, GC_SNAPSHOT_PAGE_SIZE);
+        let start = cursor
+            .map(|cursor| {
+                let Some(position) = rows.iter().position(|row| row.object_id == cursor) else {
+                    return Err(GatewayError::Precondition(
+                        "snapshot cursor is not a row boundary",
+                    ));
+                };
+                Ok(position + 1)
+            })
+            .transpose()?
+            .unwrap_or(0);
+        let end = (start + page_size).min(rows.len());
+        let page_rows = rows[start..end].to_vec();
+        let next_cursor = (end < rows.len()).then(|| rows[end - 1].object_id);
+        let terminal = next_cursor.is_none();
+        let mut page_material = Vec::new();
+        page_material.extend_from_slice(b"engram/gc-snapshot-page");
+        page_material.extend_from_slice(&previous_page_digest);
+        for row in &page_rows {
+            page_material.extend_from_slice(&row.object_id);
+            page_material.push(row.object_type);
+            page_material.extend_from_slice(&row.wire_bytes.to_le_bytes());
+            page_material.extend_from_slice(&row.upload_seq.to_le_bytes());
+            page_material.push(u8::from(row.gc_protected));
+        }
+        let page_digest = *blake3::hash(&page_material).as_bytes();
+        let snapshot_digest = *blake3::hash(&gw.snapshot_digest_material(
+            sweep_epoch,
+            cutoff,
+            gw.state.pin_generation,
+            gw.state.gc_protection_generation,
+            gw.state.session_protection_generation,
+        ))
+        .as_bytes();
+        Ok(GcSnapshotPage {
+            pin_generation: gw.state.pin_generation,
+            gc_protection_generation: gw.state.gc_protection_generation,
+            session_protection_generation: gw.state.session_protection_generation,
+            sweep_epoch,
+            inventory_cutoff: cutoff,
+            server_now_ms,
+            heads: gw.state.heads.clone(),
+            rows: page_rows,
+            next_cursor,
+            terminal,
+            total_count: rows.len() as u64,
+            page_digest,
+            snapshot_digest,
+        })
+    }
+
+    /// Seed a gateway with a few hundred objects spanning every object state,
+    /// several protection sources, and rows on both sides of the cutoff (plus
+    /// upload_seq == 0 rows that the filter drops). Returns the cutoff that a
+    /// freshly acquired lease will carry.
+    fn seed_paged_inventory(gw: &mut Gateway) -> u64 {
+        const CUTOFF: u64 = 500;
+        for i in 1..=700u64 {
+            let state = match i % 4 {
+                0 => ObjectState::Quarantined {
+                    plan_digest: [i as u8; 32],
+                    quarantined_at_ms: 5000 + i,
+                },
+                1 => ObjectState::Live,
+                2 => ObjectState::UploadPending,
+                _ => ObjectState::DeletePending,
+            };
+            let object_type = (1 + (i % 4)) as u8;
+            let pin_count = if i % 11 == 0 { 2 } else { 0 };
+            gw.state
+                .objects
+                .insert(obj_id(i), obj_row(object_type, i, state, pin_count));
+        }
+        // Rows the cutoff filter must drop: upload_seq == 0 ...
+        gw.state
+            .objects
+            .insert(obj_id(901), obj_row(1, 0, ObjectState::Live, 0));
+        gw.state
+            .objects
+            .insert(obj_id(902), obj_row(2, 0, ObjectState::Live, 0));
+        // Protection sources beyond pin_count, mixing ids that are and are not
+        // admitted so the protected flag genuinely varies across the snapshot.
+        gw.state.head_closures.insert(
+            [0xC1; 16],
+            std::collections::BTreeSet::from([obj_id(10), obj_id(11)]),
+        );
+        gw.state.restore_pins.insert(
+            [0xC2; 16],
+            RestorePinRow {
+                object_ids: std::collections::BTreeSet::from([obj_id(12), obj_id(13)]),
+                expires_do_ms: 999_999,
+            },
+        );
+        // An OPEN reservation (state 0) protects its pins and upload ids; a
+        // non-open one (state 1) must not.
+        gw.state.reservations.insert(
+            ([0xC3; 16], 0),
+            ReservationRow {
+                pub_id: [0xC3; 16],
+                attempt: 0,
+                intent_digest: [0; 32],
+                bytes: 0,
+                pins: vec![obj_id(14)],
+                upload_ids: vec![obj_id(15)],
+                state: 0,
+                expires_do_ms: 999_999,
+            },
+        );
+        gw.state.reservations.insert(
+            ([0xC4; 16], 0),
+            ReservationRow {
+                pub_id: [0xC4; 16],
+                attempt: 0,
+                intent_digest: [0; 32],
+                bytes: 0,
+                pins: vec![obj_id(16)],
+                upload_ids: vec![],
+                state: 1,
+                expires_do_ms: 999_999,
+            },
+        );
+        gw.state
+            .journal_intents
+            .insert([0xC5; 16], vec![(7, obj_id(17), 0), (8, obj_id(18), 1)]);
+        gw.state.session_tail_ledger.insert(
+            obj_id(19),
+            SessionTailLedgerRow {
+                object_id: obj_id(19),
+                session_ref: [0; 16],
+                claim_seq: 1,
+                upload: 0,
+                protection: SESSION_PROTECTION_TOKEN_REFERENCED,
+            },
+        );
+        gw.state.session_tail_ledger.insert(
+            obj_id(20),
+            SessionTailLedgerRow {
+                object_id: obj_id(20),
+                session_ref: [0; 16],
+                claim_seq: 1,
+                upload: 0,
+                protection: SESSION_PROTECTION_RELEASED,
+            },
+        );
+        gw.state.upload_seq_hi = CUTOFF;
+        CUTOFF
+    }
+
+    /// Page the whole inventory through the real implementation and the
+    /// reference oracle in lockstep, asserting every page is byte-for-byte
+    /// identical and that the concatenated rows reproduce the full snapshot.
+    fn assert_paging_matches_reference(
+        gw: &Gateway,
+        lease: Option<[u8; 16]>,
+        page_size: usize,
+        now: u64,
+    ) {
+        let cutoff = match lease {
+            Some(lease_id) => {
+                gw.state
+                    .sweep
+                    .lease
+                    .as_ref()
+                    .filter(|l| l.lease_id == lease_id)
+                    .unwrap()
+                    .inventory_cutoff
+            }
+            None => gw.state.upload_seq_hi,
+        };
+        let expected_rows = gw.snapshot_rows(cutoff);
+        let expected_total = expected_rows.len() as u64;
+        assert!(
+            expected_rows.len() > GC_SNAPSHOT_PAGE_SIZE,
+            "test inventory must span several pages"
+        );
+
+        let mut cursor = None;
+        let mut prev_digest = [0u8; 32];
+        let mut concatenated: Vec<GcSnapshotRow> = Vec::new();
+        let mut snapshot_digest_seen: Option<[u8; 32]> = None;
+        let mut pages = 0usize;
+        loop {
+            let real = match lease {
+                Some(lease_id) => gw.gc_snapshot(lease_id, cursor, prev_digest, page_size, now),
+                None => gw.gc_preview(cursor, prev_digest, page_size, now),
+            }
+            .unwrap();
+            let reference =
+                reference_snapshot_page(gw, lease, cursor, prev_digest, page_size, now).unwrap();
+            // Whole-page structural equality covers rows (contents + order),
+            // page_digest, snapshot_digest, next_cursor, terminal, total_count
+            // and every generation/epoch field at once.
+            assert_eq!(real, reference, "page {pages} diverged from the oracle");
+            assert_eq!(
+                real.total_count, expected_total,
+                "total_count on page {pages}"
+            );
+            match snapshot_digest_seen {
+                None => snapshot_digest_seen = Some(real.snapshot_digest),
+                Some(digest) => assert_eq!(
+                    digest, real.snapshot_digest,
+                    "snapshot digest changed between pages"
+                ),
+            }
+            concatenated.extend(real.rows.iter().cloned());
+            pages += 1;
+            prev_digest = real.page_digest;
+            match real.next_cursor {
+                Some(next) => {
+                    assert!(!real.terminal, "page {pages} has a cursor but is terminal");
+                    cursor = Some(next);
+                }
+                None => {
+                    assert!(
+                        real.terminal,
+                        "page {pages} has no cursor but is not terminal"
+                    );
+                    break;
+                }
+            }
+        }
+        assert!(pages > 1, "inventory should span more than one page");
+        assert_eq!(
+            concatenated, expected_rows,
+            "concatenated pages must reproduce the full ordered snapshot"
+        );
+    }
+
+    #[test]
+    fn snapshot_paging_matches_reference_oracle_byte_for_byte() {
+        let (mut gw, device, head) = fresh_with_genesis();
+        let cutoff = seed_paged_inventory(&mut gw);
+        let lease_id = [0x77; 16];
+        let (_epoch, lease_cutoff) = acquire(&mut gw, &device, head, lease_id, 230, 100);
+        assert_eq!(
+            lease_cutoff, cutoff,
+            "lease cutoff must equal upload_seq_hi"
+        );
+
+        // Lease-bound sweep path and the dry-run preview path, across page
+        // sizes that divide evenly, that do not, and the maximum.
+        for page_size in [3usize, 16, 256] {
+            assert_paging_matches_reference(&gw, Some(lease_id), page_size, 100);
+            assert_paging_matches_reference(&gw, None, page_size, 100);
+        }
+    }
+
+    #[test]
+    fn snapshot_cursor_refusal_preserved_for_non_boundary() {
+        let (mut gw, device, head) = fresh_with_genesis();
+        let cutoff = seed_paged_inventory(&mut gw);
+        let lease_id = [0x78; 16];
+        acquire(&mut gw, &device, head, lease_id, 231, 100);
+
+        // An object that exists but is filtered out by the cutoff (upload_seq
+        // above the cutoff) is not a row boundary.
+        let above_cutoff = obj_id(cutoff + 1);
+        assert!(matches!(
+            gw.gc_snapshot(lease_id, Some(above_cutoff), [0; 32], 16, 100),
+            Err(GatewayError::Precondition(
+                "snapshot cursor is not a row boundary"
+            ))
+        ));
+        // An object present with upload_seq == 0 is filtered out too.
+        assert!(matches!(
+            gw.gc_snapshot(lease_id, Some(obj_id(901)), [0; 32], 16, 100),
+            Err(GatewayError::Precondition(
+                "snapshot cursor is not a row boundary"
+            ))
+        ));
+        // A nonexistent object id is not a boundary; a binary search must not
+        // accept its insertion point as a hit.
+        assert!(matches!(
+            gw.gc_snapshot(lease_id, Some([0xEE; 16]), [0; 32], 16, 100),
+            Err(GatewayError::Precondition(
+                "snapshot cursor is not a row boundary"
+            ))
+        ));
+        // The same refusals hold on the lease-free preview path.
+        assert!(matches!(
+            gw.gc_preview(Some(above_cutoff), [0; 32], 16, 100),
+            Err(GatewayError::Precondition(
+                "snapshot cursor is not a row boundary"
+            ))
+        ));
+
+        // An admitted object id IS a boundary: the page begins with the row
+        // immediately after it and still matches the oracle.
+        let page = gw
+            .gc_snapshot(lease_id, Some(obj_id(100)), [0; 32], 16, 100)
+            .unwrap();
+        assert_eq!(page.rows.first().unwrap().object_id, obj_id(101));
+        assert_eq!(
+            page,
+            reference_snapshot_page(&gw, Some(lease_id), Some(obj_id(100)), [0; 32], 16, 100)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn snapshot_page_boundary_cases_match_reference() {
+        // Empty inventory: one terminal, empty page.
+        let (mut gw, device, head) = fresh_with_genesis();
+        let lease_id = [0x79; 16];
+        acquire(&mut gw, &device, head, lease_id, 232, 100);
+        let page = gw.gc_snapshot(lease_id, None, [0; 32], 16, 100).unwrap();
+        assert_eq!(page.total_count, 0);
+        assert!(page.rows.is_empty());
+        assert!(page.terminal);
+        assert_eq!(page.next_cursor, None);
+        assert_eq!(
+            page,
+            reference_snapshot_page(&gw, Some(lease_id), None, [0; 32], 16, 100).unwrap()
+        );
+
+        // Exactly one full page (page_size rows): terminal, no next cursor.
+        let (mut gw, _, _) = fresh_with_genesis();
+        for i in 1..=16u64 {
+            gw.state
+                .objects
+                .insert(obj_id(i), obj_row(1, i, ObjectState::Live, 0));
+        }
+        gw.state.upload_seq_hi = 16;
+        let page = gw.gc_preview(None, [0; 32], 16, 100).unwrap();
+        assert_eq!(page.total_count, 16);
+        assert_eq!(page.rows.len(), 16);
+        assert!(page.terminal);
+        assert_eq!(page.next_cursor, None);
+        assert_eq!(
+            page,
+            reference_snapshot_page(&gw, None, None, [0; 32], 16, 100).unwrap()
+        );
+
+        // A partially filled last page: 7 rows at page_size 3 -> 3 + 3 + 1.
+        let (mut gw, _, _) = fresh_with_genesis();
+        for i in 1..=7u64 {
+            gw.state
+                .objects
+                .insert(obj_id(i), obj_row(1, i, ObjectState::Live, 0));
+        }
+        gw.state.upload_seq_hi = 7;
+        let mut cursor = None;
+        let mut prev_digest = [0u8; 32];
+        let mut sizes = Vec::new();
+        loop {
+            let page = gw.gc_preview(cursor, prev_digest, 3, 100).unwrap();
+            assert_eq!(
+                page,
+                reference_snapshot_page(&gw, None, cursor, prev_digest, 3, 100).unwrap()
+            );
+            sizes.push(page.rows.len());
+            prev_digest = page.page_digest;
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => {
+                    assert!(page.terminal);
+                    break;
+                }
+            }
+        }
+        assert_eq!(sizes, vec![3, 3, 1], "expected a partial last page");
     }
 
     #[test]
