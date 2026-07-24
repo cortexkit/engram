@@ -1389,8 +1389,12 @@ pub async fn persist_with_meter(
     if marker.is_empty() {
         dirty.bulk_reset = true;
     }
-    let plan_len = generate_delta_plan(&view, &dirty, chain_start).len() as u64;
-    meter.do_sql_rows_written = meter.do_sql_rows_written.saturating_add(plan_len);
+    // Generate the delta plan once and share it between the row meter and the
+    // write below: the meter counts plan.len() here, and the storage transaction
+    // iterates this same Vec in persist_delta_rows. Building the plan there as
+    // well would enumerate the whole dirty set a second time for an identical plan.
+    let plan = generate_delta_plan(&view, &dirty, chain_start);
+    meter.do_sql_rows_written = meter.do_sql_rows_written.saturating_add(plan.len() as u64);
     meter.add_gateway(dirty.usage);
     let now_ms = now_ms.unwrap_or(view.last_do_ms as i64);
     let prior = match load_meter_register(&sql) {
@@ -1431,6 +1435,7 @@ pub async fn persist_with_meter(
                 &register_payload,
                 &facts,
                 schema_present,
+                &plan,
             )
         })
         .await;
@@ -1668,6 +1673,7 @@ pub async fn record_metering(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn persist_rows(
     sql: &SqlStorage,
     view: &GatewayHydration,
@@ -1676,6 +1682,7 @@ fn persist_rows(
     register_payload: &[u8],
     facts: &[UsageFactRow],
     schema_present: bool,
+    plan: &[DeltaOp],
 ) -> Result<()> {
     // The durable schema_marker proves the schema exists, so the full DDL batch
     // runs only when it is absent (fresh account) or a full reset is forced; a
@@ -1686,7 +1693,7 @@ fn persist_rows(
     if dirty.bulk_reset {
         persist_full_rows(sql, view, register_payload)?;
     } else {
-        persist_delta_rows(sql, view, dirty, chain_start, register_payload)?;
+        persist_delta_rows(sql, view, chain_start, register_payload, plan)?;
     }
     write_usage_facts_fail_open(sql, facts);
     Ok(())
@@ -2187,11 +2194,13 @@ fn generate_delta_plan(
 fn persist_delta_rows(
     sql: &SqlStorage,
     view: &GatewayHydration,
-    dirty: &engram_core::cloud::gateway::DirtySet,
     chain_start: Option<u64>,
     register_payload: &[u8],
+    plan: &[DeltaOp],
 ) -> Result<()> {
-    for operation in generate_delta_plan(view, dirty, chain_start) {
+    // The caller (persist_with_meter) already generated this plan for the row
+    // meter; iterate that same Vec instead of regenerating an identical one.
+    for operation in plan.iter().cloned() {
         match operation {
             DeltaOp::Registers => exec(
                 sql,
