@@ -443,10 +443,36 @@ impl RestoreRun<'_> {
             }
         }
 
-        // COMMIT: retain the pre-restore state when a backup dir is
-        // configured (a successful restore stays reversible); drop
-        // otherwise. The was-absent marker travels with it, so a
-        // manual un-restore knows the target should be DELETED.
+        // COMMIT: the live tree now holds digest-verified, offline-validated
+        // content, so the restore IS committed at this point and the journal
+        // says so BEFORE the undo tree is retired. Recording it afterwards
+        // left a window where a crash produced a committed-on-disk restore
+        // with no undo tree and a journal still at ValidatedOffline: recovery
+        // then took the (correct) refusal to touch a live tree with nothing
+        // parked and stamped the entry RolledBack, so a journal-driven retry
+        // would re-enter this block and destroy the retained pre-restore
+        // backup -- the user's only copy of the original. Retiring the undo
+        // tree is bookkeeping about where the backup lives, not part of the
+        // restore's correctness, so it runs after the commit record and is
+        // finished by recovery if it is interrupted.
+        journal.record(entry_id, RestoreState::Committed);
+        self.finish_commit(entry_id)?;
+        Ok(())
+    }
+
+    /// Retire the undo tree for a committed entry: keep the pre-restore state
+    /// when a backup dir is configured (a successful restore stays
+    /// reversible), drop it otherwise. The was-absent marker travels with it,
+    /// so a manual un-restore knows the target should be DELETED.
+    ///
+    /// Idempotent, because it runs both at commit time and from recovery: an
+    /// already-retired undo tree is a no-op, and a `kept` left by an earlier
+    /// interrupted attempt is replaced by the tree currently parked in undo.
+    fn finish_commit(&self, entry_id: &str) -> Result<(), RestoreError> {
+        let undo = self.undo_root(entry_id);
+        if !undo.exists() {
+            return Ok(());
+        }
         match &self.retain_backup_dir {
             Some(dir) => {
                 let kept = dir.join(entry_id.replace('/', "_"));
@@ -460,7 +486,6 @@ impl RestoreRun<'_> {
             }
             None => fs::remove_dir_all(&undo)?,
         }
-        journal.record(entry_id, RestoreState::Committed);
         Ok(())
     }
 
@@ -544,16 +569,27 @@ impl RestoreRun<'_> {
 
     /// Crash recovery (§9): every entry past INSTALLED but short of
     /// COMMITTED rolls back by default. Returns the rolled-back ids.
+    ///
+    /// A COMMITTED entry is never rolled back -- its content is live,
+    /// digest-verified and validated -- but its undo tree may still be parked
+    /// if the crash landed between the commit record and the tree's
+    /// retirement. Finishing that retirement here is what keeps the retained
+    /// pre-restore backup in its documented place instead of stranded, so a
+    /// later restore of the same entry cannot mistake a stale parked tree for
+    /// the current original.
     pub fn recover(&self, journal: &mut dyn RestoreJournal) -> Result<Vec<String>, RestoreError> {
         let states = journal.states();
         let mut rolled = Vec::new();
         for (entry_id, state) in states {
-            if matches!(
-                state,
-                RestoreState::Installing | RestoreState::Installed | RestoreState::ValidatedOffline
-            ) {
-                self.rollback_entry(&entry_id, journal)?;
-                rolled.push(entry_id);
+            match state {
+                RestoreState::Installing
+                | RestoreState::Installed
+                | RestoreState::ValidatedOffline => {
+                    self.rollback_entry(&entry_id, journal)?;
+                    rolled.push(entry_id);
+                }
+                RestoreState::Committed => self.finish_commit(&entry_id)?,
+                RestoreState::Prepared | RestoreState::RolledBack => {}
             }
         }
         Ok(rolled)
@@ -1032,6 +1068,69 @@ mod safety_tests {
             "pre-restore state retained after successful commit"
         );
         assert_eq!(j.0["e"], RestoreState::Committed);
+    }
+
+    /// A crash in the commit phase -- after the live tree holds validated
+    /// content but before the undo tree is retired -- must be recovered as a
+    /// COMPLETED restore, not rolled back, and must not cost the retained
+    /// pre-restore backup.
+    ///
+    /// The retirement is what recovery finishes. If the journal recorded the
+    /// commit only after retiring the tree, this state read as
+    /// ValidatedOffline with nothing parked: rollback correctly refused to
+    /// touch the live tree but stamped the entry RolledBack, and a
+    /// journal-driven retry then re-entered the commit block and deleted the
+    /// kept original.
+    #[test]
+    fn commit_phase_crash_recovers_as_committed_and_keeps_the_backup() {
+        let (source, entries) = fixture(b"new bytes");
+        let work = tempdir("commit-crash-work");
+        let live = tempdir("commit-crash-live").join("live");
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("f"), b"precious original").unwrap();
+        let backups = tempdir("commit-crash-bak").join("backups");
+
+        let run = RestoreRun {
+            targets: BTreeMap::from([("e".to_string(), live.clone())]),
+            work_dir: work.clone(),
+            source: &source,
+            retain_backup_dir: Some(backups.clone()),
+        };
+        let mut j = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut j).unwrap();
+        run.install_entry("e", &mut j, &|_| Ok(())).unwrap();
+        assert_eq!(j.0["e"], RestoreState::Committed);
+
+        // Reconstruct the crash window: the commit is recorded and the live
+        // tree is installed, but the undo tree is still parked because the
+        // process died before retiring it.
+        let undo = work.join("undo").join("e");
+        let kept = backups.join("e");
+        fs::rename(&kept, &undo).unwrap();
+        assert!(undo.exists() && !kept.exists());
+
+        let rolled = run.recover(&mut j).unwrap();
+        assert!(
+            rolled.is_empty(),
+            "a committed entry is never rolled back: {rolled:?}"
+        );
+        assert_eq!(j.0["e"], RestoreState::Committed);
+        assert_eq!(
+            fs::read(live.join("f")).unwrap(),
+            b"new bytes",
+            "the validated restore stays live"
+        );
+        assert_eq!(
+            fs::read(kept.join("f")).unwrap(),
+            b"precious original",
+            "recovery finishes the retirement, keeping the pre-restore backup"
+        );
+        assert!(!undo.exists(), "the undo tree is not left stranded");
+
+        // Recovery is idempotent: a second pass with the tree already retired
+        // is a no-op rather than an error or a lost backup.
+        assert!(run.recover(&mut j).unwrap().is_empty());
+        assert_eq!(fs::read(kept.join("f")).unwrap(), b"precious original");
     }
 
     /// plan_entry reports add/replace/unchanged without touching the
