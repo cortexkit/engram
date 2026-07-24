@@ -46,6 +46,8 @@
 - `engram-core/src/envelope.rs`: AEAD XChaCha20-Poly1305 frame definitions and HKDF key derivation.
 - `engram-core/src/control.rs`: Control record serialization and Roster State Machine governance.
 - `engram-core/src/restore.rs`: State-based file restore transaction coordinator.
+- `engram-core/src/staging.rs`: Local CDC chunking, compression, encryption, and staging journal generation.
+- `engram-core/src/capture_db.rs`: Staged chunk fsync durability barrier and database capture pipeline.
 - `engram-core/src/scheduler.rs`: Cadence and network-metering logic.
 - `engram-core/src/ulid.rs`: Strict Crockford-base32 ULID codec mapping CKCRED identities.
 - `engram-core/src/jwt.rs`: JWKS validation, JWT token verification, and engram-enable attestation decoding.
