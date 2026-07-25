@@ -28,6 +28,7 @@ const MAX_GC_PLAN_PREIMAGE_BYTES: u64 = 256 * 1024;
 const GC_PLAN_PREIMAGE_CAP: usize = 64;
 const GC_PLAN_PREIMAGE_SWEEP_AGE_MS: u64 = 90 * 24 * 60 * 60 * 1000;
 const GENERATION_MARKER_SUFFIX: &str = "generation";
+const INCONSISTENT_GENERATION_ALARM_DELAY_MS: i64 = 60 * 60 * 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Admission {
@@ -43,6 +44,38 @@ fn preimage_admission(count: usize, is_active_or_applied: bool) -> Admission {
         Admission::RejectQuota
     } else {
         Admission::Allowed
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GenerationMarkerAlarmState {
+    account_generation: u32,
+    reseed_inventory_pending: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GenerationMarkerAlarmDecision {
+    NoInconsistency,
+    Inconsistency {
+        marker_generation: u32,
+        persisted_generation: u32,
+        rearm_after_ms: i64,
+    },
+}
+
+fn generation_marker_alarm_decision(
+    marker_generation: Option<u32>,
+    state: &GenerationMarkerAlarmState,
+) -> GenerationMarkerAlarmDecision {
+    match marker_generation {
+        Some(marker_generation) if marker_generation > state.account_generation => {
+            GenerationMarkerAlarmDecision::Inconsistency {
+                marker_generation,
+                persisted_generation: state.account_generation,
+                rearm_after_ms: INCONSISTENT_GENERATION_ALARM_DELAY_MS,
+            }
+        }
+        _ => GenerationMarkerAlarmDecision::NoInconsistency,
     }
 }
 
@@ -224,7 +257,11 @@ impl DurableObject for EngramAccountDo {
     async fn alarm(&self) -> Result<Response> {
         if !self.rebuilding() {
             let view = self.load_state().await?.snapshot();
-            if !view.reseed_inventory_pending {
+            let marker_alarm_state = GenerationMarkerAlarmState {
+                account_generation: view.account_generation,
+                reseed_inventory_pending: view.reseed_inventory_pending,
+            };
+            if !marker_alarm_state.reseed_inventory_pending {
                 if let Some(account_id) = view
                     .chain
                     .first()
@@ -236,10 +273,46 @@ impl DurableObject for EngramAccountDo {
                         _ => None,
                     })
                 {
+                    let account = hex(&account_id);
+                    let marker = self.read_generation_marker(&account).await?;
+                    let meter = MeterDelta {
+                        r2_class_b_ops: 1,
+                        ..Default::default()
+                    };
+                    // The external generation marker must never exceed the
+                    // account's durable generation: that pair means a reseed
+                    // advanced externally without the account reflecting it.
+                    if let GenerationMarkerAlarmDecision::Inconsistency {
+                        marker_generation,
+                        persisted_generation,
+                        rearm_after_ms,
+                    } = generation_marker_alarm_decision(
+                        marker.as_ref().map(|(generation, _)| *generation),
+                        &marker_alarm_state,
+                    ) {
+                        console_error!(
+                            "generation marker inconsistency for account {account}: marker generation {marker_generation} exceeds persisted account generation {persisted_generation}"
+                        );
+                        if let Err(error) = sql_state::record_metering(
+                            &self.state,
+                            account_id,
+                            meter,
+                            Date::now().as_millis() as i64,
+                        )
+                        .await
+                        {
+                            console_error!("usage wake fold skipped: {error}");
+                        }
+                        self.state.storage().set_alarm(rearm_after_ms).await?;
+                        return Response::error(
+                            "generation marker exceeds persisted account generation",
+                            500,
+                        );
+                    }
                     if let Err(error) = sql_state::record_metering(
                         &self.state,
                         account_id,
-                        MeterDelta::default(),
+                        meter,
                         Date::now().as_millis() as i64,
                     )
                     .await
@@ -2588,9 +2661,62 @@ fn hex_to_array<const N: usize>(s: &str) -> Option<[u8; N]> {
 
 #[cfg(test)]
 mod tests {
-    use super::{gateway_error, preimage_admission, Admission};
+    use super::{
+        gateway_error, generation_marker_alarm_decision, preimage_admission, Admission,
+        GenerationMarkerAlarmDecision, GenerationMarkerAlarmState,
+        INCONSISTENT_GENERATION_ALARM_DELAY_MS,
+    };
     use engram_core::cloud::gateway::GatewayError;
     use engram_core::signed_req::Operation;
+
+    #[test]
+    fn generation_marker_alarm_ignores_absent_marker_without_mutating_state() {
+        let state = GenerationMarkerAlarmState {
+            account_generation: 7,
+            reseed_inventory_pending: false,
+        };
+        let before = state;
+
+        assert_eq!(
+            generation_marker_alarm_decision(None, &state),
+            GenerationMarkerAlarmDecision::NoInconsistency
+        );
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn generation_marker_alarm_ignores_matching_marker_without_mutating_state() {
+        let state = GenerationMarkerAlarmState {
+            account_generation: 7,
+            reseed_inventory_pending: false,
+        };
+        let before = state;
+
+        assert_eq!(
+            generation_marker_alarm_decision(Some(7), &state),
+            GenerationMarkerAlarmDecision::NoInconsistency
+        );
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn generation_marker_alarm_reports_ahead_marker_without_mutating_state() {
+        let state = GenerationMarkerAlarmState {
+            account_generation: 7,
+            reseed_inventory_pending: false,
+        };
+        let before = state;
+
+        assert_eq!(
+            generation_marker_alarm_decision(Some(8), &state),
+            GenerationMarkerAlarmDecision::Inconsistency {
+                marker_generation: 8,
+                persisted_generation: 7,
+                rearm_after_ms: INCONSISTENT_GENERATION_ALARM_DELAY_MS,
+            }
+        );
+        assert_eq!(state, before);
+    }
 
     #[test]
     fn preimage_admission_enforces_count_cap_but_exempts_live_receipts() {
