@@ -92,7 +92,13 @@ struct CheckoutEpoch(u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CheckoutOwnershipError {
+    /// Another request took the checkout while this one was suspended.
     Lost,
+    /// The cache held a state no checkout holder can legitimately observe.
+    /// Reported rather than panicked: this object serves every request for
+    /// one account, so aborting the isolate denies the whole account instead
+    /// of failing the one request that noticed.
+    Inconsistent,
 }
 
 /// Tracks checkout ownership separately from the cached gateway state.
@@ -122,6 +128,11 @@ impl GatewayCache {
     #[cfg(test)]
     fn is_checked_out(&self) -> bool {
         matches!(*self.state.borrow(), CacheState::CheckedOut)
+    }
+
+    #[cfg(test)]
+    fn is_cold(&self) -> bool {
+        matches!(*self.state.borrow(), CacheState::Cold)
     }
 
     #[cfg(test)]
@@ -171,9 +182,14 @@ impl GatewayCache {
             &mut *self.state.borrow_mut(),
             CacheState::Ready(Box::new(gateway.with_bootstrap(BootstrapAuthz::default()))),
         );
-        if !matches!(previous, CacheState::CheckedOut) {
+        // A checkout that had to hydrate a cold cache leaves the state
+        // `Hydrating`, so both states mean the same thing here: this request
+        // holds the checkout. Ownership itself was already proven by the
+        // epoch above; this check only catches a state machine that has gone
+        // inconsistent.
+        if !matches!(previous, CacheState::CheckedOut | CacheState::Hydrating) {
             self.drop();
-            panic!("cache ready transition requires CheckedOut");
+            return Err(CheckoutOwnershipError::Inconsistent);
         }
         Ok(())
     }
@@ -189,9 +205,9 @@ impl GatewayCache {
     ) -> std::result::Result<(), CheckoutOwnershipError> {
         self.ensure_owner(epoch)?;
         let previous = std::mem::replace(&mut *self.state.borrow_mut(), CacheState::Reconstructing);
-        if !matches!(previous, CacheState::CheckedOut) {
+        if !matches!(previous, CacheState::CheckedOut | CacheState::Hydrating) {
             self.drop();
-            panic!("cache reconstruction transition requires CheckedOut");
+            return Err(CheckoutOwnershipError::Inconsistent);
         }
         Ok(())
     }
@@ -2657,8 +2673,17 @@ impl EngramAccountDo {
     }
 }
 
-fn checkout_ownership_error(_: CheckoutOwnershipError) -> Error {
-    Error::RustError("gateway checkout was superseded".into())
+fn checkout_ownership_error(error: CheckoutOwnershipError) -> Error {
+    match error {
+        CheckoutOwnershipError::Lost => Error::RustError("gateway checkout was superseded".into()),
+        CheckoutOwnershipError::Inconsistent => {
+            // Loud, because it means the cache state machine disagrees with
+            // itself; the cache has already been dropped, so the next request
+            // rehydrates from durable storage.
+            console_error!("gateway cache reached an inconsistent state; dropped and rehydrating");
+            Error::RustError("gateway cache inconsistent".into())
+        }
+    }
 }
 
 fn gateway_error(e: &GatewayError) -> (String, u16) {
@@ -2849,7 +2874,7 @@ fn hex_to_array<const N: usize>(s: &str) -> Option<[u8; N]> {
 #[cfg(test)]
 mod tests {
     use super::{
-        gateway_error, generation_marker_alarm_decision, preimage_admission, Admission,
+        gateway_error, generation_marker_alarm_decision, preimage_admission, Admission, CacheState,
         CheckoutEpoch, CheckoutOwnershipError, GatewayCache, GenerationMarkerAlarmDecision,
         GenerationMarkerAlarmState, INCONSISTENT_GENERATION_ALARM_DELAY_MS,
     };
@@ -2874,6 +2899,56 @@ mod tests {
         assert!(cache.is_ready());
     }
 
+    /// A checkout that finds the cache COLD hydrates it, which leaves the
+    /// state `Hydrating` rather than `CheckedOut`. That is the ordinary
+    /// first-request-after-eviction path — not a race — and it must complete
+    /// normally. This regression fired in production as a panic that denied
+    /// every request on the account until the build was rolled back.
+    #[test]
+    fn a_checkout_that_hydrated_a_cold_cache_can_still_ready() {
+        let cache = GatewayCache::new();
+        let (previous, epoch) = cache.checkout();
+        assert!(matches!(previous, CacheState::Cold));
+
+        // What `checkout_gateway` does on the cold path before awaiting the
+        // durable load.
+        cache.hydrating();
+
+        let gateway = Gateway::load(GatewayState::default()).unwrap();
+        assert_eq!(cache.ready(gateway, epoch), Ok(()));
+        assert!(cache.is_ready());
+    }
+
+    /// The same cold-hydrate path, for a checkout that goes on to reconstruct.
+    #[test]
+    fn a_checkout_that_hydrated_a_cold_cache_can_still_begin_reconstructing() {
+        let cache = GatewayCache::new();
+        let (_, epoch) = cache.checkout();
+        cache.hydrating();
+
+        assert_eq!(cache.begin_reconstructing(epoch), Ok(()));
+        assert!(cache.is_reconstructing());
+    }
+
+    /// An unreachable cache state is REPORTED, never panicked: this object
+    /// serves every request for one account, so aborting the isolate denies
+    /// the account rather than the request that noticed.
+    #[test]
+    fn an_inconsistent_cache_state_is_reported_rather_than_panicking() {
+        let cache = GatewayCache::new();
+        let (_, epoch) = cache.checkout();
+        cache.mark_reconstructing();
+
+        let gateway = Gateway::load(GatewayState::default()).unwrap();
+        assert_eq!(
+            cache.ready(gateway, epoch),
+            Err(CheckoutOwnershipError::Inconsistent)
+        );
+        // Dropped, so the next request rehydrates from durable storage
+        // instead of inheriting the bad state.
+        assert!(cache.is_cold());
+    }
+
     #[test]
     fn checkout_epoch_allows_the_holder_to_begin_reconstructing() {
         let cache = GatewayCache::new();
@@ -2883,12 +2958,23 @@ mod tests {
         assert!(cache.is_reconstructing());
     }
 
+    /// Reconstruction without a checkout is still refused, and the refusal is
+    /// a typed error rather than a panic.
+    ///
+    /// `CheckoutEpoch(0)` is never issued — `checkout` pre-increments, so the
+    /// first holder gets 1 — but it does equal the counter's initial value, so
+    /// the epoch comparison alone admits it on a never-checked-out cache. The
+    /// state check is what refuses here, which is precisely the defence the
+    /// epoch cannot provide.
     #[test]
-    #[should_panic(expected = "cache reconstruction transition requires CheckedOut")]
     fn reconstruction_without_a_checkout_remains_fail_closed() {
         let cache = GatewayCache::new();
 
-        let _ = cache.begin_reconstructing(CheckoutEpoch(0));
+        assert_eq!(
+            cache.begin_reconstructing(CheckoutEpoch(0)),
+            Err(CheckoutOwnershipError::Inconsistent)
+        );
+        assert!(cache.is_cold());
     }
 
     #[test]
