@@ -4279,12 +4279,24 @@ fn retire_plan_digest(
     Ok(request.resource_id)
 }
 
+/// Build one retention-registry entry for a published generation, or `None`
+/// when the generation's closure is not fully present in the cloud (honest
+/// pre-spec exposure: an incomplete generation is omitted, never registered
+/// with synthesized membership).
+///
+/// `inventory` is the set of object ids the account holds, read once for the
+/// whole migration walk. Membership answers the closure question without
+/// transferring bytes: fetching each referenced object to test existence cost
+/// a full R2 GET per reference, so one generation of a few thousand chunks
+/// downloaded the whole generation, and a walk over every published
+/// generation downloaded the account's entire history.
 fn historical_entry(
     target: &cloud::CloudTarget,
     ks: &keystore::Keystore,
     chain: &[engram_core::control::ControlRecord],
     generation: &engram_store::GenerationRow,
     parent_manifest: [u8; 16],
+    inventory: &std::collections::BTreeSet<[u8; 16]>,
 ) -> Result<Option<engram_core::client_ops::HistoricalEntry>, String> {
     let Some(wire) = target
         .get_object(&generation.manifest_object_id)
@@ -4329,11 +4341,7 @@ fn historical_entry(
     let mut closure = std::collections::BTreeSet::new();
     closure.insert(generation.manifest_object_id);
     for reference in verified.references {
-        if target
-            .get_object(&reference.object_id)
-            .map_err(|error| format!("historical closure fetch failed: {error:?}"))?
-            .is_none()
-        {
+        if !inventory.contains(&reference.object_id) {
             return Ok(None);
         }
         closure.insert(reference.object_id);
@@ -6055,6 +6063,34 @@ impl EngramState {
                 "retention_migration_failed".into(),
                 "cloud state has no current head for this device".into(),
             ))?;
+        // One inventory read for the whole walk. Closure membership is
+        // answered from this set instead of a full object GET per reference,
+        // and re-reading it per generation would just move the cost rather
+        // than remove it. The lease-free preview path is deliberate: the
+        // migration holds no GC lease and must not take one.
+        //
+        // A snapshot can only be stale in the safe direction here. The one
+        // path that deletes closure members is retirement, retirement is
+        // refused while `retention_migration_pending` is set, and the first
+        // RegisterHistorical of this walk sets that flag -- so a deletion
+        // cannot race a walk in progress. An id missing from the snapshot
+        // omits its generation, which leaves that history unregistered and
+        // still protected.
+        let (inventory_rows, _) = gc_preview_pages(target, ks.account_id).map_err(|error| {
+            (
+                "retention_migration_failed".into(),
+                format!("object inventory read failed: {error}"),
+            )
+        })?;
+        let inventory = inventory_rows
+            .iter()
+            .map(|row| {
+                hex_to_16(&row.object_id).ok_or((
+                    "retention_migration_failed".into(),
+                    "object inventory contains an invalid object id".to_string(),
+                ))
+            })
+            .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
         let mut historical = Vec::new();
         let mut parent_manifest = [0u8; 16];
         let mut omitted = 0u64;
@@ -6069,7 +6105,7 @@ impl EngramState {
                     continue;
                 }
             }
-            match historical_entry(target, &ks, &chain, generation, parent_manifest) {
+            match historical_entry(target, &ks, &chain, generation, parent_manifest, &inventory) {
                 Ok(Some(entry)) => {
                     parent_manifest = entry.manifest_id;
                     historical.push(entry);
@@ -10529,9 +10565,16 @@ mod tests {
         base_url: String,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
         thread: Option<std::thread::JoinHandle<()>>,
+        /// Object GETs served, so a test can assert that a code path answers a
+        /// question without transferring object bytes.
+        object_gets: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl LiveSetMock {
+        fn served_objects(&self) -> usize {
+            self.object_gets.load(std::sync::atomic::Ordering::Acquire)
+        }
+
         fn new(chain: Vec<Vec<u8>>, objects: Vec<([u8; 16], Vec<u8>)>) -> Self {
             use std::io::{Read, Write};
             use std::net::TcpListener;
@@ -10546,6 +10589,8 @@ mod tests {
             ));
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let thread_stop = std::sync::Arc::clone(&stop);
+            let object_gets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let thread_object_gets = std::sync::Arc::clone(&object_gets);
             let thread = std::thread::spawn(move || {
                 while !thread_stop.load(std::sync::atomic::Ordering::Acquire) {
                     let (mut stream, _) = match listener.accept() {
@@ -10594,6 +10639,7 @@ mod tests {
                         // head plus its references.
                         (200, br#"{}"#.to_vec())
                     } else if path.contains("/o/") {
+                        thread_object_gets.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                         let id = path
                             .trim_start_matches('/')
                             .strip_prefix("o/")
@@ -10618,6 +10664,7 @@ mod tests {
                 base_url: format!("http://{address}"),
                 stop,
                 thread: Some(thread),
+                object_gets,
             }
         }
     }
@@ -10856,6 +10903,98 @@ mod tests {
             .chain(fixture.ref_ids())
             .collect();
         assert_eq!(live, expected, "every referenced id stays live");
+    }
+
+    /// The migration walker decides whether a published generation's closure is
+    /// intact from the account's object inventory, without transferring any
+    /// referenced object. Testing existence with a full object GET per
+    /// reference meant one generation of a few thousand chunks downloaded the
+    /// whole generation, and a walk over every published generation downloaded
+    /// the account's entire history — on the publish path, which the scheduler
+    /// retries every tick.
+    ///
+    /// The served-object count is the load-bearing assertion: the mock serves
+    /// only the manifest, so if the closure loop ever fetches references again
+    /// this test fails instead of quietly getting slower.
+    #[test]
+    fn migration_closure_membership_never_fetches_referenced_objects() {
+        let refs = [[0x11; 16], [0x22; 16], [0x33; 16]];
+        let fixture = LiveSetFixture::build(&refs);
+        // Serve ONLY the manifest. Its bytes are genuinely needed (they are
+        // AEAD-opened and signature-verified to read the reference list); the
+        // references themselves must never be requested.
+        let mock = LiveSetMock::new(
+            fixture.chain.clone(),
+            vec![(fixture.manifest_id, fixture.manifest_wire.clone())],
+        );
+        let target = fixture.target(&mock);
+        let chain: Vec<engram_core::control::ControlRecord> = fixture
+            .chain
+            .iter()
+            .map(|wire| engram_core::control::record_from_bytes(wire).expect("chain decodes"))
+            .collect();
+        let generation = engram_store::GenerationRow {
+            device_seq: 1,
+            pub_id: [0xA1; 16],
+            commit_hash: fixture.commit_hash,
+            manifest_object_id: fixture.manifest_id,
+            key_epoch: fixture.key_epoch,
+            published: true,
+        };
+
+        // Every reference present in the inventory: the generation registers
+        // with its full closure.
+        let complete: std::collections::BTreeSet<[u8; 16]> = std::iter::once(fixture.manifest_id)
+            .chain(fixture.ref_ids())
+            .collect();
+        let entry = historical_entry(
+            &target,
+            &fixture.ks,
+            &chain,
+            &generation,
+            [0; 16],
+            &complete,
+        )
+        .expect("an intact generation resolves")
+        .expect("an intact generation registers");
+        assert_eq!(entry.manifest_id, fixture.manifest_id);
+        assert_eq!(
+            entry
+                .closure
+                .iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>(),
+            complete,
+            "closure is the manifest plus every reference"
+        );
+
+        // One reference absent: the generation is OMITTED as honest pre-spec
+        // exposure rather than registered with a member that does not exist.
+        let mut incomplete = complete.clone();
+        incomplete.remove(&refs[1]);
+        assert!(
+            historical_entry(
+                &target,
+                &fixture.ks,
+                &chain,
+                &generation,
+                [0; 16],
+                &incomplete
+            )
+            .expect("a gapped generation resolves")
+            .is_none(),
+            "a generation missing a closure member is omitted"
+        );
+
+        // The manifest was fetched (twice, once per call); no reference ever
+        // was. A per-reference fetch would have 404'd against this mock and
+        // surfaced as an error above, and this count pins it regardless.
+        assert_eq!(
+            mock.served_objects(),
+            2,
+            "only the manifest is transferred: {} object GETs served",
+            mock.served_objects()
+        );
     }
 
     type SimPublishedHead = std::sync::Arc<std::sync::Mutex<Option<([u8; 16], [u8; 32])>>>;
