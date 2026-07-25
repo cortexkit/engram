@@ -19,7 +19,7 @@ use engram_core::cloud::gateway::{
 };
 use engram_core::cloud::session_gateway::{SessionRetiredOutboxEntry, SettlementOutboxEntry};
 use serde::Deserialize;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use worker::*;
 
 /// Wire cap for a staged GC-plan preimage: 512 candidates plus heads and
@@ -28,6 +28,7 @@ const MAX_GC_PLAN_PREIMAGE_BYTES: u64 = 256 * 1024;
 const GC_PLAN_PREIMAGE_CAP: usize = 64;
 const GC_PLAN_PREIMAGE_SWEEP_AGE_MS: u64 = 90 * 24 * 60 * 60 * 1000;
 const GENERATION_MARKER_SUFFIX: &str = "generation";
+const INCONSISTENT_GENERATION_ALARM_DELAY_MS: i64 = 60 * 60 * 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Admission {
@@ -46,6 +47,38 @@ fn preimage_admission(count: usize, is_active_or_applied: bool) -> Admission {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GenerationMarkerAlarmState {
+    account_generation: u32,
+    reseed_inventory_pending: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GenerationMarkerAlarmDecision {
+    NoInconsistency,
+    Inconsistency {
+        marker_generation: u32,
+        persisted_generation: u32,
+        rearm_after_ms: i64,
+    },
+}
+
+fn generation_marker_alarm_decision(
+    marker_generation: Option<u32>,
+    state: &GenerationMarkerAlarmState,
+) -> GenerationMarkerAlarmDecision {
+    match marker_generation {
+        Some(marker_generation) if marker_generation > state.account_generation => {
+            GenerationMarkerAlarmDecision::Inconsistency {
+                marker_generation,
+                persisted_generation: state.account_generation,
+                rearm_after_ms: INCONSISTENT_GENERATION_ALARM_DELAY_MS,
+            }
+        }
+        _ => GenerationMarkerAlarmDecision::NoInconsistency,
+    }
+}
+
 enum CacheState {
     Cold,
     Hydrating,
@@ -54,12 +87,122 @@ enum CacheState {
     Reconstructing,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CheckoutEpoch(u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckoutOwnershipError {
+    Lost,
+}
+
+/// Tracks checkout ownership separately from the cached gateway state.
+/// State alone cannot identify whose checkout it is: a non-storage await
+/// lets another request legitimately take a checkout before the holder resumes.
+struct GatewayCache {
+    state: RefCell<CacheState>,
+    checkout_epoch: Cell<u64>,
+}
+
+impl GatewayCache {
+    fn new() -> Self {
+        Self {
+            state: RefCell::new(CacheState::Cold),
+            checkout_epoch: Cell::new(0),
+        }
+    }
+
+    fn drop(&self) {
+        *self.state.borrow_mut() = CacheState::Cold;
+    }
+
+    fn is_reconstructing(&self) -> bool {
+        matches!(*self.state.borrow(), CacheState::Reconstructing)
+    }
+
+    #[cfg(test)]
+    fn is_checked_out(&self) -> bool {
+        matches!(*self.state.borrow(), CacheState::CheckedOut)
+    }
+
+    #[cfg(test)]
+    fn is_ready(&self) -> bool {
+        matches!(*self.state.borrow(), CacheState::Ready(_))
+    }
+
+    fn hydrating(&self) {
+        *self.state.borrow_mut() = CacheState::Hydrating;
+    }
+
+    fn mark_reconstructing(&self) {
+        *self.state.borrow_mut() = CacheState::Reconstructing;
+    }
+
+    fn checkout(&self) -> (CacheState, CheckoutEpoch) {
+        let epoch = self
+            .checkout_epoch
+            .get()
+            .checked_add(1)
+            .expect("checkout epoch exhausted");
+        self.checkout_epoch.set(epoch);
+        (
+            std::mem::replace(&mut *self.state.borrow_mut(), CacheState::CheckedOut),
+            CheckoutEpoch(epoch),
+        )
+    }
+
+    fn ensure_owner(
+        &self,
+        epoch: CheckoutEpoch,
+    ) -> std::result::Result<(), CheckoutOwnershipError> {
+        if self.checkout_epoch.get() == epoch.0 {
+            Ok(())
+        } else {
+            Err(CheckoutOwnershipError::Lost)
+        }
+    }
+
+    fn ready(
+        &self,
+        gateway: Gateway,
+        epoch: CheckoutEpoch,
+    ) -> std::result::Result<(), CheckoutOwnershipError> {
+        self.ensure_owner(epoch)?;
+        let previous = std::mem::replace(
+            &mut *self.state.borrow_mut(),
+            CacheState::Ready(Box::new(gateway.with_bootstrap(BootstrapAuthz::default()))),
+        );
+        if !matches!(previous, CacheState::CheckedOut) {
+            self.drop();
+            panic!("cache ready transition requires CheckedOut");
+        }
+        Ok(())
+    }
+
+    fn ready_reconstructed(&self, gateway: Gateway) {
+        *self.state.borrow_mut() =
+            CacheState::Ready(Box::new(gateway.with_bootstrap(BootstrapAuthz::default())));
+    }
+
+    fn begin_reconstructing(
+        &self,
+        epoch: CheckoutEpoch,
+    ) -> std::result::Result<(), CheckoutOwnershipError> {
+        self.ensure_owner(epoch)?;
+        let previous = std::mem::replace(&mut *self.state.borrow_mut(), CacheState::Reconstructing);
+        if !matches!(previous, CacheState::CheckedOut) {
+            self.drop();
+            panic!("cache reconstruction transition requires CheckedOut");
+        }
+        Ok(())
+    }
+}
+
 #[durable_object]
 pub struct EngramAccountDo {
     state: State,
     #[allow(dead_code)] // env carried for bindings future ops need
     env: Env,
-    cache: RefCell<CacheState>,
+    cache: GatewayCache,
     reconstruction_account: RefCell<Option<String>>,
     request_meter: RefCell<MeterDelta>,
 }
@@ -69,7 +212,7 @@ impl DurableObject for EngramAccountDo {
         Self {
             state,
             env,
-            cache: RefCell::new(CacheState::Cold),
+            cache: GatewayCache::new(),
             reconstruction_account: RefCell::new(None),
             request_meter: RefCell::new(MeterDelta::default()),
         }
@@ -224,7 +367,11 @@ impl DurableObject for EngramAccountDo {
     async fn alarm(&self) -> Result<Response> {
         if !self.rebuilding() {
             let view = self.load_state().await?.snapshot();
-            if !view.reseed_inventory_pending {
+            let marker_alarm_state = GenerationMarkerAlarmState {
+                account_generation: view.account_generation,
+                reseed_inventory_pending: view.reseed_inventory_pending,
+            };
+            if !marker_alarm_state.reseed_inventory_pending {
                 if let Some(account_id) = view
                     .chain
                     .first()
@@ -236,10 +383,46 @@ impl DurableObject for EngramAccountDo {
                         _ => None,
                     })
                 {
+                    let account = hex(&account_id);
+                    let marker = self.read_generation_marker(&account).await?;
+                    let meter = MeterDelta {
+                        r2_class_b_ops: 1,
+                        ..Default::default()
+                    };
+                    // The external generation marker must never exceed the
+                    // account's durable generation: that pair means a reseed
+                    // advanced externally without the account reflecting it.
+                    if let GenerationMarkerAlarmDecision::Inconsistency {
+                        marker_generation,
+                        persisted_generation,
+                        rearm_after_ms,
+                    } = generation_marker_alarm_decision(
+                        marker.as_ref().map(|(generation, _)| *generation),
+                        &marker_alarm_state,
+                    ) {
+                        console_error!(
+                            "generation marker inconsistency for account {account}: marker generation {marker_generation} exceeds persisted account generation {persisted_generation}"
+                        );
+                        if let Err(error) = sql_state::record_metering(
+                            &self.state,
+                            account_id,
+                            meter,
+                            Date::now().as_millis() as i64,
+                        )
+                        .await
+                        {
+                            console_error!("usage wake fold skipped: {error}");
+                        }
+                        self.state.storage().set_alarm(rearm_after_ms).await?;
+                        return Response::error(
+                            "generation marker exceeds persisted account generation",
+                            500,
+                        );
+                    }
                     if let Err(error) = sql_state::record_metering(
                         &self.state,
                         account_id,
-                        MeterDelta::default(),
+                        meter,
                         Date::now().as_millis() as i64,
                     )
                     .await
@@ -249,7 +432,7 @@ impl DurableObject for EngramAccountDo {
                 }
                 return Response::ok("no reconstruction pending");
             }
-            *self.cache.borrow_mut() = CacheState::Reconstructing;
+            self.cache.mark_reconstructing();
         }
         let mut gateway = Gateway::load(self.load_state().await?)
             .map_err(|_| Error::RustError("gateway hydrate failed".into()))?;
@@ -286,7 +469,7 @@ impl DurableObject for EngramAccountDo {
             }
         };
         if !gateway.snapshot().reseed_inventory_pending {
-            self.ready_gateway(gateway);
+            self.ready_gateway(gateway, None)?;
             return Response::ok("reconstruction complete");
         }
         let reconstruction_meter = match self.reconstruct_r2_inventory(&account, &mut gateway).await
@@ -299,14 +482,14 @@ impl DurableObject for EngramAccountDo {
             }
         };
         if let Err(error) = self
-            .persist_state_uncounted(&mut gateway, reconstruction_meter)
+            .persist_state_uncounted(&mut gateway, reconstruction_meter, None)
             .await
         {
             self.drop_cache();
             self.state.storage().set_alarm(1000i64).await?;
             return Err(error);
         }
-        self.ready_gateway(gateway);
+        self.ready_gateway(gateway, None)?;
         self.reconstruction_account.borrow_mut().take();
         if let Err(error) = self.push_reseed_sessions().await {
             self.state.storage().set_alarm(1000i64).await?;
@@ -329,7 +512,8 @@ impl EngramAccountDo {
         let body = request.bytes().await?;
         let (req, op_body) = split_signed_wire(&body)?;
         let now = Date::now().as_millis();
-        let mut gateway = self.checkout_gateway(BootstrapAuthz::default()).await?;
+        let (mut gateway, checkout_epoch) =
+            self.checkout_gateway(BootstrapAuthz::default()).await?;
         let handle = match gateway.authorize_session_op(&req, op_body, session_ref, now) {
             Ok(handle) => handle,
             Err(error) => {
@@ -338,11 +522,11 @@ impl EngramAccountDo {
                 return Response::error(message, status);
             }
         };
-        if let Err(error) = self.persist_state(&mut gateway).await {
+        if let Err(error) = self.persist_state(&mut gateway, Some(checkout_epoch)).await {
             self.drop_cache();
             return Err(error);
         }
-        self.ready_gateway(gateway);
+        self.ready_gateway(gateway, Some(checkout_epoch))?;
         Response::from_json(&serde_json::json!({
             "handle": hex(&handle.to_bytes()),
             "authorizationSeq": handle.authorization_seq,
@@ -352,17 +536,18 @@ impl EngramAccountDo {
 
     async fn apply_session_settlement(&self, request: &mut Request) -> Result<Response> {
         let entry: SettlementOutboxEntry = request.json().await?;
-        let mut gateway = self.checkout_gateway(BootstrapAuthz::default()).await?;
+        let (mut gateway, checkout_epoch) =
+            self.checkout_gateway(BootstrapAuthz::default()).await?;
         if let Err(error) = gateway.apply_session_settlement(&entry) {
             self.drop_cache();
             let (message, status) = gateway_error(&error);
             return Response::error(message, status);
         }
-        if let Err(error) = self.persist_state(&mut gateway).await {
+        if let Err(error) = self.persist_state(&mut gateway, Some(checkout_epoch)).await {
             self.drop_cache();
             return Err(error);
         }
-        self.ready_gateway(gateway);
+        self.ready_gateway(gateway, Some(checkout_epoch))?;
         Response::from_json(&serde_json::json!({
             "ok":"settlement_applied",
             "sessionRef":hex(&entry.session_ref),
@@ -372,17 +557,18 @@ impl EngramAccountDo {
 
     async fn apply_session_retirement(&self, request: &mut Request) -> Result<Response> {
         let entry: SessionRetiredOutboxEntry = request.json().await?;
-        let mut gateway = self.checkout_gateway(BootstrapAuthz::default()).await?;
+        let (mut gateway, checkout_epoch) =
+            self.checkout_gateway(BootstrapAuthz::default()).await?;
         if let Err(error) = gateway.apply_session_retirement(&entry) {
             self.drop_cache();
             let (message, status) = gateway_error(&error);
             return Response::error(message, status);
         }
-        if let Err(error) = self.persist_state(&mut gateway).await {
+        if let Err(error) = self.persist_state(&mut gateway, Some(checkout_epoch)).await {
             self.drop_cache();
             return Err(error);
         }
-        self.ready_gateway(gateway);
+        self.ready_gateway(gateway, Some(checkout_epoch))?;
         Response::from_json(&serde_json::json!({
             "ok": "retirement_applied",
             "sessionRef": hex(&entry.session_ref),
@@ -393,7 +579,8 @@ impl EngramAccountDo {
     async fn handle_session_register(&self, request: &mut Request) -> Result<Response> {
         let body = request.bytes().await?;
         let (req, op_body) = split_signed_wire(&body)?;
-        let mut gateway = self.checkout_gateway(BootstrapAuthz::default()).await?;
+        let (mut gateway, checkout_epoch) =
+            self.checkout_gateway(BootstrapAuthz::default()).await?;
         let result = match gateway.session_register_retry(&req, op_body, Date::now().as_millis()) {
             Ok(result) => result,
             Err(error) => {
@@ -412,11 +599,11 @@ impl EngramAccountDo {
             self.drop_cache();
             return Response::error("session registration failed", 500);
         };
-        if let Err(error) = self.persist_state(&mut gateway).await {
+        if let Err(error) = self.persist_state(&mut gateway, Some(checkout_epoch)).await {
             self.drop_cache();
             return Err(error);
         }
-        self.ready_gateway(gateway);
+        self.ready_gateway(gateway, Some(checkout_epoch))?;
         self.push_session_registration(
             session_ref,
             account_generation,
@@ -432,7 +619,8 @@ impl EngramAccountDo {
     async fn handle_session_retire(&self, request: &mut Request) -> Result<Response> {
         let body = request.bytes().await?;
         let (req, op_body) = split_signed_wire(&body)?;
-        let mut gateway = self.checkout_gateway(BootstrapAuthz::default()).await?;
+        let (mut gateway, checkout_epoch) =
+            self.checkout_gateway(BootstrapAuthz::default()).await?;
         let result = match gateway.session_retire(&req, op_body, Date::now().as_millis()) {
             Ok(result) => result,
             Err(error) => {
@@ -441,11 +629,11 @@ impl EngramAccountDo {
                 return Response::error(message, status);
             }
         };
-        if let Err(error) = self.persist_state(&mut gateway).await {
+        if let Err(error) = self.persist_state(&mut gateway, Some(checkout_epoch)).await {
             self.drop_cache();
             return Err(error);
         }
-        self.ready_gateway(gateway);
+        self.ready_gateway(gateway, Some(checkout_epoch))?;
         Response::from_json(&serde_json::json!({"ok":format!("{result:?}")}))
     }
 
@@ -459,12 +647,14 @@ impl EngramAccountDo {
         }
         let ack: Ack = request.json().await?;
         let session_ref = required_hex::<16>(&ack.session_ref, "session reference")?;
-        let mut gateway = self.checkout_gateway(BootstrapAuthz::default()).await?;
+        let (mut gateway, checkout_epoch) =
+            self.checkout_gateway(BootstrapAuthz::default()).await?;
         gateway
             .acknowledge_session_reseed(session_ref, ack.generation, ack.key_generation)
             .map_err(internal_gateway_error)?;
-        self.persist_state(&mut gateway).await?;
-        self.ready_gateway(gateway);
+        self.persist_state(&mut gateway, Some(checkout_epoch))
+            .await?;
+        self.ready_gateway(gateway, Some(checkout_epoch))?;
         Response::from_json(&serde_json::json!({"ok":"session_reseed_acknowledged"}))
     }
 
@@ -595,7 +785,7 @@ impl EngramAccountDo {
         } else {
             None
         };
-        let gateway = self.checkout_gateway(BootstrapAuthz::default()).await?;
+        let (gateway, checkout_epoch) = self.checkout_gateway(BootstrapAuthz::default()).await?;
         let metering_view = gateway.snapshot();
         let server_now_ms = Date::now().as_millis().max(gateway.snapshot().last_do_ms);
         let result = match lease {
@@ -607,7 +797,7 @@ impl EngramAccountDo {
         // Reads never mutate the gateway: put it back Ready on BOTH paths
         // (dropping it would force a full rehydrate on the next request;
         // returning early would strand CheckedOut).
-        self.ready_gateway(gateway);
+        self.ready_gateway(gateway, Some(checkout_epoch))?;
         self.record_read_meter(&metering_view, MeterDelta::default())
             .await;
         match result {
@@ -650,10 +840,10 @@ impl EngramAccountDo {
             .unwrap_or(engram_core::cloud::gateway::MAX_RETIRE_BATCH)
             .clamp(1, engram_core::cloud::gateway::MAX_RETIRE_BATCH);
 
-        let gateway = self.checkout_gateway(BootstrapAuthz::default()).await?;
+        let (gateway, checkout_epoch) = self.checkout_gateway(BootstrapAuthz::default()).await?;
         let metering_view = gateway.snapshot();
         let result = gateway.registry_projection(device, after_rank, limit);
-        self.ready_gateway(gateway);
+        self.ready_gateway(gateway, Some(checkout_epoch))?;
         self.record_read_meter(&metering_view, MeterDelta::default())
             .await;
         let result = result.map_err(|error| {
@@ -741,7 +931,7 @@ impl EngramAccountDo {
                 )
                 .map_err(internal_gateway_error)?;
         }
-        self.persist_state(&mut gateway).await?;
+        self.persist_state(&mut gateway, None).await?;
         Ok(())
     }
 
@@ -998,23 +1188,26 @@ impl EngramAccountDo {
     }
 
     fn drop_cache(&self) {
-        *self.cache.borrow_mut() = CacheState::Cold;
+        self.cache.drop();
     }
 
     fn rebuilding(&self) -> bool {
-        matches!(*self.cache.borrow(), CacheState::Reconstructing)
+        self.cache.is_reconstructing()
     }
 
     fn rebuilding_response(&self) -> Result<Response> {
         Response::error("account rebuilding", 409)
     }
 
-    async fn checkout_gateway(&self, bootstrap: BootstrapAuthz) -> Result<Gateway> {
-        let previous = std::mem::replace(&mut *self.cache.borrow_mut(), CacheState::CheckedOut);
+    async fn checkout_gateway(
+        &self,
+        bootstrap: BootstrapAuthz,
+    ) -> Result<(Gateway, CheckoutEpoch)> {
+        let (previous, epoch) = self.cache.checkout();
         let gateway = match previous {
             CacheState::Ready(gateway) => *gateway,
             CacheState::Cold => {
-                *self.cache.borrow_mut() = CacheState::Hydrating;
+                self.cache.hydrating();
                 let state = match self.load_state().await {
                     Ok(state) => state,
                     Err(error) => {
@@ -1043,33 +1236,47 @@ impl EngramAccountDo {
                 ));
             }
         };
+        self.cache
+            .ensure_owner(epoch)
+            .map_err(checkout_ownership_error)?;
         if gateway.snapshot().reseed_inventory_pending {
-            *self.cache.borrow_mut() = CacheState::Reconstructing;
+            self.cache.mark_reconstructing();
             let _ = self.state.storage().set_alarm(1000i64).await;
             return Err(Error::RustError("account rebuilding".into()));
         }
-        Ok(gateway.with_bootstrap(bootstrap))
+        Ok((gateway.with_bootstrap(bootstrap), epoch))
     }
 
-    fn ready_gateway(&self, gateway: Gateway) {
-        *self.cache.borrow_mut() =
-            CacheState::Ready(Box::new(gateway.with_bootstrap(BootstrapAuthz::default())));
-    }
-
-    fn begin_reconstructing(&self) {
-        let previous = std::mem::replace(&mut *self.cache.borrow_mut(), CacheState::Reconstructing);
-        if !matches!(previous, CacheState::CheckedOut) {
-            self.drop_cache();
-            panic!("cache reconstruction transition requires CheckedOut");
+    fn ready_gateway(&self, gateway: Gateway, epoch: Option<CheckoutEpoch>) -> Result<()> {
+        match epoch {
+            Some(epoch) => self
+                .cache
+                .ready(gateway, epoch)
+                .map_err(checkout_ownership_error),
+            None => {
+                self.cache.ready_reconstructed(gateway);
+                Ok(())
+            }
         }
+    }
+
+    fn begin_reconstructing(
+        &self,
+        epoch: CheckoutEpoch,
+    ) -> std::result::Result<(), CheckoutOwnershipError> {
+        self.cache.begin_reconstructing(epoch)
     }
 
     async fn load_state(&self) -> Result<GatewayState> {
         sql_state::load(&self.state).await
     }
 
-    async fn persist_state(&self, gateway: &mut Gateway) -> Result<()> {
-        self.persist_state_with_meter(gateway, MeterDelta::default())
+    async fn persist_state(
+        &self,
+        gateway: &mut Gateway,
+        epoch: Option<CheckoutEpoch>,
+    ) -> Result<()> {
+        self.persist_state_with_meter(gateway, MeterDelta::default(), epoch)
             .await
     }
 
@@ -1077,16 +1284,20 @@ impl EngramAccountDo {
         &self,
         gateway: &mut Gateway,
         meter: MeterDelta,
+        epoch: Option<CheckoutEpoch>,
     ) -> Result<()> {
-        self.persist_state_counted(gateway, meter, true).await
+        self.persist_state_counted(gateway, meter, true, epoch)
+            .await
     }
 
     async fn persist_state_uncounted(
         &self,
         gateway: &mut Gateway,
         meter: MeterDelta,
+        epoch: Option<CheckoutEpoch>,
     ) -> Result<()> {
-        self.persist_state_counted(gateway, meter, false).await
+        self.persist_state_counted(gateway, meter, false, epoch)
+            .await
     }
 
     async fn persist_state_counted(
@@ -1094,7 +1305,13 @@ impl EngramAccountDo {
         gateway: &mut Gateway,
         mut meter: MeterDelta,
         count_request: bool,
+        epoch: Option<CheckoutEpoch>,
     ) -> Result<()> {
+        if let Some(epoch) = epoch {
+            self.cache
+                .ensure_owner(epoch)
+                .map_err(checkout_ownership_error)?;
+        }
         meter.add_assign(self.take_request_meter());
         if count_request {
             meter.do_requests = meter.do_requests.saturating_add(1);
@@ -1241,11 +1458,15 @@ impl EngramAccountDo {
             } else {
                 None
             };
-            let mut gateway = match self.checkout_gateway(bootstrap.clone()).await {
-                Ok(gateway) if is_reseed => gateway.with_generation_floor(
-                    marker.as_ref().map_or(0, |(generation, _)| *generation),
+            let (mut gateway, checkout_epoch) = match self.checkout_gateway(bootstrap.clone()).await
+            {
+                Ok((gateway, epoch)) if is_reseed => (
+                    gateway.with_generation_floor(
+                        marker.as_ref().map_or(0, |(generation, _)| *generation),
+                    ),
+                    epoch,
                 ),
-                Ok(gateway) => gateway,
+                Ok((gateway, epoch)) => (gateway, epoch),
                 Err(_) => return Response::error("gateway load failed", 500),
             };
             let now = Date::now().as_millis().max(gateway.snapshot().last_do_ms);
@@ -1278,13 +1499,29 @@ impl EngramAccountDo {
                             );
                         }
                         *self.reconstruction_account.borrow_mut() = Some(account.to_string());
-                        self.begin_reconstructing();
+                        if let Err(CheckoutOwnershipError::Lost) =
+                            self.begin_reconstructing(checkout_epoch)
+                        {
+                            self.drop_cache();
+                            if reseed_attempt == 0 {
+                                reseed_attempt = 1;
+                                continue;
+                            }
+                            return Response::error(
+                                "gateway checkout changed concurrently; retry reseed",
+                                409,
+                            );
+                        }
                         // Persist the generation fence and reconstruction
                         // freeze before the first R2 await. A crash or a
                         // concurrent request can therefore never observe an
                         // unfenced, partially rebuilt account.
                         if let Err(error) = self
-                            .persist_state_with_meter(&mut gateway, request_meter)
+                            .persist_state_with_meter(
+                                &mut gateway,
+                                request_meter,
+                                Some(checkout_epoch),
+                            )
                             .await
                         {
                             self.drop_cache();
@@ -1302,18 +1539,27 @@ impl EngramAccountDo {
                             };
                         request_meter.add_assign(reconstruction_meter);
                     }
-                    let persist_result = if matches!(ok, GatewayOk::Reseeded { .. }) {
-                        self.persist_state_uncounted(&mut gateway, request_meter)
-                            .await
+                    let reseeded = matches!(&ok, GatewayOk::Reseeded { .. });
+                    let persist_result = if reseeded {
+                        self.persist_state_uncounted(
+                            &mut gateway,
+                            request_meter,
+                            Some(checkout_epoch),
+                        )
+                        .await
                     } else {
-                        self.persist_state_with_meter(&mut gateway, request_meter)
-                            .await
+                        self.persist_state_with_meter(
+                            &mut gateway,
+                            request_meter,
+                            Some(checkout_epoch),
+                        )
+                        .await
                     };
                     if let Err(error) = persist_result {
                         self.drop_cache();
                         return Err(error);
                     }
-                    if matches!(ok, GatewayOk::Reseeded { .. }) {
+                    if reseeded {
                         self.reconstruction_account.borrow_mut().take();
                         self.state.storage().delete_alarm().await?;
                     }
@@ -1489,7 +1735,8 @@ impl EngramAccountDo {
                             })
                         }
                     };
-                    self.ready_gateway(gateway);
+                    let ready_epoch = (!reseeded).then_some(checkout_epoch);
+                    self.ready_gateway(gateway, ready_epoch)?;
                     if let Some((session_ref, generation, key_generation, verifying_key)) =
                         registration
                     {
@@ -1548,7 +1795,8 @@ impl EngramAccountDo {
             .as_deref()
             .map(|value| required_hex::<16>(value, "session reference"))
             .transpose()?;
-        let mut gateway = self.checkout_gateway(BootstrapAuthz::default()).await?;
+        let (mut gateway, checkout_epoch) =
+            self.checkout_gateway(BootstrapAuthz::default()).await?;
         // This path is client-facing (the object PUT), so gateway
         // rejections carry typed HTTP status (a write-once/binding
         // conflict is a 409, not an opaque 500).
@@ -1594,11 +1842,14 @@ impl EngramAccountDo {
             r2_class_b_ops: mutation.r2_class_b_ops,
             ..Default::default()
         };
-        if let Err(error) = self.persist_state_with_meter(&mut gateway, meter).await {
+        if let Err(error) = self
+            .persist_state_with_meter(&mut gateway, meter, Some(checkout_epoch))
+            .await
+        {
             self.drop_cache();
             return Err(error);
         }
-        self.ready_gateway(gateway);
+        self.ready_gateway(gateway, Some(checkout_epoch))?;
         if let (Some(session_ref), Some(claim_seq)) = (session_ref, mutation.claim_seq) {
             self.push_claim_watermark(session_ref, claim_seq).await?;
         }
@@ -1609,14 +1860,16 @@ impl EngramAccountDo {
         let mutation: PutAbortMutation = request.json().await?;
         let session_ref = required_hex::<16>(&mutation.session_ref, "session reference")?;
         let object_id = required_hex::<16>(&mutation.object_id, "object id")?;
-        let mut gateway = self.checkout_gateway(BootstrapAuthz::default()).await?;
+        let (mut gateway, checkout_epoch) =
+            self.checkout_gateway(BootstrapAuthz::default()).await?;
         if let Err(error) = gateway.abort_session_claim(session_ref, object_id) {
             self.drop_cache();
             let (message, status) = gateway_error(&error);
             return Response::error(message, status);
         }
-        self.persist_state(&mut gateway).await?;
-        self.ready_gateway(gateway);
+        self.persist_state(&mut gateway, Some(checkout_epoch))
+            .await?;
+        self.ready_gateway(gateway, Some(checkout_epoch))?;
         Response::from_json(&serde_json::json!({"ok":"session_claim_aborted"}))
     }
 
@@ -1662,7 +1915,8 @@ impl EngramAccountDo {
             bytes: mutation.bytes,
             wire_b3: required_hex::<32>(&mutation.wire_b3, "wire digest")?,
         };
-        let mut gateway = self.checkout_gateway(BootstrapAuthz::default()).await?;
+        let (mut gateway, checkout_epoch) =
+            self.checkout_gateway(BootstrapAuthz::default()).await?;
         let mut validation_view = None;
         let payload = if confirm {
             let result =
@@ -1673,7 +1927,7 @@ impl EngramAccountDo {
                         return Err(internal_gateway_error(error));
                     }
                 };
-            if let Err(error) = self.persist_state(&mut gateway).await {
+            if let Err(error) = self.persist_state(&mut gateway, Some(checkout_epoch)).await {
                 self.drop_cache();
                 return Err(error);
             }
@@ -1693,7 +1947,7 @@ impl EngramAccountDo {
             validation_view = Some(gateway.snapshot());
             serde_json::json!({"ok":"validated"})
         };
-        self.ready_gateway(gateway);
+        self.ready_gateway(gateway, Some(checkout_epoch))?;
         if let Some(view) = validation_view {
             self.record_read_meter(&view, MeterDelta::default()).await;
         }
@@ -1887,7 +2141,7 @@ impl EngramAccountDo {
                 gateway
                     .set_reconstruction_used_bytes(generation, used_bytes)
                     .map_err(internal_gateway_error)?;
-                self.persist_state_uncounted(gateway, meter).await?;
+                self.persist_state_uncounted(gateway, meter, None).await?;
                 meter = MeterDelta::default();
             }
         }
@@ -2055,9 +2309,11 @@ impl EngramAccountDo {
                 .confirm_r2_delete(entry.account_generation, object_id, &entry)
                 .map_err(internal_gateway_error)?;
             if counted_request {
-                self.persist_state_uncounted(&mut gateway, meter).await?;
+                self.persist_state_uncounted(&mut gateway, meter, None)
+                    .await?;
             } else {
-                self.persist_state_with_meter(&mut gateway, meter).await?;
+                self.persist_state_with_meter(&mut gateway, meter, None)
+                    .await?;
                 counted_request = true;
             }
         }
@@ -2401,6 +2657,10 @@ impl EngramAccountDo {
     }
 }
 
+fn checkout_ownership_error(_: CheckoutOwnershipError) -> Error {
+    Error::RustError("gateway checkout was superseded".into())
+}
+
 fn gateway_error(e: &GatewayError) -> (String, u16) {
     match e {
         GatewayError::Malformed => ("malformed request".into(), 400),
@@ -2588,9 +2848,97 @@ fn hex_to_array<const N: usize>(s: &str) -> Option<[u8; N]> {
 
 #[cfg(test)]
 mod tests {
-    use super::{gateway_error, preimage_admission, Admission};
-    use engram_core::cloud::gateway::GatewayError;
+    use super::{
+        gateway_error, generation_marker_alarm_decision, preimage_admission, Admission,
+        CheckoutEpoch, CheckoutOwnershipError, GatewayCache, GenerationMarkerAlarmDecision,
+        GenerationMarkerAlarmState, INCONSISTENT_GENERATION_ALARM_DELAY_MS,
+    };
+    use engram_core::cloud::gateway::{Gateway, GatewayError, GatewayState};
     use engram_core::signed_req::Operation;
+
+    #[test]
+    fn checkout_epoch_loss_preserves_the_new_owner_checkout() {
+        let cache = GatewayCache::new();
+        let (_, original_epoch) = cache.checkout();
+        let (_, winning_epoch) = cache.checkout();
+
+        assert_ne!(original_epoch, winning_epoch);
+        assert_eq!(
+            cache.begin_reconstructing(original_epoch),
+            Err(CheckoutOwnershipError::Lost)
+        );
+        assert!(cache.is_checked_out());
+
+        let gateway = Gateway::load(GatewayState::default()).unwrap();
+        assert_eq!(cache.ready(gateway, winning_epoch), Ok(()));
+        assert!(cache.is_ready());
+    }
+
+    #[test]
+    fn checkout_epoch_allows_the_holder_to_begin_reconstructing() {
+        let cache = GatewayCache::new();
+        let (_, epoch) = cache.checkout();
+
+        assert_eq!(cache.begin_reconstructing(epoch), Ok(()));
+        assert!(cache.is_reconstructing());
+    }
+
+    #[test]
+    #[should_panic(expected = "cache reconstruction transition requires CheckedOut")]
+    fn reconstruction_without_a_checkout_remains_fail_closed() {
+        let cache = GatewayCache::new();
+
+        let _ = cache.begin_reconstructing(CheckoutEpoch(0));
+    }
+
+    #[test]
+    fn generation_marker_alarm_ignores_absent_marker_without_mutating_state() {
+        let state = GenerationMarkerAlarmState {
+            account_generation: 7,
+            reseed_inventory_pending: false,
+        };
+        let before = state;
+
+        assert_eq!(
+            generation_marker_alarm_decision(None, &state),
+            GenerationMarkerAlarmDecision::NoInconsistency
+        );
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn generation_marker_alarm_ignores_matching_marker_without_mutating_state() {
+        let state = GenerationMarkerAlarmState {
+            account_generation: 7,
+            reseed_inventory_pending: false,
+        };
+        let before = state;
+
+        assert_eq!(
+            generation_marker_alarm_decision(Some(7), &state),
+            GenerationMarkerAlarmDecision::NoInconsistency
+        );
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn generation_marker_alarm_reports_ahead_marker_without_mutating_state() {
+        let state = GenerationMarkerAlarmState {
+            account_generation: 7,
+            reseed_inventory_pending: false,
+        };
+        let before = state;
+
+        assert_eq!(
+            generation_marker_alarm_decision(Some(8), &state),
+            GenerationMarkerAlarmDecision::Inconsistency {
+                marker_generation: 8,
+                persisted_generation: 7,
+                rearm_after_ms: INCONSISTENT_GENERATION_ALARM_DELAY_MS,
+            }
+        );
+        assert_eq!(state, before);
+    }
 
     #[test]
     fn preimage_admission_enforces_count_cap_but_exempts_live_receipts() {
