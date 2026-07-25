@@ -38,6 +38,11 @@ pub struct MapRow {
     pub encoding_id: u8,
     pub key_epoch: u32,
     pub raw_len: u64,
+    /// Wire size learned when this object was published locally. Legacy map
+    /// rows omit it; a generation using such a row cannot claim complete
+    /// saturation accounting until the object is observed again.
+    #[serde(default)]
+    pub wire_len: Option<u64>,
 }
 
 fn hexd(d: &[u8; 32]) -> String {
@@ -66,12 +71,25 @@ impl DedupMap {
                             encoding_id: obj.encoding_id,
                             key_epoch: obj.key_epoch,
                             raw_len: obj.raw_len,
+                            wire_len: None,
                         });
                     }
                     // Slices reference slab interiors — the slab itself
                     // is reusable only whole, and slab dedup rides the
                     // slab slice of work.
                 }
+            }
+        }
+    }
+
+    /// Attach wire lengths for objects present in the retained staging copy of
+    /// a newly published generation. The manifest supplies object identity but
+    /// not ciphertext length, so the local upload inventory is the independent
+    /// source for this metric.
+    pub fn set_wire_lengths(&mut self, lengths: &std::collections::HashMap<[u8; 16], u64>) {
+        for row in self.rows.values_mut() {
+            if let Some(length) = lengths.get(&row.object_id) {
+                row.wire_len = Some(*length);
             }
         }
     }
@@ -160,6 +178,7 @@ mod tests {
             encoding_id: 1,
             key_epoch: 0,
             raw_len: 100,
+            wire_len: None,
         }
     }
 

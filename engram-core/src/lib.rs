@@ -36,6 +36,7 @@ pub mod publish;
 #[cfg(feature = "client")]
 pub mod restore;
 pub mod roots;
+pub mod saturation;
 pub mod scheduler;
 pub mod signed_req;
 #[cfg(feature = "client")]

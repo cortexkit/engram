@@ -438,6 +438,7 @@ mod tests {
                     encoding_id: 1,
                     key_epoch: 0,
                     raw_len: chunk.raw_len,
+                    wire_len: None,
                 },
             );
         }
