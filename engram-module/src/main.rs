@@ -609,6 +609,30 @@ impl EngramState {
             .store
             .as_ref()
             .and_then(|s| s.latest_generation().ok().flatten());
+        let latest_row = self
+            .store
+            .as_ref()
+            .and_then(|store| store.generation(None).ok().flatten());
+        let newest_published = self
+            .store
+            .as_ref()
+            .and_then(|store| store.newest_published_generation().ok().flatten());
+        // This marker is derived rather than stored so it appears only while
+        // a policy transition is pending, disappears when the new policy
+        // publishes, and survives a failed recapture without a flag that can
+        // be left set.
+        let rechunk_reason = match (&latest_row, &newest_published) {
+            (Some(newest), Some(published))
+                if !newest.published && newest.chunk_policy != published.chunk_policy =>
+            {
+                Some(format!(
+                    "chunk boundary policy changed ({} -> {}); one full re-upload is expected, then dedup resumes",
+                    published.chunk_policy.as_str(),
+                    newest.chunk_policy.as_str(),
+                ))
+            }
+            _ => None,
+        };
         let generation_stats = self
             .store
             .as_ref()
@@ -861,16 +885,25 @@ impl EngramState {
             }),
         };
 
+        let mut last_generation = latest.as_ref().map(|(seq, _, published)| {
+            json!({
+                "generation": seq,
+                "published": published,
+                "capturedUnix": last_capture_unix,
+            })
+        });
+        if let (Some(reason), Some(last_generation)) = (rechunk_reason, last_generation.as_mut()) {
+            if let Some(object) = last_generation.as_object_mut() {
+                object.insert("rechunkReason".into(), json!(reason));
+            }
+        }
+
         json!({
             "enrolled": enrollment.is_some(),
             "cloudPurged": cloud_purged,
             "account": enrollment.as_ref().map(|k| hex16(&k.account_id)),
             "devicePseudonym": enrollment.as_ref().map(|k| hex16(&k.device_pseudonym)),
-            "lastGeneration": latest.as_ref().map(|(seq, _, published)| json!({
-                "generation": seq,
-                "published": published,
-                "capturedUnix": last_capture_unix,
-            })),
+            "lastGeneration": last_generation,
             "staleness": staleness,
             "fleet": fleet,
             "excludedEntries": excluded,
@@ -5447,6 +5480,17 @@ impl EngramState {
         }
 
         // Staging under the keystore's data dir (module-owned space).
+        let chunk_policy = if capture_set.iter().any(|(_, plan, _)| {
+            plan.include
+                .iter()
+                .any(|entry| entry.mechanism == engram_core::catalog::CaptureMechanism::WholeDb)
+        }) {
+            // A generation containing a WholeDb entry crosses the fixed-page
+            // policy boundary; Filetree entries in that generation remain CDC.
+            engram_store::ChunkPolicy::Fixed256K
+        } else {
+            engram_store::ChunkPolicy::ContentDefined
+        };
         let mut pub_id = [0u8; 16];
         getrandom::getrandom(&mut pub_id).expect("OS CSPRNG");
         let staging_dir = kf.data_dir().join("staging").join(hex16(&pub_id));
@@ -5720,6 +5764,7 @@ impl EngramState {
                 commit_hash,
                 manifest_object_id,
                 staging.key_epoch,
+                chunk_policy,
                 entry_count,
                 staged_bytes,
             )
@@ -5766,6 +5811,7 @@ impl EngramState {
             commit_hash,
             manifest_object_id,
             key_epoch: staging.key_epoch,
+            chunk_policy,
             published: false,
         };
         let cloud_result = match self.publish_generation(params, &generation) {
@@ -9421,6 +9467,58 @@ mod tests {
         assert_eq!(body.code, "unknown_method");
     }
 
+    #[test]
+    fn status_derives_rechunk_marker_until_fixed_policy_publishes() {
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        let store = state.store.as_ref().unwrap();
+        let record = |fill: u8, policy| {
+            store
+                .record_generation(
+                    [fill; 16],
+                    [fill; 32],
+                    [fill.wrapping_add(1); 16],
+                    0,
+                    policy,
+                    1,
+                    0,
+                )
+                .unwrap()
+        };
+
+        let first = record(1, engram_store::ChunkPolicy::ContentDefined);
+        store.mark_generation_published(first).unwrap();
+        let same_policy = record(2, engram_store::ChunkPolicy::ContentDefined);
+        let same_status = state.status(&json!({}));
+        assert!(
+            same_status["lastGeneration"].get("rechunkReason").is_none(),
+            "matching policies must not report a rechunk marker"
+        );
+        store.mark_generation_published(same_policy).unwrap();
+
+        let transition = record(3, engram_store::ChunkPolicy::Fixed256K);
+        let pending_status = state.status(&json!({}));
+        let reason = pending_status["lastGeneration"]["rechunkReason"]
+            .as_str()
+            .expect("a pending policy change must explain itself");
+        assert_eq!(
+            reason,
+            "chunk boundary policy changed (cdc -> fixed-256k); one full re-upload is expected, then dedup resumes"
+        );
+
+        store.mark_generation_published(transition).unwrap();
+        let published_status = state.status(&json!({}));
+        assert!(
+            published_status["lastGeneration"]
+                .get("rechunkReason")
+                .is_none(),
+            "publishing the new policy must clear the derived marker"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
     fn chain_with_remote_advance(ks: &keystore::Keystore) -> (Vec<Vec<u8>>, [u8; 32]) {
         let genesis = engram_core::control::record_from_bytes(&ks.genesis_wire).unwrap();
         let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
@@ -10555,6 +10653,7 @@ mod tests {
             commit_hash: [8; 32],
             manifest_object_id: [9; 16],
             key_epoch: 0,
+            chunk_policy: engram_store::ChunkPolicy::ContentDefined,
             published: false,
         };
         let context = engram_core::envelope::ObjectContext {
@@ -11142,6 +11241,7 @@ mod tests {
             commit_hash: fixture.commit_hash,
             manifest_object_id: fixture.manifest_id,
             key_epoch: fixture.key_epoch,
+            chunk_policy: engram_store::ChunkPolicy::ContentDefined,
             published: true,
         };
 

@@ -321,6 +321,13 @@ const MIGRATIONS: &[Migration] = &[
         ) STRICT;
         "#,
     },
+    Migration {
+        version: 14,
+        statements: r#"
+        ALTER TABLE generations ADD COLUMN chunk_policy TEXT NOT NULL DEFAULT 'cdc'
+            CHECK (chunk_policy IN ('cdc', 'fixed-256k'));
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -444,6 +451,31 @@ pub struct RetiredRootRow {
     pub terminal_token_seq: u64,
 }
 
+/// The mechanism-level chunking policy recorded for a generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChunkPolicy {
+    #[default]
+    ContentDefined,
+    Fixed256K,
+}
+
+impl ChunkPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ContentDefined => "cdc",
+            Self::Fixed256K => "fixed-256k",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, rusqlite::Error> {
+        match value {
+            "cdc" => Ok(Self::ContentDefined),
+            "fixed-256k" => Ok(Self::Fixed256K),
+            _ => Err(rusqlite::Error::InvalidQuery),
+        }
+    }
+}
+
 /// One generation-ledger row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenerationRow {
@@ -454,6 +486,7 @@ pub struct GenerationRow {
     /// Epoch whose BMK sealed this generation's manifest and chunks.
     /// Legacy rows default to epoch zero during migration.
     pub key_epoch: u32,
+    pub chunk_policy: ChunkPolicy,
     pub published: bool,
 }
 
@@ -723,12 +756,14 @@ impl EngramStore {
     /// Record a built generation and mint its device_seq (§6: per-device
     /// monotonic, allocated at commit-build time so equivocation is
     /// evident — AUTOINCREMENT never reuses a seq).
+    #[allow(clippy::too_many_arguments)]
     pub fn record_generation(
         &self,
         pub_id: [u8; 16],
         commit_hash: [u8; 32],
         manifest_object_id: [u8; 16],
         key_epoch: u32,
+        chunk_policy: ChunkPolicy,
         entry_count: u64,
         staged_bytes: u64,
     ) -> Result<u64, EngramStoreError> {
@@ -736,14 +771,15 @@ impl EngramStore {
             .with_conn_fenced(|conn| {
                 conn.execute(
                     "INSERT INTO generations
-                   (pub_id, commit_hash, manifest_object_id, key_epoch, entry_count, staged_bytes,
-                    published, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, unixepoch())",
+                   (pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy, entry_count,
+                    staged_bytes, published, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, unixepoch())",
                     params![
                         pub_id,
                         commit_hash,
                         manifest_object_id,
                         key_epoch as i64,
+                        chunk_policy.as_str(),
                         entry_count as i64,
                         staged_bytes as i64
                     ],
@@ -795,13 +831,14 @@ impl EngramStore {
                     r.get::<_, Vec<u8>>(2)?,
                     r.get::<_, Vec<u8>>(3)?,
                     r.get::<_, i64>(4)? as u32,
-                    r.get::<_, i64>(5)? != 0,
+                    ChunkPolicy::parse(&r.get::<_, String>(5)?)?,
+                    r.get::<_, i64>(6)? != 0,
                 ))
             };
             let row = match (seq, unpublished_only) {
                 (Some(s), true) => conn
                     .query_row(
-                        "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, published
+                        "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy, published
                          FROM generations WHERE device_seq = ?1 AND published = 0",
                         params![s as i64],
                         map,
@@ -809,7 +846,7 @@ impl EngramStore {
                     .ok(),
                 (Some(s), false) => conn
                     .query_row(
-                        "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, published
+                        "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy, published
                          FROM generations WHERE device_seq = ?1",
                         params![s as i64],
                         map,
@@ -817,7 +854,7 @@ impl EngramStore {
                     .ok(),
                 (None, true) => conn
                     .query_row(
-                        "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, published
+                        "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy, published
                          FROM generations WHERE published = 0 ORDER BY device_seq DESC LIMIT 1",
                         [],
                         map,
@@ -825,7 +862,7 @@ impl EngramStore {
                     .ok(),
                 (None, false) => conn
                     .query_row(
-                        "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, published
+                        "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy, published
                          FROM generations ORDER BY device_seq DESC LIMIT 1",
                         [],
                         map,
@@ -834,22 +871,25 @@ impl EngramStore {
             };
             Ok(row)
         })?;
-        Ok(row.map(|(seq, pub_id, hash, moid, key_epoch, published)| {
-            let mut p = [0u8; 16];
-            p.copy_from_slice(&pub_id);
-            let mut h = [0u8; 32];
-            h.copy_from_slice(&hash);
-            let mut m = [0u8; 16];
-            m.copy_from_slice(&moid);
-            GenerationRow {
-                device_seq: seq,
-                pub_id: p,
-                commit_hash: h,
-                manifest_object_id: m,
-                key_epoch,
-                published,
-            }
-        }))
+        Ok(row.map(
+            |(seq, pub_id, hash, moid, key_epoch, chunk_policy, published)| {
+                let mut p = [0u8; 16];
+                p.copy_from_slice(&pub_id);
+                let mut h = [0u8; 32];
+                h.copy_from_slice(&hash);
+                let mut m = [0u8; 16];
+                m.copy_from_slice(&moid);
+                GenerationRow {
+                    device_seq: seq,
+                    pub_id: p,
+                    commit_hash: h,
+                    manifest_object_id: m,
+                    key_epoch,
+                    chunk_policy,
+                    published,
+                }
+            },
+        ))
     }
 
     /// The newest published predecessor of `device_seq`, if one exists.
@@ -1038,7 +1078,7 @@ impl EngramStore {
     pub fn list_published_generations(&self) -> Result<Vec<GenerationRow>, EngramStoreError> {
         let rows = self.inner.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch
+                "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy
                  FROM generations WHERE published = 1 ORDER BY device_seq ASC",
             )?;
             let rows = stmt
@@ -1049,6 +1089,7 @@ impl EngramStore {
                         r.get::<_, Vec<u8>>(2)?,
                         r.get::<_, Vec<u8>>(3)?,
                         r.get::<_, i64>(4)? as u32,
+                        ChunkPolicy::parse(&r.get::<_, String>(5)?)?,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1056,22 +1097,25 @@ impl EngramStore {
         })?;
         Ok(rows
             .into_iter()
-            .map(|(seq, pub_id, hash, manifest_id, key_epoch)| {
-                let mut p = [0u8; 16];
-                p.copy_from_slice(&pub_id);
-                let mut h = [0u8; 32];
-                h.copy_from_slice(&hash);
-                let mut m = [0u8; 16];
-                m.copy_from_slice(&manifest_id);
-                GenerationRow {
-                    device_seq: seq,
-                    pub_id: p,
-                    commit_hash: h,
-                    manifest_object_id: m,
-                    key_epoch,
-                    published: true,
-                }
-            })
+            .map(
+                |(seq, pub_id, hash, manifest_id, key_epoch, chunk_policy)| {
+                    let mut p = [0u8; 16];
+                    p.copy_from_slice(&pub_id);
+                    let mut h = [0u8; 32];
+                    h.copy_from_slice(&hash);
+                    let mut m = [0u8; 16];
+                    m.copy_from_slice(&manifest_id);
+                    GenerationRow {
+                        device_seq: seq,
+                        pub_id: p,
+                        commit_hash: h,
+                        manifest_object_id: m,
+                        key_epoch,
+                        chunk_policy,
+                        published: true,
+                    }
+                },
+            )
             .collect())
     }
 
@@ -1081,7 +1125,7 @@ impl EngramStore {
     pub fn list_unpublished_generations(&self) -> Result<Vec<GenerationRow>, EngramStoreError> {
         let rows = self.inner.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, published
+                "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy, published
                  FROM generations WHERE published = 0 ORDER BY device_seq ASC",
             )?;
             let rows = stmt
@@ -1092,7 +1136,8 @@ impl EngramStore {
                         r.get::<_, Vec<u8>>(2)?,
                         r.get::<_, Vec<u8>>(3)?,
                         r.get::<_, i64>(4)? as u32,
-                        r.get::<_, i64>(5)? != 0,
+                        ChunkPolicy::parse(&r.get::<_, String>(5)?)?,
+                        r.get::<_, i64>(6)? != 0,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1100,22 +1145,25 @@ impl EngramStore {
         })?;
         Ok(rows
             .into_iter()
-            .map(|(seq, pub_id, hash, moid, key_epoch, _published)| {
-                let mut p = [0u8; 16];
-                p.copy_from_slice(&pub_id);
-                let mut h = [0u8; 32];
-                h.copy_from_slice(&hash);
-                let mut m = [0u8; 16];
-                m.copy_from_slice(&moid);
-                GenerationRow {
-                    device_seq: seq,
-                    pub_id: p,
-                    commit_hash: h,
-                    manifest_object_id: m,
-                    key_epoch,
-                    published: false,
-                }
-            })
+            .map(
+                |(seq, pub_id, hash, moid, key_epoch, chunk_policy, _published)| {
+                    let mut p = [0u8; 16];
+                    p.copy_from_slice(&pub_id);
+                    let mut h = [0u8; 32];
+                    h.copy_from_slice(&hash);
+                    let mut m = [0u8; 16];
+                    m.copy_from_slice(&moid);
+                    GenerationRow {
+                        device_seq: seq,
+                        pub_id: p,
+                        commit_hash: h,
+                        manifest_object_id: m,
+                        key_epoch,
+                        chunk_policy,
+                        published: false,
+                    }
+                },
+            )
             .collect())
     }
 
@@ -2617,10 +2665,26 @@ mod tests {
         let (_dir, s) = store();
         assert!(s.latest_generation().unwrap().is_none());
         let seq1 = s
-            .record_generation([1; 16], [0xA1; 32], [0xB1; 16], 0, 3, 1000)
+            .record_generation(
+                [1; 16],
+                [0xA1; 32],
+                [0xB1; 16],
+                0,
+                ChunkPolicy::ContentDefined,
+                3,
+                1000,
+            )
             .unwrap();
         let seq2 = s
-            .record_generation([2; 16], [0xA2; 32], [0xB2; 16], 1, 3, 1000)
+            .record_generation(
+                [2; 16],
+                [0xA2; 32],
+                [0xB2; 16],
+                1,
+                ChunkPolicy::Fixed256K,
+                3,
+                1000,
+            )
             .unwrap();
         assert!(seq2 > seq1, "device_seq must advance");
         let (seq, hash, published) = s.latest_generation().unwrap().unwrap();
@@ -2628,7 +2692,15 @@ mod tests {
         assert_eq!(hash, [0xA2; 32]);
         assert!(!published);
         assert_eq!(s.generation(Some(seq1)).unwrap().unwrap().key_epoch, 0);
+        assert_eq!(
+            s.generation(Some(seq1)).unwrap().unwrap().chunk_policy,
+            ChunkPolicy::ContentDefined
+        );
         assert_eq!(s.generation(Some(seq2)).unwrap().unwrap().key_epoch, 1);
+        assert_eq!(
+            s.generation(Some(seq2)).unwrap().unwrap().chunk_policy,
+            ChunkPolicy::Fixed256K
+        );
         assert_eq!(
             s.unpublished_generation(None).unwrap().unwrap().device_seq,
             seq2
@@ -2660,8 +2732,39 @@ mod tests {
         assert!(s.unpublished_generation(Some(seq1)).unwrap().is_none());
         // Duplicate pub_id refused (one generation per publication).
         assert!(s
-            .record_generation([2; 16], [0xA3; 32], [0xB3; 16], 1, 1, 1)
+            .record_generation(
+                [2; 16],
+                [0xA3; 32],
+                [0xB3; 16],
+                1,
+                ChunkPolicy::Fixed256K,
+                1,
+                1,
+            )
             .is_err());
+    }
+
+    #[test]
+    fn legacy_generation_row_defaults_to_content_defined_policy() {
+        let (_dir, s) = store();
+        // Omit the chunk-policy column to simulate a row written before it
+        // was added; the schema default must preserve the historical CDC policy.
+        s.inner
+            .with_conn_fenced(|conn| {
+                conn.execute(
+                    "INSERT INTO generations
+                     (pub_id, commit_hash, manifest_object_id, key_epoch, entry_count,
+                      staged_bytes, published, created_at)
+                     VALUES (?1, ?2, ?3, 0, 1, 0, 0, unixepoch())",
+                    params![[0xF1u8; 16], [0xF2u8; 32], [0xF3u8; 16]],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            s.generation(None).unwrap().unwrap().chunk_policy,
+            ChunkPolicy::ContentDefined
+        );
     }
 
     #[test]
