@@ -332,7 +332,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 15,
         statements: r#"
         -- NULL means this generation predates durable publish accounting.
+        -- NULL means this generation predates durable publish accounting.
+        -- `uploaded_objects` is the saturation numerator (publishing costs one
+        -- round trip per object); `uploaded_bytes` is reported context.
         ALTER TABLE generations ADD COLUMN uploaded_bytes INTEGER;
+        ALTER TABLE generations ADD COLUMN uploaded_objects INTEGER;
         "#,
     },
 ];
@@ -503,6 +507,7 @@ pub struct GenerationRow {
     /// Wire bytes in the publication upload set. NULL for legacy rows and
     /// incomplete publications; those rows are deliberately unknown.
     pub uploaded_bytes: Option<u64>,
+    pub uploaded_objects: Option<u64>,
     /// Capture time used to calculate the time between generations and derive
     /// publication interval trends.
     pub created_at: u64,
@@ -854,15 +859,16 @@ impl EngramStore {
                     r.get::<_, i64>(6)? as u64,
                     r.get::<_, i64>(7)? as u64,
                     r.get::<_, Option<i64>>(8)?.map(|value| value as u64),
-                    r.get::<_, i64>(9)? as u64,
-                    r.get::<_, i64>(10)? != 0,
+                    r.get::<_, Option<i64>>(9)?.map(|value| value as u64),
+                    r.get::<_, i64>(10)? as u64,
+                    r.get::<_, i64>(11)? != 0,
                 ))
             };
             let row = match (seq, unpublished_only) {
                 (Some(s), true) => conn
                     .query_row(
                         "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
-                         entry_count, staged_bytes, uploaded_bytes, created_at, published
+                         entry_count, staged_bytes, uploaded_bytes, uploaded_objects, created_at, published
                          FROM generations WHERE device_seq = ?1 AND published = 0",
                         params![s as i64],
                         map,
@@ -871,7 +877,7 @@ impl EngramStore {
                 (Some(s), false) => conn
                     .query_row(
                         "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
-                         entry_count, staged_bytes, uploaded_bytes, created_at, published
+                         entry_count, staged_bytes, uploaded_bytes, uploaded_objects, created_at, published
                          FROM generations WHERE device_seq = ?1",
                         params![s as i64],
                         map,
@@ -880,7 +886,7 @@ impl EngramStore {
                 (None, true) => conn
                     .query_row(
                         "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
-                         entry_count, staged_bytes, uploaded_bytes, created_at, published
+                         entry_count, staged_bytes, uploaded_bytes, uploaded_objects, created_at, published
                          FROM generations WHERE published = 0 ORDER BY device_seq DESC LIMIT 1",
                         [],
                         map,
@@ -889,7 +895,7 @@ impl EngramStore {
                 (None, false) => conn
                     .query_row(
                         "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
-                         entry_count, staged_bytes, uploaded_bytes, created_at, published
+                         entry_count, staged_bytes, uploaded_bytes, uploaded_objects, created_at, published
                          FROM generations ORDER BY device_seq DESC LIMIT 1",
                         [],
                         map,
@@ -909,6 +915,7 @@ impl EngramStore {
                 entry_count,
                 staged_bytes,
                 uploaded_bytes,
+                uploaded_objects,
                 created_at,
                 published,
             )| {
@@ -928,6 +935,7 @@ impl EngramStore {
                     entry_count,
                     staged_bytes,
                     uploaded_bytes,
+                    uploaded_objects,
                     created_at,
                     published,
                 }
@@ -1098,18 +1106,23 @@ impl EngramStore {
     /// declared upload set, including objects already confirmed by a retry
     /// sidecar; counting only this attempt's transfers would under-report the
     /// generation's dedup cost.
-    pub fn mark_generation_published_with_uploaded_bytes(
+    pub fn mark_generation_published_with_uploaded_totals(
         &self,
         device_seq: u64,
         uploaded_bytes: u64,
+        uploaded_objects: u64,
     ) -> Result<(), EngramStoreError> {
         self.inner
             .with_conn_fenced(|conn| {
                 conn.execute(
                     "UPDATE generations
-                     SET published = 1, uploaded_bytes = ?2
+                     SET published = 1, uploaded_bytes = ?2, uploaded_objects = ?3
                      WHERE device_seq = ?1",
-                    params![device_seq as i64, uploaded_bytes as i64],
+                    params![
+                        device_seq as i64,
+                        uploaded_bytes as i64,
+                        uploaded_objects as i64
+                    ],
                 )?;
                 Ok(())
             })
@@ -1145,7 +1158,7 @@ impl EngramStore {
         let rows = self.inner.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
-                         entry_count, staged_bytes, uploaded_bytes, created_at, published
+                         entry_count, staged_bytes, uploaded_bytes, uploaded_objects, created_at, published
                  FROM generations WHERE published = 1 ORDER BY device_seq ASC",
             )?;
             let rows = stmt
@@ -1160,8 +1173,9 @@ impl EngramStore {
                         r.get::<_, i64>(6)? as u64,
                         r.get::<_, i64>(7)? as u64,
                         r.get::<_, Option<i64>>(8)?.map(|value| value as u64),
-                        r.get::<_, i64>(9)? as u64,
-                        r.get::<_, i64>(10)? != 0,
+                        r.get::<_, Option<i64>>(9)?.map(|value| value as u64),
+                        r.get::<_, i64>(10)? as u64,
+                        r.get::<_, i64>(11)? != 0,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1180,6 +1194,7 @@ impl EngramStore {
                     entry_count,
                     staged_bytes,
                     uploaded_bytes,
+                    uploaded_objects,
                     created_at,
                     _published,
                 )| {
@@ -1199,6 +1214,7 @@ impl EngramStore {
                         entry_count,
                         staged_bytes,
                         uploaded_bytes,
+                        uploaded_objects,
                         created_at,
                         published: true,
                     }
@@ -1214,7 +1230,7 @@ impl EngramStore {
         let rows = self.inner.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
-                         entry_count, staged_bytes, uploaded_bytes, created_at, published
+                         entry_count, staged_bytes, uploaded_bytes, uploaded_objects, created_at, published
                  FROM generations WHERE published = 0 ORDER BY device_seq ASC",
             )?;
             let rows = stmt
@@ -1229,8 +1245,9 @@ impl EngramStore {
                         r.get::<_, i64>(6)? as u64,
                         r.get::<_, i64>(7)? as u64,
                         r.get::<_, Option<i64>>(8)?.map(|value| value as u64),
-                        r.get::<_, i64>(9)? as u64,
-                        r.get::<_, i64>(10)? != 0,
+                        r.get::<_, Option<i64>>(9)?.map(|value| value as u64),
+                        r.get::<_, i64>(10)? as u64,
+                        r.get::<_, i64>(11)? != 0,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1249,6 +1266,7 @@ impl EngramStore {
                     entry_count,
                     staged_bytes,
                     uploaded_bytes,
+                    uploaded_objects,
                     created_at,
                     _published,
                 )| {
@@ -1268,6 +1286,7 @@ impl EngramStore {
                         entry_count,
                         staged_bytes,
                         uploaded_bytes,
+                        uploaded_objects,
                         created_at,
                         published: false,
                     }

@@ -486,7 +486,13 @@ struct HealthSnapshot {
 /// from a saturated publish loop; it must not alter that scheduler decision.
 const BACKPRESSURE_CAPTURE_LIMIT: u64 = 3;
 
-fn manifest_entry_count(
+/// How many chunk objects this generation's manifest names, read from the
+/// sealed commit body and accepted only when the body's commit hash matches
+/// the ledger row. This is the saturation denominator, and reading it from the
+/// commit body rather than from the ledger is the point: the upload loop
+/// authors the numerator, so a denominator it also authored could agree with
+/// its own defect.
+fn manifest_object_count(
     row: &engram_store::GenerationRow,
     kf: &keystore::KeystoreFile,
     ks: &keystore::Keystore,
@@ -509,7 +515,20 @@ fn manifest_entry_count(
     };
     let plaintext = engram_core::envelope::open(&bmk, &context, &wire).ok()?;
     let (commit, entries) = engram_core::commit::decode_manifest_plaintext(&plaintext)?;
-    (commit.commit_hash() == row.commit_hash).then_some(entries.len() as u64)
+    if commit.commit_hash() != row.commit_hash {
+        return None;
+    }
+    // Chunk objects, not catalog entries: a generation's publish cost is one
+    // claim/PUT/finalize cycle per object, and `entries.len()` counts catalog
+    // entries (two, here) rather than the thousands of chunks they resolve to.
+    Some(
+        entries
+            .iter()
+            .flat_map(|entry| entry.items.iter())
+            .flat_map(|item| item.data.iter())
+            .filter(|data| matches!(data, engram_core::commit::DataRef::Whole { .. }))
+            .count() as u64,
+    )
 }
 
 fn saturation_status(
@@ -533,22 +552,22 @@ fn saturation_status(
                 };
             }
 
-            // The newest sample determines the ratio. It must be cross-checked
-            // against the manifest body itself; when staging is gone or the
+            // The newest sample determines the ratio, so its denominator comes
+            // from the manifest body itself; when staging is gone or the
             // manifest cannot be opened, None must reach classify unchanged.
-            let manifest_count = kf.zip(ks).and_then(|(kf, ks)| {
+            let manifest_objects = kf.zip(ks).and_then(|(kf, ks)| {
                 let staging_dir = kf.data_dir().join("staging").join(hex16(&row.pub_id));
                 staging_dir
                     .is_dir()
-                    .then(|| manifest_entry_count(row, kf, ks))
+                    .then(|| manifest_object_count(row, kf, ks))
                     .flatten()
             });
             engram_core::saturation::GenerationMeasurement {
                 captured_at: row.created_at,
+                uploaded_objects: row.uploaded_objects,
+                manifest_objects,
                 uploaded_bytes: row.uploaded_bytes,
                 staged_bytes: Some(row.staged_bytes),
-                manifest_entry_count: manifest_count,
-                recorded_entry_count: Some(row.entry_count),
                 ..Default::default()
             }
         })
@@ -557,6 +576,8 @@ fn saturation_status(
     json!({
         "state": report.state.as_str(),
         "saturationRatio": report.saturation_ratio,
+        "uploadedObjects": report.uploaded_objects,
+        "manifestObjects": report.manifest_objects,
         "uploadedBytes": report.uploaded_bytes,
         "stagedBytes": report.staged_bytes,
         "intervalSeconds": report.interval_seconds,
@@ -5923,6 +5944,7 @@ impl EngramState {
             entry_count,
             staged_bytes,
             uploaded_bytes: None,
+            uploaded_objects: None,
             created_at: 0,
             published: false,
         };
@@ -6617,6 +6639,11 @@ impl EngramState {
             .map(|(_, wire_len)| (*wire_len, false))
             .collect::<Vec<_>>();
         let uploaded_bytes = engram_core::saturation::sum_declared_upload_lengths(&upload_lengths);
+        // The generation's declared upload set, not a count of successful PUT
+        // callbacks: on resume, the progress sidecar records objects an earlier
+        // attempt already transferred and the loop skips them, but they remain
+        // part of this generation's per-object publication cost.
+        let uploaded_objects = upload_set.len() as u64;
         let journal_cursor = store.journal_cursor().map_err(store_error)?;
         let bmk = ks.bmk_for_epoch(generation.key_epoch).ok_or((
             "keystore_corrupt".into(),
@@ -6717,7 +6744,11 @@ impl EngramState {
             Err(error) => return Err(("cloud_publish_failed".into(), format!("{error:?}"))),
         };
         store
-            .mark_generation_published_with_uploaded_bytes(generation.device_seq, uploaded_bytes)
+            .mark_generation_published_with_uploaded_totals(
+                generation.device_seq,
+                uploaded_bytes,
+                uploaded_objects,
+            )
             .map_err(store_error)?;
         // A successful publish proves the dedup plan was sound, so clear the
         // consecutive-self-heal count; any degraded state lifts and the next
@@ -9472,6 +9503,7 @@ mod tests {
             entry_count: 1,
             staged_bytes: 100,
             uploaded_bytes: None,
+            uploaded_objects: None,
             created_at: 1,
             published: true,
         }];
@@ -9480,6 +9512,8 @@ mod tests {
             json!({
                 "state": "unknown",
                 "saturationRatio": null,
+                "uploadedObjects": null,
+                "manifestObjects": null,
                 "uploadedBytes": null,
                 "stagedBytes": null,
                 "intervalSeconds": null,
@@ -9494,26 +9528,20 @@ mod tests {
         let samples = [
             engram_core::saturation::GenerationMeasurement {
                 captured_at: 0,
-                uploaded_bytes: Some(28),
-                staged_bytes: Some(100),
-                manifest_entry_count: Some(1),
-                recorded_entry_count: Some(1),
+                uploaded_objects: Some(28),
+                manifest_objects: Some(100),
                 ..Default::default()
             },
             engram_core::saturation::GenerationMeasurement {
                 captured_at: 100,
-                uploaded_bytes: Some(41),
-                staged_bytes: Some(100),
-                manifest_entry_count: Some(1),
-                recorded_entry_count: Some(1),
+                uploaded_objects: Some(41),
+                manifest_objects: Some(100),
                 ..Default::default()
             },
             engram_core::saturation::GenerationMeasurement {
                 captured_at: 300,
-                uploaded_bytes: Some(92),
-                staged_bytes: Some(100),
-                manifest_entry_count: Some(1),
-                recorded_entry_count: Some(1),
+                uploaded_objects: Some(92),
+                manifest_objects: Some(100),
                 ..Default::default()
             },
         ];
@@ -9574,7 +9602,7 @@ mod tests {
         let ks = state.enrollment().unwrap();
         let kf = state.keystore.as_ref().unwrap();
         assert!(
-            manifest_entry_count(rows.last().unwrap(), kf, &ks).is_some(),
+            manifest_object_count(rows.last().unwrap(), kf, &ks).is_some(),
             "latest staging must contain a readable manifest"
         );
         let report = saturation_status(&rows, false, Some(kf), Some(&ks));
@@ -9963,9 +9991,10 @@ mod tests {
         assert_eq!(generations.len(), 3);
         for generation in &generations {
             store
-                .mark_generation_published_with_uploaded_bytes(
+                .mark_generation_published_with_uploaded_totals(
                     generation.device_seq,
                     generation.staged_bytes,
+                    generation.entry_count,
                 )
                 .unwrap();
         }
@@ -10983,6 +11012,7 @@ mod tests {
             entry_count: 1,
             staged_bytes: 1,
             uploaded_bytes: None,
+            uploaded_objects: None,
             created_at: 1,
             published: false,
         };
@@ -11575,6 +11605,7 @@ mod tests {
             entry_count: 1,
             staged_bytes: 1,
             uploaded_bytes: Some(1),
+            uploaded_objects: Some(1),
             created_at: 1,
             published: true,
         };
