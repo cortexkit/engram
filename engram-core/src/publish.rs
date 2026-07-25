@@ -237,6 +237,7 @@ mod tests {
                     object_id: [2; 16],
                     digest: [3; 32],
                     raw_len: 10,
+                    wire_len: None,
                     staged_locally: true,
                 }],
             }],
@@ -310,6 +311,7 @@ mod tests {
                 encoding_id: 1,
                 key_epoch: 0,
                 raw_len: 10,
+                wire_len: None,
             },
         );
         let (commit, split, intent) = build_publication(

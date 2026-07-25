@@ -33,6 +33,11 @@ pub struct ChunkRef {
     /// BLAKE3 of the chunk plaintext (§6.0 ObjRef).
     pub digest: [u8; 32],
     pub raw_len: u64,
+    /// Sealed ciphertext length when known. A dedup hit inherits the length
+    /// from the durable dedup map; old map rows leave it absent so accounting
+    /// can report unknown instead of inventing a zero.
+    #[serde(default)]
+    pub wire_len: Option<u64>,
     /// True when this chunk's sealed ciphertext was written to the staging
     /// dir; false when a dedup-map hit skipped sealing and `object_id` is
     /// the remembered REMOTE object the map already holds. The durability
@@ -259,6 +264,7 @@ impl Staging<'_> {
                     object_id: row.object_id,
                     digest,
                     raw_len: piece.len() as u64,
+                    wire_len: row.wire_len,
                     staged_locally: false,
                 });
             }
@@ -270,6 +276,7 @@ impl Staging<'_> {
             &fresh_nonce(),
             piece,
         )?;
+        let wire_len = wire.len() as u64;
         let f = self.dir.join(hex(&object_id));
         let mut fh = fs::File::create(&f)?;
         fh.write_all(&wire)?;
@@ -277,6 +284,7 @@ impl Staging<'_> {
             object_id,
             digest,
             raw_len: piece.len() as u64,
+            wire_len: Some(wire_len),
             staged_locally: true,
         })
     }
@@ -907,6 +915,7 @@ mod dedup_skip_tests {
                 encoding_id: 1,
                 key_epoch: 0,
                 raw_len: chunks[0].raw_len,
+                wire_len: None,
             },
         );
 
@@ -982,6 +991,7 @@ mod dedup_skip_tests {
                     encoding_id: 1,
                     key_epoch: 0,
                     raw_len: c.raw_len,
+                    wire_len: None,
                 },
             );
             expected.insert(c.digest, id);
@@ -1079,6 +1089,7 @@ mod dedup_skip_tests {
                 encoding_id: 1,
                 key_epoch: 0,
                 raw_len: chunks[0].raw_len,
+                wire_len: None,
             },
         );
 

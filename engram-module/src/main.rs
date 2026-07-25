@@ -481,6 +481,82 @@ struct HealthSnapshot {
     computed_at: Option<std::time::Instant>,
 }
 
+/// The scheduler stops starting new captures once three staged generations
+/// are waiting for publication. Status reports that existing gate separately
+/// from a saturated publish loop; it must not alter that scheduler decision.
+const BACKPRESSURE_CAPTURE_LIMIT: u64 = 3;
+
+fn manifest_entry_count(
+    row: &engram_store::GenerationRow,
+    kf: &keystore::KeystoreFile,
+    ks: &keystore::Keystore,
+) -> Option<u64> {
+    let bmk = ks.bmk_for_epoch(row.key_epoch)?;
+    let wire = std::fs::read(
+        kf.data_dir()
+            .join("staging")
+            .join(hex16(&row.pub_id))
+            .join(hex16(&row.manifest_object_id)),
+    )
+    .ok()?;
+    let context = engram_core::envelope::ObjectContext {
+        account_id: ks.account_id,
+        keyset_id: ks.keyset_id,
+        object_id: row.manifest_object_id,
+        object_type: engram_core::envelope::ObjectType::Manifest,
+        key_epoch: row.key_epoch,
+        encoding: engram_core::envelope::Encoding::Zstd,
+    };
+    let plaintext = engram_core::envelope::open(&bmk, &context, &wire).ok()?;
+    let (commit, entries) = engram_core::commit::decode_manifest_plaintext(&plaintext)?;
+    (commit.commit_hash() == row.commit_hash).then_some(entries.len() as u64)
+}
+
+fn saturation_status(
+    rows: &[engram_store::GenerationRow],
+    capture_gated: bool,
+    kf: Option<&keystore::KeystoreFile>,
+    ks: Option<&keystore::Keystore>,
+) -> serde_json::Value {
+    let measurements = rows
+        .iter()
+        .map(|row| {
+            let body_count = match kf.zip(ks) {
+                Some((kf, ks)) => {
+                    let staging_dir = kf.data_dir().join("staging").join(hex16(&row.pub_id));
+                    if staging_dir.is_dir() {
+                        // A present but malformed local manifest is a failed
+                        // cross-check, not permission to fall back to the
+                        // publish path's ledger copy.
+                        manifest_entry_count(row, kf, ks)
+                    } else {
+                        Some(row.entry_count)
+                    }
+                }
+                None => Some(row.entry_count),
+            };
+            engram_core::saturation::GenerationMeasurement {
+                captured_at: row.created_at,
+                uploaded_bytes: row.uploaded_bytes,
+                staged_bytes: Some(row.staged_bytes),
+                manifest_entry_count: body_count,
+                recorded_entry_count: Some(row.entry_count),
+                ..Default::default()
+            }
+        })
+        .collect::<Vec<_>>();
+    let report = engram_core::saturation::classify(&measurements, capture_gated);
+    json!({
+        "state": report.state.as_str(),
+        "saturationRatio": report.saturation_ratio,
+        "uploadedBytes": report.uploaded_bytes,
+        "stagedBytes": report.staged_bytes,
+        "intervalSeconds": report.interval_seconds,
+        "intervalTrend": report.interval_trend.as_str(),
+        "sampleCount": report.sample_count,
+    })
+}
+
 /// How many consecutive stale-dedup-plan self-heal recaptures backup.run may
 /// take before it stops recapturing and reports a degraded state. Three rides
 /// out a transient reserve race (a pin momentarily delete-pending) while still
@@ -638,6 +714,17 @@ impl EngramState {
             .as_ref()
             .and_then(|store| store.generation_stats().ok())
             .unwrap_or_default();
+        let published_generations = self
+            .store
+            .as_ref()
+            .and_then(|store| store.list_published_generations().ok())
+            .unwrap_or_default();
+        let saturation_alarm = saturation_status(
+            &published_generations,
+            generation_stats.staged_unpublished >= BACKPRESSURE_CAPTURE_LIMIT,
+            self.keystore.as_ref(),
+            enrollment.as_ref(),
+        );
         let last_capture_unix = self
             .store
             .as_ref()
@@ -908,8 +995,9 @@ impl EngramState {
             "fleet": fleet,
             "excludedEntries": excluded,
             "gc": gc,
-                  "settlementBlockers": settlement_blockers,
-                  "sessionBlockers": session_blockers,
+            "saturationAlarm": saturation_alarm,
+            "settlementBlockers": settlement_blockers,
+            "sessionBlockers": session_blockers,
             "storeReady": self.store.is_some(),
             "lifecycleBlockers": degraded_rotation.into_iter().collect::<Vec<_>>(),
             "stage": {
@@ -5608,11 +5696,14 @@ impl EngramState {
             .write_journal(&journal, &mut mint)
             .map_err(|e| ("capture_failed".to_string(), format!("journal: {e:?}")))?;
 
-        // Wire lens of every locally-staged object (upload set input). A
-        // skipped chunk (dedup hit) has no staged wire — it is a pin on a
-        // remote object — so it contributes no length and is never stat'd.
+        // Wire lengths for every chunk in the generation, including dedup
+        // hits. The hit's length comes from the durable map; an old map row
+        // without that fact makes this generation unknown rather than
+        // silently turning the reused object into a zero-byte denominator.
         let mut staged_wire: Vec<([u8; 16], u64)> = Vec::new();
+        let mut staged_lengths = Vec::new();
         let mut staged_bytes = 0u64;
+        let mut staged_accounting_complete = true;
         for item in journal.entries.values().flatten() {
             for c in &item.chunks {
                 let len = if c.staged_locally {
@@ -5622,13 +5713,20 @@ impl EngramState {
                             .map(|b| format!("{b:02x}"))
                             .collect::<String>(),
                     );
-                    std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+                    std::fs::metadata(&path).ok().map(|m| m.len())
                 } else {
-                    0
+                    c.wire_len
                 };
-                staged_wire.push((c.object_id, len));
-                staged_bytes += len;
+                match len {
+                    Some(len) => staged_lengths.push(len),
+                    None => staged_accounting_complete = false,
+                }
+                staged_wire.push((c.object_id, len.unwrap_or(0)));
             }
+        }
+
+        if staged_accounting_complete {
+            staged_bytes = engram_core::saturation::sum_wire_lengths(&staged_lengths);
         }
 
         // §6 commit: parents = latest local generation (single-parent
@@ -5745,6 +5843,15 @@ impl EngramState {
                 format!("staging manifest: {e}"),
             )
         })?;
+        // The manifest is part of the generation's staged wire inventory;
+        // including it keeps the numerator and denominator on the same wire
+        // byte basis when the publication is fully novel. An incomplete
+        // reused-object inventory stays explicitly unknown.
+        if staged_accounting_complete {
+            staged_bytes = staged_bytes.saturating_add(manifest_wire.len() as u64);
+        } else {
+            staged_bytes = 0;
+        }
         // Persist the dedup decision before the ledger row makes this
         // generation selectable by backup.publish.
         staging
@@ -5805,6 +5912,10 @@ impl EngramState {
             manifest_object_id,
             key_epoch: staging.key_epoch,
             chunk_policy,
+            entry_count,
+            staged_bytes,
+            uploaded_bytes: None,
+            created_at: 0,
             published: false,
         };
         let cloud_result = match self.publish_generation(params, &generation) {
@@ -6489,6 +6600,15 @@ impl EngramState {
             &expected_head,
         )
         .digest();
+        // Measure the complete publication upload set, not only objects that
+        // this retry transferred after its progress sidecar was opened. The
+        // latter would make a resumed expensive generation look artificially
+        // cheap to the saturation alarm.
+        let upload_lengths = upload_set
+            .iter()
+            .map(|(_, wire_len)| (*wire_len, false))
+            .collect::<Vec<_>>();
+        let uploaded_bytes = engram_core::saturation::sum_declared_upload_lengths(&upload_lengths);
         let journal_cursor = store.journal_cursor().map_err(store_error)?;
         let bmk = ks.bmk_for_epoch(generation.key_epoch).ok_or((
             "keystore_corrupt".into(),
@@ -6589,7 +6709,7 @@ impl EngramState {
             Err(error) => return Err(("cloud_publish_failed".into(), format!("{error:?}"))),
         };
         store
-            .mark_generation_published(generation.device_seq)
+            .mark_generation_published_with_uploaded_bytes(generation.device_seq, uploaded_bytes)
             .map_err(store_error)?;
         // A successful publish proves the dedup plan was sound, so clear the
         // consecutive-self-heal count; any degraded state lifts and the next
@@ -6789,8 +6909,60 @@ impl EngramState {
             }
         };
         // Fresh map from EXACTLY this generation's entries (replaces, not merges).
+        // Preserve wire lengths learned for references that were published by
+        // an earlier generation; those objects no longer have a local staging
+        // file after the predecessor sweep.
+        let prior_wire_lengths = store
+            .get_dedup_map()
+            .ok()
+            .flatten()
+            .and_then(|(object_id, blob)| {
+                let bmk0 = ks.bmk_for_epoch(0)?;
+                let context = engram_core::envelope::ObjectContext {
+                    account_id: ks.account_id,
+                    keyset_id: ks.keyset_id,
+                    object_id,
+                    object_type: engram_core::envelope::ObjectType::DedupMap,
+                    key_epoch: 0,
+                    encoding: engram_core::envelope::Encoding::Zstd,
+                };
+                let body = engram_core::envelope::open(&bmk0, &context, &blob).ok()?;
+                let map = serde_json::from_slice::<engram_core::dedup::DedupMap>(&body).ok()?;
+                Some(
+                    map.rows
+                        .values()
+                        .filter_map(|row| row.wire_len.map(|length| (row.object_id, length)))
+                        .collect::<std::collections::HashMap<_, _>>(),
+                )
+            })
+            .unwrap_or_default();
         let mut dedup = engram_core::dedup::DedupMap::default();
         dedup.warm_from_entries(&entries);
+        dedup.set_wire_lengths(&prior_wire_lengths);
+        // The manifest carries raw lengths but not sealed wire lengths. The
+        // retained staging directory is the independent source for objects
+        // uploaded by this generation; preserving those lengths prevents a
+        // later dedup hit from becoming a false zero-byte denominator.
+        let staging_dir = kf
+            .data_dir()
+            .join("staging")
+            .join(hex16(&generation.pub_id));
+        let mut wire_lengths = std::collections::HashMap::new();
+        for entry in &entries {
+            for item in &entry.items {
+                for data in &item.data {
+                    if let engram_core::commit::DataRef::Whole { obj } = data {
+                        if let Ok(length) =
+                            std::fs::metadata(staging_dir.join(hex16(&obj.object_id)))
+                                .map(|metadata| metadata.len())
+                        {
+                            wire_lengths.insert(obj.object_id, length);
+                        }
+                    }
+                }
+            }
+        }
+        dedup.set_wire_lengths(&wire_lengths);
         let map_body = match serde_json::to_vec(&dedup) {
             Ok(b) => b,
             Err(_) => return,
@@ -9280,6 +9452,69 @@ impl Error for ModuleError {}
 mod tests {
     use super::*;
 
+    #[test]
+    fn saturation_status_renders_insufficient_data_as_unknown_not_zero() {
+        let rows = [engram_store::GenerationRow {
+            device_seq: 1,
+            pub_id: [1; 16],
+            commit_hash: [2; 32],
+            manifest_object_id: [3; 16],
+            key_epoch: 0,
+            chunk_policy: engram_store::ChunkPolicy::ContentDefined,
+            entry_count: 1,
+            staged_bytes: 100,
+            uploaded_bytes: None,
+            created_at: 1,
+            published: true,
+        }];
+        assert_eq!(
+            saturation_status(&rows, false, None, None),
+            json!({
+                "state": "unknown",
+                "saturationRatio": null,
+                "uploadedBytes": null,
+                "stagedBytes": null,
+                "intervalSeconds": null,
+                "intervalTrend": "unknown",
+                "sampleCount": 0,
+            })
+        );
+    }
+
+    fn metric_row(
+        seq: u64,
+        created_at: u64,
+        uploaded_bytes: Option<u64>,
+    ) -> engram_store::GenerationRow {
+        engram_store::GenerationRow {
+            device_seq: seq,
+            pub_id: [seq as u8; 16],
+            commit_hash: [seq as u8; 32],
+            manifest_object_id: [seq as u8; 16],
+            key_epoch: 0,
+            chunk_policy: engram_store::ChunkPolicy::ContentDefined,
+            entry_count: 1,
+            staged_bytes: 100,
+            uploaded_bytes,
+            created_at,
+            published: true,
+        }
+    }
+
+    #[test]
+    fn saturation_status_reports_saturated_and_gated_states() {
+        let rows = [
+            metric_row(1, 0, Some(28)),
+            metric_row(2, 100, Some(41)),
+            metric_row(3, 300, Some(92)),
+        ];
+        let saturated = saturation_status(&rows, false, None, None);
+        assert_eq!(saturated["state"], "saturated");
+        assert_eq!(saturated["saturationRatio"], 0.92);
+        assert_eq!(saturated["intervalTrend"], "stretching");
+        assert_eq!(saturation_status(&rows, true, None, None)["state"], "gated");
+    }
+
     /// The enrollment adopts the CKCRED account identity: the JWT sub is
     /// the source of the crypto account id, in both prod (ULID) and dev
     /// fixture (hex) encodings, and garbage fails closed.
@@ -10647,6 +10882,10 @@ mod tests {
             manifest_object_id: [9; 16],
             key_epoch: 0,
             chunk_policy: engram_store::ChunkPolicy::ContentDefined,
+            entry_count: 1,
+            staged_bytes: 1,
+            uploaded_bytes: None,
+            created_at: 1,
             published: false,
         };
         let context = engram_core::envelope::ObjectContext {
@@ -11235,6 +11474,10 @@ mod tests {
             manifest_object_id: fixture.manifest_id,
             key_epoch: fixture.key_epoch,
             chunk_policy: engram_store::ChunkPolicy::ContentDefined,
+            entry_count: 1,
+            staged_bytes: 1,
+            uploaded_bytes: Some(1),
+            created_at: 1,
             published: true,
         };
 
