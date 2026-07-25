@@ -5480,17 +5480,10 @@ impl EngramState {
         }
 
         // Staging under the keystore's data dir (module-owned space).
-        let chunk_policy = if capture_set.iter().any(|(_, plan, _)| {
-            plan.include
-                .iter()
-                .any(|entry| entry.mechanism == engram_core::catalog::CaptureMechanism::WholeDb)
-        }) {
-            // A generation containing a WholeDb entry crosses the fixed-page
-            // policy boundary; Filetree entries in that generation remain CDC.
-            engram_store::ChunkPolicy::Fixed256K
-        } else {
-            engram_store::ChunkPolicy::ContentDefined
-        };
+        // Every mechanism chunks content-defined; the column stays so a future
+        // policy change is still visible as a transition rather than as an
+        // unexplained generation that dedups against nothing.
+        let chunk_policy = engram_store::ChunkPolicy::ContentDefined;
         let mut pub_id = [0u8; 16];
         getrandom::getrandom(&mut pub_id).expect("OS CSPRNG");
         let staging_dir = kf.data_dir().join("staging").join(hex16(&pub_id));

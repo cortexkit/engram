@@ -170,6 +170,30 @@ mod tests {
         }
     }
 
+    /// A database large enough that content-defined chunking produces several
+    /// chunks (CDC targets ~1 MiB), for tests that must observe per-chunk
+    /// behaviour rather than a single whole-file chunk.
+    fn make_large_db(path: &Path) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB NOT NULL);",
+        )
+        .unwrap();
+        let mut value = vec![0u8; 4096];
+        let mut x = 0x9E3779B9u32;
+        for byte in value.iter_mut() {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            *byte = (x >> 24) as u8;
+        }
+        let tx = conn.unchecked_transaction().unwrap();
+        for _ in 0..2048 {
+            tx.execute("INSERT INTO t (v) VALUES (?1)", [&value])
+                .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
     fn staging<'a>(bmk: &'a [u8; 32], dir: &Path) -> Staging<'a> {
         Staging {
             bmk,
@@ -324,11 +348,14 @@ mod tests {
         assert_eq!(st.resume().unwrap(), journal);
     }
 
-    /// The mechanism dispatch chooses policies without exposing a policy
-    /// argument to callers: WholeDb is fixed-size while Filetree remains CDC
-    /// in the same capture journal.
+    /// Every mechanism chunks content-defined, and the dispatch chooses that
+    /// without exposing a policy argument to callers. Fixed page-aligned
+    /// chunking was measured against production and lost: publishing is bound
+    /// by per-object round trips rather than bandwidth, and CDC's mean chunk
+    /// is larger than any fixed size that would improve amplification, so
+    /// fixed boundaries cost cycle time to save bytes nobody is short of.
     #[test]
-    fn mechanism_routing_uses_fixed_for_whole_db_and_cdc_for_filetree() {
+    fn mechanism_routing_uses_content_defined_for_every_mechanism() {
         let tmp = tempdir("routing");
         let src = tmp.join("src");
         fs::create_dir_all(src.join("tree")).unwrap();
@@ -373,20 +400,28 @@ mod tests {
         let database = &journal.entries["mixed/db"][0];
         assert!(
             database.chunks.len() > 1,
-            "fixed routing test needs more than one database chunk"
+            "routing test needs more than one database chunk"
         );
-        for chunk in database.chunks.iter().take(database.chunks.len() - 1) {
-            assert_eq!(chunk.raw_len, FIXED_CHUNK as u64);
-        }
+        // The decisive assertion: a fixed policy would make every chunk but
+        // the tail exactly FIXED_CHUNK, so a single differing interior length
+        // proves the database took the content-defined path.
+        assert!(
+            database
+                .chunks
+                .iter()
+                .take(database.chunks.len() - 1)
+                .any(|chunk| chunk.raw_len != FIXED_CHUNK as u64),
+            "database chunks must be content-defined, not fixed-size"
+        );
     }
 
-    /// A warm map hit skips sealing every fixed-policy chunk, just as it does
-    /// for CDC chunks; this captures the unchanged database a second time.
+    /// A warm map hit skips sealing every whole-database chunk; this captures
+    /// the unchanged database a second time.
     #[test]
-    fn fixed_whole_db_capture_reuses_warm_dedup_map() {
+    fn whole_db_capture_reuses_warm_dedup_map() {
         let tmp = tempdir("fixed-dedup");
         let db = tmp.join("live.db");
-        make_db(&db, 50_000);
+        make_large_db(&db);
         let bmk = [0x45; 32];
         let first_staging = staging(&bmk, &tmp.join("first"));
         let first = first_staging
@@ -419,7 +454,7 @@ mod tests {
                 Some(&map),
             )
             .unwrap();
-        assert_eq!(minted, 0, "warm map hits must seal no fixed-policy chunks");
+        assert_eq!(minted, 0, "warm map hits must seal no chunks");
         assert!(second[0].chunks.iter().all(|chunk| !chunk.staged_locally));
     }
 
