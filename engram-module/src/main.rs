@@ -471,6 +471,14 @@ struct HealthSnapshot {
     staged_unpublished: u64,
     last_published: Option<u64>,
     cloud_configured: bool,
+    /// When this snapshot was computed. Because the cache refreshes only
+    /// when a run RETURNS, every field above is frozen for the whole
+    /// duration of a long publish — a multi-hour upload leaves
+    /// `last_published` and `staged_unpublished` reading their pre-run
+    /// values. Reporting the age lets a reader see that the numbers are
+    /// old instead of mistaking them for current, without the probe
+    /// touching the store. `None` before the first refresh.
+    computed_at: Option<std::time::Instant>,
 }
 
 /// How many consecutive stale-dedup-plan self-heal recaptures backup.run may
@@ -550,6 +558,13 @@ impl EngramState {
             "enrolled": snap.enrolled,
             "capturesRunning": captures_running,
             "stagedUnpublished": snap.staged_unpublished,
+            // How stale the counters above are. A long publish holds them
+            // at their pre-run values, so a large age means "ask
+            // backup.status", not "nothing is happening".
+            "snapshotAgeMs": snap
+                .computed_at
+                .map(|at| at.elapsed().as_millis() as u64)
+                .unwrap_or(0),
         });
         if let Some((method, age_ms)) = oldest_op {
             metrics["oldestOpMethod"] = json!(method);
@@ -574,6 +589,7 @@ impl EngramState {
             staged_unpublished: stats.staged_unpublished,
             last_published: stats.last_published,
             cloud_configured: cloud_configured(&json!({})),
+            computed_at: Some(std::time::Instant::now()),
         };
         if let Ok(mut guard) = self.health_cache.write() {
             *guard = snapshot;
@@ -9326,6 +9342,37 @@ mod tests {
         assert_eq!(metrics["enrolled"], json!(false));
         assert_eq!(metrics["capturesRunning"], json!(1));
         assert_eq!(metrics["stagedUnpublished"], json!(0));
+        // The counters are a snapshot, so the probe reports how old they
+        // are: a reader seeing a large age knows to ask backup.status
+        // rather than reading the frozen numbers as current.
+        assert!(
+            metrics["snapshotAgeMs"].is_u64(),
+            "health metrics must carry the snapshot age: {metrics}"
+        );
+    }
+
+    /// The health snapshot's reported age grows with real time and resets
+    /// when the cache is recomputed, so a stale gauge announces itself
+    /// instead of looking current. Non-vacuous: it fails if the age is
+    /// hard-coded or the refresh stops restamping.
+    #[test]
+    fn health_snapshot_age_tracks_staleness_and_resets_on_refresh() {
+        let state = EngramState::default();
+        state.refresh_health_cache();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let (_, aged) = state.health_report();
+        let aged_ms = aged["snapshotAgeMs"].as_u64().expect("age reported");
+        assert!(
+            aged_ms >= 25,
+            "a snapshot left to sit must report its age, got {aged_ms}ms"
+        );
+        state.refresh_health_cache();
+        let (_, fresh) = state.health_report();
+        let fresh_ms = fresh["snapshotAgeMs"].as_u64().expect("age reported");
+        assert!(
+            fresh_ms < aged_ms,
+            "recomputing the cache must restamp it: {fresh_ms}ms is not below {aged_ms}ms"
+        );
     }
 
     /// backup.status answers honestly; backup.run refuses with the
