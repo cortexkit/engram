@@ -22,7 +22,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::catalog::{CaptureMechanism, CapturePlan};
-use crate::chunker::Gear;
+use crate::chunker::{FixedChunker, Gear, StreamChunker};
 use crate::dedup::DedupMap;
 use crate::envelope::{open, seal, Encoding, EnvelopeError, ObjectContext, ObjectType};
 
@@ -127,6 +127,33 @@ impl From<EnvelopeError> for StageError {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ChunkPolicy {
+    ContentDefined,
+    Fixed256K,
+}
+
+enum ActiveChunker<'a> {
+    ContentDefined(StreamChunker<'a>),
+    Fixed256K(FixedChunker),
+}
+
+impl ActiveChunker<'_> {
+    fn feed(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
+        match self {
+            Self::ContentDefined(chunker) => chunker.feed(bytes),
+            Self::Fixed256K(chunker) => chunker.feed(bytes),
+        }
+    }
+
+    fn finish(self) -> Vec<Vec<u8>> {
+        match self {
+            Self::ContentDefined(chunker) => chunker.finish(),
+            Self::Fixed256K(chunker) => chunker.finish(),
+        }
+    }
+}
+
 impl Staging<'_> {
     fn ctx(&self, object_id: [u8; 16], object_type: ObjectType) -> ObjectContext {
         ObjectContext {
@@ -168,7 +195,15 @@ impl Staging<'_> {
                             .to_string_lossy()
                             .into_owned();
                         let mut fh = fs::File::open(&file)?;
-                        let mut item = self.stage_stream(&mut fh, mint_object_id, &gear, dedup)?;
+                        // Filetree data can shift after an insertion, so retain
+                        // content-defined boundaries for this mechanism.
+                        let mut item = self.stage_stream_with_policy(
+                            &mut fh,
+                            mint_object_id,
+                            &gear,
+                            ChunkPolicy::ContentDefined,
+                            dedup,
+                        )?;
                         item.path = rel;
                         items.push(item);
                     }
@@ -336,7 +371,27 @@ impl Staging<'_> {
         gear: &Gear,
         dedup: Option<&DedupMap>,
     ) -> Result<StagedItem, StageError> {
-        let mut stream = gear.stream();
+        self.stage_stream_with_policy(
+            reader,
+            mint_object_id,
+            gear,
+            ChunkPolicy::ContentDefined,
+            dedup,
+        )
+    }
+
+    fn stage_stream_with_policy(
+        &self,
+        reader: &mut dyn std::io::Read,
+        mint_object_id: &mut dyn FnMut() -> [u8; 16],
+        gear: &Gear,
+        policy: ChunkPolicy,
+        dedup: Option<&DedupMap>,
+    ) -> Result<StagedItem, StageError> {
+        let mut stream = match policy {
+            ChunkPolicy::ContentDefined => ActiveChunker::ContentDefined(gear.stream()),
+            ChunkPolicy::Fixed256K => ActiveChunker::Fixed256K(FixedChunker::new()),
+        };
         let mut hasher = blake3::Hasher::new();
         let mut chunks = Vec::new();
         let mut raw_len = 0u64;
@@ -375,7 +430,15 @@ impl Staging<'_> {
     ) -> Result<StagedItem, StageError> {
         let gear = Gear::derive(self.bmk);
         let mut fh = fs::File::open(file)?;
-        let mut item = self.stage_stream(&mut fh, mint_object_id, &gear, dedup)?;
+        // WholeDb snapshots are fixed-size SQLite pages in a fixed file; the
+        // mechanism therefore uses fixed 256 KiB chunking, never CDC.
+        let mut item = self.stage_stream_with_policy(
+            &mut fh,
+            mint_object_id,
+            &gear,
+            ChunkPolicy::Fixed256K,
+            dedup,
+        )?;
         item.path = "db".to_string();
         Ok(item)
     }
