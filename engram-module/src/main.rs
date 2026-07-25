@@ -520,26 +520,34 @@ fn saturation_status(
 ) -> serde_json::Value {
     let measurements = rows
         .iter()
-        .map(|row| {
-            let body_count = match kf.zip(ks) {
-                Some((kf, ks)) => {
-                    let staging_dir = kf.data_dir().join("staging").join(hex16(&row.pub_id));
-                    if staging_dir.is_dir() {
-                        // A present but malformed local manifest is a failed
-                        // cross-check, not permission to fall back to the
-                        // publish path's ledger copy.
-                        manifest_entry_count(row, kf, ks)
-                    } else {
-                        Some(row.entry_count)
-                    }
-                }
-                None => Some(row.entry_count),
-            };
+        .enumerate()
+        .map(|(index, row)| {
+            let is_latest = index + 1 == rows.len();
+            if !is_latest {
+                // Swept generations are history points only. Their timestamps
+                // remain useful for the interval trend, while their byte
+                // accounting is intentionally not fed to the predicate.
+                return engram_core::saturation::GenerationMeasurement {
+                    captured_at: row.created_at,
+                    ..Default::default()
+                };
+            }
+
+            // The newest sample determines the ratio. It must be cross-checked
+            // against the manifest body itself; when staging is gone or the
+            // manifest cannot be opened, None must reach classify unchanged.
+            let manifest_count = kf.zip(ks).and_then(|(kf, ks)| {
+                let staging_dir = kf.data_dir().join("staging").join(hex16(&row.pub_id));
+                staging_dir
+                    .is_dir()
+                    .then(|| manifest_entry_count(row, kf, ks))
+                    .flatten()
+            });
             engram_core::saturation::GenerationMeasurement {
                 captured_at: row.created_at,
                 uploaded_bytes: row.uploaded_bytes,
                 staged_bytes: Some(row.staged_bytes),
-                manifest_entry_count: body_count,
+                manifest_entry_count: manifest_count,
                 recorded_entry_count: Some(row.entry_count),
                 ..Default::default()
             }
@@ -9481,38 +9489,101 @@ mod tests {
         );
     }
 
-    fn metric_row(
-        seq: u64,
-        created_at: u64,
-        uploaded_bytes: Option<u64>,
-    ) -> engram_store::GenerationRow {
-        engram_store::GenerationRow {
-            device_seq: seq,
-            pub_id: [seq as u8; 16],
-            commit_hash: [seq as u8; 32],
-            manifest_object_id: [seq as u8; 16],
-            key_epoch: 0,
-            chunk_policy: engram_store::ChunkPolicy::ContentDefined,
-            entry_count: 1,
-            staged_bytes: 100,
-            uploaded_bytes,
-            created_at,
-            published: true,
-        }
+    #[test]
+    fn saturation_classification_reports_saturated_and_gated_states() {
+        let samples = [
+            engram_core::saturation::GenerationMeasurement {
+                captured_at: 0,
+                uploaded_bytes: Some(28),
+                staged_bytes: Some(100),
+                manifest_entry_count: Some(1),
+                recorded_entry_count: Some(1),
+                ..Default::default()
+            },
+            engram_core::saturation::GenerationMeasurement {
+                captured_at: 100,
+                uploaded_bytes: Some(41),
+                staged_bytes: Some(100),
+                manifest_entry_count: Some(1),
+                recorded_entry_count: Some(1),
+                ..Default::default()
+            },
+            engram_core::saturation::GenerationMeasurement {
+                captured_at: 300,
+                uploaded_bytes: Some(92),
+                staged_bytes: Some(100),
+                manifest_entry_count: Some(1),
+                recorded_entry_count: Some(1),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            engram_core::saturation::classify(&samples, false).state,
+            engram_core::saturation::SaturationState::Saturated
+        );
+        assert_eq!(
+            engram_core::saturation::classify(&samples, true).state,
+            engram_core::saturation::SaturationState::Gated
+        );
     }
 
     #[test]
-    fn saturation_status_reports_saturated_and_gated_states() {
-        let rows = [
-            metric_row(1, 0, Some(28)),
-            metric_row(2, 100, Some(41)),
-            metric_row(3, 300, Some(92)),
-        ];
-        let saturated = saturation_status(&rows, false, None, None);
-        assert_eq!(saturated["state"], "saturated");
-        assert_eq!(saturated["saturationRatio"], 0.92);
-        assert_eq!(saturated["intervalTrend"], "stretching");
-        assert_eq!(saturation_status(&rows, true, None, None)["state"], "gated");
+    fn saturation_status_does_not_fallback_when_latest_manifest_is_swept() {
+        let (path, state) = three_published_generations();
+        let mut rows = state
+            .store
+            .as_ref()
+            .unwrap()
+            .list_published_generations()
+            .unwrap();
+        for (index, row) in rows.iter_mut().enumerate() {
+            row.created_at = (index as u64) * 100;
+            row.staged_bytes = 100;
+            row.uploaded_bytes = Some(92);
+        }
+        let latest = rows.last().unwrap();
+        std::fs::remove_dir_all(path.join("staging").join(hex16(&latest.pub_id))).unwrap();
+        let ks = state.enrollment().unwrap();
+        let kf = state.keystore.as_ref().unwrap();
+        let report = saturation_status(&rows, false, Some(kf), Some(&ks));
+        assert_eq!(report["state"], "unknown");
+        assert_eq!(report["saturationRatio"], serde_json::Value::Null);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn saturation_status_uses_swept_history_when_latest_manifest_is_readable() {
+        let (path, state) = three_published_generations();
+        let mut rows = state
+            .store
+            .as_ref()
+            .unwrap()
+            .list_published_generations()
+            .unwrap();
+        let row_count = rows.len();
+        for (index, row) in rows.iter_mut().enumerate() {
+            row.created_at = (index as u64) * 100;
+            row.staged_bytes = 100;
+            row.uploaded_bytes = Some(92);
+            assert!(
+                index == row_count - 1 || !path.join("staging").join(hex16(&row.pub_id)).exists(),
+                "older published staging must be swept"
+            );
+        }
+        let ks = state.enrollment().unwrap();
+        let kf = state.keystore.as_ref().unwrap();
+        assert!(
+            manifest_entry_count(rows.last().unwrap(), kf, &ks).is_some(),
+            "latest staging must contain a readable manifest"
+        );
+        let report = saturation_status(&rows, false, Some(kf), Some(&ks));
+        assert!(
+            report["state"] == "healthy" || report["state"] == "saturated",
+            "readable latest plus swept history must remain classifiable: {report}"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
     }
 
     /// The enrollment adopts the CKCRED account identity: the JWT sub is
@@ -9875,6 +9946,33 @@ mod tests {
         )
         .unwrap();
         (path, state, source, descriptor)
+    }
+
+    fn three_published_generations() -> (std::path::PathBuf, EngramState) {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let capture = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+        for _ in 0..3 {
+            state.backup_run(&capture).unwrap();
+        }
+        let store = state.store.as_ref().unwrap();
+        let generations = store.list_unpublished_generations().unwrap();
+        assert_eq!(generations.len(), 3);
+        for generation in &generations {
+            store
+                .mark_generation_published_with_uploaded_bytes(
+                    generation.device_seq,
+                    generation.staged_bytes,
+                )
+                .unwrap();
+        }
+        for generation in &generations[..generations.len() - 1] {
+            std::fs::remove_dir_all(path.join("staging").join(hex16(&generation.pub_id))).unwrap();
+        }
+        (path, state)
     }
 
     fn staging_snapshot(

@@ -100,7 +100,7 @@ impl Default for SaturationReport {
     }
 }
 
-fn valid_accounting(sample: &GenerationMeasurement) -> bool {
+fn latest_accounting_is_trustworthy(sample: &GenerationMeasurement) -> bool {
     let Some(manifest_entries) = sample.manifest_entry_count else {
         return false;
     };
@@ -147,11 +147,14 @@ fn alarm_ratio(uploaded: u64, staged: u64) -> bool {
 
 /// Classify the newest completed generation.
 ///
-/// The input must be ordered by capture time. At least three trustworthy
-/// generations are needed: the latest interval is the leading signal, and it
+/// The input must be ordered by capture time. Only the newest sample's byte
+/// accounting is used for the ratio and therefore requires a real manifest
+/// cross-check. Older samples contribute timestamps only; requiring their
+/// swept byte records would make normal history permanently `unknown` and
+/// would tempt callers to substitute the ledger's own value. At least three
+/// timestamps are needed: the latest interval is the leading signal, and it
 /// must be compared with the interval before it. A gate is applied only after
-/// the data is valid, so a missing history record remains `unknown` even when
-/// a caller knows that capture is currently paused.
+/// the newest accounting and interval data are valid.
 pub fn classify(samples: &[GenerationMeasurement], capture_gated: bool) -> SaturationReport {
     let Some(latest) = samples.last() else {
         return SaturationReport::default();
@@ -159,7 +162,7 @@ pub fn classify(samples: &[GenerationMeasurement], capture_gated: bool) -> Satur
     let latest_values = match (
         latest.uploaded_bytes,
         latest.staged_bytes,
-        valid_accounting(latest),
+        latest_accounting_is_trustworthy(latest),
     ) {
         (Some(uploaded), Some(staged), true) => (uploaded, staged),
         _ => return SaturationReport::default(),
@@ -167,16 +170,9 @@ pub fn classify(samples: &[GenerationMeasurement], capture_gated: bool) -> Satur
 
     let mut intervals = Vec::with_capacity(samples.len().saturating_sub(1));
     for pair in samples.windows(2) {
-        if !valid_accounting(&pair[0]) || !valid_accounting(&pair[1]) {
-            return SaturationReport {
-                state: SaturationState::Unknown,
-                saturation_ratio: Some(ratio(latest_values.0, latest_values.1)),
-                uploaded_bytes: Some(latest_values.0),
-                staged_bytes: Some(latest_values.1),
-                sample_count: samples.len(),
-                ..Default::default()
-            };
-        }
+        // Older generations are history points only. Their swept accounting
+        // cannot affect the latest ratio, so do not require a cross-check for
+        // them; only their capture timestamps are needed for the trend.
         let interval = pair[1].captured_at.saturating_sub(pair[0].captured_at);
         if interval == 0 {
             return SaturationReport {
