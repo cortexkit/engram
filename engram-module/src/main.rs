@@ -473,6 +473,15 @@ struct HealthSnapshot {
     cloud_configured: bool,
 }
 
+/// How many consecutive stale-dedup-plan self-heal recaptures backup.run may
+/// take before it stops recapturing and reports a degraded state. Three rides
+/// out a transient reserve race (a pin momentarily delete-pending) while still
+/// halting a genuinely stale map within a handful of cadence ticks instead of
+/// recapturing forever — a backup that quietly recaptures on every attempt is
+/// indistinguishable from one that is working, which is the failure this bound
+/// exists to prevent.
+const MAX_CONSECUTIVE_STALE_DEDUP_SELF_HEALS: u32 = 3;
+
 #[derive(Default)]
 struct EngramState {
     store: Option<engram_store::EngramStore>,
@@ -481,6 +490,16 @@ struct EngramState {
     run_slot: std::sync::Mutex<Option<RunKind>>,
     active_run: std::sync::atomic::AtomicU8,
     health_cache: std::sync::RwLock<HealthSnapshot>,
+    /// Consecutive stale-dedup-plan self-heal recaptures taken without an
+    /// intervening successful publish, bounded by
+    /// MAX_CONSECUTIVE_STALE_DEDUP_SELF_HEALS. Past the bound backup.run stops
+    /// recapturing and surfaces a loud degraded state instead of livelocking.
+    /// Resets to zero on any successful publish. In-memory only: a restart
+    /// re-derives the map from the published head, clearing the stale condition
+    /// in every case except a published head that itself references dead cloud
+    /// objects — and that deeper fault re-trips the bound within a few ticks of
+    /// any restart, so it still surfaces rather than looping silently.
+    consecutive_stale_dedup_self_heals: std::sync::atomic::AtomicU32,
     /// In-flight management ops (corr → method + start instant). Health
     /// reports the oldest entry's age so a wedged op-serving path (e.g.
     /// the 30-minute reqwest connect hang) is visible in `ck health`
@@ -5432,53 +5451,6 @@ impl EngramState {
             getrandom::getrandom(&mut id).expect("OS CSPRNG");
             id
         };
-        // Capture every module in the set into ONE journal (one
-        // generation covers the fleet; entry_ids are already
-        // module-prefixed by the descriptor convention). The combined
-        // journal is re-written last, making it the resume authority.
-        let mut journal = engram_core::staging::Journal {
-            module_id: "fleet".to_string(),
-            complete: true,
-            ..Default::default()
-        };
-        for (module_id, plan, source_root) in &capture_set {
-            let one = staging
-                .capture_filetrees(plan, source_root, &mut mint)
-                .map_err(|e| {
-                    (
-                        "capture_failed".to_string(),
-                        format!("capture {module_id}: {e:?}"),
-                    )
-                })?;
-            for (entry_id, items) in one.entries {
-                journal.entries.insert(entry_id, items);
-            }
-            // Carry every module's skipped entries into the fleet
-            // journal so the honesty report is complete across modules.
-            for (entry_id, reason) in one.skipped {
-                journal.skipped.insert(entry_id, reason);
-            }
-        }
-        staging
-            .write_journal(&journal, &mut mint)
-            .map_err(|e| ("capture_failed".to_string(), format!("journal: {e:?}")))?;
-
-        // Wire lens of every staged object (upload set input).
-        let mut staged_wire: Vec<([u8; 16], u64)> = Vec::new();
-        let mut staged_bytes = 0u64;
-        for item in journal.entries.values().flatten() {
-            for c in &item.chunks {
-                let path = staging_dir.join(
-                    c.object_id
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<String>(),
-                );
-                let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                staged_wire.push((c.object_id, len));
-                staged_bytes += len;
-            }
-        }
 
         // Dedup map from the store blob (fail-open to empty — §5.3:
         // a missing/corrupt cache costs duplicate uploads, never
@@ -5503,17 +5475,26 @@ impl EngramState {
             })
             .unwrap_or_default();
         // Capture-time dedup truth: ALWAYS reset the map to the newest
-        // published head's manifest entries before building the publication.
-        // The map is warmed with this capture's own just-minted object ids and
-        // persisted BEFORE the publish runs; if that publish then fails for any
-        // reason other than stale_dedup_plan (e.g. quota exceeded, transient
-        // network), those unpublished ids stay in the map and poison the next
-        // capture (pin refused at reserve). Resetting to published truth every
-        // capture makes the map reflect ONLY cloud-live objects, so a failed
-        // publish can never corrupt the next one. The cost is one local
-        // manifest read per capture; the lost cross-unpublished-generation
-        // dedup is acceptable (duplicate uploads are waste, never incorrect).
-        // No published head (never-published account): keep the loaded map.
+        // published head's manifest entries before capture. The map is warmed
+        // with this capture's own just-minted object ids and persisted BEFORE
+        // the publish runs; if that publish then fails for any reason other
+        // than stale_dedup_plan (e.g. quota exceeded, transient network),
+        // those unpublished ids stay in the map and poison the next capture
+        // (pin refused at reserve). Resetting to published truth every capture
+        // makes the map reflect ONLY cloud-live objects, so a failed publish
+        // can never corrupt the next one. The cost is one local manifest read
+        // per capture; the lost cross-unpublished-generation dedup is
+        // acceptable (duplicate uploads are waste, never incorrect). No
+        // published head (never-published account): keep the loaded map.
+        //
+        // This reset (and the load above) runs BEFORE capture so the SAME map
+        // value can be threaded into capture — where a hit skips sealing — and
+        // then into the publication build. The publication plan is built from
+        // the very object that made the skips; nothing reloads the map between
+        // the skip decision and journal_to_entries. The cloud manifest read
+        // here mints a credential that is released when `rebuild_target`
+        // drops at the end of this preamble — capture never holds a credential
+        // handle that could expire while staging.
         if let Ok(Some(newest)) = store.newest_published_generation() {
             let rebuild_target = cloud_target_for_publish(params).ok().flatten();
             self.rebuild_dedup_map_from_published(store, kf, &ks, &newest, rebuild_target.as_ref());
@@ -5540,6 +5521,60 @@ impl EngramState {
                         }
                     }
                 }
+            }
+        }
+
+        // Capture every module in the set into ONE journal (one
+        // generation covers the fleet; entry_ids are already
+        // module-prefixed by the descriptor convention). The combined
+        // journal is re-written last, making it the resume authority.
+        let mut journal = engram_core::staging::Journal {
+            module_id: "fleet".to_string(),
+            complete: true,
+            ..Default::default()
+        };
+        for (module_id, plan, source_root) in &capture_set {
+            let one = staging
+                .capture_filetrees(plan, source_root, &mut mint, Some(&dedup))
+                .map_err(|e| {
+                    (
+                        "capture_failed".to_string(),
+                        format!("capture {module_id}: {e:?}"),
+                    )
+                })?;
+            for (entry_id, items) in one.entries {
+                journal.entries.insert(entry_id, items);
+            }
+            // Carry every module's skipped entries into the fleet
+            // journal so the honesty report is complete across modules.
+            for (entry_id, reason) in one.skipped {
+                journal.skipped.insert(entry_id, reason);
+            }
+        }
+        staging
+            .write_journal(&journal, &mut mint)
+            .map_err(|e| ("capture_failed".to_string(), format!("journal: {e:?}")))?;
+
+        // Wire lens of every locally-staged object (upload set input). A
+        // skipped chunk (dedup hit) has no staged wire — it is a pin on a
+        // remote object — so it contributes no length and is never stat'd.
+        let mut staged_wire: Vec<([u8; 16], u64)> = Vec::new();
+        let mut staged_bytes = 0u64;
+        for item in journal.entries.values().flatten() {
+            for c in &item.chunks {
+                let len = if c.staged_locally {
+                    let path = staging_dir.join(
+                        c.object_id
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect::<String>(),
+                    );
+                    std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+                } else {
+                    0
+                };
+                staged_wire.push((c.object_id, len));
+                staged_bytes += len;
             }
         }
 
@@ -5724,13 +5759,40 @@ impl EngramState {
             {
                 // A typed delete-pending/pin refusal invalidates the staged
                 // plan. publish_generation has already removed that row and
-                // its staging files; recapture once so backup.run repairs the
+                // its staging files; recapture so backup.run repairs the
                 // cache in the same management request instead of requiring a
-                // second operator invocation. A second refusal remains typed
-                // and bounded rather than recursing indefinitely.
+                // second operator invocation. The staleDedupRetry flag bounds
+                // recursion within a single request to one recapture.
+                //
+                // Bound the CONSECUTIVE self-heals across attempts too: a map
+                // that stays stale past MAX_CONSECUTIVE_STALE_DEDUP_SELF_HEALS
+                // recaptures is a livelock (recapture, refuse, recapture) that
+                // presents as CPU with no progress, so stop recapturing and
+                // surface a loud degraded state carrying the reason. The count
+                // resets on any successful publish.
+                let attempt = self
+                    .consecutive_stale_dedup_self_heals
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                    + 1;
+                if attempt > MAX_CONSECUTIVE_STALE_DEDUP_SELF_HEALS {
+                    return Err((
+                        "stale_dedup_plan_degraded".into(),
+                        format!(
+                            "the dedup map has stayed stale for {attempt} consecutive \
+                             capture attempts (latest: {message}); recapture is stopped \
+                             to avoid a livelock. The cloud may no longer hold objects \
+                             the published head references. Investigate the published \
+                             head and cloud store, then publish a healthy generation \
+                             to clear this degraded state."
+                        ),
+                    ));
+                }
                 let mut retry_params = params.clone();
                 retry_params["staleDedupRetry"] = json!(true);
-                eprintln!("engram: stale dedup plan; recapturing: {message}");
+                eprintln!(
+                    "engram: stale dedup plan; recapturing (attempt {attempt}/{}): {message}",
+                    MAX_CONSECUTIVE_STALE_DEDUP_SELF_HEALS
+                );
                 return self.backup_run_inner(&retry_params);
             }
             Err(error) => return Err(publish_phase_error(error)),
@@ -6474,6 +6536,11 @@ impl EngramState {
         store
             .mark_generation_published(generation.device_seq)
             .map_err(store_error)?;
+        // A successful publish proves the dedup plan was sound, so clear the
+        // consecutive-self-heal count; any degraded state lifts and the next
+        // stale plan starts its bound from zero.
+        self.consecutive_stale_dedup_self_heals
+            .store(0, std::sync::atomic::Ordering::Release);
         store
             .advance_journal_cursor(advanced_cursor.0, advanced_cursor.1)
             .map_err(store_error)?;
@@ -7997,6 +8064,7 @@ where
         active_run: Default::default(),
         health_cache: Default::default(),
         in_flight_ops: Default::default(),
+        consecutive_stale_dedup_self_heals: Default::default(),
     });
     state.refresh_health_cache();
 
@@ -10140,6 +10208,93 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
+    /// The stale-dedup self-heal recapture is bounded: a dedup map that stays
+    /// stale across MAX_CONSECUTIVE_STALE_DEDUP_SELF_HEALS capture attempts
+    /// stops recapturing and surfaces a loud degraded state instead of
+    /// livelocking, and a successful publish resets the count so the next stale
+    /// plan starts its bound from zero. The cloud refuses every reserve (sticky
+    /// "pin refused") so each inline publish fails stale_dedup_plan; one
+    /// recapture per backup.run is the self-heal under test. Non-vacuous:
+    /// remove the bound and every attempt returns the typed stale_dedup_plan
+    /// (recapture forever) and the degraded code never appears.
+    #[test]
+    fn stale_dedup_self_heal_is_bounded_and_resets_on_successful_publish() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        let jwt_path = path.join("account.jwt");
+        std::fs::write(&jwt_path, "fresh-jwt").unwrap();
+        let params = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "workerUrl": cloud.base_url,
+            "jwtPath": jwt_path,
+        });
+        // Every reserve refuses the pin → every inline publish fails
+        // stale_dedup_plan, across as many capture attempts as we drive.
+        cloud.set_op_reject_sticky(409, "pin refused: object not found");
+
+        let max = MAX_CONSECUTIVE_STALE_DEDUP_SELF_HEALS;
+        // The first `max` attempts each recapture once and return the typed
+        // error; the count climbs toward the bound.
+        for attempt in 1..=max {
+            let error = state.backup_run(&params).unwrap_err();
+            assert_eq!(
+                error.0, "stale_dedup_plan",
+                "attempt {attempt} must recapture and stay typed, got {error:?}"
+            );
+        }
+        // Past the bound: no recapture, a loud degraded state carrying the
+        // reason instead of another silent recapture.
+        let degraded = state.backup_run(&params).unwrap_err();
+        assert_eq!(
+            degraded.0, "stale_dedup_plan_degraded",
+            "past the bound the module must degrade, not recapture: {degraded:?}"
+        );
+        assert!(
+            degraded.1.contains("livelock"),
+            "degraded detail names the failure: {}",
+            degraded.1
+        );
+        // The degraded state persists while the map stays stale.
+        let still = state.backup_run(&params).unwrap_err();
+        assert_eq!(still.0, "stale_dedup_plan_degraded");
+
+        // A successful publish resets the bound. Stage one generation without
+        // publishing, then publish it against an accepting cloud.
+        cloud.clear_op_reject_sticky();
+        let mut capture_only = params.clone();
+        capture_only["captureOnly"] = json!(true);
+        state.backup_run(&capture_only).unwrap();
+        let gen = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        cloud.set_head(ks.device_pseudonym, gen.commit_hash);
+        let published = state
+            .backup_publish(&json!({
+                "workerUrl": cloud.base_url,
+                "jwtPath": jwt_path,
+                "generation": gen.device_seq,
+            }))
+            .unwrap();
+        assert_eq!(published["published"], json!(true));
+        assert_eq!(
+            state
+                .consecutive_stale_dedup_self_heals
+                .load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "a successful publish resets the self-heal count, so the next stale plan starts its bound from zero"
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
     /// Test 6 (Bug 1, scheduler input): unpublished_count drains to 0 after
     /// a publish sweeps the stale backlog (the scheduler backpressure input).
     #[test]
@@ -10550,6 +10705,7 @@ mod tests {
                 active_run: Default::default(),
                 health_cache: Default::default(),
                 in_flight_ops: Default::default(),
+                consecutive_stale_dedup_self_heals: Default::default(),
             },
         )
     }
@@ -11015,6 +11171,12 @@ mod tests {
         /// ops in the same ceremony succeed. Used to simulate the cloud DO
         /// refusing a pin on a stale dedup map ("pin refused").
         op_reject: SimReject,
+        /// When set, EVERY `/op` POST returns this (status, body) until
+        /// cleared — unlike `op_reject`, it is not consumed by one use.
+        /// Used to simulate a dedup map that stays stale across repeated
+        /// capture attempts (every reserve refuses the pin), which drives
+        /// the consecutive-self-heal bound.
+        op_reject_sticky: SimReject,
         /// When set, the first `/op` POST also deletes this path (one-shot).
         /// Used to yank a staged wire after intent/metadata binding but
         /// before the PUT loop reads it — the mid-stream staging_missing path.
@@ -11036,6 +11198,7 @@ mod tests {
             let head = std::sync::Arc::new(std::sync::Mutex::new(None));
             let generation = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
             let op_reject = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let op_reject_sticky = std::sync::Arc::new(std::sync::Mutex::new(None));
             let delete_on_first_op = std::sync::Arc::new(std::sync::Mutex::new(None));
             let stop = std::sync::Arc::new(AtomicBool::new(false));
             let thread_chain = std::sync::Arc::clone(&chain);
@@ -11044,6 +11207,7 @@ mod tests {
             let thread_head = std::sync::Arc::clone(&head);
             let thread_generation = std::sync::Arc::clone(&generation);
             let thread_reject = std::sync::Arc::clone(&op_reject);
+            let thread_reject_sticky = std::sync::Arc::clone(&op_reject_sticky);
             let thread_delete = std::sync::Arc::clone(&delete_on_first_op);
             let thread_stop = std::sync::Arc::clone(&stop);
             let thread = std::thread::spawn(move || {
@@ -11057,6 +11221,7 @@ mod tests {
                             &thread_head,
                             &thread_generation,
                             &thread_reject,
+                            &thread_reject_sticky,
                             &thread_delete,
                         ),
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -11077,6 +11242,7 @@ mod tests {
                 head,
                 generation,
                 op_reject,
+                op_reject_sticky,
                 delete_on_first_op,
                 stop,
                 thread: Some(thread),
@@ -11118,6 +11284,18 @@ mod tests {
             *self.op_reject.lock().unwrap() = Some((status, body.to_string()));
         }
 
+        /// Make EVERY `/op` POST return `(status, body)` until cleared (not
+        /// consumed by one use). Used to simulate a dedup map that stays
+        /// stale across repeated capture attempts.
+        fn set_op_reject_sticky(&self, status: u16, body: &str) {
+            *self.op_reject_sticky.lock().unwrap() = Some((status, body.to_string()));
+        }
+
+        /// Clear a sticky `/op` rejection so subsequent ops succeed.
+        fn clear_op_reject_sticky(&self) {
+            *self.op_reject_sticky.lock().unwrap() = None;
+        }
+
         /// Delete `path` when the first `/op` arrives (after local metadata
         /// binding, before object PUTs). One-shot.
         fn set_delete_on_first_op(&self, path: std::path::PathBuf) {
@@ -11145,6 +11323,7 @@ mod tests {
         head: &SimPublishedHead,
         generation: &SimGeneration,
         op_reject: &SimReject,
+        op_reject_sticky: &SimReject,
         delete_on_first_op: &SimDeleteOnOp,
     ) {
         use std::io::{Read, Write};
@@ -11330,6 +11509,19 @@ mod tests {
             // subsequent PUT loop exercises mid-stream staging_missing.
             if let Some(path) = delete_on_first_op.lock().unwrap().take() {
                 let _ = std::fs::remove_file(path);
+            }
+            // Test injection: a configured STICKY rejection (e.g. a 409 "pin
+            // refused" that persists across every reserve) surfaces first and
+            // is NOT consumed, so repeated capture attempts all fail the same
+            // way — driving the consecutive-self-heal bound.
+            if let Some((status, body)) = op_reject_sticky.lock().unwrap().clone() {
+                let response = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(body.as_bytes());
+                return;
             }
             // Test injection: a configured one-shot rejection (e.g. a 409
             // "pin refused" at reserve) surfaces before the normal 200 path.

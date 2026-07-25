@@ -22,6 +22,7 @@ use std::time::Duration;
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OpenFlags};
 
+use crate::dedup::DedupMap;
 use crate::staging::{StageError, StagedItem, Staging};
 
 #[derive(Debug)]
@@ -110,6 +111,7 @@ impl Staging<'_> {
         entry_id: &str,
         source_db: &Path,
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
+        dedup: Option<&DedupMap>,
     ) -> Result<Vec<StagedItem>, DbCaptureError> {
         fs::create_dir_all(&self.dir)?;
         let snap_dir = self.dir.join("snapshot");
@@ -124,7 +126,7 @@ impl Staging<'_> {
             let snap = snap_dir.join("db-snapshot");
             snapshot_db(source_db, &snap, Duration::from_secs(60))?;
             integrity_check(&snap)?;
-            let item = self.stage_file(entry_id, &snap, mint_object_id)?;
+            let item = self.stage_file(entry_id, &snap, mint_object_id, dedup)?;
             Ok(vec![item])
         })();
 
@@ -196,7 +198,7 @@ mod tests {
         let bmk = [5u8; 32];
         let st = staging(&bmk, &tmp.join("stage"));
         let mut ids = seq_ids();
-        let items = st.capture_whole_db("mod/db", &db, &mut ids).unwrap();
+        let items = st.capture_whole_db("mod/db", &db, &mut ids, None).unwrap();
         assert_eq!(items.len(), 1);
 
         // The plaintext snapshot dir is gone.
@@ -248,7 +250,9 @@ mod tests {
 
         let bmk = [6u8; 32];
         let st = staging(&bmk, &tmp.join("stage"));
-        let items = st.capture_whole_db("mod/db", &db, &mut seq_ids()).unwrap();
+        let items = st
+            .capture_whole_db("mod/db", &db, &mut seq_ids(), None)
+            .unwrap();
         assert!(!items.is_empty());
 
         // The live WAL file was not truncated/deleted by the capture.
@@ -280,7 +284,9 @@ mod tests {
             {"entry_id":"dbmod/db","class":"portable","mechanism":"whole-db","path":"state.db"}
         ]}"#;
         let p = crate::catalog::plan(descriptor).unwrap();
-        let journal = st.capture_filetrees(&p, &src, &mut seq_ids()).unwrap();
+        let journal = st
+            .capture_filetrees(&p, &src, &mut seq_ids(), None)
+            .unwrap();
         assert!(journal.complete);
 
         let items = &journal.entries["dbmod/db"];
@@ -331,7 +337,7 @@ mod tests {
 
         let bmk = [7u8; 32];
         let st = staging(&bmk, &tmp.join("stage"));
-        let result = st.capture_whole_db("mod/db", &db, &mut seq_ids());
+        let result = st.capture_whole_db("mod/db", &db, &mut seq_ids(), None);
         assert!(
             matches!(
                 result,
