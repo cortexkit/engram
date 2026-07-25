@@ -237,6 +237,7 @@ mod tests {
                     object_id: [2; 16],
                     digest: [3; 32],
                     raw_len: 10,
+                    staged_locally: true,
                 }],
             }],
         );

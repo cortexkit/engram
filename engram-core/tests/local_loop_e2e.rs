@@ -113,7 +113,9 @@ fn backup_then_restore_round_trips_byte_identical() {
         n += 1;
         n.to_le_bytes()
     };
-    let journal = staging.capture_filetrees(&p, &src_root, &mut ids).unwrap();
+    let journal = staging
+        .capture_filetrees(&p, &src_root, &mut ids, None)
+        .unwrap();
 
     // ---- journal → signed commit + intent --------------------------------
     let key = SigningKey::from_bytes(&[7; 32]);

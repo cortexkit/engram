@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 
 use crate::catalog::{CaptureMechanism, CapturePlan};
 use crate::chunker::Gear;
+use crate::dedup::DedupMap;
 use crate::envelope::{open, seal, Encoding, EnvelopeError, ObjectContext, ObjectType};
 
 /// One chunk reference in the would-be commit body (§6.1a Item.chunks).
@@ -32,6 +33,22 @@ pub struct ChunkRef {
     /// BLAKE3 of the chunk plaintext (§6.0 ObjRef).
     pub digest: [u8; 32],
     pub raw_len: u64,
+    /// True when this chunk's sealed ciphertext was written to the staging
+    /// dir; false when a dedup-map hit skipped sealing and `object_id` is
+    /// the remembered REMOTE object the map already holds. The durability
+    /// barrier fsyncs only the locally-written chunks: a skipped chunk has
+    /// no local file — it is durable as a published cloud object. An absent
+    /// field deserializes as true (the safe value), so every referenced
+    /// chunk is treated as local and fsynced.
+    #[serde(default = "default_staged_locally")]
+    pub staged_locally: bool,
+}
+
+/// Serde default for `ChunkRef::staged_locally`: assume local. True is the
+/// safe value — it makes the barrier fsync every chunk a journal references,
+/// which is exactly right when the field carries no information.
+fn default_staged_locally() -> bool {
+    true
 }
 
 /// One captured item (§6.1a Item, filetree subset).
@@ -62,7 +79,7 @@ pub struct PublicationPlan {
 
 /// The staging journal: the would-be commit body plus enough state to
 /// resume (§7 STAGED). Serialized, then sealed under the INDEX role.
-#[derive(Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Journal {
     pub module_id: String,
     pub entries: BTreeMap<String, Vec<StagedItem>>,
@@ -130,6 +147,7 @@ impl Staging<'_> {
         plan: &CapturePlan,
         source_root: &Path,
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
+        dedup: Option<&DedupMap>,
     ) -> Result<Journal, StageError> {
         fs::create_dir_all(&self.dir)?;
         let gear = Gear::derive(self.bmk);
@@ -150,7 +168,7 @@ impl Staging<'_> {
                             .to_string_lossy()
                             .into_owned();
                         let mut fh = fs::File::open(&file)?;
-                        let mut item = self.stage_stream(&mut fh, mint_object_id, &gear)?;
+                        let mut item = self.stage_stream(&mut fh, mint_object_id, &gear, dedup)?;
                         item.path = rel;
                         items.push(item);
                     }
@@ -163,7 +181,7 @@ impl Staging<'_> {
                     // plaintext snapshot is deleted before this returns.
                     let db_path = source_root.join(&entry.rel_path);
                     let items = self
-                        .capture_whole_db(&entry.entry_id, &db_path, mint_object_id)
+                        .capture_whole_db(&entry.entry_id, &db_path, mint_object_id, dedup)
                         .map_err(|e| {
                             StageError::Io(std::io::Error::other(format!(
                                 "{}: whole-db capture: {e:?}",
@@ -216,11 +234,32 @@ impl Staging<'_> {
     /// flushed in one batch by `sync_staged_chunks` before the journal
     /// commit point — see that method for the crash contract. (Inlining
     /// an fsync per chunk serialized ~1000 syscalls per GB of capture.)
+    ///
+    /// The dedup key is the plaintext digest, so it is computed FIRST. A
+    /// hit against `dedup` skips the compress/encrypt/write entirely and
+    /// records the remembered remote object id; the publication plan is
+    /// built from that same map, so it pins the same id and the skipped
+    /// chunk is never sealed for nothing. A miss (or no map) seals and
+    /// stages the chunk normally. The map is an optimization input only:
+    /// `None` or an absent digest degrades to seal-everything and can never
+    /// fail capture.
     fn seal_chunk(
         &self,
         piece: &[u8],
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
+        dedup: Option<&DedupMap>,
     ) -> Result<ChunkRef, StageError> {
+        let digest = *blake3::hash(piece).as_bytes();
+        if let Some(map) = dedup {
+            if let Some(row) = map.lookup(&digest) {
+                return Ok(ChunkRef {
+                    object_id: row.object_id,
+                    digest,
+                    raw_len: piece.len() as u64,
+                    staged_locally: false,
+                });
+            }
+        }
         let object_id = mint_object_id();
         let wire = seal(
             self.bmk,
@@ -233,37 +272,48 @@ impl Staging<'_> {
         fh.write_all(&wire)?;
         Ok(ChunkRef {
             object_id,
-            digest: *blake3::hash(piece).as_bytes(),
+            digest,
             raw_len: piece.len() as u64,
+            staged_locally: true,
         })
     }
 
-    /// STAGED durability barrier. Fsyncs every sealed chunk file the
-    /// journal references, then fsyncs the staging directory so the
-    /// freshly-created chunk dentries are durable too. Called once,
-    /// after ALL chunks are sealed and BEFORE the journal commit point
-    /// is written by `write_journal`.
+    /// STAGED durability barrier. Fsyncs every locally-staged chunk file
+    /// the journal references, then fsyncs the staging directory so the
+    /// freshly-created chunk dentries are durable too. Called once, after
+    /// ALL chunks are sealed and BEFORE the journal commit point is written
+    /// by `write_journal`.
     ///
-    /// Crash contract (unchanged from the old per-chunk fsync): the
-    /// journal is the commit point. Once `write_journal`'s fsyncs make
-    /// the journal durable, every chunk it references is provably
-    /// durable as well, because this barrier ran first. A crash before
-    /// the journal write leaves no/incomplete journal, which `resume`
-    /// discards — so the chunks (fsynced or not) are irrelevant on that
-    /// side. Batching the fsyncs here instead of one-per-chunk inline
-    /// lets the filesystem pipeline the writebacks.
+    /// Crash contract: the journal is the commit point. Once `write_journal`'s
+    /// fsyncs make the journal durable, every chunk it references is provably
+    /// durable — a locally-staged chunk because this barrier fsynced it first,
+    /// a skipped chunk (dedup hit, no local file) because it is a published
+    /// cloud object, durable remotely. A crash before the journal write leaves
+    /// no/incomplete journal, which `resume` discards, so the chunks (fsynced
+    /// or not) are irrelevant on that side. Batching the fsyncs here instead of
+    /// one-per-chunk inline lets the filesystem pipeline the writebacks.
     fn sync_staged_chunks(&self, journal: &Journal) -> Result<(), StageError> {
         for item in journal.entries.values().flatten() {
             for chunk in &item.chunks {
+                // Fsync only the chunks sealed into this staging dir. A
+                // skipped chunk (dedup hit) has no local file — opening it
+                // would ENOENT — and needs no barrier: it is a published
+                // cloud object, durable remotely. Crash contract: a durable
+                // journal implies every LOCALLY-STAGED chunk is durable
+                // (fsynced here), and every skipped chunk is durable as a
+                // published cloud object, because a skip is only ever taken
+                // against a digest the dedup map (cloud truth) already holds.
+                if !chunk.staged_locally {
+                    continue;
+                }
                 let fh = fs::File::open(self.dir.join(hex(&chunk.object_id)))?;
                 fh.sync_all()?;
             }
         }
         // Fsync the staging directory itself so the chunk dentries are
         // durable alongside their data (a file-data fsync does not
-        // guarantee the directory entry that names the file — a latent
-        // gap the old per-chunk path never closed). Unix-only: opening
-        // a directory for fsync is not portable (Windows/wasm); the
+        // guarantee the directory entry that names the file). Unix-only:
+        // opening a directory for fsync is not portable (Windows/wasm); the
         // chunk-data fsyncs above are the load-bearing guarantee and run
         // on every platform.
         #[cfg(unix)]
@@ -284,6 +334,7 @@ impl Staging<'_> {
         reader: &mut dyn std::io::Read,
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         gear: &Gear,
+        dedup: Option<&DedupMap>,
     ) -> Result<StagedItem, StageError> {
         let mut stream = gear.stream();
         let mut hasher = blake3::Hasher::new();
@@ -298,11 +349,11 @@ impl Staging<'_> {
             raw_len += n as u64;
             hasher.update(&buf[..n]);
             for piece in stream.feed(&buf[..n]) {
-                chunks.push(self.seal_chunk(&piece, mint_object_id)?);
+                chunks.push(self.seal_chunk(&piece, mint_object_id, dedup)?);
             }
         }
         for piece in stream.finish() {
-            chunks.push(self.seal_chunk(&piece, mint_object_id)?);
+            chunks.push(self.seal_chunk(&piece, mint_object_id, dedup)?);
         }
         Ok(StagedItem {
             path: String::new(),
@@ -320,10 +371,11 @@ impl Staging<'_> {
         _entry_id: &str,
         file: &Path,
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
+        dedup: Option<&DedupMap>,
     ) -> Result<StagedItem, StageError> {
         let gear = Gear::derive(self.bmk);
         let mut fh = fs::File::open(file)?;
-        let mut item = self.stage_stream(&mut fh, mint_object_id, &gear)?;
+        let mut item = self.stage_stream(&mut fh, mint_object_id, &gear, dedup)?;
         item.path = "db".to_string();
         Ok(item)
     }
@@ -535,7 +587,7 @@ mod whole_db_tests {
             n += 1;
             n.to_le_bytes()
         };
-        let journal = staging.capture_filetrees(&p, &src, &mut ids).unwrap();
+        let journal = staging.capture_filetrees(&p, &src, &mut ids, None).unwrap();
 
         assert_eq!(journal.entries.len(), 2);
         assert_eq!(journal.entries["mixed/tree"].len(), 1);
@@ -617,7 +669,9 @@ mod sweep_tests {
             n += 1;
             n.to_le_bytes()
         };
-        staging.capture_filetrees(&plan, &src, &mut mint).unwrap();
+        staging
+            .capture_filetrees(&plan, &src, &mut mint, None)
+            .unwrap();
 
         // (b) CAPTURING crash: chunks but no journal.
         let crashed = mk("crashed");
@@ -643,7 +697,9 @@ mod sweep_tests {
             n2 += 1;
             n2.to_le_bytes()
         };
-        other.capture_filetrees(&plan, &src, &mut mint2).unwrap();
+        other
+            .capture_filetrees(&plan, &src, &mut mint2, None)
+            .unwrap();
 
         let removed = Staging::sweep_staging_root(&root, &bmk, [1; 16], [2; 16], 0);
 
@@ -687,7 +743,9 @@ mod sweep_tests {
             n += 1;
             n.to_le_bytes()
         };
-        let journal = staging.capture_filetrees(&plan, &src, &mut ids).unwrap();
+        let journal = staging
+            .capture_filetrees(&plan, &src, &mut ids, None)
+            .unwrap();
 
         // The filetree entry captured; the owner-export entry is SKIPPED
         // WITH A REASON, not absent-without-trace.
@@ -698,5 +756,384 @@ mod sweep_tests {
             "owner-export skip must be visible, got {:?}",
             journal.skipped
         );
+    }
+}
+
+#[cfg(test)]
+mod dedup_skip_tests {
+    //! Capture-time dedup: consulting the map BEFORE sealing turns a hit
+    //! into a skip (a hash + lookup) instead of a compress + encrypt +
+    //! write + fsync that publication would discard. These tests pin the
+    //! load-bearing properties: the publication plan is unchanged by
+    //! skipping, skipping does no local work, an absent/empty map degrades
+    //! to seal-everything, the durability barrier narrows to the locally
+    //! staged set, and journals written before the `staged_locally` field
+    //! still fsync everything they reference.
+
+    use super::*;
+    use crate::dedup::{DedupMap, MapRow};
+    use crate::publish::journal_to_entries;
+
+    fn tempdir(label: &str) -> PathBuf {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let d = std::env::temp_dir().join(format!(
+            "engram-skip-{label}-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn staging<'a>(bmk: &'a [u8; 32], dir: PathBuf) -> Staging<'a> {
+        Staging {
+            bmk,
+            account_id: [0xA1; 16],
+            keyset_id: [0xB2; 16],
+            key_epoch: 0,
+            dir,
+        }
+    }
+
+    fn seq_minter() -> impl FnMut() -> [u8; 16] {
+        let mut n: u128 = 0;
+        move || {
+            n += 1;
+            n.to_le_bytes()
+        }
+    }
+
+    /// Pseudo-random bytes large enough to chunk into several pieces under
+    /// the gear chunker, so a capture mixes more than one chunk.
+    fn random_bytes(len: usize, mut seed: u64) -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed as u8
+            })
+            .collect()
+    }
+
+    /// One filetree entry over a single multi-chunk file.
+    fn write_source(label: &str) -> (PathBuf, crate::catalog::CapturePlan) {
+        let src = tempdir(label);
+        fs::create_dir_all(src.join("tree")).unwrap();
+        fs::write(src.join("tree/data.bin"), random_bytes(1_500_000, 0xC0FFEE)).unwrap();
+        let plan = crate::catalog::plan(
+            r#"{"schema_version":1,"module_id":"m","entries":[
+                {"entry_id":"m/tree","class":"portable","mechanism":"filetree","path":"tree"}
+            ]}"#,
+        )
+        .unwrap();
+        (src, plan)
+    }
+
+    fn all_chunks(journal: &Journal) -> Vec<ChunkRef> {
+        journal
+            .entries
+            .values()
+            .flatten()
+            .flat_map(|i| i.chunks.iter().cloned())
+            .collect()
+    }
+
+    /// Count chunk files in a staging dir (everything but the two journal
+    /// commit-marker files).
+    fn chunk_file_count(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name != "journal.bin" && name != "journal.id")
+            .count()
+    }
+
+    /// The central correctness claim: skipping changes nothing about the
+    /// publication plan. For the same map, the DedupSplit built from a
+    /// skip-capture journal is field-for-field identical to the one built
+    /// from the seal-everything journal of the same source — same entries,
+    /// same upload ids, same pin ids. The seal-everything journal is the
+    /// skip journal with each skipped chunk given the freshly-sealed local
+    /// object id today's path would have minted (which the publication
+    /// lookup discards in favour of the remote pin).
+    #[test]
+    fn skip_produces_the_same_dedup_split_as_seal_everything() {
+        let bmk = [0x42u8; 32];
+        let (src, plan) = write_source("eq");
+
+        // Learn the chunk digests with a seal-everything capture, then hit
+        // the FIRST chunk only — the journal must mix one pin with uploads.
+        let learned = staging(&bmk, tempdir("eq-learn"))
+            .capture_filetrees(&plan, &src, &mut seq_minter(), None)
+            .unwrap();
+        let chunks = all_chunks(&learned);
+        assert!(chunks.len() >= 2, "multi-chunk source required");
+        let remote_id = [0xEE; 16];
+        let mut map = DedupMap::default();
+        map.insert(
+            chunks[0].digest,
+            MapRow {
+                object_id: remote_id,
+                encoding_id: 1,
+                key_epoch: 0,
+                raw_len: chunks[0].raw_len,
+            },
+        );
+
+        let journal_skip = staging(&bmk, tempdir("eq-skip"))
+            .capture_filetrees(&plan, &src, &mut seq_minter(), Some(&map))
+            .unwrap();
+        // The hit chunk really skipped (remote id, not local).
+        let skip_chunks = all_chunks(&journal_skip);
+        assert!(!skip_chunks[0].staged_locally);
+        assert_eq!(skip_chunks[0].object_id, remote_id);
+
+        // Today's seal-everything journal: identical except the skipped
+        // chunk carries a freshly-sealed local id (discarded downstream).
+        let mut journal_seal = journal_skip.clone();
+        let mut fresh: u128 = 0x00AA_0000;
+        for item in journal_seal.entries.values_mut().flatten() {
+            for c in item.chunks.iter_mut() {
+                if !c.staged_locally {
+                    fresh += 1;
+                    c.object_id = fresh.to_le_bytes();
+                    c.staged_locally = true;
+                }
+            }
+        }
+
+        let split_skip = journal_to_entries(&journal_skip, &map, 0, 123);
+        let split_seal = journal_to_entries(&journal_seal, &map, 0, 123);
+
+        assert_eq!(split_skip.entries, split_seal.entries, "entries diverged");
+        assert_eq!(
+            split_skip.upload_ids, split_seal.upload_ids,
+            "upload set diverged"
+        );
+        assert_eq!(split_skip.pin_ids, split_seal.pin_ids, "pin set diverged");
+        assert_eq!(
+            split_skip.pin_ids,
+            vec![remote_id],
+            "hit pins the remote id"
+        );
+        assert_eq!(
+            split_skip.upload_ids.len(),
+            chunks.len() - 1,
+            "every non-hit chunk uploads"
+        );
+    }
+
+    /// A source whose chunks are ALL in the map seals nothing: no chunk
+    /// files land in the staging dir, yet the journal still references
+    /// every chunk under its remembered remote id.
+    #[test]
+    fn skip_writes_no_chunk_files_for_hits() {
+        let bmk = [0x43u8; 32];
+        let (src, plan) = write_source("allhits");
+
+        let learned = staging(&bmk, tempdir("ah-learn"))
+            .capture_filetrees(&plan, &src, &mut seq_minter(), None)
+            .unwrap();
+        let chunks = all_chunks(&learned);
+        assert!(!chunks.is_empty());
+
+        // Map every chunk digest to a distinct remembered remote id.
+        let mut map = DedupMap::default();
+        let mut remote = 0xB0u128;
+        let mut expected: std::collections::BTreeMap<[u8; 32], [u8; 16]> =
+            std::collections::BTreeMap::new();
+        for c in &chunks {
+            remote += 1;
+            let id = remote.to_le_bytes();
+            map.insert(
+                c.digest,
+                MapRow {
+                    object_id: id,
+                    encoding_id: 1,
+                    key_epoch: 0,
+                    raw_len: c.raw_len,
+                },
+            );
+            expected.insert(c.digest, id);
+        }
+
+        let st = staging(&bmk, tempdir("ah-skip"));
+        let journal = st
+            .capture_filetrees(&plan, &src, &mut seq_minter(), Some(&map))
+            .unwrap();
+
+        assert_eq!(
+            chunk_file_count(&st.dir),
+            0,
+            "every chunk hit; nothing may be sealed locally"
+        );
+        for c in all_chunks(&journal) {
+            assert!(!c.staged_locally, "hit chunk must be marked skipped");
+            assert_eq!(
+                c.object_id, expected[&c.digest],
+                "skipped chunk records the remembered remote id"
+            );
+        }
+    }
+
+    /// An absent map (offline capture) and an empty map both degrade to
+    /// exactly today's seal-everything behaviour: identical chunk refs
+    /// (digest, length, local flag) and the same sealed file set. Object
+    /// ids and nonces are random by design and are deliberately not
+    /// asserted on.
+    #[test]
+    fn none_and_empty_map_degrade_to_seal_everything() {
+        let bmk = [0x44u8; 32];
+        let (src, plan) = write_source("degrade");
+
+        let st_none = staging(&bmk, tempdir("dg-none"));
+        let j_none = st_none
+            .capture_filetrees(&plan, &src, &mut seq_minter(), None)
+            .unwrap();
+        let st_empty = staging(&bmk, tempdir("dg-empty"));
+        let j_empty = st_empty
+            .capture_filetrees(&plan, &src, &mut seq_minter(), Some(&DedupMap::default()))
+            .unwrap();
+
+        let refs = |j: &Journal| -> Vec<([u8; 32], u64, bool)> {
+            all_chunks(j)
+                .iter()
+                .map(|c| (c.digest, c.raw_len, c.staged_locally))
+                .collect()
+        };
+        assert_eq!(
+            refs(&j_none),
+            refs(&j_empty),
+            "None and empty map must chunk identically"
+        );
+        assert!(
+            all_chunks(&j_none).iter().all(|c| c.staged_locally),
+            "None map seals everything locally"
+        );
+        assert!(
+            all_chunks(&j_empty).iter().all(|c| c.staged_locally),
+            "empty map seals everything locally"
+        );
+        let n = all_chunks(&j_none).len();
+        assert_eq!(
+            chunk_file_count(&st_none.dir),
+            n,
+            "None map writes every chunk"
+        );
+        assert_eq!(
+            chunk_file_count(&st_empty.dir),
+            n,
+            "empty map writes every chunk"
+        );
+    }
+
+    /// A journal that mixes skipped and locally-staged chunks passes the
+    /// durability barrier without error (the barrier must not try to open
+    /// a skipped chunk's nonexistent file) and is accepted by resume.
+    #[test]
+    fn mixed_journal_barrier_fsyncs_only_local_chunks_and_resumes() {
+        let bmk = [0x45u8; 32];
+        let (src, plan) = write_source("mixed");
+
+        let learned = staging(&bmk, tempdir("mx-learn"))
+            .capture_filetrees(&plan, &src, &mut seq_minter(), None)
+            .unwrap();
+        let chunks = all_chunks(&learned);
+        assert!(chunks.len() >= 2);
+        // Hit the first chunk only → a genuine mix of skipped and staged.
+        let mut map = DedupMap::default();
+        map.insert(
+            chunks[0].digest,
+            MapRow {
+                object_id: [0x99; 16],
+                encoding_id: 1,
+                key_epoch: 0,
+                raw_len: chunks[0].raw_len,
+            },
+        );
+
+        let st = staging(&bmk, tempdir("mx-skip"));
+        let journal = st
+            .capture_filetrees(&plan, &src, &mut seq_minter(), Some(&map))
+            .unwrap();
+        assert!(journal.complete);
+
+        let mixed = all_chunks(&journal);
+        assert!(
+            mixed.iter().any(|c| !c.staged_locally),
+            "has a skipped chunk"
+        );
+        assert!(mixed.iter().any(|c| c.staged_locally), "has a local chunk");
+
+        // The barrier iterates only locally-staged chunks; opening a skipped
+        // chunk's absent file would fail, so a clean run proves the narrowing.
+        st.sync_staged_chunks(&journal).unwrap();
+        // Only the non-hit chunks were written.
+        assert_eq!(chunk_file_count(&st.dir), chunks.len() - 1);
+        // The mixed journal is the resume authority.
+        assert_eq!(st.resume().unwrap(), journal);
+    }
+
+    /// A journal serialized by the pre-field format (no `staged_locally`
+    /// member) still deserializes — every chunk defaults to staged-locally
+    /// — and still drives the barrier to fsync every referenced chunk. The
+    /// old-format JSON is constructed by hand, not round-tripped through
+    /// the new struct.
+    #[test]
+    fn old_format_journal_defaults_to_fsync_everything() {
+        let bmk = [0x46u8; 32];
+        let (src, plan) = write_source("compat");
+        let st = staging(&bmk, tempdir("bc"));
+        let journal = st
+            .capture_filetrees(&plan, &src, &mut seq_minter(), None)
+            .unwrap();
+        let chunks = all_chunks(&journal);
+        assert!(!chunks.is_empty());
+
+        // Hand-build old-format chunk objects: object_id + digest + raw_len
+        // ONLY, no staged_locally member. They reference the real staged
+        // files so the barrier has something to fsync.
+        let chunks_json = chunks
+            .iter()
+            .map(|c| {
+                format!(
+                    r#"{{"object_id":[{}],"digest":[{}],"raw_len":{}}}"#,
+                    c.object_id
+                        .iter()
+                        .map(|b| b.to_string())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    c.digest
+                        .iter()
+                        .map(|b| b.to_string())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    c.raw_len
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let old_json = format!(
+            r#"{{"module_id":"m","entries":{{"m/tree":[{{"path":"data.bin","raw_len":0,"digest":[{}],"chunks":[{}]}}]}},"skipped":{{}},"complete":true}}"#,
+            vec!["0"; 32].join(","),
+            chunks_json
+        );
+        // Sanity: the constructed JSON really omits the new field.
+        assert!(!old_json.contains("staged_locally"));
+
+        let old: Journal = serde_json::from_str(&old_json).unwrap();
+        assert!(
+            all_chunks(&old).iter().all(|c| c.staged_locally),
+            "absent field defaults to staged-locally (the safe value)"
+        );
+        // Every referenced chunk is a real staged file, so the barrier
+        // fsyncs them all without error.
+        st.sync_staged_chunks(&old).unwrap();
     }
 }
