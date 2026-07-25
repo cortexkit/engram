@@ -140,6 +140,8 @@ impl Staging<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chunker::FIXED_CHUNK;
+    use crate::dedup::{DedupMap, MapRow};
     use crate::staging::Staging;
 
     fn tempdir(label: &str) -> std::path::PathBuf {
@@ -320,6 +322,105 @@ mod tests {
 
         // Journal committed last; resume accepts.
         assert_eq!(st.resume().unwrap(), journal);
+    }
+
+    /// The mechanism dispatch chooses policies without exposing a policy
+    /// argument to callers: WholeDb is fixed-size while Filetree remains CDC
+    /// in the same capture journal.
+    #[test]
+    fn mechanism_routing_uses_fixed_for_whole_db_and_cdc_for_filetree() {
+        let tmp = tempdir("routing");
+        let src = tmp.join("src");
+        fs::create_dir_all(src.join("tree")).unwrap();
+        let mut x = 31u64;
+        let filetree_bytes: Vec<u8> = (0..(8 * FIXED_CHUNK + 17))
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        fs::write(src.join("tree/data.bin"), filetree_bytes).unwrap();
+        make_db(&src.join("state.db"), 50_000);
+
+        let descriptor = r#"{"schema_version":1,"module_id":"mixed","entries":[
+            {"entry_id":"mixed/tree","class":"portable","mechanism":"filetree","path":"tree"},
+            {"entry_id":"mixed/db","class":"portable","mechanism":"whole-db","path":"state.db"}
+        ]}"#;
+        let st = staging(&[0x44; 32], &tmp.join("stage"));
+        let journal = st
+            .capture_filetrees(
+                &crate::catalog::plan(descriptor).unwrap(),
+                &src,
+                &mut seq_ids(),
+                None,
+            )
+            .unwrap();
+        let filetree = &journal.entries["mixed/tree"][0];
+        assert!(
+            filetree.chunks.len() > 1,
+            "CDC routing test needs more than one filetree chunk"
+        );
+        assert!(
+            filetree
+                .chunks
+                .iter()
+                .any(|chunk| chunk.raw_len != FIXED_CHUNK as u64),
+            "filetree chunks must retain content-defined sizes"
+        );
+
+        let database = &journal.entries["mixed/db"][0];
+        assert!(
+            database.chunks.len() > 1,
+            "fixed routing test needs more than one database chunk"
+        );
+        for chunk in database.chunks.iter().take(database.chunks.len() - 1) {
+            assert_eq!(chunk.raw_len, FIXED_CHUNK as u64);
+        }
+    }
+
+    /// A warm map hit skips sealing every fixed-policy chunk, just as it does
+    /// for CDC chunks; this captures the unchanged database a second time.
+    #[test]
+    fn fixed_whole_db_capture_reuses_warm_dedup_map() {
+        let tmp = tempdir("fixed-dedup");
+        let db = tmp.join("live.db");
+        make_db(&db, 50_000);
+        let bmk = [0x45; 32];
+        let first_staging = staging(&bmk, &tmp.join("first"));
+        let first = first_staging
+            .capture_whole_db("mod/db", &db, &mut seq_ids(), None)
+            .unwrap();
+        assert!(first[0].chunks.len() > 1);
+
+        let mut map = DedupMap::default();
+        for chunk in &first[0].chunks {
+            map.insert(
+                chunk.digest,
+                MapRow {
+                    object_id: chunk.object_id,
+                    encoding_id: 1,
+                    key_epoch: 0,
+                    raw_len: chunk.raw_len,
+                },
+            );
+        }
+        let second_staging = staging(&bmk, &tmp.join("second"));
+        let mut minted = 0;
+        let second = second_staging
+            .capture_whole_db(
+                "mod/db",
+                &db,
+                &mut || {
+                    minted += 1;
+                    [minted; 16]
+                },
+                Some(&map),
+            )
+            .unwrap();
+        assert_eq!(minted, 0, "warm map hits must seal no fixed-policy chunks");
+        assert!(second[0].chunks.iter().all(|chunk| !chunk.staged_locally));
     }
 
     /// A corrupted source fails the integrity gate and leaves no
