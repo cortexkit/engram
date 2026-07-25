@@ -52,6 +52,7 @@
 - `engram-core/src/ulid.rs`: Strict Crockford-base32 ULID codec mapping CKCRED identities.
 - `engram-core/src/jwt.rs`: JWKS validation, JWT token verification, and engram-enable attestation decoding.
 - `engram-core/src/worker_token.rs`: Standing device-key worker token minting, lifetime management, and claims verification.
+- `engram-core/src/cloud/gateway.rs`: Account gateway state machine enforcing signed mutations, CAS head advancement, publication reservation settlement, retention schedules, and paged snapshot generation.
 - `engram-module/src/keystore.rs`: Local key custodian storing device keys, BMK, recovery wrappers, and learned account generation for worker token signing.
 - `engram-core/src/cloud/session_gateway.rs`: Authority for lease, token-CAS, and outbox semantics.
 - `engram-module/src/session/lease_driver.rs`: Durable driver for the session lease machine.
