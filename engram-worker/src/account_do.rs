@@ -120,8 +120,13 @@ impl GatewayCache {
     }
 
     #[cfg(test)]
-    fn is_cold(&self) -> bool {
-        matches!(*self.state.borrow(), CacheState::Cold)
+    fn is_checked_out(&self) -> bool {
+        matches!(*self.state.borrow(), CacheState::CheckedOut)
+    }
+
+    #[cfg(test)]
+    fn is_ready(&self) -> bool {
+        matches!(*self.state.borrow(), CacheState::Ready(_))
     }
 
     fn hydrating(&self) {
@@ -152,7 +157,6 @@ impl GatewayCache {
         if self.checkout_epoch.get() == epoch.0 {
             Ok(())
         } else {
-            self.drop();
             Err(CheckoutOwnershipError::Lost)
         }
     }
@@ -2849,22 +2853,25 @@ mod tests {
         CheckoutEpoch, CheckoutOwnershipError, GatewayCache, GenerationMarkerAlarmDecision,
         GenerationMarkerAlarmState, INCONSISTENT_GENERATION_ALARM_DELAY_MS,
     };
-    use engram_core::cloud::gateway::GatewayError;
+    use engram_core::cloud::gateway::{Gateway, GatewayError, GatewayState};
     use engram_core::signed_req::Operation;
 
     #[test]
-    fn checkout_epoch_refuses_a_checkout_stolen_by_another_request() {
+    fn checkout_epoch_loss_preserves_the_new_owner_checkout() {
         let cache = GatewayCache::new();
         let (_, original_epoch) = cache.checkout();
-        cache.drop();
-        let (_, intervening_epoch) = cache.checkout();
+        let (_, winning_epoch) = cache.checkout();
 
-        assert_ne!(original_epoch, intervening_epoch);
+        assert_ne!(original_epoch, winning_epoch);
         assert_eq!(
             cache.begin_reconstructing(original_epoch),
             Err(CheckoutOwnershipError::Lost)
         );
-        assert!(cache.is_cold());
+        assert!(cache.is_checked_out());
+
+        let gateway = Gateway::load(GatewayState::default()).unwrap();
+        assert_eq!(cache.ready(gateway, winning_epoch), Ok(()));
+        assert!(cache.is_ready());
     }
 
     #[test]
