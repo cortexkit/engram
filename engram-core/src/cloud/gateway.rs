@@ -13531,4 +13531,667 @@ mod gc_tests {
         // Closure is cleared.
         assert!(entry.closure.is_empty());
     }
+
+    /// Register one quarantined entry directly, for the shared-closure
+    /// retirement tests. The manifest object is left to the caller so a test
+    /// can place it in a non-default state.
+    #[allow(clippy::too_many_arguments)]
+    fn quarantined_entry(
+        gw: &mut Gateway,
+        device: [u8; 16],
+        rank: u64,
+        manifest_id: [u8; 16],
+        closure: BTreeSet<[u8; 16]>,
+        closure_bytes: u64,
+        q_digest: [u8; 32],
+        q_at: u64,
+    ) {
+        gw.state.generation_registry.insert(
+            (device, rank),
+            GenerationEntry {
+                device,
+                rank,
+                manifest_id,
+                parent_manifest: [0; 16],
+                closure,
+                closure_bytes,
+                state: EntryState::Quarantined,
+                registered_at_ms: q_at,
+                quarantined_at_ms: Some(q_at),
+                q_plan_digest: Some(q_digest),
+                delete_completion: None,
+            },
+        );
+    }
+
+    /// Drive one MANIFEST_RETIRE claim carrying SEVERAL candidates through the
+    /// chain-anchor handshake, mirroring `commit_manifest_retire` for batches.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_manifest_retire_batch(
+        gw: &mut Gateway,
+        device: &SigningKey,
+        head: [u8; 32],
+        phase: u8,
+        lease_id: [u8; 16],
+        sweep_epoch: u64,
+        cutoff: u64,
+        candidates: &[crate::client_ops::RetireClaimCandidate],
+        append_nonce: u8,
+        run_nonce: u8,
+        now: u64,
+    ) -> ([u8; 32], Result<GatewayOk, GatewayError>) {
+        let context = crate::client_ops::OpContext {
+            account_id: [0xAA; 16],
+            control_head: head,
+            account_generation: gw.state.account_generation,
+            expiry_do_ms: now.saturating_add(120_000),
+        };
+        let q_plan_digest = candidates[0].q_plan_digest;
+        let mut body = crate::client_ops::manifest_retire(
+            device,
+            &context,
+            phase,
+            lease_id,
+            sweep_epoch,
+            cutoff,
+            gw.state.chain.len() as u64,
+            head,
+            q_plan_digest,
+            candidates,
+            [run_nonce; 24],
+        )
+        .unwrap();
+        let request_len = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
+        let request = crate::signed_req::req_from_bytes(&body[4..4 + request_len]).unwrap();
+        let plan_digest = request.resource_id;
+        let record = sign_record(
+            head,
+            gw.state.chain.len() as u64,
+            device,
+            RecordBody::GcPlan {
+                plan_digest,
+                sweep_epoch,
+                ts: now,
+            },
+        );
+        let record_wire = record_to_bytes(&record);
+        let append = signed_at(
+            device,
+            Operation::ControlHeadCas,
+            head,
+            &record_wire,
+            head,
+            append_nonce,
+            now,
+        );
+        gw.process(&append, now).unwrap();
+        let new_head = record_hash(&record);
+        let context = crate::client_ops::OpContext {
+            control_head: new_head,
+            ..context
+        };
+        body = crate::client_ops::manifest_retire(
+            device,
+            &context,
+            phase,
+            lease_id,
+            sweep_epoch,
+            cutoff,
+            gw.state.chain.len() as u64 - 1,
+            head,
+            q_plan_digest,
+            candidates,
+            [run_nonce; 24],
+        )
+        .unwrap();
+        (new_head, gw.process(&body, now))
+    }
+
+    /// A chunk shared by several retiring generations is claimed by exactly ONE
+    /// of them, and each entry's completion counter counts only the members it
+    /// transitioned itself. Draining the queue out of order and stopping partway
+    /// — the shape a crashed or partitioned R2 drain produces — must still land
+    /// `used_bytes` exactly and retire every entry, with no member deleted or
+    /// subtracted twice.
+    ///
+    /// The protective index is mutated as candidates execute within the batch,
+    /// so a shared member stays protected until the last holder transitions and
+    /// is then claimed by that holder alone.
+    #[test]
+    fn manifest_retire_d_shared_member_survives_interrupted_drain() {
+        let (mut gw, device, control_head) = fresh_with_genesis();
+        let target_device = [0x01; 16];
+        let manifest_a = [0xA1; 16];
+        let manifest_b = [0xA2; 16];
+        let manifest_c = [0xA3; 16];
+        let own_a = [0xB1; 16];
+        let own_b = [0xB2; 16];
+        let own_c = [0xB3; 16];
+        let head_manifest = [0xA4; 16];
+        let shared = [0xC9; 16];
+        let q_digest = [0xE7; 32];
+        let q_at = 100;
+        let now = q_at + GC_GRACE_MS + 100;
+
+        gw.state.retention_n = 0;
+        gw.state
+            .retention_registry_generation
+            .insert(target_device, 1);
+        gw.state.rank_hi.insert(target_device, 3);
+        for (id, kind) in [
+            (head_manifest, ObjectType::Manifest),
+            (manifest_a, ObjectType::Manifest),
+            (manifest_b, ObjectType::Manifest),
+            (manifest_c, ObjectType::Manifest),
+            (own_a, ObjectType::Chunk),
+            (own_b, ObjectType::Chunk),
+            (own_c, ObjectType::Chunk),
+            (shared, ObjectType::Chunk),
+        ] {
+            live_object(&mut gw, id, kind, 100);
+        }
+        for id in [manifest_a, manifest_b, manifest_c] {
+            gw.state.objects.get_mut(&id).unwrap().state = ObjectState::Quarantined {
+                plan_digest: q_digest,
+                quarantined_at_ms: q_at,
+            };
+        }
+        // Charge the eight objects so the drain's fail-closed floor has real
+        // bytes to subtract from.
+        gw.state.used_bytes = 800;
+        let used_before = gw.state.used_bytes;
+
+        // The retention window is measured against the highest registered rank,
+        // so a retained head entry must exist above the retiring ones. Its
+        // closure is disjoint: a head that shared members would protect them
+        // forever, which is a different test.
+        gw.state.generation_registry.insert(
+            (target_device, 3),
+            GenerationEntry {
+                device: target_device,
+                rank: 3,
+                manifest_id: head_manifest,
+                parent_manifest: manifest_c,
+                closure: BTreeSet::from([head_manifest]),
+                closure_bytes: 100,
+                state: EntryState::ActiveRetained,
+                registered_at_ms: q_at,
+                quarantined_at_ms: None,
+                q_plan_digest: None,
+                delete_completion: None,
+            },
+        );
+
+        for (rank, manifest_id, own) in [
+            (0u64, manifest_a, own_a),
+            (1, manifest_b, own_b),
+            (2, manifest_c, own_c),
+        ] {
+            quarantined_entry(
+                &mut gw,
+                target_device,
+                rank,
+                manifest_id,
+                BTreeSet::from([manifest_id, own, shared]),
+                300,
+                q_digest,
+                q_at,
+            );
+        }
+
+        let lease_id = [0xD9; 16];
+        let (sweep_epoch, cutoff) = acquire(&mut gw, &device, control_head, lease_id, 60, now);
+        let candidates: Vec<_> = [(0u64, manifest_a), (1, manifest_b), (2, manifest_c)]
+            .into_iter()
+            .map(
+                |(rank, manifest_id)| crate::client_ops::RetireClaimCandidate {
+                    device: target_device,
+                    rank,
+                    manifest_id,
+                    quarantined_at_ms: q_at,
+                    q_plan_digest: q_digest,
+                    registry_generation: 1,
+                },
+            )
+            .collect();
+        let (_, result) = commit_manifest_retire_batch(
+            &mut gw,
+            &device,
+            control_head,
+            2,
+            lease_id,
+            sweep_epoch,
+            cutoff,
+            &candidates,
+            61,
+            62,
+            now,
+        );
+        assert!(
+            matches!(result, Ok(GatewayOk::RetireExecuted { phase: 2, .. })),
+            "{result:?}"
+        );
+
+        // The shared chunk is claimed exactly once, by the last holder to
+        // transition; the earlier two saw it protected by a still-retained
+        // sibling and left it alone.
+        assert_eq!(
+            gw.state.delete_attribution.get(&shared).copied(),
+            Some((target_device, 2)),
+            "shared member must be attributed to exactly one entry"
+        );
+        assert_eq!(
+            gw.state.generation_registry[&(target_device, 0)].delete_completion,
+            Some(2),
+            "an entry counts only the members it transitioned itself"
+        );
+        assert_eq!(
+            gw.state.generation_registry[&(target_device, 1)].delete_completion,
+            Some(2)
+        );
+        assert_eq!(
+            gw.state.generation_registry[&(target_device, 2)].delete_completion,
+            Some(3),
+            "the claiming entry counts the shared member exactly once"
+        );
+        // DeletePending is an accounting state, not physical deletion: nothing
+        // is freed until the R2 drain confirms.
+        assert_eq!(gw.state.used_bytes, used_before);
+
+        // Interrupted drain: confirm a subset in an order that crosses entries,
+        // leaving the shared member outstanding.
+        for member in [own_a, own_b, manifest_a] {
+            let queued = gw.state.pending_r2_delete[&member].clone();
+            gw.confirm_r2_delete(0, member, &queued).unwrap();
+        }
+        assert_eq!(gw.state.used_bytes, used_before - 300);
+        assert_eq!(
+            gw.state.generation_registry[&(target_device, 0)].state,
+            EntryState::RetiredMetadata,
+            "an entry whose own members all drained retires without waiting on a sibling"
+        );
+        assert_eq!(
+            gw.state.generation_registry[&(target_device, 1)].delete_completion,
+            Some(1),
+            "a partially drained entry keeps its outstanding count"
+        );
+        assert_eq!(
+            gw.state.generation_registry[&(target_device, 2)].delete_completion,
+            Some(3),
+            "an untouched entry's counter is unchanged by another entry's drain"
+        );
+        assert!(
+            gw.state.pending_r2_delete.contains_key(&shared),
+            "the shared member stays queued under its single owner"
+        );
+
+        // A confirmation replayed after the interruption must not subtract a
+        // second time: the retired-id short circuit answers before any
+        // arithmetic runs.
+        let replay = DeleteQueueEntry {
+            account_generation: 0,
+            delete_token: [0; 16],
+            object_type: ObjectType::Chunk as u8,
+            bytes: 100,
+            wire_b3: [own_a[0]; 32],
+        };
+        assert_eq!(
+            gw.confirm_r2_delete(0, own_a, &replay).unwrap(),
+            DeleteConfirmOk::AlreadyRetired
+        );
+        assert_eq!(gw.state.used_bytes, used_before - 300);
+
+        // Resume the drain to completion.
+        for member in [manifest_b, own_c, shared, manifest_c] {
+            let queued = gw.state.pending_r2_delete[&member].clone();
+            gw.confirm_r2_delete(0, member, &queued).unwrap();
+        }
+        assert_eq!(gw.state.used_bytes, used_before - 700);
+        for rank in 0..=2u64 {
+            assert_eq!(
+                gw.state.generation_registry[&(target_device, rank)].state,
+                EntryState::RetiredMetadata
+            );
+            assert_eq!(
+                gw.state.generation_registry[&(target_device, rank)].delete_completion,
+                None
+            );
+        }
+        assert!(gw.state.delete_attribution.is_empty());
+        assert!(gw.state.pending_r2_delete.is_empty());
+    }
+
+    /// Defence in depth for torn persistence: a member queued under an
+    /// interrupted DeletePending entry while also sitting in a still-selectable
+    /// quarantined entry's closure must not be re-queued, re-attributed, or
+    /// counted toward the second entry's completion.
+    ///
+    /// Two guards refuse it — the member is no longer `Live`, and it already
+    /// carries a delete attribution — and either alone is sufficient. The
+    /// attribution guard is isolated by
+    /// `manifest_retire_d_refuses_live_but_attributed_member`, which reaches a
+    /// state the object-state guard would otherwise mask.
+    #[test]
+    fn manifest_retire_d_refuses_member_attributed_to_interrupted_entry() {
+        let (mut gw, device, control_head) = fresh_with_genesis();
+        let target_device = [0x01; 16];
+        let stalled_manifest = [0xA6; 16];
+        let target_manifest = [0xA7; 16];
+        let own_chunk = [0xB7; 16];
+        let head_manifest = [0xA8; 16];
+        let shared = [0xC7; 16];
+        let q_digest = [0xE8; 32];
+        let q_at = 100;
+        let now = q_at + GC_GRACE_MS + 100;
+
+        gw.state.retention_n = 0;
+        gw.state
+            .retention_registry_generation
+            .insert(target_device, 1);
+        gw.state.rank_hi.insert(target_device, 2);
+        for (id, kind) in [
+            (stalled_manifest, ObjectType::Manifest),
+            (target_manifest, ObjectType::Manifest),
+            (own_chunk, ObjectType::Chunk),
+            (shared, ObjectType::Chunk),
+            (head_manifest, ObjectType::Manifest),
+        ] {
+            live_object(&mut gw, id, kind, 100);
+        }
+        gw.state.used_bytes = 500;
+        let used_before = gw.state.used_bytes;
+
+        // A retained head entry above both ranks, with a disjoint closure, so
+        // the retiring entry is outside the retention window.
+        gw.state.generation_registry.insert(
+            (target_device, 2),
+            GenerationEntry {
+                device: target_device,
+                rank: 2,
+                manifest_id: head_manifest,
+                parent_manifest: target_manifest,
+                closure: BTreeSet::from([head_manifest]),
+                closure_bytes: 100,
+                state: EntryState::ActiveRetained,
+                registered_at_ms: q_at,
+                quarantined_at_ms: None,
+                q_plan_digest: None,
+                delete_completion: None,
+            },
+        );
+
+        // Rank 0 is mid-drain: its manifest and the shared chunk are already
+        // DeletePending, queued, and attributed to it, with both confirmations
+        // still outstanding.
+        let account_generation = gw.state.account_generation;
+        for id in [stalled_manifest, shared] {
+            gw.state.objects.get_mut(&id).unwrap().state = ObjectState::DeletePending;
+            gw.state.pending_r2_delete.insert(
+                id,
+                DeleteQueueEntry {
+                    account_generation,
+                    delete_token: [0xF0; 16],
+                    object_type: ObjectType::Chunk as u8,
+                    bytes: 100,
+                    wire_b3: [id[0]; 32],
+                },
+            );
+            gw.state.delete_attribution.insert(id, (target_device, 0));
+        }
+        gw.state.generation_registry.insert(
+            (target_device, 0),
+            GenerationEntry {
+                device: target_device,
+                rank: 0,
+                manifest_id: stalled_manifest,
+                parent_manifest: [0; 16],
+                closure: BTreeSet::from([stalled_manifest, shared]),
+                closure_bytes: 200,
+                state: EntryState::DeletePending,
+                registered_at_ms: q_at,
+                quarantined_at_ms: None,
+                q_plan_digest: None,
+                delete_completion: Some(2),
+            },
+        );
+
+        // Rank 1 is still quarantined with its grace elapsed, and its closure
+        // overlaps the stalled entry on `shared`.
+        gw.state.objects.get_mut(&target_manifest).unwrap().state = ObjectState::Quarantined {
+            plan_digest: q_digest,
+            quarantined_at_ms: q_at,
+        };
+        quarantined_entry(
+            &mut gw,
+            target_device,
+            1,
+            target_manifest,
+            BTreeSet::from([target_manifest, own_chunk, shared]),
+            300,
+            q_digest,
+            q_at,
+        );
+
+        let lease_id = [0xDA; 16];
+        let (sweep_epoch, cutoff) = acquire(&mut gw, &device, control_head, lease_id, 70, now);
+        let (_, result) = commit_manifest_retire(
+            &mut gw,
+            &device,
+            control_head,
+            2,
+            lease_id,
+            sweep_epoch,
+            cutoff,
+            crate::client_ops::RetireClaimCandidate {
+                device: target_device,
+                rank: 1,
+                manifest_id: target_manifest,
+                quarantined_at_ms: q_at,
+                q_plan_digest: q_digest,
+                registry_generation: 1,
+            },
+            71,
+            72,
+            now,
+        );
+        assert!(
+            matches!(result, Ok(GatewayOk::RetireExecuted { phase: 2, .. })),
+            "{result:?}"
+        );
+
+        // The shared member keeps its original owner and its original queue
+        // entry: a later claim must not overwrite either.
+        assert_eq!(
+            gw.state.delete_attribution.get(&shared).copied(),
+            Some((target_device, 0)),
+            "an attributed member keeps its owner"
+        );
+        assert_eq!(
+            gw.state.pending_r2_delete[&shared].delete_token, [0xF0; 16],
+            "the queue entry must not be overwritten by the second claim"
+        );
+        assert_eq!(
+            gw.state.generation_registry[&(target_device, 0)].delete_completion,
+            Some(2),
+            "the interrupted entry's accounting is untouched by a later retire"
+        );
+        assert_eq!(
+            gw.state.generation_registry[&(target_device, 1)].delete_completion,
+            Some(2),
+            "the later entry counts only its own chunk and manifest"
+        );
+
+        // Draining everything lands used_bytes exactly, with no member freed
+        // twice and both entries retired.
+        for member in [shared, stalled_manifest, own_chunk, target_manifest] {
+            let queued = gw.state.pending_r2_delete[&member].clone();
+            gw.confirm_r2_delete(gw.state.account_generation, member, &queued)
+                .unwrap();
+        }
+        assert_eq!(gw.state.used_bytes, used_before - 400);
+        assert_eq!(
+            gw.state.generation_registry[&(target_device, 0)].state,
+            EntryState::RetiredMetadata
+        );
+        assert_eq!(
+            gw.state.generation_registry[&(target_device, 1)].state,
+            EntryState::RetiredMetadata
+        );
+        assert!(gw.state.delete_attribution.is_empty());
+        assert!(gw.state.pending_r2_delete.is_empty());
+    }
+
+    /// Isolates the attribution guard from the object-state guard.
+    ///
+    /// A delete transition writes three rows — object state, delete queue,
+    /// delete attribution — and a torn persistence can land the attribution
+    /// while the object row still reads `Live`. In that state the state guard
+    /// admits the member, so only `!delete_attribution.contains_key(member)`
+    /// stands between a second entry and a member another entry already owns.
+    /// Claiming it would enqueue one object under two completion counters and
+    /// subtract its bytes twice at drain.
+    #[test]
+    fn manifest_retire_d_refuses_live_but_attributed_member() {
+        let (mut gw, device, control_head) = fresh_with_genesis();
+        let target_device = [0x01; 16];
+        let stalled_manifest = [0xAA; 16];
+        let target_manifest = [0xAB; 16];
+        let head_manifest = [0xAC; 16];
+        let own_chunk = [0xBB; 16];
+        let shared = [0xCB; 16];
+        let q_digest = [0xE9; 32];
+        let q_at = 100;
+        let now = q_at + GC_GRACE_MS + 100;
+
+        gw.state.retention_n = 0;
+        gw.state
+            .retention_registry_generation
+            .insert(target_device, 1);
+        gw.state.rank_hi.insert(target_device, 2);
+        for (id, kind) in [
+            (stalled_manifest, ObjectType::Manifest),
+            (target_manifest, ObjectType::Manifest),
+            (head_manifest, ObjectType::Manifest),
+            (own_chunk, ObjectType::Chunk),
+            (shared, ObjectType::Chunk),
+        ] {
+            live_object(&mut gw, id, kind, 100);
+        }
+        gw.state.used_bytes = 500;
+
+        // Torn persistence: `shared` is attributed to the stalled entry and
+        // queued, but its object row never took the DeletePending flip.
+        gw.state
+            .delete_attribution
+            .insert(shared, (target_device, 0));
+        let account_generation = gw.state.account_generation;
+        gw.state.pending_r2_delete.insert(
+            shared,
+            DeleteQueueEntry {
+                account_generation,
+                delete_token: [0xF1; 16],
+                object_type: ObjectType::Chunk as u8,
+                bytes: 100,
+                wire_b3: [shared[0]; 32],
+            },
+        );
+        assert!(
+            matches!(gw.state.objects[&shared].state, ObjectState::Live),
+            "the state guard must be inactive for this test to isolate attribution"
+        );
+        gw.state.generation_registry.insert(
+            (target_device, 0),
+            GenerationEntry {
+                device: target_device,
+                rank: 0,
+                manifest_id: stalled_manifest,
+                parent_manifest: [0; 16],
+                closure: BTreeSet::from([stalled_manifest, shared]),
+                closure_bytes: 200,
+                state: EntryState::DeletePending,
+                registered_at_ms: q_at,
+                quarantined_at_ms: None,
+                q_plan_digest: None,
+                delete_completion: Some(1),
+            },
+        );
+
+        gw.state.objects.get_mut(&target_manifest).unwrap().state = ObjectState::Quarantined {
+            plan_digest: q_digest,
+            quarantined_at_ms: q_at,
+        };
+        quarantined_entry(
+            &mut gw,
+            target_device,
+            1,
+            target_manifest,
+            BTreeSet::from([target_manifest, own_chunk, shared]),
+            300,
+            q_digest,
+            q_at,
+        );
+        gw.state.generation_registry.insert(
+            (target_device, 2),
+            GenerationEntry {
+                device: target_device,
+                rank: 2,
+                manifest_id: head_manifest,
+                parent_manifest: target_manifest,
+                closure: BTreeSet::from([head_manifest]),
+                closure_bytes: 100,
+                state: EntryState::ActiveRetained,
+                registered_at_ms: q_at,
+                quarantined_at_ms: None,
+                q_plan_digest: None,
+                delete_completion: None,
+            },
+        );
+
+        let lease_id = [0xDB; 16];
+        let (sweep_epoch, cutoff) = acquire(&mut gw, &device, control_head, lease_id, 80, now);
+        let (_, result) = commit_manifest_retire(
+            &mut gw,
+            &device,
+            control_head,
+            2,
+            lease_id,
+            sweep_epoch,
+            cutoff,
+            crate::client_ops::RetireClaimCandidate {
+                device: target_device,
+                rank: 1,
+                manifest_id: target_manifest,
+                quarantined_at_ms: q_at,
+                q_plan_digest: q_digest,
+                registry_generation: 1,
+            },
+            81,
+            82,
+            now,
+        );
+        assert!(
+            matches!(result, Ok(GatewayOk::RetireExecuted { phase: 2, .. })),
+            "{result:?}"
+        );
+
+        assert_eq!(
+            gw.state.delete_attribution.get(&shared).copied(),
+            Some((target_device, 0)),
+            "an attributed member keeps its owner even while its row still reads Live"
+        );
+        assert_eq!(
+            gw.state.pending_r2_delete[&shared].delete_token, [0xF1; 16],
+            "the existing queue entry must not be overwritten"
+        );
+        assert_eq!(
+            gw.state.generation_registry[&(target_device, 1)].delete_completion,
+            Some(2),
+            "the retiring entry counts only its own chunk and manifest"
+        );
+        assert_eq!(
+            gw.state.generation_registry[&(target_device, 0)].delete_completion,
+            Some(1),
+            "the owning entry's counter is untouched"
+        );
+    }
 }
