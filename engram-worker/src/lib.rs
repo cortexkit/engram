@@ -125,15 +125,80 @@ mod guard_tests {
         );
     }
 
+    /// The denied set, written from the POLICY rather than from the
+    /// implementation. The previous version of this test restated the
+    /// implementation's `matches!` literal character for character, so it had
+    /// exactly one possible verdict under every content change: it pinned the
+    /// table's SHAPE and could never object to WHICH operations were in it.
+    /// That is how ops 22-27 were swept into the destruction class in one
+    /// keystroke while the suite stayed green, leaving retention unreachable
+    /// by the only daemon that runs it. Each entry below names an operation
+    /// and the reason it is denied, so changing the table forces a reviewer to
+    /// change a stated decision rather than a range.
+    const DENIED_TO_WORKER_TOKENS: &[(u8, &str)] = &[
+        (0, "GenesisCreate: account bootstrap"),
+        (12, "DoReseed: account lifecycle"),
+        (13, "AccountPurgeRequest: destruction"),
+        (16, "ReseedConfirm: §12.4 reopen authority"),
+        (17, "ReseedOverride: §12.4 reopen authority"),
+        (21, "QuotaAdjust: fleet management, human-gated"),
+        (
+            24,
+            "RetentionPolicySet: sets the bound ManifestRetire destroys to",
+        ),
+        (25, "RegisterHistorical: one-time migration ceremony"),
+        (26, "RegistrationComplete: one-time migration ceremony"),
+        (27, "MigrationExclude: one-time migration ceremony"),
+    ];
+
+    /// Operations a worker token MUST be able to carry. Asserting these
+    /// explicitly is what makes the proof two-directional: without them a
+    /// mutation that denies everything passes, and fail-open is not the only
+    /// failure that matters here — fail-CLOSED is what broke retention.
+    const ADMITTED_TO_WORKER_TOKENS: &[(u8, &str)] = &[
+        (2, "ManifestHeadCas: every publish"),
+        (3, "ObjectReserve: every publish"),
+        (5, "GcPlanSubmit: scheduled sweep"),
+        (7, "LeaseAcquire: scheduled sweep"),
+        (14, "RestorePin: restore path"),
+        (20, "DeviceAuth: the mint itself"),
+        (22, "ManifestRetire: the scheduler calls it every tick"),
+        (23, "ManifestRescue: un-quarantine only, safe direction"),
+    ];
+
     #[test]
     fn every_operation_has_the_exact_worker_token_capability_split() {
-        for operation in 0..=27 {
-            let worker_expected = matches!(operation, 0 | 12 | 13 | 16 | 17 | 21..=27)
-                .then_some("worker_token_forbidden");
+        for (operation, reason) in DENIED_TO_WORKER_TOKENS {
             assert_eq!(
-                operation_credential_denial(CredentialProfile::WorkerToken, operation),
-                worker_expected,
-                "worker-token policy for operation byte {operation}"
+                operation_credential_denial(CredentialProfile::WorkerToken, *operation),
+                Some("worker_token_forbidden"),
+                "operation {operation} must be denied to worker tokens ({reason})"
+            );
+        }
+        for (operation, reason) in ADMITTED_TO_WORKER_TOKENS {
+            assert_eq!(
+                operation_credential_denial(CredentialProfile::WorkerToken, *operation),
+                None,
+                "operation {operation} must be admitted to worker tokens ({reason})"
+            );
+        }
+        // Exhaustive over the operation space: every byte is either named
+        // above or admitted by default, and no byte may be both.
+        for operation in 0..=27u8 {
+            let named_denied = DENIED_TO_WORKER_TOKENS
+                .iter()
+                .any(|(byte, _)| *byte == operation);
+            let named_admitted = ADMITTED_TO_WORKER_TOKENS
+                .iter()
+                .any(|(byte, _)| *byte == operation);
+            assert!(
+                !(named_denied && named_admitted),
+                "operation {operation} is listed in both tables"
+            );
+            assert_eq!(
+                operation_credential_denial(CredentialProfile::WorkerToken, operation).is_some(),
+                named_denied,
+                "operation {operation} denial must match the named policy"
             );
             assert_eq!(
                 operation_credential_denial(CredentialProfile::AccountJwt, operation),
@@ -338,12 +403,44 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
 /// Return the credential-layer denial for an operation before the request is
 /// sent to the account DO. The signed operation remains the DO's authority;
 /// this only expresses the worker-token capability boundary.
+///
+/// THE DISCRIMINATOR: admit an operation the unattended scheduler must call on
+/// a tick; deny an operation that sets the bounds the scheduler operates
+/// within. A daemon running the collapsed device-auth profile has no account
+/// JWT at all, so denying a scheduled operation does not gate it behind a
+/// human — it makes the feature unreachable in the only deployment it has.
+///
+/// Denied, each for its own reason rather than by adjacency:
+/// - `GenesisCreate` (0), `DoReseed` (12), `AccountPurgeRequest` (13):
+///   account-lifecycle acts, bootstrap or destruction.
+/// - `ReseedConfirm` (16), `ReseedOverride` (17): after a reseed, account
+///   writes stay frozen until every unrevoked device confirms its own head
+///   cell, or the recovery authority overrides devices that will never
+///   return. These two decide when writes reopen and on whose word.
+/// - `QuotaAdjust` (21): fleet management, deliberately human-gated.
+/// - `RetentionPolicySet` (24): sets the retention window that
+///   `ManifestRetire` destroys against. Neither op is destructive alone and
+///   THE PAIR IS — admitting both would let one credential choose its own
+///   destruction bound and then sweep to it, so retirement's signed plan,
+///   lease, grace window and gateway revalidation would all be evaluating a
+///   bound the same credential just picked. It has no scheduler caller; its
+///   only production path is the operator wire dispatch.
+/// - `RegisterHistorical` (25), `RegistrationComplete` (26),
+///   `MigrationExclude` (27): the one-time migration ceremony, run in a
+///   user-gated window.
+///
+/// Admitted despite arriving in the same slice as the denials above:
+/// - `ManifestRetire` (22): the scheduler calls it every tick. Its safety is
+///   the signed plan, the GC lease, the grace window, and the gateway's
+///   revalidation at execution time — never the bearer type.
+/// - `ManifestRescue` (23): can only UN-quarantine, so it cannot be composed
+///   into destruction in either direction.
 pub(crate) fn operation_credential_denial(
     profile: auth::CredentialProfile,
     operation: u8,
 ) -> Option<&'static str> {
     (profile == auth::CredentialProfile::WorkerToken
-        && matches!(operation, 0 | 12 | 13 | 16 | 17 | 21..=27))
+        && matches!(operation, 0 | 12 | 13 | 16 | 17 | 21 | 24..=27))
     .then_some("worker_token_forbidden")
 }
 
