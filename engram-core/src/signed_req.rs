@@ -539,11 +539,31 @@ pub fn verify_req(
         // The cost is that a device holding a stale head cannot be told the
         // current one, so it cannot mint and cannot read the chain that
         // would teach it — recoverable only with an account JWT. That is not
-        // theoretical: it took production dark on 2026-07-26. Reversing the
-        // order is the obvious remedy and it is NOT safe on inspection
-        // alone; it needs an adversarial pass asking whether the answer
-        // changes for an attacker who has already observed one valid
-        // envelope.
+        // theoretical: it stranded a live deployment once, when an operation
+        // advanced the chain and failed before persisting the new head. The
+        // device then refused every request until a human logged in.
+        //
+        // DO NOT REVERSE THE ORDER TO FIX THAT. It is load-bearing against
+        // replay, which is not obvious from here because the protection is
+        // incidental to the sequence. This function checks neither envelope
+        // expiry nor nonce reuse — both live in the gateway's
+        // `consume_authorization_nonce`, which every handler calls only
+        // AFTER this returns. So a replayed envelope from an enrolled signer
+        // passes crypto, and today stops at the head check having disclosed
+        // nothing. Under membership-first it would PASS membership, because
+        // the signer really is enrolled — possession is not what membership
+        // proves — and reach the head disclosure. Freshness sits behind the
+        // check that refuses it, so that replay window is unbounded: one
+        // captured envelope would become a permanent oracle for the current
+        // head. In this design the server sees every envelope ever sent, and
+        // a compromised server is the adversary these checks exist for.
+        //
+        // Any variant that discloses the head must therefore prove CURRENT
+        // possession, which means hoisting freshness and nonce ahead of this
+        // check — a real reordering with its own consequences (honest stale
+        // clients would begin failing on expiry rather than on head). Treat
+        // that as a deliberate protocol change to be reviewed as one, not a
+        // local edit.
         if req.control_head != roster.head {
             return Err(ReqError::StaleControlHead);
         }
