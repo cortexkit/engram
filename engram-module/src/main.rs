@@ -5016,6 +5016,21 @@ fn publish_phase_error(error: (String, String)) -> (String, String) {
 /// Refresh the persisted control state before minting a worker token. Reads
 /// that precede a signed operation need this because the account JWT may be
 /// absent after bootstrap.
+///
+/// MINT BEFORE THE CHAIN READ. `sync_chain`'s GET is itself bearer-gated at
+/// the edge, so reading first makes the whole helper depend on the account
+/// JWT: on a fresh `CloudTarget` no token is cached and no mint credentials
+/// are captured yet, `bearer()` falls back to that JWT, and once it expires
+/// the read 401s and returns before the mint it was supposed to reach. That
+/// is unrecoverable by construction — the credential that would fix it is
+/// minted on the line the failure skips — and it silently disabled GC and
+/// retention for a day while publishing (which mints first) stayed healthy.
+///
+/// The mint uses the persisted control head, which is current whenever this
+/// device is its own chain's only writer. If the chain advanced elsewhere the
+/// gateway refuses the stale head, and the JWT-first order is still the right
+/// fallback: it is the only way to learn the new head, and the bootstrap and
+/// recovery paths that legitimately hold a fresh JWT depend on it.
 fn sync_and_mint(
     state: &EngramState,
     target: &cloud::CloudTarget,
@@ -5024,11 +5039,31 @@ fn sync_and_mint(
     let ks = state
         .enrollment()
         .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
-    sync_chain(target, &ks, kf)?;
+    let minted = target.ensure_worker_token(&ks).is_ok();
+    sync_chain(target, &ks, kf).map_err(|error| {
+        if minted {
+            error
+        } else {
+            // The mint was refused AND the JWT-authenticated read failed, so
+            // there is no usable credential at all. Report the credential
+            // failure rather than the read's symptom, which reads as a cloud
+            // outage and sends the reader hunting the wrong system.
+            (
+                "cloud_credential_failed".into(),
+                format!(
+                    "no worker token could be minted and the account JWT was refused: {}",
+                    error.1
+                ),
+            )
+        }
+    })?;
     let current = state.enrollment().ok_or((
         "keystore_failed".into(),
         "keystore disappeared during cloud credential refresh".into(),
     ))?;
+    // Cheap when the head did not move (the cached token is returned); mints
+    // once more when `sync_chain` advanced the head, which invalidates the
+    // credentials the first mint was bound to.
     target.ensure_worker_token(&current).map_err(|error| {
         (
             "cloud_credential_failed".into(),
@@ -9899,6 +9934,69 @@ mod tests {
         )
     }
 
+    /// The production defect this pins: `sync_and_mint` read the control
+    /// chain before minting, but that read is bearer-gated at the edge. With
+    /// no token cached the bearer falls back to the account JWT, so once the
+    /// JWT expired every GC and retention pass 401'd and returned BEFORE the
+    /// mint that would have fixed it — unrecoverable by construction, and
+    /// silent for a day because publishing mints first and stayed healthy.
+    ///
+    /// The control arm matters as much as the refusal arm: with a live JWT
+    /// the same call must succeed, so a failure here cannot be mistaken for
+    /// the sweep being broken for an unrelated reason.
+    #[test]
+    fn retention_survives_an_expired_account_jwt() {
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        let ks = state.enrollment().unwrap();
+
+        // Control arm: a live account JWT. This one passes under EITHER
+        // ordering — that is the point. It isolates the expiry as the only
+        // variable, so the treatment arm's failure cannot be blamed on the
+        // sweep being broken for some unrelated reason.
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        let live = state.retire(&json!({
+            "workerUrl": cloud.base_url,
+            "accountJwt": "sim-test-jwt",
+            "phase": "q",
+        }));
+        assert!(
+            live.is_ok(),
+            "control arm: retention must work with a live JWT: {live:?}"
+        );
+        drop(cloud);
+
+        // Treatment arm: the JWT is refused, exactly as production has done
+        // since it expired. Only the self-minted worker token can authorize,
+        // so the helper must mint BEFORE its first bearer-gated read.
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        cloud.expire_account_jwt();
+        let expired = state.retire(&json!({
+            "workerUrl": cloud.base_url,
+            "accountJwt": "sim-test-jwt",
+            "phase": "q",
+        }));
+        assert!(
+            expired.is_ok(),
+            "retention must self-mint past an expired account JWT: {expired:?}"
+        );
+        assert!(
+            cloud.bearers().iter().any(|bearer| bearer
+                .split('.')
+                .next()
+                .and_then(engram_core::jwt::b64url_decode)
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|header| header["typ"].as_str().map(str::to_string))
+                .as_deref()
+                == Some(engram_core::worker_token::WORKER_TOKEN_TYP)),
+            "the chain read must carry a minted worker token, not the dead JWT"
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
     #[test]
     fn retention_set_syncs_before_minting_worker_token() {
         let (path, state) = ceremony_test_state();
@@ -11817,6 +11915,10 @@ mod tests {
         /// Used to yank a staged wire after intent/metadata binding but
         /// before the PUT loop reads it — the mid-stream staging_missing path.
         delete_on_first_op: SimDeleteOnOp,
+        /// When set, every bearer-gated route refuses a non-worker bearer,
+        /// modelling this account's real deployment: the account JWT on disk
+        /// expired long ago and only the self-minted worker token works.
+        jwt_expired: std::sync::Arc<std::sync::atomic::AtomicBool>,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
@@ -11836,6 +11938,7 @@ mod tests {
             let op_reject = std::sync::Arc::new(std::sync::Mutex::new(None));
             let op_reject_sticky = std::sync::Arc::new(std::sync::Mutex::new(None));
             let delete_on_first_op = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let jwt_expired = std::sync::Arc::new(AtomicBool::new(false));
             let stop = std::sync::Arc::new(AtomicBool::new(false));
             let thread_chain = std::sync::Arc::clone(&chain);
             let thread_requests = std::sync::Arc::clone(&requests);
@@ -11845,6 +11948,7 @@ mod tests {
             let thread_reject = std::sync::Arc::clone(&op_reject);
             let thread_reject_sticky = std::sync::Arc::clone(&op_reject_sticky);
             let thread_delete = std::sync::Arc::clone(&delete_on_first_op);
+            let thread_jwt_expired = std::sync::Arc::clone(&jwt_expired);
             let thread_stop = std::sync::Arc::clone(&stop);
             let thread = std::thread::spawn(move || {
                 while !thread_stop.load(std::sync::atomic::Ordering::Acquire) {
@@ -11859,6 +11963,7 @@ mod tests {
                             &thread_reject,
                             &thread_reject_sticky,
                             &thread_delete,
+                            &thread_jwt_expired,
                         ),
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -11880,6 +11985,7 @@ mod tests {
                 op_reject,
                 op_reject_sticky,
                 delete_on_first_op,
+                jwt_expired,
                 stop,
                 thread: Some(thread),
             }
@@ -11891,6 +11997,13 @@ mod tests {
 
         fn chain(&self) -> Vec<Vec<u8>> {
             self.chain.lock().unwrap().clone()
+        }
+
+        /// Refuse every non-worker bearer from here on, as the production
+        /// edge does once the account JWT expires.
+        fn expire_account_jwt(&self) {
+            self.jwt_expired
+                .store(true, std::sync::atomic::Ordering::Release);
         }
 
         fn set_chain(&self, chain: Vec<Vec<u8>>) {
@@ -11961,6 +12074,7 @@ mod tests {
         op_reject: &SimReject,
         op_reject_sticky: &SimReject,
         delete_on_first_op: &SimDeleteOnOp,
+        jwt_expired: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
         use std::io::{Read, Write};
         // BSD-family sockets inherit the listener's non-blocking flag on
@@ -12063,6 +12177,20 @@ mod tests {
             })
             .as_deref()
             == Some(engram_core::worker_token::WORKER_TOKEN_TYP);
+        // A non-worker bearer stands in for the account JWT. `jwt_expired`
+        // models the real deployment this account has run in since bootstrap:
+        // the JWT on disk is long expired and only the self-minted worker
+        // token authenticates. Bearer-gated reads must then refuse it.
+        let jwt_ok = !jwt_expired.load(std::sync::atomic::Ordering::Acquire)
+            && header.lines().any(|line| {
+                line.split_once(':').is_some_and(|(name, value)| {
+                    name.eq_ignore_ascii_case("authorization")
+                        && value
+                            .trim()
+                            .strip_prefix("Bearer ")
+                            .is_some_and(|token| !token.is_empty())
+                })
+            });
         let (status, body) = if path.contains("/device-auth") {
             let account_id = path
                 .trim_matches('/')
@@ -12134,12 +12262,21 @@ mod tests {
                 .unwrap(),
             )
         } else if path.contains("/chain") {
-            let mut body = Vec::new();
-            for record in chain.lock().unwrap().iter() {
-                body.extend_from_slice(&(record.len() as u32).to_le_bytes());
-                body.extend_from_slice(record);
+            // The production edge gates /chain on a bearer (401 "missing
+            // bearer token" without one). Modelling that is what makes a
+            // read-before-mint ordering fail here instead of only in prod:
+            // a permissive harness route answers 200 to a credential-less
+            // read and hides the whole defect class.
+            if !jwt_ok && !has_worker_bearer {
+                (401, br#"{"code":"invalid_token"}"#.to_vec())
+            } else {
+                let mut body = Vec::new();
+                for record in chain.lock().unwrap().iter() {
+                    body.extend_from_slice(&(record.len() as u32).to_le_bytes());
+                    body.extend_from_slice(record);
+                }
+                (200, body)
             }
-            (200, body)
         } else if path.contains("/op") {
             // Test injection: yank a staged wire after intent binding so the
             // subsequent PUT loop exercises mid-stream staging_missing.
