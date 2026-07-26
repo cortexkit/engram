@@ -12191,6 +12191,27 @@ mod tests {
                             .is_some_and(|token| !token.is_empty())
                 })
             });
+        // ONE GATE FOR EVERY ROUTE, because a per-route check is what let a
+        // credential-ordering defect hide: a harness route that answers 200
+        // to an unauthenticated caller does not merely skip testing auth, it
+        // certifies BOTH orderings as equivalent, so ordering tests written
+        // against it pass forever in either direction. Verified against prod
+        // 2026-07-26: /state, /chain, /gc-preview, /registry-projection,
+        // /inventory, /op, /o/<id> and /wrapper/<loc> all answer 401
+        // "missing bearer token" with no Authorization header.
+        //
+        // /device-auth is the one deliberate exception: it is the bearer-less
+        // mint route, authenticated by the signed device request in its body.
+        if !path.contains("/device-auth") && !jwt_ok && !has_worker_bearer {
+            let body = br#"{"code":"invalid_token"}"#;
+            let response = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.write_all(body);
+            return;
+        }
         let (status, body) = if path.contains("/device-auth") {
             let account_id = path
                 .trim_matches('/')
@@ -12262,21 +12283,12 @@ mod tests {
                 .unwrap(),
             )
         } else if path.contains("/chain") {
-            // The production edge gates /chain on a bearer (401 "missing
-            // bearer token" without one). Modelling that is what makes a
-            // read-before-mint ordering fail here instead of only in prod:
-            // a permissive harness route answers 200 to a credential-less
-            // read and hides the whole defect class.
-            if !jwt_ok && !has_worker_bearer {
-                (401, br#"{"code":"invalid_token"}"#.to_vec())
-            } else {
-                let mut body = Vec::new();
-                for record in chain.lock().unwrap().iter() {
-                    body.extend_from_slice(&(record.len() as u32).to_le_bytes());
-                    body.extend_from_slice(record);
-                }
-                (200, body)
+            let mut body = Vec::new();
+            for record in chain.lock().unwrap().iter() {
+                body.extend_from_slice(&(record.len() as u32).to_le_bytes());
+                body.extend_from_slice(record);
             }
+            (200, body)
         } else if path.contains("/op") {
             // Test injection: yank a staged wire after intent binding so the
             // subsequent PUT loop exercises mid-stream staging_missing.
