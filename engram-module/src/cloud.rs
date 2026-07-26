@@ -921,6 +921,27 @@ impl CloudTarget {
         Ok(())
     }
 
+    /// Append a signed record to the account's control chain.
+    ///
+    /// PRECONDITION OF USING THIS FUNCTION: the caller MUST reconcile its
+    /// persisted control head — `sync_chain` — before returning from the
+    /// enclosing operation, ON EVERY PATH INCLUDING ERROR PATHS, and
+    /// including the path where this call itself reports failure. A lost
+    /// response is indistinguishable from a refusal and the record may be
+    /// durable either way, so any outcome other than a proven-not-applied is
+    /// a possible mutation.
+    ///
+    /// The reason is that this is not an ordinary fallible call. It mutates
+    /// durable server state, and signed requests bind the control head by
+    /// EQUALITY, so a caller that returns holding the pre-append head can no
+    /// longer mint a worker token — while `sync_chain`, the only way to learn
+    /// the new head, is itself bearer-gated. That is a fence whose recovery
+    /// path is gated by the fence: no module-side code can escape it, and
+    /// only a fresh account JWT can. It took production dark on 2026-07-26
+    /// when a retirement submit was refused after this call had succeeded.
+    ///
+    /// Reconcile before the branch rather than inside an error arm, so that
+    /// adding a further outcome cannot forget to do it.
     pub fn gc_append_control_record(
         &self,
         account_id: [u8; 16],
@@ -1271,6 +1292,23 @@ impl CloudTarget {
             .map_err(|e| CloudError::Http(format!("bad purge status response: {e}")))
     }
 
+    /// Append a signed record to the account's control chain (ceremony
+    /// paths: enrollment, revocation, rotation, recovery reset).
+    ///
+    /// SAME PRECONDITION AS `gc_append_control_record`: reconcile the
+    /// persisted head before returning, on every path. Signed requests bind
+    /// the head by equality, so a caller that returns holding the pre-append
+    /// head cannot mint a worker token, and the read that would teach it the
+    /// new head needs a bearer.
+    ///
+    /// The exposure here is genuinely milder than on the scheduled paths, and
+    /// the reason is worth stating so nobody mistakes the two: every caller of
+    /// this function is a human-driven ceremony that already required a live
+    /// account JWT to start, so the credential that breaks the deadlock is
+    /// present by construction and the next operation recovers. The scheduled
+    /// sweeps have no such credential — that is what made the same shape
+    /// unrecoverable there on 2026-07-26. Milder is not absent: if the JWT
+    /// expires before the operator retries, this strands the device too.
     pub fn control_append(
         &self,
         account_id: [u8; 16],
