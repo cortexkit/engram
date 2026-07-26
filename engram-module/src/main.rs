@@ -10854,12 +10854,48 @@ mod tests {
             "control: rebuild refilled the map from the published manifest"
         );
 
-        // REFUSAL: same cleared map, but now the published manifest is gone from
-        // staging too. SimCloud answers object GETs with a body that does not
-        // decode as a manifest, so the cloud read cannot rescue it either — the
-        // reusable set is genuinely unknown.
+        // CLOUD-PRIMARY: staging is gone but the cloud still holds the manifest
+        // it was published with. This is the branch that resolved the quota
+        // wall, and it had NO coverage: the harness answered every object GET
+        // with an undecodable body, AND `captureOnly` suppresses cloud-target
+        // construction entirely, so the cloud was never even asked. The
+        // scheduler sends no such flag when it can upload, so these params are
+        // the production shape.
+        let cloud_capture = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "workerUrl": cloud.base_url,
+            "jwtPath": jwt_path,
+        });
         state.store.as_ref().unwrap().clear_dedup_map().unwrap();
         std::fs::remove_file(&manifest).unwrap();
+        // Full cloud params also publish, and this fixture's SimCloud has no
+        // head for the NEW generation, so the run ends in a publish error. That
+        // is downstream of what is under test: the rebuild runs before capture,
+        // so the two observations that matter are that the refusal did NOT fire
+        // and that the map was refilled from a source that no longer exists on
+        // disk. Asserting the specific non-error is what keeps this arm honest —
+        // "not dedup_map_unreadable" would also hold if capture never ran.
+        let outcome = state.backup_run(&cloud_capture);
+        if let Err((code, detail)) = &outcome {
+            assert_ne!(
+                code, "dedup_map_unreadable",
+                "cloud-held manifest must satisfy the rebuild: {detail}"
+            );
+        }
+        assert!(
+            !load_dedup_map(&state, &ks)
+                .unwrap_or_default()
+                .rows
+                .is_empty(),
+            "cloud-primary: rebuild refilled the map from the R2 manifest with no staging copy"
+        );
+
+        // REFUSAL: the manifest is now absent from BOTH staging and the cloud,
+        // so the reusable set is genuinely unknown and capture must refuse
+        // rather than re-upload the whole catalog as new objects.
+        state.store.as_ref().unwrap().clear_dedup_map().unwrap();
+        cloud.forget_object(&gen1.manifest_object_id);
         let error = state
             .backup_run(&capture)
             .expect_err("unreadable published manifest → capture must refuse");
@@ -11892,6 +11928,7 @@ mod tests {
     type SimGeneration = std::sync::Arc<std::sync::atomic::AtomicU32>;
 
     type SimDeleteOnOp = std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>;
+    type SimObjects = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>;
 
     struct SimCloud {
         base_url: String,
@@ -11919,6 +11956,9 @@ mod tests {
         /// modelling this account's real deployment: the account JWT on disk
         /// expired long ago and only the self-minted worker token works.
         jwt_expired: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// Uploaded object and wrapper bodies, keyed by their path segment.
+        /// PUTs store, GETs return the stored body or 404 — R2's contract.
+        objects: SimObjects,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
@@ -11939,6 +11979,8 @@ mod tests {
             let op_reject_sticky = std::sync::Arc::new(std::sync::Mutex::new(None));
             let delete_on_first_op = std::sync::Arc::new(std::sync::Mutex::new(None));
             let jwt_expired = std::sync::Arc::new(AtomicBool::new(false));
+            let objects: SimObjects =
+                std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
             let stop = std::sync::Arc::new(AtomicBool::new(false));
             let thread_chain = std::sync::Arc::clone(&chain);
             let thread_requests = std::sync::Arc::clone(&requests);
@@ -11949,6 +11991,7 @@ mod tests {
             let thread_reject_sticky = std::sync::Arc::clone(&op_reject_sticky);
             let thread_delete = std::sync::Arc::clone(&delete_on_first_op);
             let thread_jwt_expired = std::sync::Arc::clone(&jwt_expired);
+            let thread_objects = std::sync::Arc::clone(&objects);
             let thread_stop = std::sync::Arc::clone(&stop);
             let thread = std::thread::spawn(move || {
                 while !thread_stop.load(std::sync::atomic::Ordering::Acquire) {
@@ -11964,6 +12007,7 @@ mod tests {
                             &thread_reject_sticky,
                             &thread_delete,
                             &thread_jwt_expired,
+                            &thread_objects,
                         ),
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -11986,6 +12030,7 @@ mod tests {
                 op_reject_sticky,
                 delete_on_first_op,
                 jwt_expired,
+                objects,
                 stop,
                 thread: Some(thread),
             }
@@ -11997,6 +12042,12 @@ mod tests {
 
         fn chain(&self) -> Vec<Vec<u8>> {
             self.chain.lock().unwrap().clone()
+        }
+
+        /// Drop one stored object, modelling an R2 miss (the store then
+        /// answers 404 for it, as R2 does).
+        fn forget_object(&self, object_id: &[u8; 16]) {
+            self.objects.lock().unwrap().remove(&hex16(object_id));
         }
 
         /// Refuse every non-worker bearer from here on, as the production
@@ -12075,6 +12126,7 @@ mod tests {
         op_reject_sticky: &SimReject,
         delete_on_first_op: &SimDeleteOnOp,
         jwt_expired: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        objects: &SimObjects,
     ) {
         use std::io::{Read, Write};
         // BSD-family sockets inherit the listener's non-blocking flag on
@@ -12122,6 +12174,11 @@ mod tests {
             .next()
             .and_then(|line| line.split_whitespace().nth(1))
             .unwrap_or("");
+        let method_is_put = header
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().next())
+            .is_some_and(|method| method.eq_ignore_ascii_case("PUT"));
         if let Some(bearer) = header.lines().find_map(|line| {
             let (name, value) = line.split_once(':')?;
             name.eq_ignore_ascii_case("authorization")
@@ -12334,7 +12391,27 @@ mod tests {
             }
             (200, br#"{"ok":"head_cas"}"#.to_vec())
         } else if path.contains("/wrapper/") || path.contains("/o/") {
-            (200, br#"{}"#.to_vec())
+            // A real object store, not a blanket 200. Answering every GET with
+            // a body that cannot decode meant the CLOUD-PRIMARY manifest read
+            // always fell through to the local staging fallback, so the branch
+            // that reads the published manifest from R2 — the fix for the quota
+            // wall — had no coverage at all while looking covered. Object-or-404
+            // is also what R2 does, so a missing object now fails as a miss
+            // instead of as an undecodable body.
+            let key = path.rsplit('/').next().unwrap_or_default();
+            let key = key.split('?').next().unwrap_or_default().to_string();
+            if method_is_put {
+                objects
+                    .lock()
+                    .unwrap()
+                    .insert(key, request[header_end..].to_vec());
+                (200, br#"{"ok":"stored"}"#.to_vec())
+            } else {
+                match objects.lock().unwrap().get(&key) {
+                    Some(wire) => (200, wire.clone()),
+                    None => (404, br#"{"code":"not_found"}"#.to_vec()),
+                }
+            }
         } else {
             (404, br#"{}"#.to_vec())
         };
