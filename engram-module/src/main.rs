@@ -5665,9 +5665,10 @@ impl EngramState {
         // here mints a credential that is released when `rebuild_target`
         // drops at the end of this preamble — capture never holds a credential
         // handle that could expire while staging.
-        if let Ok(Some(newest)) = store.newest_published_generation() {
+        let published_head = store.newest_published_generation().ok().flatten();
+        if let Some(newest) = published_head.as_ref() {
             let rebuild_target = cloud_target_for_publish(params).ok().flatten();
-            self.rebuild_dedup_map_from_published(store, kf, &ks, &newest, rebuild_target.as_ref());
+            self.rebuild_dedup_map_from_published(store, kf, &ks, newest, rebuild_target.as_ref());
             if let Some((object_id, blob)) = store.get_dedup_map().ok().flatten() {
                 let ctx = engram_core::envelope::ObjectContext {
                     account_id: ks.account_id,
@@ -5691,6 +5692,35 @@ impl EngramState {
                         }
                     }
                 }
+            }
+            // An empty map is AMBIGUOUS at the point of use: it means either
+            // "nothing has ever been published, so there is nothing to reuse" or
+            // "the published manifest could not be read, so the reusable set is
+            // unknown". Both look identical to the capture below, and the second
+            // silently re-uploads the entire catalog as brand-new objects — the
+            // failure that walked this account into a quota wall once already,
+            // when retention had swept the staging copy the rebuild was reading.
+            //
+            // The two worlds are distinguishable HERE and nowhere downstream: a
+            // published head exists exactly when there is something to reuse, and
+            // a published generation always carries at least one entry (an empty
+            // capture set is refused above as nothing_to_capture). So holding a
+            // published head, a non-empty map is an invariant, and a blank one
+            // means the instrument failed rather than that the claim held.
+            //
+            // Refuse loudly instead of proceeding: the scheduler retries next
+            // tick, so a transient cloud read costs one skipped capture, whereas
+            // proceeding costs a full duplicate upload of the whole catalog.
+            if dedup.rows.is_empty() {
+                return Err((
+                    "dedup_map_unreadable".to_string(),
+                    format!(
+                        "published generation {} exists but the dedup map is empty: the \
+                         published manifest could not be read from cloud or staging. \
+                         Refusing to capture, which would re-upload the entire catalog.",
+                        newest.device_seq
+                    ),
+                ));
             }
         }
 
@@ -10646,6 +10676,100 @@ mod tests {
         assert!(
             map_after.lookup(&gen2_digest).is_none(),
             "gen 2 (swept, never-published) digest must NOT resolve after publish"
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// An empty dedup map means two different things — "nothing published yet,
+    /// nothing to reuse" and "the published manifest could not be read, so the
+    /// reusable set is unknown" — and the capture path cannot tell them apart on
+    /// its own. Consuming the second as the first is what re-uploads an entire
+    /// catalog as new objects, which is how this account reached a quota wall.
+    ///
+    /// Both arms run against the SAME fixture so the only difference between
+    /// them is whether the published manifest is readable:
+    ///   CONTROL  — map cleared, manifest present  → capture proceeds, map refills.
+    ///              Without this the refusal arm could pass on a capture that was
+    ///              broken for some unrelated reason.
+    ///   REFUSAL  — map cleared, manifest deleted  → typed `dedup_map_unreadable`.
+    ///
+    /// Non-vacuous: delete the emptiness check after the rebuild and the refusal
+    /// arm captures happily with an empty map (the whole catalog re-staged as
+    /// new objects), which is precisely the silent behaviour under test.
+    #[test]
+    fn empty_dedup_map_with_a_published_head_refuses_instead_of_reuploading() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        let jwt_path = path.join("account.jwt");
+        std::fs::write(&jwt_path, "fresh-jwt").unwrap();
+        let capture = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "workerUrl": cloud.base_url,
+            "jwtPath": jwt_path,
+            "captureOnly": true,
+        });
+
+        // Establish a published head: after this the account HAS a reusable set,
+        // so an empty map can no longer be honestly explained by "first run".
+        state.backup_run(&capture).unwrap();
+        let gen1 = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        cloud.set_head(ks.device_pseudonym, gen1.commit_hash);
+        state
+            .backup_publish(&json!({
+                "workerUrl": cloud.base_url,
+                "jwtPath": jwt_path,
+                "generation": gen1.device_seq,
+            }))
+            .unwrap();
+
+        let staging_dir = path.join("staging").join(hex16(&gen1.pub_id));
+        let manifest = staging_dir.join(hex16(&gen1.manifest_object_id));
+        assert!(
+            manifest.exists(),
+            "published manifest retained as warm cache"
+        );
+
+        // CONTROL: the stored map is gone — the shape a fresh install has, and
+        // the shape left behind when a publish is refused for naming objects the
+        // cloud does not hold and the suspect map is dropped. The published
+        // manifest is still readable, so the rebuild refills it and capture runs.
+        state.store.as_ref().unwrap().clear_dedup_map().unwrap();
+        state
+            .backup_run(&capture)
+            .expect("readable published manifest → capture proceeds");
+        assert!(
+            !load_dedup_map(&state, &ks)
+                .unwrap_or_default()
+                .rows
+                .is_empty(),
+            "control: rebuild refilled the map from the published manifest"
+        );
+
+        // REFUSAL: same cleared map, but now the published manifest is gone from
+        // staging too. SimCloud answers object GETs with a body that does not
+        // decode as a manifest, so the cloud read cannot rescue it either — the
+        // reusable set is genuinely unknown.
+        state.store.as_ref().unwrap().clear_dedup_map().unwrap();
+        std::fs::remove_file(&manifest).unwrap();
+        let error = state
+            .backup_run(&capture)
+            .expect_err("unreadable published manifest → capture must refuse");
+        assert_eq!(error.0, "dedup_map_unreadable", "typed refusal code");
+        assert!(
+            error.1.contains(&gen1.device_seq.to_string()),
+            "refusal names the published generation it could not read: {}",
+            error.1
         );
 
         drop(cloud);
