@@ -7931,6 +7931,9 @@ impl EngramState {
         let Some(store) = self.store.as_ref() else {
             return Err(("no_storage".into(), "no managed storage".into()));
         };
+        let Some(kf) = self.keystore.as_ref() else {
+            return Err(("no_storage".into(), "no keystore home".into()));
+        };
         for row in store
             .gc_plan_wal_rows()
             .map_err(|error| ("gc_wal_failed".into(), format!("{error:?}")))?
@@ -7981,7 +7984,7 @@ impl EngramState {
                                 )
                                 .map_err(|error| ("gc_wal_failed".into(), format!("{error:?}")))?;
                         } else {
-                            target
+                            let appended = target
                                 .gc_append_control_record(
                                     ks.account_id,
                                     ks.device_seed,
@@ -7990,7 +7993,22 @@ impl EngramState {
                                 )
                                 .map_err(|error| {
                                     ("gc_record_failed".into(), format!("recovery: {error:?}"))
-                                })?;
+                                });
+                            // Reconcile whether or not the append reported
+                            // success: a response lost in transit still leaves
+                            // the record durable server-side, and returning on
+                            // a stale head costs the ability to mint at all.
+                            let synced = sync_chain(target, ks, kf);
+                            appended?;
+                            synced.map_err(|(code, detail)| {
+                                (
+                                    "gc_record_failed".into(),
+                                    format!(
+                                        "recovery appended the plan record but \
+                                         control-chain sync failed ({code}: {detail})"
+                                    ),
+                                )
+                            })?;
                             store
                                 .advance_gc_plan_wal(
                                     row.plan_digest,
@@ -8313,9 +8331,35 @@ impl EngramState {
             "append response has no head".into(),
         ))?;
         lease_guard.control_head = new_head;
-        target
+        // The append above is durable server-side, so the persisted head must
+        // advance before anything below can fail out. Signed requests bind the
+        // head by equality and `sync_chain` is itself bearer-gated, so a device
+        // that returns here holding a stale head can no longer mint a worker
+        // token and has no way to learn the head that would let it — a fence
+        // whose recovery path is gated by the fence. The retirement sweep hit
+        // exactly this in production on 2026-07-26; this is the same sequence.
+        let synced = sync_chain(target, &ks, kf);
+        let submitted = target
             .gc_plan_submit(ks.account_id, ks.device_seed, new_head, &plan)
-            .map_err(|error| ("gc_submit_failed".into(), format!("{error:?}")))?;
+            .map_err(|error| ("gc_submit_failed".into(), format!("{error:?}")));
+        if let Err((code, detail)) = submitted {
+            return Err(match synced {
+                Ok(_) => (code, detail),
+                Err((sync_code, sync_detail)) => (
+                    code,
+                    format!(
+                        "{detail}; control-chain sync also failed \
+                         ({sync_code}: {sync_detail}) — the persisted head may be stale"
+                    ),
+                ),
+            });
+        }
+        synced.map_err(|(code, detail)| {
+            (
+                "gc_sync_failed".into(),
+                format!("plan submitted but control-chain sync failed ({code}: {detail})"),
+            )
+        })?;
         let receipt = target
             .gc_plan_status(ks.account_id, plan.plan_digest)
             .map_err(|error| ("gc_status_failed".into(), format!("{error:?}")))?;
