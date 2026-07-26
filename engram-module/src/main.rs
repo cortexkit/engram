@@ -471,6 +471,13 @@ struct HealthSnapshot {
     staged_unpublished: u64,
     last_published: Option<u64>,
     cloud_configured: bool,
+    /// Whether the backpressure gate is holding captures. Derived at
+    /// refresh time so the probe can report it without a store read.
+    /// This is the difference between "behind but progressing" and
+    /// "stopped until someone intervenes", and the raw count cannot
+    /// carry it: a reader has to already know the cap to tell that 3
+    /// means halted while 2 means healthy.
+    capture_halted: bool,
     /// When this snapshot was computed. Because the cache refreshes only
     /// when a run RETURNS, every field above is frozen for the whole
     /// duration of a long publish — a multi-hour upload leaves
@@ -633,7 +640,13 @@ impl EngramState {
     /// last-known state within the supervisor's 5s deadline (the overnight
     /// auto-disable and the mid-publish teardown were both health reads
     /// blocking on the store while a publish held it).
-    fn health_report(&self) -> (String, serde_json::Value) {
+    ///
+    /// Returns the status alongside the detail, because "answering" and
+    /// "working" are different questions and this lane is read as both.
+    /// A module held by the backpressure gate is perfectly responsive and
+    /// has stopped backing anything up; reporting Ok there is true about
+    /// the process and misleading about the service.
+    fn health_report(&self) -> (HealthStatus, String, serde_json::Value) {
         let snap = self
             .health_cache
             .read()
@@ -652,8 +665,23 @@ impl EngramState {
             .last_published
             .map(|generation| generation.to_string())
             .unwrap_or_else(|| "none".into());
+        // Degraded rather than Failing: the module is healthy and the work is
+        // stopped, which is the supervisor's "report, do not restart" case.
+        // Restarting would not clear the backlog and would abandon a capture.
+        let (status, halt_detail) = if snap.capture_halted {
+            (
+                HealthStatus::Degraded,
+                format!(
+                    " capture=HALTED ({} staged generations await publish; \
+                     backpressure cap {BACKPRESSURE_CAPTURE_LIMIT})",
+                    snap.staged_unpublished
+                ),
+            )
+        } else {
+            (HealthStatus::Ok, String::new())
+        };
         let detail = format!(
-            "enrolled={} staged={} lastPublished={} cloudConfigured={}",
+            "enrolled={} staged={} lastPublished={} cloudConfigured={}{halt_detail}",
             if snap.enrolled { "yes" } else { "no" },
             snap.staged,
             last_published,
@@ -663,6 +691,7 @@ impl EngramState {
             "enrolled": snap.enrolled,
             "capturesRunning": captures_running,
             "stagedUnpublished": snap.staged_unpublished,
+            "captureHalted": snap.capture_halted,
             // How stale the counters above are. A long publish holds them
             // at their pre-run values, so a large age means "ask
             // backup.status", not "nothing is happening".
@@ -675,12 +704,18 @@ impl EngramState {
             metrics["oldestOpMethod"] = json!(method);
             metrics["oldestOpAgeMs"] = json!(age_ms);
         }
-        (detail, metrics)
+        (status, detail, metrics)
     }
 
     /// Recompute the health snapshot from real state. Runs at startup,
-    /// after every run completes, and on scheduler ticks — never on the
-    /// health probe path.
+    /// after every run completes, and on every scheduler tick — never on
+    /// the health probe path.
+    ///
+    /// The tick refresh is load-bearing, not belt-and-braces: the other two
+    /// sites fire only when a run RETURNS, so a module that has stopped
+    /// starting runs stops refreshing entirely. That is precisely the
+    /// backpressure state, where the gauge would otherwise freeze at the
+    /// moment the stall began and report it forever as current.
     fn refresh_health_cache(&self) {
         let enrolled = self.enrollment().is_some();
         let stats = self
@@ -694,6 +729,9 @@ impl EngramState {
             staged_unpublished: stats.staged_unpublished,
             last_published: stats.last_published,
             cloud_configured: cloud_configured(&json!({})),
+            // Same threshold the scheduler gates on, from the same constant,
+            // so the report cannot drift from the behaviour it describes.
+            capture_halted: stats.staged_unpublished >= BACKPRESSURE_CAPTURE_LIMIT,
             computed_at: Some(std::time::Instant::now()),
         };
         if let Ok(mut guard) = self.health_cache.write() {
@@ -8589,6 +8627,17 @@ async fn scheduler_loop(state: Arc<EngramState>) {
         if state.enrollment().is_none() || state.store.is_none() {
             continue;
         }
+        // Restamp the health gauge every tick. The other refresh sites fire
+        // only when a run RETURNS, so a module held by the backpressure gate
+        // — which starts no runs by design — would freeze its snapshot at the
+        // instant of the stall and serve those numbers indefinitely. The one
+        // field that reveals the stall is then the field the stall prevents
+        // from updating. A store read here is safe: this is the scheduler
+        // task, not the probe path.
+        {
+            let refresh_state = Arc::clone(&state);
+            let _ = tokio::task::spawn_blocking(move || refresh_state.refresh_health_cache()).await;
+        }
         let last_full_unix = state
             .store
             .as_ref()
@@ -8944,9 +8993,9 @@ async fn handle_control_request(
             ModuleControlResponse::RouteBindAck {}
         }
         ModuleControlRequest::HealthCheck {} => {
-            let (detail, metrics) = state.health_report();
+            let (status, detail, metrics) = state.health_report();
             ModuleControlResponse::HealthCheck {
-                status: HealthStatus::Ok,
+                status,
                 detail: Some(detail),
                 metrics: Some(metrics),
             }
@@ -9864,6 +9913,65 @@ mod tests {
         );
     }
 
+    /// A module held by the backpressure gate is responsive and has stopped
+    /// backing anything up. Health must distinguish that from healthy: it
+    /// read `ok` for 6.6 hours on 2026-07-26 while captures were halted, and
+    /// the raw count cannot carry the distinction — a reader has to already
+    /// know the cap to tell that 3 means stopped while 2 means fine.
+    ///
+    /// Both arms run against one fixture so the backlog depth is the only
+    /// variable. Without the below-cap arm, the halted assertion could pass
+    /// on a module that was degraded for some unrelated reason.
+    #[test]
+    fn health_reports_degraded_only_when_the_backpressure_gate_halts_capture() {
+        let (path, state) = ceremony_test_state();
+        let store = state.store.as_ref().expect("fixture store");
+        let stage = |seq: u64| {
+            store
+                .record_generation(
+                    [seq as u8; 16],
+                    [seq as u8; 32],
+                    [seq as u8; 16],
+                    0,
+                    engram_store::ChunkPolicy::ContentDefined,
+                    1,
+                    1,
+                )
+                .expect("stage a generation");
+        };
+
+        // Below the cap: behind, but the scheduler still captures.
+        for seq in 1..BACKPRESSURE_CAPTURE_LIMIT {
+            stage(seq);
+        }
+        state.refresh_health_cache();
+        let (status, detail, metrics) = state.health_report();
+        assert_eq!(
+            status,
+            HealthStatus::Ok,
+            "a drainable backlog is not degraded: {detail}"
+        );
+        assert_eq!(metrics["captureHalted"], json!(false));
+
+        // At the cap the scheduler stops capturing, so health must say so.
+        stage(BACKPRESSURE_CAPTURE_LIMIT);
+        state.refresh_health_cache();
+        let (status, detail, metrics) = state.health_report();
+        assert_eq!(
+            status,
+            HealthStatus::Degraded,
+            "capture halted must not report ok: {detail}"
+        );
+        assert_eq!(metrics["captureHalted"], json!(true));
+        assert!(
+            detail.contains("capture=HALTED"),
+            "the detail must name the halt in words, got {detail}"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
     /// The health snapshot's reported age grows with real time and resets
     /// when the cache is recomputed, so a stale gauge announces itself
     /// instead of looking current. Non-vacuous: it fails if the age is
@@ -9873,14 +9981,14 @@ mod tests {
         let state = EngramState::default();
         state.refresh_health_cache();
         std::thread::sleep(std::time::Duration::from_millis(30));
-        let (_, aged) = state.health_report();
+        let (_, _, aged) = state.health_report();
         let aged_ms = aged["snapshotAgeMs"].as_u64().expect("age reported");
         assert!(
             aged_ms >= 25,
             "a snapshot left to sit must report its age, got {aged_ms}ms"
         );
         state.refresh_health_cache();
-        let (_, fresh) = state.health_report();
+        let (_, _, fresh) = state.health_report();
         let fresh_ms = fresh["snapshotAgeMs"].as_u64().expect("age reported");
         assert!(
             fresh_ms < aged_ms,
@@ -10308,7 +10416,7 @@ mod tests {
         let captured = state.backup_run(&params).unwrap();
         assert_eq!(captured["published"], json!(false));
         assert_eq!(cloud.request_count(), 0, "captureOnly must perform no HTTP");
-        let (health_detail, health_metrics) = state.health_report();
+        let (_, health_detail, health_metrics) = state.health_report();
         assert_eq!(health_metrics["enrolled"], json!(true));
         assert_eq!(health_metrics["stagedUnpublished"], json!(1));
         assert!(health_detail.contains("staged=1"));
