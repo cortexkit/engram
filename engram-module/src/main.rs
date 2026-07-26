@@ -6262,7 +6262,18 @@ impl EngramState {
                 "append response has no control head".into(),
             )
         })?;
-        let result = match target.manifest_retire_submit(
+        // THE APPEND ABOVE IS ALREADY DURABLE SERVER-SIDE, so the persisted
+        // head must advance whatever happens next. Signed requests bind the
+        // control head by EQUALITY, so a module holding a stale head cannot
+        // mint a worker token — and `sync_chain`, the only way to learn the
+        // new head, is itself bearer-gated. Returning early on a submit
+        // failure therefore does not just abandon the sweep, it strands the
+        // device with no usable credential and no path back to one, which is
+        // a deadlock only a fresh account JWT can break. That is exactly what
+        // happened in production on 2026-07-26: a submit refused by the
+        // credential policy left the chain advanced, the keystore stale, and
+        // publishing dark until a human logged in.
+        let submitted = target.manifest_retire_submit(
             ks.account_id,
             ks.device_seed,
             new_head,
@@ -6274,14 +6285,34 @@ impl EngramState {
             chain_parent,
             q_plan_digest,
             &candidates,
-        ) {
+        );
+        let synced = sync_chain(target, &ks, kf);
+        let result = match submitted {
             Ok(result) => result,
             Err(error) => {
-                let _ = target.gc_lease_release(ks.account_id, ks.device_seed, new_head, lease_id);
-                return Err(("retire_submit_failed".into(), format!("{error:?}")));
+                let ks = self.enrollment().unwrap_or(ks);
+                let _ = target.gc_lease_release(
+                    ks.account_id,
+                    ks.device_seed,
+                    ks.control_head,
+                    lease_id,
+                );
+                // Report the sync failure too when it happened: the submit
+                // error alone would hide the state divergence, which is the
+                // more serious of the two.
+                return Err(match synced {
+                    Ok(_) => ("retire_submit_failed".into(), format!("{error:?}")),
+                    Err((code, detail)) => (
+                        "retire_submit_failed".into(),
+                        format!(
+                            "{error:?}; control-chain sync also failed ({code}: {detail}) \
+                             — the persisted head may be stale"
+                        ),
+                    ),
+                });
             }
         };
-        if let Err(error) = sync_chain(target, &ks, kf) {
+        if let Err(error) = synced {
             return Err((
                 "retire_sync_failed".into(),
                 format!("retirement applied but control-chain sync failed: {error:?}"),
@@ -9944,6 +9975,70 @@ mod tests {
     /// The control arm matters as much as the refusal arm: with a live JWT
     /// the same call must succeed, so a failure here cannot be mistaken for
     /// the sweep being broken for an unrelated reason.
+    /// THE INVARIANT: any operation that mutates durable server state must
+    /// reconcile local state before returning, ON EVERY PATH INCLUDING ERROR
+    /// PATHS. Retirement appends a signed control record and only then submits
+    /// the claim; the submit can be refused for reasons that have nothing to
+    /// do with the append, which is already durable. Returning early there
+    /// leaves the server's chain advanced and the module's persisted head
+    /// behind — and because signed requests bind the head by EQUALITY, the
+    /// module can no longer mint a worker token, while the only way to learn
+    /// the new head is a bearer-gated read. A fence whose recovery path is
+    /// gated by the fence: no module-side code can escape it, only a fresh
+    /// account JWT. This stranded production on 2026-07-26.
+    ///
+    /// The assertion is the RECONCILIATION, not the absence of the symptom:
+    /// forcing the submit to fail must still advance the persisted head. A
+    /// test asserting "no error" could be satisfied by making the submit stop
+    /// failing, which would prove nothing about the error path.
+    #[test]
+    fn a_refused_retirement_still_reconciles_the_advanced_control_head() {
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        // One eligible row, so the sweep proceeds past its empty-set return
+        // and reaches the append-then-submit sequence under test.
+        cloud.set_projection_eligible(ks.device_pseudonym, [7u8; 16]);
+        // Refuse ONLY ManifestRetire(22). Every other op — the lease acquire
+        // and the control append — succeeds, which is precisely the
+        // interleaving that strands the head. A blanket reject would fail the
+        // append too and never reach the window under test.
+        cloud.reject_operation(22, 403, r#"{"code":"worker_token_forbidden"}"#);
+
+        let before = state.enrollment().unwrap().control_head;
+        let result = state.retire(&json!({
+            "workerUrl": cloud.base_url,
+            "accountJwt": "sim-test-jwt",
+            "phase": "q",
+        }));
+        assert!(
+            result.is_err(),
+            "the refused submit must surface as an error: {result:?}"
+        );
+        let after = state.enrollment().unwrap().control_head;
+        assert_ne!(
+            before, after,
+            "the control record was appended server-side, so the persisted \
+             head MUST advance even though the submit was refused"
+        );
+        let served = cloud.chain();
+        let server_head = served
+            .last()
+            .and_then(|wire| engram_core::control::record_from_bytes(wire))
+            .map(|record| engram_core::control::record_hash(&record))
+            .expect("served chain has a head");
+        assert_eq!(
+            after, server_head,
+            "the persisted head must equal the server's head, or the next \
+             mint is refused with no way back"
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
     #[test]
     fn retention_survives_an_expired_account_jwt() {
         let (path, state) = ceremony_test_state();
@@ -11929,6 +12024,8 @@ mod tests {
 
     type SimDeleteOnOp = std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>;
     type SimObjects = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>;
+    type SimRejectOperation = std::sync::Arc<std::sync::Mutex<Option<(u8, u16, String)>>>;
+    type SimProjection = std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
 
     struct SimCloud {
         base_url: String,
@@ -11959,6 +12056,10 @@ mod tests {
         /// Uploaded object and wrapper bodies, keyed by their path segment.
         /// PUTs store, GETs return the stored body or 404 — R2's contract.
         objects: SimObjects,
+        /// Reject exactly one operation byte, admitting all others.
+        op_reject_operation: SimRejectOperation,
+        /// Rows the authenticated registry projection serves.
+        projection: SimProjection,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
@@ -11981,6 +12082,9 @@ mod tests {
             let jwt_expired = std::sync::Arc::new(AtomicBool::new(false));
             let objects: SimObjects =
                 std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+            let op_reject_operation: SimRejectOperation =
+                std::sync::Arc::new(std::sync::Mutex::new(None));
+            let projection: SimProjection = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let stop = std::sync::Arc::new(AtomicBool::new(false));
             let thread_chain = std::sync::Arc::clone(&chain);
             let thread_requests = std::sync::Arc::clone(&requests);
@@ -11992,6 +12096,8 @@ mod tests {
             let thread_delete = std::sync::Arc::clone(&delete_on_first_op);
             let thread_jwt_expired = std::sync::Arc::clone(&jwt_expired);
             let thread_objects = std::sync::Arc::clone(&objects);
+            let thread_reject_operation = std::sync::Arc::clone(&op_reject_operation);
+            let thread_projection = std::sync::Arc::clone(&projection);
             let thread_stop = std::sync::Arc::clone(&stop);
             let thread = std::thread::spawn(move || {
                 while !thread_stop.load(std::sync::atomic::Ordering::Acquire) {
@@ -12005,6 +12111,8 @@ mod tests {
                             &thread_generation,
                             &thread_reject,
                             &thread_reject_sticky,
+                            &thread_reject_operation,
+                            &thread_projection,
                             &thread_delete,
                             &thread_jwt_expired,
                             &thread_objects,
@@ -12031,6 +12139,8 @@ mod tests {
                 delete_on_first_op,
                 jwt_expired,
                 objects,
+                op_reject_operation,
+                projection,
                 stop,
                 thread: Some(thread),
             }
@@ -12042,6 +12152,29 @@ mod tests {
 
         fn chain(&self) -> Vec<Vec<u8>> {
             self.chain.lock().unwrap().clone()
+        }
+
+        /// Serve one retirement-eligible registry row, so a retirement sweep
+        /// finds a candidate and proceeds past its early empty-set return.
+        fn set_projection_eligible(&self, device: [u8; 16], manifest_id: [u8; 16]) {
+            *self.projection.lock().unwrap() = vec![json!({
+                "device": hex16(&device),
+                "rank": 1,
+                "manifestId": hex16(&manifest_id),
+                "parentManifest": hex16(&[0; 16]),
+                "state": "retirement_eligible",
+                "closureBytes": 0,
+                "registeredAtMs": 0,
+                "quarantinedAtMs": null,
+                "qPlanDigest": null,
+                "deleteCompletion": null,
+                "registryGeneration": 1,
+            })];
+        }
+
+        /// Refuse one specific operation byte while admitting every other.
+        fn reject_operation(&self, operation: u8, status: u16, body: &str) {
+            *self.op_reject_operation.lock().unwrap() = Some((operation, status, body.to_string()));
         }
 
         /// Drop one stored object, modelling an R2 miss (the store then
@@ -12124,6 +12257,8 @@ mod tests {
         generation: &SimGeneration,
         op_reject: &SimReject,
         op_reject_sticky: &SimReject,
+        op_reject_operation: &SimRejectOperation,
+        projection: &SimProjection,
         delete_on_first_op: &SimDeleteOnOp,
         jwt_expired: &std::sync::Arc<std::sync::atomic::AtomicBool>,
         objects: &SimObjects,
@@ -12319,9 +12454,10 @@ mod tests {
             if !has_worker_bearer {
                 (401, br#"{"code":"worker_token_required"}"#.to_vec())
             } else {
+                let entries = projection.lock().unwrap().clone();
                 (
                     200,
-                    serde_json::to_vec(&json!({"entries": [], "nextRank": null})).unwrap(),
+                    serde_json::to_vec(&json!({"entries": entries, "nextRank": null})).unwrap(),
                 )
             }
         } else if path.contains("/state") {
@@ -12365,6 +12501,30 @@ mod tests {
                 let _ = stream.write_all(body.as_bytes());
                 return;
             }
+            // Test injection: reject only ONE operation byte, letting every
+            // other op through. A blanket reject cannot reproduce a failure
+            // that lands AFTER an earlier op has already mutated durable
+            // server state, which is the interleaving that stranded the
+            // control head in production.
+            if let Some((operation, status, body)) = op_reject_operation.lock().unwrap().clone() {
+                let signed = request
+                    .get(header_end..)
+                    .and_then(|body| body.get(..4))
+                    .and_then(|prefix| prefix.try_into().ok())
+                    .map(u32::from_le_bytes)
+                    .map(|length| length as usize)
+                    .and_then(|length| request.get(header_end + 4..header_end + 4 + length))
+                    .and_then(engram_core::signed_req::req_from_bytes);
+                if signed.is_some_and(|request| request.operation as u8 == operation) {
+                    let response = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.write_all(body.as_bytes());
+                    return;
+                }
+            }
             // Test injection: a configured one-shot rejection (e.g. a 409
             // "pin refused" at reserve) surfaces before the normal 200 path.
             if let Some((status, body)) = op_reject.lock().unwrap().take() {
@@ -12389,7 +12549,41 @@ mod tests {
                     }
                 }
             }
-            (200, br#"{"ok":"head_cas"}"#.to_vec())
+            // Operation-aware response. A single blanket body would answer
+            // every op with fields it never earned, which is the permissive
+            // shape that hides ordering and state defects; each op gets only
+            // what its real handler returns.
+            let operation = body
+                .get(..4)
+                .and_then(|prefix| prefix.try_into().ok())
+                .map(u32::from_le_bytes)
+                .map(|length| length as usize)
+                .and_then(|length| body.get(4..4 + length))
+                .and_then(engram_core::signed_req::req_from_bytes)
+                .map(|request| request.operation as u8);
+            match operation {
+                // LeaseAcquire: the sweeper needs an epoch and a cutoff.
+                Some(7) => (
+                    200,
+                    serde_json::to_vec(&json!({"sweepEpoch": 1, "inventoryCutoff": 0})).unwrap(),
+                ),
+                // ControlHeadCas: the caller reads the new head back and
+                // persists it, which is the reconciliation under test.
+                Some(1) => {
+                    let head = chain
+                        .lock()
+                        .unwrap()
+                        .last()
+                        .and_then(|wire| engram_core::control::record_from_bytes(wire))
+                        .map(|record| engram_core::control::record_hash(&record))
+                        .unwrap_or([0; 32]);
+                    (
+                        200,
+                        serde_json::to_vec(&json!({"head": hex32(&head)})).unwrap(),
+                    )
+                }
+                _ => (200, br#"{"ok":"head_cas"}"#.to_vec()),
+            }
         } else if path.contains("/wrapper/") || path.contains("/o/") {
             // A real object store, not a blanket 200. Answering every GET with
             // a body that cannot decode meant the CLOUD-PRIMARY manifest read
