@@ -518,6 +518,32 @@ pub fn verify_req(
     if !req.operation.is_bootstrap() {
         // Ordinary ops: unrevoked member AT the current head, envelope
         // must name that exact head.
+        //
+        // THIS ORDER PICKS WHICH ORACLE TO EXPOSE, and the choice is
+        // deliberate. `verify_req_crypto` above verifies the signature
+        // against the key the REQUEST CARRIES and never consults the roster,
+        // so an unenrolled caller can self-sign an envelope with a fresh
+        // keypair and reach whichever of these two checks comes first.
+        // Head-before-membership means such a caller learns only "stale
+        // head" and never whether a key is enrolled; the refusal must
+        // therefore stay opaque, since a refusal carrying the current head
+        // would make any route reachable without a bearer — including the
+        // bearer-less device-auth mint — an unauthenticated oracle for it,
+        // while /chain, the legitimate read, is bearer-gated.
+        // Membership-before-head would trade that away for the opposite
+        // disclosure: an unenrolled caller would learn its key is unknown.
+        // NEITHER ORDER HIDES BOTH. The membership oracle is judged the more
+        // valuable secret because a device key is the account's authority,
+        // while the head is already known to every enrolled device.
+        //
+        // The cost is that a device holding a stale head cannot be told the
+        // current one, so it cannot mint and cannot read the chain that
+        // would teach it — recoverable only with an account JWT. That is not
+        // theoretical: it took production dark on 2026-07-26. Reversing the
+        // order is the obvious remedy and it is NOT safe on inspection
+        // alone; it needs an adversarial pass asking whether the answer
+        // changes for an attacker who has already observed one valid
+        // envelope.
         if req.control_head != roster.head {
             return Err(ReqError::StaleControlHead);
         }
