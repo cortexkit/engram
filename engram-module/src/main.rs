@@ -874,24 +874,40 @@ impl EngramState {
             "q": self.store.as_ref().and_then(|store| store.latest_gc_sweep(1).ok().flatten()).map(|row| row.completed_at),
             "d": self.store.as_ref().and_then(|store| store.latest_gc_sweep(2).ok().flatten()).map(|row| row.completed_at),
         });
-        let account_state = enrollment.as_ref().and_then(|ks| {
-            cloud_worker_target(params, ks)
-                .and_then(|target| target.account_state(ks.account_id).ok())
-        });
+        // ONE cloud target for the whole status read. Each construction mints
+        // a fresh worker token and opens its own connection pool, and this
+        // function performs six-plus cloud round trips (account state, the
+        // full control chain, GC status, and a per-session status call in each
+        // of two loops). Building a target per read made a single status take
+        // 193 seconds on a live account — past every operator's patience and
+        // most tool timeouts, so the only operator surface went dark exactly
+        // when the module was busy enough to be worth inspecting. Sharing the
+        // target keeps the reads live (status must report what the cloud
+        // actually holds, so none of this may be cached) while paying for the
+        // credential once.
+        let worker_target = enrollment
+            .as_ref()
+            .and_then(|ks| cloud_worker_target(params, ks));
+        let account_state = enrollment
+            .as_ref()
+            .zip(worker_target.as_ref())
+            .and_then(|(ks, target)| target.account_state(ks.account_id).ok());
         let cloud_purged = enrollment.as_ref().is_some_and(|ks| ks.cloud_purged)
             || self
                 .store
                 .as_ref()
                 .and_then(|store| store.cloud_purged().ok())
                 .unwrap_or(false);
-        let degraded_rotation = enrollment.as_ref().and_then(|ks| {
-            cloud_worker_target(params, ks).and_then(|target| {
-                target.get_chain(&ks.account_id, 0).ok().and_then(|wires| {
-                    let chain = decode_verified_chain(&wires).ok()?;
-                    degraded_rotation_blocker(&chain)
-                })
-            })
-        });
+        let degraded_rotation =
+            enrollment
+                .as_ref()
+                .zip(worker_target.as_ref())
+                .and_then(|(ks, target)| {
+                    target.get_chain(&ks.account_id, 0).ok().and_then(|wires| {
+                        let chain = decode_verified_chain(&wires).ok()?;
+                        degraded_rotation_blocker(&chain)
+                    })
+                });
         let settlement_blockers = account_state
             .as_ref()
             .and_then(|state| {
@@ -934,57 +950,55 @@ impl EngramState {
             }
             if let (Some(ks), Some(target), Some(sessions)) = (
                 enrollment.as_ref(),
-                enrollment
-                    .as_ref()
-                    .and_then(|keystore| cloud_worker_target(params, keystore)),
+                worker_target.as_ref(),
                 state["sessions"].as_array(),
             ) {
-                let forced = sessions
+                // ONE session_status call per live session. These two blockers
+                // were previously computed in separate passes, so every live
+                // session paid for two identical round trips returning the same
+                // document — the per-session half of the 193-second status read.
+                let mut forced = Vec::new();
+                let mut undrained = Vec::new();
+                for session in sessions
                     .iter()
                     .filter(|session| session["state"].as_str() == Some("live"))
-                    .filter_map(|session| {
-                        let session_ref = session["sessionRef"].as_str()?.to_owned();
-                        let status = target.session_status(ks.account_id, hex_to_16(&session_ref)?).ok()?;
-                        let lease_state = status["leaseState"].as_str().unwrap_or_default();
-                        let expiry = status["expiryDoMs"].as_u64()?;
-                        (lease_state != "active" && expiry != 0).then(|| {
-                            json!({
+                {
+                    let Some(session_ref) = session["sessionRef"].as_str().map(str::to_owned)
+                    else {
+                        continue;
+                    };
+                    let Some(session_id) = hex_to_16(&session_ref) else {
+                        continue;
+                    };
+                    let Ok(status) = target.session_status(ks.account_id, session_id) else {
+                        continue;
+                    };
+                    let lease_state = status["leaseState"].as_str().unwrap_or_default();
+                    if let Some(expiry) = status["expiryDoMs"].as_u64() {
+                        if lease_state != "active" && expiry != 0 {
+                            forced.push(json!({
                                 "sessionRef": session_ref,
                                 "eligibleAtDoMs": expiry.saturating_add(engram_core::cloud::session_gateway::FORCE_RETIRE_DELAY_MS),
-                            })
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                session_blockers["forcedRetireEligibility"] = json!(forced);
-                let undrained = sessions
-                    .iter()
-                    .filter(|session| session["state"].as_str() == Some("live"))
-                    .filter_map(|session| {
-                        let session_ref = session["sessionRef"].as_str()?.to_owned();
-                        let last_settled = session["lastSettledTokenSeq"].as_u64().unwrap_or(0);
-                        let status = target
-                            .session_status(ks.account_id, hex_to_16(&session_ref)?)
-                            .ok()?;
-                        let token_seq = status["tokenSeq"].as_u64()?;
-                        (token_seq > last_settled).then(|| {
-                            json!({
+                            }));
+                        }
+                    }
+                    let last_settled = session["lastSettledTokenSeq"].as_u64().unwrap_or(0);
+                    if let Some(token_seq) = status["tokenSeq"].as_u64() {
+                        if token_seq > last_settled {
+                            undrained.push(json!({
                                 "sessionRef": session_ref,
                                 "lastSettledTokenSeq": last_settled,
                                 "tokenSeq": token_seq,
-                            })
-                        })
-                    })
-                    .collect::<Vec<_>>();
+                            }));
+                        }
+                    }
+                }
+                session_blockers["forcedRetireEligibility"] = json!(forced);
                 session_blockers["undrainedOutbox"] = json!(undrained);
             }
         }
 
-        let gc = match (
-            enrollment.as_ref(),
-            enrollment
-                .as_ref()
-                .and_then(|ks| cloud_worker_target(params, ks)),
-        ) {
+        let gc = match (enrollment.as_ref(), worker_target.as_ref()) {
             (Some(keystore), Some(target)) => match target.gc_status() {
                 Ok(status) => json!({
                     "configured": true,
@@ -10094,6 +10108,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
+    /// `backup.status` performs several independent cloud reads. Each
+    /// `CloudTarget` it builds mints its own worker token, so building one per
+    /// read made a single status call cost six mints plus a chain download and
+    /// took 193 seconds against the live account — long enough that the only
+    /// operator surface read as a transport failure whenever the module was
+    /// busy. The reads must stay live (status reports what the cloud actually
+    /// holds, so none of it may be cached); what must not repeat is the
+    /// credential.
+    ///
+    /// Both bounds are asserted, and the lower one is what makes the upper one
+    /// meaningful: a status call that reached the cloud must mint at least
+    /// once, so "exactly one" alone would also pass on a status that never
+    /// talked to the cloud at all. A `params` shape that suppresses cloud
+    /// construction produces precisely that, and it looks identical to a
+    /// perfectly shared target.
+    #[test]
+    fn status_mints_one_worker_token_for_all_of_its_cloud_reads() {
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+
+        let status = state.status(&json!({ "workerUrl": cloud.base_url.clone() }));
+        assert_eq!(
+            status["gc"]["configured"],
+            json!(true),
+            "control: the status call must have reached the cloud at all"
+        );
+        let mints = cloud.mint_count();
+        assert!(
+            mints >= 1,
+            "control: a cloud-reaching status must mint at least once, got {mints}"
+        );
+        assert_eq!(
+            mints, 1,
+            "every cloud read in status must share one target, so exactly one \
+             worker token is minted; got {mints}"
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
     fn chain_with_remote_advance(ks: &keystore::Keystore) -> (Vec<Vec<u8>>, [u8; 32]) {
         let genesis = engram_core::control::record_from_bytes(&ks.genesis_wire).unwrap();
         let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
@@ -12183,6 +12241,8 @@ mod tests {
         base_url: String,
         chain: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
         requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        /// Worker-token mints served, incremented on every `/device-auth` hit.
+        mints: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         bearers: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         head: SimPublishedHead,
         generation: SimGeneration,
@@ -12225,6 +12285,7 @@ mod tests {
             let address = listener.local_addr().unwrap();
             let chain = std::sync::Arc::new(std::sync::Mutex::new(chain));
             let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mints = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let bearers = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let head = std::sync::Arc::new(std::sync::Mutex::new(None));
             let generation = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -12240,6 +12301,7 @@ mod tests {
             let stop = std::sync::Arc::new(AtomicBool::new(false));
             let thread_chain = std::sync::Arc::clone(&chain);
             let thread_requests = std::sync::Arc::clone(&requests);
+            let thread_mints = std::sync::Arc::clone(&mints);
             let thread_bearers = std::sync::Arc::clone(&bearers);
             let thread_head = std::sync::Arc::clone(&head);
             let thread_generation = std::sync::Arc::clone(&generation);
@@ -12258,6 +12320,7 @@ mod tests {
                             stream,
                             &thread_chain,
                             &thread_requests,
+                            &thread_mints,
                             &thread_bearers,
                             &thread_head,
                             &thread_generation,
@@ -12283,6 +12346,7 @@ mod tests {
                 base_url: format!("http://{address}"),
                 chain,
                 requests,
+                mints,
                 bearers,
                 head,
                 generation,
@@ -12355,6 +12419,12 @@ mod tests {
             self.requests.load(std::sync::atomic::Ordering::Acquire)
         }
 
+        /// Worker-token mints served. Each `CloudTarget` construction mints
+        /// once, so this counts how many targets an operation built.
+        fn mint_count(&self) -> usize {
+            self.mints.load(std::sync::atomic::Ordering::Acquire)
+        }
+
         fn bearers(&self) -> Vec<String> {
             self.bearers.lock().unwrap().clone()
         }
@@ -12404,6 +12474,7 @@ mod tests {
         mut stream: std::net::TcpStream,
         chain: &std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
         requests: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        mints: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
         bearers: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         head: &SimPublishedHead,
         generation: &SimGeneration,
@@ -12448,6 +12519,13 @@ mod tests {
         };
         let header = String::from_utf8_lossy(&request[..header_end]);
         requests.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if header
+            .lines()
+            .next()
+            .is_some_and(|line| line.contains("/device-auth"))
+        {
+            mints.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
         if let Some(bearer) = header.lines().find_map(|line| {
             let (name, value) = line.split_once(':')?;
             name.eq_ignore_ascii_case("authorization")

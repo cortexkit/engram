@@ -45,6 +45,7 @@
 **Core Logic:**
 - `engram-core/src/envelope.rs`: AEAD XChaCha20-Poly1305 frame definitions and HKDF key derivation.
 - `engram-core/src/control.rs`: Control record serialization and Roster State Machine governance.
+- `engram-core/src/signed_req.rs`: Signed request envelope verification and load-bearing head-before-membership check order protecting against replay disclosures.
 - `engram-core/src/restore.rs`: State-based file restore transaction coordinator.
 - `engram-core/src/staging.rs`: Local CDC chunking, compression, encryption, and staging journal generation.
 - `engram-core/src/capture_db.rs`: Staged chunk fsync durability barrier and database capture pipeline.
@@ -57,6 +58,7 @@
 - `engram-core/src/cloud/session_gateway.rs`: Authority for lease, token-CAS, and outbox semantics.
 - `engram-module/src/session/lease_driver.rs`: Durable driver for the session lease machine.
 - `engram-worker/src/auth.rs`: Authentication utilities, JWKS key caching, envelope freshness window capping, typ header validation, credential denial rules, and attestation enforcement.
+- `engram-worker/src/lib.rs`: Cloud plane HTTP router and worker token capability denial table (denying ops 0, 12, 13, 16, 17, 21, 24..=27, `gc-delete`, `purge`; admitting scheduled `ManifestRetire` op 22 and `ManifestRescue` op 23).
 - `engram-worker/src/metering.rs`: Account and worker usage metering buffer and durable SQL persistence.
 - `engram-worker/src/sql_state.rs`: SQLite persistence layout for Account Durable Object state.
 - `engram-worker/METERING.md`: Account-scoped cloud usage metering registry and state specification.
