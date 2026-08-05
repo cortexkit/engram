@@ -789,6 +789,82 @@ mod sweep_tests {
             journal.skipped
         );
     }
+
+    /// A DECLARED PORTABLE PATH THAT DOES NOT EXIST FAILS THE WHOLE
+    /// GENERATION, and that is the intended behaviour rather than an
+    /// oversight worth softening.
+    ///
+    /// The two nearby outcomes are both worse. Recording the entry in
+    /// `journal.skipped` (as this walk does for mechanisms it cannot
+    /// capture) would publish a generation marked complete while
+    /// silently missing data its own descriptor promised. Capturing the
+    /// rest and reporting success would do the same thing more quietly.
+    /// A declared portable path is a claim that
+    /// the data exists and belongs in the backup; if it is absent,
+    /// either the descriptor is wrong or the data is gone, and both want
+    /// a human rather than a partial backup nobody inspects.
+    ///
+    /// The device-local arm is the control, and it is the one that makes
+    /// this test say something: exactly the same absent path is a
+    /// NON-EVENT when its class excludes it from capture, because such
+    /// entries never reach the walk at all. So the refusal below is
+    /// about the declared-portable claim, not about absence as such.
+    #[test]
+    fn an_absent_declared_path_is_fatal_when_portable_and_ignored_when_device_local() {
+        let src = tempdir("absent-src");
+        fs::create_dir_all(src.join("present")).unwrap();
+        fs::write(src.join("present/a.toml"), b"x = 1\n").unwrap();
+        let bmk = [0x42u8; 32];
+        let capture = |descriptor: &str, dir: &str| {
+            let plan = crate::catalog::plan(descriptor).unwrap();
+            let staging = Staging {
+                bmk: &bmk,
+                account_id: [1; 16],
+                keyset_id: [2; 16],
+                key_epoch: 0,
+                dir: tempdir(dir),
+            };
+            let mut n: u128 = 0;
+            let mut ids = move || {
+                n += 1;
+                n.to_le_bytes()
+            };
+            staging.capture_filetrees(&plan, &src, &mut ids, None)
+        };
+
+        // Control: the absent path is declared DEVICE-LOCAL, so it is
+        // excluded before the walk and its absence cannot be observed.
+        let journal = capture(
+            r#"{"schema_version":1,"module_id":"m","entries":[
+                {"entry_id":"m/present","class":"portable","mechanism":"filetree","path":"present"},
+                {"entry_id":"m/absent","class":"device-local","mechanism":"filetree","path":"nowhere"}
+            ]}"#,
+            "absent-local",
+        )
+        .expect("an absent device-local path must not disturb capture");
+        assert!(journal.entries.contains_key("m/present"));
+        assert!(
+            journal.skipped.is_empty(),
+            "an excluded entry is not a skip: it never enters the walk, got {:?}",
+            journal.skipped
+        );
+
+        // Treatment: the same absent path declared PORTABLE fails the
+        // capture outright — no journal, so no generation can be
+        // published claiming to contain it.
+        let err = capture(
+            r#"{"schema_version":1,"module_id":"m","entries":[
+                {"entry_id":"m/present","class":"portable","mechanism":"filetree","path":"present"},
+                {"entry_id":"m/absent","class":"portable","mechanism":"filetree","path":"nowhere"}
+            ]}"#,
+            "absent-portable",
+        )
+        .expect_err("an absent declared portable path must refuse, not partially capture");
+        assert!(
+            matches!(err, StageError::Io(ref e) if e.kind() == std::io::ErrorKind::NotFound),
+            "the refusal must name the missing path, got {err:?}"
+        );
+    }
 }
 
 #[cfg(test)]

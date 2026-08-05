@@ -169,8 +169,8 @@ pub fn verify_attestation(
 }
 
 /// Longest minted lifetime (`exp - iat`) an account JWT may carry.
-/// CKCRED issues these at 900s; the ceiling is the issuance policy, not
-/// a guess made here.
+/// The account service issues these at 900s; the ceiling is that
+/// issuance policy, not a guess made here.
 pub const ACCOUNT_JWT_MAX_LIFETIME_SECS: u64 = 900;
 
 /// Longest minted lifetime an engram-enable attestation may carry. It
