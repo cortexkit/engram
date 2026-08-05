@@ -29,8 +29,18 @@ pub enum JwtError {
     DuplicateKid,
     BadSignature,
     Expired,
-    /// The token is not valid yet (`nbf` in the future).
+    /// The token is not valid yet: `nbf` names a moment still ahead.
     NotYetValid,
+    /// `iat` is in the future. Under a zero-skew policy an issuance time
+    /// we have not reached yet is as unacceptable as an expiry we have
+    /// passed — both are windows the issuer has not opened.
+    FutureIssued,
+    /// `exp - iat` exceeds the ceiling this credential profile is minted
+    /// under. Bounds the window a leaked token stays useful for, and it
+    /// is measured on the MINTED lifetime rather than the remaining one:
+    /// remaining lifetime shrinks as a token ages, so a cap on it would
+    /// silently admit an over-long token once it was old enough.
+    ExcessiveLifetime,
 
     WrongIssuer,
     WrongAudience,
@@ -118,10 +128,24 @@ pub fn verify_attestation(
     jwks: &[JwksKey],
     expected_iss: &str,
     now_unix: u64,
+    max_lifetime_secs: u64,
 ) -> Result<Attestation, JwtError> {
-    // Signature + exp + iss + aud are exactly verify_jwt's checks with
-    // the engram-enable audience; reuse it, then read the extra claims.
-    let claims = verify_jwt(token, jwks, expected_iss, ENGRAM_ENABLE_AUD, now_unix)?;
+    // Signature + iss + aud + time window are exactly verify_jwt's
+    // checks with the engram-enable audience; reuse it, then read the
+    // extra claims.
+    //
+    // The ceiling is a parameter here for the same reason it is one on
+    // verify_jwt: it is issuance policy, and policy belongs at the call
+    // site where it can be read. Production passes
+    // ATTESTATION_MAX_LIFETIME_SECS from exactly one place.
+    let claims = verify_jwt(
+        token,
+        jwks,
+        expected_iss,
+        ENGRAM_ENABLE_AUD,
+        now_unix,
+        max_lifetime_secs,
+    )?;
     // Re-parse the payload for purpose + tuple (verify_jwt already
     // proved the signature, so re-decoding is safe).
     let payload = token.split('.').nth(1).ok_or(JwtError::Malformed)?;
@@ -144,14 +168,44 @@ pub fn verify_attestation(
     })
 }
 
-/// Verify a compact JWT: EdDSA only, kid-matched key, exp against
-/// `now_unix`, iss/aud pinned, sub required.
+/// Longest minted lifetime (`exp - iat`) an account JWT may carry.
+/// CKCRED issues these at 900s; the ceiling is the issuance policy, not
+/// a guess made here.
+pub const ACCOUNT_JWT_MAX_LIFETIME_SECS: u64 = 900;
+
+/// Longest minted lifetime an engram-enable attestation may carry. It
+/// authorizes account genesis, so it is deliberately tighter than the
+/// ordinary account credential.
+pub const ATTESTATION_MAX_LIFETIME_SECS: u64 = 300;
+
+// The ordering of the two ceilings is a design constraint, not an
+// accident of the numbers: genesis authorization must be shorter-lived
+// than an ordinary account credential. Enforced at compile time, where
+// a relation between two constants belongs — as a runtime assertion it
+// could only ever return one verdict while looking like a check.
+const _: () = assert!(ATTESTATION_MAX_LIFETIME_SECS < ACCOUNT_JWT_MAX_LIFETIME_SECS);
+
+/// Verify a compact JWT: EdDSA only, kid-matched key, `iat`/`exp` both
+/// present and sane, minted lifetime within `max_lifetime_secs`, time
+/// window open, iss/aud pinned, sub required.
+///
+/// `max_lifetime_secs` bounds `exp - iat`, so it caps the window a
+/// leaked token of this profile stays useful for. It is a parameter
+/// rather than a constant because the ceiling differs per credential
+/// class, and a single shared value would have to be the loosest one.
+///
+/// Time checks carry NO skew allowance in any direction. Accepting a
+/// token past its expiry extends it unilaterally; accepting one before
+/// `nbf`, or minted at an `iat` we have not reached, honours a window
+/// the issuer has not opened. All three edges belong to the issuer, so
+/// there is no tolerance constant to tune.
 pub fn verify_jwt(
     token: &str,
     jwks: &[JwksKey],
     expected_iss: &str,
     expected_aud: &str,
     now_unix: u64,
+    max_lifetime_secs: u64,
 ) -> Result<Claims, JwtError> {
     let mut parts = token.split('.');
     let (h, p, s) = match (parts.next(), parts.next(), parts.next(), parts.next()) {
@@ -181,31 +235,45 @@ pub fn verify_jwt(
     let claims: serde_json::Value =
         serde_json::from_slice(&b64url_decode(p).ok_or(JwtError::Malformed)?)
             .map_err(|_| JwtError::Malformed)?;
-    let exp = claims["exp"].as_u64().ok_or(JwtError::Expired)?;
-    if now_unix >= exp {
-        return Err(JwtError::Expired);
-    }
-    // No skew allowance in either direction. Accepting a token past its
-    // expiry extends it unilaterally, and accepting one before it starts
-    // honours a validity window the issuer has not opened yet; both edges
-    // belong to the issuer, so there is no tolerance constant to tune.
-    //
-    // NOTE: there is deliberately NO cap on remaining lifetime here. A
-    // relying party that honours any expiry has delegated its own
-    // compromise window to the issuer, so a bound is worth having — but
-    // its value is an issuance-policy decision, not ours to pick, and
-    // guessing one risks refusing a legitimately longer-lived class such
-    // as the engram-enable attestation.
-    if let Some(nbf) = claims["nbf"].as_u64() {
-        if now_unix < nbf {
-            return Err(JwtError::NotYetValid);
-        }
-    }
+    // ISSUER AND AUDIENCE FIRST, then the time window. "Is this token
+    // addressed to me at all" is a different question from "is its
+    // window sane", and answering it first keeps each refusal about its
+    // own defect: a credential minted for another audience is refused
+    // for the audience, whatever its lifetime happens to be. The order
+    // is not a disclosure decision — every one of these refusals reaches
+    // the caller as the same opaque 401.
     if claims["iss"].as_str() != Some(expected_iss) {
         return Err(JwtError::WrongIssuer);
     }
     if claims["aud"].as_str() != Some(expected_aud) {
         return Err(JwtError::WrongAudience);
+    }
+    let exp = claims["exp"].as_u64().ok_or(JwtError::Expired)?;
+    if now_unix >= exp {
+        return Err(JwtError::Expired);
+    }
+    // `iat` is REQUIRED, not merely honoured when present. The lifetime
+    // ceiling is computed from it, so a token that omits it would
+    // otherwise buy itself an unbounded window by leaving out one claim.
+    let iat = claims["iat"].as_u64().ok_or(JwtError::Malformed)?;
+    if exp <= iat {
+        return Err(JwtError::Malformed);
+    }
+    if iat > now_unix {
+        return Err(JwtError::FutureIssued);
+    }
+    if exp - iat > max_lifetime_secs {
+        return Err(JwtError::ExcessiveLifetime);
+    }
+    // A PRESENT `nbf` must be a number. Ignoring an unparseable one
+    // would let a malformed claim silently disable the check it names,
+    // which is the failure mode where a safety field reads as satisfied
+    // precisely because it could not be read.
+    if !claims["nbf"].is_null() {
+        let nbf = claims["nbf"].as_u64().ok_or(JwtError::Malformed)?;
+        if now_unix < nbf {
+            return Err(JwtError::NotYetValid);
+        }
     }
     let sub = claims["sub"].as_str().ok_or(JwtError::NoSubject)?;
     if sub.is_empty() {
@@ -312,12 +380,17 @@ mod tests {
         format!("{signed}.{}", b64url_encode(&sig.to_bytes()))
     }
 
+    /// `now` for the matrix below. Claims are minted around it so the
+    /// token is live: issued 100s ago, expiring 100s ahead.
+    const NOW: u64 = 1_900_000_000;
+
     fn good_claims() -> serde_json::Value {
         serde_json::json!({
             "sub": "01J0ACCOUNTULID",
             "iss": "https://account.cortexkit.io",
             "aud": "cortexkit",
-            "exp": 2_000_000_000u64,
+            "iat": NOW - 100,
+            "exp": NOW + 100,
         })
     }
 
@@ -331,7 +404,8 @@ mod tests {
                 &jwks,
                 "https://account.cortexkit.io",
                 "cortexkit",
-                1_900_000_000,
+                NOW,
+                ACCOUNT_JWT_MAX_LIFETIME_SECS,
             )
             .unwrap();
             assert_eq!(claims.sub, "01J0ACCOUNTULID");
@@ -353,7 +427,8 @@ mod tests {
             &jwks,
             "https://account.cortexkit.io",
             "cortexkit",
-            1_900_000_000,
+            NOW,
+            ACCOUNT_JWT_MAX_LIFETIME_SECS,
         )
         .unwrap();
         assert_eq!(claims.ent, vec!["engram.backup"]);
@@ -399,7 +474,7 @@ mod tests {
         let (jwks, k1, _) = fixture();
         let iss = "https://account.cortexkit.io";
         let aud = "cortexkit";
-        let now = 1_900_000_000;
+        let now = NOW;
 
         // alg confusion: HS256/none rejected at parse.
         for alg in ["HS256", "none", "RS256"] {
@@ -407,7 +482,7 @@ mod tests {
             let p = b64url_encode(serde_json::to_string(&good_claims()).unwrap().as_bytes());
             let t = format!("{h}.{p}.AAAA");
             assert_eq!(
-                verify_jwt(&t, &jwks, iss, aud, now),
+                verify_jwt(&t, &jwks, iss, aud, now, ACCOUNT_JWT_MAX_LIFETIME_SECS),
                 Err(JwtError::BadAlg),
                 "{alg}"
             );
@@ -416,7 +491,7 @@ mod tests {
         // Unknown kid.
         let t = token(&k1, "2026-06-retired", good_claims());
         assert_eq!(
-            verify_jwt(&t, &jwks, iss, aud, now),
+            verify_jwt(&t, &jwks, iss, aud, now, ACCOUNT_JWT_MAX_LIFETIME_SECS),
             Err(JwtError::UnknownKid)
         );
 
@@ -424,14 +499,21 @@ mod tests {
         let outsider = SigningKey::from_bytes(&[0x66; 32]);
         let t = token(&outsider, "2026-07-a", good_claims());
         assert_eq!(
-            verify_jwt(&t, &jwks, iss, aud, now),
+            verify_jwt(&t, &jwks, iss, aud, now, ACCOUNT_JWT_MAX_LIFETIME_SECS),
             Err(JwtError::BadSignature)
         );
 
         // Expired.
         let t = token(&k1, "2026-07-a", good_claims());
         assert_eq!(
-            verify_jwt(&t, &jwks, iss, aud, 2_000_000_001),
+            verify_jwt(
+                &t,
+                &jwks,
+                iss,
+                aud,
+                NOW + 101,
+                ACCOUNT_JWT_MAX_LIFETIME_SECS
+            ),
             Err(JwtError::Expired)
         );
 
@@ -440,14 +522,14 @@ mod tests {
         c["iss"] = serde_json::json!("https://evil.example");
         let t = token(&k1, "2026-07-a", c);
         assert_eq!(
-            verify_jwt(&t, &jwks, iss, aud, now),
+            verify_jwt(&t, &jwks, iss, aud, now, ACCOUNT_JWT_MAX_LIFETIME_SECS),
             Err(JwtError::WrongIssuer)
         );
         let mut c = good_claims();
         c["aud"] = serde_json::json!("other");
         let t = token(&k1, "2026-07-a", c);
         assert_eq!(
-            verify_jwt(&t, &jwks, iss, aud, now),
+            verify_jwt(&t, &jwks, iss, aud, now, ACCOUNT_JWT_MAX_LIFETIME_SECS),
             Err(JwtError::WrongAudience)
         );
 
@@ -456,7 +538,7 @@ mod tests {
         c.as_object_mut().unwrap().remove("sub");
         let t = token(&k1, "2026-07-a", c);
         assert_eq!(
-            verify_jwt(&t, &jwks, iss, aud, now),
+            verify_jwt(&t, &jwks, iss, aud, now, ACCOUNT_JWT_MAX_LIFETIME_SECS),
             Err(JwtError::NoSubject)
         );
 
@@ -469,8 +551,147 @@ mod tests {
         parts[1] = &forged;
         let t2 = parts.join(".");
         assert_eq!(
-            verify_jwt(&t2, &jwks, iss, aud, now),
+            verify_jwt(&t2, &jwks, iss, aud, now, ACCOUNT_JWT_MAX_LIFETIME_SECS),
             Err(JwtError::BadSignature)
+        );
+    }
+
+    /// The minted-lifetime ceiling, at its exact boundary in both
+    /// directions and for both credential profiles.
+    ///
+    /// The ceiling is measured on `exp - iat`, NOT on remaining
+    /// lifetime, and these arms are what pin that: an over-long token is
+    /// refused at the moment it is issued and stays refused as it ages.
+    /// A remaining-lifetime cap would admit this same token once enough
+    /// of its window had elapsed — turning "minted too long" into "wait
+    /// a while and try again".
+    #[test]
+    fn a_minted_lifetime_over_the_profile_ceiling_is_refused() {
+        let (jwks, k1, _) = fixture();
+        let iss = "https://account.cortexkit.io";
+
+        let minted = |iat: u64, exp: u64, aud: &str| {
+            let mut claims = good_claims();
+            claims["iat"] = serde_json::json!(iat);
+            claims["exp"] = serde_json::json!(exp);
+            claims["aud"] = serde_json::json!(aud);
+            token(&k1, "2026-07-a", claims)
+        };
+
+        for (profile, ceiling, aud) in [
+            ("account jwt", ACCOUNT_JWT_MAX_LIFETIME_SECS, "cortexkit"),
+            (
+                "engram-enable attestation",
+                ATTESTATION_MAX_LIFETIME_SECS,
+                ENGRAM_ENABLE_AUD,
+            ),
+        ] {
+            // Exactly at the ceiling: admitted. Without this arm the
+            // refusal below could be satisfied by a check that refuses
+            // everything, which is the cheapest way to pass a negative.
+            let at = minted(NOW - 1, NOW - 1 + ceiling, aud);
+            assert!(
+                verify_jwt(&at, &jwks, iss, aud, NOW, ceiling).is_ok(),
+                "{profile}: a token minted at exactly the ceiling must verify"
+            );
+
+            // One second over: refused, and refused for the lifetime
+            // rather than for expiry — the token is still well inside
+            // its window at `NOW`.
+            let over = minted(NOW - 1, NOW - 1 + ceiling + 1, aud);
+            assert_eq!(
+                verify_jwt(&over, &jwks, iss, aud, NOW, ceiling),
+                Err(JwtError::ExcessiveLifetime),
+                "{profile}: one second over the ceiling must refuse"
+            );
+
+            // The same over-long token, aged until its REMAINING
+            // lifetime is comfortably under the ceiling. Still refused:
+            // this is the arm a remaining-lifetime cap would fail.
+            let aged = NOW - 1 + ceiling;
+            assert_eq!(
+                verify_jwt(&over, &jwks, iss, aud, aged, ceiling),
+                Err(JwtError::ExcessiveLifetime),
+                "{profile}: aging an over-long token must not rescue it"
+            );
+        }
+    }
+
+    /// Zero skew has a consequence beyond expiry: a token whose validity
+    /// window has not opened is as unusable as one that has closed, and
+    /// a time claim that cannot be READ must refuse rather than be
+    /// skipped. A malformed `nbf` that is ignored reads as satisfied
+    /// precisely because it could not be parsed.
+    #[test]
+    fn unreadable_or_unopened_time_claims_refuse() {
+        let (jwks, k1, _) = fixture();
+        let iss = "https://account.cortexkit.io";
+        let aud = "cortexkit";
+        let signed = |claims: serde_json::Value| token(&k1, "2026-07-a", claims);
+        let verify =
+            |t: &str, now: u64| verify_jwt(t, &jwks, iss, aud, now, ACCOUNT_JWT_MAX_LIFETIME_SECS);
+
+        // Control: the same claims with a well-formed, already-open
+        // `nbf` verify, so every refusal below is about its own defect.
+        let mut claims = good_claims();
+        claims["nbf"] = serde_json::json!(NOW - 50);
+        assert!(verify(&signed(claims), NOW).is_ok(), "an open nbf verifies");
+
+        // `nbf` still ahead.
+        let mut claims = good_claims();
+        claims["nbf"] = serde_json::json!(NOW + 1);
+        assert_eq!(
+            verify(&signed(claims), NOW),
+            Err(JwtError::NotYetValid),
+            "a window that has not opened must refuse"
+        );
+
+        // `nbf` present but unreadable, in each shape a real encoder
+        // might produce.
+        for malformed in [
+            serde_json::json!("1900000000"),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::json!({}),
+        ] {
+            let mut claims = good_claims();
+            claims["nbf"] = malformed.clone();
+            assert_eq!(
+                verify(&signed(claims), NOW),
+                Err(JwtError::Malformed),
+                "an unreadable nbf ({malformed}) must refuse, never be skipped"
+            );
+        }
+
+        // Issued in the future.
+        let mut claims = good_claims();
+        claims["iat"] = serde_json::json!(NOW + 1);
+        claims["exp"] = serde_json::json!(NOW + 100);
+        assert_eq!(
+            verify(&signed(claims), NOW),
+            Err(JwtError::FutureIssued),
+            "an issuance time we have not reached must refuse"
+        );
+
+        // `iat` absent entirely. Required, because the lifetime ceiling
+        // is computed from it: omitting it would otherwise buy an
+        // unbounded window by leaving out a claim.
+        let mut claims = good_claims();
+        claims.as_object_mut().unwrap().remove("iat");
+        assert_eq!(
+            verify(&signed(claims), NOW),
+            Err(JwtError::Malformed),
+            "a token with no iat has no measurable lifetime"
+        );
+
+        // Inverted window.
+        let mut claims = good_claims();
+        claims["iat"] = serde_json::json!(NOW - 1);
+        claims["exp"] = serde_json::json!(NOW - 1);
+        assert_eq!(
+            verify(&signed(claims), NOW),
+            Err(JwtError::Expired),
+            "a zero-width window is closed"
         );
     }
 

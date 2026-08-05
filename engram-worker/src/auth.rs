@@ -7,6 +7,7 @@
 
 use engram_core::jwt::{
     parse_jwks, verify_attestation, verify_jwt, Attestation, Claims, JwksKey, JwtError,
+    ACCOUNT_JWT_MAX_LIFETIME_SECS, ATTESTATION_MAX_LIFETIME_SECS,
 };
 use engram_core::worker_token::{verify as verify_worker_token, WorkerTokenClaims};
 use worker::*;
@@ -55,7 +56,13 @@ pub async fn verify_request_attestation(
     };
     let now = Date::now().as_millis() / 1000;
     match verify_with_rotation_retry(env, |jwks| {
-        verify_attestation(&token, jwks, EXPECTED_ISS, now)
+        verify_attestation(
+            &token,
+            jwks,
+            EXPECTED_ISS,
+            now,
+            ATTESTATION_MAX_LIFETIME_SECS,
+        )
     })
     .await
     {
@@ -66,9 +73,8 @@ pub async fn verify_request_attestation(
         }
         Err(VerifyFailure::Rejected(why)) => {
             // Logged, never returned: the caller learns only that the
-            // attestation was refused, while the tail carries which
-            // check refused it. A 401 whose reason exists nowhere cost
-            // this project hours of misdirected credential hunting.
+            // attestation was refused, while the Worker log records which
+            // check refused it.
             console_error!("attestation rejected: {why:?}");
             Err(Response::error("invalid engram-enable attestation", 401))
         }
@@ -78,6 +84,11 @@ pub async fn verify_request_attestation(
 /// Why a credential did not verify: the trust root could not be loaded
 /// (the caller may be blameless, so 503), or the token itself was
 /// refused against a trust root we did read (401).
+///
+/// The distinction is what makes the tail-only reason worth logging:
+/// it separates a malformed or expired credential from a trust-root or
+/// configuration fault, which have different owners and different
+/// remedies, without disclosing either to the caller.
 enum VerifyFailure {
     TrustRootUnavailable(String),
     Rejected(JwtError),
@@ -306,7 +317,14 @@ pub async fn verify_request_jwt(
     }
     let now = Date::now().as_millis() / 1000;
     match verify_with_rotation_retry(env, |jwks| {
-        verify_jwt(&token, jwks, EXPECTED_ISS, EXPECTED_AUD, now)
+        verify_jwt(
+            &token,
+            jwks,
+            EXPECTED_ISS,
+            EXPECTED_AUD,
+            now,
+            ACCOUNT_JWT_MAX_LIFETIME_SECS,
+        )
     })
     .await
     {

@@ -9,13 +9,31 @@
 //! (cortexkit-account:link), so passing this matrix proves the verifier
 //! pins `aud`, not just the signature.
 
-use engram_core::jwt::{parse_jwks, verify_jwt, JwtError};
+use engram_core::jwt::{
+    parse_jwks, verify_jwt, JwtError, ACCOUNT_JWT_MAX_LIFETIME_SECS, ATTESTATION_MAX_LIFETIME_SECS,
+};
 
 const ISS: &str = "https://account.cortexkit.io";
 const AUD: &str = "cortexkit-fed";
 /// Fixture `valid`/`expired` tokens: iat=0, valid exp=4102444800 (2100),
 /// expired exp=1000. A "now" of 2_000_000_000 (2033) sits between them.
 const NOW_UNIX: u64 = 2_000_000_000;
+
+/// The lifetime ceiling these vendored samples are verified under, and
+/// it is NOT the production one.
+///
+/// The samples are hand-minted vectors carrying `iat=0` with an expiry
+/// in 2100 — a ~130-year window that no issuer would ever mint. Their
+/// subject is the CLAIM SHAPE and the KEY MATERIAL, so verifying them
+/// under a ceiling wide enough to admit that synthetic window keeps
+/// each test about the property it names.
+///
+/// Reading the production ceiling into these tests would make every one
+/// of them fail for the same uninformative reason and prove nothing
+/// about audience pinning or signature verification. The production
+/// ceiling is asserted directly instead, in
+/// `production_ceilings_refuse_the_synthetic_fixture_windows`.
+const FIXTURE_LIFETIME_CEILING: u64 = u64::MAX;
 
 fn fixture() -> (Vec<engram_core::jwt::JwksKey>, serde_json::Value) {
     let raw = include_str!("fixtures/account-jwt-sample.json");
@@ -34,6 +52,7 @@ fn valid_sample_verifies_with_expected_sub() {
         ISS,
         AUD,
         NOW_UNIX,
+        FIXTURE_LIFETIME_CEILING,
     )
     .expect("CKCRED's valid sample must verify");
     assert_eq!(claims.sub, "01SAMPLEACCOUNTID0000000000");
@@ -51,6 +70,7 @@ fn expired_sample_rejects_on_expiry() {
         ISS,
         AUD,
         NOW_UNIX,
+        FIXTURE_LIFETIME_CEILING,
     )
     .expect_err("expired sample must reject");
     assert_eq!(err, JwtError::Expired);
@@ -65,6 +85,7 @@ fn wrong_aud_sample_rejects_on_audience() {
         ISS,
         AUD,
         NOW_UNIX,
+        FIXTURE_LIFETIME_CEILING,
     )
     .expect_err("link-token audience must reject");
     assert_eq!(err, JwtError::WrongAudience);
@@ -84,9 +105,43 @@ fn tampered_signature_rejects_on_signature() {
     // differs.
     sig_bytes[0] = if sig_bytes[0] == b'A' { b'B' } else { b'A' };
     let tampered = format!("{head}.{}", String::from_utf8(sig_bytes).unwrap());
-    let err = verify_jwt(&tampered, &jwks, ISS, AUD, NOW_UNIX)
-        .expect_err("tampered signature must reject");
+    let err = verify_jwt(
+        &tampered,
+        &jwks,
+        ISS,
+        AUD,
+        NOW_UNIX,
+        FIXTURE_LIFETIME_CEILING,
+    )
+    .expect_err("tampered signature must reject");
     assert_eq!(err, JwtError::BadSignature);
+}
+
+/// Pins the gap between these fixtures and production, so it is a
+/// recorded fact rather than something a later reader has to rediscover
+/// by wondering why the tests above pass a ceiling of their own.
+///
+/// Under the real ceilings every sample here is refused for its minted
+/// window alone. That is a property of the VECTORS, not of the
+/// verifier: they were written before any lifetime bound existed, so
+/// their `iat=0` was free. Re-minting them with realistic windows would
+/// let the tests above adopt the production ceilings and delete
+/// `FIXTURE_LIFETIME_CEILING` entirely.
+#[test]
+fn production_ceilings_refuse_the_synthetic_fixture_windows() {
+    let (jwks, samples) = fixture();
+    assert_eq!(
+        verify_jwt(
+            samples["valid"].as_str().unwrap(),
+            &jwks,
+            ISS,
+            AUD,
+            NOW_UNIX,
+            ACCOUNT_JWT_MAX_LIFETIME_SECS,
+        ),
+        Err(JwtError::ExcessiveLifetime),
+        "the ~130-year sample window is far outside the account ceiling"
+    );
 }
 
 /// The LIVE prod JWKS (snapshot fetched 2026-07-16 from
@@ -121,8 +176,14 @@ fn attest_fixture() -> (Vec<engram_core::jwt::JwksKey>, serde_json::Value) {
 #[test]
 fn valid_attestation_verifies_with_decoded_tuple() {
     let (jwks, samples) = attest_fixture();
-    let att = verify_attestation(samples["valid"].as_str().unwrap(), &jwks, ISS, NOW_UNIX)
-        .expect("valid engram-enable attestation must verify");
+    let att = verify_attestation(
+        samples["valid"].as_str().unwrap(),
+        &jwks,
+        ISS,
+        NOW_UNIX,
+        FIXTURE_LIFETIME_CEILING,
+    )
+    .expect("valid engram-enable attestation must verify");
     assert_eq!(
         att,
         Attestation {
@@ -139,8 +200,14 @@ fn valid_attestation_verifies_with_decoded_tuple() {
 #[test]
 fn expired_attestation_rejects() {
     let (jwks, samples) = attest_fixture();
-    let err = verify_attestation(samples["expired"].as_str().unwrap(), &jwks, ISS, NOW_UNIX)
-        .expect_err("expired attestation must reject");
+    let err = verify_attestation(
+        samples["expired"].as_str().unwrap(),
+        &jwks,
+        ISS,
+        NOW_UNIX,
+        FIXTURE_LIFETIME_CEILING,
+    )
+    .expect_err("expired attestation must reject");
     assert_eq!(err, JwtError::Expired);
 }
 
@@ -156,7 +223,36 @@ fn resting_account_jwt_rejected_as_attestation() {
         &jwks,
         ISS,
         NOW_UNIX,
+        FIXTURE_LIFETIME_CEILING,
     )
     .expect_err("a resting account JWT must never authorize genesis");
     assert_eq!(err, JwtError::WrongAudience);
+}
+
+/// The squat attack must still be refused ON AUDIENCE under the real
+/// production ceiling.
+///
+/// This exists because the lifetime check nearly hid the test above.
+/// The fixture's synthetic ~130-year window is over every real ceiling,
+/// so with the checks ordered lifetime-first that test began refusing
+/// on lifetime and passing for the wrong reason — the audience pin it
+/// was written to prove would have gone unexercised while the suite
+/// stayed green. Audience is now checked before the time window, and
+/// this arm pins that ordering at the ceiling production actually uses.
+#[test]
+fn the_squat_attack_is_refused_on_audience_under_the_real_ceiling() {
+    let (jwks, samples) = attest_fixture();
+    let err = verify_attestation(
+        samples["resting_account_jwt"].as_str().unwrap(),
+        &jwks,
+        ISS,
+        NOW_UNIX,
+        ATTESTATION_MAX_LIFETIME_SECS,
+    )
+    .expect_err("a resting account JWT must never authorize genesis");
+    assert_eq!(
+        err,
+        JwtError::WrongAudience,
+        "the audience pin must decide this, not the lifetime ceiling"
+    );
 }
