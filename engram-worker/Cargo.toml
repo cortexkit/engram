@@ -20,3 +20,6 @@ serde_bytes = "0.11"
 
 [dev-dependencies]
 ed25519-dalek = { workspace = true }
+# Host-side driver for the async retry rule, so the JWKS rotation logic
+# is testable without a Workers runtime.
+futures-executor = "0.3"

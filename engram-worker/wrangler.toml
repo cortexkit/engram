@@ -30,8 +30,13 @@ bucket_name = "engram-objects"
 
 [vars]
 # Production posture (cutover 2026-07-19): live CKCRED JWKS + genesis
-# attestation enforcement. Rollback = re-mint the fixture JWKS from the
-# dev seed into the ACCOUNT_JWKS secret (it takes precedence over the
-# URL) and unset enforcement.
+# attestation enforcement.
+#
+# The URL is the ONLY trust-root source. An inline ACCOUNT_JWKS used to
+# override it, which made rolling back a matter of setting one secret --
+# and also meant a forgotten dev value would pin the trust root while
+# every issuer rotation went unseen. Rollback now points the URL at a
+# fixture endpoint instead, which keeps the source single and visible in
+# this file rather than hidden in secret storage.
 ACCOUNT_JWKS_URL = "https://account.cortexkit.io/.well-known/jwks.json"
 ENGRAM_ENFORCE_ATTESTATION = "1"

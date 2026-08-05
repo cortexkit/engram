@@ -5,7 +5,9 @@
 //! before choosing a verifier so neither profile can fall through to the
 //! other verifier.
 
-use engram_core::jwt::{parse_jwks, verify_attestation, verify_jwt, Attestation, Claims, JwksKey};
+use engram_core::jwt::{
+    parse_jwks, verify_attestation, verify_jwt, Attestation, Claims, JwksKey, JwtError,
+};
 use engram_core::worker_token::{verify as verify_worker_token, WorkerTokenClaims};
 use worker::*;
 
@@ -51,17 +53,82 @@ pub async fn verify_request_attestation(
     let Some(token) = req.headers().get(ATTESTATION_HEADER).ok().flatten() else {
         return Ok(None);
     };
-    let jwks = match load_jwks(env).await {
-        Ok(j) => j,
-        Err(why) => {
-            console_error!("JWKS unavailable: {why}");
-            return Err(Response::error("identity backend unavailable", 503));
-        }
-    };
     let now = Date::now().as_millis() / 1000;
-    match verify_attestation(&token, &jwks, EXPECTED_ISS, now) {
+    match verify_with_rotation_retry(env, |jwks| {
+        verify_attestation(&token, jwks, EXPECTED_ISS, now)
+    })
+    .await
+    {
         Ok(att) => Ok(Some(att)),
-        Err(_) => Err(Response::error("invalid engram-enable attestation", 401)),
+        Err(VerifyFailure::TrustRootUnavailable(why)) => {
+            console_error!("JWKS unavailable: {why}");
+            Err(Response::error("identity backend unavailable", 503))
+        }
+        Err(VerifyFailure::Rejected(why)) => {
+            // Logged, never returned: the caller learns only that the
+            // attestation was refused, while the tail carries which
+            // check refused it. A 401 whose reason exists nowhere cost
+            // this project hours of misdirected credential hunting.
+            console_error!("attestation rejected: {why:?}");
+            Err(Response::error("invalid engram-enable attestation", 401))
+        }
+    }
+}
+
+/// Why a credential did not verify: the trust root could not be loaded
+/// (the caller may be blameless, so 503), or the token itself was
+/// refused against a trust root we did read (401).
+enum VerifyFailure {
+    TrustRootUnavailable(String),
+    Rejected(JwtError),
+}
+
+/// Verify against the cached trust root, and on an unknown `kid` retry
+/// ONCE against a forced refetch.
+///
+/// A rotation publishes a new key immediately, but the JWKS is served
+/// with a five-minute cache TTL, so between those two moments every
+/// token signed by the new key names a `kid` the cached document does
+/// not contain. Without the retry that window is a hard outage for
+/// every account credential, and it opens on a schedule the issuer
+/// controls and we do not observe.
+///
+/// The retry is deliberately narrow. `UnknownKid` is the ONLY error
+/// that can be explained by a stale document — a bad signature, a wrong
+/// audience, or an expired token would fail identically against a fresh
+/// one, so retrying those would let any attacker force an origin fetch
+/// per request. One retry, one cause.
+async fn verify_with_rotation_retry<T, F>(
+    env: &Env,
+    verify: F,
+) -> std::result::Result<T, VerifyFailure>
+where
+    F: Fn(&[JwksKey]) -> std::result::Result<T, JwtError>,
+{
+    rotation_retry(|force_refresh| load_jwks(env, force_refresh), verify).await
+}
+
+/// The retry rule itself, separated from how the trust root is fetched
+/// so it can be driven on the host: `load` is called with `false` first
+/// and, only on `UnknownKid`, once more with `true`.
+async fn rotation_retry<T, F, L, Fut>(load: L, verify: F) -> std::result::Result<T, VerifyFailure>
+where
+    F: Fn(&[JwksKey]) -> std::result::Result<T, JwtError>,
+    L: Fn(bool) -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<Vec<JwksKey>, String>>,
+{
+    let jwks = load(false)
+        .await
+        .map_err(VerifyFailure::TrustRootUnavailable)?;
+    match verify(&jwks) {
+        Ok(value) => Ok(value),
+        Err(JwtError::UnknownKid) => {
+            let jwks = load(true)
+                .await
+                .map_err(VerifyFailure::TrustRootUnavailable)?;
+            verify(&jwks).map_err(VerifyFailure::Rejected)
+        }
+        Err(other) => Err(VerifyFailure::Rejected(other)),
     }
 }
 
@@ -123,26 +190,47 @@ fn decode_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
-async fn load_jwks(env: &Env) -> std::result::Result<Vec<JwksKey>, String> {
-    if let Ok(inline) = env.secret("ACCOUNT_JWKS") {
-        return parse_jwks(&inline.to_string()).map_err(|e| format!("inline JWKS: {e:?}"));
-    }
-    if let Ok(inline) = env.var("ACCOUNT_JWKS") {
-        return parse_jwks(&inline.to_string()).map_err(|e| format!("inline JWKS: {e:?}"));
-    }
-    if let Ok(url) = env.var("ACCOUNT_JWKS_URL") {
-        let mut resp = Fetch::Url(
-            url.to_string()
-                .parse()
-                .map_err(|e| format!("JWKS url: {e}"))?,
+/// Fetch and parse the account trust root.
+///
+/// The URL is the only source. An inline `ACCOUNT_JWKS` secret used to
+/// take precedence over it, which meant a leftover dev value pinned the
+/// trust root permanently: rotations at the issuer would be published
+/// and never seen, with nothing in the config to show which source was
+/// live. There is no inline path now, so that state is unreachable
+/// rather than merely discouraged.
+///
+/// `force_refresh` bypasses the edge cache. The JWKS is served with a
+/// five-minute TTL, so without it a freshly rotated key stays invisible
+/// for up to that long and every token signed by it is refused.
+async fn load_jwks(env: &Env, force_refresh: bool) -> std::result::Result<Vec<JwksKey>, String> {
+    let url = env
+        .var("ACCOUNT_JWKS_URL")
+        .map_err(|_| "no ACCOUNT_JWKS_URL configured".to_string())?;
+    let url: Url = url
+        .to_string()
+        .parse()
+        .map_err(|e| format!("JWKS url: {e}"))?;
+    let request = if force_refresh {
+        let mut init = RequestInit::new();
+        // cacheTtl 0 expires the entry immediately, so this request goes
+        // to the origin instead of being answered from the edge.
+        init.with_cf_properties(CfProperties {
+            cache_ttl: Some(0),
+            ..CfProperties::default()
+        });
+        Fetch::Request(
+            Request::new_with_init(url.as_str(), &init)
+                .map_err(|e| format!("JWKS request: {e}"))?,
         )
+    } else {
+        Fetch::Url(url)
+    };
+    let mut resp = request
         .send()
         .await
         .map_err(|e| format!("JWKS fetch: {e}"))?;
-        let body = resp.text().await.map_err(|e| format!("JWKS body: {e}"))?;
-        return parse_jwks(&body).map_err(|e| format!("fetched JWKS: {e:?}"));
-    }
-    Err("no ACCOUNT_JWKS / ACCOUNT_JWKS_URL configured".into())
+    let body = resp.text().await.map_err(|e| format!("JWKS body: {e}"))?;
+    parse_jwks(&body).map_err(|e| format!("fetched JWKS: {e:?}"))
 }
 
 pub fn account_hex_from_sub(sub: &str) -> Option<String> {
@@ -216,26 +304,25 @@ pub async fn verify_request_jwt(
             worker: Some(claims),
         });
     }
-    let jwks = match load_jwks(env).await {
-        Ok(j) => j,
-        Err(why) => {
-            console_error!("JWKS unavailable: {why}");
-            return Err(Response::error("identity backend unavailable", 503));
-        }
-    };
-    match verify_jwt(
-        &token,
-        &jwks,
-        EXPECTED_ISS,
-        EXPECTED_AUD,
-        Date::now().as_millis() / 1000,
-    ) {
+    let now = Date::now().as_millis() / 1000;
+    match verify_with_rotation_retry(env, |jwks| {
+        verify_jwt(&token, jwks, EXPECTED_ISS, EXPECTED_AUD, now)
+    })
+    .await
+    {
         Ok(Claims { sub, .. }) => Ok(AuthenticatedRequest {
             sub,
             profile: CredentialProfile::AccountJwt,
             worker: None,
         }),
-        Err(_) => Err(Response::error("invalid token", 401)),
+        Err(VerifyFailure::TrustRootUnavailable(why)) => {
+            console_error!("JWKS unavailable: {why}");
+            Err(Response::error("identity backend unavailable", 503))
+        }
+        Err(VerifyFailure::Rejected(why)) => {
+            console_error!("account jwt rejected: {why:?}");
+            Err(Response::error("invalid token", 401))
+        }
     }
 }
 
@@ -259,7 +346,90 @@ pub fn jwks_json(env: &Env) -> std::result::Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_truthy;
+    use super::{is_truthy, rotation_retry, VerifyFailure};
+    use engram_core::jwt::{JwksKey, JwtError};
+    use std::cell::RefCell;
+
+    use futures_executor::block_on;
+
+    fn key(kid: &str, seed: u8) -> JwksKey {
+        JwksKey {
+            kid: kid.to_string(),
+            key: ed25519_dalek::SigningKey::from_bytes(&[seed; 32]).verifying_key(),
+        }
+    }
+
+    /// Records every `force_refresh` value the retry asked for, so a test
+    /// can assert BOTH that a refetch happened AND that it was forced. An
+    /// unforced second fetch would be answered from the same five-minute
+    /// edge cache and would change nothing, while looking identical in a
+    /// test that only counted fetches.
+    #[derive(Default)]
+    struct Loads(RefCell<Vec<bool>>);
+
+    /// The rotation window this exists for: the issuer has published a new
+    /// key, the cached document predates it, and every token signed by
+    /// that key names a `kid` the cache does not contain. Verification has
+    /// to survive that window without operator action.
+    #[test]
+    fn an_unknown_kid_is_retried_once_against_a_forced_refetch() {
+        let loads = Loads::default();
+        let stale = vec![key("acct-old", 1)];
+        let fresh = vec![key("acct-old", 1), key("acct-new", 2)];
+
+        let result = block_on(rotation_retry(
+            |force| {
+                loads.0.borrow_mut().push(force);
+                let jwks = if force { fresh.clone() } else { stale.clone() };
+                std::future::ready(Ok(jwks))
+            },
+            |jwks| {
+                jwks.iter()
+                    .find(|candidate| candidate.kid == "acct-new")
+                    .map(|candidate| candidate.kid.clone())
+                    .ok_or(JwtError::UnknownKid)
+            },
+        ));
+
+        assert_eq!(result.ok(), Some("acct-new".to_string()));
+        assert_eq!(
+            *loads.0.borrow(),
+            vec![false, true],
+            "the cached document is tried first, then exactly one FORCED refetch"
+        );
+    }
+
+    /// The bounding arm, and the reason the retry is narrow: only an
+    /// unknown `kid` can be explained by a stale document. A bad signature
+    /// or a wrong audience fails identically against a fresh one, so
+    /// retrying those would let any caller drive an origin fetch per
+    /// request just by presenting garbage.
+    #[test]
+    fn a_rejection_a_refetch_cannot_fix_is_not_retried() {
+        for refused in [
+            JwtError::BadSignature,
+            JwtError::Expired,
+            JwtError::WrongAudience,
+            JwtError::WrongIssuer,
+            JwtError::DuplicateKid,
+        ] {
+            let loads = Loads::default();
+            let result: std::result::Result<(), VerifyFailure> = block_on(rotation_retry(
+                |force| {
+                    loads.0.borrow_mut().push(force);
+                    std::future::ready(Ok(vec![key("acct-old", 1)]))
+                },
+                |_| Err(refused.clone()),
+            ));
+
+            assert!(matches!(result, Err(VerifyFailure::Rejected(_))));
+            assert_eq!(
+                *loads.0.borrow(),
+                vec![false],
+                "{refused:?} must not trigger a refetch"
+            );
+        }
+    }
 
     #[test]
     fn enforcement_flag_accepts_every_conventional_spelling() {

@@ -16,14 +16,22 @@
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JwtError {
     Malformed,
     /// Header alg is not EdDSA — rejected before any key lookup.
     BadAlg,
     UnknownKid,
+    /// Two JWKS entries share a `kid`, so the key a token names is
+    /// ambiguous. A trust root that cannot answer "which key is this"
+    /// with exactly one key is corrupt, and picking either one silently
+    /// decides a security question by array order.
+    DuplicateKid,
     BadSignature,
     Expired,
+    /// The token is not valid yet (`nbf` in the future).
+    NotYetValid,
+
     WrongIssuer,
     WrongAudience,
     /// No sub claim — no account identity, nothing to gate on.
@@ -44,6 +52,12 @@ pub struct JwksKey {
 /// kty/crv entries are SKIPPED (rotation may introduce key types we
 /// don't consume), but a well-formed OKP/Ed25519 entry that fails to
 /// decode is an error — a corrupt trust root must be loud.
+///
+/// A repeated `kid` is refused rather than resolved. Lookup is by `kid`
+/// alone, so two entries sharing one would make the effective key a
+/// function of array order: whoever appears first wins, silently, and a
+/// rotation that appends a new key under an old id would keep verifying
+/// against the retired one with nothing to show for it.
 pub fn parse_jwks(json: &str) -> Result<Vec<JwksKey>, JwtError> {
     let v: serde_json::Value = serde_json::from_str(json).map_err(|_| JwtError::Malformed)?;
     let keys = v["keys"].as_array().ok_or(JwtError::Malformed)?;
@@ -59,6 +73,9 @@ pub fn parse_jwks(json: &str) -> Result<Vec<JwksKey>, JwtError> {
             .try_into()
             .map_err(|_| JwtError::Malformed)?;
         let key = VerifyingKey::from_bytes(&bytes).map_err(|_| JwtError::Malformed)?;
+        if out.iter().any(|existing: &JwksKey| existing.kid == kid) {
+            return Err(JwtError::DuplicateKid);
+        }
         out.push(JwksKey { kid, key });
     }
     Ok(out)
@@ -167,6 +184,22 @@ pub fn verify_jwt(
     let exp = claims["exp"].as_u64().ok_or(JwtError::Expired)?;
     if now_unix >= exp {
         return Err(JwtError::Expired);
+    }
+    // No skew allowance in either direction. Accepting a token past its
+    // expiry extends it unilaterally, and accepting one before it starts
+    // honours a validity window the issuer has not opened yet; both edges
+    // belong to the issuer, so there is no tolerance constant to tune.
+    //
+    // NOTE: there is deliberately NO cap on remaining lifetime here. A
+    // relying party that honours any expiry has delegated its own
+    // compromise window to the issuer, so a bound is worth having — but
+    // its value is an issuance-policy decision, not ours to pick, and
+    // guessing one risks refusing a legitimately longer-lived class such
+    // as the engram-enable attestation.
+    if let Some(nbf) = claims["nbf"].as_u64() {
+        if now_unix < nbf {
+            return Err(JwtError::NotYetValid);
+        }
     }
     if claims["iss"].as_str() != Some(expected_iss) {
         return Err(JwtError::WrongIssuer);
@@ -324,6 +357,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(claims.ent, vec!["engram.backup"]);
+    }
+
+    /// A repeated `kid` makes the effective key a function of array
+    /// order, which is a security question answered by accident. Both
+    /// arms run against ONE fixture so the only variable is the repeat:
+    /// the control proves the same document parses when the ids differ,
+    /// so the refusal cannot be passing because the fixture is broken
+    /// for some unrelated reason.
+    #[test]
+    fn a_repeated_kid_is_refused_rather_than_resolved_by_order() {
+        let k1 = SigningKey::from_bytes(&[0x11; 32]);
+        let k2 = SigningKey::from_bytes(&[0x22; 32]);
+        let jwks = |kid_a: &str, kid_b: &str| {
+            format!(
+                r#"{{"keys":[
+                    {{"kty":"OKP","crv":"Ed25519","kid":"{kid_a}","x":"{}"}},
+                    {{"kty":"OKP","crv":"Ed25519","kid":"{kid_b}","x":"{}"}}
+                ]}}"#,
+                b64url_encode(&k1.verifying_key().to_bytes()),
+                b64url_encode(&k2.verifying_key().to_bytes()),
+            )
+        };
+
+        // Control: distinct ids, same two keys, same shape.
+        assert_eq!(
+            parse_jwks(&jwks("acct-a", "acct-b")).map(|keys| keys.len()),
+            Ok(2),
+        );
+
+        // Treatment: the id repeats, so "which key is acct-a" has two
+        // answers and the document is refused whole.
+        assert_eq!(
+            parse_jwks(&jwks("acct-a", "acct-a")).map(|keys| keys.len()),
+            Err(JwtError::DuplicateKid),
+        );
     }
 
     #[test]
