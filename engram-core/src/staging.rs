@@ -205,22 +205,34 @@ impl Staging<'_> {
                         entry.entry_id
                     ))));
                 }
-                // OwnerExport entries are captured by calling the owning
-                // module's engram.export op over the subc wire (module
-                // layer); LogStream capture (cursored WAL tails) ships
-                // with the session-resume feature. Neither is reachable
-                // from this walk — record the skip VISIBLY (never a
-                // silent omission from a "complete" generation).
+                // Neither mechanism has a capture path anywhere in the
+                // workspace today — not behind a feature flag, not in
+                // another module: the code that would perform them does
+                // not exist. Record the skip VISIBLY (never a silent
+                // omission from a "complete" generation), and say so in
+                // words a descriptor author can act on, because these
+                // strings are the only signal such an author gets.
+                //
+                // Contrast the WholeDb arm above, whose unavailability IS
+                // conditional: it is `#[cfg(feature = "capture-db")]` with
+                // a hard error when the feature is off. Phrasing an
+                // unconditional gap as though it were a build option
+                // reads as "turn something on" when the honest answer is
+                // "this is unimplemented".
                 CaptureMechanism::OwnerExport => {
                     journal.skipped.insert(
                         entry.entry_id.clone(),
-                        "owner-export capture not wired to this walk (module-layer op)".into(),
+                        "owner-export capture is unimplemented: nothing invokes the owning \
+                         module's export op, so a declared owner-export entry is never captured"
+                            .into(),
                     );
                 }
                 CaptureMechanism::LogStream => {
                     journal.skipped.insert(
                         entry.entry_id.clone(),
-                        "log-stream capture ships with session-resume".into(),
+                        "log-stream capture is unimplemented: cursored tail capture has no \
+                         code path, so a declared log-stream entry is never captured"
+                            .into(),
                     );
                 }
             }
