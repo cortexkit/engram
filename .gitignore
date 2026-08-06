@@ -6,3 +6,4 @@
 /docs
 .dev-secrets/
 .cortexkit/
+.DS_Store
