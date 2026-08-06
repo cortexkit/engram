@@ -5938,9 +5938,12 @@ impl EngramState {
             complete: true,
             ..Default::default()
         };
+        let config_home = config::config_home();
         for (module_id, plan, source_root) in &capture_set {
+            let roots =
+                engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref());
             let one = staging
-                .capture_filetrees(plan, source_root, &mut mint, Some(&dedup))
+                .capture_filetrees(plan, roots, &mut mint, Some(&dedup))
                 .map_err(|e| {
                     (
                         "capture_failed".to_string(),

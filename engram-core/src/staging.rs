@@ -21,7 +21,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::catalog::{CaptureMechanism, CapturePlan};
+use crate::catalog::{CaptureMechanism, CapturePlan, EntryRoot};
 use crate::chunker::Gear;
 use crate::dedup::DedupMap;
 use crate::envelope::{open, seal, Encoding, EnvelopeError, ObjectContext, ObjectType};
@@ -113,10 +113,38 @@ pub struct Staging<'a> {
     pub dir: PathBuf,
 }
 
+/// Filesystem bases used to resolve a catalog entry's typed root.
+#[derive(Debug, Clone, Copy)]
+pub struct CaptureRoots<'a> {
+    data: &'a Path,
+    config_home: Option<&'a Path>,
+}
+
+impl<'a> CaptureRoots<'a> {
+    pub fn new(data: &'a Path, config_home: Option<&'a Path>) -> Self {
+        Self { data, config_home }
+    }
+
+    /// Build a resolver for plans that use only the default data root.
+    /// A config-home entry still fails loudly instead of falling back to data.
+    pub fn data(data: &'a Path) -> Self {
+        Self::new(data, None)
+    }
+
+    fn resolve(self, root: EntryRoot) -> Result<&'a Path, StageError> {
+        match root {
+            EntryRoot::Data => Ok(self.data),
+            EntryRoot::ConfigHome => self.config_home.ok_or(StageError::RootUnavailable(root)),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum StageError {
     Io(std::io::Error),
     Envelope(EnvelopeError),
+    /// The catalog selected a typed root that the caller could not resolve.
+    RootUnavailable(EntryRoot),
     /// Journal missing or its `complete` flag unset — partial staging.
     Incomplete,
 }
@@ -144,13 +172,13 @@ impl Staging<'_> {
         }
     }
 
-    /// CAPTURING: walk the plan's filetree entries under `source_root`,
-    /// chunk, seal, stage. Returns the journal after the STAGED barrier
-    /// (everything sealed + fsynced + journal written).
+    /// CAPTURING: resolve each entry's typed root, then walk, chunk, seal,
+    /// and stage it. Returns the journal after the STAGED barrier (everything
+    /// sealed + fsynced + journal written).
     pub fn capture_filetrees(
         &self,
         plan: &CapturePlan,
-        source_root: &Path,
+        roots: CaptureRoots<'_>,
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         dedup: Option<&DedupMap>,
     ) -> Result<Journal, StageError> {
@@ -164,7 +192,7 @@ impl Staging<'_> {
         for entry in &plan.include {
             match entry.mechanism {
                 CaptureMechanism::Filetree => {
-                    let root = source_root.join(&entry.rel_path);
+                    let root = roots.resolve(entry.root)?.join(&entry.rel_path);
                     let mut items = Vec::new();
                     for file in walk_files(&root)? {
                         let rel = file
@@ -187,7 +215,7 @@ impl Staging<'_> {
                 CaptureMechanism::WholeDb => {
                     // Snapshot via the backup API + integrity gate; the
                     // plaintext snapshot is deleted before this returns.
-                    let db_path = source_root.join(&entry.rel_path);
+                    let db_path = roots.resolve(entry.root)?.join(&entry.rel_path);
                     let items = self
                         .capture_whole_db(&entry.entry_id, &db_path, mint_object_id, dedup)
                         .map_err(|e| {
@@ -631,7 +659,9 @@ mod whole_db_tests {
             n += 1;
             n.to_le_bytes()
         };
-        let journal = staging.capture_filetrees(&p, &src, &mut ids, None).unwrap();
+        let journal = staging
+            .capture_filetrees(&p, CaptureRoots::data(&src), &mut ids, None)
+            .unwrap();
 
         assert_eq!(journal.entries.len(), 2);
         assert_eq!(journal.entries["mixed/tree"].len(), 1);
@@ -714,7 +744,7 @@ mod sweep_tests {
             n.to_le_bytes()
         };
         staging
-            .capture_filetrees(&plan, &src, &mut mint, None)
+            .capture_filetrees(&plan, CaptureRoots::data(&src), &mut mint, None)
             .unwrap();
 
         // (b) CAPTURING crash: chunks but no journal.
@@ -742,7 +772,7 @@ mod sweep_tests {
             n2.to_le_bytes()
         };
         other
-            .capture_filetrees(&plan, &src, &mut mint2, None)
+            .capture_filetrees(&plan, CaptureRoots::data(&src), &mut mint2, None)
             .unwrap();
 
         let removed = Staging::sweep_staging_root(&root, &bmk, [1; 16], [2; 16], 0);
@@ -788,7 +818,7 @@ mod sweep_tests {
             n.to_le_bytes()
         };
         let journal = staging
-            .capture_filetrees(&plan, &src, &mut ids, None)
+            .capture_filetrees(&plan, CaptureRoots::data(&src), &mut ids, None)
             .unwrap();
 
         // The filetree entry captured; the owner-export entry is SKIPPED
@@ -841,7 +871,7 @@ mod sweep_tests {
                 n += 1;
                 n.to_le_bytes()
             };
-            staging.capture_filetrees(&plan, &src, &mut ids, None)
+            staging.capture_filetrees(&plan, CaptureRoots::data(&src), &mut ids, None)
         };
 
         // Control: the absent path is declared DEVICE-LOCAL, so it is
@@ -874,6 +904,110 @@ mod sweep_tests {
         .expect_err("an absent declared portable path must refuse, not partially capture");
         assert!(
             matches!(err, StageError::Io(ref e) if e.kind() == std::io::ErrorKind::NotFound),
+            "the refusal must name the missing path, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn typed_roots_capture_bytes_from_the_declared_base() {
+        let data = tempdir("roots-data");
+        let config_home = tempdir("roots-config");
+        for root in [&data, &config_home] {
+            fs::create_dir_all(root.join("shared")).unwrap();
+        }
+        fs::write(data.join("shared/value.txt"), b"data-directory bytes").unwrap();
+        fs::write(config_home.join("shared/value.txt"), b"config-home bytes").unwrap();
+
+        let plan = crate::catalog::plan(
+            r#"{"schema_version":1,"module_id":"m","entries":[
+                {"entry_id":"m/config","class":"portable","mechanism":"filetree","root":"config-home","path":"shared"},
+                {"entry_id":"m/data","class":"portable","mechanism":"filetree","path":"shared"}
+            ]}"#,
+        )
+        .unwrap();
+        let bmk = [0x42u8; 32];
+        let staging = Staging {
+            bmk: &bmk,
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            key_epoch: 0,
+            dir: tempdir("roots-stage"),
+        };
+        let mut n: u128 = 0;
+        let mut ids = move || {
+            n += 1;
+            n.to_le_bytes()
+        };
+
+        let journal = staging
+            .capture_filetrees(
+                &plan,
+                CaptureRoots::new(&data, Some(&config_home)),
+                &mut ids,
+                None,
+            )
+            .unwrap();
+        let captured = |entry_id: &str| {
+            journal.entries[entry_id][0]
+                .chunks
+                .iter()
+                .flat_map(|chunk| staging.read_chunk(chunk).unwrap())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(captured("m/config"), b"config-home bytes");
+        assert_eq!(captured("m/data"), b"data-directory bytes");
+    }
+
+    #[test]
+    fn an_absent_config_home_path_is_fatal_only_when_portable() {
+        let data = tempdir("missing-config-data");
+        let config_home = tempdir("missing-config-home");
+        fs::create_dir_all(data.join("present")).unwrap();
+        fs::write(data.join("present/value.txt"), b"present").unwrap();
+        let bmk = [0x42u8; 32];
+        let capture = |descriptor: &str, label: &str| {
+            let plan = crate::catalog::plan(descriptor).unwrap();
+            let staging = Staging {
+                bmk: &bmk,
+                account_id: [1; 16],
+                keyset_id: [2; 16],
+                key_epoch: 0,
+                dir: tempdir(label),
+            };
+            let mut n: u128 = 0;
+            let mut ids = move || {
+                n += 1;
+                n.to_le_bytes()
+            };
+            staging.capture_filetrees(
+                &plan,
+                CaptureRoots::new(&data, Some(&config_home)),
+                &mut ids,
+                None,
+            )
+        };
+
+        let journal = capture(
+            r#"{"schema_version":1,"module_id":"m","entries":[
+                {"entry_id":"m/present","class":"portable","mechanism":"filetree","path":"present"},
+                {"entry_id":"m/config","class":"device-local","mechanism":"filetree","root":"config-home","path":"nowhere"}
+            ]}"#,
+            "missing-config-device-local",
+        )
+        .expect("an absent device-local config path must not disturb capture");
+        assert!(journal.entries.contains_key("m/present"));
+        assert!(journal.skipped.is_empty());
+
+        let err = capture(
+            r#"{"schema_version":1,"module_id":"m","entries":[
+                {"entry_id":"m/config","class":"portable","mechanism":"filetree","root":"config-home","path":"nowhere"}
+            ]}"#,
+            "missing-config-portable",
+        )
+        .expect_err("a missing portable config-home path must stop capture");
+        assert!(
+            matches!(err, StageError::Io(ref error) if error.kind() == std::io::ErrorKind::NotFound),
             "the refusal must name the missing path, got {err:?}"
         );
     }
@@ -990,7 +1124,7 @@ mod dedup_skip_tests {
         // Learn the chunk digests with a seal-everything capture, then hit
         // the FIRST chunk only — the journal must mix one pin with uploads.
         let learned = staging(&bmk, tempdir("eq-learn"))
-            .capture_filetrees(&plan, &src, &mut seq_minter(), None)
+            .capture_filetrees(&plan, CaptureRoots::data(&src), &mut seq_minter(), None)
             .unwrap();
         let chunks = all_chunks(&learned);
         assert!(chunks.len() >= 2, "multi-chunk source required");
@@ -1008,7 +1142,12 @@ mod dedup_skip_tests {
         );
 
         let journal_skip = staging(&bmk, tempdir("eq-skip"))
-            .capture_filetrees(&plan, &src, &mut seq_minter(), Some(&map))
+            .capture_filetrees(
+                &plan,
+                CaptureRoots::data(&src),
+                &mut seq_minter(),
+                Some(&map),
+            )
             .unwrap();
         // The hit chunk really skipped (remote id, not local).
         let skip_chunks = all_chunks(&journal_skip);
@@ -1059,7 +1198,7 @@ mod dedup_skip_tests {
         let (src, plan) = write_source("allhits");
 
         let learned = staging(&bmk, tempdir("ah-learn"))
-            .capture_filetrees(&plan, &src, &mut seq_minter(), None)
+            .capture_filetrees(&plan, CaptureRoots::data(&src), &mut seq_minter(), None)
             .unwrap();
         let chunks = all_chunks(&learned);
         assert!(!chunks.is_empty());
@@ -1087,7 +1226,12 @@ mod dedup_skip_tests {
 
         let st = staging(&bmk, tempdir("ah-skip"));
         let journal = st
-            .capture_filetrees(&plan, &src, &mut seq_minter(), Some(&map))
+            .capture_filetrees(
+                &plan,
+                CaptureRoots::data(&src),
+                &mut seq_minter(),
+                Some(&map),
+            )
             .unwrap();
 
         assert_eq!(
@@ -1116,11 +1260,16 @@ mod dedup_skip_tests {
 
         let st_none = staging(&bmk, tempdir("dg-none"));
         let j_none = st_none
-            .capture_filetrees(&plan, &src, &mut seq_minter(), None)
+            .capture_filetrees(&plan, CaptureRoots::data(&src), &mut seq_minter(), None)
             .unwrap();
         let st_empty = staging(&bmk, tempdir("dg-empty"));
         let j_empty = st_empty
-            .capture_filetrees(&plan, &src, &mut seq_minter(), Some(&DedupMap::default()))
+            .capture_filetrees(
+                &plan,
+                CaptureRoots::data(&src),
+                &mut seq_minter(),
+                Some(&DedupMap::default()),
+            )
             .unwrap();
 
         let refs = |j: &Journal| -> Vec<([u8; 32], u64, bool)> {
@@ -1164,7 +1313,7 @@ mod dedup_skip_tests {
         let (src, plan) = write_source("mixed");
 
         let learned = staging(&bmk, tempdir("mx-learn"))
-            .capture_filetrees(&plan, &src, &mut seq_minter(), None)
+            .capture_filetrees(&plan, CaptureRoots::data(&src), &mut seq_minter(), None)
             .unwrap();
         let chunks = all_chunks(&learned);
         assert!(chunks.len() >= 2);
@@ -1183,7 +1332,12 @@ mod dedup_skip_tests {
 
         let st = staging(&bmk, tempdir("mx-skip"));
         let journal = st
-            .capture_filetrees(&plan, &src, &mut seq_minter(), Some(&map))
+            .capture_filetrees(
+                &plan,
+                CaptureRoots::data(&src),
+                &mut seq_minter(),
+                Some(&map),
+            )
             .unwrap();
         assert!(journal.complete);
 
@@ -1214,7 +1368,7 @@ mod dedup_skip_tests {
         let (src, plan) = write_source("compat");
         let st = staging(&bmk, tempdir("bc"));
         let journal = st
-            .capture_filetrees(&plan, &src, &mut seq_minter(), None)
+            .capture_filetrees(&plan, CaptureRoots::data(&src), &mut seq_minter(), None)
             .unwrap();
         let chunks = all_chunks(&journal);
         assert!(!chunks.is_empty());
