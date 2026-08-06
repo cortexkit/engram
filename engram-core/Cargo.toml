@@ -34,4 +34,9 @@ zstd = { workspace = true, optional = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+# The contract test mints a token ONE SECOND over the production ceiling.
+# CKCRED's fixtures ship only the exact production windows (they are the
+# issuer's real output), so the over-ceiling arm has to be minted locally
+# or it cannot exist at all.
+ed25519-dalek = { workspace = true }
 proptest = "1"
