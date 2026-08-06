@@ -159,6 +159,17 @@ pub struct CapturePlan {
     pub module_id: String,
     pub include: Vec<PlannedEntry>,
     pub excluded: BTreeMap<String, Class>,
+    /// Excluded filetrees whose declared roots can still be checked for an
+    /// explicit symlink skip without walking or capturing their contents.
+    pub excluded_filetrees: Vec<ExcludedFiletree>,
+}
+
+#[derive(Debug)]
+pub struct ExcludedFiletree {
+    pub entry_id: String,
+    pub class: Class,
+    pub rel_path: PathBuf,
+    pub root: EntryRoot,
 }
 
 #[derive(Debug)]
@@ -183,6 +194,7 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
     }
     let mut include = Vec::new();
     let mut excluded = BTreeMap::new();
+    let mut excluded_filetrees = Vec::new();
     for e in d.entries {
         match e.class {
             Class::Portable => {
@@ -215,6 +227,16 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
                 });
             }
             c @ (Class::DeviceLocal | Class::Rebuild) => {
+                if e.mechanism == CaptureMechanism::Filetree {
+                    if let Some(rel_path) = e.path.as_deref().and_then(validate_rel_path) {
+                        excluded_filetrees.push(ExcludedFiletree {
+                            entry_id: e.entry_id.clone(),
+                            class: c,
+                            rel_path,
+                            root: e.root,
+                        });
+                    }
+                }
                 excluded.insert(e.entry_id, c);
             }
         }
@@ -223,6 +245,7 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
         module_id: d.module_id,
         include,
         excluded,
+        excluded_filetrees,
     })
 }
 
