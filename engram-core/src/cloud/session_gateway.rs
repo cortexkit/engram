@@ -733,8 +733,8 @@ impl SessionGateway {
         pseudonym: [u8; 16],
         verifying_key: [u8; 32],
     ) -> Result<(), SessionError> {
-        if pseudonym == [0; 16] || self.state.device_keys.len() >= 16 {
-            return Err(SessionError::Precondition("device roster is full"));
+        if pseudonym == [0; 16] {
+            return Err(SessionError::Precondition("device pseudonym is null"));
         }
         if let Some(old) = self.state.device_keys.get(&pseudonym) {
             if *old != verifying_key {
@@ -743,6 +743,9 @@ impl SessionGateway {
                 ));
             }
             return Ok(());
+        }
+        if self.state.device_keys.len() >= 16 {
+            return Err(SessionError::Precondition("device roster is full"));
         }
         self.state.device_keys.insert(pseudonym, verifying_key);
         self.state.dirty.registers = true;
@@ -1878,6 +1881,54 @@ mod tests {
 
     fn key(seed: u8) -> SigningKey {
         SigningKey::from_bytes(&[seed; 32])
+    }
+
+    fn full_device_roster() -> SessionGateway {
+        let mut gateway = SessionGateway::fresh();
+        for seed in 1..=16 {
+            gateway
+                .register_device([seed; 16], key(seed).verifying_key().to_bytes())
+                .unwrap();
+        }
+        gateway
+    }
+
+    #[test]
+    fn full_roster_reregisters_an_identical_device() {
+        let mut gateway = full_device_roster();
+        assert_eq!(
+            gateway.register_device([1; 16], key(1).verifying_key().to_bytes()),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn full_roster_still_refuses_a_new_device() {
+        let mut gateway = full_device_roster();
+        assert_eq!(
+            gateway.register_device([17; 16], key(17).verifying_key().to_bytes()),
+            Err(SessionError::Precondition("device roster is full"))
+        );
+    }
+
+    #[test]
+    fn full_roster_reports_a_conflicting_existing_binding() {
+        let mut gateway = full_device_roster();
+        assert_eq!(
+            gateway.register_device([1; 16], key(17).verifying_key().to_bytes()),
+            Err(SessionError::Precondition(
+                "device pseudonym is already bound"
+            ))
+        );
+    }
+
+    #[test]
+    fn full_roster_reports_a_null_pseudonym_separately() {
+        let mut gateway = full_device_roster();
+        assert_eq!(
+            gateway.register_device([0; 16], key(17).verifying_key().to_bytes()),
+            Err(SessionError::Precondition("device pseudonym is null"))
+        );
     }
 
     #[test]
