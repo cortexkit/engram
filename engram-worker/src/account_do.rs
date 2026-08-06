@@ -1199,6 +1199,12 @@ trait PutMutationGateway {
     fn drop_put_gateway(&self);
 }
 
+trait ReadViewGateway {
+    fn read_view_rebuilding(&self) -> bool;
+    async fn checkout_read_gateway(&self) -> Result<(Gateway, CheckoutEpoch)>;
+    fn ready_read_gateway(&self, gateway: Gateway, epoch: CheckoutEpoch) -> Result<()>;
+}
+
 async fn execute_put_mutation<B: PutMutationGateway>(
     backend: &B,
     mutation: &PreparedPutMutation,
@@ -1264,6 +1270,208 @@ async fn execute_put_mutation<B: PutMutationGateway>(
     Ok(payload)
 }
 
+async fn execute_read_view<B, F>(
+    backend: &B,
+    parse_request: F,
+) -> Result<
+    Option<(
+        serde_json::Value,
+        engram_core::cloud::gateway::GatewayHydration,
+    )>,
+>
+where
+    B: ReadViewGateway,
+    F: FnOnce() -> Result<Option<[u8; 16]>>,
+{
+    if backend.read_view_rebuilding() {
+        return Ok(None);
+    }
+
+    // Request parsing stays ahead of checkout so malformed headers cannot
+    // strand the account gateway in CheckedOut.
+    let calling_device = parse_request()?;
+    let (gateway, checkout_epoch) = backend.checkout_read_gateway().await?;
+    let gateway_view = gateway.snapshot();
+    let heads: std::collections::BTreeMap<String, serde_json::Value> = gateway_view
+        .heads
+        .iter()
+        .map(|(p, (o, h, epoch, enc))| {
+            (
+                hex(p),
+                serde_json::json!({
+                    "objectId": hex(o),
+                    "commitHash": hex(h),
+                    "keyEpoch": epoch,
+                    "encodingId": enc,
+                }),
+            )
+        })
+        .collect();
+    // Chain entries are stored as raw wire records; decode the tail for the
+    // head hash + seq. The checked-out gateway already verified this chain.
+    let control = gateway_view.chain.last().and_then(|wire| {
+        let record = engram_core::control::record_from_bytes(wire)?;
+        Some(serde_json::json!({
+            "head": hex(&engram_core::control::record_hash(&record)),
+            "seq": record.seq,
+        }))
+    });
+    let plan_signers: std::collections::BTreeMap<[u8; 32], [u8; 32]> = gateway_view
+        .chain
+        .iter()
+        .filter_map(|wire| {
+            let record = engram_core::control::record_from_bytes(wire)?;
+            match record.body {
+                engram_core::control::RecordBody::GcPlan { plan_digest, .. } => {
+                    Some((plan_digest, record.signer_pubkey))
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    let quarantines: Vec<serde_json::Value> = gateway
+        .active_quarantines()
+        .into_iter()
+        .map(|row| {
+            serde_json::json!({
+                "objectId": hex(&row.object_id),
+                "objectType": row.object_type,
+                "planDigest": hex(&row.plan_digest),
+                "planSigner": plan_signers.get(&row.plan_digest).map(|key| hex(key)),
+                "planPath": format!("/account/<account-id>/gc-plan/{}", hex(&row.plan_digest)),
+                "quarantinedAt": row.quarantined_at_ms,
+                "deleteNotBefore": row.delete_not_before_ms,
+                "lifecycle": row.lifecycle,
+            })
+        })
+        .collect();
+    let signer = gateway_view
+        .sweep
+        .current_plan
+        .as_ref()
+        .map(|plan| hex(&plan.signer));
+    let pending_ack_sessions = gateway
+        .pending_session_reseed()
+        .iter()
+        .map(|session| hex(session))
+        .collect::<Vec<_>>();
+    let session_last_settled = gateway
+        .session_index()
+        .values()
+        .map(|session| {
+            serde_json::json!({
+                "sessionRef": hex(&session.session_ref),
+                "lastSettledTokenSeq": session.last_settled_token_seq,
+            })
+        })
+        .collect::<Vec<_>>();
+    let missing_session_roots_attesters = gateway
+        .missing_session_roots_attesters()
+        .iter()
+        .map(|pseudonym| hex(pseudonym))
+        .collect::<Vec<_>>();
+    let session_roots_attests = gateway_view
+        .session_roots_attest_info
+        .values()
+        .map(|attest| {
+            serde_json::json!({
+                "signerPseudonym": hex(&attest.signer_pseudonym),
+                "receivedAtMs": attest.received_at_ms,
+                "liveCount": attest.live_count,
+                "retiredCount": attest.retired_count,
+                "rootsDigest": hex(&attest.roots_digest),
+            })
+        })
+        .collect::<Vec<_>>();
+    let last_session_roots_attest = gateway_view
+        .session_roots_attest_info
+        .values()
+        .max_by_key(|attest| attest.received_at_ms)
+        .map(|attest| {
+            serde_json::json!({
+                "signerPseudonym": hex(&attest.signer_pseudonym),
+                "receivedAtMs": attest.received_at_ms,
+                "liveCount": attest.live_count,
+                "retiredCount": attest.retired_count,
+                "rootsDigest": hex(&attest.roots_digest),
+            })
+        });
+    let registry_entries = gateway_view.generation_registry.len();
+    let registry_eligible = gateway_view
+        .generation_registry
+        .values()
+        .filter(|entry| entry.state == engram_core::cloud::gateway::EntryState::RetirementEligible)
+        .count();
+    let registry_quarantined = gateway_view
+        .generation_registry
+        .values()
+        .filter(|entry| entry.state == engram_core::cloud::gateway::EntryState::Quarantined)
+        .count();
+    let mut payload = serde_json::json!({
+        "chainLen": gateway_view.chain.len(),
+        "control": control,
+        "heads": heads,
+        "generation": gateway_view.account_generation,
+        "quotaBytes": gateway_view.quota_bytes,
+        "usedBytes": gateway_view.used_bytes,
+        "gcAlert": !quarantines.is_empty(),
+        "gcPlanSigner": signer,
+        "quarantines": quarantines,
+        "pendingR2Deletes": gateway_view.pending_r2_delete.len(),
+        "retentionN": gateway_view.retention_n,
+        "retentionMigrationPending": gateway_view.retention_migration_pending,
+        "migrationPendingDevices": gateway_view
+            .migration_pending_devices
+            .iter()
+            .map(|device| hex(device))
+            .collect::<Vec<_>>(),
+        "registryIncomplete": gateway_view
+            .registry_incomplete
+            .iter()
+            .map(|device| hex(device))
+            .collect::<Vec<_>>(),
+        "registryEntries": registry_entries,
+        "retirementEligible": registry_eligible,
+        "retirementQuarantined": registry_quarantined,
+        "retirementDeletesPending": gateway_view.delete_attribution.len(),
+        "sessionReseedUnacked": pending_ack_sessions.clone(),
+        "pendingReseedAckSessions": pending_ack_sessions.clone(),
+        "pendingAckSessions": pending_ack_sessions,
+        "sessionIndexIncomplete": gateway_view.session_index_incomplete,
+        "missingSessionRootsAttesters": missing_session_roots_attesters,
+        "sessionRootsAttests": session_roots_attests,
+        "lastSessionRootsAttest": last_session_roots_attest,
+        "gcBlockers": gateway
+            .pending_session_reseed()
+            .iter()
+            .map(|session| format!("session reseed acknowledgement pending: {}", hex(session)))
+            .collect::<Vec<_>>(),
+        "sessions": gateway
+            .session_index()
+            .values()
+            .map(|session| serde_json::json!({
+                "sessionRef": hex(&session.session_ref),
+                "registeredAtGeneration": session.registered_at_generation,
+                "state": if session.state == 0 { "live" } else { "retired" },
+                "terminalRoot": session.terminal_root.as_deref().map(hex),
+                "lastSettledTokenSeq": session.last_settled_token_seq,
+            }))
+            .collect::<Vec<_>>(),
+        "sessionLastSettled": session_last_settled,
+    });
+    if let (Some(device), Some(fields)) = (calling_device, payload.as_object_mut()) {
+        fields.insert(
+            "unresolvedTokenCasAuthorizationSeq".into(),
+            gateway
+                .unresolved_token_cas_authorization(device)
+                .map_or(serde_json::Value::Null, serde_json::Value::from),
+        );
+    }
+
+    backend.ready_read_gateway(gateway, checkout_epoch)?;
+    Ok(Some((payload, gateway_view)))
+}
+
 impl PutMutationGateway for EngramAccountDo {
     async fn checkout_put_gateway(&self) -> Result<(Gateway, CheckoutEpoch)> {
         self.checkout_gateway(BootstrapAuthz::default()).await
@@ -1304,6 +1512,20 @@ struct DeleteMutation {
 struct PutAbortMutation {
     session_ref: String,
     object_id: String,
+}
+
+impl ReadViewGateway for EngramAccountDo {
+    fn read_view_rebuilding(&self) -> bool {
+        self.rebuilding()
+    }
+
+    async fn checkout_read_gateway(&self) -> Result<(Gateway, CheckoutEpoch)> {
+        self.checkout_gateway(BootstrapAuthz::default()).await
+    }
+
+    fn ready_read_gateway(&self, gateway: Gateway, epoch: CheckoutEpoch) -> Result<()> {
+        self.ready_gateway(gateway, Some(epoch))
+    }
 }
 
 impl EngramAccountDo {
@@ -2529,198 +2751,17 @@ impl EngramAccountDo {
     /// chain's current head/seq (clients verify records themselves;
     /// this is the sync anchor), and quota. JWT-gated at the edge.
     async fn read_view(&self, request: &Request) -> Result<Response> {
-        if self.rebuilding() {
+        let execution = execute_read_view(self, || {
+            request
+                .headers()
+                .get(crate::DEVICE_PSEUDONYM_HEADER)
+                .map(|value| value.and_then(|value| hex_to_array::<16>(&value)))
+        })
+        .await?;
+        let Some((payload, metering_view)) = execution else {
             return self.rebuilding_response();
-        }
-        self.drop_cache();
-        let gs = self.load_state().await?.snapshot();
-        let metering_view = gs.clone();
-        let heads: std::collections::BTreeMap<String, serde_json::Value> = gs
-            .heads
-            .iter()
-            .map(|(p, (o, h, epoch, enc))| {
-                (
-                    hex(p),
-                    serde_json::json!({
-                        "objectId": hex(o),
-                        "commitHash": hex(h),
-                        "keyEpoch": epoch,
-                        "encodingId": enc,
-                    }),
-                )
-            })
-            .collect();
-        // Chain entries are stored as raw wire records; decode the
-        // tail for the head hash + seq (decode cannot fail here — the
-        // gateway verified the chain on this same load).
-        let control = gs.chain.last().and_then(|wire| {
-            let r = engram_core::control::record_from_bytes(wire)?;
-            Some(serde_json::json!({
-                "head": hex(&engram_core::control::record_hash(&r)),
-                "seq": r.seq,
-            }))
-        });
-        let gateway = Gateway::load(GatewayState::from_hydration(gs))
-            .map_err(|_| Error::RustError("gateway load failed".into()))?;
-        let calling_device = request
-            .headers()
-            .get(crate::DEVICE_PSEUDONYM_HEADER)?
-            .and_then(|value| hex_to_array::<16>(&value));
-        let gateway_view = gateway.snapshot();
-        let plan_signers: std::collections::BTreeMap<[u8; 32], [u8; 32]> = gateway_view
-            .chain
-            .iter()
-            .filter_map(|wire| {
-                let record = engram_core::control::record_from_bytes(wire)?;
-                match record.body {
-                    engram_core::control::RecordBody::GcPlan { plan_digest, .. } => {
-                        Some((plan_digest, record.signer_pubkey))
-                    }
-                    _ => None,
-                }
-            })
-            .collect();
-        let quarantines: Vec<serde_json::Value> = gateway
-            .active_quarantines()
-            .into_iter()
-            .map(|row| {
-                serde_json::json!({
-                    "objectId": hex(&row.object_id),
-                    "objectType": row.object_type,
-                    "planDigest": hex(&row.plan_digest),
-                    "planSigner": plan_signers.get(&row.plan_digest).map(|key| hex(key)),
-                    "planPath": format!("/account/<account-id>/gc-plan/{}", hex(&row.plan_digest)),
-                    "quarantinedAt": row.quarantined_at_ms,
-                    "deleteNotBefore": row.delete_not_before_ms,
-                    "lifecycle": row.lifecycle,
-                })
-            })
-            .collect();
-        let signer = gateway_view
-            .sweep
-            .current_plan
-            .as_ref()
-            .map(|plan| hex(&plan.signer));
-        let pending_ack_sessions = gateway
-            .pending_session_reseed()
-            .iter()
-            .map(|session| hex(session))
-            .collect::<Vec<_>>();
-        let session_last_settled = gateway
-            .session_index()
-            .values()
-            .map(|session| {
-                serde_json::json!({
-                    "sessionRef": hex(&session.session_ref),
-                    "lastSettledTokenSeq": session.last_settled_token_seq,
-                })
-            })
-            .collect::<Vec<_>>();
-        let missing_session_roots_attesters = gateway
-            .missing_session_roots_attesters()
-            .iter()
-            .map(|pseudonym| hex(pseudonym))
-            .collect::<Vec<_>>();
-        let session_roots_attests = gateway_view
-            .session_roots_attest_info
-            .values()
-            .map(|attest| {
-                serde_json::json!({
-                    "signerPseudonym": hex(&attest.signer_pseudonym),
-                    "receivedAtMs": attest.received_at_ms,
-                    "liveCount": attest.live_count,
-                    "retiredCount": attest.retired_count,
-                    "rootsDigest": hex(&attest.roots_digest),
-                })
-            })
-            .collect::<Vec<_>>();
-        let last_session_roots_attest = gateway_view
-            .session_roots_attest_info
-            .values()
-            .max_by_key(|attest| attest.received_at_ms)
-            .map(|attest| {
-                serde_json::json!({
-                    "signerPseudonym": hex(&attest.signer_pseudonym),
-                    "receivedAtMs": attest.received_at_ms,
-                    "liveCount": attest.live_count,
-                    "retiredCount": attest.retired_count,
-                    "rootsDigest": hex(&attest.roots_digest),
-                })
-            });
-        let registry_entries = gateway_view.generation_registry.len();
-        let registry_eligible = gateway_view
-            .generation_registry
-            .values()
-            .filter(|entry| {
-                entry.state == engram_core::cloud::gateway::EntryState::RetirementEligible
-            })
-            .count();
-        let registry_quarantined = gateway_view
-            .generation_registry
-            .values()
-            .filter(|entry| entry.state == engram_core::cloud::gateway::EntryState::Quarantined)
-            .count();
-        let mut view = serde_json::json!({
-            "chainLen": gateway.snapshot().chain.len(),
-            "control": control,
-            "heads": heads,
-            "generation": gateway.snapshot().account_generation,
-            "quotaBytes": gateway.snapshot().quota_bytes,
-            "usedBytes": gateway.snapshot().used_bytes,
-            "gcAlert": !quarantines.is_empty(),
-            "gcPlanSigner": signer,
-            "quarantines": quarantines,
-            "pendingR2Deletes": gateway.snapshot().pending_r2_delete.len(),
-            "retentionN": gateway_view.retention_n,
-            "retentionMigrationPending": gateway_view.retention_migration_pending,
-            "migrationPendingDevices": gateway_view
-                .migration_pending_devices
-                .iter()
-                .map(|device| hex(device))
-                .collect::<Vec<_>>(),
-            "registryIncomplete": gateway_view
-                .registry_incomplete
-                .iter()
-                .map(|device| hex(device))
-                .collect::<Vec<_>>(),
-            "registryEntries": registry_entries,
-            "retirementEligible": registry_eligible,
-            "retirementQuarantined": registry_quarantined,
-            "retirementDeletesPending": gateway_view.delete_attribution.len(),
-            "sessionReseedUnacked": pending_ack_sessions.clone(),
-            "pendingReseedAckSessions": pending_ack_sessions.clone(),
-            "pendingAckSessions": pending_ack_sessions,
-            "sessionIndexIncomplete": gateway_view.session_index_incomplete,
-            "missingSessionRootsAttesters": missing_session_roots_attesters,
-            "sessionRootsAttests": session_roots_attests,
-            "lastSessionRootsAttest": last_session_roots_attest,
-            "gcBlockers": gateway
-                .pending_session_reseed()
-                .iter()
-                .map(|session| format!("session reseed acknowledgement pending: {}", hex(session)))
-                .collect::<Vec<_>>(),
-            "sessions": gateway
-                .session_index()
-                .values()
-                .map(|session| serde_json::json!({
-                    "sessionRef": hex(&session.session_ref),
-                    "registeredAtGeneration": session.registered_at_generation,
-                    "state": if session.state == 0 { "live" } else { "retired" },
-                    "terminalRoot": session.terminal_root.as_deref().map(hex),
-                    "lastSettledTokenSeq": session.last_settled_token_seq,
-                }))
-                .collect::<Vec<_>>(),
-            "sessionLastSettled": session_last_settled,
-        });
-        if let (Some(device), Some(fields)) = (calling_device, view.as_object_mut()) {
-            fields.insert(
-                "unresolvedTokenCasAuthorizationSeq".into(),
-                gateway
-                    .unresolved_token_cas_authorization(device)
-                    .map_or(serde_json::Value::Null, serde_json::Value::from),
-            );
-        }
-        let response = Response::from_json(&view)?;
+        };
+        let response = Response::from_json(&payload)?;
         self.record_read_meter(&metering_view, MeterDelta::default())
             .await;
         Ok(response)
@@ -2967,11 +3008,11 @@ fn hex_to_array<const N: usize>(s: &str) -> Option<[u8; N]> {
 #[cfg(test)]
 mod tests {
     use super::{
-        checkout_ownership_error, execute_put_mutation, gateway_error,
+        checkout_ownership_error, execute_put_mutation, execute_read_view, gateway_error,
         generation_marker_alarm_decision, preimage_admission, Admission, CacheState, CheckoutEpoch,
         CheckoutOwnershipError, GatewayCache, GenerationMarkerAlarmDecision,
         GenerationMarkerAlarmState, MeterDelta, PreparedPutMutation, PutMutationFailure,
-        PutMutationGateway, INCONSISTENT_GENERATION_ALARM_DELAY_MS,
+        PutMutationGateway, ReadViewGateway, INCONSISTENT_GENERATION_ALARM_DELAY_MS,
     };
     use ed25519_dalek::SigningKey;
     use engram_core::cloud::gateway::{
@@ -3000,6 +3041,20 @@ mod tests {
                 hydrations: Cell::new(0),
                 pause_next_persist: Cell::new(false),
             }
+        }
+    }
+
+    impl ReadViewGateway for TestPutGateway {
+        fn read_view_rebuilding(&self) -> bool {
+            self.cache.is_reconstructing()
+        }
+
+        async fn checkout_read_gateway(&self) -> worker::Result<(Gateway, CheckoutEpoch)> {
+            self.checkout_put_gateway().await
+        }
+
+        fn ready_read_gateway(&self, gateway: Gateway, epoch: CheckoutEpoch) -> worker::Result<()> {
+            self.ready_put_gateway(gateway, epoch)
         }
     }
 
@@ -3058,6 +3113,55 @@ mod tests {
 
         fn drop_put_gateway(&self) {
             self.cache.drop();
+        }
+    }
+
+    struct InterleavedReadGateway {
+        durable: GatewayState,
+        owner: Cell<u64>,
+        checkouts: Cell<u64>,
+        winner_ready: Cell<bool>,
+    }
+
+    impl InterleavedReadGateway {
+        fn new(durable: GatewayState) -> Self {
+            Self {
+                durable,
+                owner: Cell::new(0),
+                checkouts: Cell::new(0),
+                winner_ready: Cell::new(false),
+            }
+        }
+    }
+
+    impl ReadViewGateway for InterleavedReadGateway {
+        fn read_view_rebuilding(&self) -> bool {
+            false
+        }
+
+        async fn checkout_read_gateway(&self) -> worker::Result<(Gateway, CheckoutEpoch)> {
+            let epoch = self.checkouts.get().saturating_add(1);
+            self.checkouts.set(epoch);
+            self.owner.set(epoch);
+            if epoch == 1 {
+                YieldOnce::default().await;
+            }
+            let gateway = Gateway::load(self.durable.clone()).map_err(|error| {
+                worker::Error::RustError(format!("gateway hydrate failed: {error:?}"))
+            })?;
+            Ok((gateway, CheckoutEpoch(epoch)))
+        }
+
+        fn ready_read_gateway(
+            &self,
+            _gateway: Gateway,
+            epoch: CheckoutEpoch,
+        ) -> worker::Result<()> {
+            if self.owner.get() != epoch.0 {
+                return Err(checkout_ownership_error(CheckoutOwnershipError::Lost));
+            }
+            self.winner_ready.set(true);
+            Ok(())
         }
     }
 
@@ -3144,6 +3248,104 @@ mod tests {
             PutMutationFailure::Runtime(error) => format!("{error:?}"),
             PutMutationFailure::Gateway(error) => format!("gateway error: {error:?}"),
         }
+    }
+
+    fn read_payload(
+        execution: Option<(
+            serde_json::Value,
+            engram_core::cloud::gateway::GatewayHydration,
+        )>,
+    ) -> serde_json::Value {
+        execution
+            .map(|(payload, _)| payload)
+            .expect("state read unexpectedly hit the reseed fence")
+    }
+
+    #[test]
+    fn state_handler_reuses_one_hydration_across_consecutive_reads() {
+        let backend = TestPutGateway::new(publication_state());
+
+        let (first, second) = futures_executor::block_on(async {
+            let first = execute_read_view(&backend, || Ok(None)).await.unwrap();
+            let second = execute_read_view(&backend, || Ok(None)).await.unwrap();
+            (read_payload(first), read_payload(second))
+        });
+
+        assert_eq!(first["generation"], 0);
+        assert_eq!(second, first);
+        let hydrations = backend.hydrations.get();
+        assert!(
+            hydrations >= 1,
+            "the state handler must execute the cold hydration path"
+        );
+        assert_eq!(
+            hydrations, 1,
+            "the second state read must reuse the ready gateway"
+        );
+        assert!(backend.cache.is_ready());
+    }
+
+    #[test]
+    fn state_handler_keeps_gateway_warm_for_following_mutation() {
+        let backend = TestPutGateway::new(publication_state());
+        let mutation = publication_put(1);
+
+        futures_executor::block_on(async {
+            let state = execute_read_view(&backend, || Ok(None)).await.unwrap();
+            assert_eq!(read_payload(state)["generation"], 0);
+            assert_eq!(
+                execute_put_mutation(&backend, &mutation, false)
+                    .await
+                    .unwrap()["ok"],
+                "claimed"
+            );
+        });
+
+        assert_eq!(
+            backend.hydrations.get(),
+            1,
+            "a mutation after a state read must not rehydrate durable state"
+        );
+        assert!(backend.cache.is_ready());
+    }
+
+    #[test]
+    fn state_handler_completes_winner_and_refuses_lost_checkout_epoch() {
+        let backend = InterleavedReadGateway::new(publication_state());
+        let mut loser = Box::pin(execute_read_view(&backend, || Ok(None)));
+        let mut context = Context::from_waker(Waker::noop());
+
+        assert!(matches!(loser.as_mut().poll(&mut context), Poll::Pending));
+        let winner = futures_executor::block_on(execute_read_view(&backend, || Ok(None))).unwrap();
+        let loser = futures_executor::block_on(loser).unwrap_err();
+
+        assert_eq!(read_payload(winner)["generation"], 0);
+        assert!(
+            backend.winner_ready.get(),
+            "the winning state read must complete"
+        );
+        assert!(format!("{loser:?}").contains("superseded"));
+    }
+
+    #[test]
+    fn state_handler_reseed_fence_precedes_parsing_and_checkout() {
+        let backend = TestPutGateway::new(publication_state());
+        backend.cache.mark_reconstructing();
+        let parsed = Cell::new(false);
+
+        let execution = futures_executor::block_on(execute_read_view(&backend, || {
+            parsed.set(true);
+            Ok(None)
+        }))
+        .unwrap();
+
+        assert!(execution.is_none());
+        assert!(
+            !parsed.get(),
+            "the rebuilding guard must run before request parsing"
+        );
+        assert_eq!(backend.hydrations.get(), 0);
+        assert!(backend.cache.is_reconstructing());
     }
 
     #[test]
