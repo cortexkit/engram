@@ -51,13 +51,14 @@
 - `engram-core/src/capture_db.rs`: Staged chunk fsync durability barrier and database capture pipeline.
 - `engram-core/src/scheduler.rs`: Cadence and network-metering logic.
 - `engram-core/src/ulid.rs`: Strict Crockford-base32 ULID codec mapping CKCRED identities.
-- `engram-core/src/jwt.rs`: JWKS validation, JWT token verification, and engram-enable attestation decoding.
+- `engram-core/src/catalog.rs`: Catalog descriptors, capture mechanism implementation status (`CaptureMechanism::is_implemented()`), and plan validation.
+- `engram-core/src/jwt.rs`: JWKS validation (refusing duplicate `kid`), JWT token verification with profile-bound minted lifetime ceiling checks and zero time skew tolerance, and engram-enable attestation decoding.
 - `engram-core/src/worker_token.rs`: Standing device-key worker token minting, lifetime management, and claims verification.
 - `engram-core/src/cloud/gateway.rs`: Account gateway state machine enforcing signed mutations, CAS head advancement, publication reservation settlement, retention schedules, and paged snapshot generation.
 - `engram-module/src/keystore.rs`: Local key custodian storing device keys, BMK, recovery wrappers, and learned account generation for worker token signing.
 - `engram-core/src/cloud/session_gateway.rs`: Authority for lease, token-CAS, and outbox semantics.
 - `engram-module/src/session/lease_driver.rs`: Durable driver for the session lease machine.
-- `engram-worker/src/auth.rs`: Authentication utilities, JWKS key caching, envelope freshness window capping, typ header validation, credential denial rules, and attestation enforcement.
+- `engram-worker/src/auth.rs`: Authentication utilities, URL-only JWKS fetching (with single forced refetch on unknown `kid`), envelope freshness window capping, typ header validation, credential denial rules, and attestation enforcement.
 - `engram-worker/src/lib.rs`: Cloud plane HTTP router and worker token capability denial table (denying ops 0, 12, 13, 16, 17, 21, 24..=27, `gc-delete`, `purge`; admitting scheduled `ManifestRetire` op 22 and `ManifestRescue` op 23).
 - `engram-worker/src/metering.rs`: Account and worker usage metering buffer and durable SQL persistence.
 - `engram-worker/src/sql_state.rs`: SQLite persistence layout for Account Durable Object state.

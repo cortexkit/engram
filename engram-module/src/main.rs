@@ -620,6 +620,11 @@ struct EngramState {
     /// objects — and that deeper fault re-trips the bound within a few ticks of
     /// any restart, so it still surfaces rather than looping silently.
     consecutive_stale_dedup_self_heals: std::sync::atomic::AtomicU32,
+    /// Epoch-ms of the last "backlog cannot publish" line, so that reason
+    /// is logged at most hourly. The gate is re-evaluated every scheduler
+    /// tick and the blocking condition typically persists for hours, so an
+    /// unthrottled line would bury the log it exists to make readable.
+    last_drain_skip_log: std::sync::atomic::AtomicU64,
     /// In-flight management ops (corr → method + start instant). Health
     /// reports the oldest entry's age so a wedged op-serving path (e.g.
     /// the 30-minute reqwest connect hang) is visible in `ck health`
@@ -6737,11 +6742,34 @@ impl EngramState {
         // therefore publish with a stale or empty account JWT; the signed
         // device-auth request is the only credential needed for the normal
         // cloud path.
-        let mut token_ready = target.ensure_worker_token(&ks).is_ok();
+        //
+        // KEEP THE MINT'S OWN REFUSAL. When the mint fails every later call
+        // falls back to the account JWT, so the error that reaches the
+        // operator is the JWT's — and the two failures tell completely
+        // different stories. A stale control head is refused 403 "request
+        // verification failed" here while the JWT fallback reports 401
+        // "invalid token", so a durable state divergence between this device
+        // and the server presents as an ordinary expired credential. That
+        // cost hours: the mint's reason existed nowhere, and the only way to
+        // recover it was to rebuild the request by hand and POST it.
+        let mint_refusal = target.ensure_worker_token(&ks).err();
+        let mut token_ready = mint_refusal.is_none();
         if !token_ready {
-            let chain = target
-                .get_chain(&ks.account_id, 0)
-                .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;
+            let chain = target.get_chain(&ks.account_id, 0).map_err(|error| {
+                (
+                    "cloud_credential_failed".into(),
+                    match &mint_refusal {
+                        // Both credentials failed: name both, mint first. The
+                        // mint's refusal is the diagnostic one — the JWT's is
+                        // a symptom of having fallen back to it.
+                        Some(mint) => format!(
+                            "worker token mint refused ({mint:?}) and the \
+                             account JWT read failed ({error:?})"
+                        ),
+                        None => format!("{error:?}"),
+                    },
+                )
+            })?;
             if chain.is_empty() {
                 if !ks.wrapper_wire.is_empty() {
                     target
@@ -6767,7 +6795,15 @@ impl EngramState {
         if !token_ready {
             return Err((
                 "cloud_credential_failed".into(),
-                "worker token minting failed and no usable account JWT is available".into(),
+                match &mint_refusal {
+                    Some(mint) => format!(
+                        "worker token mint refused ({mint:?}) and no usable account JWT \
+                         is available"
+                    ),
+                    None => "worker token minting failed and no usable account JWT is \
+                             available"
+                        .into(),
+                },
             ));
         }
         self.migrate_retention(&target, kf, &ks)?;
@@ -8566,6 +8602,7 @@ where
         health_cache: Default::default(),
         in_flight_ops: Default::default(),
         consecutive_stale_dedup_self_heals: Default::default(),
+        last_drain_skip_log: Default::default(),
     });
     state.refresh_health_cache();
 
@@ -8785,12 +8822,52 @@ async fn scheduler_loop(state: Arc<EngramState>) {
         // would ever publish it (the count=2 idle deadlock). Gated on
         // upload/mint so an offline box just waits.
         if staged_backlog >= 1 {
-            let can_publish = matches!(
+            // SAY WHY THE DRAIN WAS SKIPPED. This gate used to be a bare
+            // `if can_publish` with no else, so a credential failure stopped
+            // every publish while logging nothing at all: no sidecar was
+            // created, no error appeared, captures continued on cadence, and
+            // health kept reading ok. From outside, a drain that refuses on
+            // every tick and a dead scheduler are the same observation — and
+            // once the backlog reaches the cap, capture stops too and even
+            // the "captures are still running" liveness signal disappears.
+            // A publish path that halts must name its reason somewhere.
+            let metered = !matches!(
                 engram_core::scheduler::upload_gate(&inputs),
                 engram_core::scheduler::UploadGate::Upload
-            ) && cloud_target(&json!({}))
+            );
+            let credential = cloud_target(&json!({}))
                 .zip(state.enrollment())
-                .is_some_and(|(target, ks)| target.ensure_worker_token(&ks).is_ok());
+                .map(|(target, ks)| target.ensure_worker_token(&ks));
+            let can_publish = !metered && matches!(credential, Some(Ok(_)));
+            if !can_publish {
+                // Rate-limited to once per hour: this fires every tick while
+                // the condition holds, and an unthrottled line would bury the
+                // log it is meant to make readable.
+                let now_ms = now_unix.saturating_mul(1000);
+                let last = state
+                    .last_drain_skip_log
+                    .load(std::sync::atomic::Ordering::Acquire);
+                if now_ms.saturating_sub(last) >= 60 * 60 * 1000 {
+                    state
+                        .last_drain_skip_log
+                        .store(now_ms, std::sync::atomic::Ordering::Release);
+                    let why = if metered {
+                        "the network is metered and metered uploads are not opted in".to_string()
+                    } else {
+                        match &credential {
+                            None => "no cloud target is configured".to_string(),
+                            Some(Err(error)) => {
+                                format!("no worker token could be minted: {error:?}")
+                            }
+                            Some(Ok(_)) => unreachable!("can_publish would be true"),
+                        }
+                    };
+                    eprintln!(
+                        "engram scheduler: {staged_backlog} staged generation(s) cannot \
+                         publish — {why}"
+                    );
+                }
+            }
             if can_publish {
                 // Drain OLDEST-first: backup_publish with no generation targets
                 // the NEWEST unpublished (query_generation is DESC), which would
@@ -10625,6 +10702,112 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
+    /// A publish blocked by a stale control head must say SO, rather than
+    /// reporting the account JWT's refusal that follows it.
+    ///
+    /// The production failure this pins: the mint is fenced on the persisted
+    /// control head, so a device whose head has fallen behind is refused 403
+    /// "request verification failed". Publish then falls back to the account
+    /// JWT, which on this deployment is long expired, and the operator sees
+    /// 401 "invalid token" — an expired-credential story for what is really
+    /// a durable state divergence between device and server. Backups stopped
+    /// for hours while the only visible error pointed at the wrong system,
+    /// and recovering the real reason meant rebuilding the mint request by
+    /// hand and POSTing it.
+    ///
+    /// The control arm is what makes this non-vacuous: the SAME publish with
+    /// a current head must succeed past the credential gate, so the failure
+    /// arm cannot pass on a publish that was broken for any other reason.
+    #[test]
+    fn publish_names_the_mint_refusal_not_the_jwt_fallback() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let ks = state.enrollment().unwrap();
+
+        state
+            .backup_run(&json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
+            .unwrap();
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+
+        // TREATMENT FIRST, deliberately: a refused publish leaves the
+        // generation staged, so the control arm can then run against the
+        // SAME generation. Running the control first would publish it and
+        // leave the treatment arm nothing to attempt — which fails with
+        // `nothing_to_publish` and would look like the credential assertion
+        // was simply wrong.
+        //
+        // The server's chain has advanced past this device's persisted head,
+        // so every mint is refused, and the account JWT is dead exactly as in
+        // production.
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        let (chain, _remote_head) = chain_with_remote_advance(&ks);
+        cloud.set_chain(chain);
+        cloud.set_generation(1);
+        cloud.expire_account_jwt();
+        cloud.set_head(ks.device_pseudonym, generation.commit_hash);
+
+        let (code, detail) = state
+            .backup_publish(&cloud.params())
+            .expect_err("a stale head must block publication");
+        assert_eq!(code, "publish_cloud_credential_failed", "detail={detail}");
+        assert!(
+            detail.contains("mint refused"),
+            "the mint's own refusal must be named, not just the JWT's: {detail}"
+        );
+        drop(cloud);
+
+        // The SECOND composite site: the chain read above 401s only because
+        // the JWT is dead. When the chain read SUCCEEDS but the mint is still
+        // refused, publication stops at the terminal gate instead — a
+        // different line, needing its own proof that it names the mint.
+        // Here the JWT works, so the fallback read returns a non-empty chain
+        // and control reaches that gate with the mint still refused.
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        let (chain, _) = chain_with_remote_advance(&ks);
+        cloud.set_chain(chain);
+        cloud.set_generation(1);
+        cloud.set_head(ks.device_pseudonym, generation.commit_hash);
+
+        let (code, detail) = state
+            .backup_publish(&cloud.params())
+            .expect_err("a refused mint must block publication even with a live JWT");
+        assert_eq!(code, "publish_cloud_credential_failed", "detail={detail}");
+        assert!(
+            detail.contains("mint refused"),
+            "the terminal gate must name the mint refusal too: {detail}"
+        );
+        drop(cloud);
+
+        // Control: same staged generation, current head, live JWT. The
+        // credential gate is passed, so whatever happens next is not a
+        // credential failure. Without this arm the treatment arm would pass
+        // on a publish broken for any unrelated reason.
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        cloud.set_head(ks.device_pseudonym, generation.commit_hash);
+        let control_code = state
+            .backup_publish(&cloud.params())
+            .err()
+            .map(|(code, _)| code);
+        assert_ne!(
+            control_code.as_deref(),
+            Some("publish_cloud_credential_failed"),
+            "control arm: a current head must pass the credential gate"
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
     /// Mid-stream PUT read: metadata/intent bind while every wire is present,
     /// then one upload-set object file is yanked at reserve time. Publish must
     /// surface typed `staging_missing` from the on-disk read (not panic / not
@@ -11818,6 +12001,7 @@ mod tests {
                 health_cache: Default::default(),
                 in_flight_ops: Default::default(),
                 consecutive_stale_dedup_self_heals: Default::default(),
+                last_drain_skip_log: Default::default(),
             },
         )
     }
