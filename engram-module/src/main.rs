@@ -3046,10 +3046,16 @@ impl EngramState {
             .get_lease_state(session_ref)
             .map_err(store_error)?
             .ok_or(("not_found".into(), "session has not been registered".into()))?;
-        if row.state != engram_store::LeaseState::Active {
+        let starting_handoff = row.state == engram_store::LeaseState::Active;
+        if !matches!(
+            row.state,
+            engram_store::LeaseState::Active
+                | engram_store::LeaseState::Handoff
+                | engram_store::LeaseState::Ambiguous
+        ) {
             return Err((
                 "invalid_state".into(),
-                "only an active holder may hand off".into(),
+                "only an active or release-ambiguous holder may hand off".into(),
             ));
         }
         let (ks, target) = match (self.enrollment(), cloud_target(params)) {
@@ -3066,23 +3072,25 @@ impl EngramState {
                 ))
             }
         };
-        let status = target
-            .session_status(ks.account_id, session_ref)
-            .map_err(|error| ("session_status_failed".into(), format!("{error:?}")))?;
-        if status["lastCasWasFold"] != serde_json::Value::Bool(true) {
-            // Drive the final fold now rather than refusing: handoff is the
-            // one caller allowed to fold on demand (§16.4 requires the
-            // released head to carry a fold so the successor seeds from a
-            // complete archive index).
-            self.drive_session_writer(&target, &ks, session_ref, true)?;
-            let refreshed = target
+        if starting_handoff {
+            let status = target
                 .session_status(ks.account_id, session_ref)
                 .map_err(|error| ("session_status_failed".into(), format!("{error:?}")))?;
-            if refreshed["lastCasWasFold"] != serde_json::Value::Bool(true) {
-                return Err((
-                    "final_fold_required".into(),
-                    "session handoff requires a final token fold".into(),
-                ));
+            if status["lastCasWasFold"] != serde_json::Value::Bool(true) {
+                // Drive the final fold now rather than refusing: handoff is the
+                // one caller allowed to fold on demand (§16.4 requires the
+                // released head to carry a fold so the successor seeds from a
+                // complete archive index).
+                self.drive_session_writer(&target, &ks, session_ref, true)?;
+                let refreshed = target
+                    .session_status(ks.account_id, session_ref)
+                    .map_err(|error| ("session_status_failed".into(), format!("{error:?}")))?;
+                if refreshed["lastCasWasFold"] != serde_json::Value::Bool(true) {
+                    return Err((
+                        "final_fold_required".into(),
+                        "session handoff requires a final token fold".into(),
+                    ));
+                }
             }
         }
         let generation = target
