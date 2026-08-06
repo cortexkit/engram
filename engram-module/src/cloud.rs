@@ -2331,6 +2331,21 @@ impl CloudTarget {
                 // agreed shape -- production and every double. Doing it in the
                 // other order yields a green suite and a production failure on
                 // the identical condition.
+                //
+                // WHAT STEPPING FORWARD COSTS, stated because it is not
+                // visible from here: `prev_record_object_id` links each record
+                // to its predecessor, and we cannot name the object bound to
+                // the sequence we are skipping -- that unknowability is why we
+                // are skipping it. So the next record links PAST the skipped
+                // sequence, leaving a hole in the prev-link chain while the
+                // gateway's own (seq, object) chain stays gapless.
+                //
+                // Latent today: nothing reads `prev_record_object_id`. It is
+                // written, signed over, and decoded, but no verifier walks it,
+                // so this is a field asserting a property nothing checks. A
+                // future reconstruction walk must therefore either tolerate a
+                // hole or -- better -- be built only once the server exposes
+                // the intent chain, which removes the need to skip at all.
                 Err(CloudError::Rejected(409, ref body))
                     if body.contains("already bound differently") =>
                 {
