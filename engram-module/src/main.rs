@@ -13516,22 +13516,23 @@ mod tests {
                         let object_id: [u8; 16] = op[24..40].try_into().unwrap();
                         let mut chain = intents.lock().unwrap();
                         let next = chain.keys().max().map(|s| s + 1).unwrap_or(0);
+                        // PLAIN-TEXT bodies, because that is what production
+                        // sends: the gateway's typed refusals reach the client
+                        // through `Response::error(message, status)`, whose
+                        // body is the bare reason string with no JSON around
+                        // it. Wrapping them in `{"code": ...}` here would let a
+                        // client matcher that parses JSON pass in test and fail
+                        // in production against the same condition.
                         match chain.get(&seq) {
                             Some(bound) if *bound == object_id => {
                                 (200, br#"{"ok":"intent_registered"}"#.to_vec())
                             }
-                            Some(_) => (
-                                409,
-                                br#"{"code":"intent seq already bound differently"}"#.to_vec(),
-                            ),
+                            Some(_) => (409, b"intent seq already bound differently".to_vec()),
                             None if seq == next => {
                                 chain.insert(seq, object_id);
                                 (200, br#"{"ok":"intent_registered"}"#.to_vec())
                             }
-                            None => (
-                                409,
-                                br#"{"code":"intent seq gap (chain is gapless)"}"#.to_vec(),
-                            ),
+                            None => (409, b"intent seq gap (chain is gapless)".to_vec()),
                         }
                     }
                 }
@@ -13570,10 +13571,9 @@ mod tests {
                 let body = request[header_end..].to_vec();
                 let mut store = objects.lock().unwrap();
                 match store.get(&key) {
-                    Some(existing) if *existing != body => (
-                        409,
-                        br#"{"code":"object id already bound to different bytes"}"#.to_vec(),
-                    ),
+                    Some(existing) if *existing != body => {
+                        (409, b"object id already bound to different bytes".to_vec())
+                    }
                     Some(_) => (200, br#"{"ok":"stored"}"#.to_vec()),
                     None => {
                         store.insert(key, body);
