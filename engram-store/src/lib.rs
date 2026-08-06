@@ -1080,21 +1080,42 @@ impl EngramStore {
             .unwrap_or((0, [0; 16])))
     }
 
-    /// Advance the journal cursor after a record is uploaded+indexed.
-    pub fn advance_journal_cursor(
+    /// Commit the local recovery boundary for one cloud publication.
+    ///
+    /// A published generation is no longer selected for retry, so its published
+    /// flag, upload accounting, and advanced journal cursor must become durable
+    /// together. Leaving the cursor behind would make the next publication reuse
+    /// an intent sequence that is already bound to the completed generation.
+    pub fn complete_publication(
         &self,
-        next_seq: u64,
-        prev_object_id: [u8; 16],
+        device_seq: u64,
+        uploaded_bytes: u64,
+        uploaded_objects: u64,
+        next_journal_seq: u64,
+        previous_journal_object_id: [u8; 16],
     ) -> Result<(), EngramStoreError> {
         self.inner
             .with_conn_fenced(|conn| {
+                let changed = conn.execute(
+                    "UPDATE generations
+                     SET published = 1, uploaded_bytes = ?2, uploaded_objects = ?3
+                     WHERE device_seq = ?1",
+                    params![
+                        device_seq as i64,
+                        uploaded_bytes as i64,
+                        uploaded_objects as i64
+                    ],
+                )?;
+                if changed != 1 {
+                    return Err(rusqlite::Error::QueryReturnedNoRows);
+                }
                 conn.execute(
                     "INSERT INTO journal_chain (id, next_seq, prev_object_id)
                      VALUES (1, ?1, ?2)
                      ON CONFLICT(id) DO UPDATE SET
                        next_seq = excluded.next_seq,
                        prev_object_id = excluded.prev_object_id",
-                    params![next_seq as i64, prev_object_id],
+                    params![next_journal_seq as i64, previous_journal_object_id],
                 )?;
                 Ok(())
             })
@@ -1114,47 +1135,6 @@ impl EngramStore {
                 .unwrap_or(0) as u64)
         })?;
         Ok(v)
-    }
-
-    /// Flip a generation to published=1 after the cloud CAS lands.
-    pub fn mark_generation_published(&self, device_seq: u64) -> Result<(), EngramStoreError> {
-        self.inner
-            .with_conn_fenced(|conn| {
-                conn.execute(
-                    "UPDATE generations SET published = 1 WHERE device_seq = ?1",
-                    params![device_seq as i64],
-                )?;
-                Ok(())
-            })
-            .map_err(Into::into)
-    }
-
-    /// Persist publication accounting and flip a generation to published=1
-    /// after the cloud CAS lands. The upload byte total is the complete
-    /// declared upload set, including objects already confirmed by a retry
-    /// sidecar; counting only this attempt's transfers would under-report the
-    /// generation's dedup cost.
-    pub fn mark_generation_published_with_uploaded_totals(
-        &self,
-        device_seq: u64,
-        uploaded_bytes: u64,
-        uploaded_objects: u64,
-    ) -> Result<(), EngramStoreError> {
-        self.inner
-            .with_conn_fenced(|conn| {
-                conn.execute(
-                    "UPDATE generations
-                     SET published = 1, uploaded_bytes = ?2, uploaded_objects = ?3
-                     WHERE device_seq = ?1",
-                    params![
-                        device_seq as i64,
-                        uploaded_bytes as i64,
-                        uploaded_objects as i64
-                    ],
-                )?;
-                Ok(())
-            })
-            .map_err(Into::into)
     }
 
     /// The newest PUBLISHED generation (highest device_seq with published=1),
@@ -2934,7 +2914,7 @@ mod tests {
                 last_published: None
             }
         );
-        s.mark_generation_published(seq1).unwrap();
+        s.complete_publication(seq1, 0, 0, 2, [0xC1; 16]).unwrap();
         assert_eq!(
             s.published_generation_before(seq2)
                 .unwrap()
@@ -2963,6 +2943,68 @@ mod tests {
                 1,
             )
             .is_err());
+    }
+
+    #[test]
+    fn complete_publication_moves_generation_and_cursor_together() {
+        let (_dir, s) = store();
+        let seq = s
+            .record_generation(
+                [3; 16],
+                [0xA3; 32],
+                [0xB3; 16],
+                2,
+                ChunkPolicy::ContentDefined,
+                5,
+                1_000,
+            )
+            .unwrap();
+        assert!(!s.generation(Some(seq)).unwrap().unwrap().published);
+        assert_eq!(s.journal_cursor().unwrap(), (0, [0; 16]));
+
+        s.complete_publication(seq, 700, 4, 12, [0xC3; 16]).unwrap();
+
+        let generation = s.generation(Some(seq)).unwrap().unwrap();
+        assert!(generation.published);
+        assert_eq!(generation.uploaded_bytes, Some(700));
+        assert_eq!(generation.uploaded_objects, Some(4));
+        assert_eq!(s.journal_cursor().unwrap(), (12, [0xC3; 16]));
+    }
+
+    #[test]
+    fn complete_publication_rolls_back_when_cursor_write_fails() {
+        let (_dir, s) = store();
+        let seq = s
+            .record_generation(
+                [4; 16],
+                [0xA4; 32],
+                [0xB4; 16],
+                2,
+                ChunkPolicy::ContentDefined,
+                5,
+                1_000,
+            )
+            .unwrap();
+        s.inner
+            .with_conn_fenced(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER poison_journal_cursor
+                     BEFORE INSERT ON journal_chain
+                     BEGIN
+                       SELECT RAISE(ABORT, 'poisoned journal cursor write');
+                     END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(s.complete_publication(seq, 700, 4, 12, [0xC4; 16]).is_err());
+
+        let generation = s.generation(Some(seq)).unwrap().unwrap();
+        assert!(!generation.published);
+        assert_eq!(generation.uploaded_bytes, None);
+        assert_eq!(generation.uploaded_objects, None);
+        assert_eq!(s.journal_cursor().unwrap(), (0, [0; 16]));
     }
 
     #[test]
