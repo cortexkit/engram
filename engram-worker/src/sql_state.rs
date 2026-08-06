@@ -543,6 +543,28 @@ fn ensure_schema(sql: &SqlStorage) -> Result<()> {
 fn schema_ddl_required(schema_present: bool, bulk_reset: bool) -> bool {
     !schema_present || bulk_reset
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PersistMode {
+    Full,
+    Delta,
+}
+
+fn persist_mode(schema_present: bool, bulk_reset: bool) -> PersistMode {
+    if schema_ddl_required(schema_present, bulk_reset) {
+        PersistMode::Full
+    } else {
+        PersistMode::Delta
+    }
+}
+
+fn schema_marker_version_to_write(mode: PersistMode) -> Option<i64> {
+    match mode {
+        PersistMode::Full => Some(V4_SCHEMA),
+        PersistMode::Delta => None,
+    }
+}
+
 fn migrated_commitment(coverage: &BTreeMap<String, u64>, seq: u64) -> Option<u64> {
     coverage.get(&seq.to_string()).copied()
 }
@@ -1687,13 +1709,19 @@ fn persist_rows(
     // The durable schema_marker proves the schema exists, so the full DDL batch
     // runs only when it is absent (fresh account) or a full reset is forced; a
     // warm delta persist skips it entirely (see schema_ddl_required).
-    if schema_ddl_required(schema_present, dirty.bulk_reset) {
+    let mode = persist_mode(schema_present, dirty.bulk_reset);
+    if mode == PersistMode::Full {
         ensure_schema(sql)?;
-    }
-    if dirty.bulk_reset {
         persist_full_rows(sql, view, register_payload)?;
     } else {
         persist_delta_rows(sql, view, chain_start, register_payload, plan)?;
+    }
+    if let Some(version) = schema_marker_version_to_write(mode) {
+        exec(
+            sql,
+            "INSERT OR REPLACE INTO schema_marker(version) VALUES(?)",
+            vec![version.into()],
+        )?;
     }
     write_usage_facts_fail_open(sql, facts);
     Ok(())
@@ -1907,11 +1935,7 @@ fn persist_full_rows(
             vec![device.to_vec().into(), be(*rank).into()],
         )?;
     }
-    exec(
-        sql,
-        "INSERT OR REPLACE INTO schema_marker(version) VALUES(4)",
-        vec![],
-    )
+    Ok(())
 }
 
 fn emit_object(sql: &SqlStorage, view: &GatewayHydration, key: &[u8; 16]) -> Result<()> {
@@ -2377,11 +2401,7 @@ fn persist_delta_rows(
             }
         }
     }
-    exec(
-        sql,
-        "INSERT OR REPLACE INTO schema_marker(version) VALUES(4)",
-        vec![],
-    )
+    Ok(())
 }
 
 fn decimal_add(left: &str, right: &str) -> Result<String> {
@@ -2798,6 +2818,43 @@ mod tests {
         // reset path correct.
         assert!(schema_ddl_required(true, true));
         assert!(schema_ddl_required(false, true));
+    }
+
+    #[test]
+    fn fresh_full_persist_seeds_marker_and_warm_delta_preserves_it_without_rewrite() {
+        let full = persist_mode(false, false);
+        assert_eq!(full, PersistMode::Full);
+        let marker = schema_marker_version_to_write(full);
+        assert_eq!(marker, Some(V4_SCHEMA));
+
+        let delta = persist_mode(true, false);
+        assert_eq!(delta, PersistMode::Delta);
+        assert_eq!(schema_marker_version_to_write(delta), None);
+        assert_eq!(marker, Some(V4_SCHEMA));
+
+        let object_id = [7; 16];
+        let object = ObjectRow {
+            bytes: 11,
+            pin_count: 0,
+            object_type: 0,
+            upload_seq: 1,
+            wire_b3: [9; 32],
+            state: ObjectState::Live,
+        };
+        let mut source = GatewayHydration::default();
+        source.objects.insert(object_id, object.clone());
+        let dirty = DirtySet {
+            objects: [object_id].into_iter().collect(),
+            ..Default::default()
+        };
+        let plan = generate_delta_plan(&source, &dirty, None);
+        assert!(plan
+            .iter()
+            .any(|operation| matches!(operation, DeltaOp::Object(id) if *id == object_id)));
+
+        let mut sim = SqlSim::new(GatewayHydration::default());
+        sim.apply(&plan, &source, None);
+        assert_eq!(sim.hydrate().objects.get(&object_id), Some(&object));
     }
 
     #[test]
