@@ -855,10 +855,35 @@ fn nonce() -> [u8; 24] {
     getrandom::getrandom(&mut value).expect("OS CSPRNG");
     value
 }
+/// True when the readback proves OUR release reached the session DO.
+///
+/// Two shapes count, and the holder is deliberately not consulted in
+/// either. A cleared holder at our own term is our release: the term
+/// only advances on an acquire, so nobody else could have cleared it
+/// without first taking the lease and moving the term past ours. An
+/// advanced term means a successor already acquired, which it can only
+/// do once the lease is free -- so our release landed and was then
+/// superseded.
+///
+/// The `holder` parameter is taken and ignored so that this predicate
+/// and its `release_still_held` counterpart share one signature and are
+/// read as the pair they are. Comparing a holder here would be actively
+/// wrong: on the cleared-holder branch there is no holder left to match,
+/// and on the advanced-term branch the holder is someone else.
 fn release_landed(read: LeaseRead, _holder: [u8; 16], term: u64) -> bool {
     read.term > term || (read.term == term && read.holder == [0; 16])
 }
 
+/// True when the readback proves the release did NOT land: this device
+/// still holds the lease at the term it tried to release.
+///
+/// Deliberately NOT the negation of `release_landed`. Anything matching
+/// neither predicate -- a different holder at our own term, which should
+/// be unreachable -- is treated as unknown rather than being folded into
+/// whichever branch happens to catch it. A wrong "landed" would report a
+/// lease released while a writer still holds it; a wrong "still held"
+/// would strand a session that is actually free. Neither is worth
+/// guessing, so the caller routes the gap to the ambiguous path.
 fn release_still_held(read: LeaseRead, holder: [u8; 16], term: u64) -> bool {
     read.term == term && read.holder == holder
 }
