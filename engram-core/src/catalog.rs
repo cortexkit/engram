@@ -35,6 +35,32 @@ pub enum CaptureMechanism {
     LogStream,
 }
 
+impl CaptureMechanism {
+    /// Whether a capture path for this mechanism EXISTS.
+    ///
+    /// Two of the four declared mechanisms have no implementation
+    /// anywhere in the workspace — not behind a feature flag, not in
+    /// another crate. A descriptor may declare them, `plan` validates
+    /// and includes them, and `capture_filetrees` then records a skip.
+    /// So a planned entry is NOT evidence that anything is captured.
+    ///
+    /// This exists because that gap was invisible from every surface an
+    /// operator can read: a module declaring only unimplemented
+    /// mechanisms reports exactly like one whose data is fully captured.
+    /// The most available signal read as confirmation, which is worse
+    /// than reporting nothing — a check written against it manufactures
+    /// the confidence it was meant to establish.
+    ///
+    /// Exhaustive on purpose: a new mechanism must decide its answer
+    /// here rather than inheriting one from a `_` arm.
+    pub fn is_implemented(self) -> bool {
+        match self {
+            CaptureMechanism::WholeDb | CaptureMechanism::Filetree => true,
+            CaptureMechanism::OwnerExport | CaptureMechanism::LogStream => false,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum CursorAuthority {
@@ -217,6 +243,47 @@ fn validate_rel_path(p: &str) -> Option<PathBuf> {
         }
     }
     Some(path.to_path_buf())
+}
+
+#[cfg(test)]
+mod implemented_tests {
+    use super::*;
+
+    /// The discriminator behind `backup.status`'s `capturable` count.
+    ///
+    /// Both arms run against ONE descriptor so the only variable is the
+    /// mechanism. Without the control arm, the zero arm would also pass
+    /// on a plan that was empty for an unrelated reason — a parse
+    /// failure, a class exclusion — and prove nothing about mechanism
+    /// implementation.
+    #[test]
+    fn a_planned_entry_is_not_evidence_of_a_capture_path() {
+        let plan = plan(
+            r#"{"schema_version":1,"module_id":"m","entries":[
+                {"entry_id":"m/db","class":"portable","mechanism":"whole-db","path":"a.db"},
+                {"entry_id":"m/wal","class":"portable","mechanism":"log-stream","path":"wal"}
+            ]}"#,
+        )
+        .expect("both entries are valid declarations");
+
+        assert_eq!(plan.include.len(), 2, "both entries PLAN");
+        assert_eq!(
+            plan.include
+                .iter()
+                .filter(|entry| entry.mechanism.is_implemented())
+                .count(),
+            1,
+            "only the whole-db entry has a capture path; the log-stream entry \
+             plans, validates, and is then skipped at capture"
+        );
+
+        // Named individually so a future wiring change reddens the
+        // mechanism it actually implemented rather than a count.
+        assert!(CaptureMechanism::WholeDb.is_implemented());
+        assert!(CaptureMechanism::Filetree.is_implemented());
+        assert!(!CaptureMechanism::OwnerExport.is_implemented());
+        assert!(!CaptureMechanism::LogStream.is_implemented());
+    }
 }
 
 #[cfg(test)]

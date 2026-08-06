@@ -837,10 +837,53 @@ impl EngramState {
                                     "class": format!("{class:?}"),
                                 }));
                             }
+                            // The included side is ENUMERATED, not counted,
+                            // and that symmetry with `excluded` above is the
+                            // point.
+                            //
+                            // Reporting excluded entries per-entry while
+                            // reducing included ones to a number made the
+                            // surface asymmetrically honest in the wrong
+                            // direction: an entry excluded BY CLASS — never
+                            // promised, absent by design — was named with its
+                            // reason, while an entry that was INCLUDED and
+                            // then skipped at capture — a broken promise —
+                            // vanished into a count. The surface spoke loudly
+                            // about the case that was never promised and
+                            // silently about the case that was.
+                            //
+                            // A count also degrades exactly as the fleet
+                            // grows: `entries: 5, capturable: 2` cannot say
+                            // WHICH three contribute nothing, while the
+                            // excluded side would have named all of its own.
+                            // It reads fine at one module and gets worse with
+                            // every descriptor that declares a mix.
+                            //
+                            // `capturable` stays as the at-a-glance
+                            // discriminator; `plannedEntries` carries the
+                            // detail a reader needs to act.
+                            let planned = plan
+                                .include
+                                .iter()
+                                .map(|entry| {
+                                    json!({
+                                        "entryId": entry.entry_id,
+                                        "mechanism": format!("{:?}", entry.mechanism),
+                                        "capturable": entry.mechanism.is_implemented(),
+                                    })
+                                })
+                                .collect::<Vec<_>>();
+                            let capturable = plan
+                                .include
+                                .iter()
+                                .filter(|entry| entry.mechanism.is_implemented())
+                                .count();
                             fleet.push(json!({
                                 "module": module_id,
                                 "status": "enrolled",
                                 "entries": plan.include.len(),
+                                "capturable": capturable,
+                                "plannedEntries": planned,
                             }));
                         }
                         fleet::ModuleCatalog::NotEnrolled { module_id } => {
