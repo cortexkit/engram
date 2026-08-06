@@ -2387,13 +2387,40 @@ impl CloudTarget {
             &p.new_head.as_wire(),
             nonce(),
         );
-        let cas_resp = self.post_op(&p.account_id, body)?;
+        // A CAS ERROR IS NOT PROOF THAT THE CAS FAILED, so it must not
+        // short-circuit the readback below.
+        //
+        // The readback exists precisely to resolve "did it land", and a
+        // failed response is the case that most needs resolving: the
+        // gateway applies the head move and finalizes the reservation in
+        // one transaction, so a response lost after that commit — a 500,
+        // a dropped connection, a killed process — leaves the head
+        // ADVANCED while the caller believes it failed.
+        //
+        // Propagating here made that state permanent. Every later retry
+        // re-reserved the same (pub_id, attempt), got the recorded
+        // FINALIZED state back as a success, re-uploaded nothing, and
+        // died at this CAS with `reservation not admissible` — because a
+        // finalized reservation is not admissible for a second head
+        // move. Correct refusal, unreachable recovery: the publication
+        // had ALREADY LANDED and only the readback could say so.
+        //
+        // So the error is CARRIED, not raised, and surfaced below only
+        // if the readback agrees the head never moved.
+        let cas_outcome = self.post_op(&p.account_id, body);
 
         // 5. READBACK (§7 AMBIGUOUS reconcile, three cases): the CAS
         // response alone is not proof — READ our own head cell and
         // classify. Device heads move ONLY via this device, so the
         // observed value is one of exactly three things.
-        let state = self.get_state(&p.account_id)?;
+        let state = match self.get_state(&p.account_id) {
+            Ok(state) => state,
+            // Without a readback there is nothing to classify, so the
+            // CAS outcome is all we have. Report the CAS error when
+            // there was one: it describes the operation that matters,
+            // and the state read is only the instrument.
+            Err(state_error) => return Err(cas_outcome.err().unwrap_or(state_error)),
+        };
         let observed = state["heads"][hex(&p.device_pseudonym)]["commitHash"]
             .as_str()
             .map(|s| s.to_string());
@@ -2407,6 +2434,17 @@ impl CloudTarget {
         if observed_norm == ours {
             // Case 1 — LANDED. Proven by readback; write the LANDED
             // record (§12.4) and report the publication durable.
+            //
+            // Reached whether or not the CAS response arrived. The head
+            // cell is the authority: it moves only via this device and
+            // only through this operation, so observing our own commit
+            // hash there means our publication is what moved it.
+            if let Err(error) = &cas_outcome {
+                eprintln!(
+                    "engram: head CAS reported {error:?}, but readback proves it landed; \
+                     reconciling"
+                );
+            }
             let landed_rec = engram_core::journal_records::sign_journal_record(
                 engram_core::journal_records::KIND_LANDED,
                 next_seq,
@@ -2432,12 +2470,19 @@ impl CloudTarget {
             intent_sidecar.record(next_seq, &landed_oid, &landed_nonce);
             prev_oid = landed_oid;
             next_seq += 1;
-            Ok((cas_resp, (next_seq, prev_oid)))
+            Ok((
+                cas_outcome.unwrap_or_else(|_| serde_json::json!({"reconciled": "readback"})),
+                (next_seq, prev_oid),
+            ))
         } else if observed_norm == expected_norm {
-            // Case 2 — the head did NOT move despite a CAS response.
-            // The publication is not durable; caller must NOT mark
-            // PUBLISHED. Retryable (same pub_id/attempt reconciles).
-            Err(CloudError::CasNotLanded)
+            // Case 2 — the head did NOT move. The publication is not
+            // durable; caller must NOT mark PUBLISHED. Retryable (same
+            // pub_id/attempt reconciles).
+            //
+            // A CAS error here is the informative one — it says WHY the
+            // head did not move, where CasNotLanded says only that it
+            // did not.
+            Err(cas_outcome.err().unwrap_or(CloudError::CasNotLanded))
         } else {
             // Case 3 — a head value we neither published nor expected.
             // Impossible without server misbehavior: §2 evidence.

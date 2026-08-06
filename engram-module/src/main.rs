@@ -11089,6 +11089,119 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
+    /// A FAILED HEAD-CAS RESPONSE IS NOT PROOF THE CAS FAILED, and
+    /// treating it as proof made a landed publication permanently
+    /// unpublishable.
+    ///
+    /// The gateway moves the head and finalizes the reservation in one
+    /// transaction, so a response lost after that commit leaves the head
+    /// ADVANCED while the caller sees an error. Propagating that error
+    /// skipped the readback whose entire job is deciding which happened.
+    /// Every later retry then re-reserved the same (pub_id, attempt),
+    /// got the FINALIZED state back as a success, and died at the CAS
+    /// with `reservation not admissible` — a correct refusal with no
+    /// reachable recovery, because the publication had already landed.
+    ///
+    /// THE TWO ARMS DIFFER IN ONE FACT: whether the head moved. Both
+    /// see the identical CAS error, so nothing but the readback can
+    /// separate them — which is exactly the claim under test.
+    #[test]
+    fn a_failed_head_cas_is_reconciled_by_readback_only_when_the_head_actually_moved() {
+        // ARM 1 — the CAS applied and its response was lost. The head
+        // names our commit, so the publication is durable and must be
+        // reported published despite the error.
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        let params = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "workerUrl": cloud.base_url,
+            "accountJwt": "sim-test-jwt",
+            "captureOnly": true,
+        });
+        state.backup_run(&params).unwrap();
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        let publish = json!({
+            "workerUrl": cloud.base_url,
+            "accountJwt": "sim-test-jwt",
+        });
+
+        cloud.reject_operation(2, 500, r#"{"code":"INTERNAL SERVER ERROR"}"#);
+        cloud.set_head(ks.device_pseudonym, generation.commit_hash);
+        let landed = state.backup_publish(&publish);
+        assert!(
+            landed.is_ok(),
+            "the head names our commit, so the publication landed and the lost \
+             response must be reconciled rather than raised: {landed:?}"
+        );
+        assert_eq!(landed.unwrap()["published"], json!(true));
+        assert!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .unpublished_generation(None)
+                .unwrap()
+                .is_none(),
+            "a reconciled publication must be marked published locally, or the \
+             scheduler retries a generation that is already durable"
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+
+        // ARM 2 — THE CONTROL. Identical CAS error, but the head never
+        // moved. Without this arm, arm 1 passes under a module that
+        // ignores CAS failures entirely and reports every publication
+        // durable — the opposite defect, and a far worse one.
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        let params = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "workerUrl": cloud.base_url,
+            "accountJwt": "sim-test-jwt",
+            "captureOnly": true,
+        });
+        state.backup_run(&params).unwrap();
+        let publish = json!({
+            "workerUrl": cloud.base_url,
+            "accountJwt": "sim-test-jwt",
+        });
+
+        cloud.reject_operation(2, 500, r#"{"code":"INTERNAL SERVER ERROR"}"#);
+        let not_landed = state.backup_publish(&publish);
+        assert!(
+            not_landed.is_err(),
+            "the head did not move, so the publication is NOT durable and must \
+             not be reported published"
+        );
+        assert!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .unpublished_generation(None)
+                .unwrap()
+                .is_some(),
+            "an unlanded publication must stay staged for a later attempt"
+        );
+        let _ = ks;
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
     #[test]
     fn backup_run_publish_failure_is_prefixed_and_leaves_staged_generation() {
         let (path, state, source, descriptor) = backup_test_fixture();
