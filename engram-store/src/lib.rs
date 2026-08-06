@@ -716,6 +716,7 @@ pub struct GcSweepRow {
     pub phase: u8,
     pub plan_digest: [u8; 32],
     pub wal_digest: [u8; 32],
+    /// Unix timestamp in seconds because the column is written with SQLite's `unixepoch()`.
     pub completed_at: i64,
 }
 
