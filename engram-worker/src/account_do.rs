@@ -1170,6 +1170,124 @@ struct PutMutation {
     r2_class_b_ops: u64,
 }
 
+struct PreparedPutMutation {
+    account_generation: u32,
+    object_id: [u8; 16],
+    binding: UploadBinding,
+    now_do_ms: u64,
+    session_ref: Option<[u8; 16]>,
+    claim_seq: Option<u64>,
+    worker_requests: u64,
+    r2_class_b_ops: u64,
+}
+
+#[derive(Debug)]
+enum PutMutationFailure {
+    Gateway(GatewayError),
+    Runtime(Error),
+}
+
+trait PutMutationGateway {
+    async fn checkout_put_gateway(&self) -> Result<(Gateway, CheckoutEpoch)>;
+    async fn persist_put_gateway(
+        &self,
+        gateway: &mut Gateway,
+        meter: MeterDelta,
+        epoch: CheckoutEpoch,
+    ) -> Result<()>;
+    fn ready_put_gateway(&self, gateway: Gateway, epoch: CheckoutEpoch) -> Result<()>;
+    fn drop_put_gateway(&self);
+}
+
+async fn execute_put_mutation<B: PutMutationGateway>(
+    backend: &B,
+    mutation: &PreparedPutMutation,
+    finalize: bool,
+) -> std::result::Result<serde_json::Value, PutMutationFailure> {
+    let (mut gateway, checkout_epoch) = backend
+        .checkout_put_gateway()
+        .await
+        .map_err(PutMutationFailure::Runtime)?;
+    // This path is client-facing (the object PUT), so gateway
+    // rejections carry typed HTTP status (a write-once/binding
+    // conflict is a 409, not an opaque 500).
+    let payload = if finalize {
+        match gateway.put_finalize(
+            mutation.account_generation,
+            mutation.object_id,
+            &mutation.binding,
+            mutation.now_do_ms,
+        ) {
+            Ok(upload_seq) => serde_json::json!({"ok":"registered","uploadSeq":upload_seq}),
+            Err(error) => {
+                backend.drop_put_gateway();
+                return Err(PutMutationFailure::Gateway(error));
+            }
+        }
+    } else {
+        match gateway.put_claim_with_session(
+            mutation.account_generation,
+            mutation.object_id,
+            mutation.binding.clone(),
+            mutation.now_do_ms,
+            mutation.session_ref,
+            mutation.claim_seq,
+        ) {
+            Ok(result) => serde_json::json!({
+                "ok": match result {
+                    PutClaimOk::Claimed => "claimed",
+                    PutClaimOk::RetryPending => "retry_pending",
+                    PutClaimOk::AlreadyLive => "already_live",
+                }
+            }),
+            Err(error) => {
+                backend.drop_put_gateway();
+                return Err(PutMutationFailure::Gateway(error));
+            }
+        }
+    };
+    let meter = MeterDelta {
+        worker_requests: mutation.worker_requests,
+        r2_class_b_ops: mutation.r2_class_b_ops,
+        ..Default::default()
+    };
+    if let Err(error) = backend
+        .persist_put_gateway(&mut gateway, meter, checkout_epoch)
+        .await
+    {
+        backend.drop_put_gateway();
+        return Err(PutMutationFailure::Runtime(error));
+    }
+    backend
+        .ready_put_gateway(gateway, checkout_epoch)
+        .map_err(PutMutationFailure::Runtime)?;
+    Ok(payload)
+}
+
+impl PutMutationGateway for EngramAccountDo {
+    async fn checkout_put_gateway(&self) -> Result<(Gateway, CheckoutEpoch)> {
+        self.checkout_gateway(BootstrapAuthz::default()).await
+    }
+
+    async fn persist_put_gateway(
+        &self,
+        gateway: &mut Gateway,
+        meter: MeterDelta,
+        epoch: CheckoutEpoch,
+    ) -> Result<()> {
+        self.persist_state_with_meter(gateway, meter, Some(epoch))
+            .await
+    }
+
+    fn ready_put_gateway(&self, gateway: Gateway, epoch: CheckoutEpoch) -> Result<()> {
+        self.ready_gateway(gateway, Some(epoch))
+    }
+
+    fn drop_put_gateway(&self) {
+        self.drop_cache();
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DeleteMutation {
@@ -1786,7 +1904,6 @@ impl EngramAccountDo {
         if self.rebuilding() {
             return self.rebuilding_response();
         }
-        self.drop_cache();
         let mutation: PutMutation = request.json().await?;
         let object_id = required_hex::<16>(&mutation.object_id, "object id")?;
         let binding = UploadBinding {
@@ -1811,61 +1928,24 @@ impl EngramAccountDo {
             .as_deref()
             .map(|value| required_hex::<16>(value, "session reference"))
             .transpose()?;
-        let (mut gateway, checkout_epoch) =
-            self.checkout_gateway(BootstrapAuthz::default()).await?;
-        // This path is client-facing (the object PUT), so gateway
-        // rejections carry typed HTTP status (a write-once/binding
-        // conflict is a 409, not an opaque 500).
-        let payload = if finalize {
-            match gateway.put_finalize(
-                mutation.account_generation,
-                object_id,
-                &binding,
-                mutation.now_do_ms,
-            ) {
-                Ok(upload_seq) => serde_json::json!({"ok":"registered","uploadSeq":upload_seq}),
-                Err(error) => {
-                    let (message, status) = gateway_error(&error);
-                    self.drop_cache();
-                    return Response::error(message, status);
-                }
-            }
-        } else {
-            match gateway.put_claim_with_session(
-                mutation.account_generation,
-                object_id,
-                binding,
-                mutation.now_do_ms,
-                session_ref,
-                mutation.claim_seq,
-            ) {
-                Ok(result) => serde_json::json!({
-                    "ok": match result {
-                        PutClaimOk::Claimed => "claimed",
-                        PutClaimOk::RetryPending => "retry_pending",
-                        PutClaimOk::AlreadyLive => "already_live",
-                    }
-                }),
-                Err(error) => {
-                    let (message, status) = gateway_error(&error);
-                    self.drop_cache();
-                    return Response::error(message, status);
-                }
-            }
-        };
-        let meter = MeterDelta {
+        let prepared = PreparedPutMutation {
+            account_generation: mutation.account_generation,
+            object_id,
+            binding,
+            now_do_ms: mutation.now_do_ms,
+            session_ref,
+            claim_seq: mutation.claim_seq,
             worker_requests: mutation.worker_requests,
             r2_class_b_ops: mutation.r2_class_b_ops,
-            ..Default::default()
         };
-        if let Err(error) = self
-            .persist_state_with_meter(&mut gateway, meter, Some(checkout_epoch))
-            .await
-        {
-            self.drop_cache();
-            return Err(error);
-        }
-        self.ready_gateway(gateway, Some(checkout_epoch))?;
+        let payload = match execute_put_mutation(self, &prepared, finalize).await {
+            Ok(payload) => payload,
+            Err(PutMutationFailure::Gateway(error)) => {
+                let (message, status) = gateway_error(&error);
+                return Response::error(message, status);
+            }
+            Err(PutMutationFailure::Runtime(error)) => return Err(error),
+        };
         if let (Some(session_ref), Some(claim_seq)) = (session_ref, mutation.claim_seq) {
             self.push_claim_watermark(session_ref, claim_seq).await?;
         }
@@ -2874,12 +2954,234 @@ fn hex_to_array<const N: usize>(s: &str) -> Option<[u8; N]> {
 #[cfg(test)]
 mod tests {
     use super::{
-        gateway_error, generation_marker_alarm_decision, preimage_admission, Admission, CacheState,
-        CheckoutEpoch, CheckoutOwnershipError, GatewayCache, GenerationMarkerAlarmDecision,
-        GenerationMarkerAlarmState, INCONSISTENT_GENERATION_ALARM_DELAY_MS,
+        checkout_ownership_error, execute_put_mutation, gateway_error,
+        generation_marker_alarm_decision, preimage_admission, Admission, CacheState, CheckoutEpoch,
+        CheckoutOwnershipError, GatewayCache, GenerationMarkerAlarmDecision,
+        GenerationMarkerAlarmState, MeterDelta, PreparedPutMutation, PutMutationFailure,
+        PutMutationGateway, INCONSISTENT_GENERATION_ALARM_DELAY_MS,
     };
-    use engram_core::cloud::gateway::{Gateway, GatewayError, GatewayState};
+    use ed25519_dalek::SigningKey;
+    use engram_core::cloud::gateway::{
+        Gateway, GatewayError, GatewayHydration, GatewayState, ReservationRow, UploadBinding,
+    };
+    use engram_core::control::{record_to_bytes, sign_record, RecordBody};
+    use engram_core::envelope::ObjectType;
     use engram_core::signed_req::Operation;
+    use std::cell::{Cell, RefCell};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+
+    struct TestPutGateway {
+        cache: GatewayCache,
+        durable: RefCell<GatewayState>,
+        hydrations: Cell<u64>,
+        pause_next_persist: Cell<bool>,
+    }
+
+    impl TestPutGateway {
+        fn new(durable: GatewayState) -> Self {
+            Self {
+                cache: GatewayCache::new(),
+                durable: RefCell::new(durable),
+                hydrations: Cell::new(0),
+                pause_next_persist: Cell::new(false),
+            }
+        }
+    }
+
+    impl PutMutationGateway for TestPutGateway {
+        async fn checkout_put_gateway(&self) -> worker::Result<(Gateway, CheckoutEpoch)> {
+            let (previous, epoch) = self.cache.checkout();
+            let gateway = match previous {
+                CacheState::Ready(gateway) => *gateway,
+                CacheState::Cold => {
+                    self.cache.hydrating();
+                    self.hydrations.set(self.hydrations.get().saturating_add(1));
+                    Gateway::load(self.durable.borrow().clone()).map_err(|error| {
+                        worker::Error::RustError(format!("gateway hydrate failed: {error:?}"))
+                    })?
+                }
+                CacheState::Reconstructing => {
+                    self.cache.drop();
+                    return Err(worker::Error::RustError("account is rebuilding".into()));
+                }
+                CacheState::Hydrating | CacheState::CheckedOut => {
+                    self.cache.drop();
+                    return Err(worker::Error::RustError(
+                        "account cache re-entry during checkout".into(),
+                    ));
+                }
+            };
+            self.cache
+                .ensure_owner(epoch)
+                .map_err(checkout_ownership_error)?;
+            Ok((gateway, epoch))
+        }
+
+        async fn persist_put_gateway(
+            &self,
+            gateway: &mut Gateway,
+            _meter: MeterDelta,
+            epoch: CheckoutEpoch,
+        ) -> worker::Result<()> {
+            if self.pause_next_persist.replace(false) {
+                YieldOnce::default().await;
+            }
+            self.cache
+                .ensure_owner(epoch)
+                .map_err(checkout_ownership_error)?;
+            self.durable
+                .replace(GatewayState::from_hydration(gateway.snapshot()));
+            gateway.drain_committed();
+            Ok(())
+        }
+
+        fn ready_put_gateway(&self, gateway: Gateway, epoch: CheckoutEpoch) -> worker::Result<()> {
+            self.cache
+                .ready(gateway, epoch)
+                .map_err(checkout_ownership_error)
+        }
+
+        fn drop_put_gateway(&self) {
+            self.cache.drop();
+        }
+    }
+
+    #[derive(Default)]
+    struct YieldOnce {
+        yielded: bool,
+    }
+
+    impl Future for YieldOnce {
+        type Output = ();
+
+        fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+            if self.yielded {
+                Poll::Ready(())
+            } else {
+                self.yielded = true;
+                context.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }
+    }
+
+    fn publication_state() -> GatewayState {
+        let device = SigningKey::from_bytes(&[7; 32]);
+        let genesis = sign_record(
+            [0; 32],
+            0,
+            &device,
+            RecordBody::Genesis {
+                account_id: [0xAA; 16],
+                keyset_id: [0xBB; 16],
+                device_pseudonym: [0xCC; 16],
+                recovery_authority_pubkey: device.verifying_key().to_bytes(),
+                bmk_commitment: [0xDD; 32],
+                wrapper_locator: [0xEE; 32],
+                ts: 1,
+            },
+        );
+        let pub_id = [0x44; 16];
+        let mut reservations = std::collections::BTreeMap::new();
+        reservations.insert(
+            (pub_id, 0),
+            ReservationRow {
+                pub_id,
+                attempt: 0,
+                intent_digest: [0x55; 32],
+                bytes: 20,
+                pins: Vec::new(),
+                upload_ids: vec![[1; 16], [2; 16]],
+                state: 0,
+                expires_do_ms: 10_000,
+            },
+        );
+        GatewayState::from_hydration(GatewayHydration {
+            quota_bytes: 1_000,
+            chain: vec![record_to_bytes(&genesis)],
+            reservations,
+            ..Default::default()
+        })
+    }
+
+    fn publication_put(object: u8) -> PreparedPutMutation {
+        PreparedPutMutation {
+            account_generation: 0,
+            object_id: [object; 16],
+            binding: UploadBinding {
+                pub_id: Some([0x44; 16]),
+                attempt: 0,
+                object_type: ObjectType::Chunk as u8,
+                bytes: 10,
+                wire_b3: [object; 32],
+            },
+            now_do_ms: 100,
+            session_ref: None,
+            claim_seq: None,
+            worker_requests: 0,
+            r2_class_b_ops: 0,
+        }
+    }
+
+    fn runtime_message(result: PutMutationFailure) -> String {
+        match result {
+            PutMutationFailure::Runtime(worker::Error::RustError(message)) => message,
+            PutMutationFailure::Runtime(error) => format!("{error:?}"),
+            PutMutationFailure::Gateway(error) => format!("gateway error: {error:?}"),
+        }
+    }
+
+    #[test]
+    fn put_handler_reuses_one_cold_hydration_across_claim_finalize_and_next_claim() {
+        let backend = TestPutGateway::new(publication_state());
+        let first = publication_put(1);
+        let second = publication_put(2);
+
+        futures_executor::block_on(async {
+            assert_eq!(
+                execute_put_mutation(&backend, &first, false).await.unwrap()["ok"],
+                "claimed"
+            );
+            assert_eq!(
+                execute_put_mutation(&backend, &first, true).await.unwrap()["ok"],
+                "registered"
+            );
+            assert_eq!(
+                execute_put_mutation(&backend, &second, false)
+                    .await
+                    .unwrap()["ok"],
+                "claimed"
+            );
+        });
+
+        let hydrations = backend.hydrations.get();
+        assert!(hydrations >= 1, "the cold path must hydrate at least once");
+        assert_eq!(hydrations, 1, "later PUT mutations must reuse the cache");
+    }
+
+    #[test]
+    fn put_handler_refuses_lost_checkout_and_completes_both_interleaved_requests() {
+        let backend = TestPutGateway::new(publication_state());
+        backend.pause_next_persist.set(true);
+        let first_mutation = publication_put(1);
+        let second_mutation = publication_put(2);
+        let mut first = Box::pin(execute_put_mutation(&backend, &first_mutation, false));
+        let mut context = Context::from_waker(Waker::noop());
+
+        assert!(matches!(first.as_mut().poll(&mut context), Poll::Pending));
+        let second =
+            futures_executor::block_on(execute_put_mutation(&backend, &second_mutation, false));
+        let first = futures_executor::block_on(first);
+
+        let second_error = runtime_message(second.unwrap_err());
+        let first_error = runtime_message(first.unwrap_err());
+        assert!(second_error.contains("cache re-entry"), "{second_error}");
+        assert!(first_error.contains("superseded"), "{first_error}");
+        assert!(backend.cache.is_cold());
+        assert!(backend.durable.borrow().snapshot().objects.is_empty());
+    }
 
     #[test]
     fn checkout_epoch_loss_preserves_the_new_owner_checkout() {
