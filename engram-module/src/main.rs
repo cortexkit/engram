@@ -10521,6 +10521,14 @@ mod tests {
         let appended_wire = engram_core::control::record_to_bytes(&appended);
         let cloud = SimCloud::new(vec![ks.genesis_wire.clone(), appended_wire.clone()]);
         cloud.set_projection_eligible(ks.device_pseudonym, [7u8; 16]);
+        // SEEDED DELIBERATELY, AND THIS TEST DOES NOT COVER THE WRITER.
+        // Seeding isolates the recovery: the row is the fixture, not the
+        // subject. The production write path — `put_pending_control_append`
+        // called before the append in `retire_registry_phase` and
+        // `gc_run_phase` — is asserted in exactly ONE place, and it is
+        // `a_refused_retirement_still_reconciles_the_advanced_control_head`.
+        // Delete that assertion and removing persist-before-append kills
+        // nothing anywhere, while this test keeps passing on its own seed.
         state
             .store
             .as_ref()
