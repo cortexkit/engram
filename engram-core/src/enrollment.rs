@@ -817,9 +817,24 @@ mod tests {
         let (request_wire, initiator_secret) = request();
         assert_eq!(request_wire.len(), REQUEST_ROLE.len() + 121);
         assert!(EnrollmentRequest::decode(&request_wire).is_ok());
+        // Corrupt the VERSION byte, which sits after the role prefix and the
+        // magic. Both of those are checked in the same `if` and return the same
+        // Malformed error, so a wire corrupted anywhere earlier is refused
+        // before the version is ever read -- the refusal would be real and
+        // would say nothing about version handling.
+        let version_offset = REQUEST_ROLE.len() + REQUEST_MAGIC.len();
         let mut legacy = request_wire.clone();
-        legacy[7] = b'1';
-        assert!(EnrollmentRequest::decode(&legacy).is_err());
+        legacy[version_offset] = ENROLL_VERSION.wrapping_sub(1);
+        assert_eq!(
+            &legacy[..version_offset],
+            &request_wire[..version_offset],
+            "precondition: the role and magic must be intact, so only the \
+             version check can refuse this wire"
+        );
+        assert_eq!(
+            EnrollmentRequest::decode(&legacy),
+            Err(EnrollmentCodecError::Malformed)
+        );
         let challenge = build_challenge(&request_wire, [15u8; 32], [16u8; 32]).unwrap();
         assert_eq!(challenge.sas.len(), 13);
         assert!(challenge
