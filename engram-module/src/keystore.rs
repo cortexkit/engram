@@ -13,11 +13,38 @@
 //!
 //! Serialization is serde_json (local config posture, never wire).
 
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use engram_core::account::GenesisOutput;
+
+/// Serializes only this process's keystore read-modify-write sections. The
+/// guard covers a local file load and replacement measured in microseconds; it
+/// is never held across Argon2, network I/O, or a long-running module operation.
+/// A second ck-engram process is excluded by the store lease, not this mutex.
+static KEYSTORE_MUTATION_LOCK: Mutex<()> = Mutex::new(());
+
+fn mutation_guard() -> MutexGuard<'static, ()> {
+    KEYSTORE_MUTATION_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+struct TemporaryKeystoreFile(PathBuf);
+
+impl TemporaryKeystoreFile {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TemporaryKeystoreFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Keystore {
@@ -167,32 +194,67 @@ impl KeystoreFile {
         self.write_new(&ks)
     }
 
-    /// Atomic 0600 write of a fresh keystore file.
+    /// Atomically install a 0600 fresh keystore without replacing an existing
+    /// enrollment. The hard link is the no-clobber commit point: exactly one
+    /// concurrent creator can bind the final path.
     fn write_new(&self, ks: &Keystore) -> Result<(), KeystoreError> {
-        self.write_existing(ks)
-    }
-
-    fn write_existing(&self, ks: &Keystore) -> Result<(), KeystoreError> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let mut body = serde_json::to_vec_pretty(ks).expect("keystore serializes");
-        let tmp = self.path.with_extension("tmp");
-        {
-            let mut fh = fs::File::create(&tmp)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fh.set_permissions(fs::Permissions::from_mode(0o600))?;
-            }
-            fh.write_all(&body)?;
-            fh.sync_all()?;
-        }
+        let tmp = self.write_temp(&body)?;
         // The serialized buffer held plaintext secrets — scrub it (#9).
         use zeroize::Zeroize;
         body.zeroize();
-        fs::rename(&tmp, &self.path)?;
+        match fs::hard_link(tmp.path(), &self.path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(KeystoreError::AlreadyEnrolled)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn write_existing(&self, ks: &Keystore) -> Result<(), KeystoreError> {
+        let mut body = serde_json::to_vec_pretty(ks).expect("keystore serializes");
+        let tmp = self.write_temp(&body)?;
+        // The serialized buffer held plaintext secrets — scrub it (#9).
+        use zeroize::Zeroize;
+        body.zeroize();
+        fs::rename(tmp.path(), &self.path)?;
         Ok(())
+    }
+
+    fn write_temp(&self, body: &[u8]) -> Result<TemporaryKeystoreFile, KeystoreError> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        for _ in 0..16 {
+            let mut random = [0u8; 8];
+            getrandom::getrandom(&mut random)
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            let tmp = self.path.with_extension(format!(
+                "tmp-{}-{:016x}",
+                std::process::id(),
+                u64::from_le_bytes(random)
+            ));
+            let mut file = match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let tmp = TemporaryKeystoreFile(tmp);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            file.write_all(body)?;
+            file.sync_all()?;
+            return Ok(tmp);
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate a unique keystore temporary file",
+        )
+        .into())
     }
 
     /// Load, refusing loosened file modes (a keystore another user can
@@ -227,7 +289,7 @@ impl KeystoreFile {
         self.write_new(ks)
     }
 
-    /// Persist the new epoch and wrapper after a KEY_ROTATE.  This writes
+    /// Persist the new epoch and wrapper after a KEY_ROTATE. This writes
     /// the matched BMK pair and control root together so a crash cannot make
     /// future seals stamp an epoch whose key is absent.
     #[allow(clippy::too_many_arguments)]
@@ -241,6 +303,7 @@ impl KeystoreFile {
         control_seq: u64,
         roster_devices: Vec<([u8; 32], [u8; 16])>,
     ) -> Result<(), KeystoreError> {
+        let _guard = mutation_guard();
         let Some(mut ks) = self.load()? else {
             return Err(KeystoreError::Malformed);
         };
@@ -258,6 +321,7 @@ impl KeystoreFile {
     }
 
     pub fn mark_cloud_purged(&self) -> Result<(), KeystoreError> {
+        let _guard = mutation_guard();
         let Some(mut ks) = self.load()? else {
             return Err(KeystoreError::Malformed);
         };
@@ -280,6 +344,7 @@ impl KeystoreFile {
     /// /state until it can mint — so the persisted value is the only
     /// bootstrap source after restart.
     pub fn advance_account_generation(&self, generation: u32) -> Result<(), KeystoreError> {
+        let _guard = mutation_guard();
         let Some(mut ks) = self.load()? else {
             return Err(KeystoreError::Malformed);
         };
@@ -287,8 +352,7 @@ impl KeystoreFile {
             return Ok(());
         }
         ks.account_generation = generation;
-        let body = serde_json::to_vec_pretty(&ks).expect("keystore serializes");
-        self.write_atomic(&body)
+        self.write_existing(&ks)
     }
 
     pub fn advance_control_root_with_roster(
@@ -297,6 +361,7 @@ impl KeystoreFile {
         seq: u64,
         roster_devices: Vec<([u8; 32], [u8; 16])>,
     ) -> Result<(), KeystoreError> {
+        let _guard = mutation_guard();
         let Some(mut ks) = self.load()? else {
             return Err(KeystoreError::Malformed);
         };
@@ -308,26 +373,7 @@ impl KeystoreFile {
         if !roster_devices.is_empty() {
             ks.roster_devices = roster_devices;
         }
-        let body = serde_json::to_vec_pretty(&ks).expect("keystore serializes");
-        self.write_atomic(&body)
-    }
-
-    /// 0600 atomic write (temp + fsync + rename) — the single write path
-    /// for every keystore mutation.
-    fn write_atomic(&self, body: &[u8]) -> Result<(), KeystoreError> {
-        let tmp = self.path.with_extension("tmp");
-        {
-            let mut fh = fs::File::create(&tmp)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fh.set_permissions(fs::Permissions::from_mode(0o600))?;
-            }
-            fh.write_all(body)?;
-            fh.sync_all()?;
-        }
-        fs::rename(&tmp, &self.path)?;
-        Ok(())
+        self.write_existing(&ks)
     }
 }
 
@@ -376,7 +422,7 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_no_overwrite_and_root_advance() {
+    fn sequential_creation_and_mutations_preserve_existing_behavior() {
         let dir = tempdir();
         let kf = KeystoreFile::new(&dir);
         assert!(kf.load().unwrap().is_none());
@@ -397,7 +443,92 @@ mod tests {
         // Root advances forward, never backward.
         kf.advance_control_root([0xC2; 32], 3).unwrap();
         assert!(kf.advance_control_root([0xC1; 32], 1).is_err());
-        assert_eq!(kf.load().unwrap().unwrap().control_seq, 3);
+        kf.advance_account_generation(4).unwrap();
+        let ks = kf.load().unwrap().unwrap();
+        assert_eq!(ks.control_head, [0xC2; 32]);
+        assert_eq!(ks.control_seq, 3);
+        assert_eq!(ks.account_generation, 4);
+    }
+
+    #[test]
+    fn concurrent_create_has_exactly_one_winner_without_clobber() {
+        let dir = tempdir();
+        let mut out = genesis();
+        // A large payload keeps both threads between the initial existence
+        // check and final installation even on a fast filesystem.
+        out.wrapper_wire = vec![0xA5; 2 * 1024 * 1024];
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let (left, right) = std::thread::scope(|scope| {
+            let left_file = KeystoreFile::new(&dir);
+            let left_barrier = std::sync::Arc::clone(&barrier);
+            let left_out = &out;
+            let left = scope.spawn(move || {
+                left_barrier.wait();
+                left_file.store_genesis(left_out, [0xAA; 16], [0xBB; 16], [0x01; 16], [0xC1; 32])
+            });
+            let right_file = KeystoreFile::new(&dir);
+            let right_barrier = std::sync::Arc::clone(&barrier);
+            let right_out = &out;
+            let right = scope.spawn(move || {
+                right_barrier.wait();
+                right_file.store_genesis(right_out, [0xAA; 16], [0xBB; 16], [0x01; 16], [0xD2; 32])
+            });
+            (left.join().unwrap(), right.join().unwrap())
+        });
+        let winner_head = match (left, right) {
+            (Ok(()), Err(KeystoreError::AlreadyEnrolled)) => [0xC1; 32],
+            (Err(KeystoreError::AlreadyEnrolled), Ok(())) => [0xD2; 32],
+            outcomes => panic!("expected one create winner and one refusal, got {outcomes:?}"),
+        };
+        assert_eq!(
+            KeystoreFile::new(&dir)
+                .load()
+                .unwrap()
+                .unwrap()
+                .control_head,
+            winner_head
+        );
+    }
+
+    #[test]
+    fn concurrent_mutations_preserve_control_head_and_account_generation() {
+        let dir = tempdir();
+        let file = KeystoreFile::new(&dir);
+        file.store_genesis(&genesis(), [0xAA; 16], [0xBB; 16], [0x01; 16], [0xC1; 32])
+            .unwrap();
+        let mut wide = file.load().unwrap().unwrap();
+        // A large serialized row widens the interval between load and replace
+        // so the test exercises concurrent work even on a fast filesystem.
+        wide.genesis_wire = vec![0xA5; 2 * 1024 * 1024];
+        file.write_existing(&wide).unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        std::thread::scope(|scope| {
+            let generation_file = KeystoreFile::new(&dir);
+            let generation_barrier = std::sync::Arc::clone(&barrier);
+            let generation = scope.spawn(move || {
+                generation_barrier.wait();
+                generation_file.advance_account_generation(7)
+            });
+            let control_file = KeystoreFile::new(&dir);
+            let control_barrier = std::sync::Arc::clone(&barrier);
+            let control = scope.spawn(move || {
+                control_barrier.wait();
+                control_file.advance_control_root_with_roster(
+                    [0xD2; 32],
+                    9,
+                    vec![([0xE1; 32], [0xE2; 16])],
+                )
+            });
+            generation.join().unwrap().unwrap();
+            control.join().unwrap().unwrap();
+        });
+
+        let persisted = file.load().unwrap().unwrap();
+        assert_eq!(persisted.account_generation, 7);
+        assert_eq!(persisted.control_head, [0xD2; 32]);
+        assert_eq!(persisted.control_seq, 9);
+        assert_eq!(persisted.roster_devices, vec![([0xE1; 32], [0xE2; 16])]);
     }
 
     #[cfg(unix)]
