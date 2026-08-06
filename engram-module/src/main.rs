@@ -6979,6 +6979,13 @@ impl EngramState {
                 progress_path: Some(
                     staging_dir.join(format!("uploaded-{}-0.hex", hex16(&generation.pub_id))),
                 ),
+                // Survives the staging dir, unlike the upload sidecar: the
+                // binding is what a LATER attempt needs, and an attempt can
+                // begin after the directory has been swept.
+                intent_binding_path: Some(kf.data_dir().join(format!(
+                    "intent-binding-{}.txt",
+                    hex16(&ks.device_pseudonym)
+                ))),
             },
         );
 
@@ -10922,6 +10929,166 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
+    /// A publish that dies AFTER binding its journal intent must converge on
+    /// retry rather than deadlock.
+    ///
+    /// The gateway's intent chain is gapless per device, and a repeat of an
+    /// already-bound sequence is idempotent ONLY when the object id matches.
+    /// The publish path used to mint a fresh random object id on every
+    /// attempt, so a retry was guaranteed to differ in exactly the field the
+    /// idempotency check compares: every attempt refused "already bound
+    /// differently", forever. That took a live generation dark for hours
+    /// after its first attempt bound a sequence and then failed at the head
+    /// CAS.
+    ///
+    /// Arm 1 is the convergence: attempt 1 binds the sequence and fails at
+    /// the CAS; attempt 2 must reuse the SAME object id and publish.
+    /// Arm 2 is the control that gives arm 1 meaning: with the binding
+    /// unavailable — the state of every attempt made before it was recorded
+    /// — the sequence cannot be satisfied, and publishing must still complete
+    /// by stepping to the next sequence rather than looping on a refusal it
+    /// can never clear.
+    #[test]
+    fn a_publish_retry_reuses_its_bound_intent_object_and_steps_past_an_unreproducible_one() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        let params = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "workerUrl": cloud.base_url,
+            "accountJwt": "sim-test-jwt",
+            "captureOnly": true,
+        });
+        state.backup_run(&params).unwrap();
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        let publish = json!({
+            "workerUrl": cloud.base_url,
+            "accountJwt": "sim-test-jwt",
+        });
+
+        // ATTEMPT 1 — the intent binds, then the head CAS is refused. This is
+        // the exact interleaving that stranded production: the sequence is
+        // taken server-side while the publish reports failure.
+        cloud.reject_operation(2, 500, r#"{"code":"INTERNAL SERVER ERROR"}"#);
+        assert!(
+            state.backup_publish(&publish).is_err(),
+            "the refused CAS must fail the publish"
+        );
+        let bound = cloud.intent_bindings();
+        assert!(
+            !bound.is_empty(),
+            "attempt 1 must have bound an intent sequence, or there is no \
+             deadlock to converge out of"
+        );
+        let (&seq, _) = bound.iter().next().unwrap();
+
+        // ATTEMPT 2 — same generation, CAS now succeeds.
+        cloud.clear_reject_operation();
+        cloud.set_head(ks.device_pseudonym, generation.commit_hash);
+        let published = state.backup_publish(&publish).unwrap();
+        assert_eq!(published["published"], json!(true));
+
+        // THE SEQUENCE IS THE SUBJECT, NOT THE BINDING. Asserting that seq's
+        // stored object id is unchanged proves nothing: the harness never
+        // overwrites a bound sequence, so that holds even when the retry
+        // presents a different id and is refused. What discriminates is
+        // WHICH SEQUENCE the publication ended on. Reusing the bound id makes
+        // the retry idempotent, so the intent lands on `seq` and the LANDED
+        // record takes seq+1. Minting a fresh id forces a 409, the loop steps
+        // forward, and both records land higher.
+        let chain = cloud.intent_bindings();
+        let highest = chain.keys().copied().max().unwrap();
+        assert_eq!(
+            highest,
+            seq + 1,
+            "a converged retry reuses seq {seq} and lands its LANDED record at \
+             {}, so the chain must end there; a higher tail means the retry \
+             minted a fresh id, was refused as already-bound, and stepped past \
+             a sequence it could have satisfied. chain: {:?}",
+            seq + 1,
+            {
+                let mut seqs = chain.keys().copied().collect::<Vec<_>>();
+                seqs.sort_unstable();
+                seqs
+            }
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+
+        // ARM 2 — THE BINDING IS UNREPRODUCIBLE. This is the state of every
+        // attempt made before the sidecar existed, including the live account
+        // that prompted this fix: a sequence bound server-side to an id
+        // nothing local can name, with no route exposing the server's intent
+        // chain to recover it. Publishing must still complete by stepping
+        // past that sequence. Without the step the retry presents an id it
+        // can never reproduce and the generation never publishes again.
+        //
+        // A separate fixture rather than a second generation on the first:
+        // publishing twice drags in the retention migration walk, whose
+        // failure would be indistinguishable from the one under test.
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        let params = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "workerUrl": cloud.base_url,
+            "accountJwt": "sim-test-jwt",
+            "captureOnly": true,
+        });
+        state.backup_run(&params).unwrap();
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        let publish = json!({
+            "workerUrl": cloud.base_url,
+            "accountJwt": "sim-test-jwt",
+        });
+
+        cloud.reject_operation(2, 500, r#"{"code":"INTERNAL SERVER ERROR"}"#);
+        assert!(state.backup_publish(&publish).is_err());
+        let stranded = cloud.intent_bindings().keys().copied().max().unwrap();
+
+        // Erase the local memory of what was bound, leaving exactly the
+        // unrecoverable state the live account is in.
+        let binding_path = path.join(format!(
+            "intent-binding-{}.txt",
+            hex16(&ks.device_pseudonym)
+        ));
+        std::fs::remove_file(&binding_path).expect("the binding sidecar must exist to be removed");
+
+        cloud.clear_reject_operation();
+        cloud.set_head(ks.device_pseudonym, generation.commit_hash);
+        let recovered = state.backup_publish(&publish);
+        assert!(
+            recovered.is_ok(),
+            "a sequence bound to an unreproducible id must be stepped past, \
+             not retried forever: {recovered:?}"
+        );
+        assert!(
+            cloud.intent_bindings().keys().copied().max().unwrap() > stranded,
+            "the publication must have moved onto a later sequence than the \
+             one it could not satisfy"
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
     #[test]
     fn backup_run_publish_failure_is_prefixed_and_leaves_staged_generation() {
         let (path, state, source, descriptor) = backup_test_fixture();
@@ -12743,6 +12910,12 @@ mod tests {
     type SimDeleteOnOp = std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>;
     type SimObjects = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>;
     type SimRejectOperation = std::sync::Arc<std::sync::Mutex<Option<(u8, u16, String)>>>;
+    /// Journal intent chain: seq -> bound object id, mirroring the gateway's
+    /// gapless per-device chain. Modelled rather than blanket-accepted
+    /// because the binding rule is exactly what a retry must satisfy, and a
+    /// harness that accepts any (seq, object) pair certifies a
+    /// never-converging retry as correct.
+    type SimIntents = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, [u8; 16]>>>;
     type SimProjection = std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
 
     struct SimCloud {
@@ -12778,6 +12951,7 @@ mod tests {
         objects: SimObjects,
         /// Reject exactly one operation byte, admitting all others.
         op_reject_operation: SimRejectOperation,
+        intents: SimIntents,
         /// Rows the authenticated registry projection serves.
         projection: SimProjection,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -12805,6 +12979,8 @@ mod tests {
                 std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
             let op_reject_operation: SimRejectOperation =
                 std::sync::Arc::new(std::sync::Mutex::new(None));
+            let intents: SimIntents =
+                std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
             let projection: SimProjection = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let stop = std::sync::Arc::new(AtomicBool::new(false));
             let thread_chain = std::sync::Arc::clone(&chain);
@@ -12820,6 +12996,7 @@ mod tests {
             let thread_objects = std::sync::Arc::clone(&objects);
             let thread_reject_operation = std::sync::Arc::clone(&op_reject_operation);
             let thread_projection = std::sync::Arc::clone(&projection);
+            let thread_intents = std::sync::Arc::clone(&intents);
             let thread_stop = std::sync::Arc::clone(&stop);
             let thread = std::thread::spawn(move || {
                 while !thread_stop.load(std::sync::atomic::Ordering::Acquire) {
@@ -12839,6 +13016,7 @@ mod tests {
                             &thread_delete,
                             &thread_jwt_expired,
                             &thread_objects,
+                            &thread_intents,
                         ),
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -12864,6 +13042,7 @@ mod tests {
                 jwt_expired,
                 objects,
                 op_reject_operation,
+                intents,
                 projection,
                 stop,
                 thread: Some(thread),
@@ -12959,6 +13138,16 @@ mod tests {
             *self.op_reject_sticky.lock().unwrap() = None;
         }
 
+        /// Stop refusing the operation set by `reject_operation`.
+        fn clear_reject_operation(&self) {
+            *self.op_reject_operation.lock().unwrap() = None;
+        }
+
+        /// The journal intent chain the harness has accepted: seq -> object id.
+        fn intent_bindings(&self) -> std::collections::HashMap<u64, [u8; 16]> {
+            self.intents.lock().unwrap().clone()
+        }
+
         /// Delete `path` when the first `/op` arrives (after local metadata
         /// binding, before object PUTs). One-shot.
         fn set_delete_on_first_op(&self, path: std::path::PathBuf) {
@@ -12993,6 +13182,7 @@ mod tests {
         delete_on_first_op: &SimDeleteOnOp,
         jwt_expired: &std::sync::Arc<std::sync::atomic::AtomicBool>,
         objects: &SimObjects,
+        intents: &SimIntents,
     ) {
         use std::io::{Read, Write};
         // BSD-family sockets inherit the listener's non-blocking flag on
@@ -13307,6 +13497,44 @@ mod tests {
                 ),
                 // ControlHeadCas: the caller reads the new head back and
                 // persists it, which is the reconciliation under test.
+                // JournalIntentAppend: the gapless per-device chain. A seq
+                // below `next` is idempotent ONLY when the object id matches;
+                // anything else is refused exactly as the gateway refuses it.
+                // Body = pseudonym[16] || intent_seq u64 || object_id[16] || kind.
+                Some(11) => {
+                    let op_len = body
+                        .get(..4)
+                        .and_then(|prefix| prefix.try_into().ok())
+                        .map(u32::from_le_bytes)
+                        .map(|length| length as usize)
+                        .unwrap_or(0);
+                    let op = body.get(4 + op_len..).unwrap_or_default();
+                    if op.len() < 41 {
+                        (400, br#"{"code":"malformed"}"#.to_vec())
+                    } else {
+                        let seq = u64::from_le_bytes(op[16..24].try_into().unwrap());
+                        let object_id: [u8; 16] = op[24..40].try_into().unwrap();
+                        let mut chain = intents.lock().unwrap();
+                        let next = chain.keys().max().map(|s| s + 1).unwrap_or(0);
+                        match chain.get(&seq) {
+                            Some(bound) if *bound == object_id => {
+                                (200, br#"{"ok":"intent_registered"}"#.to_vec())
+                            }
+                            Some(_) => (
+                                409,
+                                br#"{"code":"intent seq already bound differently"}"#.to_vec(),
+                            ),
+                            None if seq == next => {
+                                chain.insert(seq, object_id);
+                                (200, br#"{"ok":"intent_registered"}"#.to_vec())
+                            }
+                            None => (
+                                409,
+                                br#"{"code":"intent seq gap (chain is gapless)"}"#.to_vec(),
+                            ),
+                        }
+                    }
+                }
                 Some(1) => {
                     let head = chain
                         .lock()

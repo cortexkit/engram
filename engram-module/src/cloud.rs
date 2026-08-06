@@ -470,6 +470,74 @@ pub struct PublishArgs {
     /// banked objects' bytes. Server-side write-once makes re-PUT safe but
     /// not free: each skipped re-PUT saves the full object transfer.
     pub progress_path: Option<std::path::PathBuf>,
+    /// Durable (intent_seq -> object id) bindings for this publication's
+    /// journal records. The gateway accepts a repeat of a bound seq only
+    /// when the object id matches, so a retry that cannot reproduce the id
+    /// is refused forever. Persisting it is what makes a retry converge.
+    pub intent_binding_path: Option<std::path::PathBuf>,
+}
+
+/// How far the publish path will walk forward looking for a free intent
+/// sequence before refusing. A handful of unreproducible bindings is a
+/// normal history; a long run means the local cursor is far behind the
+/// server's and the mismatch wants a human rather than a probe loop.
+const MAX_INTENT_SEQ_PROBE: u64 = 16;
+
+/// Durable map from journal intent sequence to the object id bound to it,
+/// so a retried publish presents the SAME id and the gateway's idempotent
+/// replay path accepts it.
+///
+/// Plain `<seq> <hex id>` lines, appended and fsync'd. Unreadable content
+/// degrades to empty, which costs a fresh id and a forward step rather than
+/// correctness.
+struct IntentBinding {
+    file: Option<std::fs::File>,
+    bound: std::collections::HashMap<u64, [u8; 16]>,
+}
+
+impl IntentBinding {
+    fn open(path: Option<&std::path::Path>) -> Self {
+        let Some(path) = path else {
+            return Self {
+                file: None,
+                bound: std::collections::HashMap::new(),
+            };
+        };
+        let mut bound = std::collections::HashMap::new();
+        if let Ok(text) = std::fs::read_to_string(path) {
+            for line in text.lines() {
+                let mut parts = line.split_whitespace();
+                let (Some(seq), Some(id)) = (parts.next(), parts.next()) else {
+                    continue;
+                };
+                if let (Ok(seq), Some(id)) = (seq.parse::<u64>(), hex_to_array(id)) {
+                    bound.insert(seq, id);
+                }
+            }
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok();
+        Self { file, bound }
+    }
+
+    fn object_for(&self, seq: u64) -> Option<[u8; 16]> {
+        self.bound.get(&seq).copied()
+    }
+
+    /// Record the binding. Best-effort: a failed write means the next retry
+    /// mints a fresh id and steps forward, which is the pre-existing
+    /// behaviour rather than a new failure.
+    fn record(&mut self, seq: u64, object_id: &[u8; 16]) {
+        self.bound.insert(seq, *object_id);
+        if let Some(file) = self.file.as_mut() {
+            use std::io::Write;
+            let _ = writeln!(file, "{seq} {}", hex(object_id));
+            let _ = file.sync_all();
+        }
+    }
 }
 
 /// Durable set of already-confirmed upload object ids for one publication
@@ -581,6 +649,18 @@ impl CloudTarget {
     /// indexed-but-missing object would poison reconstruction, while
     /// an uploaded-but-unindexed object is a harmless orphan).
     #[allow(clippy::too_many_arguments)]
+    /// Seal a journal record, PUT it, and register it in the device's
+    /// gapless intent chain.
+    ///
+    /// `reuse_object_id` MUST carry the id a previous attempt at this same
+    /// intent seq already used. The gateway treats a repeat of a bound seq as
+    /// idempotent ONLY when the object id and kind match, so minting a fresh
+    /// random id on every attempt makes a retry guaranteed to be refused as
+    /// "already bound differently" -- every retry differs in precisely the
+    /// field the idempotency check compares. That deadlocked a live publish
+    /// for hours: the first attempt bound the seq and then died at the head
+    /// CAS, and no later attempt could ever converge on it.
+    #[allow(clippy::too_many_arguments)]
     pub fn put_journal_record(
         &self,
         account_id: [u8; 16],
@@ -591,9 +671,16 @@ impl CloudTarget {
         control_head: [u8; 32],
         account_generation: u32,
         record: &engram_core::journal_records::JournalRecord,
+        reuse_object_id: Option<[u8; 16]>,
     ) -> Result<[u8; 16], CloudError> {
-        let mut object_id = [0u8; 16];
-        getrandom::getrandom(&mut object_id).expect("OS CSPRNG");
+        let object_id = match reuse_object_id {
+            Some(id) => id,
+            None => {
+                let mut id = [0u8; 16];
+                getrandom::getrandom(&mut id).expect("OS CSPRNG");
+                id
+            }
+        };
         let ctx = engram_core::envelope::ObjectContext {
             account_id,
             keyset_id,
@@ -2146,28 +2233,67 @@ impl CloudTarget {
         // 3. PUB_INTENT journal record BEFORE the CAS (§12.4:
         // reconstruction must see the intent even if we die mid-CAS).
         let (mut next_seq, mut prev_oid) = p.journal_cursor;
-        let intent_rec = engram_core::journal_records::sign_journal_record(
-            engram_core::journal_records::KIND_INTENT,
-            next_seq,
-            p.device_pseudonym,
-            p.pub_id,
-            p.new_head.object_id,
-            p.commit_hash,
-            p.key_epoch,
-            prev_oid,
-            device_key,
-        );
-        prev_oid = self.put_journal_record(
-            p.account_id,
-            p.keyset_id,
-            &p.bmk,
-            device_key,
-            p.device_pseudonym,
-            p.control_head,
-            account_generation,
-            &intent_rec,
-        )?;
-        next_seq += 1;
+        // Reuse the object id a previous attempt bound to this seq, so a
+        // retry is genuinely idempotent rather than guaranteed to differ.
+        let mut intent_sidecar = IntentBinding::open(p.intent_binding_path.as_deref());
+        loop {
+            let intent_rec = engram_core::journal_records::sign_journal_record(
+                engram_core::journal_records::KIND_INTENT,
+                next_seq,
+                p.device_pseudonym,
+                p.pub_id,
+                p.new_head.object_id,
+                p.commit_hash,
+                p.key_epoch,
+                prev_oid,
+                device_key,
+            );
+            let reuse = intent_sidecar.object_for(next_seq);
+            match self.put_journal_record(
+                p.account_id,
+                p.keyset_id,
+                &p.bmk,
+                device_key,
+                p.device_pseudonym,
+                p.control_head,
+                account_generation,
+                &intent_rec,
+                reuse,
+            ) {
+                Ok(object_id) => {
+                    intent_sidecar.record(next_seq, &object_id);
+                    prev_oid = object_id;
+                    next_seq += 1;
+                    break;
+                }
+                // The seq is taken by an id we cannot reproduce -- an attempt
+                // whose binding was never written down, which is every attempt
+                // before the sidecar existed. Nothing exposes the server's
+                // intent chain, so the id is unknowable and this seq can never
+                // be satisfied. Step past it.
+                //
+                // Safe because an intent record says only what was ATTEMPTED:
+                // reconstruction replays intents to discover in-flight
+                // publications, and a second record naming the same pub_id and
+                // head is redundant rather than contradictory. Skipping
+                // FORWARD also preserves the chain's gaplessness, which the
+                // gateway enforces on the way up.
+                Err(CloudError::Rejected(409, ref body))
+                    if body.contains("already bound differently") =>
+                {
+                    next_seq += 1;
+                    if next_seq.saturating_sub(p.journal_cursor.0) > MAX_INTENT_SEQ_PROBE {
+                        return Err(CloudError::Http(format!(
+                            "journal intent chain refused {MAX_INTENT_SEQ_PROBE} consecutive \
+                             sequences from {}; the local cursor is far behind the server's \
+                             and publishing cannot proceed",
+                            p.journal_cursor.0
+                        )));
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
 
         // 4. Head CAS — finalizes the reservation atomically. The envelope
         // freshness window is 120s but the upload phase above can run for
@@ -2233,7 +2359,9 @@ impl CloudTarget {
                 p.control_head,
                 account_generation,
                 &landed_rec,
+                intent_sidecar.object_for(next_seq),
             )?;
+            intent_sidecar.record(next_seq, &prev_oid);
             next_seq += 1;
             Ok((cas_resp, (next_seq, prev_oid)))
         } else if observed_norm == expected_norm {
