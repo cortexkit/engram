@@ -2805,6 +2805,7 @@ impl EngramState {
             protected_union,
         );
         let mut publisher = session::lease_driver::CloudTokenCasPublisher {
+            store,
             target: target.clone(),
             account_id: ks.account_id,
             session_ref,

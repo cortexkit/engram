@@ -2514,6 +2514,19 @@ impl Gateway {
         &self.state.session_reseed_unacked
     }
 
+    /// Return only this device's unresolved token-CAS authorization. The
+    /// account state route uses this scoped accessor so it never exposes one
+    /// roster device's authorization progress to another.
+    pub fn unresolved_token_cas_authorization(&self, device_pseudonym: [u8; 16]) -> Option<u64> {
+        self.state
+            .unresolved_authorizations
+            .get(&(
+                device_pseudonym,
+                crate::cloud::session_gateway::OP_CLASS_TOKEN_CAS,
+            ))
+            .copied()
+    }
+
     /// A session DO durably acknowledges installation of the current handle
     /// key. Replayed acknowledgements are harmless; an acknowledgement for an
     /// older account or key generation cannot clear the current-generation
@@ -8779,6 +8792,33 @@ mod tests {
         assert_eq!(
             gateway.snapshot().session_tail_ledger[&[0xB2; 16]].protection,
             SESSION_PROTECTION_PROVISIONAL
+        );
+    }
+
+    #[test]
+    fn unresolved_authorization_read_is_scoped_to_the_calling_device() {
+        use crate::cloud::session_gateway::OP_CLASS_TOKEN_CAS;
+
+        let (mut gateway, _, _) = fresh_with_genesis();
+        let calling_device = [0x01; 16];
+        let other_device = [0x02; 16];
+        gateway
+            .state
+            .unresolved_authorizations
+            .insert((calling_device, OP_CLASS_TOKEN_CAS), 41);
+        gateway
+            .state
+            .unresolved_authorizations
+            .insert((other_device, OP_CLASS_TOKEN_CAS), 99);
+
+        assert_eq!(
+            gateway.unresolved_token_cas_authorization(calling_device),
+            Some(41)
+        );
+        assert_ne!(
+            gateway.unresolved_token_cas_authorization(calling_device),
+            gateway.unresolved_token_cas_authorization(other_device),
+            "a device-scoped read must not return another device's sequence"
         );
     }
 

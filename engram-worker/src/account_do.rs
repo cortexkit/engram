@@ -322,7 +322,7 @@ impl DurableObject for EngramAccountDo {
                     .unwrap_or_default();
                 self.authorize_upload(oid).await
             }
-            (Method::Get, p) if p.ends_with("/state") => self.read_view().await,
+            (Method::Get, p) if p.ends_with("/state") => self.read_view(&req).await,
             (Method::Get, p) if p.ends_with("/gc-snapshot") => {
                 self.read_gc_snapshot(&req, true).await
             }
@@ -2528,7 +2528,7 @@ impl EngramAccountDo {
     /// starts traversal from here, gate-3 finding 7), the control
     /// chain's current head/seq (clients verify records themselves;
     /// this is the sync anchor), and quota. JWT-gated at the edge.
-    async fn read_view(&self) -> Result<Response> {
+    async fn read_view(&self, request: &Request) -> Result<Response> {
         if self.rebuilding() {
             return self.rebuilding_response();
         }
@@ -2562,6 +2562,10 @@ impl EngramAccountDo {
         });
         let gateway = Gateway::load(GatewayState::from_hydration(gs))
             .map_err(|_| Error::RustError("gateway load failed".into()))?;
+        let calling_device = request
+            .headers()
+            .get(crate::DEVICE_PSEUDONYM_HEADER)?
+            .and_then(|value| hex_to_array::<16>(&value));
         let gateway_view = gateway.snapshot();
         let plan_signers: std::collections::BTreeMap<[u8; 32], [u8; 32]> = gateway_view
             .chain
@@ -2656,7 +2660,7 @@ impl EngramAccountDo {
             .values()
             .filter(|entry| entry.state == engram_core::cloud::gateway::EntryState::Quarantined)
             .count();
-        let response = Response::from_json(&serde_json::json!({
+        let mut view = serde_json::json!({
             "chainLen": gateway.snapshot().chain.len(),
             "control": control,
             "heads": heads,
@@ -2707,7 +2711,16 @@ impl EngramAccountDo {
                 }))
                 .collect::<Vec<_>>(),
             "sessionLastSettled": session_last_settled,
-        }))?;
+        });
+        if let (Some(device), Some(fields)) = (calling_device, view.as_object_mut()) {
+            fields.insert(
+                "unresolvedTokenCasAuthorizationSeq".into(),
+                gateway
+                    .unresolved_token_cas_authorization(device)
+                    .map_or(serde_json::Value::Null, serde_json::Value::from),
+            );
+        }
+        let response = Response::from_json(&view)?;
         self.record_read_meter(&metering_view, MeterDelta::default())
             .await;
         Ok(response)
