@@ -2315,6 +2315,22 @@ impl CloudTarget {
                 // head is redundant rather than contradictory. Skipping
                 // FORWARD also preserves the chain's gaplessness, which the
                 // gateway enforces on the way up.
+                //
+                // MATCHING A SUBSTRING IS DELIBERATE, and the leniency is
+                // load-bearing rather than lazy. The gateway's typed refusals
+                // reach us through the worker's `Response::error(reason,
+                // status)`, so the body is a bare reason string with no
+                // envelope -- but nothing in the wire contract pins that, and
+                // the same condition has already been observed wrapped in JSON
+                // by a test double. A substring test is indifferent to which,
+                // so shape drift on either side degrades to a step-forward
+                // rather than to an unrecognised error that strands a publish.
+                //
+                // Tightening this (parsing the body, matching a code field)
+                // requires FIRST giving every producer of this condition one
+                // agreed shape -- production and every double. Doing it in the
+                // other order yields a green suite and a production failure on
+                // the identical condition.
                 Err(CloudError::Rejected(409, ref body))
                     if body.contains("already bound differently") =>
                 {
