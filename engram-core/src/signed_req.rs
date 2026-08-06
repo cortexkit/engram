@@ -558,12 +558,28 @@ pub fn verify_req(
         // head. In this design the server sees every envelope ever sent, and
         // a compromised server is the adversary these checks exist for.
         //
-        // Any variant that discloses the head must therefore prove CURRENT
-        // possession, which means hoisting freshness and nonce ahead of this
-        // check — a real reordering with its own consequences (honest stale
-        // clients would begin failing on expiry rather than on head). Treat
-        // that as a deliberate protocol change to be reviewed as one, not a
-        // local edit.
+        // ON THE REPLAY ARGUMENT ABOVE, corrected 2026-08-06 after reading
+        // the caller rather than reasoning from this function: FRESHNESS AND
+        // NONCE ARE ALREADY CHECKED AHEAD OF THIS. `process_with_seed` is the
+        // single entry for every signed operation and tests both before it
+        // dispatches, so a replayed envelope is refused for its nonce and an
+        // expired one for its expiry, whatever their head says. Pinned by
+        // `freshness_and_nonce_are_checked_before_the_head_check`.
+        //
+        // So the objection to disclosing the head here is NOT an unbounded
+        // replay oracle. It is narrower and still real: `verify_req_crypto`
+        // above verifies against the key the request CARRIES, so a stranger
+        // can self-sign a FRESH envelope and reach this check, and a refused
+        // request does not consume its nonce — the insert runs only after a
+        // handler succeeds. The window is therefore bounded by the envelope's
+        // own expiry (capped at MAX_ENVELOPE_WINDOW_MS) rather than closed by
+        // nonce consumption. Disclosure would be an unauthenticated read of
+        // the account's head, repeatable within that window.
+        //
+        // That is the actual trade to argue, and it is a smaller one than the
+        // comment previously claimed. Still a protocol change to be reviewed
+        // as one, not a local edit — but the argument against it should be
+        // the one that survives reading the caller.
         if req.control_head != roster.head {
             return Err(ReqError::StaleControlHead);
         }

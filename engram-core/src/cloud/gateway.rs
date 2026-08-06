@@ -10076,6 +10076,120 @@ mod tests {
         assert_eq!(gw.process(&body, 100), Err(GatewayError::NonceReplayed));
     }
 
+    /// FRESHNESS AND NONCE ARE CHECKED BEFORE ANY HANDLER RUNS, so a
+    /// replayed or expired envelope never reaches `verify_req`'s head or
+    /// membership checks at all.
+    ///
+    /// This is load-bearing for a design question that keeps being asked:
+    /// a device stranded on a stale head cannot learn the current one,
+    /// because the refusal is deliberately opaque. The obvious remedy is to
+    /// disclose the head on refusal, and the standing objection has been that
+    /// disclosure would be reachable by REPLAY, since freshness was believed
+    /// to live behind the head check rather than in front of it.
+    ///
+    /// It does not. `process_with_seed` is the single entry for every signed
+    /// operation and checks both before dispatch. So a replayed envelope is
+    /// refused for its nonce and an expired one for its expiry, whatever the
+    /// head says — which is what this test pins, in both directions, against
+    /// a control proving the same envelope works when fresh and unused.
+    ///
+    /// What that leaves is a different and narrower objection: `verify_req`
+    /// runs crypto against the key the request CARRIES, never consulting the
+    /// roster, so a stranger can self-sign a FRESH envelope and reach the head
+    /// check. Disclosure there would still be an unauthenticated read of the
+    /// account's head. That is a bounded, current-possession-only leak rather
+    /// than an unbounded replay oracle, and it is the real trade to argue.
+    #[test]
+    fn freshness_and_nonce_are_checked_before_the_head_check() {
+        let (mut gw, d, head) = fresh_with_genesis();
+        let wrong_head = [0x5C; 32];
+        let op = 4u64.to_le_bytes();
+
+        // CONTROL: fresh, unused, correct head — the same shape must work,
+        // so a refusal below cannot be blamed on the request being malformed.
+        let good = signed_at(&d, Operation::QuotaAdjust, [0; 32], &op, head, 60, 100);
+        assert!(
+            gw.process(&good, 100).is_ok(),
+            "the control must succeed or the refusals below prove nothing"
+        );
+
+        // REPLAY beats the head check: same nonce, and now ALSO a wrong head.
+        // If the head were checked first this would be StaleControlHead.
+        let replayed = signed_at(
+            &d,
+            Operation::QuotaAdjust,
+            [0; 32],
+            &op,
+            wrong_head,
+            60,
+            100,
+        );
+        assert_eq!(
+            gw.process(&replayed, 100),
+            Err(GatewayError::NonceReplayed),
+            "a replayed envelope must be refused for its nonce before its head \
+             is ever considered"
+        );
+
+        // EXPIRY beats the head check too: fresh nonce, wrong head, expired.
+        let stale = sign_req(
+            &d,
+            [0xAA; 16],
+            Operation::QuotaAdjust,
+            [0; 32],
+            &op,
+            [61; 16],
+            [61; 24],
+            10_000,
+            wrong_head,
+            0,
+        );
+        assert_eq!(
+            gw.process(&wire_body(&stale, &op), 20_000),
+            Err(GatewayError::Expired),
+            "an expired envelope must be refused for its expiry before its \
+             head is ever considered"
+        );
+
+        // And the head check is genuinely reachable for a fresh, unused
+        // envelope — otherwise the two assertions above would hold trivially
+        // because nothing ever reaches it.
+        let fresh_wrong_head = signed_at(
+            &d,
+            Operation::QuotaAdjust,
+            [0; 32],
+            &op,
+            wrong_head,
+            62,
+            100,
+        );
+        assert_eq!(
+            gw.process(&fresh_wrong_head, 100),
+            Err(GatewayError::Req(ReqError::StaleControlHead)),
+            "a fresh unused envelope with a wrong head must reach the head \
+             check, or this test proves nothing about ordering"
+        );
+
+        // AND THE BOUND ON ALL OF THAT: a REFUSED request does not consume its
+        // nonce — the insert at the end of `process_with_seed` runs only after
+        // the handler succeeds. So the same envelope can be presented again and
+        // reaches the head check again. The replay window is therefore bounded
+        // by the envelope's own expiry (capped at MAX_ENVELOPE_WINDOW_MS)
+        // rather than by nonce consumption, which is the honest shape of the
+        // disclosure question: not unbounded, not zero.
+        assert_eq!(
+            gw.process(&fresh_wrong_head, 100),
+            Err(GatewayError::Req(ReqError::StaleControlHead)),
+            "a refused request must not burn its nonce, so re-presenting it \
+             reaches the same refusal rather than NonceReplayed"
+        );
+        assert_eq!(
+            gw.process(&fresh_wrong_head, 100 + MAX_ENVELOPE_WINDOW_MS),
+            Err(GatewayError::Expired),
+            "and the expiry is what finally closes that window"
+        );
+    }
+
     /// QUOTA_ADJUST requires a roster-device signature: a stranger's
     /// signature is refused and the quota is unchanged.
     #[test]
