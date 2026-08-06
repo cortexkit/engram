@@ -58,6 +58,10 @@ pub(crate) fn wire_cap_for_type(object_type: u8) -> Option<u64> {
 /// buffering a single byte (unmetered-write DoS guard, audit #2).
 pub(crate) const MAX_PUT_BYTES: u64 = 16 * 1024 * 1024 + 64;
 
+/// Device identity authenticated at the edge. Forward it only from the Worker
+/// to an internal Durable Object, never to an external recipient.
+pub(crate) const DEVICE_PSEUDONYM_HEADER: &str = "x-engram-device-pseudonym";
+
 /// Reject a PUT whose declared Content-Length exceeds `limit` before
 /// the body is read. Returns Some(error response) to short-circuit, or
 /// None to proceed to buffering. A missing/unparseable Content-Length
@@ -559,6 +563,16 @@ async fn forward_to_account_do(
         &init,
     )?;
     forwarded.headers_mut()?.set("x-engram-edge-request", "1")?;
+    if let Some(worker) = claims.worker.as_ref() {
+        let pseudonym = worker
+            .device_pseudonym
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        forwarded
+            .headers_mut()?
+            .set(DEVICE_PSEUDONYM_HEADER, &pseudonym)?;
+    }
     let ns = env.durable_object("ENGRAM_ACCOUNT")?;
     let stub = ns.id_from_name(account_id)?.get_stub()?;
     stub.fetch_with_request(forwarded).await

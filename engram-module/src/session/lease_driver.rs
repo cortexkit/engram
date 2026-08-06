@@ -727,7 +727,8 @@ impl LeaseTransport for CloudLeaseTransport {
 /// Token-CAS adapter sharing the account authorization and session-DO
 /// framing used by lease operations. The acknowledgement is encoded into
 /// the exact signed operation body before the handle is requested.
-pub struct CloudTokenCasPublisher {
+pub struct CloudTokenCasPublisher<'a> {
+    pub store: &'a EngramStore,
     pub target: CloudTarget,
     pub account_id: [u8; 16],
     pub session_ref: [u8; 16],
@@ -775,7 +776,79 @@ impl TailUploader for CloudTailUploader {
     }
 }
 
-impl TokenCasPublisher for CloudTokenCasPublisher {
+const UNRESOLVED_TOKEN_CAS_AUTHORIZATION_FIELD: &str = "unresolvedTokenCasAuthorizationSeq";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnresolvedAuthorizationField {
+    Absent,
+    Present(Option<u64>),
+    Malformed,
+}
+
+fn unresolved_authorization_field(state: &serde_json::Value) -> UnresolvedAuthorizationField {
+    match state.get(UNRESOLVED_TOKEN_CAS_AUTHORIZATION_FIELD) {
+        None => UnresolvedAuthorizationField::Absent,
+        Some(serde_json::Value::Null) => UnresolvedAuthorizationField::Present(None),
+        Some(value) => value
+            .as_u64()
+            .map(|sequence| UnresolvedAuthorizationField::Present(Some(sequence)))
+            .unwrap_or(UnresolvedAuthorizationField::Malformed),
+    }
+}
+
+fn reconcile_authorize_failure<F>(
+    store: &EngramStore,
+    session_ref: [u8; 16],
+    error: crate::cloud::CloudError,
+    read_state: F,
+) -> UploadError
+where
+    F: FnOnce() -> Result<serde_json::Value, crate::cloud::CloudError>,
+{
+    let ambiguous = matches!(&error, crate::cloud::CloudError::Http(_));
+    let original = upload_cloud_error(error, false);
+    if !ambiguous {
+        return original;
+    }
+    let Ok(state) = read_state() else {
+        return original;
+    };
+    let sequence = match unresolved_authorization_field(&state) {
+        UnresolvedAuthorizationField::Present(Some(sequence)) => sequence,
+        UnresolvedAuthorizationField::Absent => {
+            // Worker deployment is independent from the module. An older live
+            // Worker omits this field, so absence means UNKNOWN, never "no
+            // unresolved authorization". Preserve the original transport
+            // error and the durable acknowledgement until the read contract is
+            // actually available server-side.
+            return original;
+        }
+        UnresolvedAuthorizationField::Present(None) | UnresolvedAuthorizationField::Malformed => {
+            return original;
+        }
+    };
+    let current = match store.get_lease_state(session_ref) {
+        Ok(Some(row)) => row.ack_through_seq,
+        Ok(None) => {
+            return UploadError::Rejected("authorization readback has no local lease state".into());
+        }
+        Err(error) => {
+            return UploadError::Rejected(format!(
+                "authorization readback could not read local acknowledgement: {error:?}"
+            ));
+        }
+    };
+    if sequence > current {
+        if let Err(error) = store.ack_through_seq(session_ref, sequence) {
+            return UploadError::Rejected(format!(
+                "authorization readback could not persist acknowledgement: {error:?}"
+            ));
+        }
+    }
+    original
+}
+
+impl TokenCasPublisher for CloudTokenCasPublisher<'_> {
     fn cas(
         &mut self,
         request: engram_core::cloud::session_gateway::TokenCasRequest,
@@ -805,10 +878,21 @@ impl TokenCasPublisher for CloudTokenCasPublisher {
             .ok_or_else(|| UploadError::Rejected("signed token body is malformed".into()))?;
         let req = engram_core::signed_req::req_from_bytes(req_wire)
             .ok_or_else(|| UploadError::Rejected("signed token request is malformed".into()))?;
-        let handle = self
-            .target
-            .authorize_session_op(self.account_id, self.session_ref, signed.clone())
-            .map_err(|error| upload_cloud_error(error, false))?;
+        let handle = match self.target.authorize_session_op(
+            self.account_id,
+            self.session_ref,
+            signed.clone(),
+        ) {
+            Ok(handle) => handle,
+            Err(error) => {
+                return Err(reconcile_authorize_failure(
+                    self.store,
+                    self.session_ref,
+                    error,
+                    || self.target.account_state(self.account_id),
+                ));
+            }
+        };
         // This handle's authorization_seq becomes the NEXT CAS's ack target
         // (§10 N8). Capture it before consuming the handle into the wire.
         let authorization_seq = handle.authorization_seq;
@@ -1021,6 +1105,117 @@ mod tests {
         driver.state.lease = LeaseState::Active;
         driver.state.term = term;
         driver.persist().unwrap();
+    }
+
+    #[test]
+    fn ambiguous_authorize_with_present_field_persists_server_sequence_for_next_cas() {
+        let (_dir, store) = store();
+        let session_ref = [0xA1; 16];
+        store
+            .put_lease_state(&to_row(session_ref, ClientState::default(), None, 4))
+            .unwrap();
+        let reads = std::cell::Cell::new(0);
+
+        let error = reconcile_authorize_failure(
+            &store,
+            session_ref,
+            crate::cloud::CloudError::Http("authorization response lost".into()),
+            || {
+                reads.set(reads.get() + 1);
+                Ok(serde_json::json!({
+                    (UNRESOLVED_TOKEN_CAS_AUTHORIZATION_FIELD): 9
+                }))
+            },
+        );
+
+        assert_eq!(
+            error,
+            UploadError::Rejected("Http(\"authorization response lost\")".into())
+        );
+        let ack = store
+            .get_lease_state(session_ref)
+            .unwrap()
+            .unwrap()
+            .ack_through_seq;
+        assert_eq!(ack, 9, "the durable acknowledgement must equal server N");
+        assert!(
+            ack >= 9,
+            "the next token CAS must carry an acknowledgement the N8 gate accepts"
+        );
+        assert_eq!(reads.get(), 1);
+    }
+
+    #[test]
+    fn ambiguous_authorize_with_absent_field_preserves_error_and_ack_for_worker_skew() {
+        let (_dir, store) = store();
+        let session_ref = [0xA2; 16];
+        store
+            .put_lease_state(&to_row(session_ref, ClientState::default(), None, 4))
+            .unwrap();
+        let old_worker_view = serde_json::json!({"generation": 0});
+        assert_eq!(
+            unresolved_authorization_field(&old_worker_view),
+            UnresolvedAuthorizationField::Absent,
+            "an omitted field is unknown, not authorization sequence zero"
+        );
+
+        let error = reconcile_authorize_failure(
+            &store,
+            session_ref,
+            crate::cloud::CloudError::Http("authorization response lost".into()),
+            || Ok(old_worker_view),
+        );
+
+        assert_eq!(
+            error,
+            UploadError::Rejected("Http(\"authorization response lost\")".into()),
+            "version skew must surface the original transport error unchanged"
+        );
+        assert_eq!(
+            store
+                .get_lease_state(session_ref)
+                .unwrap()
+                .unwrap()
+                .ack_through_seq,
+            4,
+            "an older Worker cannot authorize changing the durable acknowledgement"
+        );
+    }
+
+    #[test]
+    fn typed_authorize_rejection_does_not_read_or_reconcile_state() {
+        let (_dir, store) = store();
+        let session_ref = [0xA3; 16];
+        store
+            .put_lease_state(&to_row(session_ref, ClientState::default(), None, 4))
+            .unwrap();
+        let reads = std::cell::Cell::new(0);
+
+        let error = reconcile_authorize_failure(
+            &store,
+            session_ref,
+            crate::cloud::CloudError::Rejected(409, "typed refusal".into()),
+            || {
+                reads.set(reads.get() + 1);
+                Ok(serde_json::json!({
+                    (UNRESOLVED_TOKEN_CAS_AUTHORIZATION_FIELD): 9
+                }))
+            },
+        );
+
+        assert_eq!(
+            error,
+            UploadError::Rejected("Rejected(409, \"typed refusal\")".into())
+        );
+        assert_eq!(reads.get(), 0, "typed refusals must not trigger readback");
+        assert_eq!(
+            store
+                .get_lease_state(session_ref)
+                .unwrap()
+                .unwrap()
+                .ack_through_seq,
+            4
+        );
     }
 
     #[test]
