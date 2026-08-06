@@ -146,8 +146,9 @@ fn tampered_signature_rejects_on_signature() {
     assert_eq!(err, JwtError::BadSignature);
 }
 
-/// Mint a token whose minted window is exactly `lifetime`, signed by a
-/// throwaway key, so the over-ceiling arms below can exist at all.
+/// Mint a token whose minted window is exactly `lifetime`, together
+/// with a JWKS THE VERIFIER TRUSTS, so the over-ceiling arms below can
+/// exist at all.
 ///
 /// CKCRED's fixtures carry only the exact production windows, because
 /// they are the issuer's real output — there is no 901-second sample to
@@ -155,6 +156,16 @@ fn tampered_signature_rejects_on_signature() {
 /// production never produces. So the ACCEPTED side is proved with THEIR
 /// key material and the REFUSED side with ours: together the pair pins
 /// the boundary, and neither arm alone would.
+///
+/// RETURNING THE JWKS ALONGSIDE THE TOKEN IS THE LOAD-BEARING PART. A
+/// token signed by a key the verifier does not hold would be refused on
+/// unknown-kid or bad-signature and NEVER REACH THE LIFETIME CHECK, so
+/// the over-ceiling arm would pass with the ceiling code deleted — an
+/// arm that looks like a boundary proof and tests key lookup instead.
+/// The signing key's public half goes into the returned JWKS precisely
+/// so the ONLY thing separating the accepted arm from the refused one
+/// is the one second, and `verifies_but_for_its_lifetime` below asserts
+/// that rather than assuming it.
 fn minted(kid: &str, aud: &str, iat: u64, lifetime: u64) -> (String, Vec<JwksKey>) {
     let key = ed25519_dalek::SigningKey::from_bytes(&[0x5A; 32]);
     let header = format!(r#"{{"alg":"EdDSA","kid":"{kid}","typ":"JWT"}}"#);
@@ -221,6 +232,15 @@ fn the_account_ceiling_admits_the_production_window_and_refuses_one_second_more(
     );
 
     let (over, jwks) = minted("over-ceiling", AUD, 1_700_000_000, 901);
+    // PRECONDITION: everything except the window is already good, so the
+    // refusal below can only be about the one second. Without this, a
+    // mistake in the minting would refuse for its own reason and the arm
+    // would pass with the ceiling check deleted.
+    assert!(
+        verify_jwt(&over, &jwks, ISS, AUD, 1_700_000_001, u64::MAX).is_ok(),
+        "the over-ceiling token must be cryptographically valid, or its \
+         refusal below proves nothing about the ceiling"
+    );
     assert_eq!(
         verify_jwt(
             &over,
@@ -264,6 +284,19 @@ fn the_attestation_ceiling_admits_the_production_window_and_refuses_one_second_m
         "cortexkit-account:engram-enable",
         1_700_000_000,
         301,
+    );
+    // Same precondition as the account arm: the refusal must be about
+    // the second, not about key material the verifier never trusted.
+    // (Attestation decoding needs the binding tuple, so a full Ok is not
+    // available here — what matters is that it does not fail on the
+    // signature or the kid.)
+    assert!(
+        !matches!(
+            verify_attestation(&over, &jwks, ISS, 1_700_000_001, u64::MAX),
+            Err(JwtError::BadSignature) | Err(JwtError::UnknownKid)
+        ),
+        "the over-ceiling attestation must be cryptographically valid, or its \
+         refusal below proves nothing about the ceiling"
     );
     assert_eq!(
         verify_attestation(
