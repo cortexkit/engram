@@ -49,6 +49,7 @@ pub struct LeaseRead {
 /// The transport deliberately exposes only signed reads and typed lease
 /// actions.  HTTP and simulation adapters implement this same seam.
 pub trait LeaseTransport {
+    fn holder(&self) -> [u8; 16];
     fn acquire(
         &mut self,
         session_ref: [u8; 16],
@@ -325,16 +326,84 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
     }
 
     pub fn release(&mut self) -> Result<(), DriverError> {
-        self.apply(LeaseEvent::ReleaseRequested)?;
-        let term = self.state.term;
-        match self.transport.release(self.session_ref, term) {
-            Ok(()) => self.apply(LeaseEvent::FinalCasSucceeded),
-            Err(TransportError::Timeout) => {
-                self.apply(LeaseEvent::FinalCasTimedOut)?;
-                Err(DriverError::Ambiguous)
-            }
-            Err(error) => Err(DriverError::Transport(error)),
+        match self.state.lease {
+            LeaseState::Active => self.apply(LeaseEvent::ReleaseRequested)?,
+            LeaseState::Handoff | LeaseState::Ambiguous => return self.resume_release(),
+            _ => return Err(DriverError::AdmissionRefused),
         }
+        self.send_release()
+    }
+
+    fn resume_release(&mut self) -> Result<(), DriverError> {
+        let holder = self.transport.holder();
+        let term = self.state.term;
+        match self.transport.signed_read(self.session_ref) {
+            Ok(read) if release_landed(read, holder, term) => self.complete_release(),
+            Ok(read) if release_still_held(read, holder, term) => self.send_release(),
+            Ok(_) | Err(_) => self.release_readback_unknown(),
+        }
+    }
+
+    fn send_release(&mut self) -> Result<(), DriverError> {
+        let holder = self.transport.holder();
+        let term = self.state.term;
+        // A RELEASE ERROR IS NOT PROOF THAT THE RELEASE FAILED. The Session
+        // DO commits holder=[0] and expiry=0 before constructing its response,
+        // so a dropped response can report failure after the mutation is
+        // durable. Carry the send error through the same signed readback that
+        // the adjacent renewal path already uses, then surface it only if the
+        // read proves that we still hold this term.
+        let send_outcome = self.transport.release(self.session_ref, term);
+        match send_outcome {
+            Ok(()) => self.complete_release(),
+            Err(send_error) => match self.transport.signed_read(self.session_ref) {
+                Ok(read) if release_landed(read, holder, term) => {
+                    eprintln!(
+                        "engram: session lease release reported {send_error:?}, but readback \
+                         proves it landed; reconciling"
+                    );
+                    self.complete_release()
+                }
+                Ok(read) if release_still_held(read, holder, term) => {
+                    Err(DriverError::Transport(send_error))
+                }
+                Ok(_) | Err(_) => self.release_readback_unknown(),
+            },
+        }
+    }
+
+    fn complete_release(&mut self) -> Result<(), DriverError> {
+        self.state = match self.state.lease {
+            LeaseState::Handoff => {
+                session_lease::transition(self.state, LeaseEvent::FinalCasSucceeded).state
+            }
+            LeaseState::Ambiguous => {
+                // The store persists AMBIGUOUS but not its in-memory prior
+                // state. Re-establish HANDOFF before using the existing CAS
+                // reconciliation event, then apply the normal release-success
+                // transition so same-process and post-restart retries agree.
+                self.state.pending_before_ambiguous = Some(LeaseState::Handoff);
+                let handoff = session_lease::transition(
+                    self.state,
+                    LeaseEvent::CasReconciled {
+                        outcome: CasOutcome::Committed,
+                    },
+                )
+                .state;
+                session_lease::transition(handoff, LeaseEvent::FinalCasSucceeded).state
+            }
+            _ => return Err(DriverError::AdmissionRefused),
+        };
+        self.persist()
+    }
+
+    fn release_readback_unknown(&mut self) -> Result<(), DriverError> {
+        if self.state.lease == LeaseState::Handoff {
+            self.apply(LeaseEvent::FinalCasTimedOut)?;
+        } else {
+            self.persist()?;
+        }
+        Err(DriverError::Ambiguous)
     }
 
     /// Persist the pre-CAS state before sending an authorized operation.
@@ -576,6 +645,10 @@ impl CloudLeaseTransport {
 }
 
 impl LeaseTransport for CloudLeaseTransport {
+    fn holder(&self) -> [u8; 16] {
+        self.holder
+    }
+
     fn acquire(
         &mut self,
         _: [u8; 16],
@@ -782,6 +855,14 @@ fn nonce() -> [u8; 24] {
     getrandom::getrandom(&mut value).expect("OS CSPRNG");
     value
 }
+fn release_landed(read: LeaseRead, _holder: [u8; 16], term: u64) -> bool {
+    read.term > term || (read.term == term && read.holder == [0; 16])
+}
+
+fn release_still_held(read: LeaseRead, holder: [u8; 16], term: u64) -> bool {
+    read.term == term && read.holder == holder
+}
+
 fn wall_now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -793,14 +874,21 @@ fn wall_now_ms() -> u64 {
 mod tests {
     use super::*;
     use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
+    use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
     struct RecordingTransport {
         store: Arc<Mutex<Vec<String>>>,
-        read: LeaseRead,
+        holder: [u8; 16],
+        read_results: VecDeque<Result<LeaseRead, TransportError>>,
         acquire_results: Vec<Result<AcquireReply, TransportError>>,
+        release_results: VecDeque<Result<(), TransportError>>,
     }
     impl LeaseTransport for RecordingTransport {
+        fn holder(&self) -> [u8; 16] {
+            self.holder
+        }
+
         fn acquire(
             &mut self,
             _: [u8; 16],
@@ -816,10 +904,16 @@ mod tests {
             Err(TransportError::Timeout)
         }
         fn release(&mut self, _: [u8; 16], _: u64) -> Result<(), TransportError> {
-            Ok(())
+            self.store.lock().unwrap().push("release".into());
+            self.release_results
+                .pop_front()
+                .unwrap_or_else(|| Err(TransportError::Rejected("unexpected release".into())))
         }
         fn signed_read(&mut self, _: [u8; 16]) -> Result<LeaseRead, TransportError> {
-            Ok(self.read)
+            self.store.lock().unwrap().push("read".into());
+            self.read_results
+                .pop_front()
+                .unwrap_or(Err(TransportError::Timeout))
         }
     }
     fn store() -> (std::path::PathBuf, EngramStore) {
@@ -857,15 +951,10 @@ mod tests {
             [1; 16],
             RecordingTransport {
                 store: calls.clone(),
-                read: LeaseRead {
-                    term: 0,
-                    acquire_id: None,
-                    holder: [0; 16],
-                    unexpired: false,
-                    token_seq: 0,
-                    token_hash: [0; 32],
-                },
+                holder: [0; 16],
+                read_results: VecDeque::new(),
                 acquire_results: vec![Ok(AcquireReply { term: 1 })],
+                release_results: VecDeque::new(),
             },
         )
         .unwrap();
@@ -876,26 +965,143 @@ mod tests {
             engram_store::LeaseState::TakeoverVerify
         );
     }
+    fn release_transport(
+        calls: Arc<Mutex<Vec<String>>>,
+        holder: [u8; 16],
+        read_results: impl IntoIterator<Item = Result<LeaseRead, TransportError>>,
+    ) -> RecordingTransport {
+        RecordingTransport {
+            store: calls,
+            holder,
+            read_results: read_results.into_iter().collect(),
+            acquire_results: vec![],
+            release_results: VecDeque::from([Err(TransportError::Unavailable(
+                "release response lost".into(),
+            ))]),
+        }
+    }
+
+    fn read_at(term: u64, holder: [u8; 16]) -> LeaseRead {
+        LeaseRead {
+            term,
+            acquire_id: None,
+            holder,
+            unexpired: holder != [0; 16],
+            token_seq: 0,
+            token_hash: [0; 32],
+        }
+    }
+
+    fn make_active<T: LeaseTransport>(driver: &mut LeaseDriver<'_, T>, term: u64) {
+        driver.state.lease = LeaseState::Active;
+        driver.state.term = term;
+        driver.persist().unwrap();
+    }
+
     #[test]
     fn acquire_resume_uses_persisted_id() {
         let (_dir, store) = store();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let transport = RecordingTransport {
             store: calls,
-            read: LeaseRead {
+            holder: [0; 16],
+            read_results: VecDeque::from([Ok(LeaseRead {
                 term: 1,
                 acquire_id: Some([9; 16]),
                 holder: [0; 16],
                 unexpired: true,
                 token_seq: 0,
                 token_hash: [0; 32],
-            },
+            })]),
             acquire_results: vec![],
+            release_results: VecDeque::new(),
         };
         let mut driver = LeaseDriver::load(&store, [2; 16], transport).unwrap();
         driver.acquire_id = Some([9; 16]);
         driver.state.lease = LeaseState::AcquireAmbiguous;
         driver.persist().unwrap();
         let _ = driver.resume_acquire();
+    }
+
+    /// Both arms receive the same lost release response. The authoritative
+    /// readback is the only difference and must decide whether the release
+    /// landed; otherwise either every failure strands HANDOFF or every failure
+    /// is falsely reported as success.
+    #[test]
+    fn failed_release_is_classified_only_by_readback() {
+        let session_ref = [3; 16];
+        let holder = [4; 16];
+        let term = 7;
+
+        // ARM 1: the Session DO committed the release, then its response was
+        // lost. A cleared holder proves that the release landed.
+        let (_dir, store) = store();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let transport = release_transport(calls, holder, [Ok(read_at(term, [0; 16]))]);
+        let mut driver = LeaseDriver::load(&store, session_ref, transport).unwrap();
+        make_active(&mut driver, term);
+        let landed = driver.release();
+        assert!(
+            landed.is_ok(),
+            "a cleared holder proves the release landed despite the lost response: {landed:?}"
+        );
+        assert_eq!(driver.state().lease, LeaseState::Inactive);
+
+        // ARM 2 — THE CONTROL: the identical send failure is followed by a
+        // read showing that we still hold the same term. Reporting success here
+        // would open handoff while the original writer remains authoritative.
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let transport = release_transport(calls, holder, [Ok(read_at(term, holder))]);
+        let mut driver = LeaseDriver::load(&store, [8; 16], transport).unwrap();
+        make_active(&mut driver, term);
+        let not_landed = driver.release();
+        assert!(
+            matches!(
+                not_landed,
+                Err(DriverError::Transport(TransportError::Unavailable(_)))
+            ),
+            "a release that readback proves did not land must surface the send error: \
+             {not_landed:?}"
+        );
+        assert_eq!(driver.state().lease, LeaseState::Handoff);
+    }
+
+    #[test]
+    fn failed_release_and_readback_are_recovered_by_later_handoff() {
+        let session_ref = [5; 16];
+        let holder = [6; 16];
+        let term = 9;
+        let (_dir, store) = store();
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let transport = release_transport(
+            calls,
+            holder,
+            [Err(TransportError::Unavailable(
+                "readback unavailable".into(),
+            ))],
+        );
+        let mut driver = LeaseDriver::load(&store, session_ref, transport).unwrap();
+        make_active(&mut driver, term);
+        let ambiguous = driver.release();
+        assert!(matches!(ambiguous, Err(DriverError::Ambiguous)));
+        assert_eq!(driver.state().lease, LeaseState::Ambiguous);
+        drop(driver);
+
+        // A later session.handoff reloads the durable AMBIGUOUS row and calls
+        // release again. Its first action is readback, not a second mutation;
+        // the cleared holder completes the original handoff.
+        let recovery_calls = Arc::new(Mutex::new(Vec::new()));
+        let recovery = RecordingTransport {
+            store: recovery_calls.clone(),
+            holder,
+            read_results: VecDeque::from([Ok(read_at(term, [0; 16]))]),
+            acquire_results: vec![],
+            release_results: VecDeque::new(),
+        };
+        let mut resumed = LeaseDriver::load(&store, session_ref, recovery).unwrap();
+        resumed.release().unwrap();
+        assert_eq!(resumed.state().lease, LeaseState::Inactive);
+        assert_eq!(recovery_calls.lock().unwrap().as_slice(), ["read"]);
     }
 }
