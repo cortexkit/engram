@@ -143,6 +143,8 @@ impl<'a> CaptureRoots<'a> {
 pub enum StageError {
     Io(std::io::Error),
     Envelope(EnvelopeError),
+    /// A portable filetree named a symlink as its capture root.
+    SymlinkRoot(PathBuf),
     /// The catalog selected a typed root that the caller could not resolve.
     RootUnavailable(EntryRoot),
     /// Journal missing or its `complete` flag unset — partial staging.
@@ -189,10 +191,34 @@ impl Staging<'_> {
             ..Default::default()
         };
 
+        // Excluded filetrees are never walked, but a symlink at their declared
+        // root is still an observable skip rather than an unexplained omission.
+        for entry in &plan.excluded_filetrees {
+            let Ok(base) = roots.resolve(entry.root) else {
+                continue;
+            };
+            let root = base.join(&entry.rel_path);
+            if fs::symlink_metadata(&root).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+                let class = match entry.class {
+                    crate::catalog::Class::DeviceLocal => "device-local",
+                    crate::catalog::Class::Rebuild => "rebuild",
+                    crate::catalog::Class::Portable => "excluded portable",
+                };
+                journal.skipped.insert(
+                    entry.entry_id.clone(),
+                    format!(
+                        "{class} filetree root '{}' is a symlink and was not followed",
+                        root.display()
+                    ),
+                );
+            }
+        }
+
         for entry in &plan.include {
             match entry.mechanism {
                 CaptureMechanism::Filetree => {
                     let root = roots.resolve(entry.root)?.join(&entry.rel_path);
+                    refuse_symlink_root(&root)?;
                     let mut items = Vec::new();
                     for file in walk_files(&root)? {
                         let rel = file
@@ -577,6 +603,15 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// Refuse a symlink root because the walk only classifies its descendants.
+fn refuse_symlink_root(root: &Path) -> Result<(), StageError> {
+    let metadata = fs::symlink_metadata(root)?;
+    if metadata.file_type().is_symlink() {
+        return Err(StageError::SymlinkRoot(root.to_path_buf()));
+    }
+    Ok(())
+}
+
 /// Depth-first file walk, symlinks NOT followed (§8.1/F21 rule).
 fn walk_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
@@ -830,6 +865,185 @@ mod sweep_tests {
             "owner-export skip must be visible, got {:?}",
             journal.skipped
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn portable_file_symlink_root_fails_before_staging_target_bytes() {
+        use std::os::unix::fs::symlink;
+
+        let src = tempdir("file-link-src");
+        let target_dir = tempdir("file-link-target");
+        let target = target_dir.join("secret.txt");
+        fs::write(&target, b"outside-file-secret").unwrap();
+        symlink(&target, src.join("declared")).unwrap();
+        let plan = crate::catalog::plan(
+            r#"{"schema_version":1,"module_id":"m","entries":[
+                {"entry_id":"m/file","class":"portable","mechanism":"filetree","path":"declared"}
+            ]}"#,
+        )
+        .unwrap();
+        let bmk = [0x42u8; 32];
+        let stage_dir = tempdir("file-link-stage");
+        let staging = Staging {
+            bmk: &bmk,
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            key_epoch: 0,
+            dir: stage_dir.clone(),
+        };
+        let mut ids = || [1; 16];
+
+        let err = staging
+            .capture_filetrees(&plan, CaptureRoots::data(&src), &mut ids, None)
+            .expect_err("a portable file symlink root must stop the generation");
+        assert!(
+            matches!(err, StageError::SymlinkRoot(ref path) if path == &src.join("declared")),
+            "the refusal must identify the symlink root, got {err:?}"
+        );
+        assert_eq!(
+            fs::read_dir(stage_dir).unwrap().count(),
+            0,
+            "the symlink target must not produce staged ciphertext"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn portable_directory_symlink_root_fails_before_staging_target_bytes() {
+        use std::os::unix::fs::symlink;
+
+        let src = tempdir("dir-link-src");
+        let target = tempdir("dir-link-target");
+        fs::write(target.join("secret.txt"), b"outside-directory-secret").unwrap();
+        symlink(&target, src.join("declared")).unwrap();
+        let plan = crate::catalog::plan(
+            r#"{"schema_version":1,"module_id":"m","entries":[
+                {"entry_id":"m/tree","class":"portable","mechanism":"filetree","path":"declared"}
+            ]}"#,
+        )
+        .unwrap();
+        let bmk = [0x42u8; 32];
+        let stage_dir = tempdir("dir-link-stage");
+        let staging = Staging {
+            bmk: &bmk,
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            key_epoch: 0,
+            dir: stage_dir.clone(),
+        };
+        let mut ids = || [1; 16];
+
+        let err = staging
+            .capture_filetrees(&plan, CaptureRoots::data(&src), &mut ids, None)
+            .expect_err("a portable directory symlink root must stop the generation");
+        assert!(
+            matches!(err, StageError::SymlinkRoot(ref path) if path == &src.join("declared")),
+            "the refusal must identify the symlink root, got {err:?}"
+        );
+        assert_eq!(
+            fs::read_dir(stage_dir).unwrap().count(),
+            0,
+            "the symlink target must not produce staged ciphertext"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn device_local_symlink_root_is_recorded_without_capturing_target() {
+        use std::os::unix::fs::symlink;
+
+        let src = tempdir("local-link-src");
+        fs::create_dir_all(src.join("portable")).unwrap();
+        fs::write(src.join("portable/visible.txt"), b"visible").unwrap();
+        let target = tempdir("local-link-target");
+        fs::write(target.join("secret.txt"), b"device-local-secret").unwrap();
+        symlink(&target, src.join("local")).unwrap();
+        let plan = crate::catalog::plan(
+            r#"{"schema_version":1,"module_id":"m","entries":[
+                {"entry_id":"m/portable","class":"portable","mechanism":"filetree","path":"portable"},
+                {"entry_id":"m/local","class":"device-local","mechanism":"filetree","path":"local"}
+            ]}"#,
+        )
+        .unwrap();
+        let bmk = [0x42u8; 32];
+        let staging = Staging {
+            bmk: &bmk,
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            key_epoch: 0,
+            dir: tempdir("local-link-stage"),
+        };
+        let mut n = 0u128;
+        let mut ids = || {
+            n += 1;
+            n.to_le_bytes()
+        };
+
+        let journal = staging
+            .capture_filetrees(&plan, CaptureRoots::data(&src), &mut ids, None)
+            .unwrap();
+        assert_eq!(journal.entries.len(), 1);
+        assert_eq!(journal.entries["m/portable"][0].path, "visible.txt");
+        assert!(
+            journal.skipped["m/local"].contains("is a symlink and was not followed"),
+            "the excluded symlink must carry a specific reason"
+        );
+        let captured = journal.entries["m/portable"][0]
+            .chunks
+            .iter()
+            .flat_map(|chunk| staging.read_chunk(chunk).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(captured, b"visible");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_file_and_directory_roots_capture_while_descendant_symlink_is_skipped() {
+        use std::os::unix::fs::symlink;
+
+        let src = tempdir("real-roots-src");
+        fs::write(src.join("root-file.txt"), b"root-file").unwrap();
+        fs::create_dir_all(src.join("root-dir")).unwrap();
+        fs::write(src.join("root-dir/real.txt"), b"root-directory").unwrap();
+        let outside = tempdir("real-roots-outside").join("secret.txt");
+        fs::write(&outside, b"outside").unwrap();
+        symlink(&outside, src.join("root-dir/link.txt")).unwrap();
+        let plan = crate::catalog::plan(
+            r#"{"schema_version":1,"module_id":"m","entries":[
+                {"entry_id":"m/file","class":"portable","mechanism":"filetree","path":"root-file.txt"},
+                {"entry_id":"m/dir","class":"portable","mechanism":"filetree","path":"root-dir"}
+            ]}"#,
+        )
+        .unwrap();
+        let bmk = [0x42u8; 32];
+        let staging = Staging {
+            bmk: &bmk,
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            key_epoch: 0,
+            dir: tempdir("real-roots-stage"),
+        };
+        let mut n = 0u128;
+        let mut ids = || {
+            n += 1;
+            n.to_le_bytes()
+        };
+
+        let journal = staging
+            .capture_filetrees(&plan, CaptureRoots::data(&src), &mut ids, None)
+            .unwrap();
+        let captured = |entry_id: &str| {
+            journal.entries[entry_id][0]
+                .chunks
+                .iter()
+                .flat_map(|chunk| staging.read_chunk(chunk).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(captured("m/file"), b"root-file");
+        assert_eq!(captured("m/dir"), b"root-directory");
+        assert_eq!(journal.entries["m/dir"].len(), 1);
+        assert_eq!(journal.entries["m/dir"][0].path, "real.txt");
     }
 
     /// A DECLARED PORTABLE PATH THAT DOES NOT EXIST FAILS THE WHOLE
