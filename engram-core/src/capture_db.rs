@@ -311,7 +311,12 @@ mod tests {
         ]}"#;
         let p = crate::catalog::plan(descriptor).unwrap();
         let journal = st
-            .capture_filetrees(&p, &src, &mut seq_ids(), None)
+            .capture_filetrees(
+                &p,
+                crate::staging::CaptureRoots::data(&src),
+                &mut seq_ids(),
+                None,
+            )
             .unwrap();
         assert!(journal.complete);
 
@@ -379,7 +384,7 @@ mod tests {
         let journal = st
             .capture_filetrees(
                 &crate::catalog::plan(descriptor).unwrap(),
-                &src,
+                crate::staging::CaptureRoots::data(&src),
                 &mut seq_ids(),
                 None,
             )

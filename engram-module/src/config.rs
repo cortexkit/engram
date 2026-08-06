@@ -197,12 +197,16 @@ fn parse_template(value: &serde_json::Value, field: &str) -> Result<String, Conf
     Ok(template.to_string())
 }
 
+/// The fleet config home: `$XDG_CONFIG_HOME`, or `~/.config` when unset.
+pub fn config_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+}
+
 /// The conventional config path: ~/.config/cortexkit/engram.jsonc.
 pub fn default_path() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("cortexkit/engram.jsonc"))
+    Some(config_home()?.join("cortexkit/engram.jsonc"))
 }
 
 /// Read the JWT from the configured file (trimmed). The token is read

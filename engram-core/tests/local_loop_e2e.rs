@@ -19,7 +19,7 @@ use engram_core::commit::{CommitHeader, CommitRef};
 use engram_core::dedup::DedupMap;
 use engram_core::publish::build_publication;
 use engram_core::restore::{ChunkSource, RestoreError, RestoreJournal, RestoreRun, RestoreState};
-use engram_core::staging::Staging;
+use engram_core::staging::{CaptureRoots, Staging};
 
 fn tempdir(label: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!(
@@ -114,7 +114,7 @@ fn backup_then_restore_round_trips_byte_identical() {
         n.to_le_bytes()
     };
     let journal = staging
-        .capture_filetrees(&p, &src_root, &mut ids, None)
+        .capture_filetrees(&p, CaptureRoots::data(&src_root), &mut ids, None)
         .unwrap();
 
     // ---- journal → signed commit + intent --------------------------------

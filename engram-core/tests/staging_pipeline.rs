@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 
 use engram_core::catalog::plan;
-use engram_core::staging::{StageError, Staging};
+use engram_core::staging::{CaptureRoots, StageError, Staging};
 
 fn staging<'a>(bmk: &'a [u8; 32], dir: &Path) -> Staging<'a> {
     Staging {
@@ -64,7 +64,9 @@ fn capture_stage_resume_roundtrip() {
     let p = plan(descriptor()).unwrap();
     let mut ids = seq_ids();
 
-    let journal = st.capture_filetrees(&p, &src, &mut ids, None).unwrap();
+    let journal = st
+        .capture_filetrees(&p, CaptureRoots::data(&src), &mut ids, None)
+        .unwrap();
     assert!(journal.complete);
     let items = &journal.entries["configs/tree"];
     assert_eq!(items.len(), 2, "a.toml + sub/big.bin");
@@ -96,8 +98,13 @@ fn staging_dir_holds_no_plaintext() {
     let bmk = [7u8; 32];
     let stage_dir = tmp.join("stage");
     let st = staging(&bmk, &stage_dir);
-    st.capture_filetrees(&plan(descriptor()).unwrap(), &src, &mut seq_ids(), None)
-        .unwrap();
+    st.capture_filetrees(
+        &plan(descriptor()).unwrap(),
+        CaptureRoots::data(&src),
+        &mut seq_ids(),
+        None,
+    )
+    .unwrap();
 
     let needles: &[&[u8]] = &[b"alpha = 1", b"LEASE-CHAIN-DEVICE-LOCAL"];
     for f in fs::read_dir(&stage_dir).unwrap() {
@@ -133,8 +140,13 @@ fn tampered_journal_fails_closed() {
     write_tree(&src);
     let bmk = [3u8; 32];
     let st = staging(&bmk, &tmp.join("stage"));
-    st.capture_filetrees(&plan(descriptor()).unwrap(), &src, &mut seq_ids(), None)
-        .unwrap();
+    st.capture_filetrees(
+        &plan(descriptor()).unwrap(),
+        CaptureRoots::data(&src),
+        &mut seq_ids(),
+        None,
+    )
+    .unwrap();
 
     let jf = st.dir.join("journal.bin");
     let mut bytes = fs::read(&jf).unwrap();
@@ -184,7 +196,12 @@ fn staged_barrier_covers_exactly_the_sealed_chunk_set() {
     let bmk = [11u8; 32];
     let st = staging(&bmk, &tmp.join("stage"));
     let journal = st
-        .capture_filetrees(&plan(descriptor()).unwrap(), &src, &mut seq_ids(), None)
+        .capture_filetrees(
+            &plan(descriptor()).unwrap(),
+            CaptureRoots::data(&src),
+            &mut seq_ids(),
+            None,
+        )
         .unwrap();
     assert!(journal.complete);
 
