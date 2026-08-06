@@ -19,10 +19,12 @@ use crate::signed_req::{
 };
 
 pub const LEASE_TTL_MS: u64 = 60_000;
+pub const SESSION_HANDLE_TTL_MS: u64 = 60_000;
 pub const FORCE_RETIRE_DELAY_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub const BATCH_WINDOW_MS: u64 = 16_000;
 pub const BATCH_NOVEL_LIMIT: usize = 8;
 pub const OUTBOX_MAX: usize = 256;
+const BURNED_HANDLE_PRUNE_BATCH: usize = 256;
 pub const EXECUTION_ACK_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 pub const ACQUIRE_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
@@ -1481,6 +1483,36 @@ impl SessionGateway {
     fn advance_clock(&mut self, now: u64) {
         self.state.last_do_ms = self.state.last_do_ms.max(now);
         self.state.dirty.registers = true;
+        self.prune_expired_burned_handles();
+    }
+
+    fn prune_expired_burned_handles(&mut self) {
+        // The burn lookup runs before handle verification. Removing a tombstone
+        // is safe only after the credential itself is expired: handles are
+        // minted for SESSION_HANDLE_TTL_MS, and a burn cannot precede its mint,
+        // so burned_at + TTL is never earlier than that handle's own expiry.
+        // Once the session clock is strictly past this conservative bound, a
+        // replay falls through the burn lookup but verify_handle still returns
+        // HandleExpired.
+        //
+        // Inspect only a fixed prefix on each clock advance. Any unexamined or
+        // not-yet-expired tombstone remains redundant but safe, and later clock
+        // advances revisit the remainder without making one request absorb an
+        // arbitrarily large historical backlog.
+        let expired: Vec<[u8; 16]> = self
+            .state
+            .burned_handles
+            .iter()
+            .take(BURNED_HANDLE_PRUNE_BATCH)
+            .filter_map(|(handle_id, row)| {
+                (row.burned_at_do_ms.saturating_add(SESSION_HANDLE_TTL_MS) < self.state.last_do_ms)
+                    .then_some(*handle_id)
+            })
+            .collect();
+        for handle_id in expired {
+            self.state.burned_handles.remove(&handle_id);
+            self.state.dirty.burned_handles.insert(handle_id);
+        }
     }
 
     fn acknowledge(&mut self, signer_pubkey: [u8; 32], op_class: u8, ack: u64) {
@@ -1857,6 +1889,124 @@ mod tests {
         assert!(!gateway.prepared_drain().dirty.is_empty());
         gateway.drain_committed();
         assert!(gateway.prepared_drain().dirty.is_empty());
+    }
+
+    #[test]
+    fn burned_handle_replays_stay_rejected_before_and_after_tombstone_expiry() {
+        use crate::signed_req::sign_req;
+
+        let device = key(1);
+        let handle_key = key(9);
+        let account_id = [1; 16];
+        let session_ref = [2; 16];
+        let holder = [3; 16];
+        let handle_id = [4; 16];
+        let authorization_seq = 1;
+        let minted_at = 10_000;
+        let handle_expiry = minted_at + SESSION_HANDLE_TTL_MS;
+        let mut gateway = SessionGateway::fresh();
+        gateway
+            .register_session(
+                account_id,
+                session_ref,
+                1,
+                1,
+                handle_key.verifying_key().to_bytes(),
+            )
+            .unwrap();
+        gateway
+            .register_device(holder, device.verifying_key().to_bytes())
+            .unwrap();
+        gateway.acquire([8; 16], holder, false, minted_at).unwrap();
+
+        let mut op_body = vec![0];
+        op_body.extend_from_slice(&1u64.to_le_bytes());
+        let req = sign_req(
+            &device,
+            account_id,
+            Operation::LeaseRenew,
+            [0; 32],
+            &op_body,
+            [5; 16],
+            [6; 24],
+            handle_expiry,
+            [0; 32],
+            1,
+        );
+        let handle = SessionHandle::sign(
+            SessionHandle {
+                handle_id,
+                authorization_seq,
+                signer_pseudonym: holder,
+                account_generation: 1,
+                op_class: OP_CLASS_LEASE_RENEW,
+                session_ref,
+                request_digest: SessionHandle::digest_for(&req, &op_body),
+                expiry_do_ms: handle_expiry,
+                handle_key_generation: 1,
+                sig: [0; 64],
+            },
+            &handle_key,
+        );
+        assert_eq!(
+            gateway.execute(&req, &op_body, &handle, &device.verifying_key(), 0),
+            Ok(SessionResult::LeaseRenewed {
+                expiry_do_ms: minted_at + LEASE_TTL_MS,
+            })
+        );
+
+        // Model the replay-protection tombstone outliving the idempotency row.
+        let mut hydration = gateway.snapshot();
+        hydration.execution_ledger.remove(&authorization_seq);
+        gateway = SessionGateway::load(GatewayState::from_hydration(hydration)).unwrap();
+        assert_eq!(
+            gateway.execute(&req, &op_body, &handle, &device.verifying_key(), 0),
+            Err(SessionError::HandleBurned)
+        );
+
+        gateway.advance_do_clock(minted_at + SESSION_HANDLE_TTL_MS / 2);
+        assert_eq!(
+            gateway.execute(&req, &op_body, &handle, &device.verifying_key(), 0),
+            Err(SessionError::HandleBurned)
+        );
+        assert!(gateway.snapshot().burned_handles.contains_key(&handle_id));
+
+        gateway.advance_do_clock(minted_at + SESSION_HANDLE_TTL_MS + 1);
+        assert!(!gateway.snapshot().burned_handles.contains_key(&handle_id));
+        assert!(gateway
+            .prepared_drain()
+            .dirty
+            .burned_handles
+            .contains(&handle_id));
+        assert_eq!(
+            gateway.execute(&req, &op_body, &handle, &device.verifying_key(), 0),
+            Err(SessionError::HandleExpired)
+        );
+    }
+
+    #[test]
+    fn burned_handle_pruning_caps_each_pass_and_revisits_remainder() {
+        let mut gateway = SessionGateway::fresh();
+        for index in 0..=BURNED_HANDLE_PRUNE_BATCH {
+            gateway.state.burned_handles.insert(
+                (index as u128).to_be_bytes(),
+                BurnedHandle {
+                    authorization_seq: index as u64,
+                    signer_pseudonym: [1; 16],
+                    burned_at_do_ms: 0,
+                },
+            );
+        }
+
+        gateway.advance_do_clock(SESSION_HANDLE_TTL_MS + 1);
+        assert_eq!(gateway.state.burned_handles.len(), 1);
+        assert_eq!(
+            gateway.state.dirty.burned_handles.len(),
+            BURNED_HANDLE_PRUNE_BATCH
+        );
+
+        gateway.advance_do_clock(SESSION_HANDLE_TTL_MS + 1);
+        assert!(gateway.state.burned_handles.is_empty());
     }
 
     #[test]
