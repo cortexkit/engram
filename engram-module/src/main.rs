@@ -13561,11 +13561,25 @@ mod tests {
             let key = path.rsplit('/').next().unwrap_or_default();
             let key = key.split('?').next().unwrap_or_default().to_string();
             if method_is_put {
-                objects
-                    .lock()
-                    .unwrap()
-                    .insert(key, request[header_end..].to_vec());
-                (200, br#"{"ok":"stored"}"#.to_vec())
+                // WRITE-ONCE AND CONTENT-BOUND, as R2 plus the worker's
+                // conditional PUT is: re-sending identical bytes succeeds,
+                // re-sending DIFFERENT bytes under the same id is refused.
+                // Overwriting instead would certify a retry that reuses an
+                // object id while re-sealing under a fresh nonce -- which
+                // produces different ciphertext and is refused in production.
+                let body = request[header_end..].to_vec();
+                let mut store = objects.lock().unwrap();
+                match store.get(&key) {
+                    Some(existing) if *existing != body => (
+                        409,
+                        br#"{"code":"object id already bound to different bytes"}"#.to_vec(),
+                    ),
+                    Some(_) => (200, br#"{"ok":"stored"}"#.to_vec()),
+                    None => {
+                        store.insert(key, body);
+                        (200, br#"{"ok":"stored"}"#.to_vec())
+                    }
+                }
             } else {
                 match objects.lock().unwrap().get(&key) {
                     Some(wire) => (200, wire.clone()),

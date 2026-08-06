@@ -492,7 +492,7 @@ const MAX_INTENT_SEQ_PROBE: u64 = 16;
 /// correctness.
 struct IntentBinding {
     file: Option<std::fs::File>,
-    bound: std::collections::HashMap<u64, [u8; 16]>,
+    bound: std::collections::HashMap<u64, ([u8; 16], [u8; 24])>,
 }
 
 impl IntentBinding {
@@ -507,11 +507,18 @@ impl IntentBinding {
         if let Ok(text) = std::fs::read_to_string(path) {
             for line in text.lines() {
                 let mut parts = line.split_whitespace();
-                let (Some(seq), Some(id)) = (parts.next(), parts.next()) else {
+                let (Some(seq), Some(id), Some(nonce)) = (parts.next(), parts.next(), parts.next())
+                else {
                     continue;
                 };
-                if let (Ok(seq), Some(id)) = (seq.parse::<u64>(), hex_to_array(id)) {
-                    bound.insert(seq, id);
+                // A line without a nonce cannot reproduce the ciphertext, so
+                // it is not a usable binding -- skipped rather than partially
+                // trusted, which sends the retry down the step-forward path
+                // instead of into a write-once refusal.
+                if let (Ok(seq), Some(id), Some(nonce)) =
+                    (seq.parse::<u64>(), hex_to_array(id), hex_to_nonce(nonce))
+                {
+                    bound.insert(seq, (id, nonce));
                 }
             }
         }
@@ -523,18 +530,18 @@ impl IntentBinding {
         Self { file, bound }
     }
 
-    fn object_for(&self, seq: u64) -> Option<[u8; 16]> {
+    fn object_for(&self, seq: u64) -> Option<([u8; 16], [u8; 24])> {
         self.bound.get(&seq).copied()
     }
 
     /// Record the binding. Best-effort: a failed write means the next retry
     /// mints a fresh id and steps forward, which is the pre-existing
     /// behaviour rather than a new failure.
-    fn record(&mut self, seq: u64, object_id: &[u8; 16]) {
-        self.bound.insert(seq, *object_id);
+    fn record(&mut self, seq: u64, object_id: &[u8; 16], nonce: &[u8; 24]) {
+        self.bound.insert(seq, (*object_id, *nonce));
         if let Some(file) = self.file.as_mut() {
             use std::io::Write;
-            let _ = writeln!(file, "{seq} {}", hex(object_id));
+            let _ = writeln!(file, "{seq} {} {}", hex(object_id), hex(nonce));
             let _ = file.sync_all();
         }
     }
@@ -671,10 +678,10 @@ impl CloudTarget {
         control_head: [u8; 32],
         account_generation: u32,
         record: &engram_core::journal_records::JournalRecord,
-        reuse_object_id: Option<[u8; 16]>,
-    ) -> Result<[u8; 16], CloudError> {
+        reuse_object_id: Option<([u8; 16], [u8; 24])>,
+    ) -> Result<([u8; 16], [u8; 24]), CloudError> {
         let object_id = match reuse_object_id {
-            Some(id) => id,
+            Some((id, _)) => id,
             None => {
                 let mut id = [0u8; 16];
                 getrandom::getrandom(&mut id).expect("OS CSPRNG");
@@ -689,8 +696,26 @@ impl CloudTarget {
             key_epoch: record.key_epoch,
             encoding: engram_core::envelope::Encoding::Zstd,
         };
-        let mut nonce = [0u8; 24];
-        getrandom::getrandom(&mut nonce).expect("OS CSPRNG");
+        // THE NONCE MUST BE REUSED WITH THE OBJECT ID, or reusing the id is
+        // worse than not reusing it. Sealing is randomized, so a fresh nonce
+        // over identical plaintext produces different ciphertext -- and the
+        // object store is write-once AND content-bound: a PUT of the same id
+        // with different bytes is refused "object id already bound to
+        // different bytes". A retry would then fail one step EARLIER than the
+        // deadlock it was meant to resolve.
+        //
+        // Reuse is safe precisely because it is confined to re-sending a
+        // record that was already sealed under this (id, nonce) pair: the same
+        // key never seals two DIFFERENT plaintexts under one nonce, which is
+        // the reuse that would break the AEAD.
+        let nonce = match reuse_object_id {
+            Some((_, nonce)) => nonce,
+            None => {
+                let mut nonce = [0u8; 24];
+                getrandom::getrandom(&mut nonce).expect("OS CSPRNG");
+                nonce
+            }
+        };
         let wire = engram_core::envelope::seal(
             bmk,
             &ctx,
@@ -736,7 +761,7 @@ impl CloudTarget {
             op_nonce,
         );
         self.post_op(&account_id, body)?;
-        Ok(object_id)
+        Ok((object_id, nonce))
     }
 
     /// GET the account state view (heads, control head, quota).
@@ -1949,6 +1974,18 @@ fn hex_to_array(s: &str) -> Option<[u8; 16]> {
     Some(result)
 }
 
+/// A 24-byte AEAD nonce from hex, for the journal-intent binding sidecar.
+fn hex_to_nonce(s: &str) -> Option<[u8; 24]> {
+    if s.len() != 48 {
+        return None;
+    }
+    let mut result = [0u8; 24];
+    for (index, byte) in result.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&s[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(result)
+}
+
 fn hex_to_32(s: &str) -> Option<[u8; 32]> {
     if s.len() != 64 {
         return None;
@@ -2260,8 +2297,8 @@ impl CloudTarget {
                 &intent_rec,
                 reuse,
             ) {
-                Ok(object_id) => {
-                    intent_sidecar.record(next_seq, &object_id);
+                Ok((object_id, nonce)) => {
+                    intent_sidecar.record(next_seq, &object_id, &nonce);
                     prev_oid = object_id;
                     next_seq += 1;
                     break;
@@ -2350,7 +2387,7 @@ impl CloudTarget {
                 prev_oid,
                 device_key,
             );
-            prev_oid = self.put_journal_record(
+            let (landed_oid, landed_nonce) = self.put_journal_record(
                 p.account_id,
                 p.keyset_id,
                 &p.bmk,
@@ -2361,7 +2398,8 @@ impl CloudTarget {
                 &landed_rec,
                 intent_sidecar.object_for(next_seq),
             )?;
-            intent_sidecar.record(next_seq, &prev_oid);
+            intent_sidecar.record(next_seq, &landed_oid, &landed_nonce);
+            prev_oid = landed_oid;
             next_seq += 1;
             Ok((cas_resp, (next_seq, prev_oid)))
         } else if observed_norm == expected_norm {
