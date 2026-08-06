@@ -2388,7 +2388,8 @@ impl Gateway {
                 request_digest: crate::cloud::session_gateway::SessionHandle::digest_for(
                     req, op_body,
                 ),
-                expiry_do_ms: now_do_ms.saturating_add(60_000),
+                expiry_do_ms: now_do_ms
+                    .saturating_add(crate::cloud::session_gateway::SESSION_HANDLE_TTL_MS),
                 handle_key_generation: self.state.handle_key_generation,
                 sig: [0; 64],
             },
