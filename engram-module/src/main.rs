@@ -7099,10 +7099,12 @@ impl EngramState {
             Err(error) => return Err(("cloud_publish_failed".into(), format!("{error:?}"))),
         };
         store
-            .mark_generation_published_with_uploaded_totals(
+            .complete_publication(
                 generation.device_seq,
                 uploaded_bytes,
                 uploaded_objects,
+                advanced_cursor.0,
+                advanced_cursor.1,
             )
             .map_err(store_error)?;
         // A successful publish proves the dedup plan was sound, so clear the
@@ -7110,9 +7112,6 @@ impl EngramState {
         // stale plan starts its bound from zero.
         self.consecutive_stale_dedup_self_heals
             .store(0, std::sync::atomic::Ordering::Release);
-        store
-            .advance_journal_cursor(advanced_cursor.0, advanced_cursor.1)
-            .map_err(store_error)?;
 
         // A published predecessor no longer needs its local cache. The newest
         // published generation remains warm for restore.
@@ -10349,14 +10348,16 @@ mod tests {
         };
 
         let first = record(1, engram_store::ChunkPolicy::ContentDefined);
-        store.mark_generation_published(first).unwrap();
+        store.complete_publication(first, 0, 0, 1, [1; 16]).unwrap();
         let same_policy = record(2, engram_store::ChunkPolicy::ContentDefined);
         let same_status = state.status(&json!({}));
         assert!(
             same_status["lastGeneration"].get("rechunkReason").is_none(),
             "matching policies must not report a rechunk marker"
         );
-        store.mark_generation_published(same_policy).unwrap();
+        store
+            .complete_publication(same_policy, 0, 0, 2, [2; 16])
+            .unwrap();
 
         let transition = record(3, engram_store::ChunkPolicy::Fixed256K);
         let pending_status = state.status(&json!({}));
@@ -10368,7 +10369,9 @@ mod tests {
             "chunk boundary policy changed (cdc -> fixed-256k); one full re-upload is expected, then dedup resumes"
         );
 
-        store.mark_generation_published(transition).unwrap();
+        store
+            .complete_publication(transition, 0, 0, 3, [3; 16])
+            .unwrap();
         let published_status = state.status(&json!({}));
         assert!(
             published_status["lastGeneration"]
@@ -10966,12 +10969,14 @@ mod tests {
         let store = state.store.as_ref().unwrap();
         let generations = store.list_unpublished_generations().unwrap();
         assert_eq!(generations.len(), 3);
-        for generation in &generations {
+        for (index, generation) in generations.iter().enumerate() {
             store
-                .mark_generation_published_with_uploaded_totals(
+                .complete_publication(
                     generation.device_seq,
                     generation.staged_bytes,
                     generation.entry_count,
+                    (index + 1) as u64,
+                    [index as u8 + 1; 16],
                 )
                 .unwrap();
         }
