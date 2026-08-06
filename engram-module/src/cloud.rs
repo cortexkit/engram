@@ -110,6 +110,40 @@ impl CloudTarget {
             .unwrap_or_else(|| self.jwt.clone())
     }
 
+    /// Mint with a control head the keystore does not yet hold: the head this
+    /// device's own unconfirmed appends would have produced.
+    ///
+    /// Separate from `ensure_worker_token` because it is a PROBE. Success
+    /// proves the append landed and the server is at that head, so caching
+    /// the credentials under it is correct and the authenticated chain sync
+    /// that follows will persist the same value. Failure costs one refused
+    /// request and changes nothing.
+    ///
+    /// Takes the head explicitly rather than a modified keystore because
+    /// `Keystore` is deliberately not `Clone` — it zeroizes its secrets on
+    /// drop, and duplicating them to vary one non-secret field would trade a
+    /// real protection for a convenience.
+    pub fn mint_with_projected_head(
+        &self,
+        keystore: &crate::keystore::Keystore,
+        projected_head: [u8; 32],
+    ) -> Result<String, CloudError> {
+        let creds = MintCreds {
+            device_seed: keystore.device_seed,
+            account_id: keystore.account_id,
+            control_head: projected_head,
+            account_generation: keystore.account_generation,
+        };
+        let token = self.mint_worker_token(&creds)?;
+        // Only on success. `bearer()` re-mints from these credentials whenever
+        // a token ages out, so storing an unproven head would make every later
+        // refresh sign under that head too — turning one refused probe into a
+        // device that can no longer mint any token, which is the failure this
+        // path exists to end.
+        *self.mint_creds.lock().expect("mint creds mutex") = Some(creds);
+        Ok(token)
+    }
+
     /// Return a cached worker token while it has at least one minute left;
     /// otherwise mint one with the enrolled roster device key.
     pub fn ensure_worker_token(

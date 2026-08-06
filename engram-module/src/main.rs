@@ -3931,6 +3931,22 @@ fn sync_chain(
     ks: &keystore::Keystore,
     kf: &keystore::KeystoreFile,
 ) -> Result<[u8; 32], (String, String)> {
+    sync_chain_settling(target, ks, kf, None)
+}
+
+/// `sync_chain`, plus settlement of any pending control appends against what
+/// the server actually holds.
+///
+/// The verified chain is the only evidence that decides whether an append
+/// landed, so pending rows are cleared here and nowhere else: a device that
+/// dropped them on a hopeful signal would lose the record it needs precisely
+/// in the case where the append did not land.
+fn sync_chain_settling(
+    target: &cloud::CloudTarget,
+    ks: &keystore::Keystore,
+    kf: &keystore::KeystoreFile,
+    store: Option<&engram_store::EngramStore>,
+) -> Result<[u8; 32], (String, String)> {
     let wires = target
         .get_chain(&ks.account_id, 0)
         .map_err(|e| ("cloud_unreachable".to_string(), format!("{e:?}")))?;
@@ -3982,6 +3998,13 @@ fn sync_chain(
     // persisted value stands until a credentialed read succeeds.
     if let Ok(generation) = target.current_generation(&ks.account_id) {
         let _ = kf.advance_account_generation(generation);
+    }
+    // Settle by POSITION rather than by outcome: everything at or below the
+    // server's head seq is decided, landed or not, because the served chain is
+    // authoritative about what that position holds. Anything above it is still
+    // genuinely unknown and stays.
+    if let Some(store) = store {
+        let _ = store.clear_pending_control_appends(roster.head_seq);
     }
     Ok(roster.head)
 }
@@ -5113,6 +5136,24 @@ fn publish_phase_error(error: (String, String)) -> (String, String) {
     }
 }
 
+/// The head this device's own unconfirmed appends would produce, if it has
+/// any and if they form an unbroken chain from the head it already trusts.
+///
+/// `None` whenever the answer would be a guess: nothing pending, an
+/// undecodable row, or a gap the pending set cannot account for (which means
+/// another writer's record sits in between and its bytes are not held here).
+fn projected_control_head(
+    store: &engram_store::EngramStore,
+    ks: &keystore::Keystore,
+) -> Option<[u8; 32]> {
+    let pending = store.pending_control_appends().ok()?;
+    let records = pending
+        .iter()
+        .map(|(_, wire)| engram_core::control::record_from_bytes(wire))
+        .collect::<Option<Vec<_>>>()?;
+    engram_core::control::projected_head(&ks.control_head, ks.control_seq, &records)
+}
+
 /// Refresh the persisted control state before minting a worker token. Reads
 /// that precede a signed operation need this because the account JWT may be
 /// absent after bootstrap.
@@ -5139,8 +5180,29 @@ fn sync_and_mint(
     let ks = state
         .enrollment()
         .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
-    let minted = target.ensure_worker_token(&ks).is_ok();
-    sync_chain(target, &ks, kf).map_err(|error| {
+    let mut minted = target.ensure_worker_token(&ks).is_ok();
+    if !minted {
+        // The mint is fenced on the persisted head, so a device whose append
+        // landed without advancing that head is refused here — and the read
+        // below that would teach it the current head is itself gated by a
+        // credential it can no longer obtain. It signed those records though,
+        // so it can derive the head they produce and present that instead.
+        //
+        // Gated on a pending record EXISTING, which is what bounds it: a
+        // divergence this device did not cause leaves nothing pending and
+        // costs zero extra requests, so there is no retry loop to run away.
+        // The projected head is presented, never persisted — if it is wrong
+        // the mint fails exactly as it does today, and only the authenticated
+        // sync below may advance the stored root.
+        if let Some(projected) = state
+            .store
+            .as_ref()
+            .and_then(|store| projected_control_head(store, &ks))
+        {
+            minted = target.mint_with_projected_head(&ks, projected).is_ok();
+        }
+    }
+    sync_chain_settling(target, &ks, kf, state.store.as_ref()).map_err(|error| {
         if minted {
             error
         } else {
@@ -6337,6 +6399,19 @@ impl EngramState {
                     ts: wall_now_ms(),
                 },
             ));
+        // Durable BEFORE the append, because everything it protects against
+        // happens once the append is already in flight. A device whose record
+        // lands but whose local head does not advance is refused on every
+        // signed request, and the read that would teach it the new head needs
+        // the credential it can no longer mint. Holding the record it signed
+        // lets it derive that head itself. It also means the append leaves
+        // local evidence: without this row the only trace lives on the server,
+        // behind the credential the failure just invalidated.
+        if let Some(store) = self.store.as_ref() {
+            store
+                .put_pending_control_append(chain_seq, &control_wire)
+                .map_err(|error| ("retire_record_failed".into(), format!("{error:?}")))?;
+        }
         let append = match target.gc_append_control_record(
             ks.account_id,
             ks.device_seed,
@@ -8430,6 +8505,15 @@ impl EngramState {
             },
         );
         let control_wire = engram_core::control::record_to_bytes(&record);
+        // See the note in `retire_registry_phase`: durable before the append,
+        // so a device whose record lands without advancing its local head can
+        // derive the resulting head instead of needing a credential it can no
+        // longer mint. The GC WAL row below carries the same bytes, but it is
+        // keyed by plan digest and scoped to the sweep state machine; this one
+        // is keyed by chain position, which is what the projection folds over.
+        store
+            .put_pending_control_append(chain_seq, &control_wire)
+            .map_err(|error| ("gc_wal_failed".into(), format!("{error:?}")))?;
         store
             .put_gc_plan_wal(&engram_store::GcPlanWalRow {
                 plan_digest: plan.plan_digest,
@@ -10321,6 +10405,14 @@ mod tests {
     /// forcing the submit to fail must still advance the persisted head. A
     /// test asserting "no error" could be satisfied by making the submit stop
     /// failing, which would prove nothing about the error path.
+    ///
+    /// It also asserts the PENDING RECORD was written. Reconciliation and the
+    /// pending row are two independent defences against the same failure — an
+    /// append that lands while the device fails before persisting the new head
+    /// — and the head assertion above exercises only the first. The recovery
+    /// test seeds its row directly, deliberately, so that it measures the
+    /// recovery rather than the writer; that leaves this as the only place the
+    /// PRODUCTION write path is observed at all.
     #[test]
     fn a_refused_retirement_still_reconciles_the_advanced_control_head() {
         let (path, state) = ceremony_test_state();
@@ -10363,10 +10455,191 @@ mod tests {
             "the persisted head must equal the server's head, or the next \
              mint is refused with no way back"
         );
+        // The record must have been persisted BEFORE the append, so a device
+        // that fails anywhere after it can still derive the resulting head.
+        // Nothing above observes this: the head assertion passes whether or
+        // not the row was ever written.
+        let pending = state
+            .store
+            .as_ref()
+            .unwrap()
+            .pending_control_appends()
+            .unwrap();
+        assert!(
+            pending
+                .iter()
+                .any(
+                    |(_, wire)| engram_core::control::record_from_bytes(wire).is_some_and(
+                        |record| engram_core::control::record_hash(&record) == server_head
+                    )
+                ),
+            "the appended record must be persisted locally before the append, \
+             or a device that never learns the outcome has no way to derive \
+             the head and no local evidence the append happened at all"
+        );
 
         drop(cloud);
         drop(state);
         let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// A device stranded on a stale head recovers WITHOUT any human
+    /// credential, by presenting the head its own unconfirmed append produced.
+    ///
+    /// This is the state that took production dark twice: the append lands,
+    /// the step after it fails, the local head stays behind, and from then on
+    /// every mint is refused while the only read that would teach the device
+    /// the new head needs the account JWT it no longer has. Nothing in the
+    /// module could escape it.
+    ///
+    /// The two arms differ in ONE variable — whether the pending record
+    /// survived — so the recovery cannot be explained by the JWT still
+    /// working or by the sweep failing for an unrelated reason. Arm 2 is what
+    /// makes arm 1 mean something: with the record dropped, the SAME state and
+    /// the SAME expired JWT must still be stuck.
+    #[test]
+    fn a_stranded_device_recovers_from_its_own_pending_append_without_a_jwt() {
+        // Build the strand directly rather than by rolling the keystore back:
+        // `advance_control_root` REFUSES a seq regression, which is the
+        // rollback guard doing its job. The real state is not a rolled-back
+        // device, it is a device that never learned — server ahead by one
+        // record the device signed, local head still at the position before it.
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        let ks = state.enrollment().unwrap();
+        let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+        let appended = engram_core::control::sign_record(
+            ks.control_head,
+            ks.control_seq + 1,
+            &signer,
+            engram_core::control::RecordBody::GcPlan {
+                plan_digest: [0x5A; 32],
+                sweep_epoch: 9,
+                ts: 1_700_000_000_000,
+            },
+        );
+        let appended_wire = engram_core::control::record_to_bytes(&appended);
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone(), appended_wire.clone()]);
+        cloud.set_projection_eligible(ks.device_pseudonym, [7u8; 16]);
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .put_pending_control_append(ks.control_seq + 1, &appended_wire)
+            .unwrap();
+        assert_ne!(
+            engram_core::control::record_hash(&appended),
+            ks.control_head,
+            "the fixture must leave the server AHEAD of the device, or there \
+             is no strand to recover from"
+        );
+
+        // From here the account JWT is dead, exactly as on the live box.
+        cloud.expire_account_jwt();
+
+        // ARM 1 — the pending record survived. The device derives the head its
+        // own append produced, mints against it, and recovers unattended.
+        let recovered = state.retire(&json!({
+            "workerUrl": cloud.base_url,
+            "phase": "q",
+        }));
+        assert!(
+            !matches!(&recovered, Err((code, _)) if code == "cloud_credential_failed"),
+            "a device holding its own pending append must recover without a \
+             human credential, got {recovered:?}"
+        );
+        assert_eq!(
+            state.enrollment().unwrap().control_head,
+            cloud
+                .chain()
+                .last()
+                .and_then(|wire| engram_core::control::record_from_bytes(wire))
+                .map(|record| engram_core::control::record_hash(&record))
+                .unwrap(),
+            "recovery must end with the persisted head EQUAL to the server's, \
+             reached through the authenticated sync rather than adopted"
+        );
+
+        // Settlement resolves by POSITION, and the distinction only becomes
+        // observable once a row exists at a seq the served chain does not
+        // cover. Added AFTER recovery on purpose: the projection folds over
+        // the pending set and refuses across a gap, so seeding this row
+        // earlier would suppress the very recovery being measured above.
+        let future_seq = state.enrollment().unwrap().control_seq + 5;
+        let future = engram_core::control::sign_record(
+            [0x77; 32],
+            future_seq,
+            &signer,
+            engram_core::control::RecordBody::GcPlan {
+                plan_digest: [0x6B; 32],
+                sweep_epoch: 11,
+                ts: 1_700_000_001_000,
+            },
+        );
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .put_pending_control_append(future_seq, &engram_core::control::record_to_bytes(&future))
+            .unwrap();
+        let _ = state.retire(&json!({
+            "workerUrl": cloud.base_url,
+            "phase": "q",
+        }));
+        let survived = state
+            .store
+            .as_ref()
+            .unwrap()
+            .pending_control_appends()
+            .unwrap();
+        assert!(
+            survived.iter().any(|(seq, _)| *seq == future_seq),
+            "an append above the server's head seq is still undecided and must \
+             survive settlement; only positions the served chain covers are \
+             resolved, got {:?}",
+            survived.iter().map(|(seq, _)| *seq).collect::<Vec<_>>()
+        );
+
+        // ARM 2 — same strand, same dead JWT, but the pending record is gone.
+        // Nothing local can derive the head, so the device must stay stuck:
+        // this is what proves arm 1 recovered BECAUSE of the pending record.
+        let (path2, state2) = ceremony_test_state();
+        state2.enroll(&json!({"localOnly": true})).unwrap();
+        let ks2 = state2.enrollment().unwrap();
+        let signer2 = ed25519_dalek::SigningKey::from_bytes(&ks2.device_seed);
+        let appended2 = engram_core::control::sign_record(
+            ks2.control_head,
+            ks2.control_seq + 1,
+            &signer2,
+            engram_core::control::RecordBody::GcPlan {
+                plan_digest: [0x5A; 32],
+                sweep_epoch: 9,
+                ts: 1_700_000_000_000,
+            },
+        );
+        let cloud2 = SimCloud::new(vec![
+            ks2.genesis_wire.clone(),
+            engram_core::control::record_to_bytes(&appended2),
+        ]);
+        cloud2.set_projection_eligible(ks2.device_pseudonym, [7u8; 16]);
+        // The ONLY difference from arm 1: no pending row was persisted.
+        cloud2.expire_account_jwt();
+        let stuck = state2.retire(&json!({
+            "workerUrl": cloud2.base_url,
+            "phase": "q",
+        }));
+        assert!(
+            matches!(&stuck, Err((code, _)) if code == "cloud_credential_failed"),
+            "without the pending record there is nothing to derive the head \
+             from, so the device must remain stranded: {stuck:?}"
+        );
+
+        drop(cloud);
+        drop(cloud2);
+        drop(state);
+        drop(state2);
+        let _ = std::fs::remove_dir_all(path);
+        let _ = std::fs::remove_dir_all(path2);
     }
 
     #[test]

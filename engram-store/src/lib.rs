@@ -339,6 +339,33 @@ const MIGRATIONS: &[Migration] = &[
         ALTER TABLE generations ADD COLUMN uploaded_objects INTEGER;
         "#,
     },
+    Migration {
+        version: 16,
+        statements: r#"
+        -- A control record this device signed and is about to append to the
+        -- server's chain, written BEFORE the append so it survives a failure
+        -- anywhere after it.
+        --
+        -- Two things depend on this row existing. Recovery: a device whose
+        -- append landed but whose local head did not advance is refused on
+        -- every signed request, and the only read that would teach it the new
+        -- head is itself gated by the credential it can no longer mint. Since
+        -- the device AUTHORED the record, it can compute the head that record
+        -- produces and retry the mint with it -- but only if the record
+        -- survived the process that failed. Diagnosis: without this row the
+        -- sole evidence that an append happened lives on the server, readable
+        -- only with the credential the append just invalidated.
+        --
+        -- Keyed by seq: the chain is linear, so one record per position, and
+        -- a retry that rebuilds the same position replaces rather than
+        -- accumulates.
+        CREATE TABLE pending_control_appends (
+            seq INTEGER PRIMARY KEY,
+            control_record BLOB NOT NULL,
+            created_at INTEGER NOT NULL
+        ) STRICT;
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1651,6 +1678,71 @@ impl EngramStore {
                     row.ack_through_seq as i64,
                     row.pub_ok.as_str()
                 ],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Record a signed control record BEFORE it is appended to the server's
+    /// chain. Must be durable before the append, not after: everything this
+    /// row protects against is a failure that happens once the append is
+    /// already in flight.
+    pub fn put_pending_control_append(
+        &self,
+        seq: u64,
+        control_record: &[u8],
+    ) -> Result<(), EngramStoreError> {
+        if control_record.is_empty() {
+            return Err(EngramStoreError::InvalidData(
+                "pending control append needs a record".into(),
+            ));
+        }
+        let seq = i64::try_from(seq).map_err(|_| {
+            EngramStoreError::InvalidData("control sequence exceeds SQLite's integer range".into())
+        })?;
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO pending_control_appends
+                 (seq, control_record, created_at) VALUES (?1, ?2, unixepoch())",
+                params![seq, control_record],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Every unconfirmed append, oldest position first. Ordered because the
+    /// caller folds record hashes along the chain and each record's hash is
+    /// the next one's parent.
+    pub fn pending_control_appends(&self) -> Result<Vec<(u64, Vec<u8>)>, EngramStoreError> {
+        let rows = self.inner.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT seq, control_record FROM pending_control_appends ORDER BY seq ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)? as u64, row.get::<_, Vec<u8>>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })?;
+        Ok(rows)
+    }
+
+    /// Clear appends up to and including `through_seq`. Called once a chain
+    /// sync has proven what the server actually holds, which is the only
+    /// evidence that settles whether an append landed.
+    pub fn clear_pending_control_appends(&self, through_seq: u64) -> Result<(), EngramStoreError> {
+        // SQLite integers are signed, so a bound above `i64::MAX` would wrap
+        // negative and silently match NOTHING -- a delete that deletes nothing
+        // while reporting success. Saturating keeps an out-of-range bound
+        // meaning "everything", which is the direction the caller intended.
+        let bound = i64::try_from(through_seq).unwrap_or(i64::MAX);
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "DELETE FROM pending_control_appends WHERE seq <= ?1",
+                params![bound],
             )?;
             Ok(())
         })?;
