@@ -3613,11 +3613,43 @@ impl EngramState {
             return;
         };
         let target = cloud::CloudTarget::new(worker_url, jwt, None);
-        let _ = self.attest_reseed_session_index(&target);
-        let Some(ks) = self.enrollment() else {
+        self.drive_session_scheduler_tick(store, rows, &target);
+    }
+
+    #[cfg(test)]
+    fn session_scheduler_tick_with_target(&self, target: &cloud::CloudTarget) {
+        let Some(store) = self.store.as_ref() else {
             return;
         };
-        let Ok(account_generation) = target.current_generation(&ks.account_id) else {
+        let Ok(_guard) = RunGuard::acquire(self, RunKind::Backup) else {
+            return;
+        };
+        let rows = match store.lease_states() {
+            Ok(rows) => rows,
+            Err(_) => return,
+        };
+        self.drive_session_scheduler_tick(store, rows, target);
+    }
+
+    fn drive_session_scheduler_tick(
+        &self,
+        store: &engram_store::EngramStore,
+        rows: Vec<engram_store::LeaseRow>,
+        target: &cloud::CloudTarget,
+    ) {
+        let account_generation = match self.attest_reseed_session_index(target) {
+            Ok(generation) => generation,
+            Err(_) => {
+                let Some(ks) = self.enrollment() else {
+                    return;
+                };
+                let Ok(generation) = target.current_generation(&ks.account_id) else {
+                    return;
+                };
+                generation
+            }
+        };
+        let Some(ks) = self.enrollment() else {
             return;
         };
         for row in rows
@@ -3637,7 +3669,7 @@ impl EngramState {
                 session::lease_driver::LeaseDriver::load(store, row.session_ref, transport)
             {
                 if driver.renew(std::time::Instant::now()).is_ok() {
-                    let _ = self.drive_session_writer(&target, &ks, row.session_ref, false);
+                    let _ = self.drive_session_writer(target, &ks, row.session_ref, false);
                 }
             }
         }
@@ -3646,7 +3678,7 @@ impl EngramState {
     fn attest_reseed_session_index(
         &self,
         target: &cloud::CloudTarget,
-    ) -> Result<bool, (String, String)> {
+    ) -> Result<u32, (String, String)> {
         let store = self.store.as_ref().ok_or((
             "no_storage".into(),
             "session root attestation requires the module store".into(),
@@ -3662,7 +3694,7 @@ impl EngramState {
             .account_state(ks.account_id)
             .map_err(|error| ("reseed_attest_failed".into(), format!("{error:?}")))?;
         if state["sessionIndexIncomplete"].as_bool() != Some(true) {
-            return Ok(false);
+            return Ok(state["generation"].as_u64().unwrap_or(0) as u32);
         }
 
         sync_chain(target, &ks, kf)?;
@@ -3678,6 +3710,8 @@ impl EngramState {
             .session_roots_attest(ks.account_id, ks.device_seed, ks.control_head, encoded)
             .map_err(|error| ("reseed_attest_failed".into(), format!("{error:?}")))?;
 
+        // The attestation mutates account state, so only a post-attestation
+        // generation may authorize the session registrations and lease work.
         let generation = target
             .current_generation(&ks.account_id)
             .map_err(|error| ("reseed_attest_failed".into(), format!("{error:?}")))?;
@@ -3699,7 +3733,7 @@ impl EngramState {
                 .session_register(ks.account_id, wire)
                 .map_err(|error| ("reseed_attest_failed".into(), format!("{error:?}")))?;
         }
-        Ok(true)
+        Ok(generation)
     }
 
     fn roots(&self, params: &serde_json::Value) -> Result<serde_json::Value, (String, String)> {
@@ -10390,6 +10424,80 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
+    #[test]
+    fn session_scheduler_tick_reads_complete_account_state_exactly_once() {
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        cloud.set_generation(7);
+        let target = cloud::CloudTarget::new(cloud.base_url.clone(), "sim-test-jwt".into(), None);
+
+        state.session_scheduler_tick_with_target(&target);
+
+        let requests = cloud.state_request_count();
+        assert!(
+            requests >= 1,
+            "control: the scheduler tick must reach account state, got {requests} requests"
+        );
+        assert_eq!(
+            requests, 1,
+            "a complete session index must reuse the attestation read's generation"
+        );
+
+        drop(target);
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn session_scheduler_tick_drives_leases_with_post_attestation_generation() {
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        let ks = state.enrollment().unwrap();
+        let session_ref = [0x51; 16];
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .put_lease_state(&engram_store::LeaseRow {
+                session_ref,
+                state: engram_store::LeaseState::Active,
+                classification_blob: None,
+                classification_term: Some(3),
+                classification_token_hash: Some([0x52; 32]),
+                classification_cloud_durable: Some(true),
+                pub_ok: engram_store::LeasePubOk::Ok,
+                last_token_hash: Some([0x52; 32]),
+                acquire_id: None,
+                ack_through_seq: 0,
+            })
+            .unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        cloud.set_generation(41);
+        cloud.set_session_index_incomplete(true);
+        let target = cloud::CloudTarget::new(cloud.base_url.clone(), "sim-test-jwt".into(), None);
+
+        state.session_scheduler_tick_with_target(&target);
+
+        assert_eq!(
+            cloud.session_roots_attest_count(),
+            1,
+            "an incomplete session index must still be attested"
+        );
+        assert_eq!(
+            cloud.lease_generations(),
+            vec![42],
+            "lease renewal must use the generation after attestation mutates account state"
+        );
+
+        drop(target);
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
     fn chain_with_remote_advance(ks: &keystore::Keystore) -> (Vec<Vec<u8>>, [u8; 32]) {
         let genesis = engram_core::control::record_from_bytes(&ks.genesis_wire).unwrap();
         let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
@@ -13057,11 +13165,16 @@ mod tests {
     /// never-converging retry as correct.
     type SimIntents = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, [u8; 16]>>>;
     type SimProjection = std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
+    type SimLeaseGenerations = std::sync::Arc<std::sync::Mutex<Vec<u32>>>;
 
     struct SimCloud {
         base_url: String,
         chain: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
         requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        state_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        session_index_incomplete: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        session_roots_attests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        lease_generations: SimLeaseGenerations,
         /// Worker-token mints served, incremented on every `/device-auth` hit.
         mints: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         bearers: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -13107,6 +13220,11 @@ mod tests {
             let address = listener.local_addr().unwrap();
             let chain = std::sync::Arc::new(std::sync::Mutex::new(chain));
             let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let state_requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let session_index_incomplete = std::sync::Arc::new(AtomicBool::new(false));
+            let session_roots_attests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let lease_generations: SimLeaseGenerations =
+                std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let mints = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let bearers = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let head = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -13125,6 +13243,10 @@ mod tests {
             let stop = std::sync::Arc::new(AtomicBool::new(false));
             let thread_chain = std::sync::Arc::clone(&chain);
             let thread_requests = std::sync::Arc::clone(&requests);
+            let thread_state_requests = std::sync::Arc::clone(&state_requests);
+            let thread_session_index_incomplete = std::sync::Arc::clone(&session_index_incomplete);
+            let thread_session_roots_attests = std::sync::Arc::clone(&session_roots_attests);
+            let thread_lease_generations = std::sync::Arc::clone(&lease_generations);
             let thread_mints = std::sync::Arc::clone(&mints);
             let thread_bearers = std::sync::Arc::clone(&bearers);
             let thread_head = std::sync::Arc::clone(&head);
@@ -13145,6 +13267,10 @@ mod tests {
                             stream,
                             &thread_chain,
                             &thread_requests,
+                            &thread_state_requests,
+                            &thread_session_index_incomplete,
+                            &thread_session_roots_attests,
+                            &thread_lease_generations,
                             &thread_mints,
                             &thread_bearers,
                             &thread_head,
@@ -13172,6 +13298,10 @@ mod tests {
                 base_url: format!("http://{address}"),
                 chain,
                 requests,
+                state_requests,
+                session_index_incomplete,
+                session_roots_attests,
+                lease_generations,
                 mints,
                 bearers,
                 head,
@@ -13246,6 +13376,25 @@ mod tests {
             self.requests.load(std::sync::atomic::Ordering::Acquire)
         }
 
+        fn state_request_count(&self) -> usize {
+            self.state_requests
+                .load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        fn set_session_index_incomplete(&self, incomplete: bool) {
+            self.session_index_incomplete
+                .store(incomplete, std::sync::atomic::Ordering::Release);
+        }
+
+        fn session_roots_attest_count(&self) -> usize {
+            self.session_roots_attests
+                .load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        fn lease_generations(&self) -> Vec<u32> {
+            self.lease_generations.lock().unwrap().clone()
+        }
+
         /// Worker-token mints served. Each `CloudTarget` construction mints
         /// once, so this counts how many targets an operation built.
         fn mint_count(&self) -> usize {
@@ -13311,6 +13460,10 @@ mod tests {
         mut stream: std::net::TcpStream,
         chain: &std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
         requests: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        state_requests: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        session_index_incomplete: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        session_roots_attests: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        lease_generations: &SimLeaseGenerations,
         mints: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
         bearers: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         head: &SimPublishedHead,
@@ -13529,6 +13682,7 @@ mod tests {
                 )
             }
         } else if path.contains("/state") {
+            state_requests.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             let heads = head
                 .lock()
                 .unwrap()
@@ -13538,7 +13692,8 @@ mod tests {
                 200,
                 serde_json::to_vec(&json!({
                     "generation": generation.load(std::sync::atomic::Ordering::Acquire),
-                    "sessionIndexIncomplete": false,
+                    "sessionIndexIncomplete": session_index_incomplete
+                        .load(std::sync::atomic::Ordering::Acquire),
                     "heads": heads,
                 }))
                 .unwrap(),
@@ -13550,6 +13705,24 @@ mod tests {
                 body.extend_from_slice(record);
             }
             (200, body)
+        } else if path.contains("/authorize-session-op") {
+            let signed = request
+                .get(header_end..)
+                .and_then(|body| body.get(..4))
+                .and_then(|prefix| prefix.try_into().ok())
+                .map(u32::from_le_bytes)
+                .map(|length| length as usize)
+                .and_then(|length| request.get(header_end + 4..header_end + 4 + length))
+                .and_then(engram_core::signed_req::req_from_bytes);
+            if let Some(signed) = signed
+                .filter(|signed| signed.operation == engram_core::signed_req::Operation::LeaseRenew)
+            {
+                lease_generations
+                    .lock()
+                    .unwrap()
+                    .push(signed.account_generation);
+            }
+            (409, br#"{"code":"simulated_lease_stop"}"#.to_vec())
         } else if path.contains("/op") {
             // Test injection: yank a staged wire after intent binding so the
             // subsequent PUT loop exercises mid-stream staging_missing.
@@ -13629,6 +13802,11 @@ mod tests {
                 .and_then(|length| body.get(4..4 + length))
                 .and_then(engram_core::signed_req::req_from_bytes)
                 .map(|request| request.operation as u8);
+            if operation == Some(engram_core::signed_req::Operation::SessionRootsAttest as u8) {
+                session_roots_attests.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                session_index_incomplete.store(false, std::sync::atomic::Ordering::Release);
+            }
             match operation {
                 // LeaseAcquire: the sweeper needs an epoch and a cutoff.
                 Some(7) => (
