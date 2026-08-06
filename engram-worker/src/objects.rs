@@ -131,13 +131,14 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
     }
 
     let digest = *blake3::hash(&body).as_bytes();
+    let body_len = body.len() as u64;
     let binding = serde_json::json!({
         "accountGeneration": account_generation,
         "objectId": object_id,
         "pubId": pub_id,
         "attempt": attempt.unwrap_or(0),
         "objectType": object_type,
-        "bytes": body.len() as u64,
+        "bytes": body_len,
         "wireB3": hex(&digest),
         "nowDoMs": worker::Date::now().as_millis(),
         "sessionRef": session_ref.map(|value| hex(&value)),
@@ -152,7 +153,7 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
     let mut r2_class_b_ops: u64 = 0;
     if claim_state == "already_live" {
         r2_class_b_ops = 1;
-        if !exact_r2_binding(&bucket(env)?, &key, object_type, body.len() as u64, &digest).await? {
+        if !exact_r2_binding(&bucket(env)?, &key, object_type, body_len, &digest).await? {
             return Response::error("registered object does not match R2 bytes", 409);
         }
     } else if matches!(claim_state, "claimed" | "retry_pending") {
@@ -170,7 +171,7 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
             metadata.insert("attempt".to_string(), attempt.unwrap().to_string());
         }
         let written = bucket(env)?
-            .put(&key, body.clone())
+            .put(&key, body)
             .only_if(Conditional {
                 etag_does_not_match: Some("*".to_string()),
                 ..Default::default()
@@ -180,9 +181,7 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
             .await?;
         if written.is_none() {
             r2_class_b_ops = r2_class_b_ops.saturating_add(1);
-            if !exact_r2_binding(&bucket(env)?, &key, object_type, body.len() as u64, &digest)
-                .await?
-            {
+            if !exact_r2_binding(&bucket(env)?, &key, object_type, body_len, &digest).await? {
                 return Response::error("object id already bound to different bytes", 409);
             }
         }
