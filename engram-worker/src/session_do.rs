@@ -82,6 +82,22 @@ async fn execute_read_status<B: ReadStatusGateway>(backend: &B) -> Result<serde_
     Ok(payload)
 }
 
+async fn execute_read_token<B: ReadStatusGateway>(backend: &B) -> Result<serde_json::Value> {
+    let gateway = backend.checkout_status_gateway().await?;
+    let state = gateway.state();
+    let payload = serde_json::json!({
+        "current": state.current_blob.as_deref().map(hex),
+        "predecessor": state.predecessor_blob.as_deref().map(hex),
+        "currentHeader": state.current_header.as_deref().map(hex),
+        "predecessorHeader": state.predecessor_header.as_deref().map(hex),
+        "headerInterval": state.header_interval.iter().map(|row| hex(row)).collect::<Vec<_>>(),
+    });
+
+    // Response construction may fail, so return cache ownership before it runs.
+    backend.ready_status_gateway(gateway);
+    Ok(payload)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct KeyPush {
@@ -332,15 +348,8 @@ impl EngramSessionDo {
     }
 
     async fn read_token(&self) -> Result<Response> {
-        self.drop_cache();
-        let view = session_sql_state::load(&self.state).await?.snapshot();
-        Response::from_json(&serde_json::json!({
-            "current": view.current_blob.as_deref().map(hex),
-            "predecessor": view.predecessor_blob.as_deref().map(hex),
-            "currentHeader": view.current_header.as_deref().map(hex),
-            "predecessorHeader": view.predecessor_header.as_deref().map(hex),
-            "headerInterval": view.header_interval.iter().map(|row| hex(row)).collect::<Vec<_>>(),
-        }))
+        let payload = execute_read_token(self).await?;
+        Response::from_json(&payload)
     }
 
     async fn deliver_settlement(
@@ -467,7 +476,10 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{checkout_cached_gateway, execute_read_status, CacheState, ReadStatusGateway};
+    use super::{
+        checkout_cached_gateway, execute_read_status, execute_read_token, CacheState,
+        ReadStatusGateway,
+    };
     use engram_core::cloud::session_gateway::{GatewayState, SessionGateway};
     use std::cell::{Cell, RefCell};
     use worker::{Error, Result};
@@ -598,6 +610,61 @@ mod tests {
 
         let payload = futures_executor::block_on(execute_read_status(&backend)).unwrap();
         assert_eq!(payload["term"], 0);
+        assert_eq!(backend.hydrations.get(), 1);
+        assert!(backend.is_ready());
+    }
+
+    #[test]
+    fn token_handler_reuses_one_hydration_across_consecutive_reads() {
+        let backend = TestSessionGateway::new();
+
+        let (first, second) = futures_executor::block_on(async {
+            let first = execute_read_token(&backend).await.unwrap();
+            let second = execute_read_token(&backend).await.unwrap();
+            (first, second)
+        });
+
+        assert_eq!(second, first);
+        let hydrations = backend.hydrations.get();
+        assert!(
+            hydrations >= 1,
+            "the token handler must execute the cold hydration path"
+        );
+        assert_eq!(
+            hydrations, 1,
+            "the second token read must reuse the ready gateway"
+        );
+        assert!(backend.is_ready());
+    }
+
+    #[test]
+    fn mutation_reuses_the_gateway_left_by_a_token_read() {
+        let backend = TestSessionGateway::new();
+
+        futures_executor::block_on(async {
+            execute_read_token(&backend).await.unwrap();
+            backend.mutate_claim_seq(7).await.unwrap();
+        });
+
+        assert_eq!(
+            backend.hydrations.get(),
+            1,
+            "a mutation after a token read must not rehydrate durable state"
+        );
+        assert!(backend.is_ready());
+    }
+
+    #[test]
+    fn token_handler_reentry_refuses_then_self_heals_from_cold() {
+        let backend = TestSessionGateway::new();
+        *backend.cache.borrow_mut() = CacheState::CheckedOut;
+
+        let error = futures_executor::block_on(execute_read_token(&backend)).unwrap_err();
+        assert!(format!("{error:?}").contains("session cache re-entry during checkout"));
+        assert!(backend.is_cold());
+
+        let payload = futures_executor::block_on(execute_read_token(&backend)).unwrap();
+        assert!(payload["current"].is_null());
         assert_eq!(backend.hydrations.get(), 1);
         assert!(backend.is_ready());
     }
