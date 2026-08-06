@@ -8812,6 +8812,12 @@ fn log_cloud_quota(state: &EngramState) {
         Err(e) => eprintln!("engram: quota diagnostic failed: {e:?}"),
     }
 }
+const GC_QUARANTINE_INTERVAL_SECS: u64 = 7 * 24 * 60 * 60;
+
+fn gc_quarantine_due(now_unix: u64, completed_at_unix: i64) -> bool {
+    now_unix.saturating_sub(completed_at_unix as u64) >= GC_QUARANTINE_INTERVAL_SECS
+}
+
 async fn scheduler_loop(state: Arc<EngramState>) {
     const SAMPLE_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
     loop {
@@ -8850,12 +8856,7 @@ async fn scheduler_loop(state: Arc<EngramState>) {
             .store
             .as_ref()
             .and_then(|store| store.latest_gc_sweep(1).ok().flatten())
-            .map(|row| {
-                now_unix
-                    .saturating_mul(1000)
-                    .saturating_sub(row.completed_at as u64)
-                    >= 7 * 24 * 60 * 60 * 1000
-            })
+            .map(|row| gc_quarantine_due(now_unix, row.completed_at))
             .unwrap_or(true);
         let inputs = engram_core::scheduler::SchedulerInputs {
             now_ms: now_unix * 1000,
@@ -9912,6 +9913,21 @@ impl Error for ModuleError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase_q_due_uses_sweep_age_in_seconds() {
+        let now_unix = 1_800_000_000u64;
+        let completed_at = |days_ago: i64| now_unix as i64 - days_ago * 24 * 60 * 60;
+
+        assert!(
+            !gc_quarantine_due(now_unix, completed_at(0)),
+            "a sweep recorded now is not due"
+        );
+        assert!(
+            gc_quarantine_due(now_unix, completed_at(8)),
+            "a sweep recorded eight days ago is due"
+        );
+    }
 
     #[test]
     fn saturation_status_renders_insufficient_data_as_unknown_not_zero() {
