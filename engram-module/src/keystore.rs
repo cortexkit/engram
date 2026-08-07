@@ -83,6 +83,11 @@ pub struct Keystore {
     /// local-only mode until the user explicitly enrolls again.
     #[serde(default)]
     pub cloud_purged: bool,
+    /// True only after the caller explicitly re-entered the genesis recovery
+    /// code. Older keystores lack this field and therefore remain honestly
+    /// unconfirmed instead of pretending their unjournalled code is recoverable.
+    #[serde(default)]
+    pub genesis_recovery_confirmed: bool,
 }
 
 impl Drop for Keystore {
@@ -189,6 +194,7 @@ impl KeystoreFile {
             wrapper_wire: out.wrapper_wire.clone(),
             roster_devices: vec![(out.device_key.verifying_key().to_bytes(), device_pseudonym)],
             cloud_purged: false,
+            genesis_recovery_confirmed: false,
             account_generation: 0,
         };
         self.write_new(&ks)
@@ -336,6 +342,23 @@ impl KeystoreFile {
             return Err(KeystoreError::Malformed);
         };
         ks.cloud_purged = true;
+        self.write_existing(&ks)
+    }
+
+    /// Persist typed confirmation before the SQLite pending row is removed.
+    /// Reapplying confirmation is idempotent so a failed row cleanup can retry.
+    pub fn confirm_genesis_recovery(&self, account_id: [u8; 16]) -> Result<(), KeystoreError> {
+        let _guard = mutation_guard();
+        let Some(mut ks) = self.load()? else {
+            return Err(KeystoreError::Malformed);
+        };
+        if ks.account_id != account_id {
+            return Err(KeystoreError::Malformed);
+        }
+        if ks.genesis_recovery_confirmed {
+            return Ok(());
+        }
+        ks.genesis_recovery_confirmed = true;
         self.write_existing(&ks)
     }
 
