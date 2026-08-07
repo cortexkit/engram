@@ -55,7 +55,7 @@
 - `engram-core/src/jwt.rs`: JWKS validation (refusing duplicate `kid`), JWT token verification with profile-bound minted lifetime ceiling checks and zero time skew tolerance, and engram-enable attestation decoding.
 - `engram-core/src/worker_token.rs`: Standing device-key worker token minting, lifetime management, and claims verification.
 - `engram-core/src/cloud/gateway.rs`: Account gateway state machine enforcing signed mutations, CAS head advancement, publication reservation settlement, retention schedules, and paged snapshot generation.
-- `engram-module/src/keystore.rs`: Local key custodian storing device keys, BMK, recovery wrappers, and learned account generation for worker token signing.
+- `engram-module/src/keystore.rs`: Local key custodian storing device keys, BMK, recovery wrappers, and learned account generation for worker token signing, using `KEYSTORE_MUTATION_LOCK` process serialization.
 - `engram-core/src/cloud/session_gateway.rs`: Authority for lease, token-CAS, and outbox semantics.
 - `engram-module/src/session/lease_driver.rs`: Durable driver for the session lease machine.
 - `engram-worker/src/auth.rs`: Authentication utilities, URL-only JWKS fetching (with single forced refetch on unknown `kid`), envelope freshness window capping, typ header validation, credential denial rules, and attestation enforcement.
@@ -64,6 +64,7 @@
 - `engram-worker/src/sql_state.rs`: SQLite persistence layout for Account Durable Object state.
 - `engram-worker/METERING.md`: Account-scoped cloud usage metering registry and state specification.
 - `RETENTION_TRACEABILITY.md`: Traceability matrix mapping all 23 retention contract obligations to gateway schedule tests and module surfaces.
+- `SCHEMAS.stage2.md`: Stage-2 management operation request/response JSON schemas specification.
 
 **Tests:**
 - `engram-core/tests/golden_vectors.rs`: Vector assertions matching frozen schema states.

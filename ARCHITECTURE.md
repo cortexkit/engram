@@ -46,7 +46,7 @@
 
 1. Discover capture plans by scanning `<data_home>/cortexkit/<module_id>/engram-catalog.json` — `engram-module/src/fleet.rs`
 2. Sample power state and network class to determine capture decisions (`Decision::RunFull` vs `RunIncrements`) and upload gates — `engram-core/src/scheduler.rs`. Drain any backlogged unpublished generations (`unpublished_count() >= 1`) oldest-first every scheduler tick before capture, self-deleting unpublishable pin-refused generations. Skip capture if 3 or more staged-unpublished generations remain in backpressure (`unpublished_count() >= 3`), reporting status as `degraded` in `backup.status` to name the halted capture loop (with health snapshot refreshed asynchronously on scheduler ticks via the blocking pool) — `engram-module/src/main.rs`. Reset the local `DedupMap` strictly to the published head entries on every capture to reflect cloud-live objects and prevent map poisoning from failed publish attempts — `engram-module/src/main.rs`
-3. Walk catalog file trees (failing the generation if a declared `PORTABLE` path is absent, while skipping absent `DEVICE_LOCAL` paths), perform CDC chunking, compress via Zstd, encrypt under derived keys, write encrypted chunks to the staging folder, and execute a single batch fsync barrier over the staged chunk set and staging directory before writing the staging journal — `engram-core/src/staging.rs` & `engram-core/src/capture_db.rs`
+3. Walk catalog file trees (refusing symlinks at filetree capture roots before walking descendants, failing the generation if a declared `PORTABLE` path is absent, while skipping absent `DEVICE_LOCAL` paths), perform CDC chunking, compress via Zstd, encrypt under derived keys, write encrypted chunks to the staging folder, and execute a single batch fsync barrier over the staged chunk set and staging directory before writing the staging journal — `engram-core/src/staging.rs` & `engram-core/src/capture_db.rs`
 4. Encrypt and write staging metadata to the local staging journal — `engram-core/src/staging.rs`
 5. Move the staging journal from the staging folder to the SQLite `staging_journal` table — `engram-store/src/lib.rs`
 
@@ -86,7 +86,7 @@
 3. Identify candidate dead chunk objects (present in cloud snapshot but absent in the live set) and ensure they are not protected or pinned — `engram-module/src/main.rs`
 4. Stage the GC sweep plan locally by writing to the Write-Ahead Log (`gc_plan_wal` table in `engram-store/src/lib.rs`) with state `PREPARED`.
 5. Upload the plan preimage to R2 under `{account}/gc-plan/{digest}` (capped at 64 preimages per account, with a 90-day sweep age) and transition WAL to `PreimageStored` — `engram-module/src/main.rs`
-6. Append a `GC_PLAN_SUBMIT` record to the control chain, and transition WAL to `RecordCommitted` — `engram-module/src/main.rs`. Operations that mutate durable server state enforce the head-reconciliation invariant, reconciling local control head state before returning on all paths including submit errors — `engram-module/src/cloud.rs` & `engram-module/src/main.rs`.
+6. Append a `GC_PLAN_SUBMIT` record to the control chain (persisting signed control records locally before remote append), and transition WAL to `RecordCommitted` — `engram-module/src/main.rs`. Operations that mutate durable server state enforce the head-reconciliation invariant, reconciling local control head state before returning on all paths including submit errors — `engram-module/src/cloud.rs` & `engram-module/src/main.rs`.
 7. Submit the plan to the Account DO, which validates it against the uploaded preimage, moves the candidates to `Quarantined` state (Phase 1) or `DeletePending` queue (Phase 2), and transitions WAL to `Applied` — `engram-core/src/cloud/gateway.rs` & `engram-module/src/main.rs`
 8. In Phase 2, quarantined candidates older than the grace period (`GC_GRACE_MS` = 21 days) are added to R2 delete queue (`pending_r2_delete`) and deleted in batches via `/gc-delete` edge endpoint — `engram-worker/src/account_do.rs`
 9. Write-Ahead recovery is performed at startup: WAL rows in non-terminal states are replayed/drained to completion or marked `Abandoned` / `Orphaned` — `engram-module/src/main.rs`
@@ -120,7 +120,7 @@
 **Control Chain:**
 - Purpose: Serves as a signed hash-chain ledger that tracks account membership, keyset epochs, recovery keys, and GC visibility.
 - Location: `engram-core/src/control.rs`, `engram-core/src/signed_req.rs`
-- Pattern: Cryptographic signed append-only chain replayed into a Roster State Machine. Refuses `RecoveryReset` operations that reuse an already enrolled device key or pseudonym. Signed request envelope verification evaluates control head staleness before checking roster membership to prevent unauthenticated callers or replayed envelopes from probing device key enrollment.
+- Pattern: Cryptographic signed append-only chain replayed into a Roster State Machine. Refuses `RecoveryReset` operations that reuse an already enrolled device key or pseudonym. Signed request envelope verification evaluates control head staleness before checking roster membership to prevent unauthenticated callers or replayed envelopes from probing device key enrollment. Control records are persisted locally before remote append, allowing stranded devices to compute a projected head (`projected_head`) over unconfirmed local appends to self-heal worker token minting.
 
 **Gateway / Durable Object State:**
 - Purpose: Serves as the cloud-side linearization point enforcing signed mutations, CAS headers, quota verification, and idempotency.
@@ -130,12 +130,17 @@
 **Session Gateway & Lease:**
 - Purpose: Enforces exclusive lease acquisition, token Check-And-Set (CAS), and outbox message settlement for a device's session.
 - Location: `engram-core/src/cloud/session_gateway.rs`, `engram-worker/src/session_do.rs`, `engram-module/src/session/lease_driver.rs`, `engram-module/src/session/writer.rs`
-- Pattern: Leased writer pattern where `LeaseDriver` maintains a pure state machine lease over cloud session Durable Objects (`EngramSessionDo`). The `WriterLoop` acts as a barrier-first loop flushing state to cloud tails, packing WAL sequences under a 3 MiB budget. The lease transitions from `TakeoverVerify` to `Active` (opening the writer gate) only after completing verification against the roster and verifying remaining quota headroom. Token CAS requests containing a `FoldMarker` archive prior header intervals in `header_archives` (excluding the fold header to avoid self-referential sealed archives), and clear the interval to start a new one. The N8 outstanding-op loop is resolved by returning the authorization sequence from the publisher and using it as the next CAS's `ack_through_seq`. Settlements update both the session index and its load-checked recovery records mirror atomically.
+- Pattern: Leased writer pattern where `LeaseDriver` maintains a pure state machine lease over cloud session Durable Objects (`EngramSessionDo`). The `WriterLoop` acts as a barrier-first loop flushing state to cloud tails, packing WAL sequences under a 3 MiB budget. The lease transitions from `TakeoverVerify` to `Active` (opening the writer gate) only after completing verification against the roster and verifying remaining quota headroom. Transient lease renewal failures set `RenewalHalfTtl` and state to `Uncertain`, which is reconciled by signed readback. Token CAS requests containing a `FoldMarker` archive prior header intervals append-only in `header_archives` (excluding the fold header to avoid self-referential sealed archives), and clear the interval to start a new one. Burned-handle tombstones are pruned once the underlying credential is dead. Settlements update both the session index and its load-checked recovery records mirror atomically.
 
 **Garbage Collection WAL:**
 - Purpose: Ensures atomicity and durability of garbage collection phases across local and cloud state transitions.
 - Location: `engram-store/src/lib.rs`, `engram-module/src/main.rs`
 - Pattern: Write-Ahead Log (WAL) tracking GC plan states (`Prepared` -> `PreimageStored` -> `RecordCommitted` -> `Applied` / `Abandoned` / `Orphaned`).
+
+**Key Rotation WAL:**
+- Purpose: Ensures key rotation state machine mutations survive process crashes and network retries without storing plain text BMKs or recovery codes on disk.
+- Location: `engram-store/src/lib.rs`, `engram-module/src/main.rs`, `engram-module/src/keystore.rs`
+- Pattern: Write-Ahead Log (`rotation_wal` table in `engram-store`) persisting a non-secret PRF derivation seed and signed intent before remote append. Resumed rotation attempts re-derive BMK and recovery material via BLAKE3 PRF keyed by `device_seed` from the local 0600 keystore, guaranteeing atomic resumption without secret exposure on disk. Keystore read-modify-write operations are serialized using `KEYSTORE_MUTATION_LOCK` process mutex.
 
 **Restore Engine:**
 - Purpose: Orchestrates filesystem restoration, swap renames, undo-parks, and crash-resilient rollback journaling.
