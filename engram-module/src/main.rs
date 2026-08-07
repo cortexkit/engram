@@ -2135,7 +2135,20 @@ impl EngramState {
                 "cloud_required".into(),
                 "resuming key rotation requires the cloud control plane".into(),
             ))?;
-            return self.resume_rotation(&ks, kf, store, &target, wal);
+            let result = self.resume_rotation(&ks, kf, store, &target, wal);
+            if result.is_ok() {
+                let control_seq = self
+                    .enrollment()
+                    .ok_or((
+                        "keystore_failed".into(),
+                        "keystore disappeared after key rotation".into(),
+                    ))?
+                    .control_seq;
+                store
+                    .clear_pending_control_appends(control_seq)
+                    .map_err(store_error)?;
+            }
+            return result;
         }
         if let Some(pending) = store.pending_recovery_confirm().map_err(store_error)? {
             if pending.key_epoch == 0 {
@@ -2144,6 +2157,9 @@ impl EngramState {
                     "confirm the genesis recovery code before rotating account keys".into(),
                 ));
             }
+            store
+                .clear_pending_control_appends(ks.control_seq)
+                .map_err(store_error)?;
             return pending_rotation_response(&ks, &pending);
         }
         if ks.cloud_purged && cloud_target(params).is_some() {
@@ -2152,10 +2168,6 @@ impl EngramState {
                 "cloud backups were purged; this operation is local-only".into(),
             ));
         }
-        let target = cloud_worker_target(params, &ks).ok_or((
-            "cloud_credential_failed".into(),
-            "revocation requires a worker token".into(),
-        ))?;
         let pseudonym = params["devicePseudonym"]
             .as_str()
             .and_then(hex_to_16)
@@ -2163,18 +2175,61 @@ impl EngramState {
                 "invalid_request".into(),
                 "devicePseudonym must be 32 hex chars".into(),
             ))?;
-        let chain = decode_verified_chain(
+        let target = cloud_target(params).ok_or((
+            "cloud_credential_failed".into(),
+            "revocation requires the cloud control plane".into(),
+        ))?;
+        // A landed append can move the server past the keystore's head. The
+        // durable pending chain is the only safe alternate head to present.
+        let mut worker_token_ready = target.ensure_worker_token(&ks).is_ok();
+        if !worker_token_ready {
+            if let Some(projected) = projected_control_head(store, &ks) {
+                worker_token_ready = target.mint_with_projected_head(&ks, projected).is_ok();
+            }
+        }
+
+        let mut chain = decode_verified_chain(
             &target
                 .get_chain(&ks.account_id, 0)
                 .map_err(cloud_route_error)?,
         )?;
-        let roster = engram_core::control::verify_chain(&chain)
+        let mut roster = engram_core::control::verify_chain(&chain)
             .map_err(|e| ("chain_invalid".into(), format!("{e:?}")))?;
-        let revoked_pubkey = roster
-            .devices
-            .iter()
-            .find(|(_, value)| **value == pseudonym)
-            .map(|(key, _)| *key)
+        // A confirmed revoke removes the target from the current roster. Resume
+        // that state only when an exact durable record identifies the operation;
+        // its parent roster proves which pseudonym the removed key belonged to.
+        let pending_revoke = store
+            .pending_control_appends()
+            .map_err(store_error)?
+            .into_iter()
+            .find_map(|(seq, wire)| {
+                let record = engram_core::control::record_from_bytes(&wire)?;
+                let revoked_pubkey = match record.body {
+                    engram_core::control::RecordBody::RosterRevoke { revoked_pubkey, .. } => {
+                        revoked_pubkey
+                    }
+                    _ => return None,
+                };
+                if record.seq != seq {
+                    return None;
+                }
+                let before = engram_core::control::roster_at(&chain, record.parent).ok()?;
+                (before.devices.get(&revoked_pubkey) == Some(&pseudonym)).then_some((
+                    record,
+                    wire,
+                    revoked_pubkey,
+                ))
+            });
+        let revoked_pubkey = pending_revoke
+            .as_ref()
+            .map(|(_, _, revoked_pubkey)| *revoked_pubkey)
+            .or_else(|| {
+                roster
+                    .devices
+                    .iter()
+                    .find(|(_, value)| **value == pseudonym)
+                    .map(|(key, _)| *key)
+            })
             .ok_or((
                 "device_not_found".into(),
                 "device pseudonym is not in the current roster".into(),
@@ -2188,13 +2243,125 @@ impl EngramState {
                 "a remaining device cannot revoke itself".into(),
             ));
         }
-        let prior_revoke = chain.iter().find_map(|record| match record.body {
+        let mut prior_revoke = chain.iter().find_map(|record| match record.body {
             engram_core::control::RecordBody::RosterRevoke {
                 revoked_pubkey: key,
                 ..
             } if key == revoked_pubkey => Some(record.seq),
             _ => None,
         });
+        let witnessed_revoke_landed = pending_revoke.as_ref().is_some_and(|(_, wire, _)| {
+            chain
+                .iter()
+                .any(|record| engram_core::control::record_to_bytes(record) == *wire)
+        });
+
+        if prior_revoke.is_none() || (pending_revoke.is_some() && !witnessed_revoke_landed) {
+            if !worker_token_ready {
+                return Err((
+                    "cloud_credential_failed".into(),
+                    "revocation requires a worker token".into(),
+                ));
+            }
+            let (revoke, revoke_wire) = if let Some((record, wire, _)) = pending_revoke {
+                (record, wire)
+            } else {
+                let reason_class = params["reasonClass"]
+                    .as_u64()
+                    .unwrap_or(1)
+                    .min(u8::MAX as u64) as u8;
+                let record = engram_core::control::sign_record(
+                    roster.head,
+                    roster.head_seq + 1,
+                    &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
+                    engram_core::control::RecordBody::RosterRevoke {
+                        revoked_pubkey,
+                        reason_class,
+                        ts: now_micros(),
+                    },
+                );
+                let wire = engram_core::control::record_to_bytes(&record);
+                // Persist the exact revoke record before sending. If transport
+                // fails, this saved record is what identifies the uncertain append.
+                store
+                    .put_pending_control_append(record.seq, &wire)
+                    .map_err(store_error)?;
+                (record, wire)
+            };
+            // Read back after every send outcome. Rotation is permitted only by
+            // the verified chain, never by an HTTP success or failure alone.
+            let append_error = target
+                .control_append(
+                    ks.account_id,
+                    &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
+                    revoke.parent,
+                    revoke_wire.clone(),
+                )
+                .err()
+                .map(|error| format!("{error:?}"));
+            let reconciliation = target
+                .get_chain(&ks.account_id, 0)
+                .map_err(cloud_route_error)
+                .and_then(|wires| {
+                    let chain = decode_verified_chain(&wires)?;
+                    let roster = engram_core::control::verify_chain(&chain)
+                        .map_err(|error| ("chain_invalid".into(), format!("{error:?}")))?;
+                    Ok((chain, roster))
+                });
+            let (fresh_chain, fresh_roster) = reconciliation.map_err(|error| {
+                (
+                    "revoke_reconcile_failed".into(),
+                    match append_error.as_deref() {
+                        Some(append) => format!(
+                            "ROSTER_REVOKE send was uncertain ({append}) and chain readback failed: {}: {}",
+                            error.0, error.1
+                        ),
+                        None => format!(
+                            "ROSTER_REVOKE send succeeded but chain readback failed: {}: {}",
+                            error.0, error.1
+                        ),
+                    },
+                )
+            })?;
+            chain = fresh_chain;
+            roster = fresh_roster;
+            let landed = chain
+                .iter()
+                .any(|record| engram_core::control::record_to_bytes(record) == revoke_wire);
+            if !landed {
+                if roster.head_seq > ks.control_seq {
+                    kf.advance_control_root_with_roster(
+                        roster.head,
+                        roster.head_seq,
+                        roster
+                            .devices
+                            .iter()
+                            .map(|(pubkey, pseudonym)| (*pubkey, *pseudonym))
+                            .collect(),
+                    )
+                    .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
+                }
+                store
+                    .clear_pending_control_appends(roster.head_seq)
+                    .map_err(store_error)?;
+                return Err((
+                    "revoke_not_committed".into(),
+                    append_error.map_or_else(
+                        || {
+                            "the server acknowledged ROSTER_REVOKE but verified chain readback did not contain it"
+                                .into()
+                        },
+                        |append| {
+                            format!(
+                                "ROSTER_REVOKE send failed ({append}) and verified chain readback confirms it did not land"
+                            )
+                        },
+                    ),
+                ));
+            }
+            prior_revoke = Some(revoke.seq);
+        }
+
         let rotation_after = prior_revoke.is_some_and(|seq| {
             chain.iter().any(|record| {
                 record.seq > seq
@@ -2204,62 +2371,48 @@ impl EngramState {
                     )
             })
         });
-        if prior_revoke.is_none() {
-            let reason_class = params["reasonClass"]
-                .as_u64()
-                .unwrap_or(1)
-                .min(u8::MAX as u64) as u8;
-            let revoke = engram_core::control::sign_record(
+        if params["declineRotation"].as_bool() == Some(true) || rotation_after {
+            kf.advance_control_root_with_roster(
                 roster.head,
-                roster.head_seq + 1,
-                &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
-                engram_core::control::RecordBody::RosterRevoke {
-                    revoked_pubkey,
-                    reason_class,
-                    ts: now_micros(),
-                },
-            );
-            target
-                .control_append(
-                    ks.account_id,
-                    &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
-                    roster.head,
-                    engram_core::control::record_to_bytes(&revoke),
-                )
-                .map_err(cloud_route_error)?;
-        }
-        let after_revoke = decode_verified_chain(
-            &target
-                .get_chain(&ks.account_id, 0)
-                .map_err(cloud_route_error)?,
-        )?;
-        let revoke_roster = engram_core::control::verify_chain(&after_revoke)
-            .map_err(|e| ("chain_invalid".into(), format!("{e:?}")))?;
-        kf.advance_control_root_with_roster(
-            revoke_roster.head,
-            revoke_roster.head_seq,
-            revoke_roster
-                .devices
-                .iter()
-                .map(|(pk, ps)| (*pk, *ps))
-                .collect(),
-        )
-        .map_err(|e| ("keystore_failed".into(), format!("{e:?}")))?;
-        if params["declineRotation"].as_bool() == Some(true) {
-            return Ok(json!({
-                "revoked": true,
-                "rotationDeclined": true,
-                "complete": true,
-                "degraded": "revoked device may retain pre-rotation keys; rotate to restore full protection",
-                "controlSeq": revoke_roster.head_seq,
-            }));
-        }
-        if rotation_after {
+                roster.head_seq,
+                roster
+                    .devices
+                    .iter()
+                    .map(|(pubkey, pseudonym)| (*pubkey, *pseudonym))
+                    .collect(),
+            )
+            .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
+            store
+                .clear_pending_control_appends(roster.head_seq)
+                .map_err(store_error)?;
+            if params["declineRotation"].as_bool() == Some(true) {
+                return Ok(json!({
+                    "revoked": true,
+                    "rotationDeclined": true,
+                    "complete": true,
+                    "degraded": "revoked device may retain pre-rotation keys; rotate to restore full protection",
+                    "controlSeq": roster.head_seq,
+                }));
+            }
             return Ok(
                 json!({ "revoked": true, "rotation": "already_complete", "complete": true }),
             );
         }
-        self.rotate_after_revoke(&ks, kf, store, &target, &after_revoke, &revoke_roster)
+
+        let result = self.rotate_after_revoke(&ks, kf, store, &target, &chain, &roster);
+        if result.is_ok() {
+            let control_seq = self
+                .enrollment()
+                .ok_or((
+                    "keystore_failed".into(),
+                    "keystore disappeared after key rotation".into(),
+                ))?
+                .control_seq;
+            store
+                .clear_pending_control_appends(control_seq)
+                .map_err(store_error)?;
+        }
+        result
     }
 
     fn rotate_after_revoke(
@@ -15112,6 +15265,7 @@ mod tests {
         /// Reject exactly one operation byte, admitting all others.
         op_reject_operation: SimRejectOperation,
         drop_key_rotate_response: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        drop_revoke_response: std::sync::Arc<std::sync::atomic::AtomicBool>,
         purge: SimPurge,
         intents: SimIntents,
         journal_faults: SimJournalFaults,
@@ -15156,6 +15310,10 @@ mod tests {
                 std::sync::Arc::new(std::sync::Mutex::new(None));
             let drop_key_rotate_response =
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let drop_revoke_response =
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let drop_next_chain_response =
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let purge = std::sync::Arc::new(std::sync::Mutex::new(SimPurgeState {
                 behavior: SimPurgeBehavior::Clean,
                 authorized: false,
@@ -15190,6 +15348,8 @@ mod tests {
             let thread_objects = std::sync::Arc::clone(&objects);
             let thread_reject_operation = std::sync::Arc::clone(&op_reject_operation);
             let thread_drop_key_rotate_response = std::sync::Arc::clone(&drop_key_rotate_response);
+            let thread_drop_revoke_response = std::sync::Arc::clone(&drop_revoke_response);
+            let thread_drop_next_chain_response = std::sync::Arc::clone(&drop_next_chain_response);
             let thread_purge = std::sync::Arc::clone(&purge);
             let thread_projection = std::sync::Arc::clone(&projection);
             let thread_intents = std::sync::Arc::clone(&intents);
@@ -15218,6 +15378,8 @@ mod tests {
                             &thread_reject_sticky,
                             &thread_reject_operation,
                             &thread_drop_key_rotate_response,
+                            &thread_drop_revoke_response,
+                            &thread_drop_next_chain_response,
                             &thread_purge,
                             &thread_projection,
                             &thread_delete,
@@ -15259,6 +15421,7 @@ mod tests {
                 objects,
                 op_reject_operation,
                 drop_key_rotate_response,
+                drop_revoke_response,
                 purge,
                 intents,
                 journal_faults,
@@ -15408,6 +15571,11 @@ mod tests {
                 .store(true, std::sync::atomic::Ordering::Release);
         }
 
+        fn drop_revoke_response_and_reconciliation(&self) {
+            self.drop_revoke_response
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+
         fn set_purge_behavior(&self, behavior: SimPurgeBehavior) {
             self.purge.lock().unwrap().behavior = behavior;
         }
@@ -15476,6 +15644,8 @@ mod tests {
         op_reject_sticky: &SimReject,
         op_reject_operation: &SimRejectOperation,
         drop_key_rotate_response: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        drop_revoke_response: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        drop_next_chain_response: &std::sync::Arc<std::sync::atomic::AtomicBool>,
         purge: &SimPurge,
         projection: &SimProjection,
         delete_on_first_op: &SimDeleteOnOp,
@@ -15761,6 +15931,9 @@ mod tests {
                 .unwrap_or((503, json!({"code":"session_status_unavailable"})));
             (status, serde_json::to_vec(&value).unwrap())
         } else if path.contains("/chain") {
+            if drop_next_chain_response.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                return;
+            }
             let mut body = Vec::new();
             for record in chain.lock().unwrap().iter() {
                 body.extend_from_slice(&(record.len() as u32).to_le_bytes());
@@ -15886,6 +16059,14 @@ mod tests {
                     ) && drop_key_rotate_response
                         .swap(false, std::sync::atomic::Ordering::AcqRel)
                     {
+                        drop_response_after_commit = true;
+                    }
+                    if matches!(
+                        parsed.body,
+                        engram_core::control::RecordBody::RosterRevoke { .. }
+                    ) && drop_revoke_response.swap(false, std::sync::atomic::Ordering::AcqRel)
+                    {
+                        drop_next_chain_response.store(true, std::sync::atomic::Ordering::Release);
                         drop_response_after_commit = true;
                     }
                 }
@@ -16204,6 +16385,19 @@ mod tests {
                 matches!(
                     record.body,
                     engram_core::control::RecordBody::KeyRotate { .. }
+                )
+            })
+            .count()
+    }
+
+    fn roster_revoke_count(chain: &[Vec<u8>]) -> usize {
+        chain
+            .iter()
+            .filter_map(|wire| engram_core::control::record_from_bytes(wire))
+            .filter(|record| {
+                matches!(
+                    record.body,
+                    engram_core::control::RecordBody::RosterRevoke { .. }
                 )
             })
             .count()
@@ -16642,6 +16836,125 @@ mod tests {
         assert_eq!(state.enroll(&params).unwrap_err().0, "already_enrolled");
 
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn lost_roster_revoke_response_with_failed_readback_resumes_rotation_from_pending_witness() {
+        let _rotation_guard = ROTATION_TEST_LOCK.lock().unwrap();
+        let fixture = approved_ceremony_fixture();
+        let params = rotation_params(&fixture);
+        let before = fixture.approver.enrollment().unwrap();
+        let before_head = before.control_head;
+        let before_seq = before.control_seq;
+        drop(before);
+
+        fixture.cloud.drop_revoke_response_and_reconciliation();
+        let error = fixture.approver.revoke(&params).unwrap_err();
+        assert_eq!(error.0, "revoke_reconcile_failed");
+        assert!(error.1.contains("ROSTER_REVOKE send was uncertain"));
+        assert!(error.1.contains("chain readback failed"));
+        assert_eq!(roster_revoke_count(&fixture.cloud.chain()), 1);
+        assert_eq!(key_rotate_count(&fixture.cloud.chain()), 0);
+        let stranded = fixture.approver.enrollment().unwrap();
+        assert_eq!(stranded.control_head, before_head);
+        assert_eq!(stranded.control_seq, before_seq);
+        drop(stranded);
+        let store = fixture.approver.store.as_ref().unwrap();
+        assert_eq!(store.pending_control_appends().unwrap().len(), 1);
+        assert!(store.rotation_wal().unwrap().is_none());
+
+        let resumed = fixture.approver.revoke(&params).unwrap();
+        assert!(resumed["recoveryCode"].as_str().is_some());
+        let cloud_chain = decode_verified_chain(&fixture.cloud.chain()).unwrap();
+        let cloud_roster = engram_core::control::verify_chain(&cloud_chain).unwrap();
+        let keystore = fixture.approver.enrollment().unwrap();
+        assert_eq!(keystore.control_head, cloud_roster.head);
+        assert_eq!(keystore.control_seq, cloud_roster.head_seq);
+        assert!(keystore.bmk_for_epoch(cloud_roster.key_epoch).is_some());
+        assert_eq!(roster_revoke_count(&fixture.cloud.chain()), 1);
+        assert_eq!(key_rotate_count(&fixture.cloud.chain()), 1);
+        assert!(store.pending_control_appends().unwrap().is_empty());
+        assert!(store.rotation_wal().unwrap().is_none());
+        fixture.cleanup();
+    }
+
+    #[test]
+    fn revoke_transport_failure_without_server_commit_does_not_rotate() {
+        let _rotation_guard = ROTATION_TEST_LOCK.lock().unwrap();
+        let fixture = approved_ceremony_fixture();
+        fixture.cloud.reject_operation(
+            engram_core::signed_req::Operation::ControlHeadCas as u8,
+            503,
+            "revoke did not land",
+        );
+
+        let error = fixture
+            .approver
+            .revoke(&rotation_params(&fixture))
+            .unwrap_err();
+        assert_eq!(error.0, "revoke_not_committed");
+        assert!(error
+            .1
+            .contains("verified chain readback confirms it did not land"));
+        assert_eq!(roster_revoke_count(&fixture.cloud.chain()), 0);
+        assert_eq!(key_rotate_count(&fixture.cloud.chain()), 0);
+        let store = fixture.approver.store.as_ref().unwrap();
+        assert!(store.rotation_wal().unwrap().is_none());
+        fixture.cleanup();
+    }
+
+    #[test]
+    fn absent_device_without_pending_revoke_remains_device_not_found() {
+        let _rotation_guard = ROTATION_TEST_LOCK.lock().unwrap();
+        let fixture = approved_ceremony_fixture();
+        let params = rotation_params(&fixture);
+        let keystore = fixture.approver.enrollment().unwrap();
+        let mut chain = decode_verified_chain(&fixture.cloud.chain()).unwrap();
+        let roster = engram_core::control::verify_chain(&chain).unwrap();
+        let pseudonym = fixture.new.enrollment().unwrap().device_pseudonym;
+        let revoked_pubkey = roster
+            .devices
+            .iter()
+            .find(|(_, bound)| **bound == pseudonym)
+            .map(|(pubkey, _)| *pubkey)
+            .unwrap();
+        chain.push(engram_core::control::sign_record(
+            roster.head,
+            roster.head_seq + 1,
+            &ed25519_dalek::SigningKey::from_bytes(&keystore.device_seed),
+            engram_core::control::RecordBody::RosterRevoke {
+                revoked_pubkey,
+                reason_class: 1,
+                ts: now_micros(),
+            },
+        ));
+        fixture.cloud.set_chain(
+            chain
+                .iter()
+                .map(engram_core::control::record_to_bytes)
+                .collect(),
+        );
+        assert!(fixture
+            .approver
+            .store
+            .as_ref()
+            .unwrap()
+            .pending_control_appends()
+            .unwrap()
+            .is_empty());
+
+        let error = fixture.approver.revoke(&params).unwrap_err();
+        assert_eq!(error.0, "device_not_found");
+        assert_eq!(key_rotate_count(&fixture.cloud.chain()), 0);
+        assert!(fixture
+            .approver
+            .store
+            .as_ref()
+            .unwrap()
+            .rotation_wal()
+            .unwrap()
+            .is_none());
+        fixture.cleanup();
     }
 
     #[test]
