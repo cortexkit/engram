@@ -145,6 +145,8 @@ pub enum StageError {
     Envelope(EnvelopeError),
     /// A portable filetree named a symlink as its capture root.
     SymlinkRoot(PathBuf),
+    /// A captured file's path cannot be represented as a relative path accepted by restore.
+    InvalidItemPath(PathBuf),
     /// The catalog selected a typed root that the caller could not resolve.
     RootUnavailable(EntryRoot),
     /// Journal missing or its `complete` flag unset — partial staging.
@@ -217,15 +219,13 @@ impl Staging<'_> {
         for entry in &plan.include {
             match entry.mechanism {
                 CaptureMechanism::Filetree => {
+                    let declared_basename = declared_filetree_basename(&entry.rel_path)?;
                     let root = roots.resolve(entry.root)?.join(&entry.rel_path);
                     refuse_symlink_root(&root)?;
                     let mut items = Vec::new();
                     for file in walk_files(&root)? {
-                        let rel = file
-                            .strip_prefix(&root)
-                            .expect("walk stays under root")
-                            .to_string_lossy()
-                            .into_owned();
+                        let rel =
+                            filetree_item_path(&root, &file, &declared_basename, &entry.rel_path)?;
                         let mut fh = fs::File::open(&file)?;
                         // Filetree data can shift after an insertion, so retain
                         // content-defined boundaries for this mechanism.
@@ -612,6 +612,38 @@ fn refuse_symlink_root(root: &Path) -> Result<(), StageError> {
     Ok(())
 }
 
+fn declared_filetree_basename(declared_rel_path: &Path) -> Result<String, StageError> {
+    let basename = declared_rel_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+        .ok_or_else(|| StageError::InvalidItemPath(declared_rel_path.to_path_buf()))?;
+    if !crate::restore::validate_restore_path(&basename) {
+        return Err(StageError::InvalidItemPath(declared_rel_path.to_path_buf()));
+    }
+    Ok(basename)
+}
+
+fn filetree_item_path(
+    root: &Path,
+    file: &Path,
+    declared_basename: &str,
+    declared_rel_path: &Path,
+) -> Result<String, StageError> {
+    let path = if file == root {
+        declared_basename.to_owned()
+    } else {
+        file.strip_prefix(root)
+            .expect("walk stays under root")
+            .to_string_lossy()
+            .into_owned()
+    };
+    if !crate::restore::validate_restore_path(&path) {
+        return Err(StageError::InvalidItemPath(declared_rel_path.to_path_buf()));
+    }
+    Ok(path)
+}
+
 /// Depth-first file walk, symlinks NOT followed (§8.1/F21 rule).
 fn walk_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
@@ -729,6 +761,30 @@ mod whole_db_tests {
 #[cfg(test)]
 mod sweep_tests {
     use super::*;
+
+    struct CapturedChunks(std::collections::BTreeMap<[u8; 16], Vec<u8>>);
+
+    impl crate::restore::ChunkSource for CapturedChunks {
+        fn fetch(&self, object_id: &[u8; 16]) -> Result<Vec<u8>, crate::restore::RestoreError> {
+            self.0
+                .get(object_id)
+                .cloned()
+                .ok_or(crate::restore::RestoreError::ObjectCorrupt(*object_id))
+        }
+    }
+
+    #[derive(Default)]
+    struct MemoryRestoreJournal(std::collections::BTreeMap<String, crate::restore::RestoreState>);
+
+    impl crate::restore::RestoreJournal for MemoryRestoreJournal {
+        fn record(&mut self, entry_id: &str, state: crate::restore::RestoreState) {
+            self.0.insert(entry_id.to_owned(), state);
+        }
+
+        fn states(&self) -> std::collections::BTreeMap<String, crate::restore::RestoreState> {
+            self.0.clone()
+        }
+    }
 
     fn tempdir(label: &str) -> PathBuf {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -997,6 +1053,119 @@ mod sweep_tests {
         assert_eq!(captured, b"visible");
     }
 
+    #[test]
+    fn single_file_root_capture_restores_at_declared_basename() {
+        let src = tempdir("single-file-src");
+        fs::create_dir_all(src.join("nested")).unwrap();
+        fs::write(src.join("nested/root-file.txt"), b"single-file bytes").unwrap();
+        let plan = crate::catalog::plan(
+            r#"{"schema_version":1,"module_id":"m","entries":[
+                {"entry_id":"m/file","class":"portable","mechanism":"filetree","path":"nested/root-file.txt"}
+            ]}"#,
+        )
+        .unwrap();
+        let bmk = [0x42u8; 32];
+        let staging = Staging {
+            bmk: &bmk,
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            key_epoch: 0,
+            dir: tempdir("single-file-stage"),
+        };
+        let mut n = 0u128;
+        let mut ids = || {
+            n += 1;
+            n.to_le_bytes()
+        };
+        let journal = staging
+            .capture_filetrees(&plan, CaptureRoots::data(&src), &mut ids, None)
+            .unwrap();
+        let item_path = &journal.entries["m/file"][0].path;
+        assert_eq!(item_path, "root-file.txt");
+        assert!(
+            crate::restore::validate_restore_path(item_path),
+            "capture must not emit a path the restore validator refuses"
+        );
+
+        let mut chunks = std::collections::BTreeMap::new();
+        for chunk in &journal.entries["m/file"][0].chunks {
+            chunks.insert(chunk.object_id, staging.read_chunk(chunk).unwrap());
+        }
+        let source = CapturedChunks(chunks);
+        let entries = crate::publish::journal_to_entries(
+            &journal,
+            &crate::dedup::DedupMap::default(),
+            staging.key_epoch,
+            1,
+        )
+        .entries;
+        let target_parent = tempdir("single-file-target");
+        let target = target_parent.join("m_file");
+        let mut targets = std::collections::BTreeMap::new();
+        targets.insert("m/file".to_owned(), target.clone());
+        let run = crate::restore::RestoreRun {
+            targets,
+            work_dir: tempdir("single-file-work"),
+            source: &source,
+            retain_backup_dir: None,
+        };
+        let mut restore_journal = MemoryRestoreJournal::default();
+        run.prepare(&entries, &mut restore_journal).unwrap();
+        run.install_entry("m/file", &mut restore_journal, &|_| Ok(()))
+            .unwrap();
+
+        assert_eq!(
+            fs::read(target.join("root-file.txt")).unwrap(),
+            b"single-file bytes"
+        );
+    }
+
+    #[test]
+    fn single_file_root_without_valid_declared_basename_fails_capture() {
+        use crate::catalog::{
+            CaptureMechanism, CapturePlan, CursorAuthority, EntryRoot, PlannedEntry,
+            WriterInteraction,
+        };
+
+        let source_file = tempdir("invalid-file-root").join("source");
+        fs::write(&source_file, b"must not stage").unwrap();
+        let declared_path = PathBuf::new();
+        let plan = CapturePlan {
+            module_id: "m".to_owned(),
+            include: vec![PlannedEntry {
+                entry_id: "m/file".to_owned(),
+                mechanism: CaptureMechanism::Filetree,
+                rel_path: declared_path.clone(),
+                root: EntryRoot::Data,
+                cursor_authority: CursorAuthority::Offset,
+                writer_interaction: WriterInteraction::None,
+                export_contract: None,
+                validate_hook: None,
+            }],
+            excluded: Default::default(),
+            excluded_filetrees: Vec::new(),
+        };
+        let bmk = [0x42u8; 32];
+        let stage_dir = tempdir("invalid-file-stage");
+        let staging = Staging {
+            bmk: &bmk,
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            key_epoch: 0,
+            dir: stage_dir.clone(),
+        };
+        let mut ids = || [1; 16];
+
+        let error = staging
+            .capture_filetrees(&plan, CaptureRoots::data(&source_file), &mut ids, None)
+            .expect_err("an unusable declared basename must fail the generation");
+        assert!(
+            matches!(error, StageError::InvalidItemPath(ref path) if path == &declared_path),
+            "capture must return the typed invalid-path refusal, got {error:?}"
+        );
+        assert_eq!(fs::read_dir(stage_dir).unwrap().count(), 0);
+    }
+
     #[cfg(unix)]
     #[test]
     fn real_file_and_directory_roots_capture_while_descendant_symlink_is_skipped() {
@@ -1041,9 +1210,16 @@ mod sweep_tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(captured("m/file"), b"root-file");
+        assert_eq!(journal.entries["m/file"][0].path, "root-file.txt");
+        assert!(crate::restore::validate_restore_path(
+            &journal.entries["m/file"][0].path
+        ));
         assert_eq!(captured("m/dir"), b"root-directory");
         assert_eq!(journal.entries["m/dir"].len(), 1);
-        assert_eq!(journal.entries["m/dir"][0].path, "real.txt");
+        assert_eq!(
+            journal.entries["m/dir"][0].path, "real.txt",
+            "directory-root descendants must keep their existing relative paths"
+        );
     }
 
     /// A DECLARED PORTABLE PATH THAT DOES NOT EXIST FAILS THE WHOLE
