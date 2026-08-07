@@ -809,7 +809,7 @@ impl EngramAccountDo {
         };
         let (gateway, checkout_epoch) = self.checkout_gateway(BootstrapAuthz::default()).await?;
         let metering_view = gateway.snapshot();
-        let server_now_ms = Date::now().as_millis().max(gateway.snapshot().last_do_ms);
+        let server_now_ms = Date::now().as_millis().max(metering_view.last_do_ms);
         let result = match lease {
             Some(lease) => {
                 gateway.gc_snapshot(lease, cursor, previous_digest, page_size, server_now_ms)
@@ -3390,6 +3390,38 @@ mod tests {
             .split_once("\n    fn ready_gateway(")
             .unwrap()
             .0
+    }
+
+    fn read_gc_snapshot_source() -> &'static str {
+        include_str!("account_do.rs")
+            .split_once("    async fn read_gc_snapshot(")
+            .unwrap()
+            .1
+            .split_once("\n    async fn read_registry_projection(")
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn gc_snapshot_clock_floor_reuses_metering_snapshot() {
+        let source = read_gc_snapshot_source();
+        assert_eq!(
+            source.matches("gateway.snapshot()").count(),
+            1,
+            "GC paging must clone Hydration only for the metering view"
+        );
+        assert_eq!(
+            source
+                .matches("let metering_view = gateway.snapshot();")
+                .count(),
+            1,
+            "the metering snapshot must still be captured"
+        );
+        assert_eq!(
+            source.matches("max(metering_view.last_do_ms)").count(),
+            1,
+            "the clock floor must reuse the existing snapshot"
+        );
     }
 
     #[test]
