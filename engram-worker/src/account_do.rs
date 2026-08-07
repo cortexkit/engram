@@ -323,6 +323,9 @@ impl DurableObject for EngramAccountDo {
                 self.authorize_upload(oid).await
             }
             (Method::Get, p) if p.ends_with("/state") => self.read_view(&req).await,
+            (Method::Get, p) if p.ends_with("/session-reseed-status") => {
+                self.read_session_reseed_status().await
+            }
             (Method::Get, p) if p.ends_with("/gc-snapshot") => {
                 self.read_gc_snapshot(&req, true).await
             }
@@ -1205,6 +1208,43 @@ trait ReadViewGateway {
     fn ready_read_gateway(&self, gateway: Gateway, epoch: CheckoutEpoch) -> Result<()>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SessionReseedStatus {
+    account_id: [u8; 16],
+    generation: u32,
+    session_index_incomplete: bool,
+}
+
+fn session_reseed_status_payload(status: SessionReseedStatus) -> serde_json::Value {
+    serde_json::json!({
+        "generation": status.generation,
+        "sessionIndexIncomplete": status.session_index_incomplete,
+    })
+}
+
+async fn execute_session_reseed_status<B: ReadViewGateway>(
+    backend: &B,
+) -> Result<Option<SessionReseedStatus>> {
+    if backend.read_view_rebuilding() {
+        return Ok(None);
+    }
+
+    let (gateway, checkout_epoch) = backend.checkout_read_gateway().await?;
+    let status = gateway
+        .account_id()
+        .ok_or_else(|| Error::RustError("account genesis is missing or malformed".into()))
+        .map(|account_id| SessionReseedStatus {
+            account_id,
+            generation: gateway.account_generation(),
+            session_index_incomplete: gateway.session_index_incomplete(),
+        });
+    // A scalar-read failure still returns the checked-out gateway to the cache.
+    // Leaving it checked out would make one malformed account strand every
+    // subsequent request behind a false re-entry failure.
+    backend.ready_read_gateway(gateway, checkout_epoch)?;
+    Ok(Some(status?))
+}
+
 async fn execute_put_mutation<B: PutMutationGateway>(
     backend: &B,
     mutation: &PreparedPutMutation,
@@ -1687,13 +1727,9 @@ impl EngramAccountDo {
     async fn record_read_meter(
         &self,
         view: &engram_core::cloud::gateway::GatewayHydration,
-        mut meter: MeterDelta,
+        meter: MeterDelta,
     ) {
-        meter.add_assign(self.take_request_meter());
-        meter.do_requests = meter.do_requests.saturating_add(1);
-        meter.do_sql_rows_read = meter
-            .do_sql_rows_read
-            .saturating_add(sql_state::take_last_load_rows());
+        let meter = self.prepare_read_meter(meter);
         let Some(account_id) = view
             .chain
             .first()
@@ -1705,6 +1741,24 @@ impl EngramAccountDo {
         else {
             return;
         };
+        self.persist_read_meter(account_id, meter).await;
+    }
+
+    async fn record_read_meter_for_account(&self, account_id: [u8; 16], meter: MeterDelta) {
+        let meter = self.prepare_read_meter(meter);
+        self.persist_read_meter(account_id, meter).await;
+    }
+
+    fn prepare_read_meter(&self, mut meter: MeterDelta) -> MeterDelta {
+        meter.add_assign(self.take_request_meter());
+        meter.do_requests = meter.do_requests.saturating_add(1);
+        meter.do_sql_rows_read = meter
+            .do_sql_rows_read
+            .saturating_add(sql_state::take_last_load_rows());
+        meter
+    }
+
+    async fn persist_read_meter(&self, account_id: [u8; 16], meter: MeterDelta) {
         if let Err(error) = sql_state::record_metering(
             &self.state,
             account_id,
@@ -2746,6 +2800,16 @@ impl EngramAccountDo {
         Response::from_json(&serde_json::json!({"objects": rows}))
     }
 
+    async fn read_session_reseed_status(&self) -> Result<Response> {
+        let Some(status) = execute_session_reseed_status(self).await? else {
+            return self.rebuilding_response();
+        };
+        let response = Response::from_json(&session_reseed_status_payload(status))?;
+        self.record_read_meter_for_account(status.account_id, MeterDelta::default())
+            .await;
+        Ok(response)
+    }
+
     /// Read view: device heads (full CommitRef fields — a cold client
     /// starts traversal from here, gate-3 finding 7), the control
     /// chain's current head/seq (clients verify records themselves;
@@ -3008,8 +3072,9 @@ fn hex_to_array<const N: usize>(s: &str) -> Option<[u8; N]> {
 #[cfg(test)]
 mod tests {
     use super::{
-        checkout_ownership_error, execute_put_mutation, execute_read_view, gateway_error,
-        generation_marker_alarm_decision, preimage_admission, Admission, CacheState, CheckoutEpoch,
+        checkout_ownership_error, execute_put_mutation, execute_read_view,
+        execute_session_reseed_status, gateway_error, generation_marker_alarm_decision,
+        preimage_admission, session_reseed_status_payload, Admission, CacheState, CheckoutEpoch,
         CheckoutOwnershipError, GatewayCache, GenerationMarkerAlarmDecision,
         GenerationMarkerAlarmState, MeterDelta, PreparedPutMutation, PutMutationFailure,
         PutMutationGateway, ReadViewGateway, INCONSISTENT_GENERATION_ALARM_DELAY_MS,
@@ -3259,6 +3324,58 @@ mod tests {
         execution
             .map(|(payload, _)| payload)
             .expect("state read unexpectedly hit the reseed fence")
+    }
+
+    #[test]
+    fn session_reseed_status_matches_full_state_values() {
+        let mut view = publication_state().snapshot();
+        view.account_generation = 17;
+        view.session_index_incomplete = true;
+        let backend = TestPutGateway::new(GatewayState::from_hydration(view));
+
+        let (full, narrow) = futures_executor::block_on(async {
+            let full = execute_read_view(&backend, || Ok(None)).await.unwrap();
+            let narrow = execute_session_reseed_status(&backend)
+                .await
+                .unwrap()
+                .unwrap();
+            (read_payload(full), session_reseed_status_payload(narrow))
+        });
+
+        assert_eq!(narrow["generation"], full["generation"]);
+        assert_eq!(
+            narrow["sessionIndexIncomplete"],
+            full["sessionIndexIncomplete"]
+        );
+    }
+
+    #[test]
+    fn session_reseed_status_reuses_one_hydration_across_consecutive_reads() {
+        let backend = TestPutGateway::new(publication_state());
+
+        let (first, second) = futures_executor::block_on(async {
+            let first = execute_session_reseed_status(&backend)
+                .await
+                .unwrap()
+                .unwrap();
+            let second = execute_session_reseed_status(&backend)
+                .await
+                .unwrap()
+                .unwrap();
+            (first, second)
+        });
+
+        assert_eq!(second, first);
+        let hydrations = backend.hydrations.get();
+        assert!(
+            hydrations >= 1,
+            "the narrow handler must execute the cold hydration path"
+        );
+        assert_eq!(
+            hydrations, 1,
+            "the second narrow read must reuse the ready gateway"
+        );
+        assert!(backend.cache.is_ready());
     }
 
     #[test]
