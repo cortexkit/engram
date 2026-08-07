@@ -2,6 +2,8 @@
 //! immutable account-DO claim before a create-only write, then finalized
 //! in the same DO before success is returned.
 
+use engram_core::cloud::gateway::retired_object_tombstone_token;
+
 use crate::auth;
 use worker::*;
 
@@ -33,6 +35,15 @@ async fn do_mutation(
     Ok(Ok(response.json().await?))
 }
 
+fn bytes_match_binding(body: &[u8], object_type: u8, bytes: u64, wire_b3: &[u8; 32]) -> bool {
+    let header_type = engram_core::envelope::parse_header(body)
+        .ok()
+        .map(|header| header.object_type as u8);
+    header_type == Some(object_type)
+        && body.len() as u64 == bytes
+        && blake3::hash(body).as_bytes() == wire_b3
+}
+
 async fn exact_r2_binding(
     bucket: &Bucket,
     key: &str,
@@ -48,12 +59,7 @@ async fn exact_r2_binding(
         .ok_or_else(|| Error::RustError("R2 object has no body".into()))?
         .bytes()
         .await?;
-    let header_type = engram_core::envelope::parse_header(&body)
-        .ok()
-        .map(|header| header.object_type as u8);
-    Ok(header_type == Some(object_type)
-        && body.len() as u64 == bytes
-        && blake3::hash(&body).as_bytes() == wire_b3)
+    Ok(bytes_match_binding(&body, object_type, bytes, wire_b3))
 }
 
 pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<Response> {
@@ -268,13 +274,14 @@ pub async fn get_object(req: Request, env: &Env, object_id: &str) -> Result<Resp
                 .ok_or_else(|| Error::RustError("R2 object has no body".into()))?
                 .bytes()
                 .await?;
+            let retired = retired_object_tombstone_token(&body).is_some();
             if let Err(error) = crate::record_edge_meter(
                 env,
                 &account_hex,
                 crate::metering::MeterDelta {
                     r2_class_b_ops: 1,
                     worker_requests: 1,
-                    egress_bytes: body.len() as u64,
+                    egress_bytes: if retired { 0 } else { body.len() as u64 },
                     ..Default::default()
                 },
             )
@@ -282,7 +289,11 @@ pub async fn get_object(req: Request, env: &Env, object_id: &str) -> Result<Resp
             {
                 console_error!("object GET measurement skipped: {error}");
             }
-            Response::from_bytes(body)
+            if retired {
+                Response::error("not found", 404)
+            } else {
+                Response::from_bytes(body)
+            }
         }
         None => Response::error("not found", 404),
     }
@@ -307,4 +318,23 @@ fn parse_hex<const N: usize>(value: &str) -> Result<[u8; N]> {
         out[index] = ((high << 4) | low) as u8;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engram_core::cloud::gateway::retired_object_tombstone;
+
+    #[test]
+    fn canonical_retirement_fence_cannot_match_an_object_binding() {
+        let body = retired_object_tombstone([0xA5; 16]);
+        let digest = *blake3::hash(&body).as_bytes();
+        assert!(!bytes_match_binding(
+            &body,
+            engram_core::envelope::ObjectType::Chunk as u8,
+            body.len() as u64,
+            &digest,
+        ));
+        assert_eq!(retired_object_tombstone_token(&body), Some([0xA5; 16]));
+    }
 }

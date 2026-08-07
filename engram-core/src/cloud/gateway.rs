@@ -719,6 +719,26 @@ pub struct DeleteQueueEntry {
     pub wire_b3: [u8; 32],
 }
 
+const RETIRED_OBJECT_TOMBSTONE_PREFIX: &[u8] = b"engram/r2-retired/v1";
+
+/// Encode the permanent canonical-key fence installed when an expired upload
+/// claim may still have an R2 PUT in flight. Replacing the payload with this
+/// short value is linearizable with R2's create-if-absent upload: an earlier
+/// PUT is overwritten, while a later PUT sees an occupied key and is refused.
+pub fn retired_object_tombstone(delete_token: [u8; 16]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(RETIRED_OBJECT_TOMBSTONE_PREFIX.len() + delete_token.len());
+    body.extend_from_slice(RETIRED_OBJECT_TOMBSTONE_PREFIX);
+    body.extend_from_slice(&delete_token);
+    body
+}
+
+/// Recognize a canonical-key retirement fence without interpreting arbitrary
+/// short or malformed object bytes as a tombstone.
+pub fn retired_object_tombstone_token(body: &[u8]) -> Option<[u8; 16]> {
+    let token = body.strip_prefix(RETIRED_OBJECT_TOMBSTONE_PREFIX)?;
+    (token.len() == 16).then(|| token.try_into().expect("tombstone token length checked"))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestorePinRow {
     pub object_ids: BTreeSet<[u8; 16]>,
@@ -3480,6 +3500,11 @@ impl Gateway {
         if account_generation != self.state.account_generation {
             return Err(GatewayError::Precondition("upload generation mismatch"));
         }
+        if self.state.retired_ids.contains(&object_id) {
+            return Err(GatewayError::Precondition(
+                "object id is permanently retired",
+            ));
+        }
         if self.state.upload_bindings.get(&object_id) != Some(binding) {
             return Err(GatewayError::Precondition("upload claim binding mismatch"));
         }
@@ -3501,6 +3526,9 @@ impl Gateway {
                         && current.wire_b3 == binding.wire_b3 =>
                 {
                     current.upload_seq
+                }
+                ObjectState::DeletePending => {
+                    return Err(GatewayError::Precondition("delete_pending_reuse"))
                 }
                 _ => return Err(GatewayError::Precondition("upload cannot be finalized")),
             };
@@ -4183,7 +4211,12 @@ impl Gateway {
             .get(&object_id)
             .cloned()
             .ok_or(GatewayError::CorruptState)?;
-        if self.state.used_bytes < row.bytes {
+        // A normal Q/D candidate was charged when it became Live. An expired
+        // UploadPending claim keeps upload_seq == 0 and was refunded atomically
+        // when it entered this same delete queue, so confirming its physical
+        // cleanup must not subtract those bytes a second time.
+        let accounted_bytes = if row.upload_seq != 0 { row.bytes } else { 0 };
+        if self.state.used_bytes < accounted_bytes {
             return Err(GatewayError::CorruptState);
         }
         self.state.objects.remove(&object_id);
@@ -4193,7 +4226,7 @@ impl Gateway {
         self.state.used_bytes = self
             .state
             .used_bytes
-            .checked_sub(row.bytes)
+            .checked_sub(accounted_bytes)
             .ok_or(GatewayError::CorruptState)?;
         self.mark_object(object_id);
         self.mark_delete_queue(object_id);
@@ -4251,7 +4284,7 @@ impl Gateway {
 
         self.mark_registers();
         Ok(DeleteConfirmOk::Retired {
-            freed_bytes: row.bytes,
+            freed_bytes: accounted_bytes,
         })
     }
 
@@ -6820,6 +6853,7 @@ impl Gateway {
         let mut freed = 0u64;
         let mut released = Vec::new();
         let mut expired_keys = Vec::new();
+        let mut cleanup_queued = false;
         // Collect the open reservations past their deadline first so the
         // refund accounting below can read the object table without holding a
         // mutable borrow of the reservation map.
@@ -6839,20 +6873,64 @@ impl Gateway {
             // that finalized Live under it, so bytes still backing a Live
             // object must stay counted until that object is actually deleted.
             // Refunding them here would leave Live storage un-counted and let
-            // a later delete subtract the same bytes a second time. An
-            // UploadPending row never spent anything beyond the reserve, so
-            // its share is refunded. Only this reservation's authorized ids
-            // are inspected (the same bounded traversal put_claim uses); an id
-            // can only be UploadPending or Live at this point because GC
-            // refuses to collect any id that still belongs to an open
-            // reservation.
+            // a later delete subtract the same bytes a second time.
+            //
+            // UploadPending is the third lifecycle partition beside Q's Live
+            // and D's Quarantined rows. Its R2 PUT may already have landed even
+            // though finalize did not, so expiry must move the exact immutable
+            // claim into the existing delete queue in the same transaction as
+            // the refund. Only unpinned UploadPending rows whose binding names
+            // this reservation are admitted; Live, Quarantined, pinned, and
+            // unrelated rows remain untouched.
+            let reservation = self.state.reservations[&key].clone();
             let mut live_bytes = 0u64;
-            for id in &self.state.reservations[&key].upload_ids {
-                if let Some(row) = self.state.objects.get(id) {
-                    if matches!(row.state, ObjectState::Live) {
-                        live_bytes = live_bytes.saturating_add(row.bytes);
-                    }
+            let mut pending_cleanup = Vec::new();
+            for id in &reservation.upload_ids {
+                let Some(row) = self.state.objects.get(id) else {
+                    continue;
+                };
+                if matches!(row.state, ObjectState::Live) {
+                    live_bytes = live_bytes.saturating_add(row.bytes);
+                    continue;
                 }
+                let binding_matches = self.state.upload_bindings.get(id).is_some_and(|binding| {
+                    binding.pub_id == Some(reservation.pub_id)
+                        && binding.attempt == reservation.attempt
+                        && binding.object_type == row.object_type
+                        && binding.bytes == row.bytes
+                        && binding.wire_b3 == row.wire_b3
+                });
+                if matches!(row.state, ObjectState::UploadPending)
+                    && row.pin_count == 0
+                    && binding_matches
+                {
+                    pending_cleanup.push((*id, row.clone()));
+                }
+            }
+            for (object_id, row) in pending_cleanup {
+                let account_generation = self.state.account_generation;
+                let mut material = Vec::with_capacity(96);
+                material.extend_from_slice(b"engram/delete-token/expired-reservation");
+                material.extend_from_slice(&account_generation.to_le_bytes());
+                material.extend_from_slice(&reservation.pub_id);
+                material.extend_from_slice(&reservation.attempt.to_le_bytes());
+                material.extend_from_slice(&object_id);
+                material.extend_from_slice(&row.wire_b3);
+                let delete_token = blake3::hash(&material).as_bytes()[..16].try_into().unwrap();
+                self.state.objects.get_mut(&object_id).unwrap().state = ObjectState::DeletePending;
+                self.state.pending_r2_delete.insert(
+                    object_id,
+                    DeleteQueueEntry {
+                        account_generation,
+                        delete_token,
+                        object_type: row.object_type,
+                        bytes: row.bytes,
+                        wire_b3: row.wire_b3,
+                    },
+                );
+                self.mark_object(object_id);
+                self.mark_delete_queue(object_id);
+                cleanup_queued = true;
             }
             let reservation = self.state.reservations.get_mut(&key).unwrap();
             reservation.state = 3;
@@ -6876,7 +6954,7 @@ impl Gateway {
         if !released.is_empty() {
             self.bump_pin_protection_generation()?;
         }
-        if freed != 0 || !released.is_empty() {
+        if freed != 0 || !released.is_empty() || cleanup_queued {
             self.mark_registers();
         }
         Ok(())
@@ -8132,22 +8210,186 @@ mod tests {
         };
         gw.put_claim(0, object_id, binding.clone(), 100).unwrap();
 
-        // Lapse the reservation and run the expiry sweep that refunds it.
+        // Expiry refunds the unfinalized bytes and moves the immutable claim
+        // into physical cleanup instead of leaving it in UploadPending, which
+        // neither garbage-collection phase scans.
         let expired_now = 100 + 24 * 3600 * 1000 + 1;
         gw.expire_reservations(expired_now).unwrap();
         assert_eq!(gw.state.used_bytes, 0, "lapsed reservation bytes refunded");
-
-        // A late finalize must refuse; the object stays UploadPending and its
-        // bytes stay out of used_bytes (already refunded, never re-charged).
-        assert_eq!(
-            gw.put_finalize(0, object_id, &binding, expired_now),
-            Err(GatewayError::Precondition("upload reservation lapsed"))
-        );
         assert!(matches!(
             gw.state.objects[&object_id].state,
-            ObjectState::UploadPending
+            ObjectState::DeletePending
         ));
+        assert!(gw.state.pending_r2_delete.contains_key(&object_id));
+
+        // The writer that was already in flight cannot finalize after expiry.
+        assert_eq!(
+            gw.put_finalize(0, object_id, &binding, expired_now),
+            Err(GatewayError::Precondition("delete_pending_reuse"))
+        );
         assert_eq!(gw.state.used_bytes, 0, "no un-counted Live bytes admitted");
+    }
+
+    #[test]
+    fn expired_upload_pending_drains_without_double_subtract_and_retires_id() {
+        let (mut gw, d, control_head) = fresh_with_genesis();
+        let object_id = [0xC2; 16];
+        let op = reserve_body_with_uploads(0x42, 0, 0x42, 400, &[], &[object_id]);
+        let body = signed_at(
+            &d,
+            Operation::ObjectReserve,
+            [0; 32],
+            &op,
+            control_head,
+            61,
+            100,
+        );
+        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::Reserved);
+        let binding = UploadBinding {
+            pub_id: Some([0x42; 16]),
+            attempt: 0,
+            object_type: ObjectType::Chunk as u8,
+            bytes: 400,
+            wire_b3: [0xC2; 32],
+        };
+        gw.put_claim(0, object_id, binding.clone(), 100).unwrap();
+
+        let expired_now = 100 + 24 * 3600 * 1000 + 1;
+        gw.expire_reservations(expired_now).unwrap();
+        assert_eq!(gw.state.used_bytes, 0, "expiry performs the only refund");
+        let entry = gw.state.pending_r2_delete[&object_id].clone();
+        assert_eq!(entry.object_type, ObjectType::Chunk as u8);
+        assert_eq!(entry.bytes, binding.bytes);
+        assert_eq!(entry.wire_b3, binding.wire_b3);
+        gw = Gateway::load(GatewayState::from_hydration(gw.snapshot()))
+            .expect("expired cleanup lane survives durable reload");
+
+        // Model the Worker's exact-bound R2 replacement and callback. A row
+        // that never became Live has upload_seq zero, so callback retirement
+        // removes the queue without subtracting its already-refunded bytes.
+        assert_eq!(
+            gw.confirm_r2_delete(0, object_id, &entry).unwrap(),
+            DeleteConfirmOk::Retired { freed_bytes: 0 }
+        );
+        assert_eq!(gw.state.used_bytes, 0);
+        assert!(!gw.state.objects.contains_key(&object_id));
+        assert!(!gw.state.upload_bindings.contains_key(&object_id));
+        assert!(!gw.state.pending_r2_delete.contains_key(&object_id));
+        assert!(gw.state.retired_ids.contains(&object_id));
+
+        assert_eq!(
+            gw.put_claim(0, object_id, binding.clone(), expired_now),
+            Err(GatewayError::Precondition(
+                "object id is permanently retired"
+            ))
+        );
+        assert_eq!(
+            gw.put_finalize(0, object_id, &binding, expired_now),
+            Err(GatewayError::Precondition(
+                "object id is permanently retired"
+            ))
+        );
+    }
+
+    #[test]
+    fn expiry_cleanup_ignores_live_pinned_and_quarantined_rows() {
+        let (mut gw, d, control_head) = fresh_with_genesis();
+        let pinned_id = [0xD1; 16];
+        let pending_id = [0xD2; 16];
+        let quarantined_id = [0xD3; 16];
+        gw.state.objects.insert(
+            pinned_id,
+            ObjectRow {
+                bytes: 100,
+                pin_count: 0,
+                object_type: ObjectType::Chunk as u8,
+                upload_seq: 1,
+                wire_b3: [0xD1; 32],
+                state: ObjectState::Live,
+            },
+        );
+        gw.state.upload_seq_hi = 1;
+        let op = reserve_body_with_uploads(
+            0x52,
+            0,
+            0x52,
+            800,
+            &[pinned_id],
+            &[pending_id, quarantined_id],
+        );
+        let body = signed_at(
+            &d,
+            Operation::ObjectReserve,
+            [0; 32],
+            &op,
+            control_head,
+            62,
+            100,
+        );
+        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::Reserved);
+        for (id, byte) in [(pending_id, 0xD2), (quarantined_id, 0xD3)] {
+            gw.put_claim(
+                0,
+                id,
+                UploadBinding {
+                    pub_id: Some([0x52; 16]),
+                    attempt: 0,
+                    object_type: ObjectType::Chunk as u8,
+                    bytes: 400,
+                    wire_b3: [byte; 32],
+                },
+                100,
+            )
+            .unwrap();
+        }
+        gw.state.objects.get_mut(&quarantined_id).unwrap().state = ObjectState::Quarantined {
+            plan_digest: [0x77; 32],
+            quarantined_at_ms: 100,
+        };
+        gw.state
+            .objects
+            .get_mut(&quarantined_id)
+            .unwrap()
+            .upload_seq = 1;
+
+        gw.expire_reservations(100 + 24 * 3600 * 1000 + 1).unwrap();
+
+        assert!(matches!(
+            gw.state.objects[&pending_id].state,
+            ObjectState::DeletePending
+        ));
+        assert!(matches!(
+            gw.state.objects[&pinned_id].state,
+            ObjectState::Live
+        ));
+        assert_eq!(gw.state.objects[&pinned_id].pin_count, 0);
+        assert!(matches!(
+            gw.state.objects[&quarantined_id].state,
+            ObjectState::Quarantined { .. }
+        ));
+        assert_eq!(
+            gw.state
+                .pending_r2_delete
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![pending_id]
+        );
+    }
+
+    #[test]
+    fn retired_object_tombstone_is_exact_and_versioned() {
+        let token = [0xA5; 16];
+        let body = retired_object_tombstone(token);
+        assert!(body.len() < 43, "one R2 prefix read must recover the fence");
+        assert_eq!(retired_object_tombstone_token(&body), Some(token));
+        assert_eq!(
+            retired_object_tombstone_token(&body[..body.len() - 1]),
+            None
+        );
+        let mut extended = body;
+        extended.push(0);
+        assert_eq!(retired_object_tombstone_token(&extended), None);
     }
 
     // Happy path is unchanged: finalize within the reservation TTL succeeds
@@ -8285,6 +8527,12 @@ mod tests {
             gw.state.used_bytes, 1000,
             "lapsed reservation keeps the bytes backing the Live object"
         );
+        assert!(matches!(
+            gw.state.objects[&object_id].state,
+            ObjectState::Live
+        ));
+        assert!(!gw.state.pending_r2_delete.contains_key(&object_id));
+        assert!(!gw.state.retired_ids.contains(&object_id));
     }
 
     // When only part of a reservation finalized Live before the lapse, the
@@ -8344,6 +8592,16 @@ mod tests {
             gw.state.used_bytes, 600,
             "only the unfinalized 400-byte share is refunded; the 600 Live bytes stay counted"
         );
+        assert!(matches!(
+            gw.state.objects[&live_id].state,
+            ObjectState::Live
+        ));
+        assert!(matches!(
+            gw.state.objects[&pending_id].state,
+            ObjectState::DeletePending
+        ));
+        assert!(!gw.state.pending_r2_delete.contains_key(&live_id));
+        assert!(gw.state.pending_r2_delete.contains_key(&pending_id));
     }
 
     #[test]
