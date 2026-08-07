@@ -585,18 +585,28 @@ mod tests {
     }
 
     #[test]
-    fn op_path_processes_without_cloning_hydration() {
+    fn handle_op_source_mentions_no_snapshot_call() {
+        // A SOURCE-TEXT CHECK, NOT A BEHAVIOURAL ONE, and the name says so.
+        // It greps this file for the literal `gateway.snapshot()` inside
+        // handle_op; it cannot observe a clone at runtime, and it would miss
+        // one reached through a helper or spelled differently. It exists only
+        // to make reintroducing the obvious form loud.
+        //
+        // The property that actually matters -- that the monotonic clock floor
+        // survives the removal of the caller-side max -- is proved at runtime
+        // by process_does_not_move_clock_backward_when_platform_time_is_behind
+        // in engram-core, which fails if advance_clock stops applying max.
         let source = handle_op_source();
         let process_calls = source.matches("gateway.process(").count();
         let snapshot_clones = source.matches("gateway.snapshot()").count();
 
         assert!(
             process_calls >= 1,
-            "the guarded path must process an operation"
+            "the scanned region must be handle_op: no process call found"
         );
         assert_eq!(
             snapshot_clones, 0,
-            "the operation path must not clone Hydration"
+            "handle_op must not spell gateway.snapshot()"
         );
     }
 
