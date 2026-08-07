@@ -2464,48 +2464,32 @@ impl EngramState {
             (Some(watermark), Some(last_seq)) => last_seq >= watermark,
             (Some(_), None) => false,
         };
-        let (entitlement_blocked, wall_clock_expired) = self
+        let wall_clock_expired = self
             .enrollment()
             .zip(cloud_target(params))
             .map(|(ks, target)| {
-                // These reads produce advisory admission labels only. A read
-                // failure is tolerated and can leave an optimistic label; the
-                // Durable Objects authoritatively enforce entitlement and
-                // lease state when the signed operation executes.
-                let entitlement_blocked =
-                    target
-                        .account_state(ks.account_id)
-                        .ok()
-                        .is_some_and(|view| {
-                            view["entitlementBlocked"].as_bool() == Some(true)
-                                || view["entitlement"]["blocked"].as_bool() == Some(true)
-                        });
                 // Instant drives the renewal cadence. This one admission-only
                 // wall-clock check prevents a suspended process from claiming
                 // ACTIVE after the cloud lease has already expired.
-                let wall_clock_expired = target
+                target
                     .session_status(ks.account_id, session_ref)
                     .ok()
                     .and_then(|view| view["expiryDoMs"].as_u64())
-                    .is_some_and(|expiry| expiry != 0 && expiry <= session_wall_now_ms());
-                (entitlement_blocked, wall_clock_expired)
+                    .is_some_and(|expiry| expiry != 0 && expiry <= session_wall_now_ms())
             })
-            .unwrap_or((false, false));
+            .unwrap_or(false);
         let cloud_durable = row.state == engram_store::LeaseState::Active
             && row.pub_ok == engram_store::LeasePubOk::Ok
             && covered
-            && !entitlement_blocked
             && !wall_clock_expired;
         let term = row.classification_term.unwrap_or(0);
         let base_token_hash = row
             .classification_token_hash
             .or(row.last_token_hash)
             .unwrap_or([0; 32]);
-        let pub_ok = if entitlement_blocked {
-            engram_store::LeasePubOk::EntitlementBlocked
-        } else if row.pub_ok == engram_store::LeasePubOk::EntitlementBlocked {
-            // A successful renewal clears an entitlement lapse; quota and
-            // corruption blocks remain durable until their own repair path.
+        let pub_ok = if row.pub_ok == engram_store::LeasePubOk::EntitlementBlocked {
+            // Preserve the existing admission transition: an entitlement lapse
+            // clears here, while quota and corruption blocks remain durable.
             engram_store::LeasePubOk::Ok
         } else {
             row.pub_ok
@@ -10435,6 +10419,82 @@ mod tests {
             mints, 1,
             "every cloud read in status must share one target, so exactly one \
              worker token is minted; got {mints}"
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn session_admit_skips_dead_account_state_but_keeps_expiry_read() {
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        let session_ref = [0x50; 16];
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .put_lease_state(&engram_store::LeaseRow {
+                session_ref,
+                state: engram_store::LeaseState::Active,
+                classification_blob: None,
+                classification_term: Some(3),
+                classification_token_hash: Some([0x51; 32]),
+                classification_cloud_durable: Some(true),
+                pub_ok: engram_store::LeasePubOk::Ok,
+                last_token_hash: Some([0x51; 32]),
+                acquire_id: None,
+                ack_through_seq: 0,
+                renewal_deadline_unix_ms: Some(session_wall_now_ms().saturating_add(30_000)),
+            })
+            .unwrap();
+        // With no control chain, worker-token minting fails before the writer's
+        // generation lookup. The queued session status still lets admission check
+        // lease expiry, so this call needs one status read and no account-state read.
+        let cloud = SimCloud::new(Vec::new());
+        cloud.queue_session_status(
+            200,
+            json!({"expiryDoMs": session_wall_now_ms().saturating_add(30_000)}),
+        );
+        let result = state
+            .session_admit(&json!({
+                "sessionRef": hex16(&session_ref),
+                "workerUrl": cloud.base_url.clone(),
+                "accountJwt": "sim-test-jwt",
+            }))
+            .unwrap();
+
+        assert_eq!(
+            result["classification"]["cloudDurable"],
+            json!(true),
+            "removing the dead entitlement probe must not change normal admission classification"
+        );
+        assert_eq!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .get_lease_state(session_ref)
+                .unwrap()
+                .unwrap()
+                .pub_ok,
+            engram_store::LeasePubOk::Ok,
+            "removing the dead probe must not change the persisted publication axis"
+        );
+        assert_eq!(
+            cloud.state_request_count(),
+            0,
+            "session admission must not request the account-wide state view"
+        );
+        let status_requests = cloud.session_status_request_count();
+        assert!(
+            status_requests >= 1,
+            "control: admission must still check the server lease expiry"
+        );
+        assert_eq!(
+            status_requests, 1,
+            "admission must issue exactly one session-status expiry check"
         );
 
         drop(cloud);
