@@ -6379,6 +6379,7 @@ impl EngramState {
             complete: true,
             ..Default::default()
         };
+        let mut entry_owners = std::collections::BTreeMap::<String, String>::new();
         let config_home = config::config_home();
         for (module_id, plan, source_root) in &capture_set {
             let roots =
@@ -6392,6 +6393,16 @@ impl EngramState {
                     )
                 })?;
             for (entry_id, items) in one.entries {
+                if let Some(first_module) = entry_owners.insert(entry_id.clone(), module_id.clone())
+                {
+                    return Err((
+                        "capture_failed".to_string(),
+                        format!(
+                            "catalog entry_id '{entry_id}' is declared by both modules \
+                             '{first_module}' and '{module_id}'; refusing an ambiguous fleet capture"
+                        ),
+                    ));
+                }
                 journal.entries.insert(entry_id, items);
             }
             // Carry every module's skipped entries into the fleet
@@ -11693,6 +11704,116 @@ mod tests {
         (path, state, source, descriptor)
     }
 
+    fn fleet_backup_test_fixture() -> (std::path::PathBuf, EngramState) {
+        let data_home = ceremony_test_dir();
+        let (_, state) = ceremony_test_state_at(data_home.join("engram"));
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        (data_home, state)
+    }
+
+    fn write_fleet_module(data_home: &std::path::Path, module_id: &str, entry_id: &str, byte: u8) {
+        let module_dir = data_home.join(module_id);
+        std::fs::create_dir_all(module_dir.join("tree")).unwrap();
+        std::fs::write(module_dir.join("tree/data.bin"), vec![byte; 96_000]).unwrap();
+        std::fs::write(
+            module_dir.join("engram-catalog.json"),
+            format!(
+                r#"{{"schema_version":1,"module_id":"{module_id}","entries":[
+                    {{"entry_id":"{entry_id}","class":"portable","mechanism":"filetree","path":"tree"}}
+                ]}}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn duplicate_portable_entry_id_fails_before_staging() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        std::fs::create_dir_all(source.join("other-tree")).unwrap();
+        std::fs::write(source.join("other-tree/data.bin"), vec![0x6b; 96_000]).unwrap();
+        std::fs::write(
+            &descriptor,
+            r#"{"schema_version":1,"module_id":"configs","entries":[
+                {"entry_id":"configs/shared","class":"portable","mechanism":"filetree","path":"tree"},
+                {"entry_id":"configs/shared","class":"portable","mechanism":"filetree","path":"other-tree"}
+            ]}"#,
+        )
+        .unwrap();
+
+        let error = state
+            .backup_run(&json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
+            .unwrap_err();
+        assert_eq!(error.0, "capture_failed");
+        assert!(error
+            .1
+            .contains("DuplicatePortableEntryId(\"configs/shared\")"));
+        assert!(
+            !path.join("staging").exists(),
+            "catalog validation must fail before staging is created"
+        );
+        assert!(state
+            .store
+            .as_ref()
+            .unwrap()
+            .list_unpublished_generations()
+            .unwrap()
+            .is_empty());
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn fleet_entry_id_collision_names_both_modules_and_fails_generation() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_module(&data_home, "alpha", "shared/state", 0x11);
+        write_fleet_module(&data_home, "beta", "shared/state", 0x22);
+
+        let error = state.backup_run(&json!({"captureOnly": true})).unwrap_err();
+        assert_eq!(error.0, "capture_failed");
+        assert!(error.1.contains("shared/state"));
+        assert!(error.1.contains("alpha"));
+        assert!(error.1.contains("beta"));
+        assert!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .list_unpublished_generations()
+                .unwrap()
+                .is_empty(),
+            "a colliding fleet must not record a generation"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[test]
+    fn distinct_fleet_entry_ids_capture_every_module() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
+        write_fleet_module(&data_home, "beta", "beta/state", 0x22);
+
+        let result = state.backup_run(&json!({"captureOnly": true})).unwrap();
+        assert_eq!(result["entries"], json!(2));
+        let generations = state
+            .store
+            .as_ref()
+            .unwrap()
+            .list_unpublished_generations()
+            .unwrap();
+        assert_eq!(generations.len(), 1);
+        assert_eq!(generations[0].entry_count, 2);
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
     fn three_published_generations() -> (std::path::PathBuf, EngramState) {
         let (path, state, source, descriptor) = backup_test_fixture();
         let capture = json!({
@@ -13416,8 +13537,12 @@ mod tests {
 
     /// Opens a test store and keystore under one isolated fixture directory.
     fn ceremony_test_state() -> (std::path::PathBuf, EngramState) {
+        ceremony_test_state_at(ceremony_test_dir())
+    }
+
+    fn ceremony_test_state_at(path: std::path::PathBuf) -> (std::path::PathBuf, EngramState) {
         use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
-        let path = ceremony_test_dir();
+        std::fs::create_dir_all(&path).unwrap();
         let store = engram_store::EngramStore::open(&StorageDescriptor {
             module_id: "engram-ceremony-test".into(),
             storage_namespace: "engram".into(),
