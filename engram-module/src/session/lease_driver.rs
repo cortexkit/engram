@@ -6,8 +6,6 @@
 //! resumable state to engram-store.  This ordering is the crash boundary for
 //! both ordinary acquisitions and the two ambiguous protocol paths.
 
-use std::time::{Duration, Instant};
-
 use engram_core::cloud::session_lease::{
     self, AcquireDecision, AcquireObservation, CasOutcome, ClientState, LeaseEvent, LeaseState,
     PubOk, TurnAdmission,
@@ -27,6 +25,7 @@ pub enum TransportError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AcquireReply {
     pub term: u64,
+    pub expiry_do_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +33,7 @@ pub struct RenewReply {
     pub term: u64,
     pub same_holder: bool,
     pub unexpired: bool,
+    pub expiry_do_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +42,7 @@ pub struct LeaseRead {
     pub acquire_id: Option<[u8; 16]>,
     pub holder: [u8; 16],
     pub unexpired: bool,
+    pub expiry_do_ms: u64,
     pub token_seq: u64,
     pub token_hash: [u8; 32],
 }
@@ -87,17 +88,18 @@ pub struct CasRead {
     pub token_hash: [u8; 32],
 }
 
-/// A single-session lease driver.  `Instant` values are intentionally kept
-/// out of the durable row; a restart reconstructs cadence from the lease
-/// state rather than trusting wall-clock timestamps.
+const LEASE_TTL_MS: u64 = 60_000;
+
+/// A single-session lease driver. The last signed lease expiry becomes the
+/// durable renewal deadline because a process restart must not erase the only
+/// path from `Uncertain` to `LocalOnly`.
 pub struct LeaseDriver<'a, T> {
     store: &'a EngramStore,
     transport: T,
     session_ref: [u8; 16],
     state: ClientState,
     acquire_id: Option<[u8; 16]>,
-    renewal_started: Option<Instant>,
-    ttl: Duration,
+    renewal_deadline_unix_ms: Option<u64>,
 }
 
 impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
@@ -107,7 +109,7 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
         transport: T,
     ) -> Result<Self, DriverError> {
         let row = store.get_lease_state(session_ref)?;
-        let (state, acquire_id) = match row {
+        let (state, acquire_id, renewal_deadline_unix_ms) = match row {
             Some(row) => (
                 ClientState {
                     lease: from_store_state(row.state),
@@ -120,12 +122,13 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
                     pending_before_ambiguous: None,
                 },
                 row.acquire_id,
+                row.renewal_deadline_unix_ms,
             ),
             None => {
                 let state = ClientState::default();
-                let row = to_row(session_ref, state, None, 0);
+                let row = to_row(session_ref, state, None, 0, None);
                 store.put_lease_state(&row)?;
-                (state, None)
+                (state, None, None)
             }
         };
         Ok(Self {
@@ -134,8 +137,7 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
             session_ref,
             state,
             acquire_id,
-            renewal_started: None,
-            ttl: Duration::from_millis(60_000),
+            renewal_deadline_unix_ms,
         })
     }
 
@@ -148,12 +150,8 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
     pub fn into_transport(self) -> T {
         self.transport
     }
-    pub fn renewal_started(&self) -> Option<Instant> {
-        self.renewal_started
-    }
-    pub fn next_renewal_due(&self, now: Instant) -> bool {
-        self.renewal_started
-            .is_some_and(|started| now.saturating_duration_since(started) >= self.ttl / 2)
+    pub fn renewal_deadline_unix_ms(&self) -> Option<u64> {
+        self.renewal_deadline_unix_ms
     }
 
     fn persist(&self) -> Result<(), DriverError> {
@@ -165,6 +163,7 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
                 .get_lease_state(self.session_ref)?
                 .map(|row| row.ack_through_seq)
                 .unwrap_or(0),
+            self.renewal_deadline_unix_ms,
         ))?;
         Ok(())
     }
@@ -194,6 +193,7 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
                 )
                 .state;
                 self.acquire_id = None;
+                self.renewal_deadline_unix_ms = Some(reply.expiry_do_ms);
                 self.persist()?;
                 Ok(reply)
             }
@@ -222,6 +222,7 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
                 )
                 .state;
                 self.acquire_id = None;
+                self.renewal_deadline_unix_ms = Some(reply.expiry_do_ms);
                 self.persist()?;
                 Ok(reply)
             }
@@ -239,21 +240,22 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
         acquire_id: [u8; 16],
         first_error: TransportError,
     ) -> Result<AcquireReply, DriverError> {
-        let observation = self
-            .transport
-            .signed_read(self.session_ref)
-            .ok()
-            .map(|read| AcquireObservation {
-                current_term: read.term,
-                current_acquire_id: read.acquire_id,
-            });
+        let readback = self.transport.signed_read(self.session_ref).ok();
+        let observation = readback.map(|read| AcquireObservation {
+            current_term: read.term,
+            current_acquire_id: read.acquire_id,
+        });
         match session_lease::reconcile_acquire(self.state.term, acquire_id, observation) {
             AcquireDecision::Landed { term } => {
                 self.state =
                     session_lease::transition(self.state, LeaseEvent::AcquireLanded { term }).state;
                 self.acquire_id = None;
+                let expiry_do_ms = readback
+                    .map(|read| read.expiry_do_ms)
+                    .ok_or(DriverError::Ambiguous)?;
+                self.renewal_deadline_unix_ms = Some(expiry_do_ms);
                 self.persist()?;
-                Ok(AcquireReply { term })
+                Ok(AcquireReply { term, expiry_do_ms })
             }
             AcquireDecision::RetrySame => {
                 // The same acquire id is retried, never minted again.
@@ -266,6 +268,7 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
                         )
                         .state;
                         self.acquire_id = None;
+                        self.renewal_deadline_unix_ms = Some(reply.expiry_do_ms);
                         self.persist()?;
                         Ok(reply)
                     }
@@ -298,31 +301,130 @@ impl<'a, T: LeaseTransport> LeaseDriver<'a, T> {
         self.reconcile_acquire_inner(acquire_id, TransportError::Timeout)
     }
 
-    pub fn renew(&mut self, now: Instant) -> Result<RenewReply, DriverError> {
+    pub fn renew(&mut self, now_unix_ms: u64) -> Result<RenewReply, DriverError> {
+        if self.state.lease != LeaseState::Active {
+            return Err(DriverError::AdmissionRefused);
+        }
+        if self.renewal_deadline_unix_ms.is_none() {
+            // Rows migrated from the pre-deadline schema need one signed read
+            // before their first renewal. This is read-only; the Uncertain
+            // intent is still persisted before any renewal mutation is sent.
+            let holder = self.transport.holder();
+            let term = self.state.term;
+            match self.transport.signed_read(self.session_ref) {
+                Ok(read) if read.term == term && read.holder == holder && read.unexpired => {
+                    self.renewal_deadline_unix_ms = Some(read.expiry_do_ms);
+                }
+                Ok(_) => {
+                    self.renewal_deadline_unix_ms = Some(now_unix_ms);
+                    self.apply(LeaseEvent::RenewalHalfTtl)?;
+                    self.renewal_ttl_elapsed()?;
+                    return Err(DriverError::Transport(TransportError::Rejected(
+                        "signed read no longer names this lease".into(),
+                    )));
+                }
+                Err(error) => return Err(DriverError::Transport(error)),
+            }
+        }
         self.apply(LeaseEvent::RenewalHalfTtl)?;
-        self.renewal_started = Some(now);
+        self.send_renewal(now_unix_ms, true)
+    }
+
+    /// Resume a renewal whose send outcome remained unknown across a scheduler
+    /// tick or process restart. No new mutation is sent until signed readback
+    /// proves that the original renewal did not advance the expiry.
+    pub fn resume_renewal(&mut self, now_unix_ms: u64) -> Result<RenewReply, DriverError> {
+        if self.state.lease != LeaseState::Uncertain {
+            return Err(DriverError::AdmissionRefused);
+        }
+        self.reconcile_renewal_error(TransportError::Timeout, now_unix_ms, true)
+    }
+
+    fn send_renewal(
+        &mut self,
+        now_unix_ms: u64,
+        retry_if_unchanged: bool,
+    ) -> Result<RenewReply, DriverError> {
         let term = self.state.term;
         match self.transport.renew(self.session_ref, term) {
-            Ok(reply) => {
-                self.state = session_lease::transition(
-                    self.state,
-                    LeaseEvent::RenewalAcknowledged {
-                        term: reply.term,
-                        same_holder: reply.same_holder,
-                        unexpired: reply.unexpired,
-                    },
-                )
-                .state;
-                self.persist()?;
-                self.renewal_started = None;
-                Ok(reply)
+            Ok(reply) => self.complete_renewal(reply),
+            Err(send_error) => {
+                self.reconcile_renewal_error(send_error, now_unix_ms, retry_if_unchanged)
             }
-            Err(error) => Err(DriverError::Transport(error)),
+        }
+    }
+
+    fn reconcile_renewal_error(
+        &mut self,
+        send_error: TransportError,
+        now_unix_ms: u64,
+        retry_if_unchanged: bool,
+    ) -> Result<RenewReply, DriverError> {
+        let holder = self.transport.holder();
+        let term = self.state.term;
+        let deadline = self.renewal_deadline_unix_ms.unwrap_or(now_unix_ms);
+
+        // A RENEWAL ERROR IS NOT PROOF THAT THE RENEWAL FAILED. The Session
+        // DO commits the advanced expiry before constructing its response, so
+        // a dropped response can report failure after the mutation is durable.
+        // Signed readback is the authority: an advanced expiry restores Active,
+        // an unchanged expiry permits one retry, and a foreign holder or term
+        // proves this writer lost the lease.
+        match self.transport.signed_read(self.session_ref) {
+            Ok(read) => match classify_renewal_readback(read, holder, term, deadline) {
+                RenewalReadback::Landed => self.complete_renewal(RenewReply {
+                    term: read.term,
+                    same_holder: true,
+                    unexpired: true,
+                    expiry_do_ms: read.expiry_do_ms,
+                }),
+                RenewalReadback::Retryable if retry_if_unchanged && now_unix_ms < deadline => {
+                    self.send_renewal(now_unix_ms, false)
+                }
+                RenewalReadback::Retryable if now_unix_ms < deadline => {
+                    Err(DriverError::Transport(send_error))
+                }
+                RenewalReadback::Retryable | RenewalReadback::Lost => {
+                    self.renewal_ttl_elapsed()?;
+                    Err(DriverError::Transport(send_error))
+                }
+            },
+            Err(_) if now_unix_ms >= deadline => {
+                self.renewal_ttl_elapsed()?;
+                Err(DriverError::Transport(send_error))
+            }
+            Err(_) => Err(DriverError::Transport(send_error)),
+        }
+    }
+
+    fn complete_renewal(&mut self, reply: RenewReply) -> Result<RenewReply, DriverError> {
+        self.state = session_lease::transition(
+            self.state,
+            LeaseEvent::RenewalAcknowledged {
+                term: reply.term,
+                same_holder: reply.same_holder,
+                unexpired: reply.unexpired,
+            },
+        )
+        .state;
+        if self.state.lease == LeaseState::Active {
+            self.renewal_deadline_unix_ms = Some(reply.expiry_do_ms);
+            self.persist()?;
+            Ok(reply)
+        } else {
+            self.renewal_ttl_elapsed()?;
+            Err(DriverError::Transport(TransportError::Rejected(
+                "renewal readback no longer names this lease".into(),
+            )))
         }
     }
 
     pub fn renewal_ttl_elapsed(&mut self) -> Result<(), DriverError> {
-        self.apply(LeaseEvent::RenewalTtlElapsed)
+        self.state = session_lease::transition(self.state, LeaseEvent::RenewalTtlElapsed).state;
+        if self.state.lease == LeaseState::LocalOnly {
+            self.renewal_deadline_unix_ms = None;
+        }
+        self.persist()
     }
 
     pub fn release(&mut self) -> Result<(), DriverError> {
@@ -562,6 +664,7 @@ fn to_row(
     state: ClientState,
     acquire_id: Option<[u8; 16]>,
     ack_through_seq: u64,
+    renewal_deadline_unix_ms: Option<u64>,
 ) -> LeaseRow {
     LeaseRow {
         session_ref,
@@ -574,6 +677,7 @@ fn to_row(
         last_token_hash: Some(state.base_token_hash),
         acquire_id,
         ack_through_seq,
+        renewal_deadline_unix_ms,
     }
 }
 
@@ -665,7 +769,10 @@ impl LeaseTransport for CloudLeaseTransport {
         );
         let _ = self.send(body)?;
         let read = self.signed_read(self.session_ref)?;
-        Ok(AcquireReply { term: read.term })
+        Ok(AcquireReply {
+            term: read.term,
+            expiry_do_ms: read.expiry_do_ms,
+        })
     }
 
     fn renew(&mut self, _: [u8; 16], term: u64) -> Result<RenewReply, TransportError> {
@@ -678,6 +785,7 @@ impl LeaseTransport for CloudLeaseTransport {
             term: read.term,
             same_holder: read.holder == self.holder,
             unexpired: read.unexpired,
+            expiry_do_ms: read.expiry_do_ms,
         })
     }
 
@@ -718,6 +826,7 @@ impl LeaseTransport for CloudLeaseTransport {
             acquire_id,
             holder,
             unexpired: expiry > wall_now_ms(),
+            expiry_do_ms: expiry,
             token_seq,
             token_hash,
         })
@@ -939,6 +1048,38 @@ fn nonce() -> [u8; 24] {
     getrandom::getrandom(&mut value).expect("OS CSPRNG");
     value
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RenewalReadback {
+    Landed,
+    Retryable,
+    Lost,
+}
+
+/// Classify one signed read after a renewal send failed.
+///
+/// The durable deadline is the last signed server expiry. The same holder and
+/// term at that exact expiry prove the old lease is unchanged, so retrying the
+/// idempotent renewal is legitimate. A later expiry proves the renewal landed.
+/// A different holder, any different term, or an expired lease means this
+/// writer no longer has cloud authority and must fall back to `LocalOnly`.
+fn classify_renewal_readback(
+    read: LeaseRead,
+    holder: [u8; 16],
+    term: u64,
+    renewal_deadline_unix_ms: u64,
+) -> RenewalReadback {
+    if read.term != term || read.holder != holder || !read.unexpired {
+        RenewalReadback::Lost
+    } else if read.expiry_do_ms > renewal_deadline_unix_ms {
+        RenewalReadback::Landed
+    } else if read.expiry_do_ms == renewal_deadline_unix_ms {
+        RenewalReadback::Retryable
+    } else {
+        RenewalReadback::Lost
+    }
+}
+
 /// True when the readback proves OUR release reached the session DO.
 ///
 /// Two shapes count, and the holder is deliberately not consulted in
@@ -991,6 +1132,7 @@ mod tests {
         holder: [u8; 16],
         read_results: VecDeque<Result<LeaseRead, TransportError>>,
         acquire_results: Vec<Result<AcquireReply, TransportError>>,
+        renew_results: VecDeque<Result<RenewReply, TransportError>>,
         release_results: VecDeque<Result<(), TransportError>>,
     }
     impl LeaseTransport for RecordingTransport {
@@ -1010,7 +1152,10 @@ mod tests {
                 .unwrap_or(Err(TransportError::Timeout))
         }
         fn renew(&mut self, _: [u8; 16], _: u64) -> Result<RenewReply, TransportError> {
-            Err(TransportError::Timeout)
+            self.store.lock().unwrap().push("renew".into());
+            self.renew_results
+                .pop_front()
+                .unwrap_or(Err(TransportError::Timeout))
         }
         fn release(&mut self, _: [u8; 16], _: u64) -> Result<(), TransportError> {
             self.store.lock().unwrap().push("release".into());
@@ -1029,13 +1174,15 @@ mod tests {
         // The store lease is keyed on (module, backend, scope) process-wide,
         // so parallel tests need distinct module ids or the second open
         // fails with the lease held.
+        static NEXT_STORE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let unique = format!(
-            "driver-{}-{}",
+            "driver-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT_STORE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
         let dir = std::env::temp_dir().join(format!("engram-{unique}"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1062,7 +1209,11 @@ mod tests {
                 store: calls.clone(),
                 holder: [0; 16],
                 read_results: VecDeque::new(),
-                acquire_results: vec![Ok(AcquireReply { term: 1 })],
+                acquire_results: vec![Ok(AcquireReply {
+                    term: 1,
+                    expiry_do_ms: u64::MAX,
+                })],
+                renew_results: VecDeque::new(),
                 release_results: VecDeque::new(),
             },
         )
@@ -1084,6 +1235,7 @@ mod tests {
             holder,
             read_results: read_results.into_iter().collect(),
             acquire_results: vec![],
+            renew_results: VecDeque::new(),
             release_results: VecDeque::from([Err(TransportError::Unavailable(
                 "release response lost".into(),
             ))]),
@@ -1096,6 +1248,7 @@ mod tests {
             acquire_id: None,
             holder,
             unexpired: holder != [0; 16],
+            expiry_do_ms: if holder != [0; 16] { u64::MAX } else { 0 },
             token_seq: 0,
             token_hash: [0; 32],
         }
@@ -1112,7 +1265,7 @@ mod tests {
         let (_dir, store) = store();
         let session_ref = [0xA1; 16];
         store
-            .put_lease_state(&to_row(session_ref, ClientState::default(), None, 4))
+            .put_lease_state(&to_row(session_ref, ClientState::default(), None, 4, None))
             .unwrap();
         let reads = std::cell::Cell::new(0);
 
@@ -1150,7 +1303,7 @@ mod tests {
         let (_dir, store) = store();
         let session_ref = [0xA2; 16];
         store
-            .put_lease_state(&to_row(session_ref, ClientState::default(), None, 4))
+            .put_lease_state(&to_row(session_ref, ClientState::default(), None, 4, None))
             .unwrap();
         let old_worker_view = serde_json::json!({"generation": 0});
         assert_eq!(
@@ -1187,7 +1340,7 @@ mod tests {
         let (_dir, store) = store();
         let session_ref = [0xA3; 16];
         store
-            .put_lease_state(&to_row(session_ref, ClientState::default(), None, 4))
+            .put_lease_state(&to_row(session_ref, ClientState::default(), None, 4, None))
             .unwrap();
         let reads = std::cell::Cell::new(0);
 
@@ -1230,10 +1383,12 @@ mod tests {
                 acquire_id: Some([9; 16]),
                 holder: [0; 16],
                 unexpired: true,
+                expiry_do_ms: u64::MAX,
                 token_seq: 0,
                 token_hash: [0; 32],
             })]),
             acquire_results: vec![],
+            renew_results: VecDeque::new(),
             release_results: VecDeque::new(),
         };
         let mut driver = LeaseDriver::load(&store, [2; 16], transport).unwrap();
@@ -1241,6 +1396,107 @@ mod tests {
         driver.state.lease = LeaseState::AcquireAmbiguous;
         driver.persist().unwrap();
         let _ = driver.resume_acquire();
+    }
+
+    #[test]
+    fn failed_renewal_retries_only_after_unchanged_signed_readback() {
+        let (_dir, store) = store();
+        let session_ref = [0xB1; 16];
+        let holder = [0xB2; 16];
+        let term = 11;
+        let now_unix_ms = 1_000;
+        let deadline = now_unix_ms + LEASE_TTL_MS / 2;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let transport = RecordingTransport {
+            store: calls.clone(),
+            holder,
+            read_results: VecDeque::from([
+                Ok(LeaseRead {
+                    term,
+                    acquire_id: None,
+                    holder,
+                    unexpired: true,
+                    expiry_do_ms: deadline,
+                    token_seq: 0,
+                    token_hash: [0; 32],
+                }),
+                Ok(LeaseRead {
+                    term,
+                    acquire_id: None,
+                    holder,
+                    unexpired: true,
+                    expiry_do_ms: deadline,
+                    token_seq: 0,
+                    token_hash: [0; 32],
+                }),
+            ]),
+            acquire_results: vec![],
+            renew_results: VecDeque::from([
+                Err(TransportError::Unavailable("renewal response lost".into())),
+                Ok(RenewReply {
+                    term,
+                    same_holder: true,
+                    unexpired: true,
+                    expiry_do_ms: deadline + 1,
+                }),
+            ]),
+            release_results: VecDeque::new(),
+        };
+        let mut driver = LeaseDriver::load(&store, session_ref, transport).unwrap();
+        make_active(&mut driver, term);
+
+        driver.renew(now_unix_ms).unwrap();
+
+        assert_eq!(driver.state().lease, LeaseState::Active);
+        assert_eq!(driver.renewal_deadline_unix_ms(), Some(deadline + 1));
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            ["read", "renew", "read", "renew"]
+        );
+    }
+
+    #[test]
+    fn failed_renewal_deadline_survives_driver_reload() {
+        let (_dir, store) = store();
+        let session_ref = [0xB3; 16];
+        let holder = [0xB4; 16];
+        let term = 12;
+        let now_unix_ms = 2_000;
+        let transport = RecordingTransport {
+            store: Arc::new(Mutex::new(Vec::new())),
+            holder,
+            read_results: VecDeque::from([Err(TransportError::Unavailable(
+                "readback unavailable".into(),
+            ))]),
+            acquire_results: vec![],
+            renew_results: VecDeque::from([Err(TransportError::Unavailable(
+                "renewal response lost".into(),
+            ))]),
+            release_results: VecDeque::new(),
+        };
+        let mut driver = LeaseDriver::load(&store, session_ref, transport).unwrap();
+        make_active(&mut driver, term);
+        let deadline = now_unix_ms + LEASE_TTL_MS / 2;
+        driver.renewal_deadline_unix_ms = Some(deadline);
+        driver.persist().unwrap();
+        assert!(driver.renew(now_unix_ms).is_err());
+        drop(driver);
+
+        let reloaded = LeaseDriver::load(
+            &store,
+            session_ref,
+            RecordingTransport {
+                store: Arc::new(Mutex::new(Vec::new())),
+                holder,
+                read_results: VecDeque::new(),
+                acquire_results: vec![],
+                renew_results: VecDeque::new(),
+                release_results: VecDeque::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(reloaded.state().lease, LeaseState::Uncertain);
+        assert_eq!(reloaded.renewal_deadline_unix_ms(), Some(deadline));
     }
 
     /// Both arms receive the same lost release response. The authoritative
@@ -1317,6 +1573,7 @@ mod tests {
             holder,
             read_results: VecDeque::from([Ok(read_at(term, [0; 16]))]),
             acquire_results: vec![],
+            renew_results: VecDeque::new(),
             release_results: VecDeque::new(),
         };
         let mut resumed = LeaseDriver::load(&store, session_ref, recovery).unwrap();

@@ -366,6 +366,15 @@ const MIGRATIONS: &[Migration] = &[
         ) STRICT;
         "#,
     },
+    Migration {
+        version: 17,
+        statements: r#"
+        -- The last signed server expiry becomes the durable deadline while a
+        -- renewal is UNCERTAIN. It must survive process restart so the scheduler
+        -- can eventually execute the UNCERTAIN -> LOCAL_ONLY transition.
+        ALTER TABLE lease_state ADD COLUMN renewal_deadline_unix_ms INTEGER;
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -473,6 +482,9 @@ pub struct LeaseRow {
     pub last_token_hash: Option<[u8; 32]>,
     pub acquire_id: Option<[u8; 16]>,
     pub ack_through_seq: u64,
+    /// Last signed server lease expiry while active; after a renewal send
+    /// becomes uncertain, this is the durable deadline for abandoning authority.
+    pub renewal_deadline_unix_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1634,8 +1646,9 @@ impl EngramStore {
                 "INSERT INTO lease_state
                    (session_ref, state, classification_blob, classification_term,
                     classification_token_hash, classification_cloud_durable,
-                    last_token_hash, acquire_id, ack_through_seq, pub_ok, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, unixepoch())
+                    last_token_hash, acquire_id, ack_through_seq, pub_ok,
+                    renewal_deadline_unix_ms, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, unixepoch())
                  ON CONFLICT(session_ref) DO UPDATE SET
                    state = excluded.state,
                    classification_blob = excluded.classification_blob,
@@ -1646,6 +1659,7 @@ impl EngramStore {
                    acquire_id = excluded.acquire_id,
                    ack_through_seq = excluded.ack_through_seq,
                    pub_ok = excluded.pub_ok,
+                   renewal_deadline_unix_ms = excluded.renewal_deadline_unix_ms,
                    updated_at = excluded.updated_at",
                 params![
                     row.session_ref,
@@ -1657,7 +1671,8 @@ impl EngramStore {
                     row.last_token_hash,
                     row.acquire_id,
                     row.ack_through_seq as i64,
-                    row.pub_ok.as_str()
+                    row.pub_ok.as_str(),
+                    row.renewal_deadline_unix_ms.map(|value| value as i64)
                 ],
             )?;
             Ok(())
@@ -2784,7 +2799,8 @@ impl EngramStore {
                     .query_row(
                         "SELECT state, classification_blob, classification_term,
                             classification_token_hash, classification_cloud_durable,
-                            last_token_hash, acquire_id, ack_through_seq, pub_ok
+                            last_token_hash, acquire_id, ack_through_seq, pub_ok,
+                            renewal_deadline_unix_ms
                      FROM lease_state WHERE session_ref = ?1",
                         params![session_ref],
                         |r| {
@@ -2820,6 +2836,9 @@ impl EngramStore {
                                     a
                                 }),
                                 ack_through_seq: r.get::<_, i64>(7)? as u64,
+                                renewal_deadline_unix_ms: r
+                                    .get::<_, Option<i64>>(9)?
+                                    .map(|value| value as u64),
                             })
                         },
                     )
@@ -3253,6 +3272,7 @@ mod tests {
                 last_token_hash: Some([9; 32]),
                 acquire_id: (state == LeaseState::AcquireAmbiguous).then_some([4; 16]),
                 ack_through_seq: 11,
+                renewal_deadline_unix_ms: (state == LeaseState::Uncertain).then_some(12_345),
             };
             s.put_lease_state(&row).unwrap();
             let loaded = s.get_lease_state([i as u8; 16]).unwrap().unwrap();
