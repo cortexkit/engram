@@ -142,7 +142,7 @@ mod tests {
     use super::*;
     use crate::chunker::FIXED_CHUNK;
     use crate::dedup::{DedupMap, MapRow};
-    use crate::staging::Staging;
+    use crate::staging::{CaptureRoots, StageError, Staging};
 
     fn tempdir(label: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!(
@@ -255,6 +255,125 @@ mod tests {
             .query_row("PRAGMA integrity_check", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ok, "ok");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn whole_db_intermediate_symlink_is_refused_before_staging_external_bytes() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempdir("intermediate-link");
+        let src = tmp.join("src");
+        fs::create_dir_all(src.join("a")).unwrap();
+        let target = tempdir("intermediate-link-target");
+        make_db(&target.join("external.db"), 25);
+        symlink(&target, src.join("a/link")).unwrap();
+        let plan = crate::catalog::plan(
+            r#"{"schema_version":1,"module_id":"dbmod","entries":[
+                {"entry_id":"dbmod/db","class":"portable","mechanism":"whole-db","path":"a/link/external.db"}
+            ]}"#,
+        )
+        .unwrap();
+        let stage_dir = tmp.join("stage");
+        let bmk = [0x51; 32];
+        let st = staging(&bmk, &stage_dir);
+        let minted = std::cell::Cell::new(0u128);
+        let mut ids = || {
+            let next = minted.get() + 1;
+            minted.set(next);
+            next.to_le_bytes()
+        };
+
+        let error = st
+            .capture_filetrees(&plan, CaptureRoots::data(&src), &mut ids, None)
+            .expect_err("an intermediate database symlink must stop the generation");
+        assert!(
+            matches!(error, StageError::SymlinkRoot(ref path) if path == &src.join("a/link")),
+            "the refusal must identify the offending component, got {error:?}"
+        );
+        assert_eq!(minted.get(), 0, "the external database must not be sealed");
+        assert_eq!(
+            fs::read_dir(stage_dir).unwrap().count(),
+            0,
+            "the external database must not produce staged ciphertext"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn whole_db_terminal_symlink_is_refused_before_staging_external_bytes() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempdir("terminal-link");
+        let src = tmp.join("src");
+        fs::create_dir_all(&src).unwrap();
+        let target = tempdir("terminal-link-target").join("external.db");
+        make_db(&target, 25);
+        symlink(&target, src.join("state.db")).unwrap();
+        let plan = crate::catalog::plan(
+            r#"{"schema_version":1,"module_id":"dbmod","entries":[
+                {"entry_id":"dbmod/db","class":"portable","mechanism":"whole-db","path":"state.db"}
+            ]}"#,
+        )
+        .unwrap();
+        let stage_dir = tmp.join("stage");
+        let bmk = [0x52; 32];
+        let st = staging(&bmk, &stage_dir);
+        let minted = std::cell::Cell::new(0u128);
+        let mut ids = || {
+            let next = minted.get() + 1;
+            minted.set(next);
+            next.to_le_bytes()
+        };
+
+        let error = st
+            .capture_filetrees(&plan, CaptureRoots::data(&src), &mut ids, None)
+            .expect_err("a terminal database symlink must stop the generation");
+        assert!(
+            matches!(error, StageError::SymlinkRoot(ref path) if path == &src.join("state.db")),
+            "the refusal must identify the symlink root, got {error:?}"
+        );
+        assert_eq!(minted.get(), 0, "the external database must not be sealed");
+        assert_eq!(
+            fs::read_dir(stage_dir).unwrap().count(),
+            0,
+            "the external database must not produce staged ciphertext"
+        );
+    }
+
+    #[test]
+    fn whole_db_real_components_capture_and_pass_integrity_check() {
+        let tmp = tempdir("real-components");
+        let src = tmp.join("src");
+        fs::create_dir_all(src.join("real/nested")).unwrap();
+        make_db(&src.join("real/nested/state.db"), 75);
+        let plan = crate::catalog::plan(
+            r#"{"schema_version":1,"module_id":"dbmod","entries":[
+                {"entry_id":"dbmod/db","class":"portable","mechanism":"whole-db","path":"real/nested/state.db"}
+            ]}"#,
+        )
+        .unwrap();
+        let bmk = [0x53; 32];
+        let st = staging(&bmk, &tmp.join("stage"));
+
+        let journal = st
+            .capture_filetrees(&plan, CaptureRoots::data(&src), &mut seq_ids(), None)
+            .unwrap();
+        let mut database = Vec::new();
+        for chunk in &journal.entries["dbmod/db"][0].chunks {
+            database.extend_from_slice(&st.read_chunk(chunk).unwrap());
+        }
+        let restored = tmp.join("restored.db");
+        fs::write(&restored, database).unwrap();
+        let connection = Connection::open(restored).unwrap();
+        let rows: u32 = connection
+            .query_row("SELECT COUNT(*) FROM t", [], |row| row.get(0))
+            .unwrap();
+        let integrity: String = connection
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 75);
+        assert_eq!(integrity, "ok");
     }
 
     /// §8.2: capture works while a writer holds the live DB (WAL mode
