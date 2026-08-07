@@ -183,8 +183,8 @@ fn tempdir() -> std::path::PathBuf {
 /// missing), and `resume` accepts the journal — proving the journal
 /// commit point was written last, after the barrier.
 ///
-/// Fsync ORDERING itself (chunk data durable before the journal commit)
-/// is a reasoning-level guarantee of `Staging::sync_staged_chunks`; an
+/// Fsync ORDERING itself (staged objects durable before the journal commit)
+/// is a reasoning-level guarantee of `Staging::write_journal`; an
 /// in-process test reads through the page cache and cannot observe it,
 /// so this asserts the observable consequences (presence + decodability
 /// + journal-last) rather than faking a crash-durability check.

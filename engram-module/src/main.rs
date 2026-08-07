@@ -464,6 +464,24 @@ impl Drop for ProvisionalStagingDir {
     }
 }
 
+fn commit_generation_after_staging_barrier(
+    staging: &engram_core::staging::Staging<'_>,
+    journal: &engram_core::staging::Journal,
+    mint_object_id: &mut dyn FnMut() -> [u8; 16],
+    additional_object_ids: &[[u8; 16]],
+    record_generation: impl FnOnce() -> Result<u64, engram_store::EngramStoreError>,
+) -> Result<u64, (String, String)> {
+    staging
+        .write_journal(journal, mint_object_id, additional_object_ids)
+        .map_err(|error| {
+            (
+                "capture_failed".to_string(),
+                format!("staging barrier: {error:?}"),
+            )
+        })?;
+    record_generation().map_err(|error| ("store_failed".to_string(), format!("{error}")))
+}
+
 /// Releases an unconsumed GC lease on every aborted path. Once the plan is
 /// applied the guard is disarmed because the server has already consumed it.
 struct GcLeaseGuard<'a> {
@@ -6621,7 +6639,6 @@ impl EngramState {
         // journal is re-written last, making it the resume authority.
         let mut journal = engram_core::staging::Journal {
             module_id: "fleet".to_string(),
-            complete: true,
             ..Default::default()
         };
         let mut entry_owners = std::collections::BTreeMap::<String, String>::new();
@@ -6630,7 +6647,7 @@ impl EngramState {
             let roots =
                 engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref());
             let one = staging
-                .capture_filetrees(plan, roots, &mut mint, Some(&dedup))
+                .capture_filetrees_uncommitted(plan, roots, &mut mint, Some(&dedup))
                 .map_err(|e| {
                     (
                         "capture_failed".to_string(),
@@ -6656,10 +6673,6 @@ impl EngramState {
                 journal.skipped.insert(entry_id, reason);
             }
         }
-        staging
-            .write_journal(&journal, &mut mint)
-            .map_err(|e| ("capture_failed".to_string(), format!("journal: {e:?}")))?;
-
         // Wire lengths for every chunk in the generation, including dedup
         // hits. The hit's length comes from the durable map; an old map row
         // without that fact makes this generation unknown rather than
@@ -6801,12 +6814,22 @@ impl EngramState {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        std::fs::write(staging_dir.join(&manifest_name), &manifest_wire).map_err(|e| {
-            (
-                "capture_failed".to_string(),
-                format!("staging manifest: {e}"),
-            )
-        })?;
+        {
+            use std::io::Write as _;
+            let mut manifest_file = std::fs::File::create(staging_dir.join(&manifest_name))
+                .map_err(|error| {
+                    (
+                        "capture_failed".to_string(),
+                        format!("creating staged manifest: {error}"),
+                    )
+                })?;
+            manifest_file.write_all(&manifest_wire).map_err(|error| {
+                (
+                    "capture_failed".to_string(),
+                    format!("writing staged manifest: {error}"),
+                )
+            })?;
+        }
         // The manifest is part of the generation's staged wire inventory;
         // including it keeps the numerator and denominator on the same wire
         // byte basis when the publication is fully novel. An incomplete
@@ -6816,23 +6839,31 @@ impl EngramState {
         } else {
             staged_bytes = 0;
         }
-        // Persist the dedup decision before the ledger row makes this
-        // generation selectable by backup.publish.
-        staging
-            .write_journal(&journal, &mut mint)
-            .map_err(|e| ("capture_failed".to_string(), format!("journal plan: {e:?}")))?;
-
-        let seq = store
-            .record_generation(
-                pub_id,
-                commit_hash,
-                manifest_object_id,
-                staging.key_epoch,
-                chunk_policy,
-                entry_count,
-                staged_bytes,
-            )
-            .map_err(|e| ("store_failed".to_string(), format!("{e}")))?;
+        journal.complete = true;
+        // Durable local commit order (completing the staged-object barrier):
+        // 1. every locally staged chunk and the manifest are synced as one batch;
+        // 2. the final journal bytes and id are written and synced;
+        // 3. the staging directory is synced so every new name is durable;
+        // 4. only then may the SQLite row make this generation selectable.
+        // Future staged artifacts must join the additional-object list below,
+        // before the shared barrier, rather than adding another fsync sequence.
+        let seq = commit_generation_after_staging_barrier(
+            &staging,
+            &journal,
+            &mut mint,
+            &[manifest_object_id],
+            || {
+                store.record_generation(
+                    pub_id,
+                    commit_hash,
+                    manifest_object_id,
+                    staging.key_epoch,
+                    chunk_policy,
+                    entry_count,
+                    staged_bytes,
+                )
+            },
+        )?;
         staging_cleanup.disarm();
 
         // Warm the dedup map with this generation's entries and seal it
@@ -12181,7 +12212,7 @@ mod tests {
                 dir,
             };
             let mut mint = || journal_id;
-            staging.write_journal(&journal, &mut mint).unwrap();
+            staging.write_journal(&journal, &mut mint, &[]).unwrap();
         }
         state
             .store
@@ -12262,6 +12293,65 @@ mod tests {
             // staged data; its append during publish is expected.
             .filter(|(name, _)| !name.starts_with("uploaded-"))
             .collect()
+    }
+
+    #[test]
+    fn manifest_barrier_precedes_generation_record_callback() {
+        let path = ceremony_test_dir();
+        let staging = engram_core::staging::Staging {
+            bmk: &[0x31; 32],
+            account_id: [0x32; 16],
+            keyset_id: [0x33; 16],
+            key_epoch: 0,
+            dir: path.clone(),
+        };
+        let journal = engram_core::staging::Journal {
+            module_id: "ordering".into(),
+            complete: true,
+            ..Default::default()
+        };
+        let manifest_id = [0x34; 16];
+        let mut next_id = 0u128;
+        let mut mint = || {
+            next_id += 1;
+            next_id.to_le_bytes()
+        };
+        let record_called = std::cell::Cell::new(false);
+
+        let error = commit_generation_after_staging_barrier(
+            &staging,
+            &journal,
+            &mut mint,
+            &[manifest_id],
+            || {
+                record_called.set(true);
+                Ok(1)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.0, "capture_failed");
+        assert!(
+            !record_called.get(),
+            "the ledger callback must not run before the manifest joins the barrier"
+        );
+
+        std::fs::write(path.join(hex16(&manifest_id)), b"manifest").unwrap();
+        let sequence = commit_generation_after_staging_barrier(
+            &staging,
+            &journal,
+            &mut mint,
+            &[manifest_id],
+            || {
+                record_called.set(true);
+                Ok(41)
+            },
+        )
+        .unwrap();
+        assert_eq!(sequence, 41);
+        assert!(record_called.get());
+        assert_eq!(staging.resume().unwrap(), journal);
+
+        let _ = std::fs::remove_dir_all(path);
     }
 
     #[test]
@@ -12894,6 +12984,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
+    #[test]
+    fn backup_publish_reports_committed_generation_missing_manifest() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        state
+            .backup_run(&json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
+            .unwrap();
+        let store = state.store.as_ref().unwrap();
+        let generation = store.unpublished_generation(None).unwrap().unwrap();
+        let manifest = path
+            .join("staging")
+            .join(hex16(&generation.pub_id))
+            .join(hex16(&generation.manifest_object_id));
+        std::fs::remove_file(manifest).unwrap();
+        cloud.set_head(ks.device_pseudonym, generation.commit_hash);
+
+        let (code, detail) = state.backup_publish(&cloud.params()).unwrap_err();
+        assert_eq!(code, "staging_missing");
+        assert!(detail.contains("staged manifest"), "detail={detail}");
+        assert!(detail.contains("re-run backup.run"), "detail={detail}");
+        assert_eq!(
+            store.unpublished_generation(None).unwrap(),
+            Some(generation),
+            "a missing manifest does not erase the committed ledger row"
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
     /// A publish blocked by a stale control head must say SO, rather than
     /// reporting the account JWT's refusal that follows it.
     ///
@@ -13363,7 +13489,9 @@ mod tests {
             }),
             ..Default::default()
         };
-        foreign_staging.write_journal(&journal, &mut mint).unwrap();
+        foreign_staging
+            .write_journal(&journal, &mut mint, &[])
+            .unwrap();
 
         state.sweep_stale_generations(
             state.store.as_ref().unwrap(),

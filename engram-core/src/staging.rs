@@ -176,10 +176,10 @@ impl Staging<'_> {
         }
     }
 
-    /// CAPTURING: resolve each entry's typed root, then walk, chunk, seal,
-    /// and stage it. Returns the journal after the STAGED barrier (everything
-    /// sealed + fsynced + journal written).
-    pub fn capture_filetrees(
+    /// CAPTURING: resolve each entry's typed root, then walk, chunk, and seal it.
+    /// The caller must finish the generation with `write_journal`, which runs the
+    /// shared durability barrier before making the journal resumable.
+    pub fn capture_filetrees_uncommitted(
         &self,
         plan: &CapturePlan,
         roots: CaptureRoots<'_>,
@@ -291,22 +291,28 @@ impl Staging<'_> {
             }
         }
 
-        // STAGED durability barrier: every sealed chunk (and the staging
-        // directory) is fsynced BEFORE the journal commit point below, so
-        // a durable journal always implies durable chunks. See
-        // `sync_staged_chunks` for the crash contract.
-        self.sync_staged_chunks(&journal)?;
+        Ok(journal)
+    }
 
+    /// Capture one complete plan and commit its resumable staging journal.
+    pub fn capture_filetrees(
+        &self,
+        plan: &CapturePlan,
+        roots: CaptureRoots<'_>,
+        mint_object_id: &mut dyn FnMut() -> [u8; 16],
+        dedup: Option<&DedupMap>,
+    ) -> Result<Journal, StageError> {
+        let mut journal = self.capture_filetrees_uncommitted(plan, roots, mint_object_id, dedup)?;
         journal.complete = true;
-        self.write_journal(&journal, mint_object_id)?;
+        self.write_journal(&journal, mint_object_id, &[])?;
         Ok(journal)
     }
 
     /// Seal one complete chunk into staging (write only). Durability is
     /// NOT per-chunk: the ciphertext lands in the page cache here and is
-    /// flushed in one batch by `sync_staged_chunks` before the journal
-    /// commit point — see that method for the crash contract. (Inlining
-    /// an fsync per chunk serialized ~1000 syscalls per GB of capture.)
+    /// flushed in one batch by `write_journal` before the journal commit
+    /// point — see that method for the crash contract. (Inlining an fsync per
+    /// chunk serialized ~1000 syscalls per GB of capture.)
     ///
     /// The dedup key is the plaintext digest, so it is computed FIRST. A
     /// hit against `dedup` skips the compress/encrypt/write entirely and
@@ -354,49 +360,36 @@ impl Staging<'_> {
         })
     }
 
-    /// STAGED durability barrier. Fsyncs every locally-staged chunk file
-    /// the journal references, then fsyncs the staging directory so the
-    /// freshly-created chunk dentries are durable too. Called once, after
-    /// ALL chunks are sealed and BEFORE the journal commit point is written
-    /// by `write_journal`.
-    ///
-    /// Crash contract: the journal is the commit point. Once `write_journal`'s
-    /// fsyncs make the journal durable, every chunk it references is provably
-    /// durable — a locally-staged chunk because this barrier fsynced it first,
-    /// a skipped chunk (dedup hit, no local file) because it is a published
-    /// cloud object, durable remotely. A crash before the journal write leaves
-    /// no/incomplete journal, which `resume` discards, so the chunks (fsynced
-    /// or not) are irrelevant on that side. Batching the fsyncs here instead of
-    /// one-per-chunk inline lets the filesystem pipeline the writebacks.
-    fn sync_staged_chunks(&self, journal: &Journal) -> Result<(), StageError> {
-        for item in journal.entries.values().flatten() {
-            for chunk in &item.chunks {
-                // Fsync only the chunks sealed into this staging dir. A
-                // skipped chunk (dedup hit) has no local file — opening it
-                // would ENOENT — and needs no barrier: it is a published
-                // cloud object, durable remotely. Crash contract: a durable
-                // journal implies every LOCALLY-STAGED chunk is durable
-                // (fsynced here), and every skipped chunk is durable as a
-                // published cloud object, because a skip is only ever taken
-                // against a digest the dedup map (cloud truth) already holds.
-                if !chunk.staged_locally {
-                    continue;
-                }
-                let fh = fs::File::open(self.dir.join(hex(&chunk.object_id)))?;
-                fh.sync_all()?;
-            }
+    /// Sync every locally-created object covered by one staging journal.
+    /// Additional ids let the generation owner add artifacts such as the
+    /// manifest without inventing a second durability path. Skipped chunks are
+    /// published cloud objects and therefore have no local file to sync.
+    fn sync_staged_objects(
+        &self,
+        journal: &Journal,
+        additional_object_ids: &[[u8; 16]],
+    ) -> Result<(), StageError> {
+        let mut object_ids: std::collections::BTreeSet<[u8; 16]> = journal
+            .entries
+            .values()
+            .flatten()
+            .flat_map(|item| item.chunks.iter())
+            .filter(|chunk| chunk.staged_locally)
+            .map(|chunk| chunk.object_id)
+            .collect();
+        object_ids.extend(additional_object_ids.iter().copied());
+        for object_id in object_ids {
+            fs::File::open(self.dir.join(hex(&object_id)))?.sync_all()?;
         }
-        // Fsync the staging directory itself so the chunk dentries are
-        // durable alongside their data (a file-data fsync does not
-        // guarantee the directory entry that names the file). Unix-only:
-        // opening a directory for fsync is not portable (Windows/wasm); the
-        // chunk-data fsyncs above are the load-bearing guarantee and run
-        // on every platform.
+        Ok(())
+    }
+
+    fn sync_staging_directory(&self) -> Result<(), StageError> {
+        // File-data fsync does not guarantee that directory entries naming the
+        // files are durable. Directory fsync is not portable, so perform it on
+        // Unix targets that store staging data on local disk.
         #[cfg(unix)]
-        {
-            let dir = fs::File::open(&self.dir)?;
-            dir.sync_all()?;
-        }
+        fs::File::open(&self.dir)?.sync_all()?;
         Ok(())
     }
 
@@ -528,15 +521,19 @@ impl Staging<'_> {
         removed
     }
 
-    /// STAGED journal, encrypted at rest under the INDEX role (V2).
-    /// Public for multi-plan callers (fleet capture merges per-module
-    /// journals and re-writes the combined one — last write is the
-    /// resume authority).
+    /// Commit a STAGED journal encrypted under the INDEX role (V2).
+    ///
+    /// The ordering is the crash contract: sync every staged object (including
+    /// caller-supplied artifacts), write and sync both journal files, then sync
+    /// the directory that names all of them. Only after this returns may a
+    /// caller commit a ledger row that makes the generation selectable.
     pub fn write_journal(
         &self,
         journal: &Journal,
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
+        additional_object_ids: &[[u8; 16]],
     ) -> Result<(), StageError> {
+        self.sync_staged_objects(journal, additional_object_ids)?;
         let body = serde_json::to_vec(journal).expect("journal serializes");
         let object_id = mint_object_id();
         let wire = seal(
@@ -554,6 +551,7 @@ impl Staging<'_> {
         let mut fh = fs::File::create(&idf)?;
         fh.write_all(&object_id)?;
         fh.sync_all()?;
+        self.sync_staging_directory()?;
         Ok(())
     }
 
@@ -1844,7 +1842,7 @@ mod dedup_skip_tests {
     /// durability barrier without error (the barrier must not try to open
     /// a skipped chunk's nonexistent file) and is accepted by resume.
     #[test]
-    fn mixed_journal_barrier_fsyncs_only_local_chunks_and_resumes() {
+    fn mixed_journal_object_sync_skips_remote_chunks_and_resumes() {
         let bmk = [0x45u8; 32];
         let (src, plan) = write_source("mixed");
 
@@ -1884,12 +1882,43 @@ mod dedup_skip_tests {
         );
         assert!(mixed.iter().any(|c| c.staged_locally), "has a local chunk");
 
-        // The barrier iterates only locally-staged chunks; opening a skipped
+        // Object sync iterates only locally-staged chunks; opening a skipped
         // chunk's absent file would fail, so a clean run proves the narrowing.
-        st.sync_staged_chunks(&journal).unwrap();
+        st.sync_staged_objects(&journal, &[]).unwrap();
         // Only the non-hit chunks were written.
         assert_eq!(chunk_file_count(&st.dir), chunks.len() - 1);
         // The mixed journal is the resume authority.
+        assert_eq!(st.resume().unwrap(), journal);
+    }
+
+    #[test]
+    fn journal_barrier_requires_every_additional_staged_object() {
+        let bmk = [0x47u8; 32];
+        let st = staging(&bmk, tempdir("additional-object"));
+        fs::create_dir_all(&st.dir).unwrap();
+        let journal = Journal {
+            module_id: "barrier".into(),
+            complete: true,
+            ..Default::default()
+        };
+        let manifest_id = [0xA7; 16];
+        let mut mint = seq_minter();
+
+        let error = st
+            .write_journal(&journal, &mut mint, &[manifest_id])
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            StageError::Io(ref source) if source.kind() == std::io::ErrorKind::NotFound
+        ));
+        assert!(
+            !st.dir.join("journal.bin").exists(),
+            "staged objects must sync before journal creation"
+        );
+
+        fs::write(st.dir.join(hex(&manifest_id)), b"manifest").unwrap();
+        st.write_journal(&journal, &mut mint, &[manifest_id])
+            .unwrap();
         assert_eq!(st.resume().unwrap(), journal);
     }
 
@@ -1947,6 +1976,6 @@ mod dedup_skip_tests {
         );
         // Every referenced chunk is a real staged file, so the barrier
         // fsyncs them all without error.
-        st.sync_staged_chunks(&old).unwrap();
+        st.sync_staged_objects(&old, &[]).unwrap();
     }
 }
