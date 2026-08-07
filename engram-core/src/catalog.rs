@@ -8,7 +8,7 @@
 //! (REQ-3-*, §3.4 fail-closed rule).
 
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 /// Descriptor schema versions this engram build can consume.
@@ -149,6 +149,9 @@ pub enum CatalogError {
     PathEscape(String),
     /// OwnerExport entry without an export contract version.
     MissingExportContract(String),
+    /// Two PORTABLE declarations use the same entry ID and would overwrite
+    /// one another when the capture journal becomes a manifest.
+    DuplicatePortableEntryId(String),
 }
 
 /// A walkable capture plan: PORTABLE entries only, with validated
@@ -193,6 +196,7 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
         return Err(CatalogError::UnsupportedSchema(d.schema_version));
     }
     let mut include = Vec::new();
+    let mut portable_entry_ids = BTreeSet::new();
     let mut excluded = BTreeMap::new();
     let mut excluded_filetrees = Vec::new();
     for e in d.entries {
@@ -215,6 +219,9 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
                         validate_rel_path(p).ok_or_else(|| CatalogError::PathEscape(p.clone()))?
                     }
                 };
+                if !portable_entry_ids.insert(e.entry_id.clone()) {
+                    return Err(CatalogError::DuplicatePortableEntryId(e.entry_id));
+                }
                 include.push(PlannedEntry {
                     entry_id: e.entry_id,
                     mechanism: e.mechanism,
@@ -392,6 +399,31 @@ mod tests {
                 "path {bad:?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn duplicate_portable_entry_id_is_rejected_by_name() {
+        let json = base(
+            r#"{"entry_id":"thalamus/state","class":"portable","mechanism":"filetree","path":"state-a"},
+               {"entry_id":"thalamus/state","class":"portable","mechanism":"filetree","path":"state-b"}"#,
+        );
+        assert_eq!(
+            plan(&json).unwrap_err(),
+            CatalogError::DuplicatePortableEntryId("thalamus/state".into())
+        );
+    }
+
+    #[test]
+    fn duplicate_excluded_entry_ids_keep_existing_last_declaration_behavior() {
+        let json = base(
+            r#"{"entry_id":"scratch","class":"device-local","mechanism":"filetree","path":"cache-a"},
+               {"entry_id":"scratch","class":"rebuild","mechanism":"filetree","path":"cache-b"}"#,
+        );
+        let plan = plan(&json).expect("excluded declarations remain non-capture metadata");
+        assert!(plan.include.is_empty());
+        assert_eq!(plan.excluded.len(), 1);
+        assert_eq!(plan.excluded["scratch"], Class::Rebuild);
+        assert_eq!(plan.excluded_filetrees.len(), 2);
     }
 
     #[test]
