@@ -45,6 +45,81 @@ trait ReadStatusGateway {
     fn ready_status_gateway(&self, gateway: SessionGateway);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeliveryAlarmOutcome {
+    Empty,
+    Delivered,
+}
+
+trait DeliveryAlarmBackend {
+    async fn read_delivery_batch(&self) -> Result<session_sql_state::DeliveryBatch>;
+    async fn deliver_settlement_entry(
+        &self,
+        account_id: [u8; 16],
+        entry: &SettlementOutboxEntry,
+    ) -> Result<()>;
+    async fn deliver_retirement_entry(
+        &self,
+        account_id: [u8; 16],
+        entry: &SessionRetiredOutboxEntry,
+    ) -> Result<()>;
+    async fn checkout_delivery_gateway(&self) -> Result<SessionGateway>;
+    async fn persist_delivery_gateway(&self, gateway: &mut SessionGateway) -> Result<()>;
+    async fn delete_delivery_alarm(&self) -> Result<()>;
+    async fn schedule_delivery_alarm(&self) -> Result<()>;
+    fn ready_delivery_gateway(&self, gateway: SessionGateway);
+}
+
+async fn execute_delivery_alarm<B: DeliveryAlarmBackend>(
+    backend: &B,
+) -> Result<DeliveryAlarmOutcome> {
+    let batch = backend.read_delivery_batch().await?;
+    if batch.settlements.is_empty() && batch.retirements.is_empty() {
+        backend.delete_delivery_alarm().await?;
+        return Ok(DeliveryAlarmOutcome::Empty);
+    }
+    for entry in &batch.settlements {
+        if let Err(error) = backend
+            .deliver_settlement_entry(batch.account_id, entry)
+            .await
+        {
+            backend.schedule_delivery_alarm().await?;
+            return Err(error);
+        }
+    }
+    for entry in &batch.retirements {
+        if let Err(error) = backend
+            .deliver_retirement_entry(batch.account_id, entry)
+            .await
+        {
+            backend.schedule_delivery_alarm().await?;
+            return Err(error);
+        }
+    }
+
+    // Delivery opens the DO input gate, so this must remain a fresh checkout
+    // after every network await; a pre-delivery gateway can miss queued entries.
+    let mut gateway = backend.checkout_delivery_gateway().await?;
+    for entry in &batch.settlements {
+        gateway
+            .ack_settlement(entry.token_seq)
+            .map_err(|e| Error::RustError(format!("settlement ack failed: {e:?}")))?;
+    }
+    for entry in &batch.retirements {
+        gateway
+            .ack_retirement(entry.token_seq)
+            .map_err(|e| Error::RustError(format!("retirement ack failed: {e:?}")))?;
+    }
+    backend.persist_delivery_gateway(&mut gateway).await?;
+    if gateway.outbox().is_empty() && gateway.retirement_outbox().is_empty() {
+        backend.delete_delivery_alarm().await?;
+    } else {
+        backend.schedule_delivery_alarm().await?;
+    }
+    backend.ready_delivery_gateway(gateway);
+    Ok(DeliveryAlarmOutcome::Delivered)
+}
+
 async fn execute_read_status<B: ReadStatusGateway>(backend: &B) -> Result<serde_json::Value> {
     let gateway = backend.checkout_status_gateway().await?;
     let state = gateway.state();
@@ -168,51 +243,10 @@ impl DurableObject for EngramSessionDo {
         // Read the pending queue before checkout.  Delivery is a network
         // await, so it must not occur between checkout and the SQL drain.
         self.drop_cache();
-        let state = session_sql_state::load(&self.state).await?;
-        let gateway = SessionGateway::load(state)
-            .map_err(|e| Error::RustError(format!("session hydrate failed: {e:?}")))?;
-        let pending: Vec<SettlementOutboxEntry> = gateway.outbox().values().cloned().collect();
-        let retired: Vec<SessionRetiredOutboxEntry> =
-            gateway.retirement_outbox().values().cloned().collect();
-        if pending.is_empty() && retired.is_empty() {
-            self.state.storage().delete_alarm().await?;
-            return Response::ok("no settlements pending");
+        match execute_delivery_alarm(self).await? {
+            DeliveryAlarmOutcome::Empty => Response::ok("no settlements pending"),
+            DeliveryAlarmOutcome::Delivered => Response::ok("settlements delivered"),
         }
-        let account_id = gateway.snapshot().registers.account_id;
-        for entry in &pending {
-            if let Err(error) = self.deliver_settlement(account_id, entry).await {
-                self.state.storage().set_alarm(1000i64).await?;
-                return Err(error);
-            }
-        }
-        for entry in &retired {
-            if let Err(error) = self.deliver_retirement(account_id, entry).await {
-                self.state.storage().set_alarm(1000i64).await?;
-                return Err(error);
-            }
-        }
-
-        // The DO is single-threaded, and the cache was dropped above.  Ack
-        // every entry in memory, then perform one storage-only commit.
-        let mut gateway = self.checkout_gateway().await?;
-        for entry in &pending {
-            gateway
-                .ack_settlement(entry.token_seq)
-                .map_err(|e| Error::RustError(format!("settlement ack failed: {e:?}")))?;
-        }
-        for entry in &retired {
-            gateway
-                .ack_retirement(entry.token_seq)
-                .map_err(|e| Error::RustError(format!("retirement ack failed: {e:?}")))?;
-        }
-        session_sql_state::persist(&self.state, &mut gateway).await?;
-        if gateway.outbox().is_empty() && gateway.retirement_outbox().is_empty() {
-            self.state.storage().delete_alarm().await?;
-        } else {
-            self.state.storage().set_alarm(1000i64).await?;
-        }
-        self.ready_gateway(gateway);
-        Response::ok("settlements delivered")
     }
 }
 
@@ -425,6 +459,48 @@ impl EngramSessionDo {
     }
 }
 
+impl DeliveryAlarmBackend for EngramSessionDo {
+    async fn read_delivery_batch(&self) -> Result<session_sql_state::DeliveryBatch> {
+        session_sql_state::load_delivery_batch(&self.state)
+    }
+
+    async fn deliver_settlement_entry(
+        &self,
+        account_id: [u8; 16],
+        entry: &SettlementOutboxEntry,
+    ) -> Result<()> {
+        self.deliver_settlement(account_id, entry).await
+    }
+
+    async fn deliver_retirement_entry(
+        &self,
+        account_id: [u8; 16],
+        entry: &SessionRetiredOutboxEntry,
+    ) -> Result<()> {
+        self.deliver_retirement(account_id, entry).await
+    }
+
+    async fn checkout_delivery_gateway(&self) -> Result<SessionGateway> {
+        self.checkout_gateway().await
+    }
+
+    async fn persist_delivery_gateway(&self, gateway: &mut SessionGateway) -> Result<()> {
+        session_sql_state::persist(&self.state, gateway).await
+    }
+
+    async fn delete_delivery_alarm(&self) -> Result<()> {
+        self.state.storage().delete_alarm().await
+    }
+
+    async fn schedule_delivery_alarm(&self) -> Result<()> {
+        self.state.storage().set_alarm(1000i64).await
+    }
+
+    fn ready_delivery_gateway(&self, gateway: SessionGateway) {
+        self.ready_gateway(gateway);
+    }
+}
+
 impl ReadStatusGateway for EngramSessionDo {
     async fn checkout_status_gateway(&self) -> Result<SessionGateway> {
         self.checkout_gateway().await
@@ -477,12 +553,176 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        checkout_cached_gateway, execute_read_status, execute_read_token, CacheState,
-        ReadStatusGateway,
+        checkout_cached_gateway, execute_delivery_alarm, execute_read_status, execute_read_token,
+        CacheState, DeliveryAlarmBackend, DeliveryAlarmOutcome, ReadStatusGateway,
     };
-    use engram_core::cloud::session_gateway::{GatewayState, SessionGateway};
+    use crate::session_sql_state::DeliveryBatch;
+    use engram_core::cloud::session_gateway::{
+        GatewayState, Hydration, SessionGateway, SessionRetiredOutboxEntry, SettlementOutboxEntry,
+    };
     use std::cell::{Cell, RefCell};
     use worker::{Error, Result};
+
+    fn settlement(token_seq: u64) -> SettlementOutboxEntry {
+        SettlementOutboxEntry {
+            session_ref: [7; 16],
+            token_seq,
+            covered_claim_seq: token_seq,
+            protected_union: Vec::new(),
+            term: 1,
+        }
+    }
+
+    struct TestDeliveryBackend {
+        cache: RefCell<CacheState>,
+        durable: RefCell<GatewayState>,
+        hydrations: Cell<u64>,
+        projection_reads: Cell<u64>,
+        alarm_deletes: Cell<u64>,
+        alarm_schedules: Cell<u64>,
+        queue_during_delivery: Cell<bool>,
+    }
+
+    impl TestDeliveryBackend {
+        fn new(with_pending: bool) -> Self {
+            let mut hydration = Hydration::default();
+            hydration.registers.account_id = [9; 16];
+            hydration.registers.session_ref = [7; 16];
+            if with_pending {
+                hydration.settlement_outbox.insert(1, settlement(1));
+            }
+            Self {
+                cache: RefCell::new(CacheState::Cold),
+                durable: RefCell::new(GatewayState::from_hydration(hydration)),
+                hydrations: Cell::new(0),
+                projection_reads: Cell::new(0),
+                alarm_deletes: Cell::new(0),
+                alarm_schedules: Cell::new(0),
+                queue_during_delivery: Cell::new(false),
+            }
+        }
+    }
+
+    impl DeliveryAlarmBackend for TestDeliveryBackend {
+        async fn read_delivery_batch(&self) -> Result<DeliveryBatch> {
+            self.projection_reads
+                .set(self.projection_reads.get().saturating_add(1));
+            let durable = self.durable.borrow();
+            Ok(DeliveryBatch {
+                account_id: durable.registers.account_id,
+                settlements: durable.settlement_outbox.values().cloned().collect(),
+                retirements: durable.retirement_outbox.values().cloned().collect(),
+            })
+        }
+
+        async fn deliver_settlement_entry(
+            &self,
+            account_id: [u8; 16],
+            _entry: &SettlementOutboxEntry,
+        ) -> Result<()> {
+            assert_eq!(account_id, [9; 16]);
+            if self.queue_during_delivery.replace(false) {
+                self.durable
+                    .borrow_mut()
+                    .settlement_outbox
+                    .insert(2, settlement(2));
+            }
+            Ok(())
+        }
+
+        async fn deliver_retirement_entry(
+            &self,
+            account_id: [u8; 16],
+            _entry: &SessionRetiredOutboxEntry,
+        ) -> Result<()> {
+            assert_eq!(account_id, [9; 16]);
+            Ok(())
+        }
+
+        async fn checkout_delivery_gateway(&self) -> Result<SessionGateway> {
+            if let Some(gateway) = checkout_cached_gateway(&self.cache)? {
+                return Ok(gateway);
+            }
+            self.hydrations.set(self.hydrations.get().saturating_add(1));
+            SessionGateway::load(self.durable.borrow().clone())
+                .map_err(|error| Error::RustError(format!("session hydrate failed: {error:?}")))
+        }
+
+        async fn persist_delivery_gateway(&self, gateway: &mut SessionGateway) -> Result<()> {
+            self.durable
+                .replace(GatewayState::from_hydration(gateway.snapshot()));
+            gateway.drain_committed();
+            Ok(())
+        }
+
+        async fn delete_delivery_alarm(&self) -> Result<()> {
+            self.alarm_deletes
+                .set(self.alarm_deletes.get().saturating_add(1));
+            Ok(())
+        }
+
+        async fn schedule_delivery_alarm(&self) -> Result<()> {
+            self.alarm_schedules
+                .set(self.alarm_schedules.get().saturating_add(1));
+            Ok(())
+        }
+
+        fn ready_delivery_gateway(&self, gateway: SessionGateway) {
+            *self.cache.borrow_mut() = CacheState::Ready(Box::new(gateway));
+        }
+    }
+
+    #[test]
+    fn delivery_alarm_with_pending_entries_performs_exactly_one_full_hydration() {
+        let backend = TestDeliveryBackend::new(true);
+
+        let outcome = futures_executor::block_on(execute_delivery_alarm(&backend)).unwrap();
+
+        assert_eq!(outcome, DeliveryAlarmOutcome::Delivered);
+        assert_eq!(backend.projection_reads.get(), 1);
+        let hydrations = backend.hydrations.get();
+        assert!(
+            hydrations >= 1,
+            "the post-delivery checkout must perform a full hydration"
+        );
+        assert_eq!(
+            hydrations, 1,
+            "the pre-delivery projection must not perform a full hydration"
+        );
+        assert!(backend.durable.borrow().settlement_outbox.is_empty());
+        assert_eq!(backend.alarm_deletes.get(), 1);
+        assert_eq!(backend.alarm_schedules.get(), 0);
+    }
+
+    #[test]
+    fn delivery_alarm_post_await_hydration_preserves_entries_queued_during_delivery() {
+        let backend = TestDeliveryBackend::new(true);
+        backend.queue_during_delivery.set(true);
+
+        let outcome = futures_executor::block_on(execute_delivery_alarm(&backend)).unwrap();
+
+        assert_eq!(outcome, DeliveryAlarmOutcome::Delivered);
+        let durable = backend.durable.borrow();
+        assert!(!durable.settlement_outbox.contains_key(&1));
+        assert_eq!(durable.settlement_outbox.get(&2), Some(&settlement(2)));
+        assert_eq!(backend.hydrations.get(), 1);
+        assert_eq!(backend.alarm_deletes.get(), 0);
+        assert_eq!(backend.alarm_schedules.get(), 1);
+    }
+
+    #[test]
+    fn empty_delivery_alarm_deletes_alarm_without_checkout() {
+        let backend = TestDeliveryBackend::new(false);
+
+        let outcome = futures_executor::block_on(execute_delivery_alarm(&backend)).unwrap();
+
+        assert_eq!(outcome, DeliveryAlarmOutcome::Empty);
+        assert_eq!(backend.projection_reads.get(), 1);
+        assert_eq!(backend.hydrations.get(), 0);
+        assert_eq!(backend.alarm_deletes.get(), 1);
+        assert_eq!(backend.alarm_schedules.get(), 0);
+        assert!(matches!(*backend.cache.borrow(), CacheState::Cold));
+    }
 
     struct TestSessionGateway {
         cache: RefCell<CacheState>,

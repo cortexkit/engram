@@ -129,6 +129,13 @@ struct DeviceRow {
     verifying_key: Vec<u8>,
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DeliveryBatch {
+    pub account_id: [u8; 16],
+    pub settlements: Vec<SettlementOutboxEntry>,
+    pub retirements: Vec<SessionRetiredOutboxEntry>,
+}
+
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_marker (version INTEGER PRIMARY KEY CHECK (version = 1));
 CREATE TABLE IF NOT EXISTS registers (id INTEGER PRIMARY KEY CHECK (id = 1), payload BLOB NOT NULL);
@@ -309,6 +316,65 @@ fn persist_header_writes(sql: &SqlStorage, writes: Vec<HeaderWrite>) -> Result<(
     Ok(())
 }
 
+fn settlement_entry(row: OutboxRow) -> Result<SettlementOutboxEntry> {
+    Ok(SettlementOutboxEntry {
+        session_ref: id(row.session_ref, "outbox session")?,
+        token_seq: u64be(&row.token_seq)?,
+        covered_claim_seq: u64be(&row.covered_claim_seq)?,
+        protected_union: decode(&row.protected_union)?,
+        term: u64be(&row.term)?,
+    })
+}
+
+fn retirement_entry(row: RetirementOutboxRow) -> Result<SessionRetiredOutboxEntry> {
+    Ok(SessionRetiredOutboxEntry {
+        token_seq: u64be(&row.token_seq)?,
+        session_ref: id(row.session_ref, "retirement session")?,
+        do_derived_terminal_root: row.do_derived_terminal_root,
+    })
+}
+
+/// Read only the durable values needed before settlement delivery opens the DO
+/// input gate. This projection deliberately does not construct a gateway: the
+/// caller must perform a fresh full checkout after the network awaits.
+pub fn load_delivery_batch(state: &State) -> Result<DeliveryBatch> {
+    let sql = state.storage().sql();
+    let registers: Vec<RegisterRow> = sql
+        .exec("SELECT payload FROM registers WHERE id=1", None)?
+        .to_array()?;
+    let settlement_rows: Vec<OutboxRow> = sql
+        .exec("SELECT token_seq,session_ref,covered_claim_seq,protected_union,term FROM settlement_outbox", None)?
+        .to_array()?;
+    let retirement_rows: Vec<RetirementOutboxRow> = sql
+        .exec(
+            "SELECT token_seq,session_ref,do_derived_terminal_root FROM retirement_outbox",
+            None,
+        )?
+        .to_array()?;
+    if registers.is_empty() && settlement_rows.is_empty() && retirement_rows.is_empty() {
+        return Ok(DeliveryBatch::default());
+    }
+    let account_id = decode::<RegisterPayload>(
+        &registers
+            .first()
+            .ok_or_else(|| err("session registers row is missing"))?
+            .payload,
+    )?
+    .registers
+    .account_id;
+    Ok(DeliveryBatch {
+        account_id,
+        settlements: settlement_rows
+            .into_iter()
+            .map(settlement_entry)
+            .collect::<Result<_>>()?,
+        retirements: retirement_rows
+            .into_iter()
+            .map(retirement_entry)
+            .collect::<Result<_>>()?,
+    })
+}
+
 pub async fn load(state: &State) -> Result<GatewayState> {
     let sql = state.storage().sql();
     ensure_schema(&sql)?;
@@ -421,17 +487,8 @@ pub async fn load(state: &State) -> Result<GatewayState> {
     }
     let outbox: Vec<OutboxRow> = sql.exec("SELECT token_seq,session_ref,covered_claim_seq,protected_union,term FROM settlement_outbox", None)?.to_array()?;
     for row in outbox {
-        let seq = u64be(&row.token_seq)?;
-        view.settlement_outbox.insert(
-            seq,
-            SettlementOutboxEntry {
-                session_ref: id(row.session_ref, "outbox session")?,
-                token_seq: seq,
-                covered_claim_seq: u64be(&row.covered_claim_seq)?,
-                protected_union: decode(&row.protected_union)?,
-                term: u64be(&row.term)?,
-            },
-        );
+        let entry = settlement_entry(row)?;
+        view.settlement_outbox.insert(entry.token_seq, entry);
     }
     let retirements: Vec<RetirementOutboxRow> = sql
         .exec(
@@ -440,15 +497,8 @@ pub async fn load(state: &State) -> Result<GatewayState> {
         )?
         .to_array()?;
     for row in retirements {
-        let seq = u64be(&row.token_seq)?;
-        view.retirement_outbox.insert(
-            seq,
-            SessionRetiredOutboxEntry {
-                token_seq: seq,
-                session_ref: id(row.session_ref, "retirement session")?,
-                do_derived_terminal_root: row.do_derived_terminal_root,
-            },
-        );
+        let entry = retirement_entry(row)?;
+        view.retirement_outbox.insert(entry.token_seq, entry);
     }
     let devices: Vec<DeviceRow> = sql
         .exec("SELECT pseudonym,verifying_key FROM device_keys", None)?
