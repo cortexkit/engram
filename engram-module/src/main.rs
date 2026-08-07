@@ -7691,10 +7691,10 @@ impl EngramState {
                 // Survives the staging dir, unlike the upload sidecar: the
                 // binding is what a LATER attempt needs, and an attempt can
                 // begin after the directory has been swept.
-                intent_binding_path: Some(kf.data_dir().join(format!(
+                intent_binding_path: kf.data_dir().join(format!(
                     "intent-binding-{}.txt",
                     hex16(&ks.device_pseudonym)
-                ))),
+                )),
             },
         );
 
@@ -12329,6 +12329,237 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
+    fn staged_sim_publication() -> (
+        std::path::PathBuf,
+        EngramState,
+        SimCloud,
+        serde_json::Value,
+        engram_store::GenerationRow,
+        [u8; 16],
+    ) {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        state
+            .backup_run(&json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "workerUrl": cloud.base_url,
+                "accountJwt": "sim-test-jwt",
+                "captureOnly": true,
+            }))
+            .unwrap();
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        let publish = json!({
+            "workerUrl": cloud.base_url,
+            "accountJwt": "sim-test-jwt",
+        });
+        (path, state, cloud, publish, generation, ks.device_pseudonym)
+    }
+
+    fn journal_binding_text(path: &std::path::Path, pseudonym: &[u8; 16]) -> String {
+        std::fs::read_to_string(path.join(format!("intent-binding-{}.txt", hex16(pseudonym))))
+            .unwrap()
+    }
+
+    fn assert_local_publication_complete(
+        state: &EngramState,
+        generation: &engram_store::GenerationRow,
+        next_seq: u64,
+        previous_object_id: [u8; 16],
+    ) {
+        let store = state.store.as_ref().unwrap();
+        assert!(
+            store
+                .generation(Some(generation.device_seq))
+                .unwrap()
+                .unwrap()
+                .published,
+            "the cloud-proven generation must be marked published locally"
+        );
+        assert_eq!(
+            store.journal_cursor().unwrap(),
+            (next_seq, previous_object_id),
+            "publication completion must advance the local journal cursor"
+        );
+    }
+
+    #[test]
+    fn lost_landed_response_retries_same_binding_and_completes_publication() {
+        let (path, state, cloud, publish, generation, pseudonym) = staged_sim_publication();
+        cloud.set_head(pseudonym, generation.commit_hash);
+        cloud.drop_next_journal_response(engram_core::journal_records::KIND_LANDED);
+
+        let first = state.backup_publish(&publish);
+        assert!(
+            first.is_err(),
+            "a lost LANDED response is still ambiguous during the first attempt"
+        );
+        let after_loss = cloud.intent_bindings();
+        let (&landed_seq, &landed_id) = after_loss.iter().max_by_key(|(seq, _)| *seq).unwrap();
+        assert_eq!(
+            landed_seq, 1,
+            "the dropped response follows the committed LANDED record"
+        );
+        assert!(
+            journal_binding_text(&path, &pseudonym)
+                .lines()
+                .any(|line| line.starts_with(&format!("{landed_seq} {} ", hex16(&landed_id)))),
+            "the exact LANDED binding must be durable before its response can be lost"
+        );
+        assert!(
+            !state
+                .store
+                .as_ref()
+                .unwrap()
+                .generation(Some(generation.device_seq))
+                .unwrap()
+                .unwrap()
+                .published,
+            "an ambiguous first attempt must not complete locally"
+        );
+
+        let retried = state.backup_publish(&publish).unwrap();
+        assert_eq!(retried["published"], json!(true));
+        assert_local_publication_complete(&state, &generation, landed_seq + 1, landed_id);
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn landed_record_steps_past_a_different_binding_and_records_new_sequence() {
+        let (path, state, cloud, publish, generation, pseudonym) = staged_sim_publication();
+        cloud.set_head(pseudonym, generation.commit_hash);
+        cloud.conflict_next_journal_record(engram_core::journal_records::KIND_LANDED);
+
+        let published = state.backup_publish(&publish).unwrap();
+        assert_eq!(published["published"], json!(true));
+        let chain = cloud.intent_bindings();
+        assert_eq!(chain.len(), 3, "INTENT, conflicting binding, then LANDED");
+        assert_eq!(chain.get(&1), Some(&[0xED; 16]));
+        let landed_id = *chain.get(&2).expect("LANDED must step to sequence 2");
+        assert_ne!(landed_id, [0xED; 16]);
+        assert!(
+            journal_binding_text(&path, &pseudonym)
+                .lines()
+                .any(|line| line.starts_with(&format!("2 {} ", hex16(&landed_id)))),
+            "the successful stepped-forward binding must be recorded locally"
+        );
+        assert_local_publication_complete(&state, &generation, 3, landed_id);
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn landed_record_step_forward_refuses_other_409s_and_probe_exhaustion() {
+        // A different 409 is a real protocol failure, not permission to skip.
+        let (path, state, cloud, publish, generation, pseudonym) = staged_sim_publication();
+        cloud.set_head(pseudonym, generation.commit_hash);
+        cloud.reject_journal_record(
+            engram_core::journal_records::KIND_LANDED,
+            409,
+            "intent seq gap (chain is gapless)",
+            false,
+        );
+        let wrong_409 = state.backup_publish(&publish).unwrap_err();
+        assert_eq!(wrong_409.0, "publish_cloud_publish_failed");
+        assert!(wrong_409.1.contains("intent seq gap"));
+        assert!(
+            !state
+                .store
+                .as_ref()
+                .unwrap()
+                .generation(Some(generation.device_seq))
+                .unwrap()
+                .unwrap()
+                .published
+        );
+        assert_eq!(state.store.as_ref().unwrap().journal_cursor().unwrap().0, 0);
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+
+        // Even the recoverable refusal is bounded against the original cursor.
+        let (path, state, cloud, publish, generation, pseudonym) = staged_sim_publication();
+        cloud.set_head(pseudonym, generation.commit_hash);
+        cloud.reject_journal_record(
+            engram_core::journal_records::KIND_LANDED,
+            409,
+            "intent seq already bound differently",
+            true,
+        );
+        let exhausted = state.backup_publish(&publish).unwrap_err();
+        assert_eq!(exhausted.0, "publish_cloud_publish_failed");
+        assert!(
+            exhausted
+                .1
+                .contains("journal intent chain refused 16 consecutive sequences from 0"),
+            "probe exhaustion must fail loudly: {exhausted:?}"
+        );
+        let highest_bound = journal_binding_text(&path, &pseudonym)
+            .lines()
+            .filter_map(|line| line.split_whitespace().next()?.parse::<u64>().ok())
+            .max()
+            .unwrap();
+        assert_eq!(highest_bound, 16, "the probe must stop at the shared bound");
+        assert!(
+            !state
+                .store
+                .as_ref()
+                .unwrap()
+                .generation(Some(generation.device_seq))
+                .unwrap()
+                .unwrap()
+                .published
+        );
+        assert_eq!(state.store.as_ref().unwrap().journal_cursor().unwrap().0, 0);
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn reconciled_head_cas_survives_a_lost_landed_response() {
+        let (path, state, cloud, publish, generation, pseudonym) = staged_sim_publication();
+        cloud.reject_operation(
+            engram_core::signed_req::Operation::ManifestHeadCas as u8,
+            500,
+            r#"{"code":"INTERNAL SERVER ERROR"}"#,
+        );
+        cloud.set_head(pseudonym, generation.commit_hash);
+        cloud.drop_next_journal_response(engram_core::journal_records::KIND_LANDED);
+
+        assert!(
+            state.backup_publish(&publish).is_err(),
+            "the first attempt loses the post-commit LANDED response"
+        );
+        let chain = cloud.intent_bindings();
+        let (&landed_seq, &landed_id) = chain.iter().max_by_key(|(seq, _)| *seq).unwrap();
+        let retried = state.backup_publish(&publish).unwrap();
+        assert_eq!(retried["published"], json!(true));
+        assert_eq!(
+            retried["cloud"]["reconciled"],
+            json!("readback"),
+            "the head-CAS verdict must remain the readback's LANDED classification"
+        );
+        assert_local_publication_complete(&state, &generation, landed_seq + 1, landed_id);
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
     /// A publish that dies AFTER binding its journal intent must converge on
     /// retry rather than deadlock.
     ///
@@ -14487,6 +14718,15 @@ mod tests {
     /// harness that accepts any (seq, object) pair certifies a
     /// never-converging retry as correct.
     type SimIntents = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, [u8; 16]>>>;
+
+    #[derive(Default)]
+    struct SimJournalFaultState {
+        drop_after_commit_kind: Option<u8>,
+        conflict_next_kind: Option<u8>,
+        rejection: Option<(u8, u16, String, bool)>,
+    }
+
+    type SimJournalFaults = std::sync::Arc<std::sync::Mutex<SimJournalFaultState>>;
     type SimProjection = std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
     type SimLeaseGenerations = std::sync::Arc<std::sync::Mutex<Vec<u32>>>;
     type SimSessionStatuses =
@@ -14551,6 +14791,7 @@ mod tests {
         drop_key_rotate_response: std::sync::Arc<std::sync::atomic::AtomicBool>,
         purge: SimPurge,
         intents: SimIntents,
+        journal_faults: SimJournalFaults,
         /// Rows the authenticated registry projection serves.
         projection: SimProjection,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -14599,6 +14840,8 @@ mod tests {
             }));
             let intents: SimIntents =
                 std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+            let journal_faults: SimJournalFaults =
+                std::sync::Arc::new(std::sync::Mutex::new(SimJournalFaultState::default()));
             let projection: SimProjection = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let stop = std::sync::Arc::new(AtomicBool::new(false));
             let thread_chain = std::sync::Arc::clone(&chain);
@@ -14627,6 +14870,7 @@ mod tests {
             let thread_purge = std::sync::Arc::clone(&purge);
             let thread_projection = std::sync::Arc::clone(&projection);
             let thread_intents = std::sync::Arc::clone(&intents);
+            let thread_journal_faults = std::sync::Arc::clone(&journal_faults);
             let thread_stop = std::sync::Arc::clone(&stop);
             let thread = std::thread::spawn(move || {
                 while !thread_stop.load(std::sync::atomic::Ordering::Acquire) {
@@ -14657,6 +14901,7 @@ mod tests {
                             &thread_jwt_expired,
                             &thread_objects,
                             &thread_intents,
+                            &thread_journal_faults,
                         ),
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -14693,6 +14938,7 @@ mod tests {
                 drop_key_rotate_response,
                 purge,
                 intents,
+                journal_faults,
                 projection,
                 stop,
                 thread: Some(thread),
@@ -14855,6 +15101,19 @@ mod tests {
             self.intents.lock().unwrap().clone()
         }
 
+        fn drop_next_journal_response(&self, kind: u8) {
+            self.journal_faults.lock().unwrap().drop_after_commit_kind = Some(kind);
+        }
+
+        fn conflict_next_journal_record(&self, kind: u8) {
+            self.journal_faults.lock().unwrap().conflict_next_kind = Some(kind);
+        }
+
+        fn reject_journal_record(&self, kind: u8, status: u16, body: &str, sticky: bool) {
+            self.journal_faults.lock().unwrap().rejection =
+                Some((kind, status, body.to_string(), sticky));
+        }
+
         /// Delete `path` when the first `/op` arrives (after local metadata
         /// binding, before object PUTs). One-shot.
         fn set_delete_on_first_op(&self, path: std::path::PathBuf) {
@@ -14900,6 +15159,7 @@ mod tests {
         jwt_expired: &std::sync::Arc<std::sync::atomic::AtomicBool>,
         objects: &SimObjects,
         intents: &SimIntents,
+        journal_faults: &SimJournalFaults,
     ) {
         use std::io::{Read, Write};
         // BSD-family sockets inherit the listener's non-blocking flag on
@@ -15330,7 +15590,8 @@ mod tests {
                 generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 session_index_incomplete.store(false, std::sync::atomic::Ordering::Release);
             }
-            match operation {
+            let mut drop_journal_response_after_commit = false;
+            let response = match operation {
                 // LeaseAcquire: the sweeper needs an epoch and a cutoff.
                 Some(7) => (
                     200,
@@ -15355,25 +15616,70 @@ mod tests {
                     } else {
                         let seq = u64::from_le_bytes(op[16..24].try_into().unwrap());
                         let object_id: [u8; 16] = op[24..40].try_into().unwrap();
-                        let mut chain = intents.lock().unwrap();
-                        let next = chain.keys().max().map(|s| s + 1).unwrap_or(0);
-                        // PLAIN-TEXT bodies, because that is what production
-                        // sends: the gateway's typed refusals reach the client
-                        // through `Response::error(message, status)`, whose
-                        // body is the bare reason string with no JSON around
-                        // it. Wrapping them in `{"code": ...}` here would let a
-                        // client matcher that parses JSON pass in test and fail
-                        // in production against the same condition.
-                        match chain.get(&seq) {
-                            Some(bound) if *bound == object_id => {
-                                (200, br#"{"ok":"intent_registered"}"#.to_vec())
+                        let kind = op[40];
+                        let rejection = {
+                            let mut faults = journal_faults.lock().unwrap();
+                            match faults.rejection.clone() {
+                                Some((reject_kind, status, body, sticky))
+                                    if reject_kind == kind =>
+                                {
+                                    if !sticky {
+                                        faults.rejection = None;
+                                    }
+                                    Some((status, body.into_bytes()))
+                                }
+                                _ => None,
                             }
-                            Some(_) => (409, b"intent seq already bound differently".to_vec()),
-                            None if seq == next => {
-                                chain.insert(seq, object_id);
-                                (200, br#"{"ok":"intent_registered"}"#.to_vec())
+                        };
+                        if let Some(rejection) = rejection {
+                            rejection
+                        } else {
+                            let force_conflict = {
+                                let mut faults = journal_faults.lock().unwrap();
+                                if faults.conflict_next_kind == Some(kind) {
+                                    faults.conflict_next_kind = None;
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            let mut chain = intents.lock().unwrap();
+                            let next = chain.keys().max().map(|s| s + 1).unwrap_or(0);
+                            if force_conflict && seq == next {
+                                let conflict_id = if object_id == [0xED; 16] {
+                                    [0xEC; 16]
+                                } else {
+                                    [0xED; 16]
+                                };
+                                chain.insert(seq, conflict_id);
                             }
-                            None => (409, b"intent seq gap (chain is gapless)".to_vec()),
+                            // PLAIN-TEXT bodies, because that is what production
+                            // sends: the gateway's typed refusals reach the client
+                            // through `Response::error(message, status)`, whose
+                            // body is the bare reason string with no JSON around
+                            // it. Wrapping them in `{"code": ...}` here would let a
+                            // client matcher that parses JSON pass in test and fail
+                            // in production against the same condition.
+                            let response = match chain.get(&seq) {
+                                Some(bound) if *bound == object_id => {
+                                    (200, br#"{"ok":"intent_registered"}"#.to_vec())
+                                }
+                                Some(_) => (409, b"intent seq already bound differently".to_vec()),
+                                None if seq == next => {
+                                    chain.insert(seq, object_id);
+                                    (200, br#"{"ok":"intent_registered"}"#.to_vec())
+                                }
+                                None => (409, b"intent seq gap (chain is gapless)".to_vec()),
+                            };
+                            drop(chain);
+                            if response.0 == 200 {
+                                let mut faults = journal_faults.lock().unwrap();
+                                if faults.drop_after_commit_kind == Some(kind) {
+                                    faults.drop_after_commit_kind = None;
+                                    drop_journal_response_after_commit = true;
+                                }
+                            }
+                            response
                         }
                     }
                 }
@@ -15391,7 +15697,11 @@ mod tests {
                     )
                 }
                 _ => (200, br#"{"ok":"head_cas"}"#.to_vec()),
+            };
+            if drop_journal_response_after_commit {
+                return;
             }
+            response
         } else if path.contains("/wrapper/") || path.contains("/o/") {
             // A real object store, not a blanket 200. Answering every GET with
             // a body that cannot decode meant the CLOUD-PRIMARY manifest read
