@@ -11,8 +11,21 @@ fn bucket(env: &Env) -> Result<Bucket> {
     env.bucket("ENGRAM_OBJECTS")
 }
 
-fn object_key(account: &str, object_id: &str) -> String {
-    format!("{account}/{object_id}")
+pub(crate) fn object_key(account: &str, object_id: &[u8; 16]) -> String {
+    format!("{account}/{}", hex(object_id))
+}
+
+struct ObjectPath {
+    object_id: [u8; 16],
+    r2_key: String,
+}
+
+fn canonical_object_path(account: &str, value: &str) -> Option<ObjectPath> {
+    let object_id = parse_hex::<16>(value).ok()?;
+    (hex(&object_id) == value).then(|| ObjectPath {
+        object_id,
+        r2_key: object_key(account, &object_id),
+    })
 }
 
 async fn do_mutation(
@@ -71,9 +84,9 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
         Some(hex) => hex,
         None => return Response::error("malformed account identity", 401),
     };
-    if object_id.len() != 32 || !object_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Response::error("object id must be 32 hex chars", 400);
-    }
+    let Some(object_path) = canonical_object_path(&account_hex, object_id) else {
+        return Response::error("object id must be 32 lowercase hex chars", 400);
+    };
     if let Some(response) = crate::precheck_content_length(&req, crate::MAX_PUT_BYTES) {
         return response;
     }
@@ -140,7 +153,7 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
     let body_len = body.len() as u64;
     let binding = serde_json::json!({
         "accountGeneration": account_generation,
-        "objectId": object_id,
+        "objectId": hex(&object_path.object_id),
         "pubId": pub_id,
         "attempt": attempt.unwrap_or(0),
         "objectType": object_type,
@@ -155,7 +168,7 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
         Err((status, message)) => return Response::error(message, status),
     };
     let claim_state = claim["ok"].as_str().unwrap_or_default();
-    let key = object_key(&account_hex, object_id);
+    let key = object_path.r2_key;
     let mut r2_class_b_ops: u64 = 0;
     if claim_state == "already_live" {
         r2_class_b_ops = 1;
@@ -266,7 +279,10 @@ pub async fn get_object(req: Request, env: &Env, object_id: &str) -> Result<Resp
         Some(hex) => hex,
         None => return Response::error("malformed account identity", 401),
     };
-    let key = object_key(&account_hex, object_id);
+    let Some(object_path) = canonical_object_path(&account_hex, object_id) else {
+        return Response::error("object id must be 32 lowercase hex chars", 400);
+    };
+    let key = object_path.r2_key;
     match bucket(env)?.get(&key).execute().await? {
         Some(object) => {
             let body = object
@@ -336,5 +352,56 @@ mod tests {
             &digest,
         ));
         assert_eq!(retired_object_tombstone_token(&body), Some([0xA5; 16]));
+    }
+
+    #[test]
+    fn uppercase_put_is_refused_before_lowercase_get_can_miss_its_bytes() {
+        let account = "11".repeat(16);
+        let uppercase = "AB".repeat(16);
+        let lowercase = "ab".repeat(16);
+        let body = b"ciphertext".to_vec();
+        let mut blobs = std::collections::BTreeMap::new();
+        let upload_path = canonical_object_path(&account, &uppercase);
+        assert!(upload_path.is_none());
+
+        if let Some(path) = upload_path {
+            blobs.insert(path.r2_key, body);
+        }
+
+        let read_path = canonical_object_path(&account, &lowercase).unwrap();
+        assert_eq!(blobs.get(&read_path.r2_key), None);
+    }
+
+    #[test]
+    fn durable_id_and_r2_key_use_the_same_canonical_spelling() {
+        let account = "11".repeat(16);
+        let object_id = "ab".repeat(16);
+        let path = canonical_object_path(&account, &object_id).unwrap();
+
+        assert_eq!(hex(&path.object_id), object_id);
+        assert_eq!(path.r2_key, format!("{account}/{object_id}"));
+    }
+
+    #[test]
+    fn gc_key_removes_the_bytes_stored_by_the_edge() {
+        let account = "11".repeat(16);
+        let object_id = "ab".repeat(16);
+        let body = b"ciphertext".to_vec();
+        let path = canonical_object_path(&account, &object_id).unwrap();
+        let gc_key = object_key(&account, &path.object_id);
+        let mut blobs = std::collections::BTreeMap::from([(path.r2_key, body.clone())]);
+
+        assert_eq!(blobs.remove(&gc_key), Some(body));
+        assert!(!blobs.contains_key(&gc_key));
+    }
+
+    #[test]
+    fn ordinary_lowercase_object_paths_are_unchanged() {
+        let account = "11".repeat(16);
+        let object_id = "ab".repeat(16);
+        let path = canonical_object_path(&account, &object_id).unwrap();
+
+        assert_eq!(path.object_id, [0xab; 16]);
+        assert_eq!(path.r2_key, format!("{account}/{object_id}"));
     }
 }
