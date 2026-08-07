@@ -2399,37 +2399,80 @@ impl EngramState {
             .keystore
             .as_ref()
             .ok_or(("no_storage".into(), "no keystore home".into()))?;
-        let ks = self
+        let mut ks = self
             .enrollment()
             .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
         let target = cloud_target(params).ok_or((
             "cloud_required".into(),
             "purge requires the cloud control plane".into(),
         ))?;
-        sync_chain(&target, &ks, kf)?;
-        let ks = self.enrollment().ok_or((
-            "keystore_failed".into(),
-            "keystore disappeared during purge preflight".into(),
-        ))?;
-        let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
-        target
-            .purge_request(ks.account_id, &signer, ks.control_head)
-            .map_err(cloud_route_error)?;
+
+        let pending = store.pending_purge().map_err(store_error)?;
+        if let Some(pending) = pending {
+            if pending.account_id != ks.account_id {
+                return Err((
+                    "store_failed".into(),
+                    "pending purge belongs to another account".into(),
+                ));
+            }
+            // With a dispatched intent, an absent account means PURGED. Without
+            // that intent, the same observation means NOT ENROLLED. The local
+            // intent is the only witness because successful deletion destroys
+            // the server-side purge flag and roster.
+            if purge_account_absent(&target, ks.account_id).map_err(cloud_route_error)? {
+                return complete_local_purge(
+                    kf,
+                    store,
+                    ks.account_id,
+                    json!({"ok":"purged","reconciled":true}),
+                );
+            }
+        } else {
+            sync_chain(&target, &ks, kf)?;
+            ks = self.enrollment().ok_or((
+                "keystore_failed".into(),
+                "keystore disappeared during purge preflight".into(),
+            ))?;
+            let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+            target
+                .purge_request(ks.account_id, &signer, ks.control_head)
+                .map_err(cloud_route_error)?;
+            store
+                .put_pending_purge(engram_store::PendingPurge {
+                    account_id: ks.account_id,
+                })
+                .map_err(store_error)?;
+        }
+
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
-            let result = target
-                .purge_execute(ks.account_id)
-                .map_err(cloud_route_error)?;
+            let result = match target.purge_execute(ks.account_id) {
+                Ok(result) => result,
+                Err(cloud::CloudError::Rejected(412, _)) => {
+                    return complete_local_purge(
+                        kf,
+                        store,
+                        ks.account_id,
+                        json!({"ok":"purged","reconciled":true,"evidence":"purge_fence"}),
+                    );
+                }
+                Err(error) => match purge_account_absent(&target, ks.account_id) {
+                    Ok(true) => {
+                        return complete_local_purge(
+                            kf,
+                            store,
+                            ks.account_id,
+                            json!({"ok":"purged","reconciled":true}),
+                        );
+                    }
+                    Ok(false) | Err(_) => return Err(cloud_route_error(error)),
+                },
+            };
             let terminal = result["ok"].as_str() == Some("purged")
                 || result["status"].as_str() == Some("purged")
                 || result["terminal"].as_bool() == Some(true);
             if terminal {
-                kf.mark_cloud_purged()
-                    .map_err(|e| ("keystore_failed".into(), format!("{e:?}")))?;
-                store.mark_cloud_purged().map_err(store_error)?;
-                return Ok(
-                    json!({ "purged": true, "complete": true, "status": "purged", "detail": "cloud state deleted; local staged data remains available in local-only mode", "job": result }),
-                );
+                return complete_local_purge(kf, store, ks.account_id, result);
             }
             let status = match target.purge_status(ks.account_id) {
                 Ok(status) => status,
@@ -4175,6 +4218,34 @@ fn cloud_route_error(error: cloud::CloudError) -> (String, String) {
         ),
         other => ("cloud_unreachable".into(), format!("{other:?}")),
     }
+}
+
+fn purge_account_absent(
+    target: &cloud::CloudTarget,
+    account_id: [u8; 16],
+) -> Result<bool, cloud::CloudError> {
+    match target.get_chain(&account_id, 0) {
+        Ok(chain) => Ok(chain.is_empty()),
+        Err(cloud::CloudError::Rejected(404, _)) => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+fn complete_local_purge(
+    keystore: &keystore::KeystoreFile,
+    store: &engram_store::EngramStore,
+    account_id: [u8; 16],
+    result: serde_json::Value,
+) -> Result<serde_json::Value, (String, String)> {
+    keystore
+        .mark_cloud_purged()
+        .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
+    store
+        .complete_pending_purge(account_id)
+        .map_err(store_error)?;
+    Ok(
+        json!({ "purged": true, "complete": true, "status": "purged", "detail": "cloud state deleted; local staged data remains available in local-only mode", "job": result }),
+    )
 }
 
 fn fresh_pseudonym(devices: &std::collections::BTreeMap<[u8; 32], [u8; 16]>) -> [u8; 16] {
@@ -13808,6 +13879,21 @@ mod tests {
     type SimSessionStatuses =
         std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<(u16, serde_json::Value)>>>;
 
+    #[derive(Clone, Copy)]
+    enum SimPurgeBehavior {
+        Clean,
+        DropBeforeCommit,
+        DropAfterCommit,
+    }
+
+    struct SimPurgeState {
+        behavior: SimPurgeBehavior,
+        authorized: bool,
+        account_present: bool,
+    }
+
+    type SimPurge = std::sync::Arc<std::sync::Mutex<SimPurgeState>>;
+
     struct SimCloud {
         base_url: String,
         chain: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
@@ -13848,6 +13934,7 @@ mod tests {
         /// Reject exactly one operation byte, admitting all others.
         op_reject_operation: SimRejectOperation,
         drop_key_rotate_response: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        purge: SimPurge,
         intents: SimIntents,
         /// Rows the authenticated registry projection serves.
         projection: SimProjection,
@@ -13887,6 +13974,11 @@ mod tests {
                 std::sync::Arc::new(std::sync::Mutex::new(None));
             let drop_key_rotate_response =
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let purge = std::sync::Arc::new(std::sync::Mutex::new(SimPurgeState {
+                behavior: SimPurgeBehavior::Clean,
+                authorized: false,
+                account_present: true,
+            }));
             let intents: SimIntents =
                 std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
             let projection: SimProjection = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -13910,6 +14002,7 @@ mod tests {
             let thread_objects = std::sync::Arc::clone(&objects);
             let thread_reject_operation = std::sync::Arc::clone(&op_reject_operation);
             let thread_drop_key_rotate_response = std::sync::Arc::clone(&drop_key_rotate_response);
+            let thread_purge = std::sync::Arc::clone(&purge);
             let thread_projection = std::sync::Arc::clone(&projection);
             let thread_intents = std::sync::Arc::clone(&intents);
             let thread_stop = std::sync::Arc::clone(&stop);
@@ -13934,6 +14027,7 @@ mod tests {
                             &thread_reject_sticky,
                             &thread_reject_operation,
                             &thread_drop_key_rotate_response,
+                            &thread_purge,
                             &thread_projection,
                             &thread_delete,
                             &thread_jwt_expired,
@@ -13971,6 +14065,7 @@ mod tests {
                 objects,
                 op_reject_operation,
                 drop_key_rotate_response,
+                purge,
                 intents,
                 projection,
                 stop,
@@ -14108,6 +14203,17 @@ mod tests {
                 .store(true, std::sync::atomic::Ordering::Release);
         }
 
+        fn set_purge_behavior(&self, behavior: SimPurgeBehavior) {
+            self.purge.lock().unwrap().behavior = behavior;
+        }
+
+        fn remove_account(&self) {
+            let mut purge = self.purge.lock().unwrap();
+            purge.account_present = false;
+            purge.authorized = false;
+            self.chain.lock().unwrap().clear();
+        }
+
         /// The journal intent chain the harness has accepted: seq -> object id.
         fn intent_bindings(&self) -> std::collections::HashMap<u64, [u8; 16]> {
             self.intents.lock().unwrap().clone()
@@ -14150,6 +14256,7 @@ mod tests {
         op_reject_sticky: &SimReject,
         op_reject_operation: &SimRejectOperation,
         drop_key_rotate_response: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        purge: &SimPurge,
         projection: &SimProjection,
         delete_on_first_op: &SimDeleteOnOp,
         jwt_expired: &std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -14209,11 +14316,13 @@ mod tests {
             .next()
             .and_then(|line| line.split_whitespace().nth(1))
             .unwrap_or("");
-        let method_is_put = header
+        let method = header
             .lines()
             .next()
             .and_then(|line| line.split_whitespace().next())
-            .is_some_and(|method| method.eq_ignore_ascii_case("PUT"));
+            .unwrap_or("");
+        let method_is_put = method.eq_ignore_ascii_case("PUT");
+        let method_is_delete = method.eq_ignore_ascii_case("DELETE");
         if let Some(bearer) = header.lines().find_map(|line| {
             let (name, value) = line.split_once(':')?;
             name.eq_ignore_ascii_case("authorization")
@@ -14304,7 +14413,33 @@ mod tests {
             let _ = stream.write_all(body);
             return;
         }
-        let (status, body) = if path.contains("/device-auth") {
+        let (status, body) = if method_is_delete && path.ends_with("/purge") {
+            let mut purge_state = purge.lock().unwrap();
+            match purge_state.behavior {
+                SimPurgeBehavior::DropBeforeCommit => {
+                    purge_state.behavior = SimPurgeBehavior::Clean;
+                    return;
+                }
+                SimPurgeBehavior::DropAfterCommit => {
+                    purge_state.behavior = SimPurgeBehavior::Clean;
+                    purge_state.account_present = false;
+                    purge_state.authorized = false;
+                    chain.lock().unwrap().clear();
+                    return;
+                }
+                SimPurgeBehavior::Clean
+                    if purge_state.account_present && purge_state.authorized =>
+                {
+                    purge_state.account_present = false;
+                    purge_state.authorized = false;
+                    chain.lock().unwrap().clear();
+                    (200, br#"{"ok":"purged","objectsDeleted":0}"#.to_vec())
+                }
+                SimPurgeBehavior::Clean => {
+                    (412, br#"{"code":"account_not_marked_for_purge"}"#.to_vec())
+                }
+            }
+        } else if path.contains("/device-auth") {
             let account_id = path
                 .trim_matches('/')
                 .split('/')
@@ -14362,21 +14497,25 @@ mod tests {
             }
         } else if path.contains("/state") {
             state_requests.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            let heads = head
+            if !purge.lock().unwrap().account_present {
+                (404, br#"{"code":"account_not_found"}"#.to_vec())
+            } else {
+                let heads = head
                 .lock()
                 .unwrap()
                 .map(|(device, commit)| json!({ hex16(&device): { "commitHash": hex32(&commit) } }))
                 .unwrap_or_else(|| json!({}));
-            (
-                200,
-                serde_json::to_vec(&json!({
-                    "generation": generation.load(std::sync::atomic::Ordering::Acquire),
-                    "sessionIndexIncomplete": session_index_incomplete
-                        .load(std::sync::atomic::Ordering::Acquire),
-                    "heads": heads,
-                }))
-                .unwrap(),
-            )
+                (
+                    200,
+                    serde_json::to_vec(&json!({
+                        "generation": generation.load(std::sync::atomic::Ordering::Acquire),
+                        "sessionIndexIncomplete": session_index_incomplete
+                            .load(std::sync::atomic::Ordering::Acquire),
+                        "heads": heads,
+                    }))
+                    .unwrap(),
+                )
+            }
         } else if path.contains("/session/") && path.contains("/status") {
             session_status_requests.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             let (status, value) = session_statuses
@@ -14530,6 +14669,9 @@ mod tests {
                 .and_then(|length| body.get(4..4 + length))
                 .and_then(engram_core::signed_req::req_from_bytes)
                 .map(|request| request.operation as u8);
+            if operation == Some(engram_core::signed_req::Operation::AccountPurgeRequest as u8) {
+                purge.lock().unwrap().authorized = true;
+            }
             if operation == Some(engram_core::signed_req::Operation::SessionRootsAttest as u8) {
                 session_roots_attests.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -15017,6 +15159,102 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.0, "confirmation_required");
         assert!(error.1.contains("delete my cloud backups permanently"));
+    }
+
+    fn purge_params(cloud: &SimCloud) -> serde_json::Value {
+        let mut params = cloud.params();
+        params["confirmPhrase"] = json!("delete my cloud backups permanently");
+        params
+    }
+
+    #[test]
+    fn purge_response_lost_after_commit_finalizes_both_local_markers_and_status() {
+        let fixture = ceremony_fixture();
+        fixture
+            .cloud
+            .set_purge_behavior(SimPurgeBehavior::DropAfterCommit);
+
+        let result = fixture
+            .approver
+            .purge(&purge_params(&fixture.cloud))
+            .unwrap();
+        assert_eq!(result["purged"], json!(true));
+        assert_eq!(result["job"]["reconciled"], json!(true));
+        assert!(fixture.approver.enrollment().unwrap().cloud_purged);
+        let store = fixture.approver.store.as_ref().unwrap();
+        assert!(store.cloud_purged().unwrap());
+        assert!(store.pending_purge().unwrap().is_none());
+        assert_eq!(
+            fixture.approver.status(&fixture.cloud.params())["cloudPurged"],
+            json!(true)
+        );
+
+        fixture.cleanup();
+    }
+
+    #[test]
+    fn purge_response_lost_before_commit_keeps_markers_clear_and_retryable() {
+        let fixture = ceremony_fixture();
+        fixture
+            .cloud
+            .set_purge_behavior(SimPurgeBehavior::DropBeforeCommit);
+
+        let error = fixture
+            .approver
+            .purge(&purge_params(&fixture.cloud))
+            .unwrap_err();
+        assert_eq!(error.0, "cloud_unreachable");
+        assert!(!fixture.approver.enrollment().unwrap().cloud_purged);
+        let store = fixture.approver.store.as_ref().unwrap();
+        assert!(!store.cloud_purged().unwrap());
+        assert!(store.pending_purge().unwrap().is_some());
+
+        let retry = fixture
+            .approver
+            .purge(&purge_params(&fixture.cloud))
+            .unwrap();
+        assert_eq!(retry["purged"], json!(true));
+        assert!(fixture.approver.enrollment().unwrap().cloud_purged);
+        assert!(store.cloud_purged().unwrap());
+        assert!(store.pending_purge().unwrap().is_none());
+
+        fixture.cleanup();
+    }
+
+    #[test]
+    fn absent_account_without_dispatched_purge_is_not_marked_purged() {
+        let fixture = ceremony_fixture();
+        fixture.cloud.remove_account();
+
+        assert!(fixture
+            .approver
+            .purge(&purge_params(&fixture.cloud))
+            .is_err());
+        assert!(!fixture.approver.enrollment().unwrap().cloud_purged);
+        let store = fixture.approver.store.as_ref().unwrap();
+        assert!(!store.cloud_purged().unwrap());
+        assert!(store.pending_purge().unwrap().is_none());
+
+        fixture.cleanup();
+    }
+
+    #[test]
+    fn clean_purge_still_marks_both_local_markers() {
+        let fixture = ceremony_fixture();
+
+        let result = fixture
+            .approver
+            .purge(&purge_params(&fixture.cloud))
+            .unwrap();
+        assert_eq!(result["purged"], json!(true));
+        assert_eq!(result["complete"], json!(true));
+        assert_eq!(result["job"]["ok"], json!("purged"));
+        assert!(fixture.approver.enrollment().unwrap().cloud_purged);
+        let store = fixture.approver.store.as_ref().unwrap();
+        assert!(store.cloud_purged().unwrap());
+        assert!(store.pending_purge().unwrap().is_none());
+
+        fixture.cleanup();
     }
 
     #[test]
