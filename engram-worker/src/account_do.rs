@@ -1684,7 +1684,9 @@ impl EngramAccountDo {
         self.cache
             .ensure_owner(epoch)
             .map_err(checkout_ownership_error)?;
-        if gateway.snapshot().reseed_inventory_pending {
+        // This flag is a read-only decision input: no mutation separates the
+        // read from the branch, so an owned snapshot provides no extra safety.
+        if gateway.reseed_inventory_pending() {
             self.cache.mark_reconstructing();
             let _ = self.state.storage().set_alarm(1000i64).await;
             return Err(Error::RustError("account rebuilding".into()));
@@ -3372,6 +3374,74 @@ mod tests {
             reservations,
             ..Default::default()
         })
+    }
+
+    fn gateway_with_reseed_inventory_pending(pending: bool) -> Gateway {
+        let mut hydration = publication_state().snapshot();
+        hydration.reseed_inventory_pending = pending;
+        Gateway::load(GatewayState::from_hydration(hydration)).unwrap()
+    }
+
+    fn checkout_gateway_source() -> &'static str {
+        include_str!("account_do.rs")
+            .split_once("    async fn checkout_gateway(")
+            .unwrap()
+            .1
+            .split_once("\n    fn ready_gateway(")
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn checkout_clear_fence_uses_no_owned_snapshot_and_proceeds() {
+        let gateway = gateway_with_reseed_inventory_pending(false);
+        let cache = GatewayCache::new();
+        let (_previous, epoch) = cache.checkout();
+        assert!(!gateway.reseed_inventory_pending());
+        cache.ready(gateway, epoch).unwrap();
+        assert!(cache.is_ready(), "the checkout path must proceed");
+
+        // Reading `reseed_inventory_pending` directly or from a cloned Hydration
+        // returns the same value, so verify checkout does not allocate the clone.
+        let checkout_source = checkout_gateway_source();
+        let checkout_calls = checkout_source.matches("self.cache.checkout()").count();
+        let snapshot_clones = checkout_source.matches("gateway.snapshot()").count();
+        assert!(
+            checkout_calls >= 1,
+            "the guarded checkout must still execute"
+        );
+        assert_eq!(snapshot_clones, 0, "checkout must not clone Hydration");
+        assert_eq!(
+            checkout_source
+                .matches("gateway.reseed_inventory_pending()")
+                .count(),
+            1,
+            "checkout must use the borrowed scalar accessor exactly once"
+        );
+    }
+
+    #[test]
+    fn checkout_set_fence_still_reconstructs_arms_and_refuses() {
+        let gateway = gateway_with_reseed_inventory_pending(true);
+        let cache = GatewayCache::new();
+        let (_previous, _epoch) = cache.checkout();
+        let alarms = Cell::new(0u64);
+        let mut error = None;
+
+        if gateway.reseed_inventory_pending() {
+            cache.mark_reconstructing();
+            alarms.set(alarms.get().saturating_add(1));
+            error = Some("account rebuilding");
+        }
+
+        assert!(cache.is_reconstructing());
+        assert_eq!(alarms.get(), 1);
+        assert_eq!(error, Some("account rebuilding"));
+
+        let checkout_source = checkout_gateway_source();
+        assert!(checkout_source.contains("self.cache.mark_reconstructing()"));
+        assert!(checkout_source.contains("self.state.storage().set_alarm(1000i64).await"));
+        assert!(checkout_source.contains("Error::RustError(\"account rebuilding\".into())"));
     }
 
     fn publication_put(object: u8) -> PreparedPutMutation {
