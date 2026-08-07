@@ -1939,6 +1939,86 @@ mod tests {
         gateway
     }
 
+    fn lease_renew_process_fixture(stored_clock: u64) -> (SessionGateway, Vec<u8>) {
+        use crate::signed_req::sign_req;
+
+        let device = key(1);
+        let handle_key = key(9);
+        let account_id = [1; 16];
+        let session_ref = [2; 16];
+        let holder = [3; 16];
+        let handle_expiry = stored_clock.saturating_add(2 * SESSION_HANDLE_TTL_MS);
+        let mut gateway = SessionGateway::fresh();
+        gateway
+            .register_session(
+                account_id,
+                session_ref,
+                1,
+                1,
+                handle_key.verifying_key().to_bytes(),
+            )
+            .unwrap();
+        gateway
+            .register_device(holder, device.verifying_key().to_bytes())
+            .unwrap();
+        gateway
+            .acquire([8; 16], holder, false, stored_clock)
+            .unwrap();
+
+        let mut op_body = vec![0];
+        op_body.extend_from_slice(&1u64.to_le_bytes());
+        let request = sign_req(
+            &device,
+            account_id,
+            Operation::LeaseRenew,
+            [0; 32],
+            &op_body,
+            [4; 16],
+            [5; 24],
+            handle_expiry,
+            [0; 32],
+            1,
+        );
+        let handle = SessionHandle::sign(
+            SessionHandle {
+                handle_id: [6; 16],
+                authorization_seq: 1,
+                signer_pseudonym: holder,
+                account_generation: 1,
+                op_class: OP_CLASS_LEASE_RENEW,
+                session_ref,
+                request_digest: SessionHandle::digest_for(&request, &op_body),
+                expiry_do_ms: handle_expiry,
+                handle_key_generation: 1,
+                sig: [0; 64],
+            },
+            &handle_key,
+        );
+        (gateway, request_wire(&request, &handle, &op_body))
+    }
+
+    #[test]
+    fn process_advances_clock_when_platform_time_is_ahead() {
+        let stored_clock = 50_000;
+        let platform_now = stored_clock + 1_000;
+        let (mut gateway, wire) = lease_renew_process_fixture(stored_clock);
+
+        gateway.process(&wire, platform_now).unwrap();
+
+        assert_eq!(gateway.state().last_do_ms, platform_now);
+    }
+
+    #[test]
+    fn process_does_not_move_clock_backward_when_platform_time_is_behind() {
+        let stored_clock = 50_000;
+        let platform_now = stored_clock - 1_000;
+        let (mut gateway, wire) = lease_renew_process_fixture(stored_clock);
+
+        gateway.process(&wire, platform_now).unwrap();
+
+        assert_eq!(gateway.state().last_do_ms, stored_clock);
+    }
+
     #[test]
     fn full_roster_reregisters_an_identical_device() {
         let mut gateway = full_device_roster();
