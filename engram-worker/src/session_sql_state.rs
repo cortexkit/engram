@@ -180,6 +180,14 @@ fn decode<T: for<'a> Deserialize<'a>>(value: &[u8]) -> Result<T> {
     serde_json::from_slice(value).map_err(|e| err(format!("session row is corrupt: {e}")))
 }
 
+fn encode_register_payload(view: &Hydration) -> Result<Vec<u8>> {
+    encode(&RegisterPayload {
+        registers: view.registers.clone(),
+        last_do_ms: view.last_do_ms,
+        batch_timestamps: view.batch_timestamps.iter().copied().collect(),
+    })
+}
+
 fn exec(sql: &SqlStorage, query: &str, args: Vec<SqlStorageValue>) -> Result<()> {
     let _: Vec<serde_json::Value> = sql.exec(query, args)?.to_array()?;
     Ok(())
@@ -310,6 +318,89 @@ fn persist_header_writes(sql: &SqlStorage, writes: Vec<HeaderWrite>) -> Result<(
                     (ordinal as i64).into(),
                     wire.into(),
                 ],
+            )?,
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProjectionWrite {
+    StoreRegister(Vec<u8>),
+    ClearDeviceKeys,
+    StoreDeviceKey {
+        pseudonym: [u8; 16],
+        verifying_key: [u8; 32],
+    },
+    ClearBatchTimestamps,
+    StoreBatchTimestamp {
+        ordinal: usize,
+        timestamp_ms: u64,
+    },
+}
+
+fn delta_projection_writes(
+    view: &Hydration,
+    dirty: &DirtySet,
+    register_payload: &[u8],
+) -> Vec<ProjectionWrite> {
+    let mut writes = Vec::new();
+    if dirty.registers {
+        writes.push(ProjectionWrite::StoreRegister(register_payload.to_vec()));
+    }
+    if dirty.device_keys {
+        writes.push(ProjectionWrite::ClearDeviceKeys);
+        writes.extend(view.device_keys.iter().map(|(pseudonym, verifying_key)| {
+            ProjectionWrite::StoreDeviceKey {
+                pseudonym: *pseudonym,
+                verifying_key: *verifying_key,
+            }
+        }));
+    }
+    if dirty.batch_timestamps {
+        writes.push(ProjectionWrite::ClearBatchTimestamps);
+        writes.extend(
+            view.batch_timestamps
+                .iter()
+                .enumerate()
+                .map(
+                    |(ordinal, timestamp_ms)| ProjectionWrite::StoreBatchTimestamp {
+                        ordinal,
+                        timestamp_ms: *timestamp_ms,
+                    },
+                ),
+        );
+    }
+    writes
+}
+
+fn persist_projection_writes(sql: &SqlStorage, writes: Vec<ProjectionWrite>) -> Result<()> {
+    for write in writes {
+        match write {
+            ProjectionWrite::StoreRegister(payload) => exec(
+                sql,
+                "INSERT OR REPLACE INTO registers(id,payload) VALUES(1,?)",
+                vec![payload.into()],
+            )?,
+            ProjectionWrite::ClearDeviceKeys => exec(sql, "DELETE FROM device_keys", vec![])?,
+            ProjectionWrite::StoreDeviceKey {
+                pseudonym,
+                verifying_key,
+            } => exec(
+                sql,
+                "INSERT INTO device_keys(pseudonym,verifying_key) VALUES(?,?)",
+                vec![pseudonym.to_vec().into(), verifying_key.to_vec().into()],
+            )?,
+            ProjectionWrite::ClearBatchTimestamps => {
+                exec(sql, "DELETE FROM batch_timestamps", vec![])?
+            }
+            ProjectionWrite::StoreBatchTimestamp {
+                ordinal,
+                timestamp_ms,
+            } => exec(
+                sql,
+                "INSERT INTO batch_timestamps(ordinal,timestamp_ms) VALUES(?,?)",
+                vec![(ordinal as i64).into(), be(timestamp_ms).into()],
             )?,
         }
     }
@@ -540,11 +631,7 @@ pub async fn persist(state: &State, gateway: &mut SessionGateway) -> Result<()> 
         .to_array()?;
     let schema_present = marker.first().is_some_and(|m| m.version == SCHEMA_VERSION);
     let full = marker.is_empty() || dirty.bulk_reset;
-    let payload = encode(&RegisterPayload {
-        registers: view.registers.clone(),
-        last_do_ms: view.last_do_ms,
-        batch_timestamps: view.batch_timestamps.iter().copied().collect(),
-    })?;
+    let payload = encode_register_payload(&view)?;
     let snapshot = view;
     state
         .storage()
@@ -643,13 +730,7 @@ fn persist_delta(
     dirty: &DirtySet,
     payload: &[u8],
 ) -> Result<()> {
-    if dirty.registers {
-        exec(
-            sql,
-            "INSERT OR REPLACE INTO registers(id,payload) VALUES(1,?)",
-            vec![payload.to_vec().into()],
-        )?;
-    }
+    persist_projection_writes(sql, delta_projection_writes(view, dirty, payload))?;
     if dirty.current_token || dirty.predecessor_token {
         for (kind, blob) in [
             (0, view.current_blob.as_ref()),
@@ -727,25 +808,6 @@ fn persist_delta(
             )?;
         }
     }
-    // Device keys and the timestamp ring are bounded register projections.
-    if dirty.registers {
-        exec(sql, "DELETE FROM device_keys", vec![])?;
-        for (pseudonym, key) in &view.device_keys {
-            exec(
-                sql,
-                "INSERT INTO device_keys(pseudonym,verifying_key) VALUES(?,?)",
-                vec![pseudonym.to_vec().into(), key.to_vec().into()],
-            )?;
-        }
-        exec(sql, "DELETE FROM batch_timestamps", vec![])?;
-        for (ordinal, timestamp) in view.batch_timestamps.iter().enumerate() {
-            exec(
-                sql,
-                "INSERT INTO batch_timestamps(ordinal,timestamp_ms) VALUES(?,?)",
-                vec![(ordinal as i64).into(), be(*timestamp).into()],
-            )?;
-        }
-    }
     Ok(())
 }
 
@@ -776,14 +838,69 @@ fn emit_retirement(sql: &SqlStorage, row: &SessionRetiredOutboxEntry) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engram_core::cloud::session_gateway::{HeaderDelta, SessionGateway};
+    use engram_core::cloud::session_gateway::{
+        GatewayState, HeaderDelta, PreparedDrain, SessionGateway,
+    };
     use engram_core::cloud::token::{AncestryHeader, TokenBody, TokenHints, TOKEN_FMT};
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
     #[derive(Debug, Default, PartialEq, Eq)]
     struct HeaderTables {
         interval: BTreeMap<usize, Vec<u8>>,
         archives: BTreeMap<[u8; 16], BTreeMap<usize, Vec<u8>>>,
+    }
+
+    #[derive(Debug, Default)]
+    struct ProjectionTables {
+        register_payload: Option<Vec<u8>>,
+        device_keys: BTreeMap<[u8; 16], [u8; 32]>,
+        batch_timestamps: BTreeMap<usize, u64>,
+    }
+
+    impl ProjectionTables {
+        fn from_view(view: &Hydration) -> Self {
+            Self {
+                register_payload: Some(encode_register_payload(view).unwrap()),
+                device_keys: view.device_keys.clone(),
+                batch_timestamps: view.batch_timestamps.iter().copied().enumerate().collect(),
+            }
+        }
+
+        fn apply(&mut self, writes: Vec<ProjectionWrite>) {
+            for write in writes {
+                match write {
+                    ProjectionWrite::StoreRegister(payload) => {
+                        self.register_payload = Some(payload);
+                    }
+                    ProjectionWrite::ClearDeviceKeys => self.device_keys.clear(),
+                    ProjectionWrite::StoreDeviceKey {
+                        pseudonym,
+                        verifying_key,
+                    } => {
+                        self.device_keys.insert(pseudonym, verifying_key);
+                    }
+                    ProjectionWrite::ClearBatchTimestamps => self.batch_timestamps.clear(),
+                    ProjectionWrite::StoreBatchTimestamp {
+                        ordinal,
+                        timestamp_ms,
+                    } => {
+                        self.batch_timestamps.insert(ordinal, timestamp_ms);
+                    }
+                }
+            }
+        }
+
+        fn hydrate(&self) -> Hydration {
+            let payload: RegisterPayload =
+                decode(self.register_payload.as_deref().unwrap()).unwrap();
+            Hydration {
+                registers: payload.registers,
+                device_keys: self.device_keys.clone(),
+                batch_timestamps: self.batch_timestamps.values().copied().collect(),
+                last_do_ms: payload.last_do_ms,
+                ..Default::default()
+            }
+        }
     }
 
     impl HeaderTables {
@@ -827,6 +944,149 @@ mod tests {
                 ..Default::default()
             }
         }
+    }
+
+    fn renewal_projection_fixture() -> (Hydration, PreparedDrain) {
+        let handle_key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let holder = [3; 16];
+        let initial = Hydration {
+            registers: SessionRegisters {
+                account_id: [1; 16],
+                session_ref: [2; 16],
+                term: 1,
+                holder,
+                expiry_do_ms: 10_000,
+                handle_key_generation: 1,
+                handle_verifying_key: handle_key.verifying_key().to_bytes(),
+                ..Default::default()
+            },
+            device_keys: BTreeMap::from([
+                (
+                    holder,
+                    ed25519_dalek::SigningKey::from_bytes(&[1; 32])
+                        .verifying_key()
+                        .to_bytes(),
+                ),
+                (
+                    [4; 16],
+                    ed25519_dalek::SigningKey::from_bytes(&[2; 32])
+                        .verifying_key()
+                        .to_bytes(),
+                ),
+            ]),
+            batch_timestamps: VecDeque::from([10, 20, 30]),
+            last_do_ms: 100,
+            ..Default::default()
+        };
+        let mut gateway =
+            SessionGateway::load(GatewayState::from_hydration(initial.clone())).unwrap();
+        gateway.renew(holder, 1, 200).unwrap();
+        (initial, gateway.prepared_drain())
+    }
+
+    fn token_cas_projection_fixture() -> PreparedDrain {
+        use engram_core::cloud::session_gateway::{
+            SessionHandle, SessionResult, TokenCasRequest, OP_CLASS_TOKEN_CAS,
+        };
+        use engram_core::cloud::token::{TokenBlob, TokenBody, TokenHints, TOKEN_FMT};
+        use engram_core::envelope::{Encoding, ObjectType};
+        use engram_core::signed_req::{sign_req, Operation};
+
+        let device = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+        let handle_key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let holder = [3; 16];
+        let mut gateway = SessionGateway::fresh();
+        gateway
+            .register_session(
+                [1; 16],
+                [2; 16],
+                1,
+                1,
+                handle_key.verifying_key().to_bytes(),
+            )
+            .unwrap();
+        gateway
+            .register_device(holder, device.verifying_key().to_bytes())
+            .unwrap();
+        gateway.acquire([8; 16], holder, false, 10).unwrap();
+        gateway.drain_committed();
+
+        let body = TokenBody {
+            fmt: TOKEN_FMT,
+            account_id: [1; 16],
+            session_ref: [2; 16],
+            term: 1,
+            account_generation: 1,
+            holder,
+            token_seq: 1,
+            predecessor_token_hash: [0; 32],
+            control_head: [4; 32],
+            lineage_id: [5; 16],
+            last_seq: 10,
+            fence_epoch: 1,
+            folded_commit: None,
+            tails: Vec::new(),
+            hints: TokenHints {
+                segment_id: [6; 16],
+                end_offset: 10,
+                end_hash: [7; 32],
+            },
+        };
+        let object_id = [9; 16];
+        let mut wire = Vec::with_capacity(engram_core::fmt::OBJECT_HEADER_LEN);
+        wire.extend_from_slice(&engram_core::fmt::OBJECT_MAGIC);
+        wire.push(engram_core::fmt::ENGRAM_FMT);
+        wire.push(ObjectType::Token as u8);
+        wire.extend_from_slice(&1u32.to_le_bytes());
+        wire.push(Encoding::Raw as u8);
+        wire.extend_from_slice(&[8; 24]);
+        wire.extend_from_slice(&0u64.to_le_bytes());
+        let blob = TokenBlob::from_wire(object_id, wire).unwrap();
+        let header =
+            AncestryHeader::sign(body.header_body().unwrap(), blob.wire_b3(), None, &device)
+                .unwrap();
+        let op_body = TokenCasRequest {
+            expected_term: 1,
+            expected_blob_b3: [0; 32],
+            new_blob: blob,
+            ancestry_header: header,
+            fold_marker: None,
+            protected_union: Vec::new(),
+        }
+        .encode()
+        .unwrap();
+        let request = sign_req(
+            &device,
+            [1; 16],
+            Operation::TokenHeadCas,
+            [2; 32],
+            &op_body,
+            [3; 16],
+            [4; 24],
+            100_000,
+            [4; 32],
+            1,
+        );
+        let handle = SessionHandle::sign(
+            SessionHandle {
+                handle_id: [5; 16],
+                authorization_seq: 1,
+                signer_pseudonym: holder,
+                account_generation: 1,
+                op_class: OP_CLASS_TOKEN_CAS,
+                session_ref: [2; 16],
+                request_digest: SessionHandle::digest_for(&request, &op_body),
+                expiry_do_ms: 100_000,
+                handle_key_generation: 1,
+                sig: [0; 64],
+            },
+            &handle_key,
+        );
+        assert_eq!(
+            gateway.execute(&request, &op_body, &handle, &device.verifying_key(), 0),
+            Ok(SessionResult::TokenCasAccepted { token_seq: 1 })
+        );
+        gateway.prepared_drain()
     }
 
     fn test_header(token_seq: u64) -> Vec<u8> {
@@ -881,6 +1141,110 @@ mod tests {
     fn apply_and_compare_full(tables: &mut HeaderTables, view: &Hydration, delta: &HeaderDelta) {
         tables.apply(delta_header_writes(view, delta).unwrap());
         assert_eq!(*tables, HeaderTables::from_full(view));
+    }
+
+    #[test]
+    fn renewal_writes_register_without_rewriting_device_or_timestamp_tables() {
+        let (_, drain) = renewal_projection_fixture();
+        let payload = encode_register_payload(&drain.snapshot).unwrap();
+        let writes = delta_projection_writes(&drain.snapshot, &drain.dirty, &payload);
+        let register_writes = writes
+            .iter()
+            .filter(|write| matches!(write, ProjectionWrite::StoreRegister(_)))
+            .count();
+        let device_writes = writes
+            .iter()
+            .filter(|write| {
+                matches!(
+                    write,
+                    ProjectionWrite::ClearDeviceKeys | ProjectionWrite::StoreDeviceKey { .. }
+                )
+            })
+            .count();
+        let timestamp_writes = writes
+            .iter()
+            .filter(|write| {
+                matches!(
+                    write,
+                    ProjectionWrite::ClearBatchTimestamps
+                        | ProjectionWrite::StoreBatchTimestamp { .. }
+                )
+            })
+            .count();
+
+        assert!(!writes.is_empty(), "renewal persistence did not run");
+        assert_eq!(register_writes, 1);
+        assert_eq!(device_writes, 0);
+        assert_eq!(timestamp_writes, 0);
+    }
+
+    #[test]
+    fn register_device_persists_device_keys() {
+        let mut gateway = SessionGateway::fresh();
+        gateway.drain_committed();
+        let pseudonym = [3; 16];
+        let verifying_key = ed25519_dalek::SigningKey::from_bytes(&[1; 32])
+            .verifying_key()
+            .to_bytes();
+        gateway.register_device(pseudonym, verifying_key).unwrap();
+        let drain = gateway.prepared_drain();
+        let payload = encode_register_payload(&drain.snapshot).unwrap();
+        let writes = delta_projection_writes(&drain.snapshot, &drain.dirty, &payload);
+
+        assert!(writes
+            .iter()
+            .any(|write| matches!(write, ProjectionWrite::ClearDeviceKeys)));
+        assert!(writes.iter().any(|write| {
+            matches!(
+                write,
+                ProjectionWrite::StoreDeviceKey {
+                    pseudonym: stored_pseudonym,
+                    verifying_key: stored_key,
+                } if *stored_pseudonym == pseudonym && *stored_key == verifying_key
+            )
+        }));
+    }
+
+    #[test]
+    fn token_cas_that_appends_timestamp_persists_batch_timestamps() {
+        let drain = token_cas_projection_fixture();
+        assert_eq!(drain.snapshot.batch_timestamps.len(), 1);
+        let payload = encode_register_payload(&drain.snapshot).unwrap();
+        let writes = delta_projection_writes(&drain.snapshot, &drain.dirty, &payload);
+
+        assert!(writes
+            .iter()
+            .any(|write| matches!(write, ProjectionWrite::ClearBatchTimestamps)));
+        assert!(writes.iter().any(|write| {
+            matches!(
+                write,
+                ProjectionWrite::StoreBatchTimestamp {
+                    ordinal: 0,
+                    timestamp_ms: 10,
+                }
+            )
+        }));
+    }
+
+    #[test]
+    fn renewal_projection_roundtrip_preserves_devices_and_timestamps() {
+        let (initial, drain) = renewal_projection_fixture();
+        let mut tables = ProjectionTables::from_view(&initial);
+        let payload = encode_register_payload(&drain.snapshot).unwrap();
+        tables.apply(delta_projection_writes(
+            &drain.snapshot,
+            &drain.dirty,
+            &payload,
+        ));
+
+        let reloaded = tables.hydrate();
+        assert_eq!(reloaded.device_keys, drain.snapshot.device_keys);
+        assert_eq!(reloaded.batch_timestamps, drain.snapshot.batch_timestamps);
+        assert_eq!(
+            reloaded.registers.expiry_do_ms,
+            drain.snapshot.registers.expiry_do_ms
+        );
+        SessionGateway::load(GatewayState::from_hydration(reloaded)).unwrap();
     }
 
     #[test]

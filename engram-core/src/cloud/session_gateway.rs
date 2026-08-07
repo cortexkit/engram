@@ -471,6 +471,8 @@ pub mod state {
     #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
     pub struct DirtySet {
         pub registers: bool,
+        pub device_keys: bool,
+        pub batch_timestamps: bool,
         pub current_token: bool,
         pub predecessor_token: bool,
         pub headers: HeaderDelta,
@@ -486,6 +488,8 @@ pub mod state {
         pub fn is_empty(&self) -> bool {
             !self.bulk_reset
                 && !self.registers
+                && !self.device_keys
+                && !self.batch_timestamps
                 && !self.current_token
                 && !self.predecessor_token
                 && self.headers.is_empty()
@@ -785,8 +789,7 @@ impl SessionGateway {
         if self.state.device_keys.len() >= 16 {
             return Err(SessionError::Precondition("device roster is full"));
         }
-        self.state.device_keys.insert(pseudonym, verifying_key);
-        self.state.dirty.registers = true;
+        self.insert_device_key(pseudonym, verifying_key);
         Ok(())
     }
 
@@ -1377,13 +1380,23 @@ impl SessionGateway {
             &predecessor_union,
         )?;
         let now = self.state.last_do_ms;
+        self.record_batch_timestamp(now);
+        Ok(SessionResult::TokenCasAccepted {
+            token_seq: header.body.token_seq,
+        })
+    }
+
+    fn insert_device_key(&mut self, pseudonym: [u8; 16], verifying_key: [u8; 32]) {
+        self.state.device_keys.insert(pseudonym, verifying_key);
+        self.state.dirty.device_keys = true;
+    }
+
+    fn record_batch_timestamp(&mut self, now: u64) {
         self.state.batch_timestamps.push_back(now);
         while self.state.batch_timestamps.len() > BATCH_NOVEL_LIMIT {
             self.state.batch_timestamps.pop_front();
         }
-        Ok(SessionResult::TokenCasAccepted {
-            token_seq: header.body.token_seq,
-        })
+        self.state.dirty.batch_timestamps = true;
     }
 
     fn append_settlement(
@@ -2029,6 +2042,21 @@ mod tests {
     }
 
     #[test]
+    fn register_device_marks_only_the_device_projection_dirty() {
+        let mut gateway = SessionGateway::fresh();
+        gateway.drain_committed();
+
+        gateway
+            .register_device([1; 16], key(1).verifying_key().to_bytes())
+            .unwrap();
+
+        let dirty = gateway.prepared_drain().dirty;
+        assert!(dirty.device_keys);
+        assert!(!dirty.registers);
+        assert!(!dirty.batch_timestamps);
+    }
+
+    #[test]
     fn full_roster_still_refuses_a_new_device() {
         let mut gateway = full_device_roster();
         assert_eq!(
@@ -2306,7 +2334,9 @@ mod tests {
         );
         let result = gateway.execute(&req, &op_body, &handle, &device.verifying_key(), 0);
         assert_eq!(result, Ok(SessionResult::TokenCasAccepted { token_seq: 1 }));
-        let header_delta = &gateway.prepared_drain().dirty.headers;
+        let drain = gateway.prepared_drain();
+        assert!(drain.dirty.batch_timestamps);
+        let header_delta = &drain.dirty.headers;
         assert_eq!(header_delta.interval_appended_from, Some(0));
         assert!(!header_delta.interval_replaced);
         assert!(header_delta.archives_added.is_empty());
