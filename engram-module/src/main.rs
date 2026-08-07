@@ -2545,10 +2545,13 @@ impl EngramState {
             .map(|root| root.token_seq)
             .unwrap_or(0);
         let watermark = store.durable_watermark(session_ref).map_err(store_error)?;
-        let token_last_seq = self
-            .enrollment()
-            .zip(cloud_target(params))
-            .and_then(|(ks, target)| read_session_token_fields(&target, &ks, session_ref).ok())
+        let cloud = self.enrollment().zip(cloud_target(params));
+        let worker_token = cloud
+            .as_ref()
+            .map(|(ks, target)| target.ensure_worker_token(ks));
+        let token_last_seq = cloud
+            .as_ref()
+            .and_then(|(ks, target)| read_session_token_fields(target, ks, session_ref).ok())
             .map(|(_, last_seq)| last_seq);
         // token_seq is a chain counter and is not comparable to the local
         // write-ahead log's sequence. Only the decrypted token's last_seq is
@@ -2558,9 +2561,8 @@ impl EngramState {
             (Some(watermark), Some(last_seq)) => last_seq >= watermark,
             (Some(_), None) => false,
         };
-        let wall_clock_expired = self
-            .enrollment()
-            .zip(cloud_target(params))
+        let wall_clock_expired = cloud
+            .as_ref()
             .map(|(ks, target)| {
                 // Instant drives the renewal cadence. This one admission-only
                 // wall-clock check prevents a suspended process from claiming
@@ -2591,16 +2593,15 @@ impl EngramState {
         store
             .put_classification_axis(session_ref, term, base_token_hash, pub_ok, cloud_durable)
             .map_err(store_error)?;
-        let writer_upload = match (self.enrollment(), cloud_target(params)) {
-            (Some(ks), Some(target)) => {
-                if let Err(error) = target.ensure_worker_token(&ks) {
-                    json!({"error": "cloud_credential_failed", "detail": format!("{error:?}")})
-                } else {
-                    match self.drive_session_writer(&target, &ks, session_ref, false) {
-                        Ok(uploaded) => json!({"uploaded": uploaded}),
-                        Err((code, detail)) => json!({"error": code, "detail": detail}),
-                    }
+        let writer_upload = match (cloud, worker_token) {
+            (Some((ks, target)), Some(Ok(_))) => {
+                match self.drive_session_writer(&target, &ks, session_ref, false) {
+                    Ok(uploaded) => json!({"uploaded": uploaded}),
+                    Err((code, detail)) => json!({"error": code, "detail": detail}),
                 }
+            }
+            (Some(_), Some(Err(error))) => {
+                json!({"error": "cloud_credential_failed", "detail": format!("{error:?}")})
             }
             _ => json!({"uploaded": 0, "deferred": "cloud_unconfigured"}),
         };
@@ -10760,6 +10761,71 @@ mod tests {
             mints, 1,
             "every cloud read in status must share one target, so exactly one \
              worker token is minted; got {mints}"
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn session_admit_reuses_one_worker_target_for_active_wal() {
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        let ks = state.enrollment().unwrap();
+        let session_ref = [0x4F; 16];
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .put_lease_state(&engram_store::LeaseRow {
+                session_ref,
+                state: engram_store::LeaseState::Active,
+                classification_blob: None,
+                classification_term: Some(3),
+                classification_token_hash: Some([0x51; 32]),
+                classification_cloud_durable: Some(true),
+                pub_ok: engram_store::LeasePubOk::Ok,
+                last_token_hash: Some([0x51; 32]),
+                acquire_id: None,
+                ack_through_seq: 0,
+                renewal_deadline_unix_ms: Some(session_wall_now_ms().saturating_add(30_000)),
+            })
+            .unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        cloud.expire_account_jwt();
+        for _ in 0..2 {
+            cloud.queue_session_status(
+                200,
+                json!({
+                    "term": 3,
+                    "expiryDoMs": session_wall_now_ms().saturating_add(30_000),
+                }),
+            );
+        }
+
+        let result = state
+            .session_admit(&json!({
+                "sessionRef": hex16(&session_ref),
+                "workerUrl": cloud.base_url.clone(),
+                "walBytes": "0102",
+            }))
+            .unwrap();
+
+        assert_eq!(result["admittedWalSeq"], json!(1));
+        assert_eq!(
+            cloud.session_status_request_count(),
+            2,
+            "both live status reads must use the operation's worker-authenticated target"
+        );
+        let mints = cloud.mint_count();
+        assert!(
+            mints >= 1,
+            "control: active WAL admission must reach worker-token minting, got {mints}"
+        );
+        assert!(
+            mints <= 1,
+            "one admission must reuse one worker token across its cloud reads, got {mints} mints"
         );
 
         drop(cloud);
