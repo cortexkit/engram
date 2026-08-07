@@ -428,6 +428,32 @@ impl Drop for RunGuard<'_> {
     }
 }
 
+/// Removes a generation's staging directory unless its ledger row was
+/// durably recorded. Process termination bypasses `Drop`; the boot reclaim
+/// applies the same row predicate before any capture can start.
+struct ProvisionalStagingDir {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl ProvisionalStagingDir {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ProvisionalStagingDir {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
 /// Releases an unconsumed GC lease on every aborted path. Once the plan is
 /// applied the guard is disarmed because the server has already consumed it.
 struct GcLeaseGuard<'a> {
@@ -6250,6 +6276,13 @@ impl EngramState {
         let mut pub_id = [0u8; 16];
         getrandom::getrandom(&mut pub_id).expect("OS CSPRNG");
         let staging_dir = kf.data_dir().join("staging").join(hex16(&pub_id));
+        std::fs::create_dir_all(&staging_dir).map_err(|error| {
+            (
+                "capture_failed".to_string(),
+                format!("creating staging directory: {error}"),
+            )
+        })?;
+        let mut staging_cleanup = ProvisionalStagingDir::new(staging_dir.clone());
         // Seal under the MATCHED (epoch, BMK) pair — never bmk[0]-key
         // with bmk.last()-stamp (audit #10).
         let (write_epoch, write_bmk) = ks
@@ -6588,6 +6621,7 @@ impl EngramState {
                 staged_bytes,
             )
             .map_err(|e| ("store_failed".to_string(), format!("{e}")))?;
+        staging_cleanup.disarm();
 
         // Warm the dedup map with this generation's entries and seal it
         // back (best-effort: a failed save costs future duplicate
@@ -7596,6 +7630,53 @@ impl EngramState {
                 },
             },
         }
+    }
+
+    /// At boot, remove generation-shaped staging directories that no ledger
+    /// row can reach. Generation rows are committed only after the complete
+    /// journal, so a missing row proves capture never crossed its commit point.
+    /// Non-generation namespaces such as `restore-unit` are left untouched.
+    fn reclaim_unindexed_staging(&self) -> Vec<PathBuf> {
+        let (Some(store), Some(kf)) = (self.store.as_ref(), self.keystore.as_ref()) else {
+            return Vec::new();
+        };
+        let (Ok(published), Ok(unpublished)) = (
+            store.list_published_generations(),
+            store.list_unpublished_generations(),
+        ) else {
+            // A partial view of the ledger cannot authorize deletion.
+            return Vec::new();
+        };
+        let indexed: std::collections::BTreeSet<[u8; 16]> = published
+            .into_iter()
+            .chain(unpublished)
+            .map(|generation| generation.pub_id)
+            .collect();
+        let staging_root = kf.data_dir().join("staging");
+        let Ok(entries) = std::fs::read_dir(&staging_root) else {
+            return Vec::new();
+        };
+        let mut removed = Vec::new();
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let path = entry.path();
+            let Some(pub_id) = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(hex_to_16)
+            else {
+                continue;
+            };
+            if indexed.contains(&pub_id) {
+                continue;
+            }
+            if std::fs::remove_dir_all(&path).is_ok() {
+                removed.push(path);
+            }
+        }
+        removed
     }
 
     /// Sweep every STALE staged-unpublished generation: DELETE the
@@ -9158,6 +9239,15 @@ where
         last_drain_skip_log: Default::default(),
     });
     state.refresh_health_cache();
+
+    // No request or scheduler task exists yet, so a generation-shaped
+    // directory without a ledger row cannot be an in-flight capture.
+    for path in state.reclaim_unindexed_staging() {
+        eprintln!(
+            "engram: boot reclaim removed unindexed staging {}",
+            path.display()
+        );
+    }
 
     // Boot-time plaintext hygiene sweep (§7): stranded WholeDb
     // snapshots and definite-incomplete staging dirs from a crashed
@@ -11768,6 +11858,36 @@ mod tests {
     }
 
     #[test]
+    fn failed_second_fleet_module_removes_provisional_staging() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
+        write_fleet_module(&data_home, "beta", "beta/state", 0x22);
+        std::fs::remove_dir_all(data_home.join("beta/tree")).unwrap();
+
+        let error = state.backup_run(&json!({"captureOnly": true})).unwrap_err();
+        assert_eq!(error.0, "capture_failed");
+        assert!(error.1.contains("capture beta"));
+        let staging_root = state.keystore.as_ref().unwrap().data_dir().join("staging");
+        assert_eq!(
+            std::fs::read_dir(&staging_root)
+                .map(|entries| entries.count())
+                .unwrap_or(0),
+            0,
+            "a fleet error after the first module commits its journal must remove the provisional generation"
+        );
+        assert!(state
+            .store
+            .as_ref()
+            .unwrap()
+            .list_unpublished_generations()
+            .unwrap()
+            .is_empty());
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[test]
     fn fleet_entry_id_collision_names_both_modules_and_fails_generation() {
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module(&data_home, "alpha", "shared/state", 0x11);
@@ -11809,9 +11929,79 @@ mod tests {
             .unwrap();
         assert_eq!(generations.len(), 1);
         assert_eq!(generations[0].entry_count, 2);
+        let staging_dir = state
+            .keystore
+            .as_ref()
+            .unwrap()
+            .data_dir()
+            .join("staging")
+            .join(hex16(&generations[0].pub_id));
+        assert!(
+            staging_dir.is_dir(),
+            "a successfully recorded generation must disarm provisional cleanup"
+        );
 
         drop(state);
         let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[test]
+    fn boot_reclaim_removes_only_unindexed_generation_directories() {
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        let ks = state.enrollment().unwrap();
+        let (key_epoch, bmk) = ks.write_key().unwrap();
+        let staging_root = state.keystore.as_ref().unwrap().data_dir().join("staging");
+        let orphan_pub_id = [0x31; 16];
+        let indexed_pub_id = [0x32; 16];
+        let journal = engram_core::staging::Journal {
+            module_id: "fleet".into(),
+            complete: true,
+            ..Default::default()
+        };
+        for (pub_id, journal_id) in [(orphan_pub_id, [0x41; 16]), (indexed_pub_id, [0x42; 16])] {
+            let dir = staging_root.join(hex16(&pub_id));
+            std::fs::create_dir_all(&dir).unwrap();
+            let staging = engram_core::staging::Staging {
+                bmk: &bmk,
+                account_id: ks.account_id,
+                keyset_id: ks.keyset_id,
+                key_epoch,
+                dir,
+            };
+            let mut mint = || journal_id;
+            staging.write_journal(&journal, &mut mint).unwrap();
+        }
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .record_generation(
+                indexed_pub_id,
+                [0x51; 32],
+                [0x52; 16],
+                key_epoch,
+                engram_store::ChunkPolicy::ContentDefined,
+                1,
+                1,
+            )
+            .unwrap();
+
+        let removed = state.reclaim_unindexed_staging();
+        let orphan_dir = staging_root.join(hex16(&orphan_pub_id));
+        let indexed_dir = staging_root.join(hex16(&indexed_pub_id));
+        assert_eq!(removed, vec![orphan_dir.clone()]);
+        assert!(
+            !orphan_dir.exists(),
+            "a complete journal without a generation row is unreachable and must be reclaimed"
+        );
+        assert!(
+            indexed_dir.is_dir(),
+            "a generation row must protect its complete staging directory"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
     }
 
     fn three_published_generations() -> (std::path::PathBuf, EngramState) {
