@@ -283,8 +283,9 @@ impl EngramSessionDo {
 
     async fn handle_op(&self, body: &[u8]) -> Result<Response> {
         let mut gateway = self.checkout_gateway().await?;
-        let now = Date::now().as_millis().max(gateway.snapshot().last_do_ms);
-        let result = match gateway.process(body, now) {
+        // `process` applies the monotonic clock floor before parsing the request,
+        // so pass the raw platform time instead of repeating that floor here.
+        let result = match gateway.process(body, Date::now().as_millis()) {
             Ok(result) => result,
             Err(error) => {
                 self.drop_cache();
@@ -571,6 +572,32 @@ mod tests {
             protected_union: Vec::new(),
             term: 1,
         }
+    }
+
+    fn handle_op_source() -> &'static str {
+        include_str!("session_do.rs")
+            .split_once("    async fn handle_op(")
+            .unwrap()
+            .1
+            .split_once("\n    async fn install_key(")
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn op_path_processes_without_cloning_hydration() {
+        let source = handle_op_source();
+        let process_calls = source.matches("gateway.process(").count();
+        let snapshot_clones = source.matches("gateway.snapshot()").count();
+
+        assert!(
+            process_calls >= 1,
+            "the guarded path must process an operation"
+        );
+        assert_eq!(
+            snapshot_clones, 0,
+            "the operation path must not clone Hydration"
+        );
     }
 
     struct TestDeliveryBackend {
