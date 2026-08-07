@@ -2791,7 +2791,7 @@ impl EngramAccountDo {
             gateway
                 .validate_delete_token(entry.account_generation, object_id, &entry)
                 .map_err(internal_gateway_error)?;
-            let key = format!("{account}/{}", hex(&object_id));
+            let key = crate::objects::object_key(account, &object_id);
             let prefix_object = bucket
                 .get(&key)
                 .range(Range::Prefix { length: 43 })
