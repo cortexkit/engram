@@ -2080,6 +2080,7 @@ impl EngramState {
             keyset_id: transfer.keyset_id,
             device_pseudonym,
             device_seed: pending.device_seed,
+            pending_device_seed: None,
             bmks: transfer.bmks.clone(),
             wrapper_locator: cloud_roster.wrapper_locator,
             control_head: cloud_roster.head,
@@ -2144,22 +2145,26 @@ impl EngramState {
                         "keystore disappeared after key rotation".into(),
                     ))?
                     .control_seq;
-                store
-                    .clear_pending_control_appends(control_seq)
-                    .map_err(store_error)?;
+                settle_pending_control_appends(store, control_seq)?;
             }
             return result;
         }
         if let Some(pending) = store.pending_recovery_confirm().map_err(store_error)? {
+            let witnesses = store.pending_control_appends().map_err(store_error)?;
+            if pending_recovery_reset_witness(&witnesses).is_some() {
+                return Err((
+                    "recovery_confirmation_pending".into(),
+                    "re-enter the recovery code with cloud parameters before using the recovered device"
+                        .into(),
+                ));
+            }
             if pending.key_epoch == 0 {
                 return Err((
                     "recovery_confirmation_pending".into(),
                     "confirm the genesis recovery code before rotating account keys".into(),
                 ));
             }
-            store
-                .clear_pending_control_appends(ks.control_seq)
-                .map_err(store_error)?;
+            settle_pending_control_appends(store, ks.control_seq)?;
             return pending_rotation_response(&ks, &pending);
         }
         if ks.cloud_purged && cloud_target(params).is_some() {
@@ -2341,9 +2346,7 @@ impl EngramState {
                     )
                     .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
                 }
-                store
-                    .clear_pending_control_appends(roster.head_seq)
-                    .map_err(store_error)?;
+                settle_pending_control_appends(store, roster.head_seq)?;
                 return Err((
                     "revoke_not_committed".into(),
                     append_error.map_or_else(
@@ -2382,9 +2385,7 @@ impl EngramState {
                     .collect(),
             )
             .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
-            store
-                .clear_pending_control_appends(roster.head_seq)
-                .map_err(store_error)?;
+            settle_pending_control_appends(store, roster.head_seq)?;
             if params["declineRotation"].as_bool() == Some(true) {
                 return Ok(json!({
                     "revoked": true,
@@ -2408,9 +2409,7 @@ impl EngramState {
                     "keystore disappeared after key rotation".into(),
                 ))?
                 .control_seq;
-            store
-                .clear_pending_control_appends(control_seq)
-                .map_err(store_error)?;
+            settle_pending_control_appends(store, control_seq)?;
         }
         result
     }
@@ -2641,6 +2640,9 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
+        let _ceremony_guard = GENESIS_CEREMONY_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let store = self
             .store
             .as_ref()
@@ -2701,6 +2703,49 @@ impl EngramState {
                 "recovery code re-entry did not match; recovery remains unconfirmed".into(),
             ));
         }
+        let witnesses = store.pending_control_appends().map_err(store_error)?;
+        let recovery_reset = pending_recovery_reset_witness(&witnesses);
+        if let Some((reset, reset_wire)) = recovery_reset {
+            let ks = ks.ok_or((
+                "enrollment_state_invalid".into(),
+                "recovery confirmation exists without its keystore".into(),
+            ))?;
+            if ks.account_id != pending.account_id {
+                return Err((
+                    "enrollment_state_invalid".into(),
+                    "recovery confirmation belongs to another account".into(),
+                ));
+            }
+            engram_core::wrapper::open_wrapper(
+                value,
+                &ks.account_id,
+                &ks.keyset_id,
+                &ks.wrapper_wire,
+            )
+            .map_err(|_| {
+                (
+                    "recovery_code_mismatch".into(),
+                    "recovery code re-entry did not open the recovery wrapper; recovery remains unconfirmed"
+                        .into(),
+                )
+            })?;
+            let target = cloud_target(params).ok_or((
+                "cloud_required".into(),
+                "confirming a recovered device requires workerUrl and accountJwt so its bootstrap key can be replaced"
+                    .into(),
+            ))?;
+            return self.finish_recovery_rekey(
+                store,
+                kf,
+                &target,
+                ks,
+                reset,
+                reset_wire,
+                &witnesses,
+                pending.key_epoch,
+            );
+        }
+
         if pending.key_epoch == 0 {
             let ks = ks.ok_or((
                 "enrollment_state_invalid".into(),
@@ -2741,6 +2786,226 @@ impl EngramState {
             } else {
                 "revocation and key rotation confirmed"
             },
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_recovery_rekey(
+        &self,
+        store: &engram_store::EngramStore,
+        kf: &keystore::KeystoreFile,
+        target: &cloud::CloudTarget,
+        ks: keystore::Keystore,
+        reset: engram_core::control::ControlRecord,
+        reset_wire: Vec<u8>,
+        witnesses: &[(u64, Vec<u8>)],
+        key_epoch: u32,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let (bootstrap_pubkey, pseudonym) = match reset.body {
+            engram_core::control::RecordBody::RecoveryReset {
+                new_device_pubkey,
+                device_pseudonym,
+                ..
+            } => (new_device_pubkey, device_pseudonym),
+            _ => unreachable!("caller selected a RECOVERY_RESET"),
+        };
+        if ks.device_pseudonym != pseudonym {
+            return Err((
+                "recovery_rekey_invalid".into(),
+                "the recovery witness pseudonym does not match the keystore".into(),
+            ));
+        }
+
+        let mut chain = decode_verified_chain(
+            &target
+                .get_chain(&ks.account_id, 0)
+                .map_err(cloud_route_error)?,
+        )?;
+        let mut roster = engram_core::control::verify_chain(&chain)
+            .map_err(|error| ("chain_invalid".into(), format!("{error:?}")))?;
+        if !chain
+            .iter()
+            .any(|record| engram_core::control::record_to_bytes(record) == reset_wire)
+        {
+            return Err((
+                "recovery_reset_conflict".into(),
+                "the exact witnessed RECOVERY_RESET is absent from the verified chain".into(),
+            ));
+        }
+
+        let witnessed_rekey = witnesses.iter().find_map(|(seq, wire)| {
+            let record = engram_core::control::record_from_bytes(wire)?;
+            let matches_reset = matches!(
+                record.body,
+                engram_core::control::RecordBody::RosterRekey {
+                    old_pubkey,
+                    device_pseudonym,
+                    ..
+                } if old_pubkey == bootstrap_pubkey && device_pseudonym == pseudonym
+            );
+            (record.seq == *seq && matches_reset).then_some((record, wire.clone()))
+        });
+
+        let current_pubkey = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed)
+            .verifying_key()
+            .to_bytes();
+        let (rekey, rekey_wire, operational_seed) = if let Some((record, wire)) = witnessed_rekey {
+            let new_pubkey = match record.body {
+                engram_core::control::RecordBody::RosterRekey { new_pubkey, .. } => new_pubkey,
+                _ => unreachable!("witness was filtered by type"),
+            };
+            let seed = ks
+                .pending_device_seed
+                .filter(|seed| {
+                    ed25519_dalek::SigningKey::from_bytes(seed)
+                        .verifying_key()
+                        .to_bytes()
+                        == new_pubkey
+                })
+                .or_else(|| (current_pubkey == new_pubkey).then_some(ks.device_seed))
+                .ok_or((
+                    "recovery_rekey_invalid".into(),
+                    "the witnessed operational public key has no private seed in the keystore"
+                        .into(),
+                ))?;
+            (record, wire, seed)
+        } else {
+            if current_pubkey != bootstrap_pubkey
+                || roster.devices.get(&bootstrap_pubkey) != Some(&pseudonym)
+            {
+                return Err((
+                    "recovery_rekey_invalid".into(),
+                    "the derived bootstrap key is not the active recovered device".into(),
+                ));
+            }
+            let operational_seed = if let Some(seed) = ks.pending_device_seed {
+                seed
+            } else {
+                let mut seed = [0u8; 32];
+                getrandom::getrandom(&mut seed)
+                    .map_err(|error| ("entropy_failed".into(), error.to_string()))?;
+                kf.prepare_device_rekey(ks.device_seed, seed)
+                    .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
+                seed
+            };
+            let operational_key = ed25519_dalek::SigningKey::from_bytes(&operational_seed);
+            let record = engram_core::control::sign_record(
+                roster.head,
+                roster.head_seq + 1,
+                &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
+                engram_core::control::RecordBody::RosterRekey {
+                    old_pubkey: bootstrap_pubkey,
+                    new_pubkey: operational_key.verifying_key().to_bytes(),
+                    device_pseudonym: pseudonym,
+                    ts: now_micros(),
+                },
+            );
+            let wire = engram_core::control::record_to_bytes(&record);
+            // The public record is witnessed only after the fresh private seed is
+            // safely in the keystore, and always before the server mutation.
+            store
+                .put_pending_control_append(record.seq, &wire)
+                .map_err(store_error)?;
+            (record, wire, operational_seed)
+        };
+
+        let mut exact_landed = chain
+            .iter()
+            .any(|record| engram_core::control::record_to_bytes(record) == rekey_wire);
+        if !exact_landed {
+            if roster.head != rekey.parent || roster.head_seq + 1 != rekey.seq {
+                return Err((
+                    "recovery_rekey_conflict".into(),
+                    "a different control record occupies the witnessed ROSTER_REKEY position"
+                        .into(),
+                ));
+            }
+            let append_error = target
+                .control_append(
+                    ks.account_id,
+                    &ed25519_dalek::SigningKey::from_bytes(&ks.device_seed),
+                    rekey.parent,
+                    rekey_wire.clone(),
+                )
+                .err()
+                .map(|error| format!("{error:?}"));
+            let readback = target.get_chain(&ks.account_id, 0).map_err(|error| {
+                (
+                    "recovery_rekey_reconcile_failed".into(),
+                    match append_error.as_deref() {
+                        Some(append) => format!(
+                            "ROSTER_REKEY send was uncertain ({append}) and chain readback failed: {error:?}"
+                        ),
+                        None => format!(
+                            "ROSTER_REKEY send succeeded but chain readback failed: {error:?}"
+                        ),
+                    },
+                )
+            })?;
+            chain = decode_verified_chain(&readback)?;
+            roster = engram_core::control::verify_chain(&chain)
+                .map_err(|error| ("chain_invalid".into(), format!("{error:?}")))?;
+            exact_landed = chain
+                .iter()
+                .any(|record| engram_core::control::record_to_bytes(record) == rekey_wire);
+            if !exact_landed {
+                let foreign_at_position = chain.iter().any(|record| record.seq == rekey.seq);
+                return Err((
+                    if foreign_at_position {
+                        "recovery_rekey_conflict"
+                    } else {
+                        "recovery_rekey_not_committed"
+                    }
+                    .into(),
+                    if foreign_at_position {
+                        "a different control record occupies the witnessed ROSTER_REKEY sequence"
+                            .into()
+                    } else {
+                        append_error.unwrap_or_else(|| {
+                            "the server acknowledged ROSTER_REKEY but exact readback did not contain it"
+                                .into()
+                        })
+                    },
+                ));
+            }
+        }
+
+        let operational_pubkey = ed25519_dalek::SigningKey::from_bytes(&operational_seed)
+            .verifying_key()
+            .to_bytes();
+        if roster.devices.get(&operational_pubkey) != Some(&pseudonym)
+            || roster.devices.contains_key(&bootstrap_pubkey)
+        {
+            return Err((
+                "recovery_rekey_invalid".into(),
+                "exact ROSTER_REKEY readback did not replace the bootstrap roster key".into(),
+            ));
+        }
+        // If interruption happens before this promotion, the keystore still
+        // holds both the enrolled bootstrap key and the prepared random key, and
+        // the operator still holds the code. A retry reconciles the exact record;
+        // it never costs account access or creates another roster identity.
+        kf.complete_device_rekey(
+            bootstrap_pubkey,
+            operational_seed,
+            roster.head,
+            roster.head_seq,
+            roster
+                .devices
+                .iter()
+                .map(|(pubkey, device_pseudonym)| (*pubkey, *device_pseudonym))
+                .collect(),
+        )
+        .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
+        store
+            .complete_recovery_confirmation(rekey.seq)
+            .map_err(store_error)?;
+
+        Ok(json!({
+            "complete": true,
+            "keyEpoch": key_epoch,
+            "controlSeq": roster.head_seq,
+            "detail": "recovery confirmed; the derived bootstrap key was replaced by a fresh operational key",
         }))
     }
 
@@ -4825,6 +5090,39 @@ fn sync_chain(
     sync_chain_settling(target, ks, kf, None)
 }
 
+fn pending_recovery_reset_witness(
+    witnesses: &[(u64, Vec<u8>)],
+) -> Option<(engram_core::control::ControlRecord, Vec<u8>)> {
+    witnesses.iter().rev().find_map(|(seq, wire)| {
+        let record = engram_core::control::record_from_bytes(wire)?;
+        (record.seq == *seq
+            && matches!(
+                record.body,
+                engram_core::control::RecordBody::RecoveryReset { .. }
+            ))
+        .then_some((record, wire.clone()))
+    })
+}
+
+fn settle_pending_control_appends(
+    store: &engram_store::EngramStore,
+    through_seq: u64,
+) -> Result<(), (String, String)> {
+    let preserve_from = if store
+        .pending_recovery_confirm()
+        .map_err(store_error)?
+        .is_some()
+    {
+        let witnesses = store.pending_control_appends().map_err(store_error)?;
+        pending_recovery_reset_witness(&witnesses).map(|(record, _)| record.seq)
+    } else {
+        None
+    };
+    store
+        .clear_pending_control_appends_preserving_from(through_seq, preserve_from)
+        .map_err(store_error)
+}
+
 /// `sync_chain`, plus settlement of any pending control appends against what
 /// the server actually holds.
 ///
@@ -4895,7 +5193,7 @@ fn sync_chain_settling(
     // authoritative about what that position holds. Anything above it is still
     // genuinely unknown and stays.
     if let Some(store) = store {
-        let _ = store.clear_pending_control_appends(roster.head_seq);
+        let _ = settle_pending_control_appends(store, roster.head_seq);
     }
     Ok(roster.head)
 }
@@ -6380,33 +6678,28 @@ impl EngramState {
         }))
     }
 
-    /// `engram.recover` — total-loss recovery (§2.6): this machine
-    /// holds NOTHING but {account id + recovery code + cloud access}.
-    /// Chain GET → full verification → wrapper GET → code opens it →
-    /// cross-checks both directions (genesis hash, BMK commitments,
-    /// authority key) → RECOVERY_RESET appended cloud-side → fresh
-    /// keystore persisted. Refuses when a keystore already exists
-    /// (recovery is for empty machines; enrolled machines use normal
-    /// device enrollment).
+    /// `engram.recover` — total-loss recovery (§2.6). The bootstrap device
+    /// identity is derived from the wrapper's recovery seed and public chain
+    /// position, so response-loss retries and fresh machines reproduce it.
     fn recover(&self, params: &serde_json::Value) -> Result<serde_json::Value, (String, String)> {
-        let Some(kf) = self.keystore.as_ref() else {
-            return Err((
-                "no_storage".into(),
-                "no managed storage: keystore has no home".into(),
-            ));
-        };
-        if kf.exists() {
-            return Err((
-                "already_enrolled".into(),
-                "this device already holds an enrollment; total-loss recovery is for empty machines".into(),
-            ));
-        }
-        let Some(target) = cloud_target(params) else {
-            return Err((
-                "invalid_request".into(),
-                "workerUrl and accountJwt required".into(),
-            ));
-        };
+        let _ceremony_guard = GENESIS_CEREMONY_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        let kf = self.keystore.as_ref().ok_or((
+            "no_storage".into(),
+            "no managed storage: keystore has no home".into(),
+        ))?;
+        let existing_keystore = kf
+            .load()
+            .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
+        let target = cloud_target(params).ok_or((
+            "invalid_request".into(),
+            "workerUrl and accountJwt required".into(),
+        ))?;
         let account_hex = params["accountId"].as_str().ok_or((
             "invalid_request".to_string(),
             "accountId (hex) required".to_string(),
@@ -6420,103 +6713,198 @@ impl EngramState {
             "accountId must be 32 hex chars".to_string(),
         ))?;
 
-        // 1. Fetch + verify the chain (zero server trust).
-        let wires = target
-            .get_chain(&account_id, 0)
-            .map_err(|e| ("cloud_unreachable".to_string(), format!("{e:?}")))?;
-        let chain: Vec<engram_core::control::ControlRecord> = wires
-            .iter()
-            .map(|w| engram_core::control::record_from_bytes(w))
-            .collect::<Option<_>>()
-            .ok_or((
-                "chain_invalid".to_string(),
-                "undecodable control record".to_string(),
-            ))?;
-        let roster = engram_core::control::verify_chain(&chain)
-            .map_err(|e| ("chain_invalid".to_string(), format!("{e:?}")))?;
+        let witnesses = store.pending_control_appends().map_err(store_error)?;
+        let pending_reset = pending_recovery_reset_witness(&witnesses);
+        let pending_confirmation = store.pending_recovery_confirm().map_err(store_error)?;
+        if existing_keystore.is_some()
+            && (pending_reset.is_none()
+                || pending_confirmation
+                    .as_ref()
+                    .is_none_or(|pending| pending.account_id != account_id))
+        {
+            return Err((
+                "already_enrolled".into(),
+                "this device already holds an enrollment; total-loss recovery is for empty machines"
+                    .into(),
+            ));
+        }
 
-        // 2. Fetch the wrapper the CHAIN names (never a caller-supplied
-        // locator).
+        let mut chain = decode_verified_chain(
+            &target
+                .get_chain(&account_id, 0)
+                .map_err(cloud_route_error)?,
+        )?;
+        let mut roster = engram_core::control::verify_chain(&chain)
+            .map_err(|error| ("chain_invalid".into(), format!("{error:?}")))?;
         let wrapper_wire = target
             .get_wrapper(&roster.wrapper_locator)
-            .map_err(|e| ("cloud_unreachable".to_string(), format!("{e:?}")))?
+            .map_err(cloud_route_error)?
             .ok_or((
-                "wrapper_missing".to_string(),
-                "the chain-named wrapper is not stored cloud-side".to_string(),
+                "wrapper_missing".into(),
+                "the chain-named wrapper is not stored cloud-side".into(),
             ))?;
-
-        // 3. The full §2.6 client ceremony.
-        let mut new_seed = [0u8; 32];
-        getrandom::getrandom(&mut new_seed).expect("OS CSPRNG");
-        let mut new_pseudonym = [0u8; 16];
-        getrandom::getrandom(&mut new_pseudonym).expect("OS CSPRNG");
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_micros() as u64)
-            .unwrap_or(0);
-        let rec = engram_core::account::recover_account(
+        let mut recovered = engram_core::account::recover_account(
             &chain,
             &wrapper_wire,
             code,
             account_id,
-            new_seed,
-            new_pseudonym,
-            ts,
+            pending_reset.as_ref().map(|(record, _)| record),
+            now_micros(),
         )
-        .map_err(|e| ("recovery_rejected".to_string(), format!("{e:?}")))?;
+        .map_err(|error| ("recovery_rejected".into(), format!("{error:?}")))?;
+        let reset_wire = engram_core::control::record_to_bytes(&recovered.reset_record);
 
-        // 4. Publish the reset record (bootstrap append, signed by the
-        // recovery authority whose key just came out of the wrapper).
-        let recovery_key = ed25519_dalek::SigningKey::from_bytes(
-            &engram_core::account::parse_wrapper_payload(
+        if pending_reset.is_none() {
+            // The exact signed bytes are durable before the request enters the
+            // ambiguous server-commit/client-response window. A fresh store that
+            // found the derived record on-chain adopts the same exact witness.
+            store
+                .put_pending_control_append(recovered.reset_record.seq, &reset_wire)
+                .map_err(store_error)?;
+        }
+        if !recovered.reset_already_landed {
+            let parsed = engram_core::account::parse_wrapper_payload(
                 &engram_core::wrapper::open_wrapper(
                     code,
                     &account_id,
                     &roster.keyset_id,
                     &wrapper_wire,
                 )
-                .expect("opened moments ago")
+                .map_err(|_| {
+                    (
+                        "recovery_rejected".into(),
+                        "recovery wrapper could not be reopened".into(),
+                    )
+                })?
                 .1,
             )
-            .expect("parsed moments ago")
-            .recovery_seed,
-        );
-        let reset_wire = engram_core::control::record_to_bytes(&rec.reset_record);
-        target
-            .control_append(account_id, &recovery_key, roster.head, reset_wire)
-            .map_err(|e| ("cloud_reset_failed".to_string(), format!("{e:?}")))?;
+            .ok_or((
+                "recovery_rejected".into(),
+                "recovery wrapper payload is invalid".into(),
+            ))?;
+            let recovery_key = ed25519_dalek::SigningKey::from_bytes(&parsed.recovery_seed);
+            let append_error = target
+                .control_append(
+                    account_id,
+                    &recovery_key,
+                    recovered.reset_record.parent,
+                    reset_wire.clone(),
+                )
+                .err()
+                .map(|error| format!("{error:?}"));
 
-        // 5. Persist the recovered keystore.
+            let readback = target.get_chain(&account_id, 0).map_err(|error| {
+                (
+                    "recovery_reset_reconcile_failed".into(),
+                    match append_error.as_deref() {
+                        Some(append) => format!(
+                            "RECOVERY_RESET send was uncertain ({append}) and chain readback failed: {error:?}"
+                        ),
+                        None => format!(
+                            "RECOVERY_RESET send succeeded but chain readback failed: {error:?}"
+                        ),
+                    },
+                )
+            })?;
+            chain = decode_verified_chain(&readback)?;
+            roster = engram_core::control::verify_chain(&chain)
+                .map_err(|error| ("chain_invalid".into(), format!("{error:?}")))?;
+            let exact_landed = chain
+                .iter()
+                .any(|record| engram_core::control::record_to_bytes(record) == reset_wire);
+            if !exact_landed {
+                let foreign_at_position = chain
+                    .iter()
+                    .any(|record| record.seq == recovered.reset_record.seq);
+                return Err((
+                    if foreign_at_position {
+                        "recovery_reset_conflict"
+                    } else {
+                        "recovery_reset_not_committed"
+                    }
+                    .into(),
+                    if foreign_at_position {
+                        "a different control record occupies the witnessed RECOVERY_RESET sequence"
+                            .into()
+                    } else {
+                        append_error.unwrap_or_else(|| {
+                            "the server acknowledged RECOVERY_RESET but exact readback did not contain it"
+                                .into()
+                        })
+                    },
+                ));
+            }
+            recovered.roster_after = roster.clone();
+            recovered.reset_already_landed = true;
+        }
+
+        let recovered_pubkey = recovered.device_key.verifying_key().to_bytes();
+        if recovered.roster_after.devices.get(&recovered_pubkey)
+            != Some(&recovered.device_pseudonym)
+        {
+            return Err((
+                "recovery_reset_conflict".into(),
+                "the exact RECOVERY_RESET landed but its bootstrap device is no longer active"
+                    .into(),
+            ));
+        }
+        let normalized = engram_core::wrapper::normalize_code(code)
+            .map_err(|error| ("recovery_rejected".into(), format!("{error:?}")))?;
+        store
+            .put_pending_recovery_confirm(&engram_store::PendingRecoveryConfirm {
+                account_id,
+                code_hash: *blake3::hash(normalized.as_bytes()).as_bytes(),
+                key_epoch: recovered.roster_after.key_epoch,
+                derivation_seed: None,
+            })
+            .map_err(store_error)?;
+
         let ks = keystore::Keystore {
             account_id,
-            keyset_id: roster.keyset_id,
-            device_pseudonym: new_pseudonym,
-            device_seed: new_seed,
-            bmks: rec.bmks.clone(),
-            wrapper_locator: roster.wrapper_locator,
-            control_head: rec.roster_after.head,
-            control_seq: rec.roster_after.head_seq,
-            genesis_wire: Vec::new(), // genesis already lives cloud-side
-            wrapper_wire,             // retained for future re-upload
-            roster_devices: rec
+            keyset_id: recovered.roster_after.keyset_id,
+            device_pseudonym: recovered.device_pseudonym,
+            device_seed: recovered.device_key.to_bytes(),
+            pending_device_seed: None,
+            bmks: recovered.bmks.clone(),
+            wrapper_locator: recovered.roster_after.wrapper_locator,
+            control_head: recovered.roster_after.head,
+            control_seq: recovered.roster_after.head_seq,
+            genesis_wire: Vec::new(),
+            wrapper_wire,
+            roster_devices: recovered
                 .roster_after
                 .devices
                 .iter()
-                .map(|(pk, ps)| (*pk, *ps))
+                .map(|(pubkey, pseudonym)| (*pubkey, *pseudonym))
                 .collect(),
             cloud_purged: false,
             genesis_recovery_confirmed: true,
             account_generation: 0,
         };
-        kf.store_recovered(&ks)
-            .map_err(|e| ("keystore_failed".to_string(), format!("{e:?}")))?;
+        if let Some(existing) = existing_keystore {
+            if existing.account_id != ks.account_id
+                || existing.keyset_id != ks.keyset_id
+                || existing.device_seed != ks.device_seed
+                || existing.device_pseudonym != ks.device_pseudonym
+            {
+                return Err((
+                    "already_enrolled".into(),
+                    "the existing enrollment is not the witnessed recovery identity".into(),
+                ));
+            }
+        } else {
+            kf.store_recovered(&ks)
+                .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
+        }
 
         Ok(json!({
             "account": account_hex,
-            "devicePseudonym": hex16(&new_pseudonym),
-            "recoveredEpochs": rec.bmks.iter().map(|(e, _)| *e).collect::<Vec<u32>>(),
-            "controlSeq": rec.roster_after.head_seq,
-            "detail": "recovered: keys restored from the wrapper, new device enrolled via RECOVERY_RESET; run restore.run with cloud params to pull data",
+            "devicePseudonym": hex16(&recovered.device_pseudonym),
+            "recoveredEpochs": recovered.bmks.iter().map(|(epoch, _)| *epoch).collect::<Vec<u32>>(),
+            "controlSeq": recovered.roster_after.head_seq,
+            "complete": false,
+            "recoveryConfirmationRequired": true,
+            "detail": "recovered with a derived bootstrap key; re-enter the recovery code with cloud parameters in engram.recovery_confirm to install a fresh operational key",
         }))
     }
 
@@ -14181,6 +14569,7 @@ mod tests {
             keyset_id: [2; 16],
             device_pseudonym: [3; 16],
             device_seed: [4; 32],
+            pending_device_seed: None,
             bmks: vec![(1, [5; 32])],
             wrapper_locator: [6; 32],
             control_head: [7; 32],
@@ -14316,6 +14705,7 @@ mod tests {
             keyset_id: [2; 16],
             device_pseudonym: [3; 16],
             device_seed: [4; 32],
+            pending_device_seed: None,
             bmks: vec![(0, old_bmk), (1, new_bmk)],
             wrapper_locator: [5; 32],
             control_head: [6; 32],
@@ -14511,6 +14901,7 @@ mod tests {
             keyset_id: object_context.keyset_id,
             device_pseudonym: [3; 16],
             device_seed: [4; 32],
+            pending_device_seed: None,
             bmks: vec![(1, [0x55; 32])],
             wrapper_locator: [5; 32],
             control_head: [6; 32],
@@ -15266,6 +15657,8 @@ mod tests {
         op_reject_operation: SimRejectOperation,
         drop_key_rotate_response: std::sync::Arc<std::sync::atomic::AtomicBool>,
         drop_revoke_response: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        drop_recovery_reset_response: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        drop_recovery_rekey_response: std::sync::Arc<std::sync::atomic::AtomicBool>,
         purge: SimPurge,
         intents: SimIntents,
         journal_faults: SimJournalFaults,
@@ -15312,6 +15705,10 @@ mod tests {
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let drop_revoke_response =
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let drop_recovery_reset_response =
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let drop_recovery_rekey_response =
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let drop_next_chain_response =
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let purge = std::sync::Arc::new(std::sync::Mutex::new(SimPurgeState {
@@ -15349,6 +15746,10 @@ mod tests {
             let thread_reject_operation = std::sync::Arc::clone(&op_reject_operation);
             let thread_drop_key_rotate_response = std::sync::Arc::clone(&drop_key_rotate_response);
             let thread_drop_revoke_response = std::sync::Arc::clone(&drop_revoke_response);
+            let thread_drop_recovery_reset_response =
+                std::sync::Arc::clone(&drop_recovery_reset_response);
+            let thread_drop_recovery_rekey_response =
+                std::sync::Arc::clone(&drop_recovery_rekey_response);
             let thread_drop_next_chain_response = std::sync::Arc::clone(&drop_next_chain_response);
             let thread_purge = std::sync::Arc::clone(&purge);
             let thread_projection = std::sync::Arc::clone(&projection);
@@ -15379,6 +15780,8 @@ mod tests {
                             &thread_reject_operation,
                             &thread_drop_key_rotate_response,
                             &thread_drop_revoke_response,
+                            &thread_drop_recovery_reset_response,
+                            &thread_drop_recovery_rekey_response,
                             &thread_drop_next_chain_response,
                             &thread_purge,
                             &thread_projection,
@@ -15422,6 +15825,8 @@ mod tests {
                 op_reject_operation,
                 drop_key_rotate_response,
                 drop_revoke_response,
+                drop_recovery_reset_response,
+                drop_recovery_rekey_response,
                 purge,
                 intents,
                 journal_faults,
@@ -15576,6 +15981,20 @@ mod tests {
                 .store(true, std::sync::atomic::Ordering::Release);
         }
 
+        fn drop_recovery_reset_response_and_reconciliation(&self) {
+            self.drop_recovery_reset_response
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+
+        fn drop_recovery_rekey_response_and_reconciliation(&self) {
+            self.drop_recovery_rekey_response
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+
+        fn put_wrapper(&self, locator: [u8; 32], wire: Vec<u8>) {
+            self.objects.lock().unwrap().insert(hex32(&locator), wire);
+        }
+
         fn set_purge_behavior(&self, behavior: SimPurgeBehavior) {
             self.purge.lock().unwrap().behavior = behavior;
         }
@@ -15645,6 +16064,8 @@ mod tests {
         op_reject_operation: &SimRejectOperation,
         drop_key_rotate_response: &std::sync::Arc<std::sync::atomic::AtomicBool>,
         drop_revoke_response: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        drop_recovery_reset_response: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        drop_recovery_rekey_response: &std::sync::Arc<std::sync::atomic::AtomicBool>,
         drop_next_chain_response: &std::sync::Arc<std::sync::atomic::AtomicBool>,
         purge: &SimPurge,
         projection: &SimProjection,
@@ -16069,6 +16490,24 @@ mod tests {
                         drop_next_chain_response.store(true, std::sync::atomic::Ordering::Release);
                         drop_response_after_commit = true;
                     }
+                    if matches!(
+                        parsed.body,
+                        engram_core::control::RecordBody::RecoveryReset { .. }
+                    ) && drop_recovery_reset_response
+                        .swap(false, std::sync::atomic::Ordering::AcqRel)
+                    {
+                        drop_next_chain_response.store(true, std::sync::atomic::Ordering::Release);
+                        drop_response_after_commit = true;
+                    }
+                    if matches!(
+                        parsed.body,
+                        engram_core::control::RecordBody::RosterRekey { .. }
+                    ) && drop_recovery_rekey_response
+                        .swap(false, std::sync::atomic::Ordering::AcqRel)
+                    {
+                        drop_next_chain_response.store(true, std::sync::atomic::Ordering::Release);
+                        drop_response_after_commit = true;
+                    }
                 }
             }
             if drop_response_after_commit {
@@ -16271,6 +16710,65 @@ mod tests {
         }
     }
 
+    struct RecoveryFixture {
+        source_path: std::path::PathBuf,
+        source: EngramState,
+        recovery_path: std::path::PathBuf,
+        recovery: EngramState,
+        account_id: [u8; 16],
+        account_hex: String,
+        code: String,
+        cloud: SimCloud,
+    }
+
+    impl RecoveryFixture {
+        fn params(&self) -> serde_json::Value {
+            json!({
+                "workerUrl": self.cloud.base_url,
+                "accountJwt": "sim-test-jwt",
+                "accountId": self.account_hex,
+                "recoveryCode": self.code,
+            })
+        }
+
+        fn cleanup(self) {
+            drop(self.source);
+            drop(self.recovery);
+            drop(self.cloud);
+            let _ = std::fs::remove_dir_all(self.source_path);
+            let _ = std::fs::remove_dir_all(self.recovery_path);
+        }
+    }
+
+    fn recovery_ceremony_fixture() -> RecoveryFixture {
+        let (source_path, source) = ceremony_test_state();
+        let enrolled = source.enroll(&json!({"localOnly": true})).unwrap();
+        let account_hex = enrolled["account"].as_str().unwrap().to_string();
+        let account_id = hex_to_16(&account_hex).unwrap();
+        let code = enrolled["recoveryCode"].as_str().unwrap().to_string();
+        source
+            .recovery_confirm(&json!({"recoveryCode": code}))
+            .unwrap();
+        let source_keystore = source.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![source_keystore.genesis_wire.clone()]);
+        cloud.put_wrapper(
+            source_keystore.wrapper_locator,
+            source_keystore.wrapper_wire.clone(),
+        );
+        drop(source_keystore);
+        let (recovery_path, recovery) = ceremony_test_state();
+        RecoveryFixture {
+            source_path,
+            source,
+            recovery_path,
+            recovery,
+            account_id,
+            account_hex,
+            code,
+            cloud,
+        }
+    }
+
     fn ceremony_fixture() -> CeremonyFixture {
         let (approver_path, approver) = ceremony_test_state();
         let enrolled = approver.enroll(&json!({"localOnly": true})).unwrap();
@@ -16398,6 +16896,32 @@ mod tests {
                 matches!(
                     record.body,
                     engram_core::control::RecordBody::RosterRevoke { .. }
+                )
+            })
+            .count()
+    }
+
+    fn recovery_reset_count(chain: &[Vec<u8>]) -> usize {
+        chain
+            .iter()
+            .filter_map(|wire| engram_core::control::record_from_bytes(wire))
+            .filter(|record| {
+                matches!(
+                    record.body,
+                    engram_core::control::RecordBody::RecoveryReset { .. }
+                )
+            })
+            .count()
+    }
+
+    fn recovery_rekey_count(chain: &[Vec<u8>]) -> usize {
+        chain
+            .iter()
+            .filter_map(|wire| engram_core::control::record_from_bytes(wire))
+            .filter(|record| {
+                matches!(
+                    record.body,
+                    engram_core::control::RecordBody::RosterRekey { .. }
                 )
             })
             .count()
@@ -16737,6 +17261,265 @@ mod tests {
         assert!(store.cloud_purged().unwrap());
         assert!(store.pending_purge().unwrap().is_none());
 
+        fixture.cleanup();
+    }
+
+    #[test]
+    fn lost_recovery_reset_response_retries_with_all_identity_material_and_wire_equal() {
+        let fixture = recovery_ceremony_fixture();
+        let source_keystore = fixture.source.enrollment().unwrap();
+        let genesis_chain = decode_verified_chain(&fixture.cloud.chain()).unwrap();
+        let expected = engram_core::account::recover_account(
+            &genesis_chain,
+            &source_keystore.wrapper_wire,
+            &fixture.code,
+            fixture.account_id,
+            None,
+            1,
+        )
+        .unwrap();
+        let expected_private = expected.device_key.to_bytes();
+        let expected_public = expected.device_key.verifying_key().to_bytes();
+        let expected_pseudonym = expected.device_pseudonym;
+        drop(source_keystore);
+
+        fixture
+            .cloud
+            .drop_recovery_reset_response_and_reconciliation();
+        let lost = fixture.recovery.recover(&fixture.params()).unwrap_err();
+        assert_eq!(lost.0, "recovery_reset_reconcile_failed");
+        assert_eq!(recovery_reset_count(&fixture.cloud.chain()), 1);
+        assert!(fixture.recovery.enrollment().is_none());
+        let store = fixture.recovery.store.as_ref().unwrap();
+        let pending = store.pending_control_appends().unwrap();
+        assert_eq!(pending.len(), 1);
+        let first_wire = pending[0].1.clone();
+        assert!(fixture.cloud.chain().contains(&first_wire));
+        let first_record = engram_core::control::record_from_bytes(&first_wire).unwrap();
+        let (first_public, first_pseudonym) = match first_record.body {
+            engram_core::control::RecordBody::RecoveryReset {
+                new_device_pubkey,
+                device_pseudonym,
+                ..
+            } => (new_device_pubkey, device_pseudonym),
+            _ => panic!("pending witness must be RECOVERY_RESET"),
+        };
+        assert_eq!(first_public, expected_public);
+        assert_eq!(first_pseudonym, expected_pseudonym);
+
+        let retry = fixture.recovery.recover(&fixture.params()).unwrap();
+        let recovered = fixture.recovery.enrollment().unwrap();
+        assert_eq!(recovered.device_seed, expected_private);
+        assert_eq!(
+            ed25519_dalek::SigningKey::from_bytes(&recovered.device_seed)
+                .verifying_key()
+                .to_bytes(),
+            expected_public
+        );
+        assert_eq!(recovered.device_pseudonym, expected_pseudonym);
+        assert_eq!(
+            store.pending_control_appends().unwrap()[0].1,
+            first_wire,
+            "retry must retain the first attempt's exact signed bytes"
+        );
+        assert_eq!(retry["devicePseudonym"], json!(hex16(&expected_pseudonym)));
+        assert!(!retry["complete"].as_bool().unwrap());
+        drop(recovered);
+
+        // Positional settlement is deliberately unable to clear the recovery
+        // witness while explicit code confirmation remains pending.
+        settle_pending_control_appends(store, u64::MAX).unwrap();
+        assert_eq!(store.pending_control_appends().unwrap()[0].1, first_wire);
+        let before_confirmation_retry = fixture.recovery.recover(&fixture.params()).unwrap();
+        assert_eq!(
+            before_confirmation_retry["devicePseudonym"],
+            retry["devicePseudonym"]
+        );
+
+        // Portable arm: no keystore and no SQLite witness. The verified chain
+        // and wrapper alone reproduce the same private/public identity.
+        let (portable_path, portable) = ceremony_test_state();
+        let portable_result = portable.recover(&fixture.params()).unwrap();
+        let portable_keystore = portable.enrollment().unwrap();
+        assert_eq!(portable_keystore.device_seed, expected_private);
+        assert_eq!(
+            ed25519_dalek::SigningKey::from_bytes(&portable_keystore.device_seed)
+                .verifying_key()
+                .to_bytes(),
+            expected_public
+        );
+        assert_eq!(portable_keystore.device_pseudonym, expected_pseudonym);
+        assert_eq!(
+            portable
+                .store
+                .as_ref()
+                .unwrap()
+                .pending_control_appends()
+                .unwrap()[0]
+                .1,
+            first_wire
+        );
+        assert_eq!(portable_result["devicePseudonym"], retry["devicePseudonym"]);
+
+        drop(portable_keystore);
+        drop(portable);
+        let _ = std::fs::remove_dir_all(portable_path);
+        fixture.cleanup();
+    }
+
+    #[test]
+    fn absent_exact_recovery_reset_is_not_treated_as_landed() {
+        let fixture = recovery_ceremony_fixture();
+        fixture.cloud.reject_operation(
+            engram_core::signed_req::Operation::ControlHeadCas as u8,
+            503,
+            r#"{"code":"reset_not_committed"}"#,
+        );
+        let error = fixture.recovery.recover(&fixture.params()).unwrap_err();
+        assert_eq!(error.0, "recovery_reset_not_committed");
+        assert_eq!(recovery_reset_count(&fixture.cloud.chain()), 0);
+        assert!(fixture.recovery.enrollment().is_none());
+        assert_eq!(
+            fixture
+                .recovery
+                .store
+                .as_ref()
+                .unwrap()
+                .pending_control_appends()
+                .unwrap()
+                .len(),
+            1,
+            "an absent exact record remains witnessed for an identical retry"
+        );
+        fixture.cleanup();
+    }
+
+    #[test]
+    fn foreign_record_at_witnessed_recovery_sequence_is_refused() {
+        let fixture = recovery_ceremony_fixture();
+        let source_keystore = fixture.source.enrollment().unwrap();
+        let genesis_chain = decode_verified_chain(&fixture.cloud.chain()).unwrap();
+        let prepared = engram_core::account::recover_account(
+            &genesis_chain,
+            &source_keystore.wrapper_wire,
+            &fixture.code,
+            fixture.account_id,
+            None,
+            1,
+        )
+        .unwrap();
+        let prepared_wire = engram_core::control::record_to_bytes(&prepared.reset_record);
+        fixture
+            .recovery
+            .store
+            .as_ref()
+            .unwrap()
+            .put_pending_control_append(prepared.reset_record.seq, &prepared_wire)
+            .unwrap();
+        let foreign = engram_core::control::sign_record(
+            engram_core::control::record_hash(&genesis_chain[0]),
+            1,
+            &ed25519_dalek::SigningKey::from_bytes(&source_keystore.device_seed),
+            engram_core::control::RecordBody::GcPlan {
+                plan_digest: [0x91; 32],
+                sweep_epoch: 7,
+                ts: 2,
+            },
+        );
+        fixture.cloud.set_chain(vec![
+            source_keystore.genesis_wire.clone(),
+            engram_core::control::record_to_bytes(&foreign),
+        ]);
+        drop(source_keystore);
+
+        let error = fixture.recovery.recover(&fixture.params()).unwrap_err();
+        assert_eq!(error.0, "recovery_rejected");
+        assert!(error.1.contains("ResetConflict"));
+        assert_eq!(recovery_reset_count(&fixture.cloud.chain()), 0);
+        assert_eq!(
+            fixture
+                .recovery
+                .store
+                .as_ref()
+                .unwrap()
+                .pending_control_appends()
+                .unwrap()[0]
+                .1,
+            prepared_wire
+        );
+        fixture.cleanup();
+    }
+
+    #[test]
+    fn interrupted_recovery_rekey_reuses_exact_random_key_and_confirmation_clears_witnesses() {
+        let fixture = recovery_ceremony_fixture();
+        fixture.recovery.recover(&fixture.params()).unwrap();
+        let bootstrap = fixture.recovery.enrollment().unwrap();
+        let bootstrap_seed = bootstrap.device_seed;
+        let pseudonym = bootstrap.device_pseudonym;
+        drop(bootstrap);
+
+        fixture
+            .cloud
+            .drop_recovery_rekey_response_and_reconciliation();
+        let interrupted = fixture
+            .recovery
+            .recovery_confirm(&fixture.params())
+            .unwrap_err();
+        assert_eq!(interrupted.0, "recovery_rekey_reconcile_failed");
+        assert_eq!(recovery_reset_count(&fixture.cloud.chain()), 1);
+        assert_eq!(recovery_rekey_count(&fixture.cloud.chain()), 1);
+        let stranded = fixture.recovery.enrollment().unwrap();
+        let operational_seed = stranded
+            .pending_device_seed
+            .expect("fresh operational seed remains in keystore custody");
+        assert_eq!(stranded.device_seed, bootstrap_seed);
+        assert_ne!(operational_seed, bootstrap_seed);
+        drop(stranded);
+        let store = fixture.recovery.store.as_ref().unwrap();
+        let rekey_wire = store
+            .pending_control_appends()
+            .unwrap()
+            .into_iter()
+            .find_map(|(_, wire)| {
+                engram_core::control::record_from_bytes(&wire)
+                    .is_some_and(|record| {
+                        matches!(
+                            record.body,
+                            engram_core::control::RecordBody::RosterRekey { .. }
+                        )
+                    })
+                    .then_some(wire)
+            })
+            .unwrap();
+        assert!(fixture.cloud.chain().contains(&rekey_wire));
+
+        let confirmed = fixture
+            .recovery
+            .recovery_confirm(&fixture.params())
+            .unwrap();
+        assert_eq!(confirmed["complete"], json!(true));
+        let final_keystore = fixture.recovery.enrollment().unwrap();
+        assert_eq!(final_keystore.device_seed, operational_seed);
+        assert_eq!(final_keystore.device_pseudonym, pseudonym);
+        assert!(final_keystore.pending_device_seed.is_none());
+        let final_pubkey = ed25519_dalek::SigningKey::from_bytes(&operational_seed)
+            .verifying_key()
+            .to_bytes();
+        let final_chain = decode_verified_chain(&fixture.cloud.chain()).unwrap();
+        let final_roster = engram_core::control::verify_chain(&final_chain).unwrap();
+        assert_eq!(final_roster.devices.get(&final_pubkey), Some(&pseudonym));
+        assert!(!final_roster.devices.contains_key(
+            &ed25519_dalek::SigningKey::from_bytes(&bootstrap_seed)
+                .verifying_key()
+                .to_bytes()
+        ));
+        assert_eq!(recovery_rekey_count(&fixture.cloud.chain()), 1);
+        assert!(fixture.cloud.chain().contains(&rekey_wire));
+        assert!(store.pending_control_appends().unwrap().is_empty());
+        assert!(store.pending_recovery_confirm().unwrap().is_none());
+
+        drop(final_keystore);
         fixture.cleanup();
     }
 

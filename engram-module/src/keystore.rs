@@ -53,6 +53,11 @@ pub struct Keystore {
     pub device_pseudonym: [u8; 16],
     /// Ed25519 seed for the device key (ROSTER_REKEY rotates it).
     pub device_seed: [u8; 32],
+    /// Fresh operational key held before its ROSTER_REKEY is sent. The keystore
+    /// is the existing 0600 plaintext secret custodian; SQLite witnesses only
+    /// the public signed record and never receives this seed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_device_seed: Option<[u8; 32]>,
     /// BMK epochs, ascending. Never leaves this file unencrypted.
     pub bmks: Vec<(u32, [u8; 32])>,
     /// The §12.4 opaque wrapper locator (non-secret, cached).
@@ -98,6 +103,9 @@ impl Drop for Keystore {
     fn drop(&mut self) {
         use zeroize::Zeroize;
         self.device_seed.zeroize();
+        if let Some(seed) = self.pending_device_seed.as_mut() {
+            seed.zeroize();
+        }
         for (_, bmk) in self.bmks.iter_mut() {
             bmk.zeroize();
         }
@@ -186,6 +194,7 @@ impl KeystoreFile {
             keyset_id,
             device_pseudonym,
             device_seed: out.device_key.to_bytes(),
+            pending_device_seed: None,
             bmks: vec![(0, *out.bmk)],
             wrapper_locator: out.wrapper_locator,
             control_head,
@@ -359,6 +368,67 @@ impl KeystoreFile {
             return Ok(());
         }
         ks.genesis_recovery_confirmed = true;
+        self.write_existing(&ks)
+    }
+
+    /// Custody a freshly random operational device key before its public
+    /// ROSTER_REKEY witness can be sent. Reapplying the same seed is idempotent;
+    /// replacing it would make an already witnessed public key unrecoverable.
+    pub fn prepare_device_rekey(
+        &self,
+        bootstrap_seed: [u8; 32],
+        operational_seed: [u8; 32],
+    ) -> Result<(), KeystoreError> {
+        let _guard = mutation_guard();
+        let Some(mut ks) = self.load()? else {
+            return Err(KeystoreError::Malformed);
+        };
+        if ks.device_seed != bootstrap_seed {
+            return Err(KeystoreError::Malformed);
+        }
+        match ks.pending_device_seed {
+            Some(existing) if existing != operational_seed => Err(KeystoreError::Malformed),
+            Some(_) => Ok(()),
+            None => {
+                ks.pending_device_seed = Some(operational_seed);
+                self.write_existing(&ks)
+            }
+        }
+    }
+
+    /// Promote the prepared operational key only after exact chain readback has
+    /// proved its ROSTER_REKEY landed. The already-promoted shape is accepted so
+    /// a crash between this write and SQLite cleanup can finish idempotently.
+    pub fn complete_device_rekey(
+        &self,
+        old_pubkey: [u8; 32],
+        new_seed: [u8; 32],
+        head: [u8; 32],
+        seq: u64,
+        roster_devices: Vec<([u8; 32], [u8; 16])>,
+    ) -> Result<(), KeystoreError> {
+        let _guard = mutation_guard();
+        let Some(mut ks) = self.load()? else {
+            return Err(KeystoreError::Malformed);
+        };
+        let current_pubkey = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed)
+            .verifying_key()
+            .to_bytes();
+        let new_pubkey = ed25519_dalek::SigningKey::from_bytes(&new_seed)
+            .verifying_key()
+            .to_bytes();
+        if current_pubkey == old_pubkey && ks.pending_device_seed == Some(new_seed) {
+            ks.device_seed = new_seed;
+            ks.pending_device_seed = None;
+        } else if current_pubkey != new_pubkey || ks.pending_device_seed.is_some() {
+            return Err(KeystoreError::Malformed);
+        }
+        if seq < ks.control_seq {
+            return Err(KeystoreError::Malformed);
+        }
+        ks.control_head = head;
+        ks.control_seq = seq;
+        ks.roster_devices = roster_devices;
         self.write_existing(&ks)
     }
 
