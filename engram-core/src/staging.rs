@@ -768,11 +768,14 @@ mod sweep_tests {
     struct CapturedChunks(std::collections::BTreeMap<[u8; 16], Vec<u8>>);
 
     impl crate::restore::ChunkSource for CapturedChunks {
-        fn fetch(&self, object_id: &[u8; 16]) -> Result<Vec<u8>, crate::restore::RestoreError> {
-            self.0
-                .get(object_id)
-                .cloned()
-                .ok_or(crate::restore::RestoreError::ObjectCorrupt(*object_id))
+        fn fetch(
+            &self,
+            object: &crate::commit::ObjRef,
+            _object_type: crate::envelope::ObjectType,
+        ) -> Result<Vec<u8>, crate::restore::RestoreError> {
+            self.0.get(&object.object_id).cloned().ok_or(
+                crate::restore::RestoreError::ObjectCorrupt(object.object_id),
+            )
         }
     }
 

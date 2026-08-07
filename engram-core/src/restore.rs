@@ -25,7 +25,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::commit::{DataRef, Entry};
+use crate::commit::{DataRef, Entry, ObjRef};
+use crate::envelope::ObjectType;
 
 /// Durable journal sink (engram-store's restore_journal table in the
 /// module; in-memory in tests). Writes must be durable when they
@@ -54,7 +55,7 @@ pub enum RestoreState {
 /// Resolves a chunk ObjRef to verified plaintext (staging dir or cloud;
 /// the engine re-verifies digests regardless — never trust the source).
 pub trait ChunkSource {
-    fn fetch(&self, object_id: &[u8; 16]) -> Result<Vec<u8>, RestoreError>;
+    fn fetch(&self, object: &ObjRef, object_type: ObjectType) -> Result<Vec<u8>, RestoreError>;
 }
 
 #[derive(Debug)]
@@ -62,6 +63,8 @@ pub enum RestoreError {
     Io(std::io::Error),
     /// Digest mismatch, missing object, length mismatch — §4.6 collapse.
     ObjectCorrupt([u8; 16]),
+    /// The manifest names a key epoch this device does not hold.
+    KeyUnavailable(u32),
     /// A manifest path failed validation (absolute, `..`, empty).
     HostilePath(String),
     /// The offline validation hook rejected the installed entry.
@@ -183,13 +186,13 @@ pub fn materialize_selected(
             let mut hasher = blake3::Hasher::new();
             let mut raw_len = 0u64;
             for data in &item.data {
-                let (object, offset, length) = match data {
-                    DataRef::Whole { obj } => (obj, 0, None),
-                    DataRef::Slice { slab, offset, len } => (slab, *offset, Some(*len)),
+                let (object, object_type, offset, length) = match data {
+                    DataRef::Whole { obj } => (obj, ObjectType::Chunk, 0, None),
+                    DataRef::Slice { slab, offset, len } => {
+                        (slab, ObjectType::Slab, *offset, Some(*len))
+                    }
                 };
-                let bytes = source
-                    .fetch(&object.object_id)
-                    .map_err(|_| RestoreError::ObjectCorrupt(object.object_id))?;
+                let bytes = source.fetch(object, object_type)?;
                 if *blake3::hash(&bytes).as_bytes() != object.digest {
                     return Err(RestoreError::ObjectCorrupt(object.object_id));
                 }
@@ -359,8 +362,13 @@ impl RestoreRun<'_> {
                         // Slab slices arrive with the slab slice of work.
                         continue;
                     };
-                    let piece = match self.source.fetch(&obj.object_id) {
+                    let piece = match self.source.fetch(obj, ObjectType::Chunk) {
                         Ok(p) if *blake3::hash(&p).as_bytes() == obj.digest => p,
+                        Err(RestoreError::KeyUnavailable(epoch)) => {
+                            drop(fh);
+                            let _ = fs::remove_file(&dest);
+                            return Err(RestoreError::KeyUnavailable(epoch));
+                        }
                         Ok(_) | Err(_) => {
                             // Corrupt/missing chunk: drop the partial temp
                             // file so no half-written item can be installed.
@@ -621,11 +629,15 @@ mod tests {
 
     pub(super) struct MemSource(pub(super) HashMap<[u8; 16], Vec<u8>>);
     impl ChunkSource for MemSource {
-        fn fetch(&self, object_id: &[u8; 16]) -> Result<Vec<u8>, RestoreError> {
+        fn fetch(
+            &self,
+            object: &ObjRef,
+            _object_type: ObjectType,
+        ) -> Result<Vec<u8>, RestoreError> {
             self.0
-                .get(object_id)
+                .get(&object.object_id)
                 .cloned()
-                .ok_or(RestoreError::ObjectCorrupt(*object_id))
+                .ok_or(RestoreError::ObjectCorrupt(object.object_id))
         }
     }
 

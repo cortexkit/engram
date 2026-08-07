@@ -776,16 +776,21 @@ mod tests {
     use crate::config::RestoreParticipant;
     use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
     use engram_core::commit::{DataRef, Item, ItemKind, ObjRef};
+    use engram_core::envelope::ObjectType;
     use engram_core::restore::RestoreError;
 
     struct SimSource(HashMap<[u8; 16], Vec<u8>>);
 
     impl ChunkSource for SimSource {
-        fn fetch(&self, object_id: &[u8; 16]) -> Result<Vec<u8>, RestoreError> {
+        fn fetch(
+            &self,
+            object: &ObjRef,
+            _object_type: ObjectType,
+        ) -> Result<Vec<u8>, RestoreError> {
             self.0
-                .get(object_id)
+                .get(&object.object_id)
                 .cloned()
-                .ok_or(RestoreError::ObjectCorrupt(*object_id))
+                .ok_or(RestoreError::ObjectCorrupt(object.object_id))
         }
     }
 
