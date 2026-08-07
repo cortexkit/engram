@@ -1824,15 +1824,27 @@ impl EngramStore {
     /// sync has proven what the server actually holds, which is the only
     /// evidence that settles whether an append landed.
     pub fn clear_pending_control_appends(&self, through_seq: u64) -> Result<(), EngramStoreError> {
+        self.clear_pending_control_appends_preserving_from(through_seq, None)
+    }
+
+    /// Settle covered positions while retaining `preserve_from_seq` and every
+    /// later witness. Recovery confirmation uses this to keep RECOVERY_RESET and
+    /// its follow-up ROSTER_REKEY durable until the operator explicitly confirms.
+    pub fn clear_pending_control_appends_preserving_from(
+        &self,
+        through_seq: u64,
+        preserve_from_seq: Option<u64>,
+    ) -> Result<(), EngramStoreError> {
         // SQLite integers are signed, so a bound above `i64::MAX` would wrap
-        // negative and silently match NOTHING -- a delete that deletes nothing
-        // while reporting success. Saturating keeps an out-of-range bound
-        // meaning "everything", which is the direction the caller intended.
+        // negative and silently match nothing. Saturating keeps an out-of-range
+        // bound meaning "everything", which is the caller's intent.
         let bound = i64::try_from(through_seq).unwrap_or(i64::MAX);
+        let preserve = preserve_from_seq.map(|seq| i64::try_from(seq).unwrap_or(i64::MAX));
         self.inner.with_conn_fenced(|conn| {
             conn.execute(
-                "DELETE FROM pending_control_appends WHERE seq <= ?1",
-                params![bound],
+                "DELETE FROM pending_control_appends
+                 WHERE seq <= ?1 AND (?2 IS NULL OR seq < ?2)",
+                params![bound, preserve],
             )?;
             Ok(())
         })?;
@@ -3087,6 +3099,22 @@ impl EngramStore {
 
     pub fn clear_pending_recovery_confirm(&self) -> Result<(), EngramStoreError> {
         self.inner.with_conn_fenced(|conn| {
+            conn.execute("DELETE FROM pending_recovery_confirm WHERE id=1", [])?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Explicit recovery confirmation settles its marker and exact control
+    /// witnesses together. A crash may observe both or neither, never a marker
+    /// whose only resume evidence was already deleted.
+    pub fn complete_recovery_confirmation(&self, through_seq: u64) -> Result<(), EngramStoreError> {
+        let bound = i64::try_from(through_seq).unwrap_or(i64::MAX);
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "DELETE FROM pending_control_appends WHERE seq <= ?1",
+                params![bound],
+            )?;
             conn.execute("DELETE FROM pending_recovery_confirm WHERE id=1", [])?;
             Ok(())
         })?;

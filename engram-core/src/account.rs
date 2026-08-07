@@ -287,11 +287,14 @@ pub struct RecoveredAccount {
     pub bmks: Vec<(u32, [u8; 32])>,
     pub device_key: SigningKey,
     pub device_pseudonym: [u8; 16],
-    /// The RECOVERY_RESET record, signed by the recovery authority,
-    /// ready for the control-append bootstrap path.
+    /// The exact RECOVERY_RESET record to reconcile. When `reset_already_landed`
+    /// is false, callers must durably witness these bytes before sending them.
     pub reset_record: ControlRecord,
-    /// The verified roster AFTER the reset record (what the keystore
-    /// persists: head, devices, commitments).
+    /// True only when the verified input chain contains `reset_record` byte for
+    /// byte. A matching roster shape is deliberately not sufficient evidence.
+    pub reset_already_landed: bool,
+    /// The verified roster after the reset. For a resumed reset this is the
+    /// current chain roster; for a prepared reset it is the projected roster.
     pub roster_after: RosterState,
 }
 
@@ -310,32 +313,120 @@ pub enum RecoverError {
     /// The recovery key derived from the wrapper does not match the
     /// chain's current recovery authority (rotated-out code).
     StaleRecoveryCode,
+    /// A witnessed reset's position was occupied by different bytes or its
+    /// derived bootstrap identity is not the active roster member anymore.
+    ResetConflict,
 }
 
-/// Total-loss recovery, client side: verify the chain, open the
-/// wrapper with the code, cross-verify both directions (wrapper→chain
-/// via genesis hash, chain→wrapper via BMK commitments and the
-/// recovery-authority key), then mint the new device identity and the
-/// signed RECOVERY_RESET record.
+const RECOVERY_DEVICE_DERIVATION_CONTEXT: &str =
+    "engram/v1/recovery-reset/bootstrap-device-derivation";
+
+fn derive_recovery_bytes<const N: usize>(
+    recovery_seed: &[u8; 32],
+    account_id: &[u8; 16],
+    keyset_id: &[u8; 16],
+    parent: &[u8; 32],
+    seq: u64,
+    label: &[u8],
+) -> [u8; N] {
+    // The recovery seed is the PRF key. Every journalled or chain-visible input
+    // is public context, so none of it can be inverted into the recovery seed.
+    let key = Zeroizing::new(blake3::derive_key(
+        RECOVERY_DEVICE_DERIVATION_CONTEXT,
+        recovery_seed,
+    ));
+    let mut hasher = blake3::Hasher::new_keyed(&key);
+    hasher.update(account_id);
+    hasher.update(keyset_id);
+    hasher.update(parent);
+    hasher.update(&seq.to_le_bytes());
+    hasher.update(label);
+    let mut output = [0u8; N];
+    hasher.finalize_xof().fill(&mut output);
+    output
+}
+
+fn derived_recovery_identity(
+    recovery_seed: &[u8; 32],
+    account_id: &[u8; 16],
+    keyset_id: &[u8; 16],
+    parent: &[u8; 32],
+    seq: u64,
+) -> (SigningKey, [u8; 16]) {
+    (
+        SigningKey::from_bytes(&derive_recovery_bytes(
+            recovery_seed,
+            account_id,
+            keyset_id,
+            parent,
+            seq,
+            b"device-seed",
+        )),
+        derive_recovery_bytes(
+            recovery_seed,
+            account_id,
+            keyset_id,
+            parent,
+            seq,
+            b"device-pseudonym",
+        ),
+    )
+}
+
+fn matching_recovery_identity(
+    record: &ControlRecord,
+    recovery_seed: &[u8; 32],
+    account_id: &[u8; 16],
+    roster: &RosterState,
+) -> Option<(SigningKey, [u8; 16])> {
+    let RecordBody::RecoveryReset {
+        new_device_pubkey,
+        device_pseudonym,
+        recovery_authority_pubkey,
+        wrapper_epoch,
+        ..
+    } = record.body
+    else {
+        return None;
+    };
+    if recovery_authority_pubkey != roster.recovery_authority || wrapper_epoch != roster.key_epoch {
+        return None;
+    }
+    let (device_key, derived_pseudonym) = derived_recovery_identity(
+        recovery_seed,
+        account_id,
+        &roster.keyset_id,
+        &record.parent,
+        record.seq,
+    );
+    (device_key.verifying_key().to_bytes() == new_device_pubkey
+        && derived_pseudonym == device_pseudonym)
+        .then_some((device_key, derived_pseudonym))
+}
+
+/// Total-loss recovery, client side: verify the chain, open the wrapper,
+/// cross-check both directions, then derive the bootstrap device identity from
+/// the portable recovery seed and public chain position.
+///
+/// `pending_reset` is the caller's durable exact-byte witness. When supplied,
+/// it is the only record that may settle the attempt; a different record at its
+/// sequence is a conflict. With no local witness, a fresh machine may resume a
+/// derived reset found on the verified chain.
 pub fn recover_account(
     chain: &[ControlRecord],
     wrapper_wire: &[u8],
     code: &str,
     account_id: [u8; 16],
-    new_device_seed: [u8; 32],
-    new_pseudonym: [u8; 16],
+    pending_reset: Option<&ControlRecord>,
     ts: u64,
 ) -> Result<RecoveredAccount, RecoverError> {
-    // 1. The chain must verify from genesis — full replay, zero trust.
     let roster = crate::control::verify_chain(chain).map_err(|_| RecoverError::ChainInvalid)?;
 
-    // 2. Open the wrapper under the code (Argon2id per its frame).
     let (_wrapper_epoch, payload) =
         crate::wrapper::open_wrapper(code, &account_id, &roster.keyset_id, wrapper_wire)
             .map_err(|_| RecoverError::WrapperRejected)?;
     let parsed = parse_wrapper_payload(&payload).ok_or(RecoverError::WrapperRejected)?;
 
-    // 3. Wrapper ↔ chain binding, both directions.
     let genesis_hash = crate::control::record_hash(&chain[0]);
     if parsed.genesis_hash != genesis_hash {
         return Err(RecoverError::WrapperChainMismatch);
@@ -346,23 +437,89 @@ pub fn recover_account(
         return Err(RecoverError::StaleRecoveryCode);
     }
 
-    // 4. Mint the new device + the signed reset record at the head.
-    let device_key = SigningKey::from_bytes(&new_device_seed);
+    if let Some(pending) = pending_reset {
+        let pending_wire = crate::control::record_to_bytes(pending);
+        if chain
+            .iter()
+            .any(|record| crate::control::record_to_bytes(record) == pending_wire)
+        {
+            let (device_key, device_pseudonym) =
+                matching_recovery_identity(pending, &parsed.recovery_seed, &account_id, &roster)
+                    .ok_or(RecoverError::ResetConflict)?;
+            if roster.devices.get(&device_key.verifying_key().to_bytes()) != Some(&device_pseudonym)
+            {
+                return Err(RecoverError::ResetConflict);
+            }
+            return Ok(RecoveredAccount {
+                bmks: parsed.bmks,
+                device_key,
+                device_pseudonym,
+                reset_record: pending.clone(),
+                reset_already_landed: true,
+                roster_after: roster,
+            });
+        }
+        if chain.iter().any(|record| record.seq == pending.seq)
+            || pending.parent != roster.head
+            || pending.seq != roster.head_seq + 1
+        {
+            return Err(RecoverError::ResetConflict);
+        }
+        let (device_key, device_pseudonym) =
+            matching_recovery_identity(pending, &parsed.recovery_seed, &account_id, &roster)
+                .ok_or(RecoverError::ResetConflict)?;
+        let mut extended = chain.to_vec();
+        extended.push(pending.clone());
+        let roster_after =
+            crate::control::verify_chain(&extended).map_err(|_| RecoverError::ResetConflict)?;
+        return Ok(RecoveredAccount {
+            bmks: parsed.bmks,
+            device_key,
+            device_pseudonym,
+            reset_record: pending.clone(),
+            reset_already_landed: false,
+            roster_after,
+        });
+    }
+
+    for record in chain.iter().rev() {
+        let Some((device_key, device_pseudonym)) =
+            matching_recovery_identity(record, &parsed.recovery_seed, &account_id, &roster)
+        else {
+            continue;
+        };
+        if roster.devices.get(&device_key.verifying_key().to_bytes()) == Some(&device_pseudonym) {
+            return Ok(RecoveredAccount {
+                bmks: parsed.bmks,
+                device_key,
+                device_pseudonym,
+                reset_record: record.clone(),
+                reset_already_landed: true,
+                roster_after: roster,
+            });
+        }
+    }
+
+    let (device_key, device_pseudonym) = derived_recovery_identity(
+        &parsed.recovery_seed,
+        &account_id,
+        &roster.keyset_id,
+        &roster.head,
+        roster.head_seq + 1,
+    );
     let reset_record = sign_record(
         roster.head,
         roster.head_seq + 1,
         &recovery_key,
         RecordBody::RecoveryReset {
             new_device_pubkey: device_key.verifying_key().to_bytes(),
-            device_pseudonym: new_pseudonym,
+            device_pseudonym,
             recovery_authority_pubkey: roster.recovery_authority,
             wrapper_epoch: roster.key_epoch,
             ts,
         },
     );
-
-    // 5. The roster the keystore will persist = chain + reset.
-    let mut extended: Vec<ControlRecord> = chain.to_vec();
+    let mut extended = chain.to_vec();
     extended.push(reset_record.clone());
     let roster_after =
         crate::control::verify_chain(&extended).map_err(|_| RecoverError::ChainInvalid)?;
@@ -370,8 +527,9 @@ pub fn recover_account(
     Ok(RecoveredAccount {
         bmks: parsed.bmks,
         device_key,
-        device_pseudonym: new_pseudonym,
+        device_pseudonym,
         reset_record,
+        reset_already_landed: false,
         roster_after,
     })
 }
@@ -406,18 +564,150 @@ mod recover_tests {
             &out.wrapper_wire,
             &out.recovery_code,
             account_id,
-            [0x55; 32],
-            [0x66; 16],
+            None,
             2,
         )
         .unwrap();
         assert_eq!(rec.bmks, vec![(0, [0x42; 32])]);
         // The new device is a roster member after the reset.
         let new_pk = rec.device_key.verifying_key().to_bytes();
-        assert_eq!(rec.roster_after.devices.get(&new_pk), Some(&[0x66; 16]));
+        assert_eq!(
+            rec.roster_after.devices.get(&new_pk),
+            Some(&rec.device_pseudonym)
+        );
         // The OLD device is still a member (total loss ≠ revocation).
         let old_pk = out.device_key.verifying_key().to_bytes();
         assert!(rec.roster_after.devices.contains_key(&old_pk));
+    }
+
+    #[test]
+    fn recovery_retry_and_fresh_store_reproduce_exact_bootstrap_identity() {
+        let (out, account_id, chain) = fixture();
+        let first = recover_account(
+            &chain,
+            &out.wrapper_wire,
+            &out.recovery_code,
+            account_id,
+            None,
+            2,
+        )
+        .unwrap();
+        let first_seed = first.device_key.to_bytes();
+        let first_pubkey = first.device_key.verifying_key().to_bytes();
+        let first_pseudonym = first.device_pseudonym;
+        let first_wire = crate::control::record_to_bytes(&first.reset_record);
+        assert!(!first.reset_already_landed);
+
+        let witnessed = recover_account(
+            &chain,
+            &out.wrapper_wire,
+            &out.recovery_code,
+            account_id,
+            Some(&first.reset_record),
+            999,
+        )
+        .unwrap();
+        assert_eq!(witnessed.device_key.to_bytes(), first_seed);
+        assert_eq!(
+            witnessed.device_key.verifying_key().to_bytes(),
+            first_pubkey
+        );
+        assert_eq!(witnessed.device_pseudonym, first_pseudonym);
+        assert_eq!(
+            crate::control::record_to_bytes(&witnessed.reset_record),
+            first_wire
+        );
+        assert!(!witnessed.reset_already_landed);
+
+        let mut landed_chain = chain;
+        landed_chain.push(first.reset_record);
+        let portable = recover_account(
+            &landed_chain,
+            &out.wrapper_wire,
+            &out.recovery_code,
+            account_id,
+            None,
+            1_000,
+        )
+        .unwrap();
+        assert_eq!(portable.device_key.to_bytes(), first_seed);
+        assert_eq!(portable.device_key.verifying_key().to_bytes(), first_pubkey);
+        assert_eq!(portable.device_pseudonym, first_pseudonym);
+        assert_eq!(
+            crate::control::record_to_bytes(&portable.reset_record),
+            first_wire
+        );
+        assert!(portable.reset_already_landed);
+    }
+
+    #[test]
+    fn foreign_record_at_witnessed_recovery_sequence_is_refused() {
+        let (out, account_id, chain) = fixture();
+        let prepared = recover_account(
+            &chain,
+            &out.wrapper_wire,
+            &out.recovery_code,
+            account_id,
+            None,
+            2,
+        )
+        .unwrap();
+        let foreign = sign_record(
+            crate::control::record_hash(&chain[0]),
+            1,
+            &out.device_key,
+            RecordBody::GcPlan {
+                plan_digest: [0x61; 32],
+                sweep_epoch: 1,
+                ts: 3,
+            },
+        );
+        let mut occupied = chain;
+        occupied.push(foreign);
+        assert_eq!(
+            recover_account(
+                &occupied,
+                &out.wrapper_wire,
+                &out.recovery_code,
+                account_id,
+                Some(&prepared.reset_record),
+                4,
+            )
+            .err(),
+            Some(RecoverError::ResetConflict)
+        );
+    }
+
+    #[test]
+    fn stale_recovery_code_after_authority_rotation_is_refused() {
+        let (out, account_id, mut chain) = fixture();
+        let new_recovery = SigningKey::from_bytes(&[0xA5; 32]);
+        let rotate = sign_record(
+            crate::control::record_hash(&chain[0]),
+            1,
+            &out.device_key,
+            RecordBody::KeyRotate {
+                new_key_epoch: 1,
+                new_wrapper_locator: [0x71; 32],
+                new_wrapper_ct_hash: [0x72; 32],
+                new_recovery_authority_pubkey: new_recovery.verifying_key().to_bytes(),
+                bmk_commitment: bmk_commitment(&[0xBB; 16], 1, &[0x73; 32]),
+                ts: 3,
+            },
+        );
+        chain.push(rotate);
+        assert_eq!(
+            recover_account(
+                &chain,
+                &out.wrapper_wire,
+                &out.recovery_code,
+                account_id,
+                None,
+                4,
+            )
+            .err(),
+            Some(RecoverError::StaleRecoveryCode)
+        );
     }
 
     #[test]
@@ -430,8 +720,7 @@ mod recover_tests {
                 &out.wrapper_wire,
                 "AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA",
                 account_id,
-                [0x55; 32],
-                [0x66; 16],
+                None,
                 2
             )
             .err(),
@@ -456,8 +745,7 @@ mod recover_tests {
                 &other.wrapper_wire,
                 &other.recovery_code,
                 account_id,
-                [0x55; 32],
-                [0x66; 16],
+                None,
                 2
             )
             .err(),
@@ -473,8 +761,7 @@ mod recover_tests {
             &out.wrapper_wire,
             &out.recovery_code,
             account_id,
-            [0x55; 32],
-            [0x66; 16],
+            None,
             2,
         );
         assert!(r.is_err(), "foreign genesis must not recover");
