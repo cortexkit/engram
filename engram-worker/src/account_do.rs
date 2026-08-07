@@ -79,6 +79,137 @@ fn generation_marker_alarm_decision(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SessionRegistrationExpected {
+    account_id: [u8; 16],
+    session_ref: [u8; 16],
+    generation: u32,
+    key_generation: u32,
+}
+
+trait SessionRegistrationBackend {
+    async fn register_session(&self, body: &[u8]) -> Result<u16>;
+    async fn register_device(&self, pseudonym: [u8; 16], verifying_key: [u8; 32]) -> Result<u16>;
+    async fn read_status(&self) -> Result<(u16, serde_json::Value)>;
+}
+
+struct DurableSessionRegistrationBackend {
+    stub: Stub,
+}
+
+impl SessionRegistrationBackend for DurableSessionRegistrationBackend {
+    async fn register_session(&self, body: &[u8]) -> Result<u16> {
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post);
+        init.with_body(Some(body.to_vec().into()));
+        let request = Request::new_with_init("https://do/session/register", &init)?;
+        self.stub
+            .fetch_with_request(request)
+            .await
+            .map(|response| response.status_code())
+    }
+
+    async fn register_device(&self, pseudonym: [u8; 16], verifying_key: [u8; 32]) -> Result<u16> {
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post);
+        init.with_body(Some(
+            serde_json::to_string(&serde_json::json!({
+                "pseudonym": hex(&pseudonym),
+                "verifyingKey": hex(&verifying_key),
+            }))?
+            .into(),
+        ));
+        let request = Request::new_with_init("https://do/session/register-device", &init)?;
+        self.stub
+            .fetch_with_request(request)
+            .await
+            .map(|response| response.status_code())
+    }
+
+    async fn read_status(&self) -> Result<(u16, serde_json::Value)> {
+        let request = Request::new_with_init("https://do/session/status", &RequestInit::new())?;
+        let mut response = self.stub.fetch_with_request(request).await?;
+        let status = response.status_code();
+        let payload = if status == 200 {
+            response.json().await?
+        } else {
+            serde_json::Value::Null
+        };
+        Ok((status, payload))
+    }
+}
+
+fn session_registration_matches(
+    status: &serde_json::Value,
+    expected: SessionRegistrationExpected,
+) -> bool {
+    let expected_account = hex(&expected.account_id);
+    let expected_session = hex(&expected.session_ref);
+    status["accountId"].as_str() == Some(expected_account.as_str())
+        && status["sessionRef"].as_str() == Some(expected_session.as_str())
+        && status["accountGeneration"].as_u64() == Some(expected.generation as u64)
+        && status["handleKeyGeneration"].as_u64() == Some(expected.key_generation as u64)
+}
+
+async fn execute_session_registration<B: SessionRegistrationBackend>(
+    backend: &B,
+    body: &[u8],
+    roster: &[([u8; 16], [u8; 32])],
+    expected: SessionRegistrationExpected,
+) -> Result<()> {
+    let mut device_installation_confirmed = roster.is_empty();
+    for _attempt in 0..3 {
+        // A cross-DO mutation error does not prove non-mutation: the destination
+        // may commit before its response is lost. Keep retrying the identical,
+        // idempotent tuple so execution reaches the exact status readback.
+        let registration_status = match backend.register_session(body).await {
+            Ok(status) => status,
+            Err(_) => continue,
+        };
+        if registration_status != 200 {
+            continue;
+        }
+
+        let mut installed = true;
+        for (pseudonym, device_key) in roster {
+            let device_status = match backend.register_device(*pseudonym, *device_key).await {
+                Ok(status) => status,
+                Err(_) => {
+                    installed = false;
+                    break;
+                }
+            };
+            if device_status != 200 {
+                installed = false;
+                break;
+            }
+        }
+        if !installed {
+            continue;
+        }
+        device_installation_confirmed = true;
+
+        let status = match backend.read_status().await {
+            Ok((200, status)) => status,
+            Ok(_) | Err(_) => continue,
+        };
+        if session_registration_matches(&status, expected) {
+            return Ok(());
+        }
+    }
+
+    // A final exact read distinguishes a lost last response from a mutation
+    // that never landed. Equality remains the fence; ambiguity is not success.
+    if let Ok((200, status)) = backend.read_status().await {
+        if device_installation_confirmed && session_registration_matches(&status, expected) {
+            return Ok(());
+        }
+    }
+    Err(Error::RustError(
+        "session registration was not verified after retries".into(),
+    ))
+}
+
 enum CacheState {
     Cold,
     Hydrating,
@@ -690,7 +821,9 @@ impl EngramAccountDo {
         let ns = self.env.durable_object("ENGRAM_SESSION")?;
         let account_id = self.account_id_from_state().await?;
         let name = format!("{}:{}", hex(&account_id), hex(&session_ref));
-        let stub = ns.id_from_name(&name)?.get_stub()?;
+        let backend = DurableSessionRegistrationBackend {
+            stub: ns.id_from_name(&name)?.get_stub()?,
+        };
         let body = {
             let mut out = Vec::with_capacity(72);
             out.extend_from_slice(&account_id);
@@ -704,58 +837,20 @@ impl EngramAccountDo {
             .map_err(|e| Error::RustError(format!("account hydrate failed: {e:?}")))?
             .roster_devices();
         // Account registration is committed before this cross-DO request.
-        // Repeat the idempotent installation until a signed-read-shaped
-        // status response confirms that the session DO has the same fence.
-        for _attempt in 0..3 {
-            let mut init = RequestInit::new();
-            init.with_method(Method::Post);
-            init.with_body(Some(body.clone().into()));
-            let request = Request::new_with_init("https://do/session/register", &init)?;
-            let response = stub.fetch_with_request(request).await?;
-            if response.status_code() != 200 {
-                continue;
-            }
-            let mut installed = true;
-            for (pseudonym, device_key) in &roster {
-                let mut device_init = RequestInit::new();
-                device_init.with_method(Method::Post);
-                device_init.with_body(Some(
-                    serde_json::to_string(&serde_json::json!({
-                        "pseudonym": hex(pseudonym),
-                        "verifyingKey": hex(device_key),
-                    }))?
-                    .into(),
-                ));
-                let device_request =
-                    Request::new_with_init("https://do/session/register-device", &device_init)?;
-                if stub.fetch_with_request(device_request).await?.status_code() != 200 {
-                    installed = false;
-                    break;
-                }
-            }
-            if !installed {
-                continue;
-            }
-            let status_request =
-                Request::new_with_init("https://do/session/status", &RequestInit::new())?;
-            let mut status = stub.fetch_with_request(status_request).await?;
-            if status.status_code() != 200 {
-                continue;
-            }
-            let status: serde_json::Value = status.json().await?;
-            let expected_account = hex(&account_id);
-            let expected_session = hex(&session_ref);
-            if status["accountId"].as_str() == Some(expected_account.as_str())
-                && status["sessionRef"].as_str() == Some(expected_session.as_str())
-                && status["accountGeneration"].as_u64() == Some(generation as u64)
-                && status["handleKeyGeneration"].as_u64() == Some(key_generation as u64)
-            {
-                return Ok(());
-            }
-        }
-        Err(Error::RustError(
-            "session registration was not verified after retries".into(),
-        ))
+        // The destination accepts an identical registration tuple idempotently,
+        // so bounded retries are safe and success still requires exact readback.
+        execute_session_registration(
+            &backend,
+            &body,
+            &roster,
+            SessionRegistrationExpected {
+                account_id,
+                session_ref,
+                generation,
+                key_generation,
+            },
+        )
+        .await
     }
 
     async fn account_id_from_state(&self) -> Result<[u8; 16]> {
@@ -3124,11 +3219,12 @@ fn hex_to_array<const N: usize>(s: &str) -> Option<[u8; N]> {
 mod tests {
     use super::{
         checkout_ownership_error, execute_meter_request, execute_put_mutation, execute_read_view,
-        execute_session_reseed_status, gateway_error, generation_marker_alarm_decision, hex,
-        preimage_admission, session_reseed_status_payload, Admission, CacheState, CheckoutEpoch,
-        CheckoutOwnershipError, GatewayCache, GenerationMarkerAlarmDecision,
-        GenerationMarkerAlarmState, MeterBackend, MeterDelta, MeterRefusal, PreparedPutMutation,
-        PutMutationFailure, PutMutationGateway, ReadViewGateway,
+        execute_session_registration, execute_session_reseed_status, gateway_error,
+        generation_marker_alarm_decision, hex, preimage_admission, session_reseed_status_payload,
+        Admission, CacheState, CheckoutEpoch, CheckoutOwnershipError, GatewayCache,
+        GenerationMarkerAlarmDecision, GenerationMarkerAlarmState, MeterBackend, MeterDelta,
+        MeterRefusal, PreparedPutMutation, PutMutationFailure, PutMutationGateway, ReadViewGateway,
+        SessionRegistrationBackend, SessionRegistrationExpected,
         INCONSISTENT_GENERATION_ALARM_DELAY_MS,
     };
     use ed25519_dalek::SigningKey;
@@ -3139,6 +3235,7 @@ mod tests {
     use engram_core::envelope::ObjectType;
     use engram_core::signed_req::Operation;
     use std::cell::{Cell, RefCell};
+    use std::collections::BTreeSet;
     use std::future::Future;
     use std::pin::Pin;
     use std::task::{Context, Poll, Waker};
@@ -3177,6 +3274,157 @@ mod tests {
             self.recorded_account.replace(Some(account_id));
             self.recorded_meter.replace(Some(meter));
         }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum LostRegistrationResponse {
+        Register,
+        Device,
+        Status,
+    }
+
+    struct TestSessionRegistrationBackend {
+        expected: SessionRegistrationExpected,
+        expected_body: Vec<u8>,
+        expected_device: ([u8; 16], [u8; 32]),
+        persist_registration: bool,
+        persist_device: Cell<bool>,
+        lost_response: Cell<Option<LostRegistrationResponse>>,
+        status_override: Option<SessionRegistrationExpected>,
+        registered: Cell<bool>,
+        devices: RefCell<BTreeSet<[u8; 16]>>,
+        register_calls: Cell<u64>,
+        device_calls: Cell<u64>,
+        status_calls: Cell<u64>,
+    }
+
+    impl TestSessionRegistrationBackend {
+        fn new(
+            lost_response: Option<LostRegistrationResponse>,
+            persist_registration: bool,
+            status_override: Option<SessionRegistrationExpected>,
+        ) -> Self {
+            let expected = SessionRegistrationExpected {
+                account_id: [1; 16],
+                session_ref: [2; 16],
+                generation: 7,
+                key_generation: 7,
+            };
+            let verifying_key = SigningKey::from_bytes(&[3; 32]).verifying_key().to_bytes();
+            let mut expected_body = Vec::with_capacity(72);
+            expected_body.extend_from_slice(&expected.account_id);
+            expected_body.extend_from_slice(&expected.session_ref);
+            expected_body.extend_from_slice(&expected.generation.to_le_bytes());
+            expected_body.extend_from_slice(&expected.key_generation.to_le_bytes());
+            expected_body.extend_from_slice(&verifying_key);
+            Self {
+                expected,
+                expected_body,
+                expected_device: (
+                    [4; 16],
+                    SigningKey::from_bytes(&[5; 32]).verifying_key().to_bytes(),
+                ),
+                persist_registration,
+                persist_device: Cell::new(true),
+                lost_response: Cell::new(lost_response),
+                status_override,
+                registered: Cell::new(false),
+                devices: RefCell::new(BTreeSet::new()),
+                register_calls: Cell::new(0),
+                device_calls: Cell::new(0),
+                status_calls: Cell::new(0),
+            }
+        }
+
+        fn lose(&self, site: LostRegistrationResponse) -> bool {
+            if self.lost_response.get() == Some(site) {
+                self.lost_response.set(None);
+                true
+            } else {
+                false
+            }
+        }
+
+        fn status_payload(&self) -> serde_json::Value {
+            let status = self.status_override.unwrap_or(self.expected);
+            if !self.registered.get() {
+                return serde_json::json!({
+                    "accountId": hex(&[0; 16]),
+                    "sessionRef": hex(&[0; 16]),
+                    "accountGeneration": 0,
+                    "handleKeyGeneration": 0,
+                });
+            }
+            serde_json::json!({
+                "accountId": hex(&status.account_id),
+                "sessionRef": hex(&status.session_ref),
+                "accountGeneration": status.generation,
+                "handleKeyGeneration": status.key_generation,
+            })
+        }
+    }
+
+    impl SessionRegistrationBackend for TestSessionRegistrationBackend {
+        async fn register_session(&self, body: &[u8]) -> worker::Result<u16> {
+            self.register_calls
+                .set(self.register_calls.get().saturating_add(1));
+            if body != self.expected_body {
+                return Ok(400);
+            }
+            if !self.persist_registration {
+                return Ok(503);
+            }
+            // The simulated destination commits before its response can be lost.
+            self.registered.set(true);
+            if self.lose(LostRegistrationResponse::Register) {
+                return Err(worker::Error::RustError(
+                    "register response lost after commit".into(),
+                ));
+            }
+            Ok(200)
+        }
+
+        async fn register_device(
+            &self,
+            pseudonym: [u8; 16],
+            verifying_key: [u8; 32],
+        ) -> worker::Result<u16> {
+            self.device_calls
+                .set(self.device_calls.get().saturating_add(1));
+            if !self.registered.get() || (pseudonym, verifying_key) != self.expected_device {
+                return Ok(409);
+            }
+            if !self.persist_device.get() {
+                return Err(worker::Error::RustError(
+                    "device request failed before commit".into(),
+                ));
+            }
+            self.devices.borrow_mut().insert(pseudonym);
+            if self.lose(LostRegistrationResponse::Device) {
+                return Err(worker::Error::RustError(
+                    "device response lost after commit".into(),
+                ));
+            }
+            Ok(200)
+        }
+
+        async fn read_status(&self) -> worker::Result<(u16, serde_json::Value)> {
+            self.status_calls
+                .set(self.status_calls.get().saturating_add(1));
+            if self.lose(LostRegistrationResponse::Status) {
+                return Err(worker::Error::RustError("status response lost".into()));
+            }
+            Ok((200, self.status_payload()))
+        }
+    }
+
+    fn run_session_registration(backend: &TestSessionRegistrationBackend) -> worker::Result<()> {
+        futures_executor::block_on(execute_session_registration(
+            backend,
+            &backend.expected_body,
+            &[backend.expected_device],
+            backend.expected,
+        ))
     }
 
     struct TestPutGateway {
@@ -3480,6 +3728,84 @@ mod tests {
         execution
             .map(|(payload, _)| payload)
             .expect("state read unexpectedly hit the reseed fence")
+    }
+
+    #[test]
+    fn lost_session_register_response_is_reconciled_by_exact_readback() {
+        let backend = TestSessionRegistrationBackend::new(
+            Some(LostRegistrationResponse::Register),
+            true,
+            None,
+        );
+
+        assert!(run_session_registration(&backend).is_ok());
+        assert!(backend.registered.get());
+        assert!(backend.register_calls.get() >= 2);
+        assert!(backend.status_calls.get() >= 1);
+    }
+
+    #[test]
+    fn lost_device_key_response_is_reconciled_by_exact_readback() {
+        let backend =
+            TestSessionRegistrationBackend::new(Some(LostRegistrationResponse::Device), true, None);
+
+        assert!(run_session_registration(&backend).is_ok());
+        assert!(backend
+            .devices
+            .borrow()
+            .contains(&backend.expected_device.0));
+        assert!(backend.device_calls.get() >= 2);
+        assert!(backend.status_calls.get() >= 1);
+    }
+
+    #[test]
+    fn lost_status_response_is_retried_and_exact_readback_succeeds() {
+        let backend =
+            TestSessionRegistrationBackend::new(Some(LostRegistrationResponse::Status), true, None);
+
+        assert!(run_session_registration(&backend).is_ok());
+        assert!(backend.status_calls.get() >= 2);
+    }
+
+    #[test]
+    fn registration_without_remote_mutation_fails_after_refuted_readback() {
+        let backend = TestSessionRegistrationBackend::new(None, false, None);
+
+        assert!(run_session_registration(&backend).is_err());
+        assert!(!backend.registered.get());
+        assert_eq!(backend.register_calls.get(), 3);
+        assert_eq!(backend.status_calls.get(), 1);
+    }
+
+    #[test]
+    fn registration_fails_when_device_mutation_never_lands() {
+        let backend = TestSessionRegistrationBackend::new(None, true, None);
+        backend.persist_device.set(false);
+
+        assert!(run_session_registration(&backend).is_err());
+        assert!(backend.registered.get());
+        assert!(backend.devices.borrow().is_empty());
+        assert_eq!(backend.device_calls.get(), 3);
+        assert_eq!(backend.status_calls.get(), 1);
+    }
+
+    #[test]
+    fn different_generation_or_key_generation_still_fails() {
+        for (generation, key_generation) in [(8, 7), (7, 8)] {
+            let backend = TestSessionRegistrationBackend::new(
+                None,
+                true,
+                Some(SessionRegistrationExpected {
+                    account_id: [1; 16],
+                    session_ref: [2; 16],
+                    generation,
+                    key_generation,
+                }),
+            );
+
+            assert!(run_session_registration(&backend).is_err());
+            assert_eq!(backend.status_calls.get(), 4);
+        }
     }
 
     #[test]
