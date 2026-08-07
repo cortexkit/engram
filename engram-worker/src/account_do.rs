@@ -13,6 +13,7 @@
 
 use crate::metering::MeterDelta;
 use crate::sql_state;
+use engram_core::cloud::gateway::{retired_object_tombstone, retired_object_tombstone_token};
 use engram_core::cloud::gateway::{
     BootstrapAuthz, DeleteConfirmOk, DeleteQueueEntry, Gateway, GatewayError, GatewayOk,
     GatewayState, ObjectState, PutClaimOk, UploadBinding,
@@ -2626,6 +2627,27 @@ impl EngramAccountDo {
                 .ok_or_else(|| Error::RustError("R2 inventory object has no body".into()))?
                 .bytes()
                 .await?;
+            if retired_object_tombstone_token(&bytes).is_some() {
+                // Expired UploadPending cleanup leaves a short value at the
+                // canonical key so an already-authorized create-if-absent PUT
+                // cannot recreate bytes after retirement. It is retirement
+                // metadata, not an account object or quota-bearing payload.
+                gateway
+                    .reseed_register_retired(generation, object_id)
+                    .map_err(internal_gateway_error)?;
+                processed += 1;
+                if processed.is_multiple_of(128) {
+                    gateway
+                        .set_reconstruction_cursor(generation, session, 0, Some(object_id))
+                        .map_err(internal_gateway_error)?;
+                    gateway
+                        .set_reconstruction_used_bytes(generation, used_bytes)
+                        .map_err(internal_gateway_error)?;
+                    self.persist_state_uncounted(gateway, meter, None).await?;
+                    meter = MeterDelta::default();
+                }
+                continue;
+            }
             // Reparse the public header rather than trusting metadata.
             // The prior lifecycle (Live/Q/DeletePending), however, is
             // not carried by the ciphertext. Fence the row as protected
@@ -2746,16 +2768,21 @@ impl EngramAccountDo {
             return Response::error("malformed account id", 400);
         }
         let bucket = self.env.bucket("ENGRAM_OBJECTS")?;
-        let pending: Vec<([u8; 16], DeleteQueueEntry)> = self
-            .load_state()
-            .await?
-            .snapshot()
+        let view = self.load_state().await?.snapshot();
+        let pending: Vec<([u8; 16], DeleteQueueEntry, bool)> = view
             .pending_r2_delete
-            .into_iter()
+            .iter()
+            .map(|(object_id, entry)| {
+                let fence_late_puts = view
+                    .objects
+                    .get(object_id)
+                    .is_some_and(|row| row.upload_seq == 0);
+                (*object_id, entry.clone(), fence_late_puts)
+            })
             .collect();
         let mut deleted = 0u64;
         let mut counted_request = false;
-        for (object_id, entry) in pending {
+        for (object_id, entry, fence_late_puts) in pending {
             let mut meter = MeterDelta::default();
             // Re-load and revalidate through the account's current
             // generation immediately before this exact-key delete.
@@ -2765,52 +2792,90 @@ impl EngramAccountDo {
                 .validate_delete_token(entry.account_generation, object_id, &entry)
                 .map_err(internal_gateway_error)?;
             let key = format!("{account}/{}", hex(&object_id));
-            if let Some(prefix_object) = bucket
+            let prefix_object = bucket
                 .get(&key)
                 .range(Range::Prefix { length: 43 })
                 .execute()
-                .await?
-            {
-                meter.r2_class_b_ops = meter.r2_class_b_ops.saturating_add(2);
+                .await?;
+            meter.r2_class_b_ops = meter.r2_class_b_ops.saturating_add(1);
+            let tombstone = retired_object_tombstone(entry.delete_token);
+            let mut canonical_key_fenced = false;
+            if let Some(prefix_object) = prefix_object {
                 let header_bytes = prefix_object
                     .body()
                     .ok_or_else(|| Error::RustError("R2 range read has no body".into()))?
                     .bytes()
                     .await?;
-                let header = engram_core::envelope::parse_header(&header_bytes)
-                    .map_err(|_| Error::RustError("delete header verification failed".into()))?;
-                if header.object_type as u8 != entry.object_type {
-                    return Err(Error::RustError("delete type binding mismatch".into()));
+                if let Some(token) = retired_object_tombstone_token(&header_bytes) {
+                    if !fence_late_puts || token != entry.delete_token {
+                        return Err(Error::RustError(
+                            "retired object tombstone binding mismatch".into(),
+                        ));
+                    }
+                    canonical_key_fenced = true;
+                } else {
+                    let header =
+                        engram_core::envelope::parse_header(&header_bytes).map_err(|_| {
+                            Error::RustError("delete header verification failed".into())
+                        })?;
+                    if header.object_type as u8 != entry.object_type {
+                        return Err(Error::RustError("delete type binding mismatch".into()));
+                    }
+                    let full = bucket
+                        .get(&key)
+                        .execute()
+                        .await?
+                        .ok_or_else(|| {
+                            Error::RustError("R2 object disappeared during verify".into())
+                        })?
+                        .body()
+                        .ok_or_else(|| Error::RustError("R2 object has no body".into()))?
+                        .bytes()
+                        .await?;
+                    meter.r2_class_b_ops = meter.r2_class_b_ops.saturating_add(1);
+                    if full.len() as u64 != entry.bytes
+                        || *blake3::hash(&full).as_bytes() != entry.wire_b3
+                    {
+                        return Err(Error::RustError("delete byte binding mismatch".into()));
+                    }
+                    // Verification performs R2 I/O, so re-read the DO state
+                    // once more immediately before exercising delete authority.
+                    let gateway = Gateway::load(self.load_state().await?)
+                        .map_err(|_| Error::RustError("gateway load failed".into()))?;
+                    gateway
+                        .validate_delete_token(entry.account_generation, object_id, &entry)
+                        .map_err(internal_gateway_error)?;
+                    if fence_late_puts {
+                        // A PUT already authorized by the expired claim can be
+                        // concurrent with cleanup. Replacing the payload with a
+                        // permanent canonical-key tombstone is atomic at R2: a
+                        // prior PUT is overwritten and a later create-if-absent
+                        // PUT is refused. Deleting the key would reopen exactly
+                        // the race this cleanup is responsible for closing.
+                        bucket.put(&key, tombstone.clone()).execute().await?;
+                    } else {
+                        bucket.delete(&key).await?;
+                    }
+                    meter.r2_class_a_ops = meter.r2_class_a_ops.saturating_add(1);
+                    deleted += 1;
+                    canonical_key_fenced = fence_late_puts;
                 }
-                let full = bucket
-                    .get(&key)
-                    .execute()
-                    .await?
-                    .ok_or_else(|| Error::RustError("R2 object disappeared during verify".into()))?
-                    .body()
-                    .ok_or_else(|| Error::RustError("R2 object has no body".into()))?
-                    .bytes()
-                    .await?;
-                if full.len() as u64 != entry.bytes
-                    || *blake3::hash(&full).as_bytes() != entry.wire_b3
-                {
-                    return Err(Error::RustError("delete byte binding mismatch".into()));
-                }
-                // Verification performs R2 I/O, so re-read the DO state
-                // once more immediately before exercising delete
-                // authority. A reseed or rescue that won while bytes
-                // were being hashed invalidates this exact token.
+            }
+            if fence_late_puts && !canonical_key_fenced {
+                // The original writer may still be between its durable claim
+                // and R2 PUT. Install the same-key fence even when no payload is
+                // visible yet; R2 linearizes it against that conditional PUT.
                 let gateway = Gateway::load(self.load_state().await?)
                     .map_err(|_| Error::RustError("gateway load failed".into()))?;
                 gateway
                     .validate_delete_token(entry.account_generation, object_id, &entry)
                     .map_err(internal_gateway_error)?;
-                bucket.delete(&key).await?;
+                bucket.put(&key, tombstone).execute().await?;
                 meter.r2_class_a_ops = meter.r2_class_a_ops.saturating_add(1);
-                deleted += 1;
             }
-            // The marker survives DO loss between R2 delete and callback,
-            // preserving permanent id retirement during reconstruction.
+            // The marker survives DO loss between R2 reclamation and callback,
+            // preserving permanent id retirement during reconstruction. The
+            // canonical tombstone additionally fences late UploadPending PUTs.
             let marker = format!("{account}/gc-retired/{}", hex(&object_id));
             bucket
                 .put(&marker, entry.delete_token.to_vec())
