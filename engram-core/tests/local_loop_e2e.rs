@@ -15,8 +15,9 @@ use std::path::{Path, PathBuf};
 
 use ed25519_dalek::SigningKey;
 use engram_core::catalog::plan;
-use engram_core::commit::{CommitHeader, CommitRef};
+use engram_core::commit::{CommitHeader, CommitRef, ObjRef};
 use engram_core::dedup::DedupMap;
+use engram_core::envelope::ObjectType;
 use engram_core::publish::build_publication;
 use engram_core::restore::{ChunkSource, RestoreError, RestoreJournal, RestoreRun, RestoreState};
 use engram_core::staging::{CaptureRoots, Staging};
@@ -44,14 +45,14 @@ struct StagingSource<'a> {
 }
 
 impl ChunkSource for StagingSource<'_> {
-    fn fetch(&self, object_id: &[u8; 16]) -> Result<Vec<u8>, RestoreError> {
+    fn fetch(&self, object: &ObjRef, _object_type: ObjectType) -> Result<Vec<u8>, RestoreError> {
         let r = self
             .refs
-            .get(object_id)
-            .ok_or(RestoreError::ObjectCorrupt(*object_id))?;
+            .get(&object.object_id)
+            .ok_or(RestoreError::ObjectCorrupt(object.object_id))?;
         self.staging
             .read_chunk(r)
-            .map_err(|_| RestoreError::ObjectCorrupt(*object_id))
+            .map_err(|_| RestoreError::ObjectCorrupt(object.object_id))
     }
 }
 

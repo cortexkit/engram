@@ -151,10 +151,7 @@ struct StagingSource {
     staging_root: std::path::PathBuf,
     cloud: Option<cloud::CloudTarget>,
     restore_pin: Option<cloud::CloudRestorePin>,
-    bmk: [u8; 32],
-    account_id: [u8; 16],
-    keyset_id: [u8; 16],
-    key_epoch: u32,
+    keystore: Arc<keystore::Keystore>,
     missing_cloud_objects: Arc<std::sync::Mutex<std::collections::BTreeSet<[u8; 16]>>>,
 }
 
@@ -275,26 +272,40 @@ fn echo_restore_paths(
 }
 
 impl engram_core::restore::ChunkSource for StagingSource {
-    fn fetch(&self, object_id: &[u8; 16]) -> Result<Vec<u8>, engram_core::restore::RestoreError> {
+    fn fetch(
+        &self,
+        object: &engram_core::commit::ObjRef,
+        object_type: engram_core::envelope::ObjectType,
+    ) -> Result<Vec<u8>, engram_core::restore::RestoreError> {
         if let Some(pin) = &self.restore_pin {
             pin.ensure_valid().map_err(|error| {
                 std::io::Error::other(format!("restore pin renewal failed: {error:?}"))
             })?;
         }
-        let name: String = object_id.iter().map(|b| format!("{b:02x}")).collect();
-        let wire = self.find(object_id, &name).ok_or(
-            engram_core::restore::RestoreError::ObjectCorrupt(*object_id),
+        let name: String = object
+            .object_id
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let wire = self.find(&object.object_id, &name).ok_or(
+            engram_core::restore::RestoreError::ObjectCorrupt(object.object_id),
+        )?;
+        let bmk = self.keystore.bmk_for_epoch(object.key_epoch).ok_or(
+            engram_core::restore::RestoreError::KeyUnavailable(object.key_epoch),
+        )?;
+        let encoding = engram_core::envelope::Encoding::from_u8(object.encoding_id).ok_or(
+            engram_core::restore::RestoreError::ObjectCorrupt(object.object_id),
         )?;
         let ctx = engram_core::envelope::ObjectContext {
-            account_id: self.account_id,
-            keyset_id: self.keyset_id,
-            object_id: *object_id,
-            object_type: engram_core::envelope::ObjectType::Chunk,
-            key_epoch: self.key_epoch,
-            encoding: engram_core::envelope::Encoding::Zstd,
+            account_id: self.keystore.account_id,
+            keyset_id: self.keystore.keyset_id,
+            object_id: object.object_id,
+            object_type,
+            key_epoch: object.key_epoch,
+            encoding,
         };
-        engram_core::envelope::open(&self.bmk, &ctx, &wire)
-            .map_err(|_| engram_core::restore::RestoreError::ObjectCorrupt(*object_id))
+        engram_core::envelope::open(&bmk, &ctx, &wire)
+            .map_err(|_| engram_core::restore::RestoreError::ObjectCorrupt(object.object_id))
     }
 }
 const HELLO_CORR: u64 = 1;
@@ -6058,6 +6069,7 @@ impl EngramState {
         let Some(ks) = self.enrollment() else {
             return Err(("not_enrolled".into(), "run engram.enroll first".into()));
         };
+        let ks = Arc::new(ks);
         let Some(store) = self.store.as_ref() else {
             return Err(("no_storage".into(), "no managed storage".into()));
         };
@@ -6091,10 +6103,7 @@ impl EngramState {
             staging_root: kf.data_dir().join("staging"),
             cloud: cloud_target(params),
             restore_pin: None,
-            bmk: bmk0,
-            account_id: ks.account_id,
-            keyset_id: ks.keyset_id,
-            key_epoch,
+            keystore: Arc::clone(&ks),
             missing_cloud_objects: Arc::new(std::sync::Mutex::new(
                 std::collections::BTreeSet::new(),
             )),
@@ -6164,9 +6173,13 @@ impl EngramState {
             for item in &entry.items {
                 let mut per_item = 0u64;
                 for data in &item.data {
-                    let obj = match data {
-                        engram_core::commit::DataRef::Whole { obj } => obj,
-                        engram_core::commit::DataRef::Slice { slab, .. } => slab,
+                    let (obj, object_type) = match data {
+                        engram_core::commit::DataRef::Whole { obj } => {
+                            (obj, engram_core::envelope::ObjectType::Chunk)
+                        }
+                        engram_core::commit::DataRef::Slice { slab, .. } => {
+                            (slab, engram_core::envelope::ObjectType::Slab)
+                        }
                     };
                     if let Some(limit) = sample_per_entry {
                         if per_item >= limit {
@@ -6175,7 +6188,7 @@ impl EngramState {
                         }
                     }
                     per_item += 1;
-                    match source.fetch(&obj.object_id) {
+                    match source.fetch(obj, object_type) {
                         Ok(plain) => {
                             if *blake3::hash(&plain).as_bytes() != obj.digest {
                                 failures.push(json!({
@@ -8154,6 +8167,7 @@ impl EngramState {
         let Some(ks) = self.enrollment() else {
             return Err(("not_enrolled".into(), "run engram.enroll first".into()));
         };
+        let ks = Arc::new(ks);
         let Some(store) = self.store.as_ref() else {
             return Err(("no_storage".into(), "no managed storage".into()));
         };
@@ -8234,10 +8248,7 @@ impl EngramState {
             staging_root: kf.data_dir().join("staging"),
             cloud,
             restore_pin: None,
-            bmk,
-            account_id: ks.account_id,
-            keyset_id: ks.keyset_id,
-            key_epoch,
+            keystore: Arc::clone(&ks),
             missing_cloud_objects: Arc::new(std::sync::Mutex::new(
                 std::collections::BTreeSet::new(),
             )),
@@ -8307,6 +8318,7 @@ impl EngramState {
         let Some(ks) = self.enrollment() else {
             return Err(("not_enrolled".into(), "run engram.enroll first".into()));
         };
+        let ks = Arc::new(ks);
         let Some(store) = self.store.as_ref() else {
             return Err(("no_storage".into(), "no managed storage".into()));
         };
@@ -8567,10 +8579,7 @@ impl EngramState {
             staging_root: kf.data_dir().join("staging"),
             cloud: cloud.clone(),
             restore_pin,
-            bmk: bmk0,
-            account_id: ks.account_id,
-            keyset_id: ks.keyset_id,
-            key_epoch,
+            keystore: Arc::clone(&ks),
             missing_cloud_objects: Arc::new(std::sync::Mutex::new(
                 std::collections::BTreeSet::new(),
             )),
@@ -14197,6 +14206,192 @@ mod tests {
         );
         let current_bmk = ks.write_key().unwrap().1;
         assert!(engram_core::envelope::open(&current_bmk, &context, &wire).is_err());
+    }
+
+    #[test]
+    fn mixed_epoch_deduplicated_generation_restores_and_verifies_after_rotation() {
+        let (path, state, source_root, descriptor) = backup_test_fixture();
+        let epoch_zero = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![epoch_zero.genesis_wire.clone()]);
+        let jwt_path = path.join("account.jwt");
+        std::fs::write(&jwt_path, "fresh-jwt").unwrap();
+        let capture = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source_root,
+            "workerUrl": cloud.base_url,
+            "jwtPath": jwt_path,
+            "captureOnly": true,
+        });
+
+        state.backup_run(&capture).unwrap();
+        let generation_zero = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        cloud.set_head(epoch_zero.device_pseudonym, generation_zero.commit_hash);
+        state
+            .backup_publish(&json!({
+                "workerUrl": cloud.base_url,
+                "jwtPath": jwt_path,
+                "generation": generation_zero.device_seq,
+            }))
+            .unwrap();
+
+        let control_target = path.join("single-epoch-restore");
+        state
+            .restore_run(&json!({
+                "generation": generation_zero.device_seq,
+                "targetRoot": control_target,
+                "captureOnly": true,
+            }))
+            .unwrap();
+        assert_eq!(
+            std::fs::read(control_target.join("configs_tree/data.bin")).unwrap(),
+            vec![0x5a; 96_000],
+            "the single-epoch control must still restore the original bytes"
+        );
+
+        let epoch_one_bmk = [0x91; 32];
+        state
+            .keystore
+            .as_ref()
+            .unwrap()
+            .update_after_rotation(
+                1,
+                epoch_one_bmk,
+                epoch_zero.wrapper_locator,
+                epoch_zero.wrapper_wire.clone(),
+                epoch_zero.control_head,
+                epoch_zero.control_seq,
+                epoch_zero.roster_devices.clone(),
+            )
+            .unwrap();
+
+        state.backup_run(&capture).unwrap();
+        let generation_one = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(generation_one.key_epoch, 1);
+
+        let generation_one_dir = path.join("staging").join(hex16(&generation_one.pub_id));
+        let manifest_wire =
+            std::fs::read(generation_one_dir.join(hex16(&generation_one.manifest_object_id)))
+                .unwrap();
+        let manifest_context = engram_core::envelope::ObjectContext {
+            account_id: epoch_zero.account_id,
+            keyset_id: epoch_zero.keyset_id,
+            object_id: generation_one.manifest_object_id,
+            object_type: engram_core::envelope::ObjectType::Manifest,
+            key_epoch: 1,
+            encoding: engram_core::envelope::Encoding::Zstd,
+        };
+        let manifest_plaintext =
+            engram_core::envelope::open(&epoch_one_bmk, &manifest_context, &manifest_wire).unwrap();
+        let (_, entries) =
+            engram_core::commit::decode_manifest_plaintext(&manifest_plaintext).unwrap();
+        assert!(
+            entries.iter().flat_map(|entry| &entry.items).any(|item| {
+                item.data.iter().any(|data| {
+                    matches!(
+                        data,
+                        engram_core::commit::DataRef::Whole { obj } if obj.key_epoch == 0
+                    )
+                })
+            }),
+            "the epoch-1 generation must actually reuse an epoch-0 object"
+        );
+
+        let verification = state
+            .backup_verify(&json!({
+                "generation": generation_one.device_seq,
+                "captureOnly": true,
+            }))
+            .unwrap();
+        assert_eq!(verification["ok"], json!(true));
+
+        let mixed_target = path.join("mixed-epoch-restore");
+        state
+            .restore_run(&json!({
+                "generation": generation_one.device_seq,
+                "targetRoot": mixed_target,
+                "captureOnly": true,
+            }))
+            .unwrap();
+        assert_eq!(
+            std::fs::read(mixed_target.join("configs_tree/data.bin")).unwrap(),
+            vec![0x5a; 96_000]
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn staging_source_refuses_an_object_epoch_missing_from_the_keyring() {
+        use engram_core::restore::ChunkSource;
+
+        let path = ceremony_test_dir();
+        let object_id = [0xA4; 16];
+        let old_bmk = [0x44; 32];
+        let object_context = engram_core::envelope::ObjectContext {
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            object_id,
+            object_type: engram_core::envelope::ObjectType::Chunk,
+            key_epoch: 0,
+            encoding: engram_core::envelope::Encoding::Zstd,
+        };
+        let wire =
+            engram_core::envelope::seal(&old_bmk, &object_context, &[0x24; 24], b"old epoch")
+                .unwrap();
+        std::fs::write(path.join(hex16(&object_id)), wire).unwrap();
+        let keystore = keystore::Keystore {
+            account_id: object_context.account_id,
+            keyset_id: object_context.keyset_id,
+            device_pseudonym: [3; 16],
+            device_seed: [4; 32],
+            bmks: vec![(1, [0x55; 32])],
+            wrapper_locator: [5; 32],
+            control_head: [6; 32],
+            control_seq: 1,
+            genesis_wire: Vec::new(),
+            wrapper_wire: Vec::new(),
+            roster_devices: Vec::new(),
+            cloud_purged: false,
+            genesis_recovery_confirmed: true,
+            account_generation: 0,
+        };
+        let source = StagingSource {
+            staging_dir: path.clone(),
+            staging_root: path.clone(),
+            cloud: None,
+            restore_pin: None,
+            keystore: Arc::new(keystore),
+            missing_cloud_objects: Arc::new(std::sync::Mutex::new(
+                std::collections::BTreeSet::new(),
+            )),
+        };
+        let object = engram_core::commit::ObjRef {
+            object_id,
+            digest: *blake3::hash(b"old epoch").as_bytes(),
+            encoding_id: engram_core::envelope::Encoding::Zstd as u8,
+            key_epoch: 0,
+            raw_len: 9,
+        };
+
+        assert!(matches!(
+            source.fetch(&object, engram_core::envelope::ObjectType::Chunk),
+            Err(engram_core::restore::RestoreError::KeyUnavailable(0))
+        ));
+        let _ = std::fs::remove_dir_all(path);
     }
 
     fn restore_test_entry(entry_id: &str, object_id: [u8; 16]) -> engram_core::commit::Entry {
