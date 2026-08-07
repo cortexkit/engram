@@ -291,7 +291,9 @@ impl KeystoreFile {
 
     /// Persist the new epoch and wrapper after a KEY_ROTATE. This writes
     /// the matched BMK pair and control root together so a crash cannot make
-    /// future seals stamp an epoch whose key is absent.
+    /// future seals stamp an epoch whose key is absent. Reapplying the exact
+    /// epoch/key pair is idempotent so rotation-WAL recovery can finish after
+    /// a crash immediately following this replacement.
     #[allow(clippy::too_many_arguments)]
     pub fn update_after_rotation(
         &self,
@@ -307,11 +309,19 @@ impl KeystoreFile {
         let Some(mut ks) = self.load()? else {
             return Err(KeystoreError::Malformed);
         };
-        if ks.bmks.iter().any(|(existing, _)| *existing == epoch) {
+        match ks.bmks.iter().find(|(existing, _)| *existing == epoch) {
+            Some((_, existing_bmk)) if *existing_bmk != bmk => {
+                return Err(KeystoreError::Malformed)
+            }
+            Some(_) => {}
+            None => {
+                ks.bmks.push((epoch, bmk));
+                ks.bmks.sort_by_key(|(stored_epoch, _)| *stored_epoch);
+            }
+        }
+        if control_seq < ks.control_seq {
             return Err(KeystoreError::Malformed);
         }
-        ks.bmks.push((epoch, bmk));
-        ks.bmks.sort_by_key(|(stored_epoch, _)| *stored_epoch);
         ks.wrapper_locator = wrapper_locator;
         ks.wrapper_wire = wrapper_wire;
         ks.control_head = control_head;
