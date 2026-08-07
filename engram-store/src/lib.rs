@@ -24,6 +24,8 @@
 //! - `lease_state` — the §16.2 durable lease-state row per session
 //!   (state, classification, last token hash, in-flight acquire_id —
 //!   persisted BEFORE the corresponding network call, gate-4 S3).
+//! - `rotation_wal` — a non-secret derivation seed plus the public signed
+//!   KEY_ROTATE intent; BMKs and recovery codes are never stored here.
 
 use cortexkit_store::{open_sqlite, Migration, SqliteStore, StoreError};
 use cortexkit_store_types::StorageDescriptor;
@@ -375,6 +377,28 @@ const MIGRATIONS: &[Migration] = &[
         ALTER TABLE lease_state ADD COLUMN renewal_deadline_unix_ms INTEGER;
         "#,
     },
+    Migration {
+        version: 18,
+        statements: r#"
+        -- A rotation must survive the gap between the durable KEY_ROTATE append
+        -- and the matched keystore update. The seed is a non-secret PRF input;
+        -- the device signing seed remains the key and never enters this store.
+        CREATE TABLE rotation_wal (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            derivation_seed BLOB NOT NULL,
+            new_epoch INTEGER NOT NULL,
+            control_record BLOB NOT NULL,
+            state TEXT NOT NULL CHECK (state IN (
+                'PREPARED','RECORD_COMMITTED','APPLIED'
+            )),
+            updated_at INTEGER NOT NULL
+        ) STRICT;
+
+        -- Keep the non-secret derivation seed until typed confirmation so a
+        -- response-lost retry can display the identical recovery code.
+        ALTER TABLE pending_recovery_confirm ADD COLUMN derivation_seed BLOB;
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -664,6 +688,54 @@ pub struct PendingRecoveryConfirm {
     pub account_id: [u8; 16],
     pub code_hash: [u8; 32],
     pub key_epoch: u32,
+    /// Non-secret input to the device-keyed rotation derivation. Rows written
+    /// before migration 18 have no seed, so retries can report that confirmation
+    /// is pending but cannot regenerate a code that was never journaled.
+    pub derivation_seed: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RotationWalState {
+    Prepared,
+    RecordCommitted,
+    Applied,
+}
+
+impl RotationWalState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Prepared => "PREPARED",
+            Self::RecordCommitted => "RECORD_COMMITTED",
+            Self::Applied => "APPLIED",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "PREPARED" => Self::Prepared,
+            "RECORD_COMMITTED" => Self::RecordCommitted,
+            "APPLIED" => Self::Applied,
+            _ => return None,
+        })
+    }
+
+    fn can_advance(self, next: Self) -> bool {
+        matches!(
+            (self, next),
+            (Self::Prepared, Self::RecordCommitted) | (Self::RecordCommitted, Self::Applied)
+        )
+    }
+}
+
+/// A rotation's immutable derivation input and signed intent. The row contains
+/// no BMK, recovery seed, or recovery code; those require the device seed held
+/// by the module keystore.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RotationWalRow {
+    pub derivation_seed: [u8; 32],
+    pub new_epoch: u32,
+    pub control_record: Vec<u8>,
+    pub state: RotationWalState,
 }
 
 /// Durable local plan ordering. Bytes remain immutable for the lifetime of a
@@ -2744,15 +2816,136 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
+    pub fn put_rotation_wal(&self, row: &RotationWalRow) -> Result<(), EngramStoreError> {
+        let new_epoch = i64::from(row.new_epoch);
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO rotation_wal
+                 (id,derivation_seed,new_epoch,control_record,state,updated_at)
+                 VALUES(1,?1,?2,?3,?4,unixepoch())",
+                params![
+                    row.derivation_seed,
+                    new_epoch,
+                    row.control_record,
+                    row.state.as_str(),
+                ],
+            )?;
+            Ok(())
+        })?;
+        match self.rotation_wal()? {
+            Some(existing) if existing == *row => Ok(()),
+            Some(_) => Err(EngramStoreError::InvalidData(
+                "rotation WAL is already bound to different material or state".into(),
+            )),
+            None => Err(EngramStoreError::InvalidData(
+                "rotation WAL insert disappeared".into(),
+            )),
+        }
+    }
+
+    pub fn rotation_wal(&self) -> Result<Option<RotationWalRow>, EngramStoreError> {
+        let raw = self.inner.with_conn(|conn| {
+            conn.query_row(
+                "SELECT derivation_seed,new_epoch,control_record,state
+                 FROM rotation_wal WHERE id=1",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()
+        })?;
+        raw.map(|(derivation_seed, new_epoch, control_record, state)| {
+            let new_epoch = u32::try_from(new_epoch)
+                .map_err(|_| EngramStoreError::InvalidData("invalid rotation WAL epoch".into()))?;
+            let state = RotationWalState::parse(&state).ok_or_else(|| {
+                EngramStoreError::InvalidData("invalid rotation WAL state".into())
+            })?;
+            Ok(RotationWalRow {
+                derivation_seed: fixed_bytes(derivation_seed, "rotation derivation seed")?,
+                new_epoch,
+                control_record,
+                state,
+            })
+        })
+        .transpose()
+    }
+
+    pub fn advance_rotation_wal(
+        &self,
+        derivation_seed: [u8; 32],
+        next: RotationWalState,
+    ) -> Result<(), EngramStoreError> {
+        let current = self
+            .rotation_wal()?
+            .ok_or_else(|| EngramStoreError::InvalidData("rotation WAL row is absent".into()))?;
+        if current.derivation_seed != derivation_seed {
+            return Err(EngramStoreError::InvalidData(
+                "rotation WAL seed changed".into(),
+            ));
+        }
+        if current.state == next {
+            return Ok(());
+        }
+        if !current.state.can_advance(next) {
+            return Err(EngramStoreError::InvalidData(format!(
+                "invalid rotation WAL transition {} -> {}",
+                current.state.as_str(),
+                next.as_str()
+            )));
+        }
+        self.inner.with_conn_fenced(|conn| {
+            let changed = conn.execute(
+                "UPDATE rotation_wal SET state=?1,updated_at=unixepoch()
+                 WHERE id=1 AND derivation_seed=?2 AND state=?3",
+                params![next.as_str(), derivation_seed, current.state.as_str()],
+            )?;
+            if changed != 1 {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn clear_rotation_wal(&self, derivation_seed: [u8; 32]) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            let changed = conn.execute(
+                "DELETE FROM rotation_wal WHERE id=1 AND derivation_seed=?1",
+                params![derivation_seed],
+            )?;
+            if changed != 1 {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     pub fn put_pending_recovery_confirm(
         &self,
         row: &PendingRecoveryConfirm,
     ) -> Result<(), EngramStoreError> {
         self.inner.with_conn_fenced(|conn| {
             conn.execute(
-                "INSERT INTO pending_recovery_confirm(id,account_id,code_hash,key_epoch,created_at) VALUES(1,?1,?2,?3,unixepoch())
-                 ON CONFLICT(id) DO UPDATE SET account_id=excluded.account_id,code_hash=excluded.code_hash,key_epoch=excluded.key_epoch,created_at=excluded.created_at",
-                params![row.account_id, row.code_hash, row.key_epoch as i64],
+                "INSERT INTO pending_recovery_confirm
+                 (id,account_id,code_hash,key_epoch,derivation_seed,created_at)
+                 VALUES(1,?1,?2,?3,?4,unixepoch())
+                 ON CONFLICT(id) DO UPDATE SET
+                 account_id=excluded.account_id,code_hash=excluded.code_hash,
+                 key_epoch=excluded.key_epoch,derivation_seed=excluded.derivation_seed,
+                 created_at=excluded.created_at",
+                params![
+                    row.account_id,
+                    row.code_hash,
+                    i64::from(row.key_epoch),
+                    row.derivation_seed,
+                ],
             )?;
             Ok(())
         })?;
@@ -2762,23 +2955,36 @@ impl EngramStore {
     pub fn pending_recovery_confirm(
         &self,
     ) -> Result<Option<PendingRecoveryConfirm>, EngramStoreError> {
-        self.inner
-            .with_conn(|conn| {
-                conn.query_row(
-                "SELECT account_id,code_hash,key_epoch FROM pending_recovery_confirm WHERE id=1",
+        let raw = self.inner.with_conn(|conn| {
+            conn.query_row(
+                "SELECT account_id,code_hash,key_epoch,derivation_seed
+                 FROM pending_recovery_confirm WHERE id=1",
                 [],
-                |r| {
-                    let account: Vec<u8> = r.get(0)?;
-                    let hash: Vec<u8> = r.get(1)?;
-                    Ok(PendingRecoveryConfirm {
-                        account_id: account.try_into().map_err(|_| rusqlite::Error::InvalidQuery)?,
-                        code_hash: hash.try_into().map_err(|_| rusqlite::Error::InvalidQuery)?,
-                        key_epoch: r.get::<_, i64>(2)? as u32,
-                    })
+                |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, Option<Vec<u8>>>(3)?,
+                    ))
                 },
-            ).optional()
+            )
+            .optional()
+        })?;
+        raw.map(|(account_id, code_hash, key_epoch, derivation_seed)| {
+            let key_epoch = u32::try_from(key_epoch).map_err(|_| {
+                EngramStoreError::InvalidData("invalid recovery confirmation epoch".into())
+            })?;
+            Ok(PendingRecoveryConfirm {
+                account_id: fixed_bytes(account_id, "recovery confirmation account")?,
+                code_hash: fixed_bytes(code_hash, "recovery confirmation code hash")?,
+                key_epoch,
+                derivation_seed: derivation_seed
+                    .map(|seed| fixed_bytes(seed, "recovery confirmation derivation seed"))
+                    .transpose()?,
             })
-            .map_err(Into::into)
+        })
+        .transpose()
     }
 
     pub fn clear_pending_recovery_confirm(&self) -> Result<(), EngramStoreError> {
@@ -3238,6 +3444,44 @@ mod tests {
         assert!(s
             .advance_gc_plan_wal(orphaned.plan_digest, GcPlanWalState::Prepared)
             .is_err());
+    }
+
+    #[test]
+    fn rotation_wal_preserves_derivation_and_confirmation_seed_until_cleanup() {
+        let (_dir, s) = store();
+        let row = RotationWalRow {
+            derivation_seed: [0x51; 32],
+            new_epoch: 7,
+            control_record: vec![1, 2, 3, 4],
+            state: RotationWalState::Prepared,
+        };
+        s.put_rotation_wal(&row).unwrap();
+        s.put_rotation_wal(&row).unwrap();
+        assert_eq!(s.rotation_wal().unwrap(), Some(row.clone()));
+        assert!(s
+            .advance_rotation_wal(row.derivation_seed, RotationWalState::Applied)
+            .is_err());
+        s.advance_rotation_wal(row.derivation_seed, RotationWalState::RecordCommitted)
+            .unwrap();
+        s.put_pending_recovery_confirm(&PendingRecoveryConfirm {
+            account_id: [0xA1; 16],
+            code_hash: [0xC1; 32],
+            key_epoch: row.new_epoch,
+            derivation_seed: Some(row.derivation_seed),
+        })
+        .unwrap();
+        assert_eq!(
+            s.pending_recovery_confirm()
+                .unwrap()
+                .unwrap()
+                .derivation_seed,
+            Some(row.derivation_seed)
+        );
+        s.advance_rotation_wal(row.derivation_seed, RotationWalState::Applied)
+            .unwrap();
+        s.clear_rotation_wal(row.derivation_seed).unwrap();
+        assert!(s.rotation_wal().unwrap().is_none());
+        assert!(s.pending_recovery_confirm().unwrap().is_some());
     }
 
     #[test]
