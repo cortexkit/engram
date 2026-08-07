@@ -399,6 +399,22 @@ const MIGRATIONS: &[Migration] = &[
         ALTER TABLE pending_recovery_confirm ADD COLUMN derivation_seed BLOB;
         "#,
     },
+    Migration {
+        version: 19,
+        statements: r#"
+        -- The account DO destroys its own purge flag and roster when deletion
+        -- completes. This local row is therefore the only durable evidence
+        -- that an absent account was intentionally purged rather than never
+        -- enrolled. It is written after the signed purge request succeeds and
+        -- before the destructive DELETE is dispatched.
+        CREATE TABLE pending_purge (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            account_id BLOB NOT NULL,
+            state TEXT NOT NULL CHECK (state = 'DISPATCHED'),
+            updated_at INTEGER NOT NULL
+        ) STRICT;
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -692,6 +708,11 @@ pub struct PendingRecoveryConfirm {
     /// before migration 18 have no seed, so retries can report that confirmation
     /// is pending but cannot regenerate a code that was never journaled.
     pub derivation_seed: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingPurge {
+    pub account_id: [u8; 16],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2816,6 +2837,67 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
+    pub fn put_pending_purge(&self, row: PendingPurge) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO pending_purge(id,account_id,state,updated_at)
+                 VALUES(1,?1,'DISPATCHED',unixepoch())",
+                params![row.account_id],
+            )?;
+            Ok(())
+        })?;
+        match self.pending_purge()? {
+            Some(existing) if existing == row => Ok(()),
+            Some(_) => Err(EngramStoreError::InvalidData(
+                "pending purge is already bound to another account".into(),
+            )),
+            None => Err(EngramStoreError::InvalidData(
+                "pending purge insert disappeared".into(),
+            )),
+        }
+    }
+
+    pub fn pending_purge(&self) -> Result<Option<PendingPurge>, EngramStoreError> {
+        let account_id = self.inner.with_conn(|conn| {
+            conn.query_row(
+                "SELECT account_id FROM pending_purge WHERE id=1 AND state='DISPATCHED'",
+                [],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+        })?;
+        account_id
+            .map(|account_id| {
+                Ok(PendingPurge {
+                    account_id: fixed_bytes(account_id, "pending purge account")?,
+                })
+            })
+            .transpose()
+    }
+
+    pub fn complete_pending_purge(&self, account_id: [u8; 16]) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            let pending = conn
+                .query_row(
+                    "SELECT account_id FROM pending_purge WHERE id=1 AND state='DISPATCHED'",
+                    [],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )
+                .optional()?;
+            if pending.as_deref() != Some(account_id.as_slice()) {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            conn.execute(
+                "INSERT INTO cloud_state(id,purged) VALUES(1,1)
+                 ON CONFLICT(id) DO UPDATE SET purged=1",
+                [],
+            )?;
+            conn.execute("DELETE FROM pending_purge WHERE id=1", [])?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     pub fn put_rotation_wal(&self, row: &RotationWalRow) -> Result<(), EngramStoreError> {
         let new_epoch = i64::from(row.new_epoch);
         self.inner.with_conn_fenced(|conn| {
@@ -3444,6 +3526,27 @@ mod tests {
         assert!(s
             .advance_gc_plan_wal(orphaned.plan_digest, GcPlanWalState::Prepared)
             .is_err());
+    }
+
+    #[test]
+    fn pending_purge_is_the_durable_witness_until_local_completion() {
+        let (_dir, store) = store();
+        let pending = PendingPurge {
+            account_id: [0xA1; 16],
+        };
+        store.put_pending_purge(pending).unwrap();
+        store.put_pending_purge(pending).unwrap();
+        assert_eq!(store.pending_purge().unwrap(), Some(pending));
+        assert!(!store.cloud_purged().unwrap());
+        assert!(store
+            .put_pending_purge(PendingPurge {
+                account_id: [0xB2; 16],
+            })
+            .is_err());
+
+        store.complete_pending_purge(pending.account_id).unwrap();
+        assert!(store.pending_purge().unwrap().is_none());
+        assert!(store.cloud_purged().unwrap());
     }
 
     #[test]
