@@ -2184,7 +2184,11 @@ impl EngramStore {
         self.inner
             .with_conn_fenced(|conn| {
                 let previous = conn.query_row(
-                    "SELECT COALESCE(MAX(seq),0) FROM session_wal_records WHERE session_ref=?1",
+                    "SELECT MAX(
+                         COALESCE((SELECT MAX(seq) FROM session_wal_records WHERE session_ref=?1),0),
+                         COALESCE((SELECT uploaded_through FROM writer_upload_watermarks
+                                   WHERE session_ref=?1),0)
+                     )",
                     params![session_ref],
                     |row| row.get::<_, i64>(0),
                 )? as u64;
@@ -2269,6 +2273,17 @@ impl EngramStore {
                 "INSERT INTO writer_upload_watermarks(session_ref,uploaded_through) VALUES(?1,?2)
                  ON CONFLICT(session_ref) DO UPDATE SET uploaded_through=MAX(uploaded_through,excluded.uploaded_through)",
                 params![session_ref, uploaded_through as i64],
+            )?;
+            // Keep the row at the uploaded watermark as a cheap MAX(seq) fast
+            // path. The retained row is NOT what makes sequence allocation safe:
+            // append_session_wal floors allocation on writer_upload_watermarks,
+            // so even an empty WAL table cannot rewind the sequence.
+            conn.execute(
+                "DELETE FROM session_wal_records
+                 WHERE session_ref=?1
+                   AND seq < (SELECT uploaded_through FROM writer_upload_watermarks
+                              WHERE session_ref=?1)",
+                params![session_ref],
             )?;
             Ok(())
         })?;
@@ -3168,6 +3183,23 @@ mod tests {
         (dir, s)
     }
 
+    fn session_wal_rows(s: &EngramStore, session_ref: [u8; 16]) -> Vec<(u64, Vec<u8>)> {
+        s.inner
+            .with_conn(|conn| {
+                let mut statement = conn.prepare(
+                    "SELECT seq,bytes FROM session_wal_records
+                     WHERE session_ref=?1 ORDER BY seq",
+                )?;
+                let rows = statement
+                    .query_map(params![session_ref], |row| {
+                        Ok((row.get::<_, i64>(0)? as u64, row.get::<_, Vec<u8>>(1)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .unwrap()
+    }
+
     #[test]
     fn generation_ledger_monotonic_seq() {
         let (_dir, s) = store();
@@ -3649,6 +3681,66 @@ mod tests {
         s.put_durable_watermark([1; 16], 12).unwrap();
         s.put_durable_watermark([1; 16], 4).unwrap();
         assert_eq!(s.durable_watermark([1; 16]).unwrap(), Some(12));
+    }
+
+    #[test]
+    fn uploaded_session_wal_prunes_old_rows_without_rewinding_sequence() {
+        let (_dir, s) = store();
+        let session_ref = [0x31; 16];
+        assert_eq!(s.append_session_wal(session_ref, b"one").unwrap(), 1);
+        assert_eq!(s.append_session_wal(session_ref, b"two").unwrap(), 2);
+        assert_eq!(s.append_session_wal(session_ref, b"three").unwrap(), 3);
+
+        s.put_writer_uploaded_through(session_ref, 3).unwrap();
+
+        assert_eq!(
+            session_wal_rows(&s, session_ref),
+            vec![(3, b"three".to_vec())]
+        );
+        assert_eq!(s.append_session_wal(session_ref, b"four").unwrap(), 4);
+    }
+
+    #[test]
+    fn session_wal_allocator_uses_watermark_when_payload_table_is_empty() {
+        let (_dir, s) = store();
+        let session_ref = [0x32; 16];
+        for payload in [b"one".as_slice(), b"two", b"three"] {
+            s.append_session_wal(session_ref, payload).unwrap();
+        }
+        s.put_writer_uploaded_through(session_ref, 3).unwrap();
+        s.inner
+            .with_conn_fenced(|conn| {
+                conn.execute(
+                    "DELETE FROM session_wal_records WHERE session_ref=?1",
+                    params![session_ref],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(session_wal_rows(&s, session_ref).is_empty());
+
+        assert_eq!(s.append_session_wal(session_ref, b"four").unwrap(), 4);
+    }
+
+    #[test]
+    fn session_wal_prune_preserves_gap_free_unuploaded_range() {
+        let (_dir, s) = store();
+        let session_ref = [0x33; 16];
+        for payload in [b"one".as_slice(), b"two", b"three", b"four"] {
+            s.append_session_wal(session_ref, payload).unwrap();
+        }
+
+        s.put_writer_uploaded_through(session_ref, 2).unwrap();
+
+        assert_eq!(
+            session_wal_rows(&s, session_ref),
+            vec![
+                (2, b"two".to_vec()),
+                (3, b"three".to_vec()),
+                (4, b"four".to_vec()),
+            ]
+        );
+        assert_eq!(s.read_session_wal(session_ref, 3, 4).unwrap(), b"threefour");
     }
 
     /// The fleet single-writer guarantee holds for engram's store: a
