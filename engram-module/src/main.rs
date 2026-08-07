@@ -2936,14 +2936,9 @@ impl EngramState {
             control_head: ks.control_head,
             account_generation,
         };
-        let authorization_seq = writer
+        writer
             .cas_token(&mut publisher, request, row.ack_through_seq, now)
             .map_err(|error| ("writer_token_failed".into(), error.to_string()))?;
-        // Persist the authorization seq this CAS was granted; the NEXT
-        // token CAS acknowledges it to clear the §10 N8 unresolved-op gate.
-        store
-            .ack_through_seq(session_ref, authorization_seq)
-            .map_err(store_error)?;
         store
             .put_session_root(&engram_store::SessionRootRow {
                 session_ref,

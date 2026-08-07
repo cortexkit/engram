@@ -957,6 +957,28 @@ where
     original
 }
 
+fn authorize_and_dispatch_token_cas<A, P, S>(
+    authorize: A,
+    persist_ack: P,
+    send: S,
+) -> Result<u64, UploadError>
+where
+    A: FnOnce() -> Result<engram_core::cloud::session_gateway::SessionHandle, UploadError>,
+    P: FnOnce(u64) -> Result<(), UploadError>,
+    S: FnOnce(engram_core::cloud::session_gateway::SessionHandle) -> Result<(), UploadError>,
+{
+    let handle = authorize()?;
+    let authorization_seq = handle.authorization_seq;
+    // An acknowledgement says that this client observed the account DO's
+    // authorization, not that the session operation landed. Holding the signed
+    // handle proves observation, so persist its sequence before contacting the
+    // session DO. A downstream refusal must not erase a durable fact from the
+    // first server and leave the next authorization permanently gated.
+    persist_ack(authorization_seq)?;
+    send(handle)?;
+    Ok(authorization_seq)
+}
+
 impl TokenCasPublisher for CloudTokenCasPublisher<'_> {
     fn cas(
         &mut self,
@@ -987,29 +1009,33 @@ impl TokenCasPublisher for CloudTokenCasPublisher<'_> {
             .ok_or_else(|| UploadError::Rejected("signed token body is malformed".into()))?;
         let req = engram_core::signed_req::req_from_bytes(req_wire)
             .ok_or_else(|| UploadError::Rejected("signed token request is malformed".into()))?;
-        let handle = match self.target.authorize_session_op(
-            self.account_id,
-            self.session_ref,
-            signed.clone(),
-        ) {
-            Ok(handle) => handle,
-            Err(error) => {
-                return Err(reconcile_authorize_failure(
-                    self.store,
-                    self.session_ref,
-                    error,
-                    || self.target.account_state(self.account_id),
-                ));
-            }
-        };
-        // This handle's authorization_seq becomes the NEXT CAS's ack target
-        // (§10 N8). Capture it before consuming the handle into the wire.
-        let authorization_seq = handle.authorization_seq;
-        let wire = engram_core::cloud::session_gateway::request_wire(&req, &handle, body);
-        self.target
-            .session_op(self.account_id, self.session_ref, wire)
-            .map_err(|error| upload_cloud_error(error, true))?;
-        Ok(authorization_seq)
+        authorize_and_dispatch_token_cas(
+            || {
+                self.target
+                    .authorize_session_op(self.account_id, self.session_ref, signed.clone())
+                    .map_err(|error| {
+                        reconcile_authorize_failure(self.store, self.session_ref, error, || {
+                            self.target.account_state(self.account_id)
+                        })
+                    })
+            },
+            |authorization_seq| {
+                self.store
+                    .ack_through_seq(self.session_ref, authorization_seq)
+                    .map_err(|error| {
+                        UploadError::Rejected(format!(
+                            "authorization acknowledgement persistence failed: {error:?}"
+                        ))
+                    })
+            },
+            |handle| {
+                let wire = engram_core::cloud::session_gateway::request_wire(&req, &handle, body);
+                self.target
+                    .session_op(self.account_id, self.session_ref, wire)
+                    .map_err(|error| upload_cloud_error(error, true))?;
+                Ok(())
+            },
+        )
     }
 }
 
@@ -1124,6 +1150,11 @@ fn wall_now_ms() -> u64 {
 mod tests {
     use super::*;
     use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
+    use engram_core::cloud::gateway::{Gateway, GatewayHydration, GatewayOk, GatewayState};
+    use engram_core::cloud::session_gateway::{SessionHandle, TokenCasRequest, OP_CLASS_TOKEN_CAS};
+    use engram_core::cloud::token::{AncestryHeader, TokenBlob, TokenBody, TokenHints, TOKEN_FMT};
+    use engram_core::control::{record_to_bytes, sign_record, RecordBody};
+    use engram_core::envelope::{Encoding, ObjectContext, ObjectType};
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
@@ -1258,6 +1289,289 @@ mod tests {
         driver.state.lease = LeaseState::Active;
         driver.state.term = term;
         driver.persist().unwrap();
+    }
+
+    fn session_handle(authorization_seq: u64) -> SessionHandle {
+        SessionHandle {
+            handle_id: [0x11; 16],
+            authorization_seq,
+            signer_pseudonym: [0x01; 16],
+            account_generation: 0,
+            op_class: OP_CLASS_TOKEN_CAS,
+            session_ref: [0xA1; 16],
+            request_digest: [0x22; 32],
+            expiry_do_ms: 120_000,
+            handle_key_generation: 1,
+            sig: [0; 64],
+        }
+    }
+
+    fn account_gateway() -> (Gateway, ed25519_dalek::SigningKey, [u8; 32], [u8; 16]) {
+        let device = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+        let recovery = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let genesis = sign_record(
+            [0; 32],
+            0,
+            &device,
+            RecordBody::Genesis {
+                account_id: [0xAA; 16],
+                keyset_id: [0xBB; 16],
+                device_pseudonym: [0x01; 16],
+                recovery_authority_pubkey: recovery.verifying_key().to_bytes(),
+                bmk_commitment: [0; 32],
+                wrapper_locator: [0xCC; 32],
+                ts: 1,
+            },
+        );
+        let mut gateway = Gateway::load(GatewayState::from_hydration(GatewayHydration {
+            quota_bytes: 1 << 30,
+            ..Default::default()
+        }))
+        .unwrap();
+        let genesis_context = engram_core::client_ops::OpContext {
+            account_id: [0xAA; 16],
+            control_head: [0; 32],
+            account_generation: 0,
+            expiry_do_ms: 120_000,
+        };
+        let genesis_wire = engram_core::client_ops::genesis_create(
+            &device,
+            &genesis_context,
+            record_to_bytes(&genesis),
+            [1; 24],
+        );
+        let GatewayOk::GenesisCreated { head } = gateway.process(&genesis_wire, 100).unwrap()
+        else {
+            panic!("genesis must create the account")
+        };
+        let session_ref = [0xA1; 16];
+        let register_context = engram_core::client_ops::OpContext {
+            control_head: head,
+            ..genesis_context
+        };
+        let register_wire = engram_core::client_ops::session_register(
+            &device,
+            &register_context,
+            session_ref,
+            [2; 24],
+        );
+        assert!(matches!(
+            gateway.process(&register_wire, 100),
+            Ok(GatewayOk::SessionRegistered { .. })
+        ));
+        (gateway, device, head, session_ref)
+    }
+
+    fn token_cas_body(
+        device: &ed25519_dalek::SigningKey,
+        session_ref: [u8; 16],
+        ack_through_seq: u64,
+        seed: u8,
+    ) -> Vec<u8> {
+        let body = TokenBody {
+            fmt: TOKEN_FMT,
+            account_id: [0xAA; 16],
+            session_ref,
+            term: 1,
+            account_generation: 0,
+            holder: [0x01; 16],
+            token_seq: seed as u64,
+            predecessor_token_hash: [0; 32],
+            control_head: [0; 32],
+            lineage_id: session_ref,
+            last_seq: seed as u64,
+            fence_epoch: 1,
+            folded_commit: None,
+            tails: Vec::new(),
+            hints: TokenHints {
+                segment_id: [seed; 16],
+                end_offset: seed as u64,
+                end_hash: [seed; 32],
+            },
+        };
+        let signed_token = body.sign(device).unwrap();
+        let object_id = [seed; 16];
+        let context = ObjectContext {
+            account_id: [0xAA; 16],
+            keyset_id: [0xBB; 16],
+            object_id,
+            object_type: ObjectType::Token,
+            key_epoch: 1,
+            encoding: Encoding::Raw,
+        };
+        let blob =
+            TokenBlob::seal(object_id, &[0xAB; 32], &context, &[seed; 24], &signed_token).unwrap();
+        let header = AncestryHeader::sign(
+            body.header_body_with_predecessor_hash([0; 32]).unwrap(),
+            blob.wire_b3(),
+            None,
+            device,
+        )
+        .unwrap();
+        TokenCasRequest {
+            expected_term: 1,
+            expected_blob_b3: [0; 32],
+            new_blob: blob,
+            ancestry_header: header,
+            fold_marker: None,
+            protected_union: Vec::new(),
+        }
+        .encode_with_ack(ack_through_seq)
+        .unwrap()
+    }
+
+    fn signed_request_parts(wire: &[u8]) -> (engram_core::signed_req::SignedReq, &[u8]) {
+        let request_len = u32::from_le_bytes(wire[..4].try_into().unwrap()) as usize;
+        let request = engram_core::signed_req::req_from_bytes(&wire[4..4 + request_len]).unwrap();
+        (request, &wire[4 + request_len..])
+    }
+
+    #[test]
+    fn batch_floor_after_authorization_persists_ack_and_unblocks_the_next_gateway_cas() {
+        let (_dir, store) = store();
+        let (mut gateway, device, head, session_ref) = account_gateway();
+        store
+            .put_lease_state(&to_row(session_ref, ClientState::default(), None, 0, None))
+            .unwrap();
+        let context = engram_core::client_ops::OpContext {
+            account_id: [0xAA; 16],
+            control_head: head,
+            account_generation: 0,
+            expiry_do_ms: 120_000,
+        };
+        let first_body = token_cas_body(&device, session_ref, 0, 0x31);
+        let first_wire =
+            engram_core::client_ops::token_head_cas(&device, &context, first_body, [3; 24]);
+        let (first_request, first_op_body) = signed_request_parts(&first_wire);
+        let persist_calls = std::cell::Cell::new(0);
+
+        let refusal = authorize_and_dispatch_token_cas(
+            || {
+                gateway
+                    .authorize_session_op(&first_request, first_op_body, session_ref, 100)
+                    .map_err(|error| UploadError::Rejected(format!("{error:?}")))
+            },
+            |sequence| {
+                persist_calls.set(persist_calls.get() + 1);
+                store
+                    .ack_through_seq(session_ref, sequence)
+                    .map_err(|error| UploadError::Rejected(format!("{error:?}")))
+            },
+            |_| {
+                Err(upload_cloud_error(
+                    crate::cloud::CloudError::Rejected(
+                        429,
+                        serde_json::json!({"error":"batch_floor","retryAfterDoMs":321}).to_string(),
+                    ),
+                    true,
+                ))
+            },
+        );
+
+        assert_eq!(
+            refusal,
+            Err(UploadError::BatchFloor {
+                retry_after_do_ms: 321
+            }),
+            "the session DO's retry delay must be preserved"
+        );
+        let issued_sequence =
+            gateway.snapshot().unresolved_authorizations[&([0x01; 16], OP_CLASS_TOKEN_CAS)];
+        let persisted_sequence = store
+            .get_lease_state(session_ref)
+            .unwrap()
+            .unwrap()
+            .ack_through_seq;
+        assert_eq!(persisted_sequence, issued_sequence);
+        assert_eq!(persist_calls.get(), 1);
+
+        let retry_body = token_cas_body(&device, session_ref, persisted_sequence, 0x32);
+        let retry_wire =
+            engram_core::client_ops::token_head_cas(&device, &context, retry_body, [4; 24]);
+        let (retry_request, retry_op_body) = signed_request_parts(&retry_wire);
+        assert!(
+            gateway
+                .authorize_session_op(&retry_request, retry_op_body, session_ref, 100)
+                .is_ok(),
+            "the persisted sequence must satisfy the unresolved-authorization gate"
+        );
+    }
+
+    #[test]
+    fn failed_authorize_persists_no_acknowledgement() {
+        let (_dir, store) = store();
+        let session_ref = [0xA2; 16];
+        store
+            .put_lease_state(&to_row(session_ref, ClientState::default(), None, 4, None))
+            .unwrap();
+        let persist_calls = std::cell::Cell::new(0);
+        let send_calls = std::cell::Cell::new(0);
+
+        let result = authorize_and_dispatch_token_cas(
+            || Err(UploadError::Rejected("authorization refused".into())),
+            |sequence| {
+                persist_calls.set(persist_calls.get() + 1);
+                store
+                    .ack_through_seq(session_ref, sequence)
+                    .map_err(|error| UploadError::Rejected(format!("{error:?}")))
+            },
+            |_| {
+                send_calls.set(send_calls.get() + 1);
+                Ok(())
+            },
+        );
+
+        assert_eq!(
+            result,
+            Err(UploadError::Rejected("authorization refused".into()))
+        );
+        assert_eq!(persist_calls.get(), 0);
+        assert_eq!(send_calls.get(), 0);
+        assert_eq!(
+            store
+                .get_lease_state(session_ref)
+                .unwrap()
+                .unwrap()
+                .ack_through_seq,
+            4
+        );
+    }
+
+    #[test]
+    fn successful_authorization_persists_the_issued_sequence_once() {
+        let (_dir, store) = store();
+        let session_ref = [0xA3; 16];
+        store
+            .put_lease_state(&to_row(session_ref, ClientState::default(), None, 4, None))
+            .unwrap();
+        let persist_calls = std::cell::Cell::new(0);
+        let send_calls = std::cell::Cell::new(0);
+
+        let result = authorize_and_dispatch_token_cas(
+            || Ok(session_handle(9)),
+            |sequence| {
+                persist_calls.set(persist_calls.get() + 1);
+                store
+                    .ack_through_seq(session_ref, sequence)
+                    .map_err(|error| UploadError::Rejected(format!("{error:?}")))
+            },
+            |_| {
+                send_calls.set(send_calls.get() + 1);
+                Ok(())
+            },
+        );
+
+        assert_eq!(result, Ok(9));
+        assert_eq!(persist_calls.get(), 1);
+        assert_eq!(send_calls.get(), 1);
+        assert_eq!(
+            store
+                .get_lease_state(session_ref)
+                .unwrap()
+                .unwrap()
+                .ack_through_seq,
+            9
+        );
     }
 
     #[test]
