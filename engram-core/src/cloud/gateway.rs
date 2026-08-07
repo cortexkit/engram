@@ -1912,6 +1912,12 @@ impl Gateway {
         self.state.account_generation
     }
 
+    /// Read whether inventory reconstruction is still pending without cloning
+    /// durable state.
+    pub fn reseed_inventory_pending(&self) -> bool {
+        self.state.reseed_inventory_pending
+    }
+
     /// Read the session-index fence without cloning the durable object inventory.
     pub fn session_index_incomplete(&self) -> bool {
         self.state.session_index_incomplete
