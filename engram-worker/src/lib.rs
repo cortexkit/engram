@@ -238,6 +238,18 @@ mod guard_tests {
                 None
             );
         }
+        let segments = [
+            "account",
+            "0123456789abcdef0123456789abcdef",
+            "session-reseed-status",
+        ];
+        assert_eq!(
+            classify_edge_route(&Method::Get, &segments),
+            EdgeRoute::AccountDo {
+                account_id: "0123456789abcdef0123456789abcdef",
+                route: "session-reseed-status"
+            }
+        );
         for route in [
             "op",
             "authorize-session-op",
@@ -247,6 +259,7 @@ mod guard_tests {
             "gc-plan-preimage",
             "manifest-retire-preimage",
             "state",
+            "session-reseed-status",
             "chain",
             "registry-projection",
         ] {
@@ -324,6 +337,7 @@ fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRout
         (
             Method::Get,
             ["account", account_id, route @ ("state"
+            | "session-reseed-status"
             | "inventory"
             | "gc-snapshot"
             | "gc-preview"

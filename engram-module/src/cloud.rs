@@ -15,6 +15,13 @@
 
 use engram_core::client_ops::{self, OpContext, WireRef};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionReseedStatus {
+    pub generation: u32,
+    pub session_index_incomplete: bool,
+}
+
 #[derive(Debug, Clone)]
 struct TokenState {
     token: String,
@@ -1719,6 +1726,40 @@ impl CloudTarget {
         }
         serde_json::from_str(&text)
             .map_err(|error| CloudError::Http(format!("bad session response: {error}")))
+    }
+
+    pub fn session_reseed_status(
+        &self,
+        account_id: [u8; 16],
+    ) -> Result<SessionReseedStatus, CloudError> {
+        let url = format!(
+            "{}/account/{}/session-reseed-status",
+            self.base_url,
+            hex(&account_id)
+        );
+        let response = self
+            .client()
+            .get(url)
+            .bearer_auth(self.bearer())
+            .send()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let status = response.status().as_u16();
+        let text = response.text().unwrap_or_default();
+        if status == 404 {
+            // The module can roll out before the separately deployed Worker.
+            // An unknown narrow route means the reseed fence is UNKNOWN, not
+            // clear: fall back to /state or an empty-root device could skip its
+            // required attestation and leave account-wide GC frozen.
+            let state = self.account_state(account_id)?;
+            return serde_json::from_value(state).map_err(|error| {
+                CloudError::Http(format!("bad fallback session reseed status: {error}"))
+            });
+        }
+        if status != 200 {
+            return Err(CloudError::Rejected(status, text));
+        }
+        serde_json::from_str(&text)
+            .map_err(|error| CloudError::Http(format!("bad session reseed status: {error}")))
     }
 
     #[allow(dead_code)]

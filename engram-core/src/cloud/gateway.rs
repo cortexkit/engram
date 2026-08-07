@@ -1894,6 +1894,29 @@ impl Gateway {
         self.state.snapshot()
     }
 
+    /// Read the account identity without cloning the durable object inventory.
+    pub fn account_id(&self) -> Option<[u8; 16]> {
+        let record = self
+            .state
+            .chain
+            .first()
+            .and_then(|wire| record_from_bytes(wire))?;
+        match record.body {
+            RecordBody::Genesis { account_id, .. } => Some(account_id),
+            _ => None,
+        }
+    }
+
+    /// Read the reseed generation without cloning the durable object inventory.
+    pub fn account_generation(&self) -> u32 {
+        self.state.account_generation
+    }
+
+    /// Read the session-index fence without cloning the durable object inventory.
+    pub fn session_index_incomplete(&self) -> bool {
+        self.state.session_index_incomplete
+    }
+
     /// Prepare the coalesced semantic change journal and bounded register
     /// payload before entering a storage transaction.
     pub fn prepared_drain(&self) -> PreparedDrain {

@@ -3827,11 +3827,11 @@ impl EngramState {
         let ks = self
             .enrollment()
             .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
-        let state = target
-            .account_state(ks.account_id)
+        let status = target
+            .session_reseed_status(ks.account_id)
             .map_err(|error| ("reseed_attest_failed".into(), format!("{error:?}")))?;
-        if state["sessionIndexIncomplete"].as_bool() != Some(true) {
-            return Ok(state["generation"].as_u64().unwrap_or(0) as u32);
+        if !status.session_index_incomplete {
+            return Ok(status.generation);
         }
 
         sync_chain(target, &ks, kf)?;
@@ -10981,7 +10981,7 @@ mod tests {
     }
 
     #[test]
-    fn session_scheduler_tick_reads_complete_account_state_exactly_once() {
+    fn session_scheduler_tick_uses_narrow_reseed_status_with_zero_sessions() {
         let (path, state) = ceremony_test_state();
         state.enroll(&json!({"localOnly": true})).unwrap();
         let ks = state.enrollment().unwrap();
@@ -10991,14 +10991,49 @@ mod tests {
 
         state.session_scheduler_tick_with_target(&target);
 
-        let requests = cloud.state_request_count();
-        assert!(
-            requests >= 1,
-            "control: the scheduler tick must reach account state, got {requests} requests"
+        assert_eq!(
+            cloud.session_reseed_status_request_count(),
+            1,
+            "the empty-session tick must still check the reseed fence once"
         );
         assert_eq!(
-            requests, 1,
-            "a complete session index must reuse the attestation read's generation"
+            cloud.state_request_count(),
+            0,
+            "an available narrow route must avoid the full account state view"
+        );
+
+        drop(target);
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn session_scheduler_narrow_404_falls_back_and_attests_empty_root_set() {
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        cloud.set_generation(7);
+        cloud.set_session_index_incomplete(true);
+        cloud.set_session_reseed_status_available(false);
+        let target = cloud::CloudTarget::new(cloud.base_url.clone(), "sim-test-jwt".into(), None);
+
+        state.session_scheduler_tick_with_target(&target);
+
+        assert_eq!(
+            cloud.session_reseed_status_request_count(),
+            1,
+            "the module must try the narrow route before falling back"
+        );
+        assert_eq!(
+            cloud.session_roots_attest_count(),
+            1,
+            "a zero-session device still owes an empty-root attestation after fallback"
+        );
+        assert!(
+            cloud.state_request_count() >= 1,
+            "a 404 narrow route must fall back to the deployed /state contract"
         );
 
         drop(target);
@@ -11110,17 +11145,19 @@ mod tests {
             assert_eq!(first.renewal_deadline_unix_ms, Some(u64::MAX / 4));
             assert_eq!(
                 cloud.state_request_count(),
-                2,
+                1,
                 "the reconciled Active lease must drive the writer after renewal"
             );
+            assert_eq!(cloud.session_reseed_status_request_count(), 1);
 
             cloud.queue_session_status(200, status(ks.device_pseudonym, 3, u64::MAX / 2));
             state.session_scheduler_tick_with_target(&target);
             assert_eq!(
                 cloud.state_request_count(),
-                4,
+                2,
                 "an Active lease restored by readback must be driven again next tick"
             );
+            assert_eq!(cloud.session_reseed_status_request_count(), 2);
             assert_eq!(cloud.session_status_request_count(), 2);
 
             drop(target);
@@ -11151,9 +11188,10 @@ mod tests {
             assert_eq!(row.renewal_deadline_unix_ms, None);
             assert_eq!(
                 cloud.state_request_count(),
-                1,
+                0,
                 "a writer that lost the lease must not enter the cloud writer"
             );
+            assert_eq!(cloud.session_reseed_status_request_count(), 1);
 
             drop(target);
             drop(cloud);
@@ -13899,6 +13937,8 @@ mod tests {
         chain: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
         requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         state_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        session_reseed_status_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        session_reseed_status_available: std::sync::Arc<std::sync::atomic::AtomicBool>,
         session_index_incomplete: std::sync::Arc<std::sync::atomic::AtomicBool>,
         session_roots_attests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         lease_generations: SimLeaseGenerations,
@@ -13952,6 +13992,9 @@ mod tests {
             let chain = std::sync::Arc::new(std::sync::Mutex::new(chain));
             let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let state_requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let session_reseed_status_requests =
+                std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let session_reseed_status_available = std::sync::Arc::new(AtomicBool::new(true));
             let session_index_incomplete = std::sync::Arc::new(AtomicBool::new(false));
             let session_roots_attests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let lease_generations: SimLeaseGenerations =
@@ -13986,6 +14029,10 @@ mod tests {
             let thread_chain = std::sync::Arc::clone(&chain);
             let thread_requests = std::sync::Arc::clone(&requests);
             let thread_state_requests = std::sync::Arc::clone(&state_requests);
+            let thread_session_reseed_status_requests =
+                std::sync::Arc::clone(&session_reseed_status_requests);
+            let thread_session_reseed_status_available =
+                std::sync::Arc::clone(&session_reseed_status_available);
             let thread_session_index_incomplete = std::sync::Arc::clone(&session_index_incomplete);
             let thread_session_roots_attests = std::sync::Arc::clone(&session_roots_attests);
             let thread_lease_generations = std::sync::Arc::clone(&lease_generations);
@@ -14014,6 +14061,8 @@ mod tests {
                             &thread_chain,
                             &thread_requests,
                             &thread_state_requests,
+                            &thread_session_reseed_status_requests,
+                            &thread_session_reseed_status_available,
                             &thread_session_index_incomplete,
                             &thread_session_roots_attests,
                             &thread_lease_generations,
@@ -14049,6 +14098,8 @@ mod tests {
                 chain,
                 requests,
                 state_requests,
+                session_reseed_status_requests,
+                session_reseed_status_available,
                 session_index_incomplete,
                 session_roots_attests,
                 lease_generations,
@@ -14133,6 +14184,16 @@ mod tests {
         fn state_request_count(&self) -> usize {
             self.state_requests
                 .load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        fn session_reseed_status_request_count(&self) -> usize {
+            self.session_reseed_status_requests
+                .load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        fn set_session_reseed_status_available(&self, available: bool) {
+            self.session_reseed_status_available
+                .store(available, std::sync::atomic::Ordering::Release);
         }
 
         fn set_session_index_incomplete(&self, incomplete: bool) {
@@ -14243,6 +14304,8 @@ mod tests {
         chain: &std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
         requests: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
         state_requests: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        session_reseed_status_requests: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        session_reseed_status_available: &std::sync::Arc<std::sync::atomic::AtomicBool>,
         session_index_incomplete: &std::sync::Arc<std::sync::atomic::AtomicBool>,
         session_roots_attests: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
         lease_generations: &SimLeaseGenerations,
@@ -14494,6 +14557,21 @@ mod tests {
                     200,
                     serde_json::to_vec(&json!({"entries": entries, "nextRank": null})).unwrap(),
                 )
+            }
+        } else if path.contains("/session-reseed-status") {
+            session_reseed_status_requests.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            if session_reseed_status_available.load(std::sync::atomic::Ordering::Acquire) {
+                (
+                    200,
+                    serde_json::to_vec(&json!({
+                        "generation": generation.load(std::sync::atomic::Ordering::Acquire),
+                        "sessionIndexIncomplete": session_index_incomplete
+                            .load(std::sync::atomic::Ordering::Acquire),
+                    }))
+                    .unwrap(),
+                )
+            } else {
+                (404, br#"{"code":"not_found"}"#.to_vec())
             }
         } else if path.contains("/state") {
             state_requests.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
