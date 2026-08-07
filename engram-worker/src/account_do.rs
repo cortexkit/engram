@@ -264,7 +264,10 @@ impl DurableObject for EngramAccountDo {
                 let account = p.trim_matches('/').split('/').nth(1).unwrap_or_default();
                 self.execute_pending_deletes(account).await
             }
-            (Method::Post, p) if p.ends_with("/meter") => self.handle_meter(&mut req).await,
+            (Method::Post, p) if p.ends_with("/meter") => {
+                let account = p.trim_matches('/').split('/').nth(1).unwrap_or_default();
+                self.handle_meter(account, &mut req).await
+            }
             (Method::Post, p) if p.ends_with("/op") => {
                 let account = p
                     .trim_matches('/')
@@ -1209,6 +1212,32 @@ trait ReadViewGateway {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MeterRefusal {
+    MalformedAccount,
+    ObjectMismatch,
+}
+
+trait MeterBackend {
+    fn meter_path_names_object(&self, account_name: &str) -> Result<bool>;
+    async fn write_meter(&self, account_id: [u8; 16], meter: MeterDelta);
+}
+
+async fn execute_meter_request<B: MeterBackend>(
+    backend: &B,
+    account_name: &str,
+    meter: MeterDelta,
+) -> Result<std::result::Result<[u8; 16], MeterRefusal>> {
+    let Some(account_id) = hex_to_array::<16>(account_name) else {
+        return Ok(Err(MeterRefusal::MalformedAccount));
+    };
+    if !backend.meter_path_names_object(account_name)? {
+        return Ok(Err(MeterRefusal::ObjectMismatch));
+    }
+    backend.write_meter(account_id, meter).await;
+    Ok(Ok(account_id))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SessionReseedStatus {
     account_id: [u8; 16],
     generation: u32,
@@ -1568,15 +1597,35 @@ impl ReadViewGateway for EngramAccountDo {
     }
 }
 
-impl EngramAccountDo {
-    async fn handle_meter(&self, request: &mut Request) -> Result<Response> {
-        let meter: MeterDelta = request.json().await?;
-        let account_id = self.account_id_from_state().await?;
+impl MeterBackend for EngramAccountDo {
+    fn meter_path_names_object(&self, account_name: &str) -> Result<bool> {
+        // The path name selected this Durable Object. Re-derive that name and
+        // compare it with the runtime identity before attributing any usage.
+        let namespace = self.env.durable_object("ENGRAM_ACCOUNT")?;
+        let named_object = namespace.id_from_name(account_name)?;
+        Ok(named_object == self.state.id())
+    }
+
+    async fn write_meter(&self, account_id: [u8; 16], meter: MeterDelta) {
         let now = Date::now().as_millis() as i64;
         if let Err(error) = sql_state::record_metering(&self.state, account_id, meter, now).await {
             console_error!("usage meter request skipped: {error}");
         }
-        Response::from_json(&serde_json::json!({"ok":"metered"}))
+    }
+}
+
+impl EngramAccountDo {
+    async fn handle_meter(&self, account_name: &str, request: &mut Request) -> Result<Response> {
+        let meter: MeterDelta = request.json().await?;
+        match execute_meter_request(self, account_name, meter).await? {
+            Ok(_) => Response::from_json(&serde_json::json!({"ok":"metered"})),
+            Err(MeterRefusal::MalformedAccount) => {
+                Response::error("meter account must be 32 hex chars", 400)
+            }
+            Err(MeterRefusal::ObjectMismatch) => {
+                Response::error("meter account does not name this object", 403)
+            }
+        }
     }
 
     fn take_request_meter(&self) -> MeterDelta {
@@ -3072,12 +3121,13 @@ fn hex_to_array<const N: usize>(s: &str) -> Option<[u8; N]> {
 #[cfg(test)]
 mod tests {
     use super::{
-        checkout_ownership_error, execute_put_mutation, execute_read_view,
-        execute_session_reseed_status, gateway_error, generation_marker_alarm_decision,
+        checkout_ownership_error, execute_meter_request, execute_put_mutation, execute_read_view,
+        execute_session_reseed_status, gateway_error, generation_marker_alarm_decision, hex,
         preimage_admission, session_reseed_status_payload, Admission, CacheState, CheckoutEpoch,
         CheckoutOwnershipError, GatewayCache, GenerationMarkerAlarmDecision,
-        GenerationMarkerAlarmState, MeterDelta, PreparedPutMutation, PutMutationFailure,
-        PutMutationGateway, ReadViewGateway, INCONSISTENT_GENERATION_ALARM_DELAY_MS,
+        GenerationMarkerAlarmState, MeterBackend, MeterDelta, MeterRefusal, PreparedPutMutation,
+        PutMutationFailure, PutMutationGateway, ReadViewGateway,
+        INCONSISTENT_GENERATION_ALARM_DELAY_MS,
     };
     use ed25519_dalek::SigningKey;
     use engram_core::cloud::gateway::{
@@ -3090,6 +3140,42 @@ mod tests {
     use std::future::Future;
     use std::pin::Pin;
     use std::task::{Context, Poll, Waker};
+
+    struct TestMeterBackend {
+        object_name: String,
+        identity_checks: Cell<u64>,
+        writes: Cell<u64>,
+        full_hydrations: Cell<u64>,
+        recorded_account: RefCell<Option<[u8; 16]>>,
+        recorded_meter: RefCell<Option<MeterDelta>>,
+    }
+
+    impl TestMeterBackend {
+        fn new(object_name: String) -> Self {
+            Self {
+                object_name,
+                identity_checks: Cell::new(0),
+                writes: Cell::new(0),
+                full_hydrations: Cell::new(0),
+                recorded_account: RefCell::new(None),
+                recorded_meter: RefCell::new(None),
+            }
+        }
+    }
+
+    impl MeterBackend for TestMeterBackend {
+        fn meter_path_names_object(&self, account_name: &str) -> worker::Result<bool> {
+            self.identity_checks
+                .set(self.identity_checks.get().saturating_add(1));
+            Ok(account_name == self.object_name)
+        }
+
+        async fn write_meter(&self, account_id: [u8; 16], meter: MeterDelta) {
+            self.writes.set(self.writes.get().saturating_add(1));
+            self.recorded_account.replace(Some(account_id));
+            self.recorded_meter.replace(Some(meter));
+        }
+    }
 
     struct TestPutGateway {
         cache: GatewayCache,
@@ -3324,6 +3410,58 @@ mod tests {
         execution
             .map(|(payload, _)| payload)
             .expect("state read unexpectedly hit the reseed fence")
+    }
+
+    #[test]
+    fn meter_route_records_without_hydration_and_preserves_account_attribution() {
+        let legacy_account = Gateway::load(publication_state())
+            .unwrap()
+            .account_id()
+            .unwrap();
+        let backend = TestMeterBackend::new(hex(&legacy_account));
+        let meter = MeterDelta {
+            worker_requests: 7,
+            ..Default::default()
+        };
+
+        let attributed = futures_executor::block_on(execute_meter_request(
+            &backend,
+            &hex(&legacy_account),
+            meter,
+        ))
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(backend.identity_checks.get(), 1);
+        assert!(
+            backend.writes.get() >= 1,
+            "the metering path must write usage"
+        );
+        assert_eq!(backend.writes.get(), 1);
+        assert_eq!(backend.full_hydrations.get(), 0);
+        assert_eq!(attributed, legacy_account);
+        assert_eq!(*backend.recorded_account.borrow(), Some(legacy_account));
+        assert_eq!(*backend.recorded_meter.borrow(), Some(meter));
+    }
+
+    #[test]
+    fn meter_route_refuses_object_identity_mismatch_without_recording_usage() {
+        let backend = TestMeterBackend::new(hex(&[0xAA; 16]));
+        let meter = MeterDelta {
+            worker_requests: 1,
+            ..Default::default()
+        };
+
+        let result =
+            futures_executor::block_on(execute_meter_request(&backend, &hex(&[0xBB; 16]), meter))
+                .unwrap();
+
+        assert_eq!(result, Err(MeterRefusal::ObjectMismatch));
+        assert_eq!(backend.identity_checks.get(), 1);
+        assert_eq!(backend.writes.get(), 0);
+        assert_eq!(backend.full_hydrations.get(), 0);
+        assert_eq!(*backend.recorded_account.borrow(), None);
+        assert_eq!(*backend.recorded_meter.borrow(), None);
     }
 
     #[test]
