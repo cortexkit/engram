@@ -3403,12 +3403,22 @@ mod tests {
     }
 
     #[test]
-    fn gc_snapshot_clock_floor_reuses_metering_snapshot() {
+    fn read_gc_snapshot_source_holds_one_snapshot_call() {
+        // A SOURCE-TEXT TRIPWIRE, NOT A BEHAVIOURAL TEST, and the name says so.
+        // It greps this file for the literal `gateway.snapshot()` between two
+        // function headers; it never executes read_gc_snapshot, and a second
+        // clone reached through a helper or spelled differently would pass it.
+        //
+        // It is worth keeping only because reintroducing the obvious form
+        // should be loud. What makes the change SAFE is not asserted here but
+        // read at the site: metering_view and the clock floor are adjacent
+        // lines with no mutation between them, so the two clones carried the
+        // same last_do_ms by construction.
         let source = read_gc_snapshot_source();
         assert_eq!(
             source.matches("gateway.snapshot()").count(),
             1,
-            "GC paging must clone Hydration only for the metering view"
+            "read_gc_snapshot must spell gateway.snapshot() exactly once"
         );
         assert_eq!(
             source
