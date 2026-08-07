@@ -143,7 +143,7 @@ impl<'a> CaptureRoots<'a> {
 pub enum StageError {
     Io(std::io::Error),
     Envelope(EnvelopeError),
-    /// A portable filetree named a symlink as its capture root.
+    /// A portable filetree's capture path contains a symlink component.
     SymlinkRoot(PathBuf),
     /// A captured file's path cannot be represented as a relative path accepted by restore.
     InvalidItemPath(PathBuf),
@@ -220,8 +220,7 @@ impl Staging<'_> {
             match entry.mechanism {
                 CaptureMechanism::Filetree => {
                     let declared_basename = declared_filetree_basename(&entry.rel_path)?;
-                    let root = roots.resolve(entry.root)?.join(&entry.rel_path);
-                    refuse_symlink_root(&root)?;
+                    let root = refuse_symlink_root(roots.resolve(entry.root)?, &entry.rel_path)?;
                     let mut items = Vec::new();
                     for file in walk_files(&root)? {
                         let rel =
@@ -241,7 +240,7 @@ impl Staging<'_> {
                 CaptureMechanism::WholeDb => {
                     // Snapshot via the backup API + integrity gate; the
                     // plaintext snapshot is deleted before this returns.
-                    let db_path = roots.resolve(entry.root)?.join(&entry.rel_path);
+                    let db_path = refuse_symlink_root(roots.resolve(entry.root)?, &entry.rel_path)?;
                     let items = self
                         .capture_whole_db(&entry.entry_id, &db_path, mint_object_id, dedup)
                         .map_err(|e| {
@@ -603,13 +602,19 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// Refuse a symlink root because the walk only classifies its descendants.
-fn refuse_symlink_root(root: &Path) -> Result<(), StageError> {
-    let metadata = fs::symlink_metadata(root)?;
-    if metadata.file_type().is_symlink() {
-        return Err(StageError::SymlinkRoot(root.to_path_buf()));
+/// Refuse a symlink anywhere from the trusted capture base to the declared root.
+fn refuse_symlink_root(base: &Path, declared_rel_path: &Path) -> Result<PathBuf, StageError> {
+    let mut root = base.to_path_buf();
+    if fs::symlink_metadata(&root)?.file_type().is_symlink() {
+        return Err(StageError::SymlinkRoot(root));
     }
-    Ok(())
+    for component in declared_rel_path.components() {
+        root.push(component);
+        if fs::symlink_metadata(&root)?.file_type().is_symlink() {
+            return Err(StageError::SymlinkRoot(root));
+        }
+    }
+    Ok(root)
 }
 
 fn declared_filetree_basename(declared_rel_path: &Path) -> Result<String, StageError> {
@@ -1001,6 +1006,147 @@ mod sweep_tests {
             fs::read_dir(stage_dir).unwrap().count(),
             0,
             "the symlink target must not produce staged ciphertext"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn portable_intermediate_symlink_is_refused_before_staging_target_bytes() {
+        use std::os::unix::fs::symlink;
+
+        let src = tempdir("intermediate-link-src");
+        let target = tempdir("intermediate-link-target");
+        fs::write(target.join("secret.txt"), b"outside-intermediate-secret").unwrap();
+        symlink(&target, src.join("link")).unwrap();
+        let plan = crate::catalog::plan(
+            r#"{"schema_version":1,"module_id":"m","entries":[
+                {"entry_id":"m/file","class":"portable","mechanism":"filetree","path":"link/secret.txt"}
+            ]}"#,
+        )
+        .unwrap();
+        let bmk = [0x42u8; 32];
+        let stage_dir = tempdir("intermediate-link-stage");
+        let staging = Staging {
+            bmk: &bmk,
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            key_epoch: 0,
+            dir: stage_dir.clone(),
+        };
+        let minted = std::cell::Cell::new(0u128);
+        let mut ids = || {
+            let next = minted.get() + 1;
+            minted.set(next);
+            next.to_le_bytes()
+        };
+
+        let err = staging
+            .capture_filetrees(&plan, CaptureRoots::data(&src), &mut ids, None)
+            .expect_err("an intermediate symlink must stop the generation");
+        assert!(
+            matches!(err, StageError::SymlinkRoot(ref path) if path == &src.join("link")),
+            "the refusal must identify the offending component, got {err:?}"
+        );
+        assert_eq!(minted.get(), 0, "the symlink target must not be sealed");
+        assert_eq!(
+            fs::read_dir(stage_dir).unwrap().count(),
+            0,
+            "the symlink target must not produce staged ciphertext"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn portable_deep_intermediate_symlink_checks_every_component() {
+        use std::os::unix::fs::symlink;
+
+        let src = tempdir("deep-link-src");
+        fs::create_dir_all(src.join("a/b")).unwrap();
+        let target = tempdir("deep-link-target");
+        fs::create_dir_all(target.join("c")).unwrap();
+        fs::write(target.join("c/secret.txt"), b"outside-deep-secret").unwrap();
+        symlink(&target, src.join("a/b/link")).unwrap();
+        let plan = crate::catalog::plan(
+            r#"{"schema_version":1,"module_id":"m","entries":[
+                {"entry_id":"m/file","class":"portable","mechanism":"filetree","path":"a/b/link/c/secret.txt"}
+            ]}"#,
+        )
+        .unwrap();
+        let bmk = [0x42u8; 32];
+        let stage_dir = tempdir("deep-link-stage");
+        let staging = Staging {
+            bmk: &bmk,
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            key_epoch: 0,
+            dir: stage_dir.clone(),
+        };
+        let minted = std::cell::Cell::new(0u128);
+        let mut ids = || {
+            let next = minted.get() + 1;
+            minted.set(next);
+            next.to_le_bytes()
+        };
+
+        let err = staging
+            .capture_filetrees(&plan, CaptureRoots::data(&src), &mut ids, None)
+            .expect_err("a deep intermediate symlink must stop the generation");
+        assert!(
+            matches!(err, StageError::SymlinkRoot(ref path) if path == &src.join("a/b/link")),
+            "the refusal must identify the deep offending component, got {err:?}"
+        );
+        assert_eq!(minted.get(), 0, "the symlink target must not be sealed");
+        assert_eq!(
+            fs::read_dir(stage_dir).unwrap().count(),
+            0,
+            "the symlink target must not produce staged ciphertext"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn excluded_intermediate_symlink_remains_unwalked() {
+        use std::os::unix::fs::symlink;
+
+        let src = tempdir("excluded-intermediate-src");
+        fs::create_dir_all(src.join("portable")).unwrap();
+        fs::write(src.join("portable/visible.txt"), b"visible").unwrap();
+        fs::create_dir_all(src.join("excluded")).unwrap();
+        let target = tempdir("excluded-intermediate-target");
+        fs::write(target.join("secret.txt"), b"excluded-secret").unwrap();
+        symlink(&target, src.join("excluded/link")).unwrap();
+        let plan = crate::catalog::plan(
+            r#"{"schema_version":1,"module_id":"m","entries":[
+                {"entry_id":"m/portable","class":"portable","mechanism":"filetree","path":"portable"},
+                {"entry_id":"m/local","class":"device-local","mechanism":"filetree","path":"excluded/link/secret.txt"}
+            ]}"#,
+        )
+        .unwrap();
+        let bmk = [0x42u8; 32];
+        let stage_dir = tempdir("excluded-intermediate-stage");
+        let staging = Staging {
+            bmk: &bmk,
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            key_epoch: 0,
+            dir: stage_dir.clone(),
+        };
+        let mut n = 0u128;
+        let mut ids = || {
+            n += 1;
+            n.to_le_bytes()
+        };
+
+        let journal = staging
+            .capture_filetrees(&plan, CaptureRoots::data(&src), &mut ids, None)
+            .unwrap();
+        assert_eq!(journal.entries.len(), 1);
+        assert_eq!(journal.entries["m/portable"][0].path, "visible.txt");
+        assert!(!journal.entries.contains_key("m/local"));
+        assert_eq!(
+            fs::read_dir(stage_dir).unwrap().count(),
+            3,
+            "only the portable chunk and two journal files may be staged"
         );
     }
 
