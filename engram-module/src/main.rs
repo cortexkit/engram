@@ -2424,6 +2424,7 @@ impl EngramState {
                     last_token_hash: Some([0; 32]),
                     acquire_id: None,
                     ack_through_seq: 0,
+                    renewal_deadline_unix_ms: None,
                 };
                 store.put_lease_state(&row).map_err(store_error)?;
                 row
@@ -3027,6 +3028,7 @@ impl EngramState {
                 last_token_hash: Some([0; 32]),
                 acquire_id: None,
                 ack_through_seq: 0,
+                renewal_deadline_unix_ms: None,
             })
             .map_err(store_error)?;
         Ok(
@@ -3353,6 +3355,7 @@ impl EngramState {
                 last_token_hash: Some(base),
                 acquire_id: None,
                 ack_through_seq: 0,
+                renewal_deadline_unix_ms: None,
             })
             .map_err(store_error)?;
         Ok(
@@ -3638,25 +3641,28 @@ impl EngramState {
         rows: Vec<engram_store::LeaseRow>,
         target: &cloud::CloudTarget,
     ) {
-        let account_generation = match self.attest_reseed_session_index(target) {
-            Ok(generation) => generation,
-            Err(_) => {
-                let Some(ks) = self.enrollment() else {
-                    return;
-                };
-                let Ok(generation) = target.current_generation(&ks.account_id) else {
-                    return;
-                };
-                generation
-            }
-        };
         let Some(ks) = self.enrollment() else {
             return;
         };
-        for row in rows
-            .into_iter()
-            .filter(|row| row.state == engram_store::LeaseState::Active)
-        {
+        let account_generation = self
+            .attest_reseed_session_index(target)
+            .or_else(|_| {
+                target
+                    .current_generation(&ks.account_id)
+                    .map_err(|error| ("generation_unavailable".to_string(), format!("{error:?}")))
+            })
+            .ok();
+        for row in rows.into_iter().filter(|row| {
+            matches!(
+                row.state,
+                engram_store::LeaseState::Active | engram_store::LeaseState::Uncertain
+            )
+        }) {
+            let Some(generation) = account_generation.or_else(|| {
+                (row.state == engram_store::LeaseState::Uncertain).then_some(ks.account_generation)
+            }) else {
+                continue;
+            };
             let transport = session::lease_driver::CloudLeaseTransport {
                 target: target.clone(),
                 account_id: ks.account_id,
@@ -3664,12 +3670,20 @@ impl EngramState {
                 device_seed: ks.device_seed,
                 holder: ks.device_pseudonym,
                 control_head: ks.control_head,
-                account_generation,
+                account_generation: generation,
             };
             if let Ok(mut driver) =
                 session::lease_driver::LeaseDriver::load(store, row.session_ref, transport)
             {
-                if driver.renew(std::time::Instant::now()).is_ok() {
+                let now_unix_ms = session_wall_now_ms();
+                let renewal = match row.state {
+                    engram_store::LeaseState::Active => driver.renew(now_unix_ms),
+                    engram_store::LeaseState::Uncertain => driver.resume_renewal(now_unix_ms),
+                    _ => unreachable!("scheduler filter admits only renewable lease states"),
+                };
+                if renewal.is_ok()
+                    && driver.state().lease == engram_core::cloud::session_lease::LeaseState::Active
+                {
                     let _ = self.drive_session_writer(target, &ks, row.session_ref, false);
                 }
             }
@@ -10476,6 +10490,7 @@ mod tests {
                 last_token_hash: Some([0x52; 32]),
                 acquire_id: None,
                 ack_through_seq: 0,
+                renewal_deadline_unix_ms: Some(session_wall_now_ms().saturating_add(30_000)),
             })
             .unwrap();
         let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
@@ -10500,6 +10515,157 @@ mod tests {
         drop(cloud);
         drop(state);
         let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// Every arm starts with the same failed renewal send and differs only in
+    /// signed readback. Driving the production scheduler entry is essential:
+    /// a driver-only test would not catch an Active-only scheduler filter that
+    /// leaves the durable Uncertain recovery transition unreachable.
+    #[test]
+    fn session_scheduler_reconciles_failed_renewals_and_durable_deadlines() {
+        fn active_row(session_ref: [u8; 16], term: u64) -> engram_store::LeaseRow {
+            engram_store::LeaseRow {
+                session_ref,
+                state: engram_store::LeaseState::Active,
+                classification_blob: None,
+                classification_term: Some(term),
+                classification_token_hash: Some([0x62; 32]),
+                classification_cloud_durable: Some(true),
+                pub_ok: engram_store::LeasePubOk::Ok,
+                last_token_hash: Some([0x62; 32]),
+                acquire_id: None,
+                ack_through_seq: 0,
+                renewal_deadline_unix_ms: Some(session_wall_now_ms().saturating_add(30_000)),
+            }
+        }
+
+        fn status(holder: [u8; 16], term: u64, expiry_do_ms: u64) -> serde_json::Value {
+            json!({
+                "term": term,
+                "holder": hex16(&holder),
+                "expiryDoMs": expiry_do_ms,
+                "currentAcquireId": null,
+                "tokenSeq": 0,
+                "currentBlobB3": hex32(&[0; 32]),
+            })
+        }
+
+        // ARM 1: the renewal landed and only its response was lost. An expiry
+        // beyond the durable deadline restores Active, so the writer runs on
+        // this tick and remains schedulable on the next one.
+        {
+            let (path, state) = ceremony_test_state();
+            state.enroll(&json!({"localOnly": true})).unwrap();
+            let ks = state.enrollment().unwrap();
+            let store = state.store.as_ref().unwrap();
+            let session_ref = [0x61; 16];
+            store.put_lease_state(&active_row(session_ref, 3)).unwrap();
+            let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+            cloud.set_generation(7);
+            let target =
+                cloud::CloudTarget::new(cloud.base_url.clone(), "sim-test-jwt".into(), None);
+            cloud.queue_session_status(200, status(ks.device_pseudonym, 3, u64::MAX / 4));
+
+            state.session_scheduler_tick_with_target(&target);
+            let first = store.get_lease_state(session_ref).unwrap().unwrap();
+            assert_eq!(first.state, engram_store::LeaseState::Active);
+            assert_eq!(first.renewal_deadline_unix_ms, Some(u64::MAX / 4));
+            assert_eq!(
+                cloud.state_request_count(),
+                2,
+                "the reconciled Active lease must drive the writer after renewal"
+            );
+
+            cloud.queue_session_status(200, status(ks.device_pseudonym, 3, u64::MAX / 2));
+            state.session_scheduler_tick_with_target(&target);
+            assert_eq!(
+                cloud.state_request_count(),
+                4,
+                "an Active lease restored by readback must be driven again next tick"
+            );
+            assert_eq!(cloud.session_status_request_count(), 2);
+
+            drop(target);
+            drop(cloud);
+            drop(state);
+            let _ = std::fs::remove_dir_all(path);
+        }
+
+        // ARM 2 -- THE CONTROL: a higher term held by another writer proves
+        // this module lost authority. Restoring Active here would resurrect a
+        // stale writer, so the only safe transition is LocalOnly.
+        {
+            let (path, state) = ceremony_test_state();
+            state.enroll(&json!({"localOnly": true})).unwrap();
+            let ks = state.enrollment().unwrap();
+            let store = state.store.as_ref().unwrap();
+            let session_ref = [0x63; 16];
+            store.put_lease_state(&active_row(session_ref, 4)).unwrap();
+            let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+            cloud.set_generation(8);
+            let target =
+                cloud::CloudTarget::new(cloud.base_url.clone(), "sim-test-jwt".into(), None);
+            cloud.queue_session_status(200, status([0x64; 16], 5, u64::MAX / 2));
+
+            state.session_scheduler_tick_with_target(&target);
+            let row = store.get_lease_state(session_ref).unwrap().unwrap();
+            assert_eq!(row.state, engram_store::LeaseState::LocalOnly);
+            assert_eq!(row.renewal_deadline_unix_ms, None);
+            assert_eq!(
+                cloud.state_request_count(),
+                1,
+                "a writer that lost the lease must not enter the cloud writer"
+            );
+
+            drop(target);
+            drop(cloud);
+            drop(state);
+            let _ = std::fs::remove_dir_all(path);
+        }
+
+        // ARM 3: when both send and readback fail, uncertainty remains until
+        // the durable TTL deadline. The next scheduler tick reloads a fresh
+        // driver from the store, proving the deadline survives that restart.
+        {
+            let (path, state) = ceremony_test_state();
+            state.enroll(&json!({"localOnly": true})).unwrap();
+            let ks = state.enrollment().unwrap();
+            let store = state.store.as_ref().unwrap();
+            let session_ref = [0x65; 16];
+            store.put_lease_state(&active_row(session_ref, 6)).unwrap();
+            let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+            cloud.set_generation(9);
+            let target =
+                cloud::CloudTarget::new(cloud.base_url.clone(), "sim-test-jwt".into(), None);
+
+            state.session_scheduler_tick_with_target(&target);
+            let uncertain = store.get_lease_state(session_ref).unwrap().unwrap();
+            let deadline = uncertain
+                .renewal_deadline_unix_ms
+                .expect("failed renewal must persist its TTL deadline");
+            assert_eq!(uncertain.state, engram_store::LeaseState::Uncertain);
+            assert!(deadline > session_wall_now_ms());
+
+            state.session_scheduler_tick_with_target(&target);
+            let reloaded = store.get_lease_state(session_ref).unwrap().unwrap();
+            assert_eq!(reloaded.state, engram_store::LeaseState::Uncertain);
+            assert_eq!(reloaded.renewal_deadline_unix_ms, Some(deadline));
+            assert_eq!(cloud.session_status_request_count(), 2);
+
+            let mut expired = reloaded;
+            expired.renewal_deadline_unix_ms = Some(session_wall_now_ms().saturating_sub(1));
+            store.put_lease_state(&expired).unwrap();
+            state.session_scheduler_tick_with_target(&target);
+            let local = store.get_lease_state(session_ref).unwrap().unwrap();
+            assert_eq!(local.state, engram_store::LeaseState::LocalOnly);
+            assert_eq!(local.renewal_deadline_unix_ms, None);
+            assert_eq!(cloud.session_status_request_count(), 3);
+
+            drop(target);
+            drop(cloud);
+            drop(state);
+            let _ = std::fs::remove_dir_all(path);
+        }
     }
 
     fn chain_with_remote_advance(ks: &keystore::Keystore) -> (Vec<Vec<u8>>, [u8; 32]) {
@@ -13172,6 +13338,8 @@ mod tests {
     type SimIntents = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, [u8; 16]>>>;
     type SimProjection = std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
     type SimLeaseGenerations = std::sync::Arc<std::sync::Mutex<Vec<u32>>>;
+    type SimSessionStatuses =
+        std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<(u16, serde_json::Value)>>>;
 
     struct SimCloud {
         base_url: String,
@@ -13181,6 +13349,8 @@ mod tests {
         session_index_incomplete: std::sync::Arc<std::sync::atomic::AtomicBool>,
         session_roots_attests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         lease_generations: SimLeaseGenerations,
+        session_statuses: SimSessionStatuses,
+        session_status_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         /// Worker-token mints served, incremented on every `/device-auth` hit.
         mints: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         bearers: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -13231,6 +13401,10 @@ mod tests {
             let session_roots_attests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let lease_generations: SimLeaseGenerations =
                 std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let session_statuses: SimSessionStatuses =
+                std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+            let session_status_requests =
+                std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let mints = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let bearers = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let head = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -13253,6 +13427,8 @@ mod tests {
             let thread_session_index_incomplete = std::sync::Arc::clone(&session_index_incomplete);
             let thread_session_roots_attests = std::sync::Arc::clone(&session_roots_attests);
             let thread_lease_generations = std::sync::Arc::clone(&lease_generations);
+            let thread_session_statuses = std::sync::Arc::clone(&session_statuses);
+            let thread_session_status_requests = std::sync::Arc::clone(&session_status_requests);
             let thread_mints = std::sync::Arc::clone(&mints);
             let thread_bearers = std::sync::Arc::clone(&bearers);
             let thread_head = std::sync::Arc::clone(&head);
@@ -13277,6 +13453,8 @@ mod tests {
                             &thread_session_index_incomplete,
                             &thread_session_roots_attests,
                             &thread_lease_generations,
+                            &thread_session_statuses,
+                            &thread_session_status_requests,
                             &thread_mints,
                             &thread_bearers,
                             &thread_head,
@@ -13308,6 +13486,8 @@ mod tests {
                 session_index_incomplete,
                 session_roots_attests,
                 lease_generations,
+                session_statuses,
+                session_status_requests,
                 mints,
                 bearers,
                 head,
@@ -13401,6 +13581,18 @@ mod tests {
             self.lease_generations.lock().unwrap().clone()
         }
 
+        fn queue_session_status(&self, status: u16, body: serde_json::Value) {
+            self.session_statuses
+                .lock()
+                .unwrap()
+                .push_back((status, body));
+        }
+
+        fn session_status_request_count(&self) -> usize {
+            self.session_status_requests
+                .load(std::sync::atomic::Ordering::Acquire)
+        }
+
         /// Worker-token mints served. Each `CloudTarget` construction mints
         /// once, so this counts how many targets an operation built.
         fn mint_count(&self) -> usize {
@@ -13470,6 +13662,8 @@ mod tests {
         session_index_incomplete: &std::sync::Arc<std::sync::atomic::AtomicBool>,
         session_roots_attests: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
         lease_generations: &SimLeaseGenerations,
+        session_statuses: &SimSessionStatuses,
+        session_status_requests: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
         mints: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
         bearers: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         head: &SimPublishedHead,
@@ -13704,6 +13898,14 @@ mod tests {
                 }))
                 .unwrap(),
             )
+        } else if path.contains("/session/") && path.contains("/status") {
+            session_status_requests.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let (status, value) = session_statuses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or((503, json!({"code":"session_status_unavailable"})));
+            (status, serde_json::to_vec(&value).unwrap())
         } else if path.contains("/chain") {
             let mut body = Vec::new();
             for record in chain.lock().unwrap().iter() {
@@ -13727,8 +13929,36 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push(signed.account_generation);
+                let session_ref = path
+                    .split("sessionRef=")
+                    .nth(1)
+                    .and_then(|value| value.split('&').next())
+                    .and_then(hex_to_16)
+                    .unwrap_or([0; 16]);
+                let handle = engram_core::cloud::session_gateway::SessionHandle {
+                    handle_id: [0xA1; 16],
+                    authorization_seq: 1,
+                    signer_pseudonym: [0; 16],
+                    account_generation: signed.account_generation,
+                    op_class: signed.operation as u8,
+                    session_ref,
+                    request_digest: [0; 32],
+                    expiry_do_ms: u64::MAX / 4,
+                    handle_key_generation: 0,
+                    sig: [0; 64],
+                };
+                (
+                    200,
+                    serde_json::to_vec(&json!({"handle": hex_bytes(&handle.to_bytes())})).unwrap(),
+                )
+            } else {
+                (409, br#"{"code":"simulated_lease_stop"}"#.to_vec())
             }
-            (409, br#"{"code":"simulated_lease_stop"}"#.to_vec())
+        } else if path.contains("/session/") && path.ends_with("/op") {
+            // The queued status is the durable post-mutation state; dropping
+            // this response reproduces a renewal that landed at the Session DO
+            // but whose caller sees only a transport failure.
+            (503, br#"{"code":"simulated_lease_response_lost"}"#.to_vec())
         } else if path.contains("/op") {
             // Test injection: yank a staged wire after intent binding so the
             // subsequent PUT loop exercises mid-stream staging_missing.
