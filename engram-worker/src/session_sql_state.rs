@@ -6,8 +6,8 @@
 //! transaction is committing.
 
 use engram_core::cloud::session_gateway::{
-    AcquireLedgerRow, BurnedHandle, DirtySet, ExecutionLedgerRow, GatewayState, Hydration,
-    PreparedDrain, SessionGateway, SessionRegisters, SessionRetiredOutboxEntry,
+    AcquireLedgerRow, BurnedHandle, DirtySet, ExecutionLedgerRow, GatewayState, HeaderDelta,
+    Hydration, PreparedDrain, SessionGateway, SessionRegisters, SessionRetiredOutboxEntry,
     SettlementOutboxEntry,
 };
 use serde::{Deserialize, Serialize};
@@ -195,6 +195,118 @@ fn ensure_schema(sql: &SqlStorage) -> Result<()> {
 /// (the wasm32-only DO binding, which the host test target cannot construct).
 fn schema_ddl_required(schema_present: bool, bulk_reset: bool) -> bool {
     !schema_present || bulk_reset
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HeaderWrite {
+    ClearInterval,
+    InsertInterval {
+        ordinal: usize,
+        wire: Vec<u8>,
+    },
+    InsertArchive {
+        archive_id: [u8; 16],
+        ordinal: usize,
+        wire: Vec<u8>,
+    },
+}
+
+fn full_header_writes(view: &Hydration) -> Vec<HeaderWrite> {
+    let mut writes = Vec::with_capacity(
+        view.header_interval.len() + view.header_archives.values().map(Vec::len).sum::<usize>(),
+    );
+    writes.extend(
+        view.header_interval
+            .iter()
+            .enumerate()
+            .map(|(ordinal, wire)| HeaderWrite::InsertInterval {
+                ordinal,
+                wire: wire.clone(),
+            }),
+    );
+    for (archive_id, rows) in &view.header_archives {
+        writes.extend(
+            rows.iter()
+                .enumerate()
+                .map(|(ordinal, wire)| HeaderWrite::InsertArchive {
+                    archive_id: *archive_id,
+                    ordinal,
+                    wire: wire.clone(),
+                }),
+        );
+    }
+    writes
+}
+
+fn delta_header_writes(view: &Hydration, delta: &HeaderDelta) -> Result<Vec<HeaderWrite>> {
+    let mut writes = Vec::new();
+    // Archive rows cannot change after a fold. Incremental persistence therefore
+    // inserts only archives listed in the gateway's prepared delta.
+    for archive_id in &delta.archives_added {
+        let rows = view
+            .header_archives
+            .get(archive_id)
+            .ok_or_else(|| err("dirty session header archive is absent from snapshot"))?;
+        writes.extend(
+            rows.iter()
+                .enumerate()
+                .map(|(ordinal, wire)| HeaderWrite::InsertArchive {
+                    archive_id: *archive_id,
+                    ordinal,
+                    wire: wire.clone(),
+                }),
+        );
+    }
+
+    let interval_from = if delta.interval_replaced {
+        writes.push(HeaderWrite::ClearInterval);
+        0
+    } else if let Some(from) = delta.interval_appended_from {
+        from as usize
+    } else {
+        return Ok(writes);
+    };
+    if interval_from > view.header_interval.len() {
+        return Err(err("dirty session header interval is outside snapshot"));
+    }
+    writes.extend(
+        view.header_interval
+            .iter()
+            .enumerate()
+            .skip(interval_from)
+            .map(|(ordinal, wire)| HeaderWrite::InsertInterval {
+                ordinal,
+                wire: wire.clone(),
+            }),
+    );
+    Ok(writes)
+}
+
+fn persist_header_writes(sql: &SqlStorage, writes: Vec<HeaderWrite>) -> Result<()> {
+    for write in writes {
+        match write {
+            HeaderWrite::ClearInterval => exec(sql, "DELETE FROM header_interval", vec![])?,
+            HeaderWrite::InsertInterval { ordinal, wire } => exec(
+                sql,
+                "INSERT INTO header_interval(ordinal,wire) VALUES(?,?)",
+                vec![(ordinal as i64).into(), wire.into()],
+            )?,
+            HeaderWrite::InsertArchive {
+                archive_id,
+                ordinal,
+                wire,
+            } => exec(
+                sql,
+                "INSERT INTO header_archives(archive_id,ordinal,wire) VALUES(?,?,?)",
+                vec![
+                    archive_id.to_vec().into(),
+                    (ordinal as i64).into(),
+                    wire.into(),
+                ],
+            )?,
+        }
+    }
+    Ok(())
 }
 
 pub async fn load(state: &State) -> Result<GatewayState> {
@@ -442,26 +554,7 @@ fn persist_all(sql: &SqlStorage, view: &Hydration, payload: &[u8]) -> Result<()>
             )?;
         }
     }
-    for (ordinal, wire) in view.header_interval.iter().enumerate() {
-        exec(
-            sql,
-            "INSERT INTO header_interval(ordinal,wire) VALUES(?,?)",
-            vec![(ordinal as i64).into(), wire.clone().into()],
-        )?;
-    }
-    for (archive, rows) in &view.header_archives {
-        for (ordinal, wire) in rows.iter().enumerate() {
-            exec(
-                sql,
-                "INSERT INTO header_archives(archive_id,ordinal,wire) VALUES(?,?,?)",
-                vec![
-                    archive.to_vec().into(),
-                    (ordinal as i64).into(),
-                    wire.clone().into(),
-                ],
-            )?;
-        }
-    }
+    persist_header_writes(sql, full_header_writes(view))?;
     for (id_key, row) in &view.burned_handles {
         exec(sql, "INSERT INTO burned_handles(handle_id,authorization_seq,signer_pseudonym,burned_at_ms) VALUES(?,?,?,?)", vec![id_key.to_vec().into(), be(row.authorization_seq).into(), row.signer_pseudonym.to_vec().into(), be(row.burned_at_do_ms).into()])?;
     }
@@ -528,30 +621,7 @@ fn persist_delta(
             }
         }
     }
-    if dirty.headers {
-        exec(sql, "DELETE FROM header_interval", vec![])?;
-        exec(sql, "DELETE FROM header_archives", vec![])?;
-        for (ordinal, wire) in view.header_interval.iter().enumerate() {
-            exec(
-                sql,
-                "INSERT INTO header_interval(ordinal,wire) VALUES(?,?)",
-                vec![(ordinal as i64).into(), wire.clone().into()],
-            )?;
-        }
-        for (archive, rows) in &view.header_archives {
-            for (ordinal, wire) in rows.iter().enumerate() {
-                exec(
-                    sql,
-                    "INSERT INTO header_archives(archive_id,ordinal,wire) VALUES(?,?,?)",
-                    vec![
-                        archive.to_vec().into(),
-                        (ordinal as i64).into(),
-                        wire.clone().into(),
-                    ],
-                )?;
-            }
-        }
-    }
+    persist_header_writes(sql, delta_header_writes(view, &dirty.headers)?)?;
     for id_key in &dirty.burned_handles {
         if let Some(row) = view.burned_handles.get(id_key) {
             exec(sql, "INSERT OR REPLACE INTO burned_handles(handle_id,authorization_seq,signer_pseudonym,burned_at_ms) VALUES(?,?,?,?)", vec![id_key.to_vec().into(), be(row.authorization_seq).into(), row.signer_pseudonym.to_vec().into(), be(row.burned_at_do_ms).into()])?;
@@ -656,7 +726,225 @@ fn emit_retirement(sql: &SqlStorage, row: &SessionRetiredOutboxEntry) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engram_core::cloud::session_gateway::SessionGateway;
+    use engram_core::cloud::session_gateway::{HeaderDelta, SessionGateway};
+    use engram_core::cloud::token::{AncestryHeader, TokenBody, TokenHints, TOKEN_FMT};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct HeaderTables {
+        interval: BTreeMap<usize, Vec<u8>>,
+        archives: BTreeMap<[u8; 16], BTreeMap<usize, Vec<u8>>>,
+    }
+
+    impl HeaderTables {
+        fn apply(&mut self, writes: Vec<HeaderWrite>) {
+            for write in writes {
+                match write {
+                    HeaderWrite::ClearInterval => self.interval.clear(),
+                    HeaderWrite::InsertInterval { ordinal, wire } => {
+                        assert!(self.interval.insert(ordinal, wire).is_none());
+                    }
+                    HeaderWrite::InsertArchive {
+                        archive_id,
+                        ordinal,
+                        wire,
+                    } => {
+                        assert!(self
+                            .archives
+                            .entry(archive_id)
+                            .or_default()
+                            .insert(ordinal, wire)
+                            .is_none());
+                    }
+                }
+            }
+        }
+
+        fn from_full(view: &Hydration) -> Self {
+            let mut tables = Self::default();
+            tables.apply(full_header_writes(view));
+            tables
+        }
+
+        fn hydrate(&self) -> Hydration {
+            Hydration {
+                header_interval: self.interval.values().cloned().collect(),
+                header_archives: self
+                    .archives
+                    .iter()
+                    .map(|(archive_id, rows)| (*archive_id, rows.values().cloned().collect()))
+                    .collect(),
+                ..Default::default()
+            }
+        }
+    }
+
+    fn test_header(token_seq: u64) -> Vec<u8> {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let body = TokenBody {
+            fmt: TOKEN_FMT,
+            account_id: [1; 16],
+            session_ref: [2; 16],
+            term: 1,
+            account_generation: 1,
+            holder: [3; 16],
+            token_seq,
+            predecessor_token_hash: [0; 32],
+            control_head: [4; 32],
+            lineage_id: [5; 16],
+            last_seq: token_seq,
+            fence_epoch: 1,
+            folded_commit: None,
+            tails: Vec::new(),
+            hints: TokenHints {
+                segment_id: [6; 16],
+                end_offset: token_seq,
+                end_hash: [8; 32],
+            },
+        };
+        AncestryHeader::sign(body.header_body().unwrap(), [9; 32], None, &key)
+            .unwrap()
+            .canonical_bytes()
+            .unwrap()
+    }
+
+    fn append_header(view: &mut Hydration, token_seq: u64) -> HeaderDelta {
+        let ordinal = view.header_interval.len() as u32;
+        view.header_interval.push(test_header(token_seq));
+        HeaderDelta {
+            interval_appended_from: Some(ordinal),
+            ..Default::default()
+        }
+    }
+
+    fn fold_header(view: &mut Hydration, archive_id: [u8; 16], token_seq: u64) -> HeaderDelta {
+        let archived = std::mem::take(&mut view.header_interval);
+        view.header_archives.insert(archive_id, archived);
+        view.header_interval.push(test_header(token_seq));
+        HeaderDelta {
+            interval_replaced: true,
+            archives_added: BTreeSet::from([archive_id]),
+            ..Default::default()
+        }
+    }
+
+    fn apply_and_compare_full(tables: &mut HeaderTables, view: &Hydration, delta: &HeaderDelta) {
+        tables.apply(delta_header_writes(view, delta).unwrap());
+        assert_eq!(*tables, HeaderTables::from_full(view));
+    }
+
+    #[test]
+    fn ordinary_header_delta_is_one_insert_and_zero_deletes() {
+        let existing_archive = [0xA0; 16];
+        let mut view = Hydration {
+            header_interval: vec![test_header(1), test_header(2)],
+            header_archives: BTreeMap::from([(
+                existing_archive,
+                vec![test_header(10), test_header(11)],
+            )]),
+            ..Default::default()
+        };
+        let delta = append_header(&mut view, 3);
+        let writes = delta_header_writes(&view, &delta).unwrap();
+        let inserts = writes
+            .iter()
+            .filter(|write| matches!(write, HeaderWrite::InsertInterval { .. }))
+            .count();
+        let deletes = writes
+            .iter()
+            .filter(|write| matches!(write, HeaderWrite::ClearInterval))
+            .count();
+        let archive_writes = writes
+            .iter()
+            .filter(|write| matches!(write, HeaderWrite::InsertArchive { .. }))
+            .count();
+
+        assert!(inserts >= 1, "ordinary header delta did not run");
+        assert_eq!(inserts, 1, "ordinary CAS rewrote prior interval rows");
+        assert_eq!(deletes, 0, "ordinary CAS cleared the live interval");
+        assert_eq!(archive_writes, 0, "ordinary CAS rewrote archive rows");
+    }
+
+    #[test]
+    fn fold_header_delta_writes_only_one_new_archive() {
+        let prior_archive = [0xA0; 16];
+        let new_archive = [0xB0; 16];
+        let prior_rows = vec![test_header(1), test_header(2)];
+        let mut view = Hydration {
+            header_interval: vec![test_header(3), test_header(4)],
+            header_archives: BTreeMap::from([(prior_archive, prior_rows.clone())]),
+            ..Default::default()
+        };
+        let mut tables = HeaderTables::from_full(&view);
+        let delta = fold_header(&mut view, new_archive, 5);
+        let writes = delta_header_writes(&view, &delta).unwrap();
+        let touched_archives: BTreeSet<_> = writes
+            .iter()
+            .filter_map(|write| match write {
+                HeaderWrite::InsertArchive { archive_id, .. } => Some(*archive_id),
+                _ => None,
+            })
+            .collect();
+        let interval_deletes = writes
+            .iter()
+            .filter(|write| matches!(write, HeaderWrite::ClearInterval))
+            .count();
+
+        assert!(
+            !touched_archives.is_empty(),
+            "fold archive delta did not run"
+        );
+        assert_eq!(
+            touched_archives,
+            BTreeSet::from([new_archive]),
+            "fold touched an archive other than the one it created"
+        );
+        assert_eq!(
+            interval_deletes, 1,
+            "fold must replace the live interval once"
+        );
+        tables.apply(writes);
+        assert_eq!(
+            tables.archives[&prior_archive]
+                .values()
+                .cloned()
+                .collect::<Vec<_>>(),
+            prior_rows,
+            "fold changed a pre-existing archive"
+        );
+        assert_eq!(tables, HeaderTables::from_full(&view));
+    }
+
+    #[test]
+    fn session_header_delta_sequence_matches_full_rewrite_and_cold_load() {
+        let mut view = Hydration::default();
+        let mut delta_tables = HeaderTables::default();
+        let mut token_seq = 1;
+
+        for _ in 0..3 {
+            let delta = append_header(&mut view, token_seq);
+            apply_and_compare_full(&mut delta_tables, &view, &delta);
+            token_seq += 1;
+        }
+        let delta = fold_header(&mut view, [0xA0; 16], token_seq);
+        apply_and_compare_full(&mut delta_tables, &view, &delta);
+        token_seq += 1;
+        for _ in 0..2 {
+            let delta = append_header(&mut view, token_seq);
+            apply_and_compare_full(&mut delta_tables, &view, &delta);
+            token_seq += 1;
+        }
+        let delta = fold_header(&mut view, [0xB0; 16], token_seq);
+        apply_and_compare_full(&mut delta_tables, &view, &delta);
+        token_seq += 1;
+        let delta = append_header(&mut view, token_seq);
+        apply_and_compare_full(&mut delta_tables, &view, &delta);
+
+        let cold = delta_tables.hydrate();
+        assert_eq!(cold, view, "cold hydration changed persisted header bytes");
+        let reloaded = SessionGateway::load(GatewayState::from_hydration(cold.clone())).unwrap();
+        assert_eq!(reloaded.snapshot(), cold);
+    }
 
     #[test]
     fn hydration_roundtrip_preserves_session_tables() {

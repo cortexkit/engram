@@ -430,12 +430,50 @@ pub mod state {
     use super::*;
     use serde::{Deserialize, Serialize};
 
+    /// Coalesced persistence intent for append-only ancestry headers.
+    ///
+    /// The worker uses this delta to persist only newly appended interval rows
+    /// and newly sealed archives while the gateway remains free of storage I/O.
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct HeaderDelta {
+        /// Earliest live-interval ordinal appended since the previous drain.
+        pub interval_appended_from: Option<u32>,
+        /// Set when a fold operation replaces the durable live interval, so the
+        /// worker persists the replacement instead of appending rows to the old one.
+        pub interval_replaced: bool,
+        /// Immutable archives created since the previous drain.
+        pub archives_added: BTreeSet<[u8; 16]>,
+    }
+
+    impl HeaderDelta {
+        pub fn is_empty(&self) -> bool {
+            self.interval_appended_from.is_none()
+                && !self.interval_replaced
+                && self.archives_added.is_empty()
+        }
+
+        pub(super) fn append_interval(&mut self, ordinal: u32) {
+            if !self.interval_replaced {
+                self.interval_appended_from = Some(
+                    self.interval_appended_from
+                        .map_or(ordinal, |from| from.min(ordinal)),
+                );
+            }
+        }
+
+        pub(super) fn replace_interval_with_fold(&mut self, archive_id: [u8; 16]) {
+            self.interval_appended_from = None;
+            self.interval_replaced = true;
+            self.archives_added.insert(archive_id);
+        }
+    }
+
     #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
     pub struct DirtySet {
         pub registers: bool,
         pub current_token: bool,
         pub predecessor_token: bool,
-        pub headers: bool,
+        pub headers: HeaderDelta,
         pub burned_handles: BTreeSet<[u8; 16]>,
         pub execution_ledger: BTreeSet<u64>,
         pub acquire_ledger: BTreeSet<[u8; 16]>,
@@ -450,7 +488,7 @@ pub mod state {
                 && !self.registers
                 && !self.current_token
                 && !self.predecessor_token
-                && !self.headers
+                && self.headers.is_empty()
                 && self.burned_handles.is_empty()
                 && self.execution_ledger.is_empty()
                 && self.acquire_ledger.is_empty()
@@ -567,7 +605,7 @@ pub mod state {
     }
 }
 
-pub use state::{DirtySet, GatewayState, Hydration, PreparedDrain};
+pub use state::{DirtySet, GatewayState, HeaderDelta, Hydration, PreparedDrain};
 pub type SessionGatewayState = GatewayState;
 pub type SessionHydration = Hydration;
 
@@ -1300,6 +1338,7 @@ impl SessionGateway {
         self.state.registers.fence_epoch = header.body.fence_epoch;
         self.state.registers.last_cas_was_fold = request.fold_marker.is_some();
         let header_bytes = header.canonical_bytes().map_err(SessionError::Token)?;
+        let next_interval_ordinal = self.state.header_interval.len() as u32;
         if let Some(marker) = request.fold_marker {
             self.state.registers.cumulative_archive_index = marker
                 .cumulative_index
@@ -1313,14 +1352,21 @@ impl SessionGateway {
             self.state
                 .header_archives
                 .insert(marker.archive.object_id, archived_interval);
+            self.state
+                .dirty
+                .headers
+                .replace_interval_with_fold(marker.archive.object_id);
             self.state.header_interval.clear();
             self.state.header_interval.push(header_bytes);
         } else {
             self.state.header_interval.push(header_bytes);
+            self.state
+                .dirty
+                .headers
+                .append_interval(next_interval_ordinal);
         }
         self.state.dirty.current_token = true;
         self.state.dirty.predecessor_token = true;
-        self.state.dirty.headers = true;
         self.state.dirty.registers = true;
         let current_union = self.state.registers.current_protected_union.clone();
         let predecessor_union = self.state.registers.predecessor_protected_union.clone();
@@ -2180,6 +2226,10 @@ mod tests {
         );
         let result = gateway.execute(&req, &op_body, &handle, &device.verifying_key(), 0);
         assert_eq!(result, Ok(SessionResult::TokenCasAccepted { token_seq: 1 }));
+        let header_delta = &gateway.prepared_drain().dirty.headers;
+        assert_eq!(header_delta.interval_appended_from, Some(0));
+        assert!(!header_delta.interval_replaced);
+        assert!(header_delta.archives_added.is_empty());
         assert_eq!(
             gateway.process(&request_wire(&req, &handle, &op_body), 20),
             Ok(SessionResult::TokenCasAccepted { token_seq: 1 })
@@ -2314,6 +2364,10 @@ mod tests {
             Some(&vec![archived_header])
         );
         assert_eq!(snapshot.header_interval, vec![new_header]);
+        let header_delta = &gateway.prepared_drain().dirty.headers;
+        assert_eq!(header_delta.interval_appended_from, None);
+        assert!(header_delta.interval_replaced);
+        assert_eq!(header_delta.archives_added, BTreeSet::from([archive_id]));
         SessionGateway::load(GatewayState::from_hydration(snapshot)).unwrap();
     }
 
