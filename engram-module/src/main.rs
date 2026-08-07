@@ -338,6 +338,10 @@ impl ModuleConfig {
     }
 }
 
+/// Serializes the pending-row and keystore commits so concurrent enrollment
+/// requests cannot bind one ceremony's derivation seed to another's keystore.
+static GENESIS_CEREMONY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Module state served over the wire. The store opens from the
 /// HELLO_ACK's resolved descriptor (managed storage, fleet pattern);
 /// absent managed storage the module serves status without
@@ -1276,8 +1280,52 @@ impl EngramState {
                 "no managed storage: keystore has no home".into(),
             ));
         };
-        if kf.exists() {
-            return Err(("already_enrolled".into(), "this device already holds an enrollment; unenroll is an explicit destructive operation".into()));
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        let _ceremony_guard = GENESIS_CEREMONY_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pending = store.pending_recovery_confirm().map_err(store_error)?;
+        if let Some(ks) = kf
+            .load()
+            .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?
+        {
+            if ks.genesis_recovery_confirmed {
+                if pending
+                    .as_ref()
+                    .is_some_and(|row| row.account_id == ks.account_id && row.key_epoch == 0)
+                {
+                    store
+                        .clear_pending_recovery_confirm()
+                        .map_err(store_error)?;
+                }
+                return Err(("already_enrolled".into(), "this device already holds a confirmed enrollment; unenroll is an explicit destructive operation".into()));
+            }
+            return match pending {
+                Some(ref row) if row.account_id == ks.account_id && row.key_epoch == 0 => {
+                    pending_genesis_response(&ks, row)
+                }
+                Some(_) => Err((
+                    "already_enrolled".into(),
+                    "this device already holds an enrollment with a different recovery confirmation pending".into(),
+                )),
+                None => Err((
+                    "recovery_confirmation_pending".into(),
+                    "this legacy enrollment has no journalled derivation seed, so its recovery code cannot be displayed again; confirm only from the originally recorded code"
+                        .into(),
+                )),
+            };
+        }
+
+        // A pending row without a keystore has no durable wrapper to preserve.
+        // It is the harmless pre-commit side of a crashed ceremony, so a fresh
+        // attempt may replace it before choosing its own device-keyed material.
+        if pending.is_some() {
+            store
+                .clear_pending_recovery_confirm()
+                .map_err(store_error)?;
         }
         let adopted_account = if params["localOnly"].as_bool() == Some(true) {
             None
@@ -1299,29 +1347,40 @@ impl EngramState {
             Some(account_id_from_jwt_sub(&jwt)?)
         };
         let rand = |n: usize| {
-            let mut v = vec![0u8; n];
-            getrandom::getrandom(&mut v).expect("OS CSPRNG");
-            v
+            let mut value = vec![0u8; n];
+            getrandom::getrandom(&mut value).expect("OS CSPRNG");
+            value
         };
-        let to16 = |v: Vec<u8>| -> [u8; 16] { v.try_into().unwrap() };
-        let to32 = |v: Vec<u8>| -> [u8; 32] { v.try_into().unwrap() };
+        let to16 = |value: Vec<u8>| -> [u8; 16] { value.try_into().unwrap() };
+        let to32 = |value: Vec<u8>| -> [u8; 32] { value.try_into().unwrap() };
         let account_id = adopted_account.unwrap_or_else(|| to16(rand(16)));
+        let keyset_id = to16(rand(16));
+        let device_seed = to32(rand(32));
+        let derivation_seed = to32(rand(32));
+        let code = derive_device_keyed_bytes(
+            GENESIS_DERIVATION_CONTEXT,
+            &device_seed,
+            &account_id,
+            &keyset_id,
+            &derivation_seed,
+            0,
+            b"recovery-code",
+        );
         let entropy = engram_core::account::GenesisEntropy {
             bmk: to32(rand(32)),
-            device_seed: to32(rand(32)),
+            device_seed,
             recovery_seed: to32(rand(32)),
-            code: to16(rand(16)),
+            code,
             device_pseudonym: to16(rand(16)),
-            keyset_id: to16(rand(16)),
+            keyset_id,
             wrapper_salt: to16(rand(16)),
             wrapper_nonce: rand(24).try_into().unwrap(),
             locator_salt: to32(rand(32)),
         };
-        let keyset_id = entropy.keyset_id;
         let device_pseudonym = entropy.device_pseudonym;
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_micros() as u64)
+            .map(|duration| duration.as_micros() as u64)
             .unwrap_or(0);
         let out = engram_core::account::create_account(
             account_id,
@@ -1329,40 +1388,49 @@ impl EngramState {
             engram_core::wrapper::ArgonParams::default(),
             ts,
         )
-        .map_err(|e| ("ceremony_failed".into(), format!("genesis ceremony: {e:?}")))?;
-        let control_head = engram_core::control::record_hash(&out.genesis);
-        kf.store_genesis(&out, account_id, keyset_id, device_pseudonym, control_head)
-            .map_err(|e| {
+        .map_err(|error| {
+            (
+                "ceremony_failed".into(),
+                format!("genesis ceremony: {error:?}"),
+            )
+        })?;
+        let normalized =
+            engram_core::wrapper::normalize_code(&out.recovery_code).map_err(|error| {
                 (
-                    "keystore_failed".into(),
-                    format!("persisting keystore: {e:?}"),
+                    "ceremony_failed".into(),
+                    format!("recovery code: {error:?}"),
                 )
             })?;
+        let pending = engram_store::PendingRecoveryConfirm {
+            account_id,
+            code_hash: *blake3::hash(normalized.as_bytes()).as_bytes(),
+            key_epoch: 0,
+            derivation_seed: Some(derivation_seed),
+        };
 
-        // The binding tuple the CKCRED engram-enable ceremony consumes
-        // (base64url-unpadded 32-byte fields, the mint contract's exact
-        // wire form): the human starts a login with intent=engram_enable
-        // carrying these, and the returned attestation authorizes the
-        // genesis + wrapper writes.
-        let wrapper_ct_hash = blake3::hash(&out.wrapper_wire);
-        let engram_binding = json!({
-            "wrapper_locator": engram_core::jwt::b64url_encode(&out.wrapper_locator),
-            "wrapper_ct_hash": engram_core::jwt::b64url_encode(wrapper_ct_hash.as_bytes()),
-            "genesis_hash": engram_core::jwt::b64url_encode(&control_head),
-        });
-
-        // The recovery code crosses the wire ONCE, here, to the caller
-        // who must show it and demand typed re-entry (S0.3 UX contract
-        // is the app layer's; this surface's contract is show-once).
-        Ok(json!({
-            "account": hex16(&account_id),
-            "accountUlid": engram_core::ulid::encode(account_id),
-            "engramBinding": engram_binding,
-            "devicePseudonym": hex16(&device_pseudonym),
-            "recoveryCode": out.recovery_code,
-            "wrapperLocator": out.wrapper_locator.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-            "cloud": "pending: wrapper + genesis upload run when the cloud plane deploys",
-        }))
+        // During enrollment, SQLite records only a non-secret PRF input;
+        // the keystore's device seed supplies the key for deriving the code.
+        // The pending row must commit first so a crash after the keystore write
+        // can reproduce the exact code needed to open the durable wrapper.
+        store
+            .put_pending_recovery_confirm(&pending)
+            .map_err(store_error)?;
+        let control_head = engram_core::control::record_hash(&out.genesis);
+        kf.store_genesis(&out, account_id, keyset_id, device_pseudonym, control_head)
+            .map_err(|error| {
+                (
+                    "keystore_failed".into(),
+                    format!("persisting keystore: {error:?}"),
+                )
+            })?;
+        let ks = kf
+            .load()
+            .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?
+            .ok_or((
+                "keystore_failed".into(),
+                "persisted enrollment disappeared".into(),
+            ))?;
+        pending_genesis_response(&ks, &pending)
     }
     fn enroll_request(
         &self,
@@ -1995,6 +2063,7 @@ impl EngramState {
                 .map(|(pk, ps)| (*pk, *ps))
                 .collect(),
             cloud_purged: false,
+            genesis_recovery_confirmed: true,
             account_generation: 0,
         };
         kf.store_recovered(&ks)
@@ -2040,6 +2109,12 @@ impl EngramState {
             return self.resume_rotation(&ks, kf, store, &target, wal);
         }
         if let Some(pending) = store.pending_recovery_confirm().map_err(store_error)? {
+            if pending.key_epoch == 0 {
+                return Err((
+                    "recovery_confirmation_pending".into(),
+                    "confirm the genesis recovery code before rotating account keys".into(),
+                ));
+            }
             return pending_rotation_response(&ks, &pending);
         }
         if ks.cloud_purged && cloud_target(params).is_some() {
@@ -2388,31 +2463,103 @@ impl EngramState {
             .store
             .as_ref()
             .ok_or(("no_storage".into(), "no managed storage".into()))?;
-        let pending = store
-            .pending_recovery_confirm()
-            .map_err(store_error)?
-            .ok_or((
-                "no_confirmation_pending".into(),
-                "no recovery-code confirmation is pending".into(),
-            ))?;
+        let kf = self
+            .keystore
+            .as_ref()
+            .ok_or(("no_storage".into(), "no keystore home".into()))?;
         let value = params["code"]
             .as_str()
             .or_else(|| params["recoveryCode"].as_str())
             .ok_or(("invalid_request".into(), "code is required".into()))?;
         let normalized = engram_core::wrapper::normalize_code(value)
-            .map_err(|e| ("recovery_code_invalid".into(), format!("{e:?}")))?;
+            .map_err(|error| ("recovery_code_invalid".into(), format!("{error:?}")))?;
+        let pending = store.pending_recovery_confirm().map_err(store_error)?;
+        let ks = kf
+            .load()
+            .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
+
+        let Some(pending) = pending else {
+            let Some(ks) = ks else {
+                return Err((
+                    "no_confirmation_pending".into(),
+                    "no recovery-code confirmation is pending".into(),
+                ));
+            };
+            if ks.genesis_recovery_confirmed {
+                return Err((
+                    "no_confirmation_pending".into(),
+                    "no recovery-code confirmation is pending".into(),
+                ));
+            }
+            engram_core::wrapper::open_wrapper(
+                value,
+                &ks.account_id,
+                &ks.keyset_id,
+                &ks.wrapper_wire,
+            )
+            .map_err(|_| {
+                (
+                    "recovery_code_mismatch".into(),
+                    "recovery code re-entry did not open the legacy genesis wrapper; enrollment remains unconfirmed"
+                        .into(),
+                )
+            })?;
+            kf.confirm_genesis_recovery(ks.account_id)
+                .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
+            return Ok(json!({
+                "complete": true,
+                "keyEpoch": 0,
+                "detail": "genesis recovery code confirmed",
+            }));
+        };
+
         if *blake3::hash(normalized.as_bytes()).as_bytes() != pending.code_hash {
             return Err((
                 "recovery_code_mismatch".into(),
-                "recovery code re-entry did not match; rotation remains unconfirmed".into(),
+                "recovery code re-entry did not match; recovery remains unconfirmed".into(),
             ));
+        }
+        if pending.key_epoch == 0 {
+            let ks = ks.ok_or((
+                "enrollment_state_invalid".into(),
+                "genesis confirmation exists without its keystore".into(),
+            ))?;
+            if ks.account_id != pending.account_id {
+                return Err((
+                    "enrollment_state_invalid".into(),
+                    "genesis confirmation belongs to another account".into(),
+                ));
+            }
+            engram_core::wrapper::open_wrapper(
+                value,
+                &ks.account_id,
+                &ks.keyset_id,
+                &ks.wrapper_wire,
+            )
+            .map_err(|_| {
+                (
+                    "recovery_code_mismatch".into(),
+                    "recovery code re-entry did not open the genesis wrapper; enrollment remains unconfirmed"
+                        .into(),
+                )
+            })?;
+            // Write the durable confirmation marker first. If SQLite cleanup
+            // fails, re-entry is idempotent and can finish deleting the row.
+            kf.confirm_genesis_recovery(ks.account_id)
+                .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
         }
         store
             .clear_pending_recovery_confirm()
             .map_err(store_error)?;
-        Ok(
-            json!({ "complete": true, "keyEpoch": pending.key_epoch, "detail": "revocation and key rotation confirmed" }),
-        )
+        Ok(json!({
+            "complete": true,
+            "keyEpoch": pending.key_epoch,
+            "detail": if pending.key_epoch == 0 {
+                "genesis recovery code confirmed"
+            } else {
+                "revocation and key rotation confirmed"
+            },
+        }))
     }
 
     fn purge(&self, params: &serde_json::Value) -> Result<serde_json::Value, (String, String)> {
@@ -3928,6 +4075,7 @@ impl EngramState {
     }
 }
 
+const GENESIS_DERIVATION_CONTEXT: &str = "engram/v1/device-keyed-genesis-resume";
 const ROTATION_DERIVATION_CONTEXT: &str = "engram/v1/device-keyed-rotation-resume";
 
 struct RotationMaterial {
@@ -3946,24 +4094,104 @@ impl Drop for RotationMaterial {
     }
 }
 
+fn derive_device_keyed_bytes<const N: usize>(
+    context: &str,
+    device_seed: &[u8; 32],
+    account_id: &[u8; 16],
+    keyset_id: &[u8; 16],
+    derivation_seed: &[u8; 32],
+    key_epoch: u32,
+    label: &[u8],
+) -> [u8; N] {
+    let mut key = blake3::derive_key(context, device_seed);
+    let mut hasher = blake3::Hasher::new_keyed(&key);
+    use zeroize::Zeroize;
+    key.zeroize();
+    hasher.update(account_id);
+    hasher.update(keyset_id);
+    hasher.update(&key_epoch.to_le_bytes());
+    hasher.update(derivation_seed);
+    hasher.update(label);
+    let mut output = [0u8; N];
+    hasher.finalize_xof().fill(&mut output);
+    output
+}
+
+fn derived_genesis_code(
+    device_seed: &[u8; 32],
+    account_id: &[u8; 16],
+    keyset_id: &[u8; 16],
+    derivation_seed: &[u8; 32],
+) -> String {
+    engram_core::wrapper::generate_code(&derive_device_keyed_bytes(
+        GENESIS_DERIVATION_CONTEXT,
+        device_seed,
+        account_id,
+        keyset_id,
+        derivation_seed,
+        0,
+        b"recovery-code",
+    ))
+}
+
+fn pending_genesis_response(
+    ks: &keystore::Keystore,
+    pending: &engram_store::PendingRecoveryConfirm,
+) -> Result<serde_json::Value, (String, String)> {
+    if pending.account_id != ks.account_id || pending.key_epoch != 0 {
+        return Err((
+            "enrollment_state_invalid".into(),
+            "pending recovery confirmation does not belong to this genesis ceremony".into(),
+        ));
+    }
+    let seed = pending.derivation_seed.ok_or((
+        "recovery_confirmation_pending".into(),
+        "the legacy enrollment recovery code was never journalled and cannot be displayed again"
+            .into(),
+    ))?;
+    let code = derived_genesis_code(&ks.device_seed, &ks.account_id, &ks.keyset_id, &seed);
+    let normalized = engram_core::wrapper::normalize_code(&code)
+        .map_err(|error| ("enrollment_state_invalid".into(), format!("{error:?}")))?;
+    if *blake3::hash(normalized.as_bytes()).as_bytes() != pending.code_hash {
+        return Err((
+            "enrollment_state_invalid".into(),
+            "pending recovery code no longer matches its device-keyed derivation".into(),
+        ));
+    }
+    let wrapper_ct_hash = blake3::hash(&ks.wrapper_wire);
+    Ok(json!({
+        "account": hex16(&ks.account_id),
+        "accountUlid": engram_core::ulid::encode(ks.account_id),
+        "engramBinding": {
+            "wrapper_locator": engram_core::jwt::b64url_encode(&ks.wrapper_locator),
+            "wrapper_ct_hash": engram_core::jwt::b64url_encode(wrapper_ct_hash.as_bytes()),
+            "genesis_hash": engram_core::jwt::b64url_encode(&ks.control_head),
+        },
+        "devicePseudonym": hex16(&ks.device_pseudonym),
+        "recoveryCode": code,
+        "wrapperLocator": hex32(&ks.wrapper_locator),
+        "cloud": "pending: wrapper + genesis upload run when the cloud plane deploys",
+        "complete": false,
+        "recoveryConfirmationRequired": true,
+        "detail": "type the recovery code again with engram.recovery_confirm before treating enrollment as complete",
+    }))
+}
+
 fn derive_rotation_bytes<const N: usize>(
     ks: &keystore::Keystore,
     derivation_seed: &[u8; 32],
     new_epoch: u32,
     label: &[u8],
 ) -> [u8; N] {
-    let mut key = blake3::derive_key(ROTATION_DERIVATION_CONTEXT, &ks.device_seed);
-    let mut hasher = blake3::Hasher::new_keyed(&key);
-    use zeroize::Zeroize;
-    key.zeroize();
-    hasher.update(&ks.account_id);
-    hasher.update(&ks.keyset_id);
-    hasher.update(&new_epoch.to_le_bytes());
-    hasher.update(derivation_seed);
-    hasher.update(label);
-    let mut output = [0u8; N];
-    hasher.finalize_xof().fill(&mut output);
-    output
+    derive_device_keyed_bytes(
+        ROTATION_DERIVATION_CONTEXT,
+        &ks.device_seed,
+        &ks.account_id,
+        &ks.keyset_id,
+        derivation_seed,
+        new_epoch,
+        label,
+    )
 }
 
 fn derived_rotation_code(
@@ -6093,6 +6321,7 @@ impl EngramState {
                 .map(|(pk, ps)| (*pk, *ps))
                 .collect(),
             cloud_purged: false,
+            genesis_recovery_confirmed: true,
             account_generation: 0,
         };
         kf.store_recovered(&ks)
@@ -13439,6 +13668,7 @@ mod tests {
             wrapper_wire: Vec::new(),
             roster_devices: Vec::new(),
             cloud_purged: false,
+            genesis_recovery_confirmed: true,
             account_generation: 0,
         }
     }
@@ -13573,6 +13803,7 @@ mod tests {
             wrapper_wire: Vec::new(),
             roster_devices: Vec::new(),
             cloud_purged: false,
+            genesis_recovery_confirmed: true,
             account_generation: 0,
         };
         let generation = engram_store::GenerationRow {
@@ -15230,6 +15461,9 @@ mod tests {
         let (approver_path, approver) = ceremony_test_state();
         let enrolled = approver.enroll(&json!({"localOnly": true})).unwrap();
         let account_id = enrolled["account"].as_str().unwrap().to_string();
+        approver
+            .recovery_confirm(&json!({"recoveryCode": enrolled["recoveryCode"]}))
+            .unwrap();
         let genesis = approver.enrollment().unwrap().genesis_wire.clone();
         let (new_path, new) = ceremony_test_state();
         let request = new
@@ -15677,6 +15911,104 @@ mod tests {
         assert!(store.pending_purge().unwrap().is_none());
 
         fixture.cleanup();
+    }
+
+    #[test]
+    fn lost_genesis_response_retries_with_identical_recovery_code() {
+        let (path, state) = ceremony_test_state();
+        let params = json!({ "localOnly": true });
+
+        // Treat the first successful return as the response that was lost after
+        // the keystore commit. A retry must reproduce that wrapper's exact code.
+        let first = state.enroll(&params).unwrap();
+        let first_code = first["recoveryCode"].as_str().unwrap().to_string();
+        let pending = state
+            .store
+            .as_ref()
+            .unwrap()
+            .pending_recovery_confirm()
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.key_epoch, 0);
+        assert!(pending.derivation_seed.is_some());
+        let retry = state.enroll(&params).unwrap();
+        assert_eq!(retry["recoveryCode"], json!(first_code));
+        assert_eq!(retry["engramBinding"], first["engramBinding"]);
+
+        let ks = state.enrollment().unwrap();
+        engram_core::wrapper::open_wrapper(
+            &first_code,
+            &ks.account_id,
+            &ks.keyset_id,
+            &ks.wrapper_wire,
+        )
+        .unwrap();
+        let confirmed = state
+            .recovery_confirm(&json!({ "recoveryCode": first_code }))
+            .unwrap();
+        assert_eq!(confirmed["complete"], json!(true));
+        assert!(state
+            .store
+            .as_ref()
+            .unwrap()
+            .pending_recovery_confirm()
+            .unwrap()
+            .is_none());
+        assert!(state.enrollment().unwrap().genesis_recovery_confirmed);
+        assert_eq!(state.enroll(&params).unwrap_err().0, "already_enrolled");
+
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn legacy_genesis_without_a_pending_seed_reports_confirmation_pending() {
+        let (path, state) = ceremony_test_state();
+        let params = json!({ "localOnly": true });
+        let enrolled = state.enroll(&params).unwrap();
+        let code = enrolled["recoveryCode"].as_str().unwrap().to_string();
+        state
+            .recovery_confirm(&json!({ "recoveryCode": code }))
+            .unwrap();
+
+        // Removing the newly added defaulted marker reproduces a pre-change
+        // keystore. No pending row remains, so there is no seed from which the
+        // module could honestly fabricate and redisplay the old code.
+        let keystore_path = state
+            .keystore
+            .as_ref()
+            .unwrap()
+            .data_dir()
+            .join("keystore.json");
+        let mut stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&keystore_path).unwrap()).unwrap();
+        stored
+            .as_object_mut()
+            .unwrap()
+            .remove("genesis_recovery_confirmed");
+        std::fs::write(&keystore_path, serde_json::to_vec_pretty(&stored).unwrap()).unwrap();
+        assert!(!state.enrollment().unwrap().genesis_recovery_confirmed);
+
+        let retry = state.enroll(&params).unwrap_err();
+        assert_eq!(retry.0, "recovery_confirmation_pending");
+        assert!(retry.1.contains("cannot be displayed again"));
+        assert!(state
+            .store
+            .as_ref()
+            .unwrap()
+            .pending_recovery_confirm()
+            .unwrap()
+            .is_none());
+
+        // A user who retained the original code can still confirm it against
+        // the durable wrapper; no absent derivation seed is invented.
+        let confirmed = state
+            .recovery_confirm(&json!({ "recoveryCode": code }))
+            .unwrap();
+        assert_eq!(confirmed["complete"], json!(true));
+        assert!(state.enrollment().unwrap().genesis_recovery_confirmed);
+        assert_eq!(state.enroll(&params).unwrap_err().0, "already_enrolled");
+
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

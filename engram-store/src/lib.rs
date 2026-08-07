@@ -704,9 +704,10 @@ pub struct PendingRecoveryConfirm {
     pub account_id: [u8; 16],
     pub code_hash: [u8; 32],
     pub key_epoch: u32,
-    /// Non-secret input to the device-keyed rotation derivation. Rows written
-    /// before migration 18 have no seed, so retries can report that confirmation
-    /// is pending but cannot regenerate a code that was never journaled.
+    /// Non-secret input to device-keyed recovery-code derivation. Key epoch zero
+    /// identifies genesis; positive epochs identify rotation. Rows written before
+    /// migration 18 have no seed, so retries report pending confirmation without
+    /// fabricating a code that was never journaled.
     pub derivation_seed: Option<[u8; 32]>,
 }
 

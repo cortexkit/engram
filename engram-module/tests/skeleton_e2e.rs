@@ -392,7 +392,7 @@ async fn enroll_and_backup_over_the_wire() {
     assert_eq!(body["result"]["enrolled"], serde_json::json!(false));
     assert_eq!(body["result"]["storeReady"], serde_json::json!(true));
 
-    // Enroll: a recovery code comes back exactly once.
+    // Enroll: a recovery code comes back and remains resumable until typed confirmation.
     let frame = route_request(
         &mut consumer,
         route_channel,
@@ -402,15 +402,36 @@ async fn enroll_and_backup_over_the_wire() {
     .await;
     assert_eq!(frame.header.ty, FrameType::Response);
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
-    let code = body["result"]["recoveryCode"].as_str().unwrap();
+    let code = body["result"]["recoveryCode"].as_str().unwrap().to_string();
     assert_eq!(code.len(), 34, "26+2 symbols in 7 dash-joined groups");
     let account = body["result"]["account"].as_str().unwrap().to_string();
 
-    // Second enroll refused.
+    // An uncertain-response retry returns the identical code, not fresh material.
     let frame = route_request(
         &mut consumer,
         route_channel,
         22,
+        serde_json::json!({ "method": "engram.enroll", "params": {"localOnly": true} }),
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Response);
+    let retry: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(retry["result"]["recoveryCode"], serde_json::json!(code));
+
+    let frame = route_request(
+        &mut consumer,
+        route_channel,
+        220,
+        serde_json::json!({ "method": "engram.recovery_confirm", "params": {"recoveryCode": code} }),
+    )
+    .await;
+    assert_eq!(frame.header.ty, FrameType::Response);
+
+    // Confirmation completes enrollment and prevents subsequent enrollment attempts.
+    let frame = route_request(
+        &mut consumer,
+        route_channel,
+        221,
         serde_json::json!({ "method": "engram.enroll", "params": {"localOnly": true} }),
     )
     .await;
