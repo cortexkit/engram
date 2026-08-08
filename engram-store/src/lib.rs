@@ -1689,6 +1689,28 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
+    /// Restore runs whose durable states can require boot-time recovery.
+    /// `committed` remains a candidate because that state is recorded before
+    /// the undo tree is retired; the filesystem decides whether that final
+    /// bookkeeping step was interrupted.
+    pub fn restore_recovery_candidates(&self) -> Result<Vec<[u8; 16]>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT DISTINCT restore_id FROM restore_journal
+                     WHERE state IN ('installing','installed','validated_offline','committed')
+                     ORDER BY restore_id",
+                )?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        fixed_bytes(row.get::<_, Vec<u8>>(0)?, "invalid restore id")
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .map_err(Into::into)
+    }
+
     // ---- cross-module unit restore ---------------------------------------
 
     /// Insert the run and its command id before the first owner network call.
@@ -3635,12 +3657,22 @@ mod tests {
     }
 
     #[test]
-    fn restore_journal_states_and_recovery_read() {
+    fn restore_journal_states_and_recovery_candidates() {
         let (_dir, s) = store();
         let rid = [7; 16];
         for (entry, state) in [("a", "committed"), ("b", "installed"), ("c", "prepared")] {
             s.put_restore_state(&RestoreRow {
                 restore_id: rid,
+                entry_id: entry.into(),
+                state: state.into(),
+                detail_blob: None,
+            })
+            .unwrap();
+        }
+        let terminal_rid = [8; 16];
+        for (entry, state) in [("a", "prepared"), ("b", "rolled_back")] {
+            s.put_restore_state(&RestoreRow {
+                restore_id: terminal_rid,
                 entry_id: entry.into(),
                 state: state.into(),
                 detail_blob: None,
@@ -3656,6 +3688,7 @@ mod tests {
             .map(|r| r.entry_id.as_str())
             .collect();
         assert_eq!(needs_rollback, vec!["b"]);
+        assert_eq!(s.restore_recovery_candidates().unwrap(), vec![rid]);
         // Unknown state is unrepresentable (CHECK constraint).
         let bad = s.put_restore_state(&RestoreRow {
             restore_id: rid,

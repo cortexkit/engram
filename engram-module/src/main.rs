@@ -82,12 +82,39 @@ const SESSION_FORK_PUBLISH_OP: &str = "session.fork_publish";
 const SESSION_RETIRE_OP: &str = "session.retire";
 const ROOTS_OP: &str = "engram.roots";
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RestoreJournalDetail {
+    paths: Option<Vec<String>>,
+    target_root: PathBuf,
+    keep_backup: bool,
+}
+
 /// Store-backed §9 restore journal: every state lands durably in the
 /// module store before the corresponding filesystem step.
 struct StoreJournal<'a> {
     store: &'a engram_store::EngramStore,
     restore_id: [u8; 16],
-    filter_paths: Option<Vec<String>>,
+    detail: RestoreJournalDetail,
+}
+
+struct StartupRecoverySource;
+
+struct RecoveredRestoreRun {
+    restore_id: [u8; 16],
+    rolled_back: Vec<String>,
+}
+
+impl engram_core::restore::ChunkSource for StartupRecoverySource {
+    fn fetch(
+        &self,
+        object: &engram_core::commit::ObjRef,
+        _object_type: engram_core::envelope::ObjectType,
+    ) -> Result<Vec<u8>, engram_core::restore::RestoreError> {
+        Err(engram_core::restore::RestoreError::ObjectCorrupt(
+            object.object_id,
+        ))
+    }
 }
 
 impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
@@ -108,10 +135,10 @@ impl engram_core::restore::RestoreJournal for StoreJournal<'_> {
                 restore_id: self.restore_id,
                 entry_id: entry_id.to_string(),
                 state: state_str.to_string(),
-                detail_blob: self.filter_paths.as_ref().map(|paths| {
-                    serde_json::to_vec(&json!({ "paths": paths }))
-                        .expect("restore filter metadata must serialize")
-                }),
+                detail_blob: Some(
+                    serde_json::to_vec(&self.detail)
+                        .expect("restore recovery metadata must serialize"),
+                ),
             })
             .expect("restore journal write must be durable");
     }
@@ -8486,6 +8513,121 @@ impl EngramState {
         }
     }
 
+    fn recover_pending_restore_runs(&self) -> Result<Vec<RecoveredRestoreRun>, ModuleError> {
+        let Some(store) = self.store.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let candidates = store.restore_recovery_candidates().map_err(|error| {
+            ModuleError::Message(format!("list restore recovery runs: {error}"))
+        })?;
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let data_dir = self
+            .keystore
+            .as_ref()
+            .ok_or_else(|| {
+                ModuleError::Message(
+                    "restore recovery requires the managed store's adjacent data directory".into(),
+                )
+            })?
+            .data_dir();
+        let source = StartupRecoverySource;
+        let mut recovered = Vec::new();
+
+        for restore_id in candidates {
+            let rows = store.restore_rows(restore_id).map_err(|error| {
+                ModuleError::Message(format!(
+                    "read restore run {} for recovery: {error}",
+                    hex16(&restore_id)
+                ))
+            })?;
+            let work_dir = data_dir.join("restore").join(hex16(&restore_id));
+            let needs_rollback = rows.iter().any(|row| {
+                matches!(
+                    row.state.as_str(),
+                    "installing" | "installed" | "validated_offline"
+                )
+            });
+            let committed_undo_exists = rows.iter().any(|row| {
+                row.state == "committed"
+                    && work_dir
+                        .join("undo")
+                        .join(row.entry_id.replace('/', "_"))
+                        .exists()
+            });
+            if !needs_rollback && !committed_undo_exists {
+                continue;
+            }
+
+            let mut details = rows.iter().map(|row| {
+                row.detail_blob
+                    .as_deref()
+                    .ok_or_else(|| {
+                        ModuleError::Message(format!(
+                            "restore run {} lacks recovery metadata",
+                            hex16(&restore_id)
+                        ))
+                    })
+                    .and_then(|blob| {
+                        serde_json::from_slice::<RestoreJournalDetail>(blob).map_err(|error| {
+                            ModuleError::Message(format!(
+                                "decode restore run {} recovery metadata: {error}",
+                                hex16(&restore_id)
+                            ))
+                        })
+                    })
+            });
+            let detail = details.next().transpose()?.ok_or_else(|| {
+                ModuleError::Message(format!(
+                    "restore run {} has no journal rows",
+                    hex16(&restore_id)
+                ))
+            })?;
+            for other in details {
+                if other? != detail {
+                    return Err(ModuleError::Message(format!(
+                        "restore run {} has inconsistent recovery metadata",
+                        hex16(&restore_id)
+                    )));
+                }
+            }
+
+            let targets = rows
+                .iter()
+                .map(|row| {
+                    (
+                        row.entry_id.clone(),
+                        detail.target_root.join(row.entry_id.replace('/', "_")),
+                    )
+                })
+                .collect();
+            let backup_dir = data_dir.join("restore-backups").join(hex16(&restore_id));
+            let run = engram_core::restore::RestoreRun {
+                targets,
+                work_dir,
+                source: &source,
+                retain_backup_dir: detail.keep_backup.then_some(backup_dir),
+            };
+            let mut journal = StoreJournal {
+                store,
+                restore_id,
+                detail,
+            };
+            let rolled_back = run.recover(&mut journal).map_err(|error| {
+                ModuleError::Message(format!(
+                    "recover restore run {}: {error:?}",
+                    hex16(&restore_id)
+                ))
+            })?;
+            recovered.push(RecoveredRestoreRun {
+                restore_id,
+                rolled_back,
+            });
+        }
+        Ok(recovered)
+    }
+
     /// At boot, remove generation-shaped staging directories that no ledger
     /// row can reach. Generation rows are committed only after the complete
     /// journal, so a missing row proves capture never crossed its commit point.
@@ -9162,7 +9304,11 @@ impl EngramState {
         let mut journal = StoreJournal {
             store,
             restore_id,
-            filter_paths: requested_paths.clone(),
+            detail: RestoreJournalDetail {
+                paths: requested_paths.clone(),
+                target_root: target_root.into(),
+                keep_backup,
+            },
         };
 
         let report = match run.prepare(&entries, &mut journal) {
@@ -10063,6 +10209,17 @@ where
         last_drain_skip_log: Default::default(),
     });
     state.refresh_health_cache();
+
+    // Recovery runs before request handling or either scheduler starts, so no
+    // capture or publish can run while pending journal entries are reconciled
+    // with the filesystem.
+    for recovered in state.recover_pending_restore_runs()? {
+        eprintln!(
+            "engram: recovered restore run {} (rolled back: {})",
+            hex16(&recovered.restore_id),
+            recovered.rolled_back.join(", ")
+        );
+    }
 
     // No request or scheduler task exists yet, so a generation-shaped
     // directory without a ledger row cannot be an in-flight capture.
@@ -12770,6 +12927,153 @@ mod tests {
         );
 
         drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    fn startup_restore_fixture(
+        restore_id: [u8; 16],
+        state: &str,
+        park_original: bool,
+        valid_detail: bool,
+    ) -> (
+        std::path::PathBuf,
+        cortexkit_store_types::StorageDescriptor,
+        std::path::PathBuf,
+    ) {
+        use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
+
+        let path = ceremony_test_dir();
+        std::fs::create_dir_all(&path).unwrap();
+        let descriptor = StorageDescriptor {
+            module_id: "engram-startup-restore-test".into(),
+            storage_namespace: "engram".into(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: path.join("store.db").to_string_lossy().into_owned(),
+            },
+        };
+        let store = engram_store::EngramStore::open(&descriptor).unwrap();
+        let entry_id = "configs/tree";
+        let live_entry = path.join("restore-target").join("configs_tree");
+        std::fs::create_dir_all(&live_entry).unwrap();
+        std::fs::write(live_entry.join("data.bin"), b"restored data").unwrap();
+        if park_original {
+            let undo_entry = path
+                .join("restore")
+                .join(hex16(&restore_id))
+                .join("undo")
+                .join("configs_tree");
+            std::fs::create_dir_all(&undo_entry).unwrap();
+            std::fs::write(undo_entry.join("data.bin"), b"pre-restore data").unwrap();
+        }
+        let detail_blob = if valid_detail {
+            Some(
+                serde_json::to_vec(&RestoreJournalDetail {
+                    paths: None,
+                    target_root: path.join("restore-target"),
+                    keep_backup: true,
+                })
+                .unwrap(),
+            )
+        } else {
+            Some(b"invalid".to_vec())
+        };
+        store
+            .put_restore_state(&engram_store::RestoreRow {
+                restore_id,
+                entry_id: entry_id.into(),
+                state: state.into(),
+                detail_blob,
+            })
+            .unwrap();
+        drop(store);
+        (path, descriptor, live_entry)
+    }
+
+    async fn drive_production_startup(descriptor: &cortexkit_store_types::StorageDescriptor) {
+        let ack_body = serde_json::to_vec(&json!({
+            "negotiated_ver": PROTOCOL_VERSION,
+            "subc_ops": [],
+            "subc_capabilities": [],
+            "storage": serde_json::to_value(descriptor).unwrap(),
+        }))
+        .unwrap();
+        let ack = Frame::build(
+            FrameType::HelloAck,
+            control_flags(),
+            0,
+            0,
+            HELLO_CORR,
+            ack_body,
+        )
+        .unwrap();
+        let (mut module_side, mut subc_side) = tokio::io::duplex(64 * 1024);
+        write_frame(&mut subc_side, &ack).await.unwrap();
+        subc_side.shutdown().await.unwrap();
+        let (writer, _reader) = mpsc::channel(EGRESS_BUFFER);
+        let config = ModuleConfig {
+            connection_file_path: std::path::PathBuf::from("unused-in-startup-test"),
+            module_id: DEFAULT_MODULE_ID.into(),
+        };
+
+        module_loop(&mut module_side, writer, &config)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn startup_rolls_back_installed_restore_to_pre_restore_bytes() {
+        let restore_id = [0xA1; 16];
+        let (path, descriptor, live_entry) =
+            startup_restore_fixture(restore_id, "installed", true, true);
+
+        drive_production_startup(&descriptor).await;
+
+        assert_eq!(
+            std::fs::read(live_entry.join("data.bin")).unwrap(),
+            b"pre-restore data",
+            "startup must put the parked pre-restore bytes back in the live tree"
+        );
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn startup_keeps_committed_restore_bytes_live() {
+        let restore_id = [0xA2; 16];
+        let (path, descriptor, live_entry) =
+            startup_restore_fixture(restore_id, "committed", true, true);
+
+        drive_production_startup(&descriptor).await;
+
+        assert_eq!(
+            std::fs::read(live_entry.join("data.bin")).unwrap(),
+            b"restored data",
+            "startup must never roll back a restore whose commit record is durable"
+        );
+        assert_eq!(
+            std::fs::read(
+                path.join("restore-backups")
+                    .join(hex16(&restore_id))
+                    .join("configs_tree")
+                    .join("data.bin")
+            )
+            .unwrap(),
+            b"pre-restore data",
+            "startup must finish retiring the committed run's undo tree"
+        );
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn startup_without_pending_restore_runs_leaves_completed_data_untouched() {
+        let restore_id = [0xA3; 16];
+        let (path, descriptor, live_entry) =
+            startup_restore_fixture(restore_id, "committed", false, false);
+        let before = std::fs::read(live_entry.join("data.bin")).unwrap();
+
+        drive_production_startup(&descriptor).await;
+
+        assert_eq!(std::fs::read(live_entry.join("data.bin")).unwrap(), before);
         let _ = std::fs::remove_dir_all(path);
     }
 
