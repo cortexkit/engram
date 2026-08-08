@@ -443,6 +443,16 @@ const MIGRATIONS: &[Migration] = &[
         );
         "#,
     },
+    Migration {
+        version: 21,
+        statements: r#"
+        -- NULL identifies a legacy run whose resolved participant plan was not
+        -- recorded. Such a run may already contain a landed owner outcome, so
+        -- callers must refuse it rather than guess which plan produced it.
+        ALTER TABLE restore_unit_runs ADD COLUMN participant_plan_digest BLOB
+            CHECK (participant_plan_digest IS NULL OR length(participant_plan_digest) = 32);
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -658,8 +668,9 @@ pub struct RestoreRow {
     pub detail_blob: Option<Vec<u8>>,
 }
 
-/// Durable cross-module restore run. The command id is persisted before any
-/// owner call so a response-loss retry can safely replay the same run.
+/// Durable cross-module restore run. The command id and resolved participant
+/// plan digest are persisted before any owner call so a response-loss retry can
+/// safely replay only the same run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreUnitRow {
     pub run_id: [u8; 16],
@@ -667,6 +678,7 @@ pub struct RestoreUnitRow {
     pub unit_id: String,
     pub generation: u64,
     pub command_id: [u8; 16],
+    pub participant_plan_digest: Option<[u8; 32]>,
     pub state: String,
     pub owner_outcomes_json: Vec<u8>,
     pub created_at: i64,
@@ -1718,15 +1730,16 @@ impl EngramStore {
         self.inner.with_conn_fenced(|conn| {
             conn.execute(
                 "INSERT INTO restore_unit_runs
-                 (run_id, kind, unit_id, generation, command_id, state,
-                  owner_outcomes_json, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 (run_id, kind, unit_id, generation, command_id,
+                  participant_plan_digest, state, owner_outcomes_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     row.run_id,
                     row.kind,
                     row.unit_id,
                     row.generation as i64,
                     row.command_id,
+                    row.participant_plan_digest,
                     row.state,
                     row.owner_outcomes_json,
                     row.created_at,
@@ -1745,8 +1758,8 @@ impl EngramStore {
             .with_conn(|conn| {
                 let row = conn
                     .query_row(
-                        "SELECT kind, unit_id, generation, command_id, state,
-                            owner_outcomes_json, created_at
+                        "SELECT kind, unit_id, generation, command_id,
+                            participant_plan_digest, state, owner_outcomes_json, created_at
                      FROM restore_unit_runs WHERE run_id = ?1",
                         params![run_id],
                         |row| {
@@ -1754,14 +1767,19 @@ impl EngramStore {
                                 .get::<_, Vec<u8>>(3)?
                                 .try_into()
                                 .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                            let participant_plan_digest = row
+                                .get::<_, Option<Vec<u8>>>(4)?
+                                .map(|bytes| fixed_bytes(bytes, "invalid participant plan digest"))
+                                .transpose()?;
                             Ok((
                                 row.get::<_, String>(0)?,
                                 row.get::<_, String>(1)?,
                                 row.get::<_, i64>(2)? as u64,
                                 command,
-                                row.get::<_, String>(4)?,
-                                row.get::<_, Vec<u8>>(5)?,
-                                row.get::<_, i64>(6)?,
+                                participant_plan_digest,
+                                row.get::<_, String>(5)?,
+                                row.get::<_, Vec<u8>>(6)?,
+                                row.get::<_, i64>(7)?,
                             ))
                         },
                     )
@@ -1772,6 +1790,7 @@ impl EngramStore {
                         unit_id,
                         generation,
                         command_id,
+                        participant_plan_digest,
                         state,
                         owner_outcomes_json,
                         created_at,
@@ -1782,6 +1801,7 @@ impl EngramStore {
                             unit_id,
                             generation,
                             command_id,
+                            participant_plan_digest,
                             state,
                             owner_outcomes_json,
                             created_at,
@@ -3612,6 +3632,7 @@ mod tests {
             unit_id: "s-1".into(),
             generation: 7,
             command_id: [2; 16],
+            participant_plan_digest: Some([3; 32]),
             state: "persisted".into(),
             owner_outcomes_json: b"[]".to_vec(),
             created_at: 11,
@@ -3619,10 +3640,57 @@ mod tests {
         s.create_restore_unit_run(&row).unwrap();
         let loaded = s.restore_unit_run([1; 16]).unwrap().unwrap();
         assert_eq!(loaded.command_id, [2; 16]);
+        assert_eq!(loaded.participant_plan_digest, Some([3; 32]));
         s.update_restore_unit_run([1; 16], "completed", br#"[{"module":"broca"}]"#)
             .unwrap();
         let loaded = s.restore_unit_run([1; 16]).unwrap().unwrap();
         assert_eq!(loaded.state, "completed");
+        assert_eq!(loaded.owner_outcomes_json, br#"[{"module":"broca"}]"#);
+    }
+
+    #[test]
+    fn migration_21_marks_legacy_restore_unit_plan_unknown() {
+        let (_dir, s) = store();
+        s.inner
+            .with_conn_fenced(|conn| {
+                conn.execute_batch(
+                    "DROP TABLE restore_unit_runs;
+                     CREATE TABLE restore_unit_runs (
+                         run_id BLOB PRIMARY KEY,
+                         kind TEXT NOT NULL,
+                         unit_id TEXT NOT NULL,
+                         generation INTEGER NOT NULL,
+                         command_id BLOB NOT NULL,
+                         state TEXT NOT NULL CHECK (state IN (
+                             'persisted','materializing','invoking','completed'
+                         )),
+                         owner_outcomes_json BLOB NOT NULL,
+                         created_at INTEGER NOT NULL
+                     ) STRICT;
+                     INSERT INTO restore_unit_runs
+                         (run_id, kind, unit_id, generation, command_id, state,
+                          owner_outcomes_json, created_at)
+                     VALUES (
+                         X'01010101010101010101010101010101',
+                         'session', 's-1', 7,
+                         X'02020202020202020202020202020202',
+                         'invoking',
+                         X'5B7B226D6F64756C65223A2262726F6361227D5D',
+                         11
+                     );",
+                )?;
+                let migration = MIGRATIONS
+                    .iter()
+                    .find(|migration| migration.version == 21)
+                    .expect("restore participant plan migration");
+                conn.execute_batch(migration.statements)?;
+                Ok(())
+            })
+            .unwrap();
+
+        let loaded = s.restore_unit_run([1; 16]).unwrap().unwrap();
+        assert_eq!(loaded.participant_plan_digest, None);
+        assert_eq!(loaded.state, "invoking");
         assert_eq!(loaded.owner_outcomes_json, br#"[{"module":"broca"}]"#);
     }
 
