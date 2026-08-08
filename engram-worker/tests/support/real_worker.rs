@@ -532,6 +532,36 @@ impl WorkerClient {
         ))
     }
 
+    pub fn put_gc_plan_preimage(
+        &self,
+        account_id: [u8; 16],
+        digest: &str,
+        body: &[u8],
+    ) -> Result<HttpResponse, String> {
+        self.send(
+            self.authorized(
+                self.http.put(format!(
+                    "{}/account/{}/gc-plan-preimage/{digest}",
+                    self.base_url,
+                    hex(&account_id)
+                )),
+                false,
+            )
+            .body(body.to_vec()),
+        )
+    }
+
+    pub fn get_gc_plan(&self, account_id: [u8; 16], digest: &str) -> Result<HttpResponse, String> {
+        self.send(self.authorized(
+            self.http.get(format!(
+                "{}/account/{}/gc-plan/{digest}",
+                self.base_url,
+                hex(&account_id)
+            )),
+            false,
+        ))
+    }
+
     pub fn put_object(
         &self,
         object_id: &str,

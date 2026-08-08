@@ -3285,12 +3285,12 @@ mod tests {
     use super::{
         checkout_ownership_error, execute_meter_request, execute_put_mutation, execute_read_view,
         execute_session_registration, execute_session_reseed_status, gateway_error,
-        generation_marker_alarm_decision, hex, preimage_admission, session_reseed_status_payload,
-        Admission, CacheState, CheckoutEpoch, CheckoutOwnershipError, GatewayCache,
-        GenerationMarkerAlarmDecision, GenerationMarkerAlarmState, MeterBackend, MeterDelta,
-        MeterRefusal, PreparedPutMutation, PutMutationFailure, PutMutationGateway, ReadViewGateway,
-        SessionRegistrationBackend, SessionRegistrationExpected,
-        INCONSISTENT_GENERATION_ALARM_DELAY_MS,
+        generation_marker_alarm_decision, hex, preimage_admission, required_hex,
+        session_reseed_status_payload, Admission, CacheState, CheckoutEpoch,
+        CheckoutOwnershipError, GatewayCache, GenerationMarkerAlarmDecision,
+        GenerationMarkerAlarmState, MeterBackend, MeterDelta, MeterRefusal, PreparedPutMutation,
+        PutMutationFailure, PutMutationGateway, ReadViewGateway, SessionRegistrationBackend,
+        SessionRegistrationExpected, INCONSISTENT_GENERATION_ALARM_DELAY_MS,
     };
     use ed25519_dalek::SigningKey;
     use engram_core::cloud::gateway::{
@@ -4299,6 +4299,22 @@ mod tests {
             }
         );
         assert_eq!(state, before);
+    }
+
+    #[test]
+    fn preimage_digest_parser_refuses_absent_or_malformed_values() {
+        let digest = "01".repeat(32);
+        assert_eq!(required_hex::<32>(&digest, "plan digest").unwrap(), [1; 32]);
+        for malformed in [
+            "",
+            "01",
+            "gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg",
+        ] {
+            assert!(
+                required_hex::<32>(malformed, "plan digest").is_err(),
+                "the Durable Object must refuse malformed digest `{malformed}`"
+            );
+        }
     }
 
     #[test]
