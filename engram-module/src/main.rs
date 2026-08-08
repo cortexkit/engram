@@ -14057,15 +14057,31 @@ mod tests {
     }
 
     fn write_fleet_module(data_home: &std::path::Path, module_id: &str, entry_id: &str, byte: u8) {
+        write_fleet_module_entries(data_home, module_id, &[(entry_id, "tree", byte)]);
+    }
+
+    fn write_fleet_module_entries(
+        data_home: &std::path::Path,
+        module_id: &str,
+        entries: &[(&str, &str, u8)],
+    ) {
         let module_dir = data_home.join(module_id);
-        std::fs::create_dir_all(module_dir.join("tree")).unwrap();
-        std::fs::write(module_dir.join("tree/data.bin"), vec![byte; 96_000]).unwrap();
+        let declarations = entries
+            .iter()
+            .map(|(entry_id, path, byte)| {
+                std::fs::create_dir_all(module_dir.join(path)).unwrap();
+                std::fs::write(module_dir.join(path).join("data.bin"), vec![*byte; 96_000])
+                    .unwrap();
+                format!(
+                    r#"{{"entry_id":"{entry_id}","class":"portable","mechanism":"filetree","path":"{path}"}}"#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
         std::fs::write(
             module_dir.join("engram-catalog.json"),
             format!(
-                r#"{{"schema_version":1,"module_id":"{module_id}","entries":[
-                    {{"entry_id":"{entry_id}","class":"portable","mechanism":"filetree","path":"tree"}}
-                ]}}"#
+                r#"{{"schema_version":1,"module_id":"{module_id}","entries":[{declarations}]}}"#
             ),
         )
         .unwrap();
@@ -14249,6 +14265,41 @@ mod tests {
             staging_dir.is_dir(),
             "a successfully recorded generation must disarm provisional cleanup"
         );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[test]
+    fn declared_live_fleet_entry_ids_capture_every_module() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_module_entries(
+            &data_home,
+            "broca",
+            &[
+                ("broca/session-wals", "session-wals", 0x11),
+                ("broca/run-index", "run-index", 0x22),
+            ],
+        );
+        write_fleet_module_entries(
+            &data_home,
+            "magic-context",
+            &[
+                ("magic-context/context-db", "context-db", 0x33),
+                ("magic-context/module-store", "module-store", 0x44),
+            ],
+        );
+
+        let result = state.backup_run(&json!({"captureOnly": true})).unwrap();
+        assert_eq!(result["entries"], json!(4));
+        let generations = state
+            .store
+            .as_ref()
+            .unwrap()
+            .list_unpublished_generations()
+            .unwrap();
+        assert_eq!(generations.len(), 1);
+        assert_eq!(generations[0].entry_count, 4);
 
         drop(state);
         let _ = std::fs::remove_dir_all(data_home);

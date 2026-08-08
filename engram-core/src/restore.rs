@@ -142,23 +142,26 @@ pub fn validate_restore_entry_ids<'a>(
     Ok(())
 }
 
-fn validate_restore_item_paths(entry: &Entry) -> Result<(), RestoreError> {
+pub(crate) fn validate_restore_item_paths<'a>(
+    entry_id: &str,
+    item_paths: impl IntoIterator<Item = &'a str>,
+) -> Result<(), RestoreError> {
     let mut paths_by_key = BTreeMap::new();
-    for item in &entry.items {
-        if !path_ok(&item.path) {
-            return Err(RestoreError::HostilePath(item.path.clone()));
+    for item_path in item_paths {
+        if !path_ok(item_path) {
+            return Err(RestoreError::HostilePath(item_path.to_owned()));
         }
 
         // Compare the complete protocol path so separator placement remains part
         // of its identity. Tombstones participate because absence at one spelling
         // cannot coexist with a materialized alias on a folding filesystem. The
         // folded key is only a collision predicate.
-        let comparison_key = crate::path_identity::filesystem_path_comparison_key(&item.path);
-        if let Some(first) = paths_by_key.insert(comparison_key, item.path.as_str()) {
+        let comparison_key = crate::path_identity::filesystem_path_comparison_key(item_path);
+        if let Some(first) = paths_by_key.insert(comparison_key, item_path) {
             return Err(RestoreError::ItemPathCollision {
-                entry_id: entry.entry_id.clone(),
-                first: first.to_string(),
-                second: item.path.clone(),
+                entry_id: entry_id.to_owned(),
+                first: first.to_owned(),
+                second: item_path.to_owned(),
             });
         }
     }
@@ -425,7 +428,10 @@ impl RestoreRun<'_> {
     ) -> Result<Vec<String>, RestoreError> {
         validate_restore_entry_ids(entries.iter().map(|entry| entry.entry_id.as_str()))?;
         for entry in entries {
-            validate_restore_item_paths(entry)?;
+            validate_restore_item_paths(
+                &entry.entry_id,
+                entry.items.iter().map(|item| item.path.as_str()),
+            )?;
         }
 
         let mut report = Vec::new();

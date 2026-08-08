@@ -147,6 +147,12 @@ pub enum StageError {
     SymlinkRoot(PathBuf),
     /// A captured file's path cannot be represented as a relative path accepted by restore.
     InvalidItemPath(PathBuf),
+    /// Two captured files would name the same path on a supported restore filesystem.
+    ItemPathCollision {
+        entry_id: String,
+        first: String,
+        second: String,
+    },
     /// The catalog selected a typed root that the caller could not resolve.
     RootUnavailable(EntryRoot),
     /// Journal missing or its `complete` flag unset — partial staging.
@@ -221,19 +227,21 @@ impl Staging<'_> {
                 CaptureMechanism::Filetree => {
                     let declared_basename = declared_filetree_basename(&entry.rel_path)?;
                     let root = refuse_symlink_root(roots.resolve(entry.root)?, &entry.rel_path)?;
-                    let mut items = Vec::new();
-                    for file in walk_files(&root)? {
-                        let rel =
-                            filetree_item_path(&root, &file, &declared_basename, &entry.rel_path)?;
-                        let mut fh = fs::File::open(&file)?;
-                        // Filetree data can shift after an insertion, so retain
-                        // content-defined boundaries for this mechanism.
-                        let mut item =
-                            self.stage_stream_inner(&mut fh, mint_object_id, &gear, dedup)?;
-                        item.path = rel;
-                        items.push(item);
-                    }
-                    items.sort_by(|a, b| a.path.cmp(&b.path));
+                    let candidates = walk_files(&root)?
+                        .into_iter()
+                        .map(|file| {
+                            let item_path = filetree_item_path(&root, &file, &declared_basename);
+                            (file, item_path)
+                        })
+                        .collect();
+                    let items = self.capture_filetree_candidates(
+                        &entry.entry_id,
+                        &entry.rel_path,
+                        candidates,
+                        mint_object_id,
+                        &gear,
+                        dedup,
+                    )?;
                     journal.entries.insert(entry.entry_id.clone(), items);
                 }
                 #[cfg(feature = "capture-db")]
@@ -292,6 +300,53 @@ impl Staging<'_> {
         }
 
         Ok(journal)
+    }
+
+    /// Validate every derived item path before opening any source file, then stage
+    /// only that validated set. If one item path collides with another, fail the
+    /// entire capture instead of skipping the entry: portable captures must contain
+    /// only data that can be restored, and publishing a partial generation would
+    /// conceal the error.
+    fn capture_filetree_candidates(
+        &self,
+        entry_id: &str,
+        declared_rel_path: &Path,
+        candidates: Vec<(PathBuf, String)>,
+        mint_object_id: &mut dyn FnMut() -> [u8; 16],
+        gear: &Gear,
+        dedup: Option<&DedupMap>,
+    ) -> Result<Vec<StagedItem>, StageError> {
+        crate::restore::validate_restore_item_paths(
+            entry_id,
+            candidates.iter().map(|(_, item_path)| item_path.as_str()),
+        )
+        .map_err(|error| match error {
+            crate::restore::RestoreError::HostilePath(_) => {
+                StageError::InvalidItemPath(declared_rel_path.to_path_buf())
+            }
+            crate::restore::RestoreError::ItemPathCollision {
+                entry_id,
+                first,
+                second,
+            } => StageError::ItemPathCollision {
+                entry_id,
+                first,
+                second,
+            },
+            _ => unreachable!("item-path validation returned an unrelated restore error"),
+        })?;
+
+        let mut items = Vec::with_capacity(candidates.len());
+        for (file, item_path) in candidates {
+            let mut fh = fs::File::open(file)?;
+            // Use content-defined boundaries so an insertion changes only nearby
+            // filetree chunks instead of shifting every later chunk boundary.
+            let mut item = self.stage_stream_inner(&mut fh, mint_object_id, gear, dedup)?;
+            item.path = item_path;
+            items.push(item);
+        }
+        items.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(items)
     }
 
     /// Capture one complete plan and commit its resumable staging journal.
@@ -627,24 +682,15 @@ fn declared_filetree_basename(declared_rel_path: &Path) -> Result<String, StageE
     Ok(basename)
 }
 
-fn filetree_item_path(
-    root: &Path,
-    file: &Path,
-    declared_basename: &str,
-    declared_rel_path: &Path,
-) -> Result<String, StageError> {
-    let path = if file == root {
+fn filetree_item_path(root: &Path, file: &Path, declared_basename: &str) -> String {
+    if file == root {
         declared_basename.to_owned()
     } else {
         file.strip_prefix(root)
             .expect("walk stays under root")
             .to_string_lossy()
             .into_owned()
-    };
-    if !crate::restore::validate_restore_path(&path) {
-        return Err(StageError::InvalidItemPath(declared_rel_path.to_path_buf()));
     }
-    Ok(path)
 }
 
 /// Depth-first file walk, symlinks NOT followed (§8.1/F21 rule).
@@ -1374,6 +1420,140 @@ mod sweep_tests {
             journal.entries["m/dir"][0].path, "real.txt",
             "directory-root descendants must keep their existing relative paths"
         );
+    }
+
+    fn capture_candidate_paths(
+        label: &str,
+        item_paths: &[&str],
+    ) -> (Result<Vec<StagedItem>, StageError>, PathBuf) {
+        let source = tempdir(&format!("{label}-source"));
+        let candidates = item_paths
+            .iter()
+            .enumerate()
+            .map(|(index, item_path)| {
+                let source_path = source.join(format!("source-{index}"));
+                fs::write(&source_path, format!("content-{index}")).unwrap();
+                (source_path, (*item_path).to_owned())
+            })
+            .collect();
+        let stage_dir = tempdir(&format!("{label}-stage"));
+        let bmk = [0x42u8; 32];
+        let staging = Staging {
+            bmk: &bmk,
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            key_epoch: 0,
+            dir: stage_dir.clone(),
+        };
+        let gear = Gear::derive(&bmk);
+        let mut n = 0u128;
+        let mut ids = || {
+            n += 1;
+            n.to_le_bytes()
+        };
+        let result = staging.capture_filetree_candidates(
+            "m/tree",
+            Path::new("tree"),
+            candidates,
+            &mut ids,
+            &gear,
+            None,
+        );
+        (result, stage_dir)
+    }
+
+    /// The candidate list is the exact handoff between walking and opening files.
+    /// Supplying protocol spellings separately from the source filenames keeps the
+    /// case-folding arm runnable on hosts that cannot create both names themselves.
+    #[test]
+    fn case_folded_filetree_paths_fail_before_any_object_is_staged() {
+        let (result, stage_dir) =
+            capture_candidate_paths("case-path-collision", &["Case.txt", "case.txt"]);
+
+        let error = result.expect_err("case-folded paths must fail the whole capture");
+        assert!(matches!(
+            error,
+            StageError::ItemPathCollision {
+                ref entry_id,
+                ref first,
+                ref second,
+            } if entry_id == "m/tree" && first == "Case.txt" && second == "case.txt"
+        ));
+        assert_eq!(
+            fs::read_dir(stage_dir).unwrap().count(),
+            0,
+            "collision preflight must run before opening or staging either file"
+        );
+    }
+
+    #[test]
+    fn canonically_equivalent_filetree_paths_fail_with_both_spellings() {
+        let nfc = "docs/caf\u{e9}.txt";
+        let nfd = "docs/cafe\u{301}.txt";
+        assert_ne!(nfc, nfd, "the fixture must contain distinct Rust strings");
+        let (result, stage_dir) = capture_candidate_paths("unicode-path-collision", &[nfc, nfd]);
+
+        let error = result.expect_err("canonically equivalent paths must fail capture");
+        assert!(matches!(
+            error,
+            StageError::ItemPathCollision {
+                ref entry_id,
+                ref first,
+                ref second,
+            } if entry_id == "m/tree" && first == nfc && second == nfd
+        ));
+        assert_eq!(fs::read_dir(stage_dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn distinct_filetree_paths_capture_end_to_end() {
+        let src = tempdir("distinct-paths-source");
+        fs::create_dir_all(src.join("tree/dir")).unwrap();
+        fs::create_dir_all(src.join("tree/dir2")).unwrap();
+        fs::write(src.join("tree/dir/x"), b"first").unwrap();
+        fs::write(src.join("tree/dir2/x"), b"second").unwrap();
+        let plan = crate::catalog::plan(
+            r#"{"schema_version":1,"module_id":"m","entries":[
+                {"entry_id":"m/tree","class":"portable","mechanism":"filetree","path":"tree"}
+            ]}"#,
+        )
+        .unwrap();
+        let bmk = [0x42u8; 32];
+        let staging = Staging {
+            bmk: &bmk,
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            key_epoch: 0,
+            dir: tempdir("distinct-paths-stage"),
+        };
+        let mut n = 0u128;
+        let mut ids = || {
+            n += 1;
+            n.to_le_bytes()
+        };
+
+        let journal = staging
+            .capture_filetrees(&plan, CaptureRoots::data(&src), &mut ids, None)
+            .unwrap();
+        let items = &journal.entries["m/tree"];
+        assert!(journal.complete);
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["dir/x", "dir2/x"]
+        );
+        let captured = items
+            .iter()
+            .map(|item| {
+                item.chunks
+                    .iter()
+                    .flat_map(|chunk| staging.read_chunk(chunk).unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(captured, vec![b"first".to_vec(), b"second".to_vec()]);
     }
 
     /// A DECLARED PORTABLE PATH THAT DOES NOT EXIST FAILS THE WHOLE
