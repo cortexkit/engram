@@ -105,6 +105,21 @@ struct RecoveredRestoreRun {
     rolled_back: Vec<String>,
 }
 
+fn validate_restore_journal_rows(
+    restore_id: [u8; 16],
+    rows: &[engram_store::RestoreRow],
+) -> Result<(), ModuleError> {
+    engram_core::restore::validate_restore_entry_ids(
+        rows.iter().map(|row| row.entry_id.as_str()),
+    )
+    .map_err(|error| {
+        ModuleError::Message(format!(
+            "restore run {} has unsafe or aliasing entry IDs; refusing filesystem mutation: {error:?}",
+            hex16(&restore_id)
+        ))
+    })
+}
+
 impl engram_core::restore::ChunkSource for StartupRecoverySource {
     fn fetch(
         &self,
@@ -8556,6 +8571,11 @@ impl EngramState {
                 // is unknown and this directory may contain parked live data.
                 continue;
             };
+            if validate_restore_journal_rows(restore_id, &rows).is_err() {
+                // Invalid Prepared-only runs never touched live data. Leaving
+                // their scratch intact is safer than deriving a deletion path.
+                continue;
+            }
             if rows.iter().all(|row| row.state == "prepared")
                 && std::fs::remove_dir_all(&path).is_ok()
             {
@@ -8593,6 +8613,11 @@ impl EngramState {
                 // A partial journal view cannot authorize any deletion.
                 continue;
             };
+            if validate_restore_journal_rows(restore_id, &rows).is_err() {
+                // Validate the complete run before acting on one row because a
+                // sibling may alias the same derived filesystem key.
+                continue;
+            }
             for row in rows.into_iter().filter(|row| row.state == "prepared") {
                 if let Ok(Some(path)) =
                     engram_core::restore::reclaim_prepared_temp_root(&work_dir, &row.entry_id)
@@ -8633,6 +8658,11 @@ impl EngramState {
                     hex16(&restore_id)
                 ))
             })?;
+            // An active run with an unrepresentable key cannot be recovered
+            // without risking the wrong live or undo tree. Halt startup and
+            // leave every tree intact rather than accept requests in an
+            // unknown mid-install state.
+            validate_restore_journal_rows(restore_id, &rows)?;
             let work_dir = data_dir.join("restore").join(hex16(&restore_id));
             let needs_rollback = rows.iter().any(|row| {
                 matches!(
@@ -8644,7 +8674,10 @@ impl EngramState {
                 row.state == "committed"
                     && work_dir
                         .join("undo")
-                        .join(row.entry_id.replace('/', "_"))
+                        .join(
+                            engram_core::restore::restore_entry_key(&row.entry_id)
+                                .expect("journal entry IDs were validated"),
+                        )
                         .exists()
             });
             if !needs_rollback && !committed_undo_exists {
@@ -8689,7 +8722,10 @@ impl EngramState {
                 .map(|row| {
                     (
                         row.entry_id.clone(),
-                        detail.target_root.join(row.entry_id.replace('/', "_")),
+                        detail.target_root.join(
+                            engram_core::restore::restore_entry_key(&row.entry_id)
+                                .expect("journal entry IDs were validated"),
+                        ),
                     )
                 })
                 .collect();
@@ -9343,6 +9379,15 @@ impl EngramState {
         let entry_filter = params["entry"].as_str();
         let entries =
             select_restore_entries(verified_entries, requested_paths.as_deref(), entry_filter)?;
+        engram_core::restore::validate_restore_entry_ids(
+            entries.iter().map(|entry| entry.entry_id.as_str()),
+        )
+        .map_err(|error| {
+            (
+                "restore_failed".to_string(),
+                format!("restore entry IDs cannot derive unique filesystem keys: {error:?}"),
+            )
+        })?;
         if let Some(pin) = restore_pin.as_mut() {
             let closure = restore_pin_closure(
                 manifest_object_id,
@@ -9368,9 +9413,16 @@ impl EngramState {
         };
         let mut targets = std::collections::BTreeMap::new();
         for entry in &entries {
+            let key =
+                engram_core::restore::restore_entry_key(&entry.entry_id).map_err(|error| {
+                    (
+                        "restore_failed".to_string(),
+                        format!("restore entry ID is unsafe: {error:?}"),
+                    )
+                })?;
             targets.insert(
                 entry.entry_id.clone(),
-                std::path::Path::new(target_root).join(entry.entry_id.replace('/', "_")),
+                std::path::Path::new(target_root).join(key),
             );
         }
         // SAFETY GUARDS (all default-on):
@@ -12964,6 +13016,117 @@ mod tests {
         );
     }
 
+    fn restore_journal_row_count(data_dir: &std::path::Path) -> i64 {
+        let connection = rusqlite::Connection::open(data_dir.join("store.db")).unwrap();
+        connection
+            .query_row("SELECT COUNT(*) FROM restore_journal", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn restore_refuses_colliding_normalized_keys_before_work_or_journal() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_module(&data_home, "alpha", "a/b", 0x11);
+        write_fleet_module(&data_home, "beta", "a_b", 0x22);
+        state.backup_run(&json!({"captureOnly": true})).unwrap();
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        let data_dir = state.keystore.as_ref().unwrap().data_dir();
+        let target_root = data_home.join("restore-target");
+        assert_eq!(restore_journal_row_count(&data_dir), 0);
+        assert!(!data_dir.join("restore").exists());
+
+        let error = state
+            .restore_run(&json!({
+                "generation": generation.device_seq,
+                "targetRoot": target_root,
+                "captureOnly": true,
+            }))
+            .unwrap_err();
+
+        assert_eq!(error.0, "restore_failed", "{}", error.1);
+        assert!(error.1.contains("EntryKeyCollision"));
+        assert!(error.1.contains("a/b") && error.1.contains("a_b"));
+        assert!(
+            !target_root.exists(),
+            "an unrepresentable generation must not create a live target"
+        );
+        assert!(
+            !data_dir.join("restore").exists(),
+            "validation must precede restore work-directory creation"
+        );
+        assert!(
+            !data_dir.join("restore-backups").exists(),
+            "validation must precede retained-backup creation"
+        );
+        assert_eq!(
+            restore_journal_row_count(&data_dir),
+            0,
+            "validation must precede every restore journal write"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[test]
+    fn live_entry_id_shapes_complete_an_ordinary_multi_entry_restore() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        let entries = [
+            ("broca-wals", "broca/session-wals", 0x11),
+            ("broca-index", "broca/run-index", 0x22),
+            ("magic-db", "magic-context/context-db", 0x33),
+            ("magic-store", "magic-context/module-store", 0x44),
+        ];
+        for (module_id, entry_id, byte) in entries {
+            write_fleet_module(&data_home, module_id, entry_id, byte);
+        }
+        state.backup_run(&json!({"captureOnly": true})).unwrap();
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        let target_root = data_home.join("restore-target");
+
+        let result = state
+            .restore_run(&json!({
+                "generation": generation.device_seq,
+                "targetRoot": target_root,
+                "captureOnly": true,
+            }))
+            .unwrap();
+
+        let mut restored = result["restored"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.as_str().unwrap())
+            .collect::<Vec<_>>();
+        restored.sort_unstable();
+        let mut expected = entries.map(|(_, entry_id, _)| entry_id).to_vec();
+        expected.sort_unstable();
+        assert_eq!(restored, expected);
+        for (_, entry_id, byte) in entries {
+            let key = engram_core::restore::restore_entry_key(entry_id).unwrap();
+            assert_eq!(
+                std::fs::read(target_root.join(key).join("data.bin")).unwrap(),
+                vec![byte; 96_000],
+                "entry {entry_id} must restore through its derived key"
+            );
+        }
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
     #[test]
     fn preinstall_overwrite_refusal_preserves_conflicts_and_removes_work_tree() {
         let (path, state, generation, target_root, live_entry) = restore_safety_fixture(true);
@@ -13410,6 +13573,73 @@ mod tests {
             std::fs::read(&installing_undo).unwrap(),
             b"pre-restore data",
             "the parked original may be the user's only pre-restore copy"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn startup_refuses_hostile_journal_rows_before_reclaim_or_recovery() {
+        let restore_id = [0xA8; 16];
+        let (path, descriptor, live_entry) =
+            startup_restore_fixture(restore_id, "installing", true, true);
+        add_startup_restore_row(&descriptor, restore_id, "..", "prepared");
+        let work_dir = path.join("restore").join(hex16(&restore_id));
+        let undo = work_dir.join("undo/configs_tree/data.bin");
+        let scratch = work_dir.join("tmp/hostile-row-witness");
+        std::fs::create_dir_all(scratch.parent().unwrap()).unwrap();
+        std::fs::write(&scratch, b"must remain quarantined").unwrap();
+        let state = startup_restore_state(&path, &descriptor);
+
+        assert!(state.reclaim_prepared_restore_entry_temp_dirs().is_empty());
+        let error = match state.recover_pending_restore_runs() {
+            Err(error) => error,
+            Ok(_) => panic!("unsafe journal rows must refuse recovery"),
+        };
+
+        assert!(error.to_string().contains("unsafe or aliasing entry IDs"));
+        assert_eq!(
+            std::fs::read(live_entry.join("data.bin")).unwrap(),
+            b"restored data",
+            "invalid legacy rows must block rather than start rollback"
+        );
+        assert_eq!(std::fs::read(&undo).unwrap(), b"pre-restore data");
+        assert_eq!(std::fs::read(&scratch).unwrap(), b"must remain quarantined");
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn startup_refuses_aliasing_journal_rows_before_reclaim_or_recovery() {
+        let restore_id = [0xA9; 16];
+        let (path, descriptor, live_entry) =
+            startup_restore_fixture(restore_id, "installing", true, true);
+        add_startup_restore_row(&descriptor, restore_id, "configs_tree", "prepared");
+        let work_dir = path.join("restore").join(hex16(&restore_id));
+        let undo = work_dir.join("undo/configs_tree/data.bin");
+        let shared_temp = work_dir.join("tmp/configs_tree/data.bin");
+        std::fs::create_dir_all(shared_temp.parent().unwrap()).unwrap();
+        std::fs::write(&shared_temp, b"ambiguous prepared data").unwrap();
+        let state = startup_restore_state(&path, &descriptor);
+
+        assert!(state.reclaim_prepared_restore_entry_temp_dirs().is_empty());
+        let error = match state.recover_pending_restore_runs() {
+            Err(error) => error,
+            Ok(_) => panic!("unsafe journal rows must refuse recovery"),
+        };
+
+        assert!(error.to_string().contains("EntryKeyCollision"));
+        assert_eq!(
+            std::fs::read(live_entry.join("data.bin")).unwrap(),
+            b"restored data",
+            "an aliasing legacy run must not partially recover"
+        );
+        assert_eq!(std::fs::read(&undo).unwrap(), b"pre-restore data");
+        assert_eq!(
+            std::fs::read(&shared_temp).unwrap(),
+            b"ambiguous prepared data"
         );
 
         drop(state);
