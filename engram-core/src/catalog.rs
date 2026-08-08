@@ -8,7 +8,7 @@
 //! (REQ-3-*, §3.4 fail-closed rule).
 
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 /// Descriptor schema versions this engram build can consume.
@@ -149,8 +149,8 @@ pub enum CatalogError {
     PathEscape(String),
     /// OwnerExport entry without an export contract version.
     MissingExportContract(String),
-    /// Two PORTABLE declarations use the same entry ID and would overwrite
-    /// one another when the capture journal becomes a manifest.
+    /// Two PORTABLE entry IDs compare equal after filesystem folding and cannot
+    /// safely coexist in one captured generation.
     DuplicatePortableEntryId(String),
 }
 
@@ -196,7 +196,7 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
         return Err(CatalogError::UnsupportedSchema(d.schema_version));
     }
     let mut include = Vec::new();
-    let mut portable_entry_ids = BTreeSet::new();
+    let mut portable_entry_ids = BTreeMap::new();
     let mut excluded = BTreeMap::new();
     let mut excluded_filetrees = Vec::new();
     for e in d.entries {
@@ -219,7 +219,12 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
                         validate_rel_path(p).ok_or_else(|| CatalogError::PathEscape(p.clone()))?
                     }
                 };
-                if !portable_entry_ids.insert(e.entry_id.clone()) {
+                let comparison_key =
+                    crate::path_identity::filesystem_path_comparison_key(&e.entry_id);
+                if portable_entry_ids
+                    .insert(comparison_key, e.entry_id.clone())
+                    .is_some()
+                {
                     return Err(CatalogError::DuplicatePortableEntryId(e.entry_id));
                 }
                 include.push(PlannedEntry {
@@ -411,6 +416,23 @@ mod tests {
             plan(&json).unwrap_err(),
             CatalogError::DuplicatePortableEntryId("thalamus/state".into())
         );
+    }
+
+    #[test]
+    fn portable_entry_id_filesystem_folding_refuses_case_and_unicode_collisions() {
+        for (first, second) in [
+            ("Case/Entry", "case/entry"),
+            ("caf\u{e9}/entry", "cafe\u{301}/entry"),
+        ] {
+            let json = base(&format!(
+                r#"{{"entry_id":"{first}","class":"portable","mechanism":"filetree","path":"state-a"}},
+                   {{"entry_id":"{second}","class":"portable","mechanism":"filetree","path":"state-b"}}"#,
+            ));
+            assert_eq!(
+                plan(&json).unwrap_err(),
+                CatalogError::DuplicatePortableEntryId(second.into())
+            );
+        }
     }
 
     #[test]

@@ -72,7 +72,7 @@ pub enum RestoreError {
     HostilePath(String),
     /// A restore entry ID cannot safely derive a portable filesystem key.
     InvalidEntryId(String),
-    /// Distinct entry IDs collapse to the same legacy filesystem key.
+    /// Distinct entry IDs name the same legacy filesystem path.
     EntryKeyCollision {
         key: String,
         first: String,
@@ -116,7 +116,7 @@ pub fn restore_entry_key(entry_id: &str) -> Result<String, RestoreError> {
     Ok(entry_id.replace('/', "_"))
 }
 
-/// Ensure every entry ID is valid and its derived filesystem key is unique.
+/// Ensure every entry ID is valid and its derived filesystem path is unique.
 /// This must run over the whole restore before any per-entry mutation begins.
 pub fn validate_restore_entry_ids<'a>(
     entry_ids: impl IntoIterator<Item = &'a str>,
@@ -124,7 +124,8 @@ pub fn validate_restore_entry_ids<'a>(
     let mut ids_by_key = BTreeMap::new();
     for entry_id in entry_ids {
         let key = restore_entry_key(entry_id)?;
-        if let Some(first) = ids_by_key.insert(key.clone(), entry_id) {
+        let comparison_key = crate::path_identity::filesystem_path_comparison_key(&key);
+        if let Some(first) = ids_by_key.insert(comparison_key, entry_id) {
             return Err(RestoreError::EntryKeyCollision {
                 key,
                 first: first.to_string(),
@@ -928,6 +929,55 @@ mod tests {
                 ref second,
             } if key == "a_b" && first == "a/b" && second == "a_b"
         ));
+    }
+
+    #[test]
+    fn validate_restore_entry_ids_refuses_case_folded_path_collision() {
+        assert_eq!(restore_entry_key("Case/Entry").unwrap(), "Case_Entry");
+        assert_eq!(restore_entry_key("case/entry").unwrap(), "case_entry");
+
+        let collision = validate_restore_entry_ids(["Case/Entry", "case/entry"]).unwrap_err();
+
+        assert!(matches!(
+            collision,
+            RestoreError::EntryKeyCollision {
+                ref key,
+                ref first,
+                ref second,
+            } if key == "case_entry" && first == "Case/Entry" && second == "case/entry"
+        ));
+    }
+
+    #[test]
+    fn validate_restore_entry_ids_refuses_canonically_equivalent_path_collision() {
+        let nfc = "caf\u{e9}/entry";
+        let nfd = "cafe\u{301}/entry";
+        assert_ne!(nfc, nfd, "the fixture must contain distinct Rust strings");
+        assert_eq!(restore_entry_key(nfc).unwrap(), "caf\u{e9}_entry");
+        assert_eq!(restore_entry_key(nfd).unwrap(), "cafe\u{301}_entry");
+
+        let collision = validate_restore_entry_ids([nfc, nfd]).unwrap_err();
+
+        assert!(matches!(
+            collision,
+            RestoreError::EntryKeyCollision {
+                ref key,
+                ref first,
+                ref second,
+            } if key == "cafe\u{301}_entry" && first == nfc && second == nfd
+        ));
+    }
+
+    #[test]
+    fn validate_restore_entry_ids_accepts_live_ids_and_prefix_neighbors() {
+        validate_restore_entry_ids([
+            "broca/session-wals",
+            "broca/run-index",
+            "magic-context/context-db",
+            "magic-context/module-store",
+        ])
+        .unwrap();
+        validate_restore_entry_ids(["a/b", "a/bc"]).unwrap();
     }
 
     #[test]

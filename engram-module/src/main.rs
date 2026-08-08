@@ -7312,7 +7312,7 @@ impl EngramState {
             module_id: "fleet".to_string(),
             ..Default::default()
         };
-        let mut entry_owners = std::collections::BTreeMap::<String, String>::new();
+        let mut entry_owners = std::collections::BTreeMap::<String, (String, String)>::new();
         let config_home = config::config_home();
         for (module_id, plan, source_root) in &capture_set {
             let roots =
@@ -7326,13 +7326,17 @@ impl EngramState {
                     )
                 })?;
             for (entry_id, items) in one.entries {
-                if let Some(first_module) = entry_owners.insert(entry_id.clone(), module_id.clone())
+                let comparison_key =
+                    engram_core::path_identity::filesystem_path_comparison_key(&entry_id);
+                if let Some((first_entry_id, first_module)) =
+                    entry_owners.insert(comparison_key, (entry_id.clone(), module_id.clone()))
                 {
                     return Err((
                         "capture_failed".to_string(),
                         format!(
-                            "catalog entry_id '{entry_id}' is declared by both modules \
-                             '{first_module}' and '{module_id}'; refusing an ambiguous fleet capture"
+                            "catalog entry_ids '{first_entry_id}' and '{entry_id}' from modules \
+                             '{first_module}' and '{module_id}' collide after filesystem folding; \
+                             refusing an ambiguous fleet capture"
                         ),
                     ));
                 }
@@ -13759,6 +13763,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
+    #[test]
+    fn startup_refuses_case_folded_journal_rows_before_reclaim_or_recovery() {
+        let restore_id = [0xAA; 16];
+        let (path, descriptor, live_entry) =
+            startup_restore_fixture(restore_id, "installing", true, true);
+        add_startup_restore_row(&descriptor, restore_id, "Case/Entry", "prepared");
+        add_startup_restore_row(&descriptor, restore_id, "case/entry", "prepared");
+        let work_dir = path.join("restore").join(hex16(&restore_id));
+        let undo = work_dir.join("undo/configs_tree/data.bin");
+        let prepared_witness = work_dir.join("tmp/Case_Entry/data.bin");
+        std::fs::create_dir_all(prepared_witness.parent().unwrap()).unwrap();
+        std::fs::write(&prepared_witness, b"must remain quarantined").unwrap();
+        let state = startup_restore_state(&path, &descriptor);
+
+        assert!(state.reclaim_prepared_restore_entry_temp_dirs().is_empty());
+        let error = match state.recover_pending_restore_runs() {
+            Err(error) => error,
+            Ok(_) => panic!("case-folded journal rows must refuse recovery"),
+        };
+
+        let message = error.to_string();
+        assert!(message.contains("EntryKeyCollision"), "{message}");
+        assert!(
+            message.contains("Case/Entry") && message.contains("case/entry"),
+            "the folded-key refusal must name both journal rows: {message}"
+        );
+        assert_eq!(
+            std::fs::read(live_entry.join("data.bin")).unwrap(),
+            b"restored data",
+            "validation must run before rollback mutates the live tree"
+        );
+        assert_eq!(std::fs::read(&undo).unwrap(), b"pre-restore data");
+        assert_eq!(
+            std::fs::read(&prepared_witness).unwrap(),
+            b"must remain quarantined",
+            "validation must run before Prepared temp reclamation"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
     #[tokio::test]
     async fn startup_rolls_back_installed_restore_to_pre_restore_bytes() {
         let restore_id = [0xA1; 16];
@@ -14116,6 +14162,60 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "a colliding fleet must not record a generation"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[test]
+    fn fleet_refuses_case_folded_entry_id_collision_before_recording_generation() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_module(&data_home, "alpha", "Case/Entry", 0x11);
+        write_fleet_module(&data_home, "beta", "case/entry", 0x22);
+
+        let error = state.backup_run(&json!({"captureOnly": true})).unwrap_err();
+
+        assert_eq!(error.0, "capture_failed");
+        assert!(error.1.contains("Case/Entry"));
+        assert!(error.1.contains("case/entry"));
+        assert!(error.1.contains("alpha"));
+        assert!(error.1.contains("beta"));
+        assert!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .list_unpublished_generations()
+                .unwrap()
+                .is_empty(),
+            "a path-colliding fleet must not record a generation"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[test]
+    fn fleet_refuses_canonically_equivalent_entry_id_collision() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_module(&data_home, "alpha", "caf\u{e9}/entry", 0x11);
+        write_fleet_module(&data_home, "beta", "cafe\u{301}/entry", 0x22);
+
+        let error = state.backup_run(&json!({"captureOnly": true})).unwrap_err();
+
+        assert_eq!(error.0, "capture_failed");
+        assert!(error.1.contains("caf\u{e9}/entry"));
+        assert!(error.1.contains("cafe\u{301}/entry"));
+        assert!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .list_unpublished_generations()
+                .unwrap()
+                .is_empty(),
+            "a canonically equivalent fleet must not record a generation"
         );
 
         drop(state);
