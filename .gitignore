@@ -1,4 +1,8 @@
 /target
+/node_modules
+/engram-worker/node_modules
+/engram-worker/.wrangler/tmp
+/engram-worker/.wrangler/cache/cf.json
 
 # Internal design docs are local-only by decision (2026-07-12): the
 # design contract, Oracle review verdicts, and requirements matrix are
