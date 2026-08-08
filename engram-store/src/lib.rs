@@ -26,6 +26,8 @@
 //!   persisted BEFORE the corresponding network call, gate-4 S3).
 //! - `rotation_wal` — a non-secret derivation seed plus the public signed
 //!   KEY_ROTATE intent; BMKs and recovery codes are never stored here.
+//! - `generation_seq_watermark` — the durable high-water mark reserved before
+//!   signing a generation, independent of generation-ledger row retention.
 
 use cortexkit_store::{open_sqlite, Migration, SqliteStore, StoreError};
 use cortexkit_store_types::StorageDescriptor;
@@ -415,6 +417,32 @@ const MIGRATIONS: &[Migration] = &[
         ) STRICT;
         "#,
     },
+    Migration {
+        version: 20,
+        statements: r#"
+        -- A generation sequence enters signed protocol material before its
+        -- completed ledger row exists. Keep that allocation in a separate
+        -- monotonic watermark so retiring ledger rows cannot rewind it.
+        CREATE TABLE generation_seq_watermark (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            reserved_through INTEGER NOT NULL CHECK (reserved_through >= 0)
+        ) STRICT;
+
+        -- Existing stores may already have deleted their highest generation.
+        -- sqlite_sequence is SQLite's durable AUTOINCREMENT high-water mark;
+        -- unlike MAX(generations.device_seq), it survives DELETE and VACUUM.
+        -- The surviving-row maximum is only a defensive floor if the internal
+        -- sequence entry is absent.
+        INSERT INTO generation_seq_watermark(id, reserved_through)
+        VALUES (
+            1,
+            MAX(
+                COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'generations'), 0),
+                COALESCE((SELECT MAX(device_seq) FROM generations), 0)
+            )
+        );
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -563,6 +591,26 @@ impl ChunkPolicy {
             "fixed-256k" => Ok(Self::Fixed256K),
             _ => Err(rusqlite::Error::InvalidQuery),
         }
+    }
+}
+
+/// A sequence reserved durably before its generation is signed.
+///
+/// Fields stay private so a completed generation can only consume a reservation
+/// minted by [`EngramStore::reserve_generation`].
+#[derive(Debug)]
+pub struct GenerationReservation {
+    device_seq: u64,
+    parent_commit_hash: Option<[u8; 32]>,
+}
+
+impl GenerationReservation {
+    pub const fn device_seq(&self) -> u64 {
+        self.device_seq
+    }
+
+    pub const fn parent_commit_hash(&self) -> Option<[u8; 32]> {
+        self.parent_commit_hash
     }
 }
 
@@ -911,12 +959,54 @@ impl EngramStore {
 
     // ---- generations (§6 device chain, local ledger) --------------------
 
-    /// Record a built generation and mint its device_seq (§6: per-device
-    /// monotonic, allocated at commit-build time so equivocation is
-    /// evident — AUTOINCREMENT never reuses a seq).
+    /// Reserve the next signed generation identity and snapshot its parent in
+    /// one fenced transaction. The parent is deliberately the newest surviving
+    /// ledger row: a swept generation is no longer a usable local parent, while
+    /// its sequence remains permanently consumed by the separate watermark.
+    pub fn reserve_generation(&self) -> Result<GenerationReservation, EngramStoreError> {
+        self.inner
+            .with_conn_fenced(|conn| {
+                let parent_commit_hash = conn
+                    .query_row(
+                        "SELECT commit_hash FROM generations ORDER BY device_seq DESC LIMIT 1",
+                        [],
+                        |row| {
+                            fixed_bytes::<32>(
+                                row.get::<_, Vec<u8>>(0)?,
+                                "generation commit_hash must be 32 bytes",
+                            )
+                        },
+                    )
+                    .optional()?;
+                let reserved_through = conn.query_row(
+                    "SELECT reserved_through FROM generation_seq_watermark WHERE id = 1",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                let next = reserved_through.checked_add(1).ok_or_else(|| {
+                    rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
+                        "generation sequence exhausted",
+                    )))
+                })?;
+                conn.execute(
+                    "UPDATE generation_seq_watermark SET reserved_through = ?1 WHERE id = 1",
+                    params![next],
+                )?;
+                Ok(GenerationReservation {
+                    device_seq: next as u64,
+                    parent_commit_hash,
+                })
+            })
+            .map_err(Into::into)
+    }
+
+    /// Insert a completed generation at the exact sequence reserved before its
+    /// manifest was signed. Consuming the opaque reservation keeps signing and
+    /// ledger persistence on one allocation path.
     #[allow(clippy::too_many_arguments)]
     pub fn record_generation(
         &self,
+        reservation: GenerationReservation,
         pub_id: [u8; 16],
         commit_hash: [u8; 32],
         manifest_object_id: [u8; 16],
@@ -925,14 +1015,16 @@ impl EngramStore {
         entry_count: u64,
         staged_bytes: u64,
     ) -> Result<u64, EngramStoreError> {
+        let device_seq = reservation.device_seq;
         self.inner
             .with_conn_fenced(|conn| {
                 conn.execute(
                     "INSERT INTO generations
-                   (pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy, entry_count,
-                    staged_bytes, published, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, unixepoch())",
+                   (device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
+                    entry_count, staged_bytes, published, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, unixepoch())",
                     params![
+                        device_seq as i64,
                         pub_id,
                         commit_hash,
                         manifest_object_id,
@@ -942,7 +1034,7 @@ impl EngramStore {
                         staged_bytes as i64
                     ],
                 )?;
-                Ok(conn.last_insert_rowid() as u64)
+                Ok(device_seq)
             })
             .map_err(Into::into)
     }
@@ -1419,9 +1511,8 @@ impl EngramStore {
     ///   restorable — but the rows are removed so no orphan survives).
     ///
     /// The on-disk staging dir is removed by the caller (it holds ~1.1 GB
-    /// of sealed chunks per generation). `device_seq` is AUTOINCREMENT and
-    /// never reused, so renumbering is impossible and a future capture mints
-    /// a fresh, higher seq.
+    /// of sealed chunks per generation). `generation_seq_watermark` remains
+    /// above retired rows, so a future signed capture reserves a fresh sequence.
     pub fn delete_generation(&self, device_seq: u64) -> Result<(), EngramStoreError> {
         self.inner.with_conn_fenced(|conn| {
             // Collect the pub_id for the staging_journal delete, then remove
@@ -3235,6 +3326,7 @@ mod tests {
         assert!(s.latest_generation().unwrap().is_none());
         let seq1 = s
             .record_generation(
+                s.reserve_generation().unwrap(),
                 [1; 16],
                 [0xA1; 32],
                 [0xB1; 16],
@@ -3246,6 +3338,7 @@ mod tests {
             .unwrap();
         let seq2 = s
             .record_generation(
+                s.reserve_generation().unwrap(),
                 [2; 16],
                 [0xA2; 32],
                 [0xB2; 16],
@@ -3302,6 +3395,7 @@ mod tests {
         // Duplicate pub_id refused (one generation per publication).
         assert!(s
             .record_generation(
+                s.reserve_generation().unwrap(),
                 [2; 16],
                 [0xA3; 32],
                 [0xB3; 16],
@@ -3314,10 +3408,76 @@ mod tests {
     }
 
     #[test]
+    fn generation_watermark_migration_uses_vacuumed_autoincrement_high_water() {
+        let (_dir, s) = store();
+        s.inner
+            .with_conn_fenced(|conn| {
+                // Recreate generation data from before the
+                // `generation_seq_watermark` table was added.
+                conn.execute_batch("DROP TABLE generation_seq_watermark;")?;
+                for fill in 1u8..=3 {
+                    conn.execute(
+                        "INSERT INTO generations
+                         (pub_id, commit_hash, manifest_object_id, entry_count, staged_bytes,
+                          published, created_at)
+                         VALUES (?1, ?2, ?3, 1, 1, 0, 1)",
+                        params![[fill; 16], [fill; 32], [fill.wrapping_add(16); 16]],
+                    )?;
+                }
+                conn.execute("DELETE FROM generations WHERE device_seq = 3", [])?;
+                Ok(())
+            })
+            .unwrap();
+        s.inner
+            .with_conn(|conn| {
+                conn.execute_batch("VACUUM")?;
+                Ok(())
+            })
+            .unwrap();
+        s.inner
+            .with_conn_fenced(|conn| {
+                let migration = MIGRATIONS
+                    .iter()
+                    .find(|migration| migration.version == 20)
+                    .expect("generation watermark migration");
+                conn.execute_batch(migration.statements)?;
+                Ok(())
+            })
+            .unwrap();
+
+        let reservation = s.reserve_generation().unwrap();
+        assert_eq!(
+            reservation.device_seq(),
+            4,
+            "migration must floor allocation on the deleted AUTOINCREMENT identity"
+        );
+        assert_eq!(
+            reservation.parent_commit_hash(),
+            Some([2; 32]),
+            "the parent remains the newest surviving generation"
+        );
+        let seq = s
+            .record_generation(
+                reservation,
+                [4; 16],
+                [4; 32],
+                [20; 16],
+                0,
+                ChunkPolicy::ContentDefined,
+                1,
+                1,
+            )
+            .unwrap();
+        assert_eq!(seq, 4);
+        assert_eq!(s.generation(Some(4)).unwrap().unwrap().device_seq, 4);
+    }
+
+    #[test]
     fn complete_publication_moves_generation_and_cursor_together() {
         let (_dir, s) = store();
         let seq = s
             .record_generation(
+                s.reserve_generation().unwrap(),
                 [3; 16],
                 [0xA3; 32],
                 [0xB3; 16],
@@ -3344,6 +3504,7 @@ mod tests {
         let (_dir, s) = store();
         let seq = s
             .record_generation(
+                s.reserve_generation().unwrap(),
                 [4; 16],
                 [0xA4; 32],
                 [0xB4; 16],
