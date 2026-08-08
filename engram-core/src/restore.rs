@@ -23,7 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::commit::{DataRef, Entry, ObjRef};
 use crate::envelope::ObjectType;
@@ -70,6 +70,14 @@ pub enum RestoreError {
     KeyUnavailable(u32),
     /// A manifest path is not a slash-separated canonical relative path.
     HostilePath(String),
+    /// A restore entry ID cannot safely derive a portable filesystem key.
+    InvalidEntryId(String),
+    /// Distinct entry IDs collapse to the same legacy filesystem key.
+    EntryKeyCollision {
+        key: String,
+        first: String,
+        second: String,
+    },
     /// The offline validation hook rejected the installed entry.
     ValidationFailed(String),
 }
@@ -97,6 +105,48 @@ fn path_ok(p: &str) -> bool {
 /// manifest differently before a host-dependent path join.
 pub fn validate_restore_path(path: &str) -> bool {
     path_ok(path)
+}
+
+/// Derive the legacy per-entry filesystem key after validating its portable ID.
+/// Recovery must keep this spelling because journal rows contain only the ID.
+pub fn restore_entry_key(entry_id: &str) -> Result<String, RestoreError> {
+    if !path_ok(entry_id) {
+        return Err(RestoreError::InvalidEntryId(entry_id.to_string()));
+    }
+    Ok(entry_id.replace('/', "_"))
+}
+
+/// Ensure every entry ID is valid and its derived filesystem key is unique.
+/// This must run over the whole restore before any per-entry mutation begins.
+pub fn validate_restore_entry_ids<'a>(
+    entry_ids: impl IntoIterator<Item = &'a str>,
+) -> Result<(), RestoreError> {
+    let mut ids_by_key = BTreeMap::new();
+    for entry_id in entry_ids {
+        let key = restore_entry_key(entry_id)?;
+        if let Some(first) = ids_by_key.insert(key.clone(), entry_id) {
+            return Err(RestoreError::EntryKeyCollision {
+                key,
+                first: first.to_string(),
+                second: entry_id.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn one_child_beneath(root: &Path, child: &str) -> Option<PathBuf> {
+    let relative = Path::new(child);
+    let mut components = relative.components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Some(root.join(relative)),
+        _ => None,
+    }
+}
+
+fn entry_child_root(root: &Path, entry_id: &str) -> Result<PathBuf, RestoreError> {
+    let key = restore_entry_key(entry_id)?;
+    one_child_beneath(root, &key).ok_or_else(|| RestoreError::InvalidEntryId(entry_id.to_string()))
 }
 
 #[cfg(unix)]
@@ -283,8 +333,8 @@ pub struct RestoreRun<'a> {
     pub retain_backup_dir: Option<PathBuf>,
 }
 
-fn entry_temp_root(work_dir: &Path, entry_id: &str) -> PathBuf {
-    work_dir.join("tmp").join(entry_id.replace('/', "_"))
+fn entry_temp_root(work_dir: &Path, entry_id: &str) -> Result<PathBuf, RestoreError> {
+    entry_child_root(&work_dir.join("tmp"), entry_id)
 }
 
 /// Remove only one durably Prepared entry's decrypted temp tree.
@@ -296,7 +346,14 @@ pub fn reclaim_prepared_temp_root(
     work_dir: &Path,
     entry_id: &str,
 ) -> std::io::Result<Option<PathBuf>> {
-    let temp = entry_temp_root(work_dir, entry_id);
+    let temp_root = work_dir.join("tmp");
+    let key = entry_id.replace('/', "_");
+    let temp = one_child_beneath(&temp_root, &key).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("restore entry '{entry_id}' does not derive one temp child"),
+        )
+    })?;
     match fs::remove_dir_all(&temp) {
         Ok(()) => Ok(Some(temp)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -336,9 +393,10 @@ impl RestoreRun<'_> {
         entries: &[Entry],
         journal: &mut dyn RestoreJournal,
     ) -> Result<Vec<String>, RestoreError> {
+        validate_restore_entry_ids(entries.iter().map(|entry| entry.entry_id.as_str()))?;
         let mut report = Vec::new();
         for entry in entries {
-            let tmp = self.temp_root(&entry.entry_id);
+            let tmp = self.temp_root(&entry.entry_id)?;
             fs::create_dir_all(&tmp)?;
             for item in &entry.items {
                 if !path_ok(&item.path) {
@@ -441,8 +499,8 @@ impl RestoreRun<'_> {
         journal: &mut dyn RestoreJournal,
         offline_validate: &dyn Fn(&Path) -> Result<(), String>,
     ) -> Result<(), RestoreError> {
-        let tmp = self.temp_root(entry_id);
-        let undo = self.undo_root(entry_id);
+        let tmp = self.temp_root(entry_id)?;
+        let undo = self.undo_root(entry_id)?;
         let live = self
             .targets
             .get(entry_id)
@@ -506,9 +564,9 @@ impl RestoreRun<'_> {
         &self,
         entry_id: &str,
         after_staging_created: impl FnOnce(&Path) -> std::io::Result<()>,
-    ) -> std::io::Result<()> {
-        let undo = self.undo_root(entry_id);
-        let incomplete = self.incomplete_absent_undo_root(entry_id);
+    ) -> Result<(), RestoreError> {
+        let undo = self.undo_root(entry_id)?;
+        let incomplete = self.incomplete_absent_undo_root(entry_id)?;
         if incomplete.exists() {
             // This staging directory can only contain the absence marker, never
             // user data. A later attempt can safely replace one left by a crash.
@@ -519,7 +577,8 @@ impl RestoreRun<'_> {
         fs::write(incomplete.join(ABSENT_MARKER), b"1")?;
         // The staging path is a sibling of `undo`, so publication stays on one
         // filesystem and the rename exposes the directory and marker together.
-        fs::rename(incomplete, undo)
+        fs::rename(incomplete, undo)?;
+        Ok(())
     }
 
     /// Retire the undo tree for a committed entry: keep the pre-restore state
@@ -531,13 +590,13 @@ impl RestoreRun<'_> {
     /// already-retired undo tree is a no-op, and a `kept` left by an earlier
     /// interrupted attempt is replaced by the tree currently parked in undo.
     fn finish_commit(&self, entry_id: &str) -> Result<(), RestoreError> {
-        let undo = self.undo_root(entry_id);
+        let undo = self.undo_root(entry_id)?;
         if !undo.exists() {
             return Ok(());
         }
         match &self.retain_backup_dir {
             Some(dir) => {
-                let kept = dir.join(entry_id.replace('/', "_"));
+                let kept = entry_child_root(dir, entry_id)?;
                 if let Some(parent) = kept.parent() {
                     fs::create_dir_all(parent)?;
                 }
@@ -556,7 +615,7 @@ impl RestoreRun<'_> {
     /// delete / unchanged (digest compare). Touches nothing outside work_dir;
     /// call after `prepare`.
     pub fn plan_entry(&self, entry_id: &str) -> Result<Vec<PlannedChange>, RestoreError> {
-        let tmp = self.temp_root(entry_id);
+        let tmp = self.temp_root(entry_id)?;
         let live = self
             .targets
             .get(entry_id)
@@ -633,7 +692,7 @@ impl RestoreRun<'_> {
         entry_id: &str,
         journal: &mut dyn RestoreJournal,
     ) -> Result<(), RestoreError> {
-        let undo = self.undo_root(entry_id);
+        let undo = self.undo_root(entry_id)?;
         let live = &self.targets[entry_id];
         // CRITICAL: if nothing was parked, the live tree is still its
         // pristine original (present-original or absent) — a crash after
@@ -671,6 +730,7 @@ impl RestoreRun<'_> {
     /// the current original.
     pub fn recover(&self, journal: &mut dyn RestoreJournal) -> Result<Vec<String>, RestoreError> {
         let states = journal.states();
+        validate_restore_entry_ids(states.keys().map(String::as_str))?;
         let mut rolled = Vec::new();
         for (entry_id, state) in states {
             match state {
@@ -687,17 +747,17 @@ impl RestoreRun<'_> {
         Ok(rolled)
     }
 
-    fn temp_root(&self, entry_id: &str) -> PathBuf {
+    fn temp_root(&self, entry_id: &str) -> Result<PathBuf, RestoreError> {
         entry_temp_root(&self.work_dir, entry_id)
     }
-    fn undo_root(&self, entry_id: &str) -> PathBuf {
-        self.work_dir.join("undo").join(entry_id.replace('/', "_"))
+    fn undo_root(&self, entry_id: &str) -> Result<PathBuf, RestoreError> {
+        entry_child_root(&self.work_dir.join("undo"), entry_id)
     }
 
-    fn incomplete_absent_undo_root(&self, entry_id: &str) -> PathBuf {
-        let mut path = self.undo_root(entry_id).into_os_string();
+    fn incomplete_absent_undo_root(&self, entry_id: &str) -> Result<PathBuf, RestoreError> {
+        let mut path = self.undo_root(entry_id)?.into_os_string();
         path.push(INCOMPLETE_ABSENT_UNDO_SUFFIX);
-        PathBuf::from(path)
+        Ok(PathBuf::from(path))
     }
 }
 
@@ -836,6 +896,60 @@ mod tests {
     }
 
     #[test]
+    fn restore_entry_ids_are_canonical_and_derived_keys_are_injective() {
+        for entry_id in ["", ".", "..", "/a", "a/", "a//b", "a/./b", r"a\b", "C:/a"] {
+            assert!(
+                matches!(
+                    restore_entry_key(entry_id),
+                    Err(RestoreError::InvalidEntryId(ref rejected)) if rejected == entry_id
+                ),
+                "unsafe entry ID '{entry_id}' must be refused"
+            );
+        }
+
+        let live_ids = [
+            "broca/session-wals",
+            "broca/run-index",
+            "magic-context/context-db",
+            "magic-context/module-store",
+        ];
+        validate_restore_entry_ids(live_ids).unwrap();
+        assert_eq!(
+            restore_entry_key("magic-context/context-db").unwrap(),
+            "magic-context_context-db"
+        );
+
+        let collision = validate_restore_entry_ids(["a/b", "a_b"]).unwrap_err();
+        assert!(matches!(
+            collision,
+            RestoreError::EntryKeyCollision {
+                ref key,
+                ref first,
+                ref second,
+            } if key == "a_b" && first == "a/b" && second == "a_b"
+        ));
+    }
+
+    #[test]
+    fn prepared_temp_reclaim_refuses_parent_key_and_preserves_sibling_undo() {
+        let work = tempdir("prepared-parent-reclaim");
+        let sibling_undo = work.join("undo/safe/original");
+        fs::create_dir_all(sibling_undo.parent().unwrap()).unwrap();
+        fs::write(&sibling_undo, b"only pre-restore copy").unwrap();
+        fs::create_dir_all(work.join("tmp")).unwrap();
+
+        let error = reclaim_prepared_temp_root(&work, "..").unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            fs::read(&sibling_undo).unwrap(),
+            b"only pre-restore copy",
+            "a hostile Prepared row must not delete a sibling's undo tree"
+        );
+        let _ = fs::remove_dir_all(work);
+    }
+
+    #[test]
     fn selected_materialization_verifies_and_copies_only_requested_items() {
         let root = tempdir("selected-materialization");
         let (item, (oid, bytes)) = item_for("wal/session.wal", b"wal-bytes", [9; 16]);
@@ -955,7 +1069,7 @@ mod tests {
             run.prepare(&entries, &mut j).unwrap();
             j.record("configs/tree", RestoreState::Installing);
             // Simulate the partial mutation: original parked, live gone.
-            let undo = run.undo_root("configs/tree");
+            let undo = run.undo_root("configs/tree").unwrap();
             fs::create_dir_all(undo.parent().unwrap()).unwrap();
             fs::rename(&live, &undo).unwrap();
             assert!(
@@ -1075,10 +1189,10 @@ mod tests {
         // Simulate the crash: install manually without ever validating
         // (state stops at INSTALLED — the journal write precedes the
         // validation that never ran).
-        let undo = run.undo_root("configs/tree");
+        let undo = run.undo_root("configs/tree").unwrap();
         fs::create_dir_all(undo.parent().unwrap()).unwrap();
         fs::rename(&live, &undo).unwrap();
-        fs::rename(run.temp_root("configs/tree"), &live).unwrap();
+        fs::rename(run.temp_root("configs/tree").unwrap(), &live).unwrap();
         j.record("configs/tree", RestoreState::Installed);
 
         let rolled = run.recover(&mut j).unwrap();
@@ -1163,7 +1277,7 @@ mod tests {
         let mut j = MemJournal(BTreeMap::new());
         run.prepare(&entries, &mut j).unwrap();
         j.record("configs/tree", RestoreState::Installing);
-        fs::create_dir_all(run.undo_root("configs/tree").parent().unwrap()).unwrap();
+        fs::create_dir_all(run.undo_root("configs/tree").unwrap().parent().unwrap()).unwrap();
 
         let interrupted = run.publish_absent_undo("configs/tree", |created| {
             assert!(created.is_dir());
@@ -1173,10 +1287,10 @@ mod tests {
                 "simulated crash before writing the absence marker",
             ))
         });
-        assert_eq!(
-            interrupted.unwrap_err().kind(),
-            std::io::ErrorKind::Interrupted
-        );
+        assert!(matches!(
+            interrupted.unwrap_err(),
+            RestoreError::Io(error) if error.kind() == std::io::ErrorKind::Interrupted
+        ));
 
         run.recover(&mut j).unwrap();
         assert!(
@@ -1199,7 +1313,7 @@ mod tests {
 
         // A crash after staging the marker but before publication leaves only
         // replaceable absence metadata, so the next install rebuilds it.
-        let incomplete = run.incomplete_absent_undo_root("configs/tree");
+        let incomplete = run.incomplete_absent_undo_root("configs/tree").unwrap();
         fs::create_dir_all(&incomplete).unwrap();
         fs::write(incomplete.join(ABSENT_MARKER), b"1").unwrap();
 

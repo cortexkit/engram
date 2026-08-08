@@ -29,4 +29,5 @@ tokio-util = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+rusqlite = { workspace = true }
 subc-core = { workspace = true }
