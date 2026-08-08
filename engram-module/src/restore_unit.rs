@@ -22,9 +22,17 @@ use subc_protocol::{BindIdentity, ErrorBody, Flags, Frame, FrameType, Priority, 
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
 use tokio::net::TcpStream;
 
-use crate::config::EngramConfig;
+use crate::config::{EngramConfig, RestoreParticipant};
 
 const OWNER_IMPORT_OP: &str = "import_unit";
+const PARTICIPANT_PLAN_DIGEST_DOMAIN: &[u8] = b"engram/restore-unit/participant-plan/v1";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedParticipant {
+    module: String,
+    paths: Option<Vec<String>>,
+    source: Option<String>,
+}
 
 #[derive(Debug)]
 enum OwnerWireError {
@@ -100,6 +108,78 @@ pub fn substitute_template(template: &str, id: &str) -> Result<String, String> {
         return Err(format!("invalid restore path '{value}'"));
     }
     Ok(value)
+}
+
+fn resolve_participant_plan(
+    participants: &[RestoreParticipant],
+    id: &str,
+) -> Result<Vec<ResolvedParticipant>, String> {
+    participants
+        .iter()
+        .map(|participant| {
+            let paths = participant
+                .paths
+                .as_ref()
+                .map(|templates| {
+                    templates
+                        .iter()
+                        .map(|template| substitute_template(template, id))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .transpose()?;
+            let source = participant
+                .source
+                .as_deref()
+                .map(|template| substitute_template(template, id))
+                .transpose()?;
+            Ok(ResolvedParticipant {
+                module: participant.module.clone(),
+                paths,
+                source,
+            })
+        })
+        .collect()
+}
+
+fn hash_framed_bytes(hasher: &mut blake3::Hasher, value: &[u8]) {
+    let len = u64::try_from(value.len()).expect("participant plan field length fits u64");
+    hasher.update(&len.to_le_bytes());
+    hasher.update(value);
+}
+
+fn participant_plan_digest(participants: &[ResolvedParticipant]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(PARTICIPANT_PLAN_DIGEST_DOMAIN);
+    let participant_count =
+        u64::try_from(participants.len()).expect("participant plan count fits u64");
+    hasher.update(&participant_count.to_le_bytes());
+    for participant in participants {
+        hash_framed_bytes(&mut hasher, participant.module.as_bytes());
+        match &participant.paths {
+            Some(paths) => {
+                hasher.update(&[1]);
+                let path_count =
+                    u64::try_from(paths.len()).expect("participant path count fits u64");
+                hasher.update(&path_count.to_le_bytes());
+                for path in paths {
+                    hash_framed_bytes(&mut hasher, path.as_bytes());
+                }
+            }
+            None => {
+                hasher.update(&[0]);
+            }
+        }
+        match &participant.source {
+            Some(source) => {
+                hasher.update(&[1]);
+                hash_framed_bytes(&mut hasher, source.as_bytes());
+            }
+            None => {
+                hasher.update(&[0]);
+            }
+        }
+    }
+    *hasher.finalize().as_bytes()
 }
 
 fn command_hex(command_id: &[u8; 16]) -> String {
@@ -496,6 +576,9 @@ fn execute_with_caller(
         "unknown_kind".into(),
         format!("restore kind '{kind}' is not configured"),
     ))?;
+    let resolved_plan = resolve_participant_plan(participants, id)
+        .map_err(|error| ("template_invalid".into(), error))?;
+    let plan_digest = participant_plan_digest(&resolved_plan);
 
     let run_id = match params.get("runId").and_then(Value::as_str) {
         Some(value) => id_from_param(Some(value))?,
@@ -510,7 +593,11 @@ fn execute_with_caller(
         .map_err(|error| ("store_failed".into(), error.to_string()))?;
     let (command_id, prior_outcomes, prior_state) = match existing {
         Some(row) => {
-            if row.kind != kind || row.unit_id != id || row.generation != generation {
+            if row.kind != kind
+                || row.unit_id != id
+                || row.generation != generation
+                || row.participant_plan_digest != Some(plan_digest)
+            {
                 return Err((
                     "run_mismatch".into(),
                     "runId names a different restore unit".into(),
@@ -534,6 +621,7 @@ fn execute_with_caller(
                     unit_id: id.into(),
                     generation,
                     command_id,
+                    participant_plan_digest: Some(plan_digest),
                     state: "persisted".into(),
                     owner_outcomes_json: b"[]".to_vec(),
                     created_at: now,
@@ -575,35 +663,21 @@ fn execute_with_caller(
             &serde_json::to_vec(&prior_outcomes).unwrap(),
         )
         .map_err(|error| ("store_failed".into(), error.to_string()))?;
-    let mut prepared = Vec::with_capacity(participants.len());
-    for (index, participant) in participants.iter().enumerate() {
+    let mut prepared = Vec::with_capacity(resolved_plan.len());
+    for (index, participant) in resolved_plan.iter().enumerate() {
         if prior_owner_is_terminal(&prior_outcomes, &participant.module) {
             continue;
         }
-        let paths = participant.paths.as_ref().map(|templates| {
-            templates
-                .iter()
-                .map(|template| substitute_template(template, id))
-                .collect::<Result<Vec<_>, _>>()
-        });
-        let paths = match paths {
-            None => None,
-            Some(Ok(paths)) => Some(paths),
-            Some(Err(error)) => return Err(("template_invalid".into(), error)),
-        };
         let root = temp_root.join(format!("participant-{index}"));
-        restore::materialize_selected(entries, paths.as_deref(), source, &root).map_err(
-            |error| {
+        restore::materialize_selected(entries, participant.paths.as_deref(), source, &root)
+            .map_err(|error| {
                 (
                     "materialization_failed".into(),
                     format!("{}: {error:?}", participant.module),
                 )
-            },
-        )?;
+            })?;
         let source = match participant.source.as_deref() {
-            Some(template) => substitute_template(template, id)
-                .map_err(|error| ("template_invalid".into(), error))
-                .map(|path| root.join(path))?,
+            Some(path) => root.join(path),
             None => root.clone(),
         };
         if !source.exists()
@@ -671,7 +745,7 @@ fn execute_with_caller(
             )
         })?;
     }
-    let final_state = if participants.iter().all(|participant| {
+    let final_state = if resolved_plan.iter().all(|participant| {
         outcomes.iter().any(|outcome| {
             outcome.get("module").and_then(Value::as_str) == Some(participant.module.as_str())
                 && outcome_is_terminal(outcome)
@@ -1399,6 +1473,14 @@ mod tests {
         assert_eq!(second["owners"][0]["status"], "imported");
         assert_eq!(second["owners"][1]["status"], "imported");
         assert_eq!(
+            store
+                .restore_unit_run(run_id(&second))
+                .unwrap()
+                .expect("resumed run remains durable")
+                .state,
+            "completed"
+        );
+        assert_eq!(
             owners
                 .calls
                 .iter()
@@ -1410,6 +1492,151 @@ mod tests {
         assert_eq!(command_ids.len(), 3);
         assert!(command_ids.windows(2).all(|ids| ids[0] == ids[1]));
         assert_eq!(second["commandId"], command_ids[0]);
+        let _ = fs::remove_dir_all(store_dir);
+    }
+
+    #[test]
+    fn pending_run_refuses_changed_resolved_plan_without_calls_or_outcome_changes() {
+        let (store_dir, store) = store();
+        let staging = store_dir.join("staging");
+        let (entries, source) = fixture();
+        let mut owners = SimOwners::with([
+            (
+                "subconscious-broca".into(),
+                SimResponse::Value(imported_broca()),
+            ),
+            ("magic-context".into(), SimResponse::Transport),
+        ]);
+        execute_with_caller(
+            &params(),
+            &config(),
+            &entries,
+            &source,
+            &staging,
+            &store,
+            &mut owners,
+        )
+        .unwrap();
+        let pending = store
+            .pending_restore_unit_run("session", "s-1", 7)
+            .unwrap()
+            .expect("transport failure keeps the run pending");
+        let calls_before_retry = owners.calls.len();
+
+        let mut changed_config = config();
+        changed_config.restore_kinds.get_mut("session").unwrap()[0].paths =
+            Some(vec!["wal/renamed-s-1.wal".into()]);
+        let error = execute_with_caller(
+            &params(),
+            &changed_config,
+            &entries,
+            &source,
+            &staging,
+            &store,
+            &mut owners,
+        )
+        .expect_err("a different resolved owner selection cannot resume the run");
+
+        assert_eq!(error.0, "run_mismatch");
+        assert_eq!(owners.calls.len(), calls_before_retry);
+        assert_eq!(
+            store.restore_unit_run(pending.run_id).unwrap(),
+            Some(pending)
+        );
+        let _ = fs::remove_dir_all(store_dir);
+    }
+
+    #[test]
+    fn same_template_text_with_different_resolved_expansion_mismatches_run() {
+        let (store_dir, store) = store();
+        let staging = store_dir.join("staging");
+        let (entries, source) = fixture();
+        let restore_config = config();
+        let participants = &restore_config.restore_kinds["session"];
+        // Keep the config text identical while representing a stored expansion
+        // from a different resolution context under the otherwise matching run.
+        let old_resolved = resolve_participant_plan(participants, "s-2").unwrap();
+        let current_resolved = resolve_participant_plan(participants, "s-1").unwrap();
+        let old_digest = participant_plan_digest(&old_resolved);
+        assert_ne!(old_digest, participant_plan_digest(&current_resolved));
+        let pending = RestoreUnitRow {
+            run_id: [9; 16],
+            kind: "session".into(),
+            unit_id: "s-1".into(),
+            generation: 7,
+            command_id: [8; 16],
+            participant_plan_digest: Some(old_digest),
+            state: "invoking".into(),
+            owner_outcomes_json: b"[]".to_vec(),
+            created_at: 11,
+        };
+        store.create_restore_unit_run(&pending).unwrap();
+        let mut owners = SimOwners::with([
+            (
+                "subconscious-broca".into(),
+                SimResponse::Value(imported_broca()),
+            ),
+            ("magic-context".into(), SimResponse::Value(imported_mc())),
+        ]);
+
+        let error = execute_with_caller(
+            &params(),
+            &restore_config,
+            &entries,
+            &source,
+            &staging,
+            &store,
+            &mut owners,
+        )
+        .expect_err("the stored resolved expansion differs from the current expansion");
+
+        assert_eq!(error.0, "run_mismatch");
+        assert!(owners.calls.is_empty());
+        assert_eq!(
+            store.restore_unit_run(pending.run_id).unwrap(),
+            Some(pending)
+        );
+        let _ = fs::remove_dir_all(store_dir);
+    }
+
+    #[test]
+    fn legacy_pending_run_without_plan_digest_fails_loudly_without_owner_call() {
+        let (store_dir, store) = store();
+        let staging = store_dir.join("staging");
+        let (entries, source) = fixture();
+        let pending = RestoreUnitRow {
+            run_id: [7; 16],
+            kind: "session".into(),
+            unit_id: "s-1".into(),
+            generation: 7,
+            command_id: [6; 16],
+            participant_plan_digest: None,
+            state: "invoking".into(),
+            owner_outcomes_json: serde_json::to_vec(&vec![outcome_imported("subconscious-broca")])
+                .unwrap(),
+            created_at: 11,
+        };
+        store.create_restore_unit_run(&pending).unwrap();
+        let mut owners =
+            SimOwners::with([("magic-context".into(), SimResponse::Value(imported_mc()))]);
+
+        let error = execute_with_caller(
+            &params(),
+            &config(),
+            &entries,
+            &source,
+            &staging,
+            &store,
+            &mut owners,
+        )
+        .expect_err("a legacy run cannot prove which plan produced its outcome");
+
+        assert_eq!(error.0, "run_mismatch");
+        assert!(owners.calls.is_empty());
+        assert_eq!(
+            store.restore_unit_run(pending.run_id).unwrap(),
+            Some(pending)
+        );
         let _ = fs::remove_dir_all(store_dir);
     }
 
