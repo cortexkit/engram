@@ -7260,24 +7260,26 @@ impl EngramState {
             staged_bytes = engram_core::saturation::sum_wire_lengths(&staged_lengths);
         }
 
-        // §6 commit: parents = latest local generation (single-parent
-        // chain until cloud sync introduces observed sibling heads).
+        // Reserve the signed identity before building the commit. The same
+        // fenced read snapshots the newest surviving parent, while the durable
+        // watermark retains sequences of swept generations. A swept manifest
+        // therefore leaves a sequence gap but never a dangling parent reference.
         let device_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
-        let latest = store
-            .latest_generation()
+        let reservation = store
+            .reserve_generation()
             .map_err(|e| ("store_failed".to_string(), format!("{e}")))?;
-        let (device_seq, parents) = match &latest {
-            Some((seq, hash, _)) => (
-                seq + 1,
+        let device_seq = reservation.device_seq();
+        let parent_commit_hash = reservation.parent_commit_hash();
+        let parents = parent_commit_hash
+            .map(|commit_hash| {
                 vec![engram_core::commit::CommitRef {
                     object_id: [0; 16], // local ledger carries hashes; object ids join with cloud sync
-                    commit_hash: *hash,
+                    commit_hash,
                     key_epoch: 0,
                     encoding_id: 1,
-                }],
-            ),
-            None => (1, vec![]),
-        };
+                }]
+            })
+            .unwrap_or_default();
         let header = engram_core::commit::CommitHeader {
             fmt_features: 0,
             writer_device_id: ks.device_pseudonym,
@@ -7297,11 +7299,10 @@ impl EngramState {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_micros() as u64)
             .unwrap_or(0);
-        let expected_head = latest
-            .as_ref()
-            .map(|(_, hash, _)| engram_core::commit::CommitRef {
+        let expected_head = parent_commit_hash
+            .map(|commit_hash| engram_core::commit::CommitRef {
                 object_id: [0; 16],
-                commit_hash: *hash,
+                commit_hash,
                 key_epoch: 0,
                 encoding_id: 1,
             })
@@ -7408,6 +7409,7 @@ impl EngramState {
             &[manifest_object_id],
             || {
                 store.record_generation(
+                    reservation,
                     pub_id,
                     commit_hash,
                     manifest_object_id,
@@ -11514,6 +11516,7 @@ mod tests {
         let stage = |seq: u64| {
             store
                 .record_generation(
+                    store.reserve_generation().expect("reserve a generation"),
                     [seq as u8; 16],
                     [seq as u8; 32],
                     [seq as u8; 16],
@@ -11635,6 +11638,7 @@ mod tests {
         let record = |fill: u8, policy| {
             store
                 .record_generation(
+                    store.reserve_generation().unwrap(),
                     [fill; 16],
                     [fill; 32],
                     [fill.wrapping_add(1); 16],
@@ -12586,6 +12590,51 @@ mod tests {
         (path, state, source, descriptor)
     }
 
+    fn staged_manifest_commit(
+        state: &EngramState,
+        generation: &engram_store::GenerationRow,
+    ) -> engram_core::commit::SignedCommit {
+        let ks = state.enrollment().unwrap();
+        let manifest_wire = std::fs::read(
+            state
+                .keystore
+                .as_ref()
+                .unwrap()
+                .data_dir()
+                .join("staging")
+                .join(hex16(&generation.pub_id))
+                .join(hex16(&generation.manifest_object_id)),
+        )
+        .unwrap();
+        let manifest_context = engram_core::envelope::ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id: generation.manifest_object_id,
+            object_type: engram_core::envelope::ObjectType::Manifest,
+            key_epoch: generation.key_epoch,
+            encoding: engram_core::envelope::Encoding::Zstd,
+        };
+        let bmk = ks.bmk_for_epoch(generation.key_epoch).unwrap();
+        let plaintext =
+            engram_core::envelope::open(&bmk, &manifest_context, &manifest_wire).unwrap();
+        let (commit, entries) = engram_core::commit::decode_manifest_plaintext(&plaintext).unwrap();
+        let verifying_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed).verifying_key();
+        assert!(
+            commit.verify(&verifying_key),
+            "manifest signature must verify"
+        );
+        assert!(
+            commit.body_matches(&entries),
+            "manifest body must match its signed header"
+        );
+        assert_eq!(
+            commit.commit_hash(),
+            generation.commit_hash,
+            "staged manifest must be the generation ledger commit"
+        );
+        commit
+    }
+
     fn fleet_backup_test_fixture() -> (std::path::PathBuf, EngramState) {
         let data_home = ceremony_test_dir();
         let (_, state) = ceremony_test_state_at(data_home.join("engram"));
@@ -12769,6 +12818,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .record_generation(
+                state.store.as_ref().unwrap().reserve_generation().unwrap(),
                 indexed_pub_id,
                 [0x51; 32],
                 [0x52; 16],
@@ -13910,6 +13960,132 @@ mod tests {
         assert!(
             gen2_staging.is_dir(),
             "chaining sibling staging dir must remain"
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn captures_without_deletion_sign_consecutive_sequences_with_latest_parent() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let capture = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+
+        state.backup_run(&capture).unwrap();
+        state.backup_run(&capture).unwrap();
+        let generations = state
+            .store
+            .as_ref()
+            .unwrap()
+            .list_unpublished_generations()
+            .unwrap();
+        assert_eq!(generations.len(), 2);
+        let first_commit = staged_manifest_commit(&state, &generations[0]);
+        let second_commit = staged_manifest_commit(&state, &generations[1]);
+
+        assert_eq!(
+            first_commit.header.writer_device_seq,
+            generations[0].device_seq
+        );
+        assert_eq!(
+            second_commit.header.writer_device_seq,
+            generations[1].device_seq
+        );
+        assert_eq!(
+            generations[1].device_seq,
+            generations[0].device_seq + 1,
+            "ordinary captures must reserve consecutive identities"
+        );
+        assert!(first_commit.header.parents.is_empty());
+        assert_eq!(second_commit.header.parents.len(), 1);
+        assert_eq!(
+            second_commit.header.parents[0].commit_hash, generations[0].commit_hash,
+            "the next capture must parent the latest surviving commit"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn recapture_after_sweep_signs_fresh_reserved_sequence_and_surviving_parent() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        let jwt_path = path.join("account.jwt");
+        std::fs::write(&jwt_path, "fresh-jwt").unwrap();
+        let capture = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "workerUrl": cloud.base_url,
+            "jwtPath": jwt_path,
+            "captureOnly": true,
+        });
+
+        state.backup_run(&capture).unwrap();
+        state.backup_run(&capture).unwrap();
+        let staged = state
+            .store
+            .as_ref()
+            .unwrap()
+            .list_unpublished_generations()
+            .unwrap();
+        assert_eq!(staged.len(), 2);
+        let published = staged[0].clone();
+        let swept = staged[1].clone();
+        let swept_commit = staged_manifest_commit(&state, &swept);
+        assert_eq!(swept_commit.header.writer_device_seq, swept.device_seq);
+
+        cloud.set_head(ks.device_pseudonym, published.commit_hash);
+        state
+            .backup_publish(&json!({
+                "workerUrl": cloud.base_url,
+                "jwtPath": jwt_path,
+                "generation": published.device_seq,
+            }))
+            .unwrap();
+        assert!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .generation(Some(swept.device_seq))
+                .unwrap()
+                .is_none(),
+            "publishing the first generation must sweep its stale sibling"
+        );
+
+        state.backup_run(&capture).unwrap();
+        let recaptured = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        let recaptured_commit = staged_manifest_commit(&state, &recaptured);
+
+        assert_eq!(
+            recaptured_commit.header.writer_device_seq, recaptured.device_seq,
+            "the signed identity must equal the explicitly inserted ledger sequence"
+        );
+        assert_ne!(
+            recaptured_commit.header.writer_device_seq, swept_commit.header.writer_device_seq,
+            "a swept generation's signed identity must remain consumed"
+        );
+        assert_ne!(
+            recaptured.device_seq, swept_commit.header.writer_device_seq,
+            "the inserted row must not reuse a previously signed identity"
+        );
+        assert_eq!(recaptured_commit.header.parents.len(), 1);
+        assert_eq!(
+            recaptured_commit.header.parents[0].commit_hash, published.commit_hash,
+            "after a sweep the newest surviving commit remains the parent"
         );
 
         drop(cloud);
