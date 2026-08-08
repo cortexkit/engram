@@ -2,12 +2,14 @@
 mod real_worker;
 
 use ed25519_dalek::SigningKey;
+use engram_core::cloud::gateway::{GcCandidate, GcPlan};
 use engram_core::control::{bmk_commitment, record_hash, record_to_bytes, sign_record, RecordBody};
 use engram_core::envelope::{self, Encoding, ObjectContext, ObjectType};
 use libtest_mimic::{Arguments, Completion, Failed, Trial};
 use real_worker::{
     hex, runtime_availability, R2Fixture, RuntimeAvailability, WorkerClient, WorkerHarness,
 };
+use std::collections::BTreeMap;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -66,6 +68,11 @@ fn main() -> ExitCode {
             "first_mutation_after_runtime_restart_hydrates_and_updates_durable_state",
             Arc::clone(&fixture),
             first_mutation_after_runtime_restart_hydrates_and_updates_durable_state,
+        ),
+        trial(
+            "gc_plan_preimage_round_trips_stored_bytes_through_parameterized_edge_route",
+            Arc::clone(&fixture),
+            gc_plan_preimage_round_trips_stored_bytes_through_parameterized_edge_route,
         ),
     ];
 
@@ -263,6 +270,44 @@ fn expired_unfinalized_reservation_removes_bytes_and_refuses_late_put(
     Ok(())
 }
 
+fn gc_plan_preimage_round_trips_stored_bytes_through_parameterized_edge_route(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = lock_harness(harness)?;
+    let account = Account::create(&harness, 0x15)?;
+    let digest = [0x95; 32];
+    let digest_hex = hex(&digest);
+    let body = gc_plan_wire(digest)?;
+
+    let stored = account
+        .client
+        .put_gc_plan_preimage(account.id, &digest_hex, &body)?;
+    assert_status(&stored, 200, "GC plan preimage PUT")?;
+    let readback = account.client.get_gc_plan(account.id, &digest_hex)?;
+    assert_status(&readback, 200, "GC plan preimage GET")?;
+    assert_equal(
+        readback.body,
+        body.clone(),
+        "the bytes stored by the Durable Object must round trip exactly",
+    )?;
+
+    let malformed = account
+        .client
+        .put_gc_plan_preimage(account.id, "not-a-digest", &body)?;
+    assert_status(&malformed, 500, "malformed GC plan digest")?;
+    let absent = account.client.put_gc_plan_preimage(account.id, "", &body)?;
+    assert_status(&absent, 404, "absent GC plan digest")?;
+
+    let after_refusals = account.client.get_gc_plan(account.id, &digest_hex)?;
+    assert_status(&after_refusals, 200, "GC plan GET after refused paths")?;
+    assert_equal(
+        after_refusals.body,
+        body,
+        "refused paths must not change the stored preimage",
+    )?;
+    Ok(())
+}
+
 fn first_mutation_after_runtime_restart_hydrates_and_updates_durable_state(
     harness: &Mutex<WorkerHarness>,
 ) -> Result<(), String> {
@@ -392,6 +437,34 @@ impl Account {
             Err(format!("unexpected reservation response: {kind:?}"))
         }
     }
+}
+
+fn gc_plan_wire(plan_digest: [u8; 32]) -> Result<Vec<u8>, String> {
+    GcPlan {
+        snapshot_digest: [0x81; 32],
+        phase: 1,
+        lease_id: [0x82; 16],
+        sweep_epoch: 1,
+        inventory_cutoff: 2,
+        chain_seq: 1,
+        chain_parent: [0x83; 32],
+        gc_protection_generation: 3,
+        session_protection_generation: 4,
+        expected_pin_generation: 5,
+        expected_heads: BTreeMap::new(),
+        candidates: vec![GcCandidate {
+            object_id: [0x84; 16],
+            object_type: ObjectType::Chunk as u8,
+            upload_seq: 6,
+            quarantined_at_ms: None,
+            q_plan_digest: None,
+        }],
+        client_live_set_digest: [0x85; 32],
+        q_plan_digest: None,
+        plan_digest,
+    }
+    .to_body()
+    .map_err(|error| format!("build GC plan fixture: {error:?}"))
 }
 
 fn object_wire(account_id: [u8; 16], object_id: [u8; 16], marker: u8) -> Vec<u8> {
