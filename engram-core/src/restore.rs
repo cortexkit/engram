@@ -78,6 +78,12 @@ pub enum RestoreError {
         first: String,
         second: String,
     },
+    /// Two items in one entry name the same target filesystem path.
+    ItemPathCollision {
+        entry_id: String,
+        first: String,
+        second: String,
+    },
     /// The offline validation hook rejected the installed entry.
     ValidationFailed(String),
 }
@@ -130,6 +136,29 @@ pub fn validate_restore_entry_ids<'a>(
                 key,
                 first: first.to_string(),
                 second: entry_id.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_restore_item_paths(entry: &Entry) -> Result<(), RestoreError> {
+    let mut paths_by_key = BTreeMap::new();
+    for item in &entry.items {
+        if !path_ok(&item.path) {
+            return Err(RestoreError::HostilePath(item.path.clone()));
+        }
+
+        // Compare the complete protocol path so separator placement remains part
+        // of its identity. Tombstones participate because absence at one spelling
+        // cannot coexist with a materialized alias on a folding filesystem. The
+        // folded key is only a collision predicate.
+        let comparison_key = crate::path_identity::filesystem_path_comparison_key(&item.path);
+        if let Some(first) = paths_by_key.insert(comparison_key, item.path.as_str()) {
+            return Err(RestoreError::ItemPathCollision {
+                entry_id: entry.entry_id.clone(),
+                first: first.to_string(),
+                second: item.path.clone(),
             });
         }
     }
@@ -395,14 +424,15 @@ impl RestoreRun<'_> {
         journal: &mut dyn RestoreJournal,
     ) -> Result<Vec<String>, RestoreError> {
         validate_restore_entry_ids(entries.iter().map(|entry| entry.entry_id.as_str()))?;
+        for entry in entries {
+            validate_restore_item_paths(entry)?;
+        }
+
         let mut report = Vec::new();
         for entry in entries {
             let tmp = self.temp_root(&entry.entry_id)?;
             fs::create_dir_all(&tmp)?;
             for item in &entry.items {
-                if !path_ok(&item.path) {
-                    return Err(RestoreError::HostilePath(item.path.clone()));
-                }
                 let dest = tmp.join(&item.path);
                 if let Some(parent) = dest.parent() {
                     fs::create_dir_all(parent)?;
@@ -792,6 +822,17 @@ mod tests {
         }
     }
 
+    struct PanicSource;
+    impl ChunkSource for PanicSource {
+        fn fetch(
+            &self,
+            _object: &ObjRef,
+            _object_type: ObjectType,
+        ) -> Result<Vec<u8>, RestoreError> {
+            panic!("item-path collision preflight must run before source fetch")
+        }
+    }
+
     pub(super) fn tempdir(label: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
             "engram-restore-{label}-{}-{}",
@@ -978,6 +1019,165 @@ mod tests {
         ])
         .unwrap();
         validate_restore_entry_ids(["a/b", "a/bc"]).unwrap();
+    }
+
+    #[test]
+    fn case_folded_item_paths_are_refused_before_fetch_or_journal_mutation() {
+        let work = tempdir("case-item-collision");
+        let (first_item, _) = item_for("Case.txt", b"first", [21; 16]);
+        let (second_item, _) = item_for("case.txt", b"second", [22; 16]);
+        let run = RestoreRun {
+            targets: BTreeMap::new(),
+            work_dir: work.clone(),
+            source: &PanicSource,
+            retain_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+
+        let collision = run
+            .prepare(
+                &[entry("configs/tree", vec![first_item, second_item])],
+                &mut journal,
+            )
+            .unwrap_err();
+
+        assert!(matches!(
+            collision,
+            RestoreError::ItemPathCollision {
+                ref entry_id,
+                ref first,
+                ref second,
+            } if entry_id == "configs/tree" && first == "Case.txt" && second == "case.txt"
+        ));
+        assert!(
+            !work.join("tmp").exists(),
+            "collision refusal must precede temp-tree creation"
+        );
+        assert!(
+            journal.0.is_empty(),
+            "collision refusal must precede the Prepared journal row"
+        );
+    }
+
+    #[test]
+    fn canonically_equivalent_item_paths_are_refused_before_fetch_or_journal_mutation() {
+        let work = tempdir("unicode-item-collision");
+        let nfc = "docs/caf\u{e9}.txt";
+        let nfd = "docs/cafe\u{301}.txt";
+        assert_ne!(nfc, nfd, "the fixture must contain distinct Rust strings");
+        let (first_item, _) = item_for(nfc, b"first", [23; 16]);
+        let (second_item, _) = item_for(nfd, b"second", [24; 16]);
+        let run = RestoreRun {
+            targets: BTreeMap::new(),
+            work_dir: work.clone(),
+            source: &PanicSource,
+            retain_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+
+        let collision = run
+            .prepare(
+                &[entry("configs/tree", vec![first_item, second_item])],
+                &mut journal,
+            )
+            .unwrap_err();
+
+        assert!(matches!(
+            collision,
+            RestoreError::ItemPathCollision {
+                ref entry_id,
+                ref first,
+                ref second,
+            } if entry_id == "configs/tree" && first == nfc && second == nfd
+        ));
+        assert!(
+            !work.join("tmp").exists(),
+            "collision refusal must precede temp-tree creation"
+        );
+        assert!(
+            journal.0.is_empty(),
+            "collision refusal must precede the Prepared journal row"
+        );
+    }
+
+    #[test]
+    fn tombstone_paths_participate_in_item_collision_preflight() {
+        let work = tempdir("tombstone-item-collision");
+        let tombstone = Item {
+            path: "Deleted.txt".into(),
+            kind: ItemKind::Tombstone,
+            mode: 0,
+            raw_len: 0,
+            digest: [0; 32],
+            data: vec![],
+            symlink_target: String::new(),
+        };
+        let (live_item, _) = item_for("deleted.txt", b"live", [25; 16]);
+        let run = RestoreRun {
+            targets: BTreeMap::new(),
+            work_dir: work.clone(),
+            source: &PanicSource,
+            retain_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+
+        let collision = run
+            .prepare(
+                &[entry("configs/tree", vec![tombstone, live_item])],
+                &mut journal,
+            )
+            .unwrap_err();
+
+        assert!(matches!(
+            collision,
+            RestoreError::ItemPathCollision {
+                ref entry_id,
+                ref first,
+                ref second,
+            } if entry_id == "configs/tree"
+                && first == "Deleted.txt"
+                && second == "deleted.txt"
+        ));
+        assert!(!work.join("tmp").exists());
+        assert!(journal.0.is_empty());
+    }
+
+    #[test]
+    fn distinct_item_paths_restore_end_to_end() {
+        let work = tempdir("distinct-item-paths-work");
+        let live = tempdir("distinct-item-paths-live").join("tree");
+        let fixtures = [
+            ("a/b.txt", b"one".as_slice(), [26; 16]),
+            ("a/bc.txt", b"two".as_slice(), [27; 16]),
+            ("dir/x", b"three".as_slice(), [28; 16]),
+            ("dir2/x", b"four".as_slice(), [29; 16]),
+        ];
+        let mut items = Vec::new();
+        let mut chunks = HashMap::new();
+        for (path, content, object_id) in fixtures {
+            let (item, (object_id, bytes)) = item_for(path, content, object_id);
+            items.push(item);
+            chunks.insert(object_id, bytes);
+        }
+        let entries = [entry("prefix/control", items)];
+        let source = MemSource(chunks);
+        let run = RestoreRun {
+            targets: BTreeMap::from([("prefix/control".to_string(), live.clone())]),
+            work_dir: work,
+            source: &source,
+            retain_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+
+        run.prepare(&entries, &mut journal).unwrap();
+        run.install_entry("prefix/control", &mut journal, &|_| Ok(()))
+            .unwrap();
+
+        assert_eq!(journal.0["prefix/control"], RestoreState::Committed);
+        assert_eq!(fs::read(live.join("a/b.txt")).unwrap(), b"one");
+        assert_eq!(fs::read(live.join("a/bc.txt")).unwrap(), b"two");
+        assert_eq!(fs::read(live.join("dir/x")).unwrap(), b"three");
+        assert_eq!(fs::read(live.join("dir2/x")).unwrap(), b"four");
     }
 
     #[test]
