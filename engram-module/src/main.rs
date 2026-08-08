@@ -9142,8 +9142,9 @@ impl EngramState {
         }
         // SAFETY GUARDS (all default-on):
         // - dryRun: prepare + per-file plan, ZERO writes to any target.
-        // - overwrite: false → any Replace in the plan refuses the run
-        //   with the conflict list (explicit overwrite:true unlocks).
+        // - overwrite: false → any Replace or Delete in the plan refuses
+        //   the run with a consequence-specific conflict list (explicit
+        //   overwrite:true unlocks).
         // - keepBackup: true → pre-restore state retained under
         //   restore-backups/<restore-id>/ even after success.
         let dry_run = params["dryRun"].as_bool().unwrap_or(false);
@@ -9206,6 +9207,7 @@ impl EngramState {
                     "action": match c.action {
                         engram_core::restore::PlannedAction::Add => "add",
                         engram_core::restore::PlannedAction::Replace => "replace",
+                        engram_core::restore::PlannedAction::Delete => "delete",
                         engram_core::restore::PlannedAction::Unchanged => "unchanged",
                     },
                     "bytes": c.bytes,
@@ -9230,21 +9232,43 @@ impl EngramState {
             ));
         }
 
-        let conflicts: Vec<&engram_core::restore::PlannedChange> = plan
+        let replacements: Vec<&engram_core::restore::PlannedChange> = plan
             .iter()
             .filter(|c| c.action == engram_core::restore::PlannedAction::Replace)
             .collect();
-        if !overwrite && !conflicts.is_empty() {
-            let list: Vec<String> = conflicts
-                .iter()
-                .map(|c| format!("{}:{}", c.entry_id, c.path))
-                .collect();
+        let deletions: Vec<&engram_core::restore::PlannedChange> = plan
+            .iter()
+            .filter(|c| c.action == engram_core::restore::PlannedAction::Delete)
+            .collect();
+        if !overwrite && (!replacements.is_empty() || !deletions.is_empty()) {
+            let mut consequences = Vec::new();
+            if !replacements.is_empty() {
+                consequences.push(format!(
+                    "{} existing file(s) will be replaced: {}",
+                    replacements.len(),
+                    replacements
+                        .iter()
+                        .map(|c| format!("{}:{}", c.entry_id, c.path))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            if !deletions.is_empty() {
+                consequences.push(format!(
+                    "{} live-only file(s) will be deleted: {}",
+                    deletions.len(),
+                    deletions
+                        .iter()
+                        .map(|c| format!("{}:{}", c.entry_id, c.path))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
             return Err((
                 "would_overwrite".to_string(),
                 format!(
-                    "{} existing file(s) differ and would be replaced (pass overwrite:true after reviewing a dryRun): {}",
-                    list.len(),
-                    list.join(", ")
+                    "restore would modify live data (pass overwrite:true after reviewing a dryRun): {}",
+                    consequences.join("; ")
                 ),
             ));
         }
@@ -12594,6 +12618,159 @@ mod tests {
         )
         .unwrap();
         (path, state, source, descriptor)
+    }
+
+    fn restore_safety_fixture(
+        include_live_only_file: bool,
+    ) -> (
+        std::path::PathBuf,
+        EngramState,
+        u64,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        state
+            .backup_run(&json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
+            .unwrap();
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        let target_root = path.join("restore-target");
+        let live_entry = target_root.join("configs_tree");
+        std::fs::create_dir_all(&live_entry).unwrap();
+        std::fs::write(live_entry.join("data.bin"), vec![0x5a; 96_000]).unwrap();
+        if include_live_only_file {
+            std::fs::write(live_entry.join("extra"), b"newer live data").unwrap();
+        }
+        (path, state, generation.device_seq, target_root, live_entry)
+    }
+
+    #[test]
+    fn restore_refuses_live_only_deletion_without_overwrite_and_preserves_file() {
+        let (path, state, generation, target_root, live_entry) = restore_safety_fixture(true);
+        std::fs::write(live_entry.join("data.bin"), b"newer backed-up path").unwrap();
+
+        let error = state
+            .restore_run(&json!({
+                "generation": generation,
+                "targetRoot": target_root,
+                "captureOnly": true,
+            }))
+            .unwrap_err();
+
+        assert_eq!(error.0, "would_overwrite");
+        assert!(
+            error
+                .1
+                .contains("1 existing file(s) will be replaced: configs/tree:data.bin"),
+            "replacement consequence missing from conflict list: {}",
+            error.1
+        );
+        assert!(
+            error
+                .1
+                .contains("1 live-only file(s) will be deleted: configs/tree:extra"),
+            "deletion consequence missing from conflict list: {}",
+            error.1
+        );
+        assert_eq!(
+            std::fs::read(live_entry.join("extra")).unwrap(),
+            b"newer live data",
+            "a refused restore must leave the live-only file intact"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn restore_dry_run_reports_live_only_file_as_delete() {
+        let (path, state, generation, target_root, live_entry) = restore_safety_fixture(true);
+
+        let result = state
+            .restore_run(&json!({
+                "generation": generation,
+                "targetRoot": target_root,
+                "dryRun": true,
+                "captureOnly": true,
+            }))
+            .unwrap();
+        let deletion = result["plan"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|change| change["path"] == json!("extra"))
+            .expect("the live-only path must appear in the dry-run plan");
+
+        assert_eq!(deletion["entry"], json!("configs/tree"));
+        assert_eq!(deletion["action"], json!("delete"));
+        assert_eq!(deletion["bytes"], json!(15));
+        assert_eq!(
+            std::fs::read(live_entry.join("extra")).unwrap(),
+            b"newer live data",
+            "a dry run reports the deletion without applying it"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn explicit_overwrite_without_backup_permanently_deletes_live_only_file() {
+        let (path, state, generation, target_root, live_entry) = restore_safety_fixture(true);
+
+        let result = state
+            .restore_run(&json!({
+                "generation": generation,
+                "targetRoot": target_root,
+                "overwrite": true,
+                "keepBackup": false,
+                "captureOnly": true,
+            }))
+            .unwrap();
+
+        assert!(result["plan"].as_array().unwrap().iter().any(|change| {
+            change["path"] == json!("extra") && change["action"] == json!("delete")
+        }));
+        assert!(
+            !live_entry.join("extra").exists(),
+            "explicit overwrite consent authorizes the planned deletion"
+        );
+        assert!(result["preRestoreBackup"].is_null());
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn restore_without_live_only_files_succeeds_without_overwrite() {
+        let (path, state, generation, target_root, live_entry) = restore_safety_fixture(false);
+
+        let result = state
+            .restore_run(&json!({
+                "generation": generation,
+                "targetRoot": target_root,
+                "captureOnly": true,
+            }))
+            .unwrap();
+
+        assert_eq!(result["restored"], json!(["configs/tree"]));
+        assert_eq!(
+            std::fs::read(live_entry.join("data.bin")).unwrap(),
+            vec![0x5a; 96_000]
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
     }
 
     fn staged_manifest_commit(

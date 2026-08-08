@@ -21,7 +21,7 @@
 //! wired over the subc wire; the engine exposes the between-states
 //! hooks it needs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -287,6 +287,8 @@ pub enum PlannedAction {
     Add,
     /// Path exists with DIFFERENT content — restore replaces it.
     Replace,
+    /// Path exists only in the live tree — restore deletes it.
+    Delete,
     /// Path exists byte-identical — restore rewrites the same bytes.
     Unchanged,
 }
@@ -499,7 +501,7 @@ impl RestoreRun<'_> {
 
     /// DRY RUN: compare the PREPARED temp tree against the live target
     /// and report what an install WOULD do — per file: add / replace /
-    /// unchanged (digest compare). Touches nothing outside work_dir;
+    /// delete / unchanged (digest compare). Touches nothing outside work_dir;
     /// call after `prepare`.
     pub fn plan_entry(&self, entry_id: &str) -> Result<Vec<PlannedChange>, RestoreError> {
         let tmp = self.temp_root(entry_id);
@@ -508,6 +510,7 @@ impl RestoreRun<'_> {
             .get(entry_id)
             .ok_or_else(|| RestoreError::ValidationFailed(format!("{entry_id}: no target")))?;
         let mut plan = Vec::new();
+        let mut prepared_paths = BTreeSet::new();
         let mut stack = vec![tmp.clone()];
         while let Some(dir) = stack.pop() {
             for e in fs::read_dir(&dir)? {
@@ -521,6 +524,7 @@ impl RestoreRun<'_> {
                     .expect("under tmp")
                     .to_string_lossy()
                     .into_owned();
+                prepared_paths.insert(rel.clone());
                 let staged = fs::read(&path)?;
                 let target = live.join(&rel);
                 let action = match fs::read(&target) {
@@ -538,6 +542,34 @@ impl RestoreRun<'_> {
                 });
             }
         }
+
+        if live.is_dir() {
+            let mut stack = vec![live.clone()];
+            while let Some(dir) = stack.pop() {
+                for e in fs::read_dir(&dir)? {
+                    let path = e?.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                        continue;
+                    }
+                    let rel = path
+                        .strip_prefix(live)
+                        .expect("under live")
+                        .to_string_lossy()
+                        .into_owned();
+                    if prepared_paths.contains(&rel) {
+                        continue;
+                    }
+                    plan.push(PlannedChange {
+                        entry_id: entry_id.to_string(),
+                        path: rel,
+                        action: PlannedAction::Delete,
+                        bytes: fs::symlink_metadata(&path)?.len(),
+                    });
+                }
+            }
+        }
+
         plan.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(plan)
     }
@@ -1145,7 +1177,7 @@ mod safety_tests {
         assert_eq!(fs::read(kept.join("f")).unwrap(), b"precious original");
     }
 
-    /// plan_entry reports add/replace/unchanged without touching the
+    /// plan_entry reports add/replace/delete/unchanged without touching the
     /// live tree.
     #[test]
     fn dry_run_plan_reports_and_writes_nothing() {
@@ -1153,7 +1185,7 @@ mod safety_tests {
         let work = tempdir("plan-work");
         let live = tempdir("plan-live").join("live");
         fs::create_dir_all(&live).unwrap();
-        fs::write(live.join("f"), b"same bytes").unwrap(); // unchanged
+        fs::write(live.join("f"), b"same bytes").unwrap();
         fs::write(live.join("extra"), b"kept").unwrap();
 
         let run = RestoreRun {
@@ -1165,22 +1197,39 @@ mod safety_tests {
         let mut j = MemJournal(BTreeMap::new());
         run.prepare(&entries, &mut j).unwrap();
         let plan = run.plan_entry("e").unwrap();
-        assert_eq!(plan.len(), 1);
-        assert_eq!(plan[0].action, PlannedAction::Unchanged);
+        assert_eq!(
+            plan,
+            vec![
+                PlannedChange {
+                    entry_id: "e".into(),
+                    path: "extra".into(),
+                    action: PlannedAction::Delete,
+                    bytes: 4,
+                },
+                PlannedChange {
+                    entry_id: "e".into(),
+                    path: "f".into(),
+                    action: PlannedAction::Unchanged,
+                    bytes: 10,
+                },
+            ]
+        );
 
-        // Live tree untouched by prepare+plan.
+        // Preparing and planning report the pending deletion but do not apply it.
         assert_eq!(fs::read(live.join("f")).unwrap(), b"same bytes");
         assert_eq!(fs::read(live.join("extra")).unwrap(), b"kept");
 
-        // Now mutate the target and re-plan: replace + the temp tree
-        // knows nothing of 'extra' (never deleted by restore).
+        // Drift in the backed-up path changes only that path's action; the
+        // live-only path remains an explicitly reported deletion.
         fs::write(live.join("f"), b"drifted").unwrap();
         let plan = run.plan_entry("e").unwrap();
-        assert_eq!(plan[0].action, PlannedAction::Replace);
+        assert_eq!(plan[0].action, PlannedAction::Delete);
+        assert_eq!(plan[1].action, PlannedAction::Replace);
 
-        // Absent target → everything is Add.
+        // Absent target means the backed-up path is only an addition.
         fs::remove_dir_all(&live).unwrap();
         let plan = run.plan_entry("e").unwrap();
+        assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].action, PlannedAction::Add);
     }
 }
