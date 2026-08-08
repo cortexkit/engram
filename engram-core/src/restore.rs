@@ -283,6 +283,27 @@ pub struct RestoreRun<'a> {
     pub retain_backup_dir: Option<PathBuf>,
 }
 
+fn entry_temp_root(work_dir: &Path, entry_id: &str) -> PathBuf {
+    work_dir.join("tmp").join(entry_id.replace('/', "_"))
+}
+
+/// Remove only one durably Prepared entry's decrypted temp tree.
+///
+/// The caller owns the journal-state check. Keeping the path calculation here
+/// ensures boot-time reclamation cannot widen into the run's undo tree or a
+/// sibling entry's temp tree.
+pub fn reclaim_prepared_temp_root(
+    work_dir: &Path,
+    entry_id: &str,
+) -> std::io::Result<Option<PathBuf>> {
+    let temp = entry_temp_root(work_dir, entry_id);
+    match fs::remove_dir_all(&temp) {
+        Ok(()) => Ok(Some(temp)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// One planned file action, dry-run output (nothing was written).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedChange {
@@ -667,7 +688,7 @@ impl RestoreRun<'_> {
     }
 
     fn temp_root(&self, entry_id: &str) -> PathBuf {
-        self.work_dir.join("tmp").join(entry_id.replace('/', "_"))
+        entry_temp_root(&self.work_dir, entry_id)
     }
     fn undo_root(&self, entry_id: &str) -> PathBuf {
         self.work_dir.join("undo").join(entry_id.replace('/', "_"))
