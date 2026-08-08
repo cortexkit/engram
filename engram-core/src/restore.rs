@@ -11,8 +11,8 @@
 //! rolls back any entry past INSTALLED but short of COMMITTED.
 //!
 //! Manifests are DATA, not instructions (F21): every item path is
-//! re-validated (no absolute, no `..`, no empty) before any byte lands
-//! in the temp tree; out-of-root symlink targets materialize as
+//! re-validated as a slash-separated canonical relative path before any byte
+//! lands in the temp tree; out-of-root symlink targets materialize as
 //! placeholder files, never as links (V25).
 //!
 //! Spike scope: filetree entries restored from a chunk resolver (the
@@ -68,7 +68,7 @@ pub enum RestoreError {
     ObjectCorrupt([u8; 16]),
     /// The manifest names a key epoch this device does not hold.
     KeyUnavailable(u32),
-    /// A manifest path failed validation (absolute, `..`, empty).
+    /// A manifest path is not a slash-separated canonical relative path.
     HostilePath(String),
     /// The offline validation hook rejected the installed entry.
     ValidationFailed(String),
@@ -81,12 +81,20 @@ impl From<std::io::Error> for RestoreError {
 }
 
 fn path_ok(p: &str) -> bool {
-    !p.is_empty() && !p.starts_with('/') && !p.split('/').any(|seg| seg == ".." || seg.is_empty())
+    let bytes = p.as_bytes();
+    let has_windows_drive_prefix =
+        bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+
+    !p.contains('\\')
+        && !has_windows_drive_prefix
+        && p.split('/')
+            .all(|component| !component.is_empty() && component != "." && component != "..")
 }
 
 /// Validate a path supplied by a restore selector or owner configuration.
-/// Keeping this check beside the manifest restore path check makes the two
-/// restore surfaces reject the same absolute and traversal paths.
+/// Protocol paths use `/` on every host, so keeping this check beside the
+/// manifest restore check prevents different builds from judging a shared
+/// manifest differently before a host-dependent path join.
 pub fn validate_restore_path(path: &str) -> bool {
     path_ok(path)
 }
@@ -760,6 +768,50 @@ mod tests {
         let (item, (oid, bytes)) = item_for("a.toml", b"alpha = 2\n", [1; 16]);
         let source = MemSource(HashMap::from([(oid, bytes)]));
         (work, live, source, vec![entry("configs/tree", vec![item])])
+    }
+
+    #[test]
+    fn restore_paths_require_platform_independent_slash_only_canonical_form() {
+        let legacy_path_ok = |path: &str| {
+            !path.is_empty()
+                && !path.starts_with('/')
+                && !path
+                    .split('/')
+                    .any(|component| component == ".." || component.is_empty())
+        };
+        for path in [
+            r"..\participant-1\secret.db",
+            r"a\b",
+            r"C:\x",
+            r"\\server\share\x",
+            "./x",
+            "a/./b",
+            "C:/x",
+            "C:x",
+        ] {
+            assert!(
+                legacy_path_ok(path),
+                "precondition: the old predicate accepted '{path}'"
+            );
+            assert!(
+                !validate_restore_path(path),
+                "non-canonical path '{path}' must be refused on every host"
+            );
+        }
+
+        for path in [
+            "a",
+            "a/b",
+            "a/b/c.db",
+            "root-file.txt",
+            "wal/session.wal",
+            "db",
+        ] {
+            assert!(
+                validate_restore_path(path),
+                "canonical capture path '{path}' must remain valid"
+            );
+        }
     }
 
     #[test]

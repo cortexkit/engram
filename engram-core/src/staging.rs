@@ -735,6 +735,13 @@ mod whole_db_tests {
 
         assert_eq!(journal.entries.len(), 2);
         assert_eq!(journal.entries["mixed/tree"].len(), 1);
+        for item in journal.entries.values().flatten() {
+            assert!(
+                crate::restore::validate_restore_path(&item.path),
+                "capture emitted a path the restore validator refuses: '{}'",
+                item.path
+            );
+        }
         let db_items = &journal.entries["mixed/db"];
         assert_eq!(db_items.len(), 1);
         assert_eq!(db_items[0].path, "db");
