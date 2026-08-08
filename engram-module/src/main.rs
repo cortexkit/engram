@@ -120,6 +120,14 @@ fn validate_restore_journal_rows(
     })
 }
 
+fn restore_undo_root_has_entries(undo_root: &std::path::Path) -> std::io::Result<bool> {
+    match std::fs::read_dir(undo_root) {
+        Ok(mut entries) => entries.next().transpose().map(|entry| entry.is_some()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 impl engram_core::restore::ChunkSource for StartupRecoverySource {
     fn fetch(
         &self,
@@ -8658,11 +8666,6 @@ impl EngramState {
                     hex16(&restore_id)
                 ))
             })?;
-            // An active run with an unrepresentable key cannot be recovered
-            // without risking the wrong live or undo tree. Halt startup and
-            // leave every tree intact rather than accept requests in an
-            // unknown mid-install state.
-            validate_restore_journal_rows(restore_id, &rows)?;
             let work_dir = data_dir.join("restore").join(hex16(&restore_id));
             let needs_rollback = rows.iter().any(|row| {
                 matches!(
@@ -8670,19 +8673,27 @@ impl EngramState {
                     "installing" | "installed" | "validated_offline"
                 )
             });
-            let committed_undo_exists = rows.iter().any(|row| {
-                row.state == "committed"
-                    && work_dir
-                        .join("undo")
-                        .join(
-                            engram_core::restore::restore_entry_key(&row.entry_id)
-                                .expect("journal entry IDs were validated"),
-                        )
-                        .exists()
-            });
-            if !needs_rollback && !committed_undo_exists {
-                continue;
+            if !needs_rollback {
+                // Validate IDs only when rollback or undo cleanup must act on
+                // per-entry paths. A missing undo directory, or one that can be
+                // listed and is empty, has no committed cleanup to perform.
+                match restore_undo_root_has_entries(&work_dir.join("undo")) {
+                    Ok(false) => continue,
+                    Ok(true) => {}
+                    Err(error) => {
+                        validate_restore_journal_rows(restore_id, &rows)?;
+                        return Err(ModuleError::Message(format!(
+                            "inspect restore run {} undo root for recovery: {error}",
+                            hex16(&restore_id)
+                        )));
+                    }
+                }
             }
+
+            // If a run requiring action contains an entry ID that cannot be
+            // converted safely into a filesystem key, recovery might select the
+            // wrong live or undo path. Halt startup and leave every tree intact.
+            validate_restore_journal_rows(restore_id, &rows)?;
 
             let mut details = rows.iter().map(|row| {
                 row.detail_blob
@@ -13403,7 +13414,9 @@ mod tests {
         }
     }
 
-    async fn drive_production_startup(descriptor: &cortexkit_store_types::StorageDescriptor) {
+    async fn production_startup_result(
+        descriptor: &cortexkit_store_types::StorageDescriptor,
+    ) -> Result<(), ModuleError> {
         let ack_body = serde_json::to_vec(&json!({
             "negotiated_ver": PROTOCOL_VERSION,
             "subc_ops": [],
@@ -13429,9 +13442,11 @@ mod tests {
             module_id: DEFAULT_MODULE_ID.into(),
         };
 
-        module_loop(&mut module_side, writer, &config)
-            .await
-            .unwrap();
+        module_loop(&mut module_side, writer, &config).await
+    }
+
+    async fn drive_production_startup(descriptor: &cortexkit_store_types::StorageDescriptor) {
+        production_startup_result(descriptor).await.unwrap();
     }
 
     #[tokio::test]
@@ -13576,6 +13591,104 @@ mod tests {
         );
 
         drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn startup_skips_committed_legacy_invalid_run_with_no_undo_root() {
+        let restore_id = [0xAA; 16];
+        let (path, descriptor, live_entry) =
+            startup_restore_fixture(restore_id, "rolled_back", false, false);
+        add_startup_restore_row(&descriptor, restore_id, "legacy\\entry", "committed");
+        let work_dir = path.join("restore").join(hex16(&restore_id));
+        let witness = work_dir.join("recovery-witness");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::write(&witness, b"must remain untouched").unwrap();
+        let live_before = std::fs::read(live_entry.join("data.bin")).unwrap();
+
+        production_startup_result(&descriptor).await.unwrap();
+
+        assert!(
+            !work_dir.join("undo").exists(),
+            "the fixture must keep the undo root absent"
+        );
+        assert_eq!(std::fs::read(&witness).unwrap(), b"must remain untouched");
+        assert_eq!(
+            std::fs::read(live_entry.join("data.bin")).unwrap(),
+            live_before,
+            "a committed run with no undo must not touch the live tree"
+        );
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn startup_still_halts_for_active_run_with_legacy_invalid_entry_id() {
+        let restore_id = [0xAB; 16];
+        let (path, descriptor, live_entry) =
+            startup_restore_fixture(restore_id, "rolled_back", false, true);
+        add_startup_restore_row(&descriptor, restore_id, "legacy\\entry", "installing");
+        let work_dir = path.join("restore").join(hex16(&restore_id));
+        let witness = work_dir.join("recovery-witness");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::write(&witness, b"must remain quarantined").unwrap();
+
+        let error = production_startup_result(&descriptor).await.unwrap_err();
+
+        assert!(error.to_string().contains("unsafe or aliasing entry IDs"));
+        assert_eq!(
+            std::fs::read(live_entry.join("data.bin")).unwrap(),
+            b"restored data",
+            "an invalid active row must halt before rollback"
+        );
+        assert_eq!(std::fs::read(&witness).unwrap(), b"must remain quarantined");
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn startup_still_halts_for_committed_invalid_run_with_nonempty_undo_root() {
+        let restore_id = [0xAC; 16];
+        let (path, descriptor, live_entry) =
+            startup_restore_fixture(restore_id, "rolled_back", false, true);
+        add_startup_restore_row(&descriptor, restore_id, "legacy\\entry", "committed");
+        let undo_witness = path
+            .join("restore")
+            .join(hex16(&restore_id))
+            .join("undo/legacy-witness/data.bin");
+        std::fs::create_dir_all(undo_witness.parent().unwrap()).unwrap();
+        std::fs::write(&undo_witness, b"parked data").unwrap();
+
+        let error = production_startup_result(&descriptor).await.unwrap_err();
+
+        assert!(error.to_string().contains("unsafe or aliasing entry IDs"));
+        assert_eq!(
+            std::fs::read(live_entry.join("data.bin")).unwrap(),
+            b"restored data",
+            "an invalid committed row with undo must halt before cleanup"
+        );
+        assert_eq!(std::fs::read(&undo_witness).unwrap(), b"parked data");
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn startup_refuses_committed_run_when_undo_root_cannot_be_enumerated() {
+        let restore_id = [0xAD; 16];
+        let (path, descriptor, live_entry) =
+            startup_restore_fixture(restore_id, "committed", false, true);
+        let undo_root = path.join("restore").join(hex16(&restore_id)).join("undo");
+        std::fs::create_dir_all(undo_root.parent().unwrap()).unwrap();
+        std::fs::write(&undo_root, b"not a directory").unwrap();
+
+        let error = production_startup_result(&descriptor).await.unwrap_err();
+
+        assert!(error
+            .to_string()
+            .contains("inspect restore run adadadadadadadadadadadadadadadad undo root"));
+        assert_eq!(std::fs::read(&undo_root).unwrap(), b"not a directory");
+        assert_eq!(
+            std::fs::read(live_entry.join("data.bin")).unwrap(),
+            b"restored data",
+            "an uninspectable undo root must fail closed before cleanup"
+        );
         let _ = std::fs::remove_dir_all(path);
     }
 
