@@ -470,10 +470,11 @@ impl Drop for RunGuard<'_> {
     }
 }
 
-/// Removes a generation's staging directory unless its ledger row was
-/// durably recorded. Process termination bypasses `Drop`; the boot reclaim
-/// applies the same row predicate before any capture can start.
-struct ProvisionalStagingDir {
+/// Removes an owned scratch directory on scope exit until its caller reaches
+/// the durable handoff where later recovery must preserve it. Process
+/// termination bypasses `Drop`, so each use that can contain plaintext also
+/// needs a startup reclaim based on its durable state.
+struct ProvisionalDirectory {
     path: PathBuf,
     armed: bool,
 }
@@ -484,7 +485,7 @@ enum DedupRebuildOutcome {
     Unreadable,
 }
 
-impl ProvisionalStagingDir {
+impl ProvisionalDirectory {
     fn new(path: PathBuf) -> Self {
         Self { path, armed: true }
     }
@@ -494,7 +495,7 @@ impl ProvisionalStagingDir {
     }
 }
 
-impl Drop for ProvisionalStagingDir {
+impl Drop for ProvisionalDirectory {
     fn drop(&mut self) {
         if self.armed {
             let _ = std::fs::remove_dir_all(&self.path);
@@ -7182,7 +7183,7 @@ impl EngramState {
                 format!("creating staging directory: {error}"),
             )
         })?;
-        let mut staging_cleanup = ProvisionalStagingDir::new(staging_dir.clone());
+        let mut staging_cleanup = ProvisionalDirectory::new(staging_dir.clone());
         // Seal under the MATCHED (epoch, BMK) pair — never bmk[0]-key
         // with bmk.last()-stamp (audit #10).
         let (write_epoch, write_bmk) = ks
@@ -8524,6 +8525,46 @@ impl EngramState {
         }
     }
 
+    /// Remove restore scratch trees that cannot contain parked live data. An
+    /// empty journal means preparation died before its first Prepared record;
+    /// Prepared-only rows mean installation never began. Keeping this policy in
+    /// the module avoids weakening the engine's deliberate rule that `recover`
+    /// never mutates a Prepared entry.
+    fn reclaim_preinstall_restore_work_dirs(&self) -> Vec<PathBuf> {
+        let (Some(store), Some(kf)) = (self.store.as_ref(), self.keystore.as_ref()) else {
+            return Vec::new();
+        };
+        let restore_root = kf.data_dir().join("restore");
+        let Ok(entries) = std::fs::read_dir(&restore_root) else {
+            return Vec::new();
+        };
+        let mut removed = Vec::new();
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let path = entry.path();
+            let Some(restore_id) = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(hex_to_16)
+            else {
+                continue;
+            };
+            let Ok(rows) = store.restore_rows(restore_id) else {
+                // If the journal cannot be read completely, the restore state
+                // is unknown and this directory may contain parked live data.
+                continue;
+            };
+            if rows.iter().all(|row| row.state == "prepared")
+                && std::fs::remove_dir_all(&path).is_ok()
+            {
+                removed.push(path);
+            }
+        }
+        removed
+    }
+
     fn recover_pending_restore_runs(&self) -> Result<Vec<RecoveredRestoreRun>, ModuleError> {
         let Some(store) = self.store.as_ref() else {
             return Ok(Vec::new());
@@ -9312,6 +9353,7 @@ impl EngramState {
             source: &source,
             retain_backup_dir: keep_backup.then(|| backup_dir.clone()),
         };
+        let mut work_cleanup = ProvisionalDirectory::new(run.work_dir.clone());
         let mut journal = StoreJournal {
             store,
             restore_id,
@@ -9431,6 +9473,11 @@ impl EngramState {
         }
 
         let mut installed = Vec::new();
+        // Installing is the durable handoff: from its first journal transition,
+        // the work directory may hold the only pre-restore copy while recovery
+        // repairs an interrupted swap. Disarm immediately before that transition
+        // so every earlier return still removes prepared plaintext.
+        work_cleanup.disarm();
         for entry in &entries {
             run.install_entry(&entry.entry_id, &mut journal, &|_| Ok(()))
                 .map_err(|e| {
@@ -10224,6 +10271,12 @@ where
     // Recovery runs before request handling or either scheduler starts, so no
     // capture or publish can run while pending journal entries are reconciled
     // with the filesystem.
+    for path in state.reclaim_preinstall_restore_work_dirs() {
+        eprintln!(
+            "engram: boot reclaim removed pre-install restore work {}",
+            path.display()
+        );
+    }
     for recovered in state.recover_pending_restore_runs()? {
         eprintln!(
             "engram: recovered restore run {} (rolled back: {})",
@@ -12840,8 +12893,24 @@ mod tests {
         (path, state, generation.device_seq, target_root, live_entry)
     }
 
+    fn assert_restore_work_root_empty(data_dir: &std::path::Path) {
+        let restore_root = data_dir.join("restore");
+        let entries = std::fs::read_dir(&restore_root)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        assert!(
+            entries.is_empty(),
+            "restore work root retained scratch entries: {entries:?}"
+        );
+    }
+
     #[test]
-    fn restore_refuses_live_only_deletion_without_overwrite_and_preserves_file() {
+    fn preinstall_overwrite_refusal_preserves_conflicts_and_removes_work_tree() {
         let (path, state, generation, target_root, live_entry) = restore_safety_fixture(true);
         std::fs::write(live_entry.join("data.bin"), b"newer backed-up path").unwrap();
 
@@ -12873,13 +12942,14 @@ mod tests {
             b"newer live data",
             "a refused restore must leave the live-only file intact"
         );
+        assert_restore_work_root_empty(&path);
 
         drop(state);
         let _ = std::fs::remove_dir_all(path);
     }
 
     #[test]
-    fn restore_dry_run_reports_live_only_file_as_delete() {
+    fn preinstall_dry_run_preserves_report_and_removes_work_tree() {
         let (path, state, generation, target_root, live_entry) = restore_safety_fixture(true);
 
         let result = state
@@ -12901,10 +12971,16 @@ mod tests {
         assert_eq!(deletion["action"], json!("delete"));
         assert_eq!(deletion["bytes"], json!(15));
         assert_eq!(
+            result["report"],
+            json!([]),
+            "the prepared generation still produces its complete dry-run report"
+        );
+        assert_eq!(
             std::fs::read(live_entry.join("extra")).unwrap(),
             b"newer live data",
             "a dry run reports the deletion without applying it"
         );
+        assert_restore_work_root_empty(&path);
 
         drop(state);
         let _ = std::fs::remove_dir_all(path);
@@ -12938,7 +13014,45 @@ mod tests {
     }
 
     #[test]
-    fn restore_without_live_only_files_succeeds_without_overwrite() {
+    fn real_restore_error_after_install_preserves_work_directory_and_undo_tree() {
+        let (path, state, generation, target_root, live_entry) = restore_safety_fixture(false);
+        let original = b"the only pre-restore copy";
+        std::fs::write(live_entry.join("data.bin"), original).unwrap();
+        std::fs::write(path.join("restore-backups"), b"blocks backup retirement").unwrap();
+
+        let error = state
+            .restore_run(&json!({
+                "generation": generation,
+                "targetRoot": target_root,
+                "overwrite": true,
+                "captureOnly": true,
+            }))
+            .unwrap_err();
+
+        assert_eq!(error.0, "restore_failed");
+        assert!(error.1.contains("install configs/tree"), "{}", error.1);
+        assert_eq!(
+            std::fs::read(live_entry.join("data.bin")).unwrap(),
+            vec![0x5a; 96_000],
+            "the failure happens after the prepared tree is installed"
+        );
+        let work_dirs = std::fs::read_dir(path.join("restore"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        assert_eq!(work_dirs.len(), 1);
+        assert_eq!(
+            std::fs::read(work_dirs[0].join("undo/configs_tree/data.bin")).unwrap(),
+            original,
+            "an install-phase failure must preserve the parked original for recovery"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn real_restore_preserves_work_directory_and_pre_restore_backup() {
         let (path, state, generation, target_root, live_entry) = restore_safety_fixture(false);
 
         let result = state
@@ -12953,6 +13067,23 @@ mod tests {
         assert_eq!(
             std::fs::read(live_entry.join("data.bin")).unwrap(),
             vec![0x5a; 96_000]
+        );
+        let backup_dir = std::path::PathBuf::from(
+            result["preRestoreBackup"]
+                .as_str()
+                .expect("default restore retains the pre-restore backup"),
+        );
+        assert_eq!(
+            std::fs::read(backup_dir.join("configs_tree/data.bin")).unwrap(),
+            vec![0x5a; 96_000],
+            "the retained undo tree keeps the pre-restore bytes"
+        );
+        let work_dir = path
+            .join("restore")
+            .join(backup_dir.file_name().expect("backup path has restore id"));
+        assert!(
+            work_dir.join("tmp").is_dir() && work_dir.join("undo").is_dir(),
+            "the cleanup guard must be disarmed before installation can rely on the work tree"
         );
 
         drop(state);
@@ -13048,6 +13179,38 @@ mod tests {
         module_loop(&mut module_side, writer, &config)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn startup_removes_prepared_and_unjournaled_restore_work_trees() {
+        let restore_id = [0xA0; 16];
+        let (path, descriptor, live_entry) =
+            startup_restore_fixture(restore_id, "prepared", false, true);
+        let prepared_work = path.join("restore").join(hex16(&restore_id));
+        let prepared_file = prepared_work.join("tmp/configs_tree/data.bin");
+        std::fs::create_dir_all(prepared_file.parent().unwrap()).unwrap();
+        std::fs::write(&prepared_file, b"decrypted prepared data").unwrap();
+        let unjournaled_work = path.join("restore").join(hex16(&[0xA4; 16]));
+        std::fs::create_dir_all(unjournaled_work.join("tmp/configs_tree")).unwrap();
+        std::fs::write(
+            unjournaled_work.join("tmp/configs_tree/partial"),
+            b"decrypted partial data",
+        )
+        .unwrap();
+        let live_before = std::fs::read(live_entry.join("data.bin")).unwrap();
+
+        drive_production_startup(&descriptor).await;
+
+        assert!(
+            !prepared_work.exists() && !unjournaled_work.exists(),
+            "startup must remove work trees that never reached Installing"
+        );
+        assert_eq!(
+            std::fs::read(live_entry.join("data.bin")).unwrap(),
+            live_before,
+            "reclaiming pre-install scratch must not modify the live target"
+        );
+        let _ = std::fs::remove_dir_all(path);
     }
 
     #[tokio::test]
