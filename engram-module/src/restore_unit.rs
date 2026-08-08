@@ -656,11 +656,20 @@ fn execute_with_caller(
         };
         // The owner may rewrite its source in place. It is intentionally not
         // digest-checked here; only the pre-call materialization is trusted.
-        let _ = fs::remove_dir_all(root);
         replace_owner_outcome(&mut outcomes, outcome);
+        // Record the landed outcome before cleanup so a retry skips this owner.
         store
             .update_restore_unit_run(run_id, "invoking", &serde_json::to_vec(&outcomes).unwrap())
             .map_err(|error| ("store_failed".into(), error.to_string()))?;
+        fs::remove_dir_all(root).map_err(|error| {
+            (
+                "cleanup_failed".into(),
+                format!(
+                    "{}: remove decrypted participant tree: {error}",
+                    participant.module
+                ),
+            )
+        })?;
     }
     let final_state = if participants.iter().all(|participant| {
         outcomes.iter().any(|outcome| {
@@ -753,13 +762,41 @@ fn verify_private_tree(_root: &Path) -> Result<(), String> {
 
 impl Drop for TempTreeGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        // Rust's Drop implementation cannot return cleanup errors. The restore run
+        // records each owner result before removing this decrypted tree, so failed
+        // removal leaves a run whose cleanup can be retried.
+        match fs::remove_dir_all(&self.0) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                eprintln!(
+                    "failed to remove decrypted restore-unit tree {}: {error}",
+                    self.0.display()
+                );
+                return;
+            }
+        }
         if let Some(parent) = self.0.parent() {
-            let empty = fs::read_dir(parent)
-                .map(|mut entries| entries.next().is_none())
-                .unwrap_or(false);
+            let empty = match fs::read_dir(parent) {
+                Ok(mut entries) => entries.next().is_none(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                Err(error) => {
+                    eprintln!(
+                        "failed to inspect restore-unit staging directory {}: {error}",
+                        parent.display()
+                    );
+                    return;
+                }
+            };
             if empty {
-                let _ = fs::remove_dir(parent);
+                match fs::remove_dir(parent) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => eprintln!(
+                        "failed to remove empty restore-unit staging directory {}: {error}",
+                        parent.display()
+                    ),
+                }
             }
         }
     }
@@ -797,6 +834,7 @@ mod tests {
     #[derive(Clone)]
     enum SimResponse {
         Value(Value),
+        ValueAndObstructCleanup(Value),
         Transport,
         CrashAfterRecord,
     }
@@ -804,6 +842,7 @@ mod tests {
     struct SimOwners {
         responses: BTreeMap<String, VecDeque<SimResponse>>,
         calls: Vec<(String, Value)>,
+        cleanup_obstruction: Option<PathBuf>,
         require_live_source: bool,
         assert_private_modes: bool,
     }
@@ -820,6 +859,7 @@ mod tests {
             Self {
                 responses: queued,
                 calls: Vec::new(),
+                cleanup_obstruction: None,
                 require_live_source: true,
                 assert_private_modes: false,
             }
@@ -883,9 +923,29 @@ mod tests {
                     }
                 }
             }
+            let source = params["source"].as_str().map(PathBuf::from);
             self.calls.push((module.to_string(), params));
-            match self.next(module) {
-                SimResponse::Value(value) => {
+            let response = self.next(module);
+            if matches!(&response, SimResponse::ValueAndObstructCleanup(_)) {
+                let source = source.as_deref().expect("cleanup obstruction needs source");
+                let participant_root = source
+                    .parent()
+                    .and_then(Path::parent)
+                    .expect("fixture source has participant root");
+                let obstruction = participant_root.join("owner-private");
+                fs::create_dir(&obstruction).expect("create owner-private directory");
+                fs::write(obstruction.join("plaintext"), b"landed owner data")
+                    .expect("write cleanup obstruction");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&obstruction, fs::Permissions::from_mode(0o000))
+                        .expect("make owner-private directory non-traversable");
+                }
+                self.cleanup_obstruction = Some(obstruction);
+            }
+            match response {
+                SimResponse::Value(value) | SimResponse::ValueAndObstructCleanup(value) => {
                     parse_owner_response(module, &value).map_err(|error| {
                         OwnerWireError::Transport(format!("owner envelope rejected: {error}"))
                     })
@@ -986,8 +1046,33 @@ mod tests {
         }
     }
 
+    fn broca_only_config() -> EngramConfig {
+        let mut config = config();
+        config
+            .restore_kinds
+            .get_mut("session")
+            .expect("session restore kind")
+            .truncate(1);
+        config
+    }
+
     fn params() -> Value {
         json!({"kind": "session", "id": "s-1", "generation": 7})
+    }
+
+    fn run_id(result: &Value) -> [u8; 16] {
+        id_from_param(result["runId"].as_str()).expect("valid result run id")
+    }
+
+    #[cfg(unix)]
+    fn make_cleanup_traversable(owners: &SimOwners) {
+        use std::os::unix::fs::PermissionsExt;
+        let obstruction = owners
+            .cleanup_obstruction
+            .as_ref()
+            .expect("owner created cleanup obstruction");
+        fs::set_permissions(obstruction, fs::Permissions::from_mode(0o700))
+            .expect("make cleanup obstruction traversable");
     }
 
     fn run(params: &Value, owners: &mut SimOwners) -> (Value, PathBuf, PathBuf) {
@@ -1064,7 +1149,10 @@ mod tests {
     }
 
     #[test]
-    fn orchestration_e2e_happy_path_imports_both_and_cleans_temp() {
+    fn ordinary_success_completes_first_pass_and_removes_plaintext_tree() {
+        let (store_dir, store) = store();
+        let staging = store_dir.join("staging");
+        let (entries, source) = fixture();
         let mut owners = SimOwners::with([
             (
                 "subconscious-broca".into(),
@@ -1072,7 +1160,16 @@ mod tests {
             ),
             ("magic-context".into(), SimResponse::Value(imported_mc())),
         ]);
-        let (result, staging, store_dir) = run(&params(), &mut owners);
+        let result = execute_with_caller(
+            &params(),
+            &config(),
+            &entries,
+            &source,
+            &staging,
+            &store,
+            &mut owners,
+        )
+        .unwrap();
         assert_eq!(result["owners"][0]["status"], "imported");
         assert_eq!(result["owners"][1]["status"], "imported");
         assert_eq!(
@@ -1083,8 +1180,115 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["subconscious-broca", "magic-context"]
         );
+        assert_eq!(
+            store
+                .restore_unit_run(run_id(&result))
+                .unwrap()
+                .expect("persisted restore-unit run")
+                .state,
+            "completed"
+        );
         assert!(!staging.join("restore-unit").exists());
+        drop(store);
         let _ = fs::remove_dir_all(store_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_failure_keeps_landed_outcome_in_reachable_pending_run() {
+        let (store_dir, store) = store();
+        let staging = store_dir.join("staging");
+        let (entries, source) = fixture();
+        let mut owners = SimOwners::with([(
+            "subconscious-broca".into(),
+            SimResponse::ValueAndObstructCleanup(imported_broca()),
+        )]);
+
+        let error = execute_with_caller(
+            &params(),
+            &broca_only_config(),
+            &entries,
+            &source,
+            &staging,
+            &store,
+            &mut owners,
+        )
+        .expect_err("non-traversable participant tree prevents cleanup");
+        assert_eq!(error.0, "cleanup_failed");
+
+        let pending = store
+            .pending_restore_unit_run("session", "s-1", 7)
+            .unwrap()
+            .expect("cleanup failure remains retryable");
+        assert_eq!(pending.state, "invoking");
+        assert_eq!(
+            serde_json::from_slice::<Vec<Value>>(&pending.owner_outcomes_json).unwrap(),
+            vec![outcome_imported("subconscious-broca")]
+        );
+        let run_root = staging
+            .join("restore-unit")
+            .join(command_hex(&pending.run_id));
+        assert!(run_root.join("participant-0").exists());
+
+        make_cleanup_traversable(&owners);
+        drop(store);
+        fs::remove_dir_all(store_dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_pending_retry_removes_plaintext_without_reinvoking_owner() {
+        let (store_dir, store) = store();
+        let staging = store_dir.join("staging");
+        let (entries, source) = fixture();
+        let mut owners = SimOwners::with([(
+            "subconscious-broca".into(),
+            SimResponse::ValueAndObstructCleanup(imported_broca()),
+        )]);
+        execute_with_caller(
+            &params(),
+            &broca_only_config(),
+            &entries,
+            &source,
+            &staging,
+            &store,
+            &mut owners,
+        )
+        .expect_err("non-traversable participant tree prevents cleanup");
+        let pending = store
+            .pending_restore_unit_run("session", "s-1", 7)
+            .unwrap()
+            .expect("cleanup failure remains retryable");
+        let landed_outcomes = pending.owner_outcomes_json.clone();
+        assert_eq!(owners.calls.len(), 1);
+
+        make_cleanup_traversable(&owners);
+        let result = execute_with_caller(
+            &params(),
+            &broca_only_config(),
+            &entries,
+            &source,
+            &staging,
+            &store,
+            &mut owners,
+        )
+        .unwrap();
+
+        assert_eq!(owners.calls.len(), 1, "landed owner is not called again");
+        let completed = store
+            .restore_unit_run(pending.run_id)
+            .unwrap()
+            .expect("persisted restore-unit run");
+        assert_eq!(completed.state, "completed");
+        assert_eq!(completed.owner_outcomes_json, landed_outcomes);
+        assert_eq!(
+            result["owners"],
+            json!([outcome_imported("subconscious-broca")])
+        );
+        assert!(!staging.join("restore-unit").exists());
+
+        drop(store);
+        fs::remove_dir_all(store_dir).unwrap();
     }
 
     #[test]
