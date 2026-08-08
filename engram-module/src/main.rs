@@ -8565,6 +8565,45 @@ impl EngramState {
         removed
     }
 
+    /// Remove each durably Prepared entry's temp tree without touching its run's
+    /// undo tree or any sibling path. Unlike the whole-run reclaim above, this
+    /// remains safe when installation has started for another entry.
+    fn reclaim_prepared_restore_entry_temp_dirs(&self) -> Vec<PathBuf> {
+        let (Some(store), Some(kf)) = (self.store.as_ref(), self.keystore.as_ref()) else {
+            return Vec::new();
+        };
+        let restore_root = kf.data_dir().join("restore");
+        let Ok(entries) = std::fs::read_dir(&restore_root) else {
+            return Vec::new();
+        };
+        let mut removed = Vec::new();
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let work_dir = entry.path();
+            let Some(restore_id) = work_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(hex_to_16)
+            else {
+                continue;
+            };
+            let Ok(rows) = store.restore_rows(restore_id) else {
+                // A partial journal view cannot authorize any deletion.
+                continue;
+            };
+            for row in rows.into_iter().filter(|row| row.state == "prepared") {
+                if let Ok(Some(path)) =
+                    engram_core::restore::reclaim_prepared_temp_root(&work_dir, &row.entry_id)
+                {
+                    removed.push(path);
+                }
+            }
+        }
+        removed
+    }
+
     fn recover_pending_restore_runs(&self) -> Result<Vec<RecoveredRestoreRun>, ModuleError> {
         let Some(store) = self.store.as_ref() else {
             return Ok(Vec::new());
@@ -10277,11 +10316,27 @@ where
             path.display()
         );
     }
+    // Reclaim on both sides of recovery. The first pass reaches runs recovery
+    // skips, such as Committed plus Prepared with no undo tree. The second pass
+    // re-reads states after rollback transforms Installing into RolledBack and
+    // retries any Prepared temp tree left by a transient filesystem failure.
+    for path in state.reclaim_prepared_restore_entry_temp_dirs() {
+        eprintln!(
+            "engram: boot reclaim removed prepared restore entry temp {}",
+            path.display()
+        );
+    }
     for recovered in state.recover_pending_restore_runs()? {
         eprintln!(
             "engram: recovered restore run {} (rolled back: {})",
             hex16(&recovered.restore_id),
             recovered.rolled_back.join(", ")
+        );
+    }
+    for path in state.reclaim_prepared_restore_entry_temp_dirs() {
+        eprintln!(
+            "engram: boot reclaim removed prepared restore entry temp {}",
+            path.display()
         );
     }
 
@@ -13150,6 +13205,41 @@ mod tests {
         (path, descriptor, live_entry)
     }
 
+    fn add_startup_restore_row(
+        descriptor: &cortexkit_store_types::StorageDescriptor,
+        restore_id: [u8; 16],
+        entry_id: &str,
+        state: &str,
+    ) {
+        let store = engram_store::EngramStore::open(descriptor).unwrap();
+        let detail_blob = store
+            .restore_rows(restore_id)
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("the startup fixture must create the first row")
+            .detail_blob;
+        store
+            .put_restore_state(&engram_store::RestoreRow {
+                restore_id,
+                entry_id: entry_id.into(),
+                state: state.into(),
+                detail_blob,
+            })
+            .unwrap();
+    }
+
+    fn startup_restore_state(
+        path: &std::path::Path,
+        descriptor: &cortexkit_store_types::StorageDescriptor,
+    ) -> EngramState {
+        EngramState {
+            store: Some(engram_store::EngramStore::open(descriptor).unwrap()),
+            keystore: Some(keystore::KeystoreFile::new(path)),
+            ..Default::default()
+        }
+    }
+
     async fn drive_production_startup(descriptor: &cortexkit_store_types::StorageDescriptor) {
         let ack_body = serde_json::to_vec(&json!({
             "negotiated_ver": PROTOCOL_VERSION,
@@ -13210,6 +13300,119 @@ mod tests {
             live_before,
             "reclaiming pre-install scratch must not modify the live target"
         );
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn startup_reclaims_prepared_sibling_and_recovers_installing_entry() {
+        let restore_id = [0xA5; 16];
+        let (path, descriptor, live_entry) =
+            startup_restore_fixture(restore_id, "installing", true, true);
+        let prepared_entry = "secrets/second";
+        add_startup_restore_row(&descriptor, restore_id, prepared_entry, "prepared");
+        let work_dir = path.join("restore").join(hex16(&restore_id));
+        let prepared_temp_root = work_dir.join("tmp/secrets_second");
+        let prepared_temp = prepared_temp_root.join("data.bin");
+        std::fs::create_dir_all(&prepared_temp_root).unwrap();
+        std::fs::write(&prepared_temp, b"decrypted second entry").unwrap();
+        let installing_undo = work_dir.join("undo/configs_tree");
+        assert_eq!(
+            std::fs::read(installing_undo.join("data.bin")).unwrap(),
+            b"pre-restore data"
+        );
+
+        drive_production_startup(&descriptor).await;
+
+        assert!(
+            !prepared_temp_root.exists(),
+            "startup must reclaim the Prepared sibling's entire decrypted temp tree"
+        );
+        assert!(
+            !live_entry.parent().unwrap().join("secrets_second").exists(),
+            "reclaim must not install the Prepared sibling"
+        );
+        assert_eq!(
+            std::fs::read(live_entry.join("data.bin")).unwrap(),
+            b"pre-restore data",
+            "the Installing sibling must still roll back to its parked original"
+        );
+        assert!(
+            !installing_undo.exists(),
+            "successful rollback must return the parked original to the live tree"
+        );
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn startup_reclaims_prepared_sibling_when_committed_entry_skips_recovery() {
+        let restore_id = [0xA6; 16];
+        let (path, descriptor, live_entry) =
+            startup_restore_fixture(restore_id, "committed", false, true);
+        let prepared_entry = "secrets/second";
+        add_startup_restore_row(&descriptor, restore_id, prepared_entry, "prepared");
+        let work_dir = path.join("restore").join(hex16(&restore_id));
+        let prepared_temp_root = work_dir.join("tmp/secrets_second");
+        let prepared_temp = prepared_temp_root.join("data.bin");
+        std::fs::create_dir_all(&prepared_temp_root).unwrap();
+        std::fs::write(&prepared_temp, b"decrypted second entry").unwrap();
+        let retained_backup = path
+            .join("restore-backups")
+            .join(hex16(&restore_id))
+            .join("configs_tree/data.bin");
+        std::fs::create_dir_all(retained_backup.parent().unwrap()).unwrap();
+        std::fs::write(&retained_backup, b"retired pre-restore data").unwrap();
+
+        drive_production_startup(&descriptor).await;
+
+        assert!(
+            !prepared_temp_root.exists(),
+            "startup must reclaim the Prepared temp tree even when recovery skips the run"
+        );
+        assert!(
+            work_dir.is_dir(),
+            "per-entry reclaim must not remove the mixed run directory"
+        );
+        assert_eq!(
+            std::fs::read(&retained_backup).unwrap(),
+            b"retired pre-restore data",
+            "the committed sibling's retained backup must remain untouched"
+        );
+        assert_eq!(
+            std::fs::read(live_entry.join("data.bin")).unwrap(),
+            b"restored data",
+            "the committed sibling must remain live"
+        );
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn prepared_entry_reclaim_preserves_mid_install_work_and_undo() {
+        let restore_id = [0xA7; 16];
+        let (path, descriptor, live_entry) =
+            startup_restore_fixture(restore_id, "installing", true, true);
+        let work_dir = path.join("restore").join(hex16(&restore_id));
+        std::fs::remove_dir_all(&live_entry).unwrap();
+        let installing_temp = work_dir.join("tmp/configs_tree/data.bin");
+        std::fs::create_dir_all(installing_temp.parent().unwrap()).unwrap();
+        std::fs::write(&installing_temp, b"prepared replacement").unwrap();
+        let installing_undo = work_dir.join("undo/configs_tree/data.bin");
+        let state = startup_restore_state(&path, &descriptor);
+
+        assert!(state.reclaim_preinstall_restore_work_dirs().is_empty());
+        assert!(state.reclaim_prepared_restore_entry_temp_dirs().is_empty());
+        assert!(work_dir.is_dir(), "mid-install work must remain reachable");
+        assert_eq!(
+            std::fs::read(&installing_temp).unwrap(),
+            b"prepared replacement",
+            "Installing is not safe to reclaim even while its temp tree exists"
+        );
+        assert_eq!(
+            std::fs::read(&installing_undo).unwrap(),
+            b"pre-restore data",
+            "the parked original may be the user's only pre-restore copy"
+        );
+
+        drop(state);
         let _ = std::fs::remove_dir_all(path);
     }
 
