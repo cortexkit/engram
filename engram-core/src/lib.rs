@@ -31,6 +31,7 @@ pub mod transfer {
 pub mod envelope;
 pub mod journal_records;
 pub mod jwt;
+pub mod path_identity;
 #[cfg(feature = "client")]
 pub mod publish;
 #[cfg(feature = "client")]
