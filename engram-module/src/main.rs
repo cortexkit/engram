@@ -6699,6 +6699,7 @@ impl EngramState {
         // Chunks: fetch + open + digest-check (ChunkSource::fetch does
         // the AEAD; digest equality proves content identity, §6.0).
         use engram_core::restore::ChunkSource;
+        let mut referenced = 0u64;
         let mut checked = 0u64;
         let mut skipped = 0u64;
         let mut failures: Vec<serde_json::Value> = Vec::new();
@@ -6714,6 +6715,7 @@ impl EngramState {
                             (slab, engram_core::envelope::ObjectType::Slab)
                         }
                     };
+                    referenced += 1;
                     if let Some(limit) = sample_per_entry {
                         if per_item >= limit {
                             skipped += 1;
@@ -6744,18 +6746,27 @@ impl EngramState {
             }
         }
 
-        let ok = failures.is_empty();
+        // A generation with no data references is fully verified, but one with
+        // references needs at least one successful object check. Otherwise an empty
+        // failure list would turn a verify that skipped every reference into a false success.
+        let has_verification_coverage = referenced == 0 || checked > 0;
+        let ok = failures.is_empty() && has_verification_coverage;
+        let scope = if referenced == 0 {
+            "EMPTY: generation contains no data references".to_string()
+        } else if checked == 0 && failures.is_empty() {
+            format!("INCONCLUSIVE: {referenced} data references existed, but none were checked")
+        } else if sample_per_entry.is_some() {
+            format!("SAMPLED: {checked} checked, {skipped} skipped — not a full-coverage claim")
+        } else {
+            format!("FULL: every referenced object verified ({checked})")
+        };
         Ok(json!({
             "generation": generation.device_seq,
             "ok": ok,
             "manifestVerified": true,
             "chunksChecked": checked,
             "chunksSkipped": skipped,
-            "scope": if sample_per_entry.is_some() {
-                format!("SAMPLED: {checked} checked, {skipped} skipped — not a full-coverage claim")
-            } else {
-                format!("FULL: every referenced object verified ({checked})")
-            },
+            "scope": scope,
             "failures": failures,
         }))
     }
@@ -12777,6 +12788,24 @@ mod tests {
         (path, state, source, descriptor)
     }
 
+    fn backup_verification_fixture() -> (std::path::PathBuf, EngramState, u64, u64) {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let captured = state
+            .backup_run(&json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
+            .unwrap();
+        let total_chunks = captured["totalChunks"].as_u64().unwrap();
+        assert!(
+            total_chunks > 0,
+            "verification fixture needs data references"
+        );
+        let generation = captured["generation"].as_u64().unwrap();
+        (path, state, generation, total_chunks)
+    }
+
     fn restore_safety_fixture(
         include_live_only_file: bool,
     ) -> (
@@ -15500,6 +15529,90 @@ mod tests {
                 durability: "best-effort: non-head generations may be partially garbage-collected",
             })
         );
+    }
+
+    #[test]
+    fn backup_verify_with_references_and_zero_sample_is_inconclusive_not_successful() {
+        let (path, state, generation, total_chunks) = backup_verification_fixture();
+
+        let zero_sample = state
+            .backup_verify(&json!({
+                "generation": generation,
+                "sample": 0,
+                "captureOnly": true,
+            }))
+            .unwrap();
+        let full = state
+            .backup_verify(&json!({
+                "generation": generation,
+                "captureOnly": true,
+            }))
+            .unwrap();
+
+        assert_eq!(zero_sample["ok"], json!(false));
+        assert_eq!(zero_sample["manifestVerified"], json!(true));
+        assert_eq!(zero_sample["chunksChecked"], json!(0));
+        assert_eq!(zero_sample["chunksSkipped"], json!(total_chunks));
+        assert_eq!(zero_sample["failures"], json!([]));
+        assert!(zero_sample["scope"]
+            .as_str()
+            .unwrap()
+            .starts_with("INCONCLUSIVE:"));
+
+        assert_eq!(full["ok"], json!(true));
+        assert_eq!(full["chunksChecked"], json!(total_chunks));
+        assert_eq!(full["chunksSkipped"], json!(0));
+        assert_eq!(full["failures"], json!([]));
+        assert!(full["scope"].as_str().unwrap().starts_with("FULL:"));
+        assert_ne!(zero_sample["scope"], full["scope"]);
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn backup_verify_empty_generation_with_zero_sample_is_successful() {
+        let fixture = historical_manifest_fixture(false);
+        let mut params = fixture.cloud_params();
+        params["sample"] = json!(0);
+
+        let result = fixture.state.backup_verify(&params).unwrap();
+
+        assert_eq!(result["ok"], json!(true));
+        assert_eq!(result["manifestVerified"], json!(true));
+        assert_eq!(result["chunksChecked"], json!(0));
+        assert_eq!(result["chunksSkipped"], json!(0));
+        assert_eq!(result["failures"], json!([]));
+        assert_eq!(
+            result["scope"],
+            json!("EMPTY: generation contains no data references")
+        );
+        fixture.cleanup();
+    }
+
+    #[test]
+    fn backup_verify_positive_sample_stays_successful() {
+        let (path, state, generation, total_chunks) = backup_verification_fixture();
+
+        let sampled = state
+            .backup_verify(&json!({
+                "generation": generation,
+                "sample": 1,
+                "captureOnly": true,
+            }))
+            .unwrap();
+
+        assert_eq!(sampled["ok"], json!(true));
+        assert!(sampled["chunksChecked"].as_u64().unwrap() > 0);
+        assert_eq!(
+            sampled["chunksChecked"].as_u64().unwrap() + sampled["chunksSkipped"].as_u64().unwrap(),
+            total_chunks
+        );
+        assert_eq!(sampled["failures"], json!([]));
+        assert!(sampled["scope"].as_str().unwrap().starts_with("SAMPLED:"));
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
     }
 
     #[test]
