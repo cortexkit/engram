@@ -4912,6 +4912,68 @@ fn decode_verified_chain(
     Ok(chain)
 }
 
+fn fetch_verified_control_chain(
+    target: Option<&cloud::CloudTarget>,
+    account_id: &[u8; 16],
+) -> Result<Option<Vec<engram_core::control::ControlRecord>>, (String, String)> {
+    target
+        .map(|target| {
+            let wires = target
+                .get_chain(account_id, 0)
+                .map_err(|error| ("cloud_unreachable".to_string(), format!("{error:?}")))?;
+            decode_verified_chain(&wires)
+        })
+        .transpose()
+}
+
+/// A verified chain authorizes the signer at the manifest's own control head.
+/// Without that history, a signer missing from today's roster is unknown rather
+/// than corrupt; body and CommitRef failures remain corruption in either mode.
+fn verify_manifest_with_available_chain(
+    object_id: [u8; 16],
+    plaintext: &[u8],
+    expected: &engram_core::commit::CommitRef,
+    chain: Option<&[engram_core::control::ControlRecord]>,
+    keystore: &keystore::Keystore,
+) -> Result<engram_core::commit::VerifiedManifest, (String, String)> {
+    let verification = match chain {
+        Some(chain) => engram_core::commit::verify_manifest_object_at_chain(
+            object_id, plaintext, expected, None, chain,
+        ),
+        None => {
+            let own_key = ed25519_dalek::SigningKey::from_bytes(&keystore.device_seed);
+            let mut roster_keys = vec![own_key.verifying_key()];
+            roster_keys.extend(
+                keystore
+                    .roster_devices
+                    .iter()
+                    .filter_map(|(key, _)| ed25519_dalek::VerifyingKey::from_bytes(key).ok()),
+            );
+            engram_core::commit::verify_manifest_object(
+                object_id,
+                plaintext,
+                expected,
+                None,
+                &roster_keys,
+            )
+        }
+    };
+
+    match verification {
+        Err(engram_core::commit::ManifestResolveError::UnauthorizedSignature) if chain.is_none() => {
+            Err((
+                "authorization_unavailable_offline".into(),
+                "manifest signer is not in the current roster; connect to the cloud to verify its historical authorization".into(),
+            ))
+        }
+        Err(error) => Err((
+            "object_corrupt".into(),
+            format!("manifest resolver: {error}"),
+        )),
+        Ok(verified) => Ok(verified),
+    }
+}
+
 fn cloud_route_error(error: cloud::CloudError) -> (String, String) {
     match error {
         cloud::CloudError::Rejected(status, detail) => (
@@ -6541,6 +6603,7 @@ impl EngramState {
             .collect();
         let staging_dir = kf.data_dir().join("staging").join(&pub_hex);
         let cloud = cloud_target(params);
+        let control_chain = fetch_verified_control_chain(cloud.as_ref(), &ks.account_id)?;
 
         // Match the generation's recorded epoch to its BMK so verification
         // remains able to open historical generations after key rotation.
@@ -6552,7 +6615,7 @@ impl EngramState {
         let source = StagingSource {
             staging_dir: staging_dir.clone(),
             staging_root: kf.data_dir().join("staging"),
-            cloud: cloud_target(params),
+            cloud: cloud.clone(),
             restore_pin: None,
             keystore: Arc::clone(&ks),
             missing_cloud_objects: Arc::new(std::sync::Mutex::new(
@@ -6591,28 +6654,20 @@ impl EngramState {
                     "manifest failed to open".to_string(),
                 )
             })?;
-        let (commit, entries) = engram_core::commit::decode_manifest_plaintext(&manifest_plaintext)
-            .ok_or((
-                "object_corrupt".to_string(),
-                "manifest failed to decode".to_string(),
-            ))?;
-        let own_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
-        let mut roster_keys: Vec<[u8; 32]> = vec![own_key.verifying_key().to_bytes()];
-        roster_keys.extend(ks.roster_devices.iter().map(|(pk, _)| *pk));
-        let sig_ok = roster_keys.iter().any(|pk| {
-            ed25519_dalek::VerifyingKey::from_bytes(pk)
-                .map(|vk| commit.verify(&vk))
-                .unwrap_or(false)
-        });
-        if !sig_ok
-            || !commit.body_matches(&entries)
-            || commit.commit_hash() != generation.commit_hash
-        {
-            return Err((
-                "object_corrupt".to_string(),
-                "manifest verification failed".to_string(),
-            ));
-        }
+        let expected = engram_core::commit::CommitRef {
+            object_id: generation.manifest_object_id,
+            commit_hash: generation.commit_hash,
+            key_epoch,
+            encoding_id: manifest_ctx.encoding as u8,
+        };
+        let entries = verify_manifest_with_available_chain(
+            generation.manifest_object_id,
+            &manifest_plaintext,
+            &expected,
+            control_chain.as_deref(),
+            &ks,
+        )?
+        .entries;
 
         // Chunks: fetch + open + digest-check (ChunkSource::fetch does
         // the AEAD; digest equality proves content identity, §6.0).
@@ -8732,6 +8787,7 @@ impl EngramState {
             .join("staging")
             .join(hex16(&generation.pub_id));
         let cloud = cloud_target(params);
+        let control_chain = fetch_verified_control_chain(cloud.as_ref(), &ks.account_id)?;
         let (key_epoch, bmk) = Self::restore_generation_key(&ks, &generation)?;
         let manifest_wire =
             match std::fs::read(staging_dir.join(hex16(&generation.manifest_object_id))) {
@@ -8760,32 +8816,19 @@ impl EngramState {
         };
         let plaintext = engram_core::envelope::open(&bmk, &manifest_ctx, &manifest_wire)
             .map_err(|_| ("object_corrupt".into(), "manifest failed to open".into()))?;
-        let own_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
-        let mut roster_keys = vec![own_key.verifying_key()];
-        roster_keys.extend(
-            ks.roster_devices
-                .iter()
-                .filter_map(|(key, _)| ed25519_dalek::VerifyingKey::from_bytes(key).ok()),
-        );
         let expected = engram_core::commit::CommitRef {
             object_id: generation.manifest_object_id,
             commit_hash: generation.commit_hash,
             key_epoch,
             encoding_id: manifest_ctx.encoding as u8,
         };
-        let verified = engram_core::commit::verify_manifest_object(
+        let verified = verify_manifest_with_available_chain(
             generation.manifest_object_id,
             &plaintext,
             &expected,
-            None,
-            &roster_keys,
-        )
-        .map_err(|error| {
-            (
-                "object_corrupt".into(),
-                format!("manifest verification: {error}"),
-            )
-        })?;
+            control_chain.as_deref(),
+            &ks,
+        )?;
         let source = StagingSource {
             staging_dir: staging_dir.clone(),
             staging_root: kf.data_dir().join("staging"),
@@ -8876,19 +8919,8 @@ impl EngramState {
         let seq = params["generation"].as_u64();
         let cloud = cloud_target(params);
         let (control_chain, cloud_heads, cloud_state) = if let Some(target) = cloud.as_ref() {
-            let wires = target
-                .get_chain(&ks.account_id, 0)
-                .map_err(|error| ("cloud_unreachable".to_string(), format!("{error:?}")))?;
-            let chain: Vec<engram_core::control::ControlRecord> = wires
-                .iter()
-                .map(|wire| engram_core::control::record_from_bytes(wire))
-                .collect::<Option<_>>()
-                .ok_or((
-                    "chain_invalid".to_string(),
-                    "undecodable control record".to_string(),
-                ))?;
-            engram_core::control::verify_chain(&chain)
-                .map_err(|error| ("chain_invalid".to_string(), format!("{error:?}")))?;
+            let chain = fetch_verified_control_chain(Some(target), &ks.account_id)?
+                .expect("a cloud target always yields a chain result");
             let state = target
                 .get_state(&ks.account_id)
                 .map_err(|error| ("cloud_unreachable".to_string(), format!("{error:?}")))?;
@@ -9060,45 +9092,19 @@ impl EngramState {
         // Restore and GC share the same authenticated, exhaustive resolver:
         // the pin must cover every reference the format can carry, not only
         // today's file-data fields.
-        let own_key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
-        let mut roster_keys = vec![own_key.verifying_key()];
-        roster_keys.extend(
-            ks.roster_devices
-                .iter()
-                .filter_map(|(pk, _)| ed25519_dalek::VerifyingKey::from_bytes(pk).ok()),
-        );
         let expected = engram_core::commit::CommitRef {
             object_id: manifest_object_id,
             commit_hash: expected_commit_hash,
             key_epoch,
             encoding_id: manifest_ctx.encoding as u8,
         };
-        // A cloud restore has the full verified chain, so historical
-        // signatures are authorized at the header's control position rather
-        // than against today's roster. Local-only restores retain the
-        // keystore snapshot because no cloud chain is available.
-        let verified = match control_chain.as_deref() {
-            Some(chain) => engram_core::commit::verify_manifest_object_at_chain(
-                manifest_object_id,
-                &manifest_plaintext,
-                &expected,
-                None,
-                chain,
-            ),
-            None => engram_core::commit::verify_manifest_object(
-                manifest_object_id,
-                &manifest_plaintext,
-                &expected,
-                None,
-                &roster_keys,
-            ),
-        }
-        .map_err(|error| {
-            (
-                "object_corrupt".to_string(),
-                format!("manifest resolver: {error}"),
-            )
-        })?;
+        let verified = verify_manifest_with_available_chain(
+            manifest_object_id,
+            &manifest_plaintext,
+            &expected,
+            control_chain.as_deref(),
+            &ks,
+        )?;
         let verified_entries = verified.entries;
         let verified_references = verified.references;
         let entry_filter = params["entry"].as_str();
@@ -12635,6 +12641,149 @@ mod tests {
         commit
     }
 
+    struct HistoricalManifestFixture {
+        path: std::path::PathBuf,
+        state: EngramState,
+        cloud: SimCloud,
+        generation: engram_store::GenerationRow,
+        manifest_commit_hash: [u8; 32],
+    }
+
+    impl HistoricalManifestFixture {
+        fn cloud_params(&self) -> serde_json::Value {
+            let mut params = self.cloud.params();
+            params["generation"] = json!(self.generation.device_seq);
+            params
+        }
+
+        fn offline_params(&self) -> serde_json::Value {
+            json!({
+                "generation": self.generation.device_seq,
+                "captureOnly": true,
+            })
+        }
+
+        fn cleanup(self) {
+            drop(self.cloud);
+            drop(self.state);
+            let _ = std::fs::remove_dir_all(self.path);
+        }
+    }
+
+    fn historical_manifest_fixture(wrong_commit_hash: bool) -> HistoricalManifestFixture {
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        let ks = state.enrollment().unwrap();
+        let current_signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+        let historical_signer = ed25519_dalek::SigningKey::from_bytes(&[0x91; 32]);
+        let historical_pubkey = historical_signer.verifying_key().to_bytes();
+        let historical_pseudonym = [0x92; 16];
+        let genesis = engram_core::control::record_from_bytes(&ks.genesis_wire).unwrap();
+        let add = engram_core::control::sign_record(
+            engram_core::control::record_hash(&genesis),
+            1,
+            &current_signer,
+            engram_core::control::RecordBody::RosterAdd {
+                new_pubkey: historical_pubkey,
+                device_pseudonym: historical_pseudonym,
+                ts: 1,
+            },
+        );
+        let add_head = engram_core::control::record_hash(&add);
+        let revoke = engram_core::control::sign_record(
+            add_head,
+            2,
+            &current_signer,
+            engram_core::control::RecordBody::RosterRevoke {
+                revoked_pubkey: historical_pubkey,
+                reason_class: 1,
+                ts: 2,
+            },
+        );
+        let revoke_head = engram_core::control::record_hash(&revoke);
+        let chain = vec![genesis, add, revoke];
+        engram_core::control::verify_chain(&chain).unwrap();
+        assert!(engram_core::control::roster_at(&chain, add_head)
+            .unwrap()
+            .devices
+            .contains_key(&historical_pubkey));
+        assert!(!engram_core::control::roster_at(&chain, revoke_head)
+            .unwrap()
+            .devices
+            .contains_key(&historical_pubkey));
+
+        let pub_id = [0x93; 16];
+        let manifest_object_id = [0x94; 16];
+        let header = engram_core::commit::CommitHeader {
+            fmt_features: 0,
+            writer_device_id: historical_pseudonym,
+            writer_device_seq: 1,
+            control_head: add_head,
+            parents: vec![],
+            key_epoch: 0,
+            entries_hash: [0; 32],
+            state_root: [0; 32],
+            checkpoint: false,
+            checkpoint_anchors: vec![],
+            header_archives: vec![],
+        };
+        let commit = engram_core::commit::SignedCommit::build(header, &[], &historical_signer);
+        let manifest_commit_hash = commit.commit_hash();
+        let plaintext = commit.to_manifest_plaintext(&[]);
+        let context = engram_core::envelope::ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id: manifest_object_id,
+            object_type: engram_core::envelope::ObjectType::Manifest,
+            key_epoch: 0,
+            encoding: engram_core::envelope::Encoding::Zstd,
+        };
+        let wire = engram_core::envelope::seal(
+            &ks.bmk_for_epoch(0).unwrap(),
+            &context,
+            &[0x95; 24],
+            &plaintext,
+        )
+        .unwrap();
+        let staging_dir = path.join("staging").join(hex16(&pub_id));
+        std::fs::create_dir_all(&staging_dir).unwrap();
+        std::fs::write(staging_dir.join(hex16(&manifest_object_id)), &wire).unwrap();
+
+        let mut recorded_commit_hash = manifest_commit_hash;
+        if wrong_commit_hash {
+            recorded_commit_hash[0] ^= 0xff;
+        }
+        let store = state.store.as_ref().unwrap();
+        let reservation = store.reserve_generation().unwrap();
+        let device_seq = store
+            .record_generation(
+                reservation,
+                pub_id,
+                recorded_commit_hash,
+                manifest_object_id,
+                0,
+                engram_store::ChunkPolicy::ContentDefined,
+                0,
+                wire.len() as u64,
+            )
+            .unwrap();
+        let generation = store.generation(Some(device_seq)).unwrap().unwrap();
+        let cloud = SimCloud::new(
+            chain
+                .iter()
+                .map(engram_core::control::record_to_bytes)
+                .collect(),
+        );
+
+        HistoricalManifestFixture {
+            path,
+            state,
+            cloud,
+            generation,
+            manifest_commit_hash,
+        }
+    }
+
     fn fleet_backup_test_fixture() -> (std::path::PathBuf, EngramState) {
         let data_home = ceremony_test_dir();
         let (_, state) = ceremony_test_state_at(data_home.join("engram"));
@@ -14870,6 +15019,79 @@ mod tests {
                 durability: "best-effort: non-head generations may be partially garbage-collected",
             })
         );
+    }
+
+    #[test]
+    fn backup_verify_authorizes_revoked_signer_at_manifest_control_head() {
+        let fixture = historical_manifest_fixture(false);
+
+        let result = fixture
+            .state
+            .backup_verify(&fixture.cloud_params())
+            .unwrap();
+
+        assert_eq!(result["ok"], json!(true));
+        assert_eq!(result["manifestVerified"], json!(true));
+        fixture.cleanup();
+    }
+
+    #[test]
+    fn restore_unit_authorizes_revoked_signer_at_manifest_control_head() {
+        let fixture = historical_manifest_fixture(false);
+
+        let (generation, entries, source) = fixture
+            .state
+            .restore_unit_generation(&fixture.cloud_params())
+            .unwrap();
+
+        assert_eq!(generation.device_seq, fixture.generation.device_seq);
+        assert!(entries.is_empty());
+        drop(source);
+        fixture.cleanup();
+    }
+
+    #[test]
+    fn revoked_manifest_without_chain_reports_authorization_unavailable_offline() {
+        let fixture = historical_manifest_fixture(false);
+
+        let backup_error = fixture
+            .state
+            .backup_verify(&fixture.offline_params())
+            .unwrap_err();
+        let restore_error = fixture
+            .state
+            .restore_unit_generation(&fixture.offline_params())
+            .err()
+            .expect("offline restore.unit must refuse an unverifiable signer");
+
+        assert_eq!(backup_error.0, "authorization_unavailable_offline");
+        assert_eq!(restore_error.0, "authorization_unavailable_offline");
+        assert_ne!(backup_error.0, "object_corrupt");
+        assert_ne!(restore_error.0, "object_corrupt");
+        fixture.cleanup();
+    }
+
+    #[test]
+    fn historical_authorization_does_not_soften_wrong_manifest_commit_hash() {
+        let fixture = historical_manifest_fixture(true);
+        assert_ne!(
+            fixture.generation.commit_hash, fixture.manifest_commit_hash,
+            "the control arm must present the wrong expected commit hash"
+        );
+
+        let backup_error = fixture
+            .state
+            .backup_verify(&fixture.cloud_params())
+            .unwrap_err();
+        let restore_error = fixture
+            .state
+            .restore_unit_generation(&fixture.cloud_params())
+            .err()
+            .expect("restore.unit must reject the wrong manifest commit hash");
+
+        assert_eq!(backup_error.0, "object_corrupt");
+        assert_eq!(restore_error.0, "object_corrupt");
+        fixture.cleanup();
     }
 
     #[test]
