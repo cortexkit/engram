@@ -28,6 +28,9 @@ use std::path::{Path, PathBuf};
 use crate::commit::{DataRef, Entry, ObjRef};
 use crate::envelope::ObjectType;
 
+const ABSENT_MARKER: &str = ".engram-was-absent";
+const INCOMPLETE_ABSENT_UNDO_SUFFIX: &str = ".engram-absent-incomplete";
+
 /// Durable journal sink (engram-store's restore_journal table in the
 /// module; in-memory in tests). Writes must be durable when they
 /// return.
@@ -431,10 +434,10 @@ impl RestoreRun<'_> {
         if live.exists() {
             fs::rename(&live, &undo)?;
         } else {
-            // Journal the absence so rollback knows to delete, and the
-            // undo dir always exists (uniform rollback path).
-            fs::create_dir_all(&undo)?;
-            fs::write(undo.join(".engram-was-absent"), b"1")?;
+            // A present original needs one atomic rename, but absence needs a
+            // directory plus its marker. Publish both with one atomic rename so
+            // observing `undo` always means the marker is complete.
+            self.publish_absent_undo(entry_id, |_| Ok(()))?;
         }
         if let Some(parent) = live.parent() {
             fs::create_dir_all(parent)?;
@@ -468,6 +471,26 @@ impl RestoreRun<'_> {
         journal.record(entry_id, RestoreState::Committed);
         self.finish_commit(entry_id)?;
         Ok(())
+    }
+
+    fn publish_absent_undo(
+        &self,
+        entry_id: &str,
+        after_staging_created: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let undo = self.undo_root(entry_id);
+        let incomplete = self.incomplete_absent_undo_root(entry_id);
+        if incomplete.exists() {
+            // This staging directory can only contain the absence marker, never
+            // user data. A later attempt can safely replace one left by a crash.
+            fs::remove_dir_all(&incomplete)?;
+        }
+        fs::create_dir(&incomplete)?;
+        after_staging_created(&incomplete)?;
+        fs::write(incomplete.join(ABSENT_MARKER), b"1")?;
+        // The staging path is a sibling of `undo`, so publication stays on one
+        // filesystem and the rename exposes the directory and marker together.
+        fs::rename(incomplete, undo)
     }
 
     /// Retire the undo tree for a committed entry: keep the pre-restore state
@@ -598,7 +621,7 @@ impl RestoreRun<'_> {
         if live.exists() {
             fs::remove_dir_all(live)?;
         }
-        if undo.join(".engram-was-absent").exists() {
+        if undo.join(ABSENT_MARKER).exists() {
             fs::remove_dir_all(&undo)?;
         } else {
             fs::rename(&undo, live)?;
@@ -640,6 +663,12 @@ impl RestoreRun<'_> {
     }
     fn undo_root(&self, entry_id: &str) -> PathBuf {
         self.work_dir.join("undo").join(entry_id.replace('/', "_"))
+    }
+
+    fn incomplete_absent_undo_root(&self, entry_id: &str) -> PathBuf {
+        let mut path = self.undo_root(entry_id).into_os_string();
+        path.push(INCOMPLETE_ABSENT_UNDO_SUFFIX);
+        PathBuf::from(path)
     }
 }
 
@@ -786,7 +815,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_validation_rolls_back_to_prior_state() {
+    fn present_original_rolls_back_to_original_content() {
         let (work, live, source, entries) = run_setup("rollback");
         fs::create_dir_all(&live).unwrap();
         fs::write(live.join("a.toml"), b"alpha = 1\n").unwrap();
@@ -1047,6 +1076,65 @@ mod tests {
             .unwrap()
             .file_type()
             .is_symlink());
+    }
+
+    #[test]
+    fn crash_before_absent_marker_publication_leaves_live_path_absent() {
+        let (work, live, source, entries) = run_setup("absent-marker-crash");
+        let run = RestoreRun {
+            targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
+            work_dir: work,
+            source: &source,
+            retain_backup_dir: None,
+        };
+        let mut j = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut j).unwrap();
+        j.record("configs/tree", RestoreState::Installing);
+        fs::create_dir_all(run.undo_root("configs/tree").parent().unwrap()).unwrap();
+
+        let interrupted = run.publish_absent_undo("configs/tree", |created| {
+            assert!(created.is_dir());
+            assert!(!created.join(ABSENT_MARKER).exists());
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "simulated crash before writing the absence marker",
+            ))
+        });
+        assert_eq!(
+            interrupted.unwrap_err().kind(),
+            std::io::ErrorKind::Interrupted
+        );
+
+        run.recover(&mut j).unwrap();
+        assert!(
+            !live.exists(),
+            "rollback must preserve an absent pre-restore target as absence"
+        );
+    }
+
+    #[test]
+    fn committed_absent_target_restore_keeps_restored_content_live() {
+        let (work, live, source, entries) = run_setup("absent-commit");
+        let run = RestoreRun {
+            targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
+            work_dir: work,
+            source: &source,
+            retain_backup_dir: None,
+        };
+        let mut j = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut j).unwrap();
+
+        // A crash after staging the marker but before publication leaves only
+        // replaceable absence metadata, so the next install rebuilds it.
+        let incomplete = run.incomplete_absent_undo_root("configs/tree");
+        fs::create_dir_all(&incomplete).unwrap();
+        fs::write(incomplete.join(ABSENT_MARKER), b"1").unwrap();
+
+        run.install_entry("configs/tree", &mut j, &|_| Ok(()))
+            .unwrap();
+
+        assert_eq!(fs::read(live.join("a.toml")).unwrap(), b"alpha = 2\n");
+        assert!(!incomplete.exists());
     }
 
     /// Restoring into an ABSENT live root commits cleanly, and a
