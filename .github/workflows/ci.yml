@@ -60,6 +60,11 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup target add wasm32-unknown-unknown
 
+      - name: Node runtime for Wrangler
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
       - uses: useblacksmith/rust-cache@v3
         with:
           workspaces: engram
@@ -77,6 +82,9 @@ jobs:
           out="$(cargo run -q -p engram-module -- --version)"
           echo "probe: $out"
           [ "$out" = "ck-engram 0.1.0" ] || { echo "version probe contract violated"; exit 1; }
+
+      - name: Install real-worker test runtime
+        run: npm ci --prefix engram-worker --ignore-scripts
 
       - name: Tests
         run: cargo test --workspace

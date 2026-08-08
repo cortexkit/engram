@@ -1,0 +1,721 @@
+//! Real-worker end-to-end harness for `engram-worker`.
+//!
+//! Run it with:
+//!
+//! ```text
+//! npm ci --prefix engram-worker
+//! cargo test -p engram-worker --test real_worker_e2e -- --nocapture --test-threads=1
+//! ```
+//!
+//! The test binary also runs as part of `cargo test -p engram-worker`. If the
+//! pinned `engram-worker/node_modules/.bin/wrangler` executable is absent or is
+//! not version 4.120.0, every named test is reported as ignored with a `SKIPPED`
+//! reason that names the missing prerequisite. Once Wrangler is present, a
+//! startup or Worker-build failure is a test failure; there is no simulated
+//! fallback. Wrangler is always invoked with `--local`, all listeners bind to
+//! `127.0.0.1`, and every R2 management command includes `--local`, so this
+//! harness cannot address a deployed Worker or remote bucket.
+
+use ed25519_dalek::{Signer, SigningKey};
+use reqwest::blocking::{Client, RequestBuilder};
+use rusqlite::{params, Connection, OpenFlags};
+use serde_json::Value;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const WRANGLER_VERSION: &str = "4.120.0";
+const JWT_KID: &str = "engram-real-worker-e2e";
+const JWT_SEED: [u8; 32] = [0xA5; 32];
+const WORKER_TOKEN_SEED: [u8; 32] = [0xC7; 32];
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(240);
+
+#[derive(Debug)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    pub fn json(&self) -> Result<Value, String> {
+        serde_json::from_slice(&self.body)
+            .map_err(|error| format!("response is not JSON (status {}): {error}", self.status))
+    }
+}
+
+pub struct R2Fixture {
+    pub key: String,
+    pub bytes: Vec<u8>,
+}
+
+pub enum RuntimeAvailability {
+    Available(PathBuf),
+    Missing(String),
+}
+
+pub fn runtime_availability() -> RuntimeAvailability {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let binary = if cfg!(windows) {
+        manifest_dir.join("node_modules/.bin/wrangler.cmd")
+    } else {
+        manifest_dir.join("node_modules/.bin/wrangler")
+    };
+    if !binary.is_file() {
+        return RuntimeAvailability::Missing(format!(
+            "SKIPPED: {} is missing; run `npm ci --prefix engram-worker`",
+            binary.display()
+        ));
+    }
+    let output = match Command::new(&binary).arg("--version").output() {
+        Ok(output) => output,
+        Err(error) => {
+            return RuntimeAvailability::Missing(format!(
+                "SKIPPED: cannot execute {}: {error}",
+                binary.display()
+            ));
+        }
+    };
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !output.status.success() || version != WRANGLER_VERSION {
+        return RuntimeAvailability::Missing(format!(
+            "SKIPPED: Wrangler {WRANGLER_VERSION} is required, but {} reported `{version}`",
+            binary.display()
+        ));
+    }
+    RuntimeAvailability::Available(binary)
+}
+
+pub struct WorkerHarness {
+    wrangler: PathBuf,
+    manifest_dir: PathBuf,
+    root: PathBuf,
+    persist_dir: PathBuf,
+    log_path: PathBuf,
+    port: u16,
+    inspector_port: u16,
+    jwks: Option<LocalJwks>,
+    worker: Option<WorkerProcess>,
+}
+
+impl WorkerHarness {
+    pub fn start(wrangler: PathBuf, fixtures: &[R2Fixture]) -> Result<Self, String> {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root = unique_temp_dir()?;
+        let persist_dir = root.join("state");
+        fs::create_dir_all(&persist_dir)
+            .map_err(|error| format!("create persistence directory: {error}"))?;
+        let log_path = root.join("wrangler.log");
+        let jwks = LocalJwks::start()?;
+        let port = available_port()?;
+        let mut inspector_port = available_port()?;
+        while inspector_port == port {
+            inspector_port = available_port()?;
+        }
+        let mut harness = Self {
+            wrangler,
+            manifest_dir,
+            root,
+            persist_dir,
+            log_path,
+            port,
+            inspector_port,
+            jwks: Some(jwks),
+            worker: None,
+        };
+        for fixture in fixtures {
+            harness.r2_put(&fixture.key, &fixture.bytes)?;
+        }
+        harness.spawn_worker()?;
+        Ok(harness)
+    }
+
+    pub fn client_for_account(&self, account_id: [u8; 16]) -> Result<WorkerClient, String> {
+        WorkerClient::new(self.base_url(), mint_account_jwt(account_id))
+    }
+
+    pub fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// Restarting the local runtime is the only supported way to force a cold
+    /// Durable Object while preserving its SQLite storage. The first account
+    /// mutation after this method returns therefore enters through the real
+    /// Worker and hydrates durable state before becoming ready again.
+    pub fn restart(&mut self) -> Result<(), String> {
+        self.stop_worker();
+        self.spawn_worker()
+    }
+
+    /// Model a process loss after an R2 PUT landed but before the account DO
+    /// finalized its upload claim. The runtime must be stopped while the local
+    /// R2 fixture and Durable Object expiry are advanced so workerd cannot hold
+    /// either SQLite database open or cache the pre-expiry gateway.
+    pub fn land_claimed_bytes_and_expire_reservation(
+        &mut self,
+        r2_key: &str,
+        claimed_bytes: &[u8],
+        pub_id: [u8; 16],
+        attempt: u32,
+    ) -> Result<(), String> {
+        self.stop_worker();
+        let result = (|| {
+            self.r2_put(r2_key, claimed_bytes)?;
+            expire_reservation_in_local_do(&self.persist_dir, pub_id, attempt)
+        })();
+        let restart = self.spawn_worker();
+        result.and(restart)
+    }
+
+    fn spawn_worker(&mut self) -> Result<(), String> {
+        if self.worker.is_some() {
+            return Err("Wrangler process is already running".into());
+        }
+        let jwks_url = self
+            .jwks
+            .as_ref()
+            .map(LocalJwks::url)
+            .ok_or_else(|| "local JWKS server is not running".to_string())?;
+        let config = self.manifest_dir.join("wrangler.toml");
+        let log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.log_path)
+            .map_err(|error| format!("open Wrangler log: {error}"))?;
+        writeln!(&log, "\n=== starting wrangler on port {} ===", self.port)
+            .map_err(|error| format!("write Wrangler log header: {error}"))?;
+        let stderr = log
+            .try_clone()
+            .map_err(|error| format!("clone Wrangler log handle: {error}"))?;
+        let mut command = Command::new(&self.wrangler);
+        command
+            .current_dir(&self.manifest_dir)
+            .arg("dev")
+            .arg("--local")
+            .arg("--ip")
+            .arg("127.0.0.1")
+            .arg("--port")
+            .arg(self.port.to_string())
+            .arg("--inspector-port")
+            .arg(self.inspector_port.to_string())
+            .arg("--persist-to")
+            .arg(&self.persist_dir)
+            .arg("--config")
+            .arg(config)
+            .arg("--var")
+            .arg(format!("ACCOUNT_JWKS_URL:{jwks_url}"))
+            .arg("--var")
+            .arg("ENGRAM_ENFORCE_ATTESTATION:0")
+            .arg("--var")
+            .arg(format!("WORKER_TOKEN_SEED:{}", hex(&WORKER_TOKEN_SEED)))
+            .arg("--log-level")
+            .arg("warn")
+            .arg("--show-interactive-dev-session=false")
+            .env("CI", "1")
+            .env("NO_COLOR", "1")
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(stderr));
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let child = command
+            .spawn()
+            .map_err(|error| format!("start Wrangler: {error}"))?;
+        self.worker = Some(WorkerProcess { child });
+        self.wait_until_ready()
+    }
+
+    fn wait_until_ready(&mut self) -> Result<(), String> {
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(1))
+            .build()
+            .map_err(|error| format!("build startup HTTP client: {error}"))?;
+        let deadline = Instant::now() + STARTUP_TIMEOUT;
+        while Instant::now() < deadline {
+            let exited = self
+                .worker
+                .as_mut()
+                .ok_or_else(|| "Wrangler process disappeared".to_string())?
+                .child
+                .try_wait()
+                .map_err(|error| format!("poll Wrangler process: {error}"))?;
+            if let Some(status) = exited {
+                self.worker.take();
+                return Err(format!(
+                    "Wrangler exited during startup with {status}\n{}",
+                    self.logs()
+                ));
+            }
+            if client
+                .get(format!("{}/health", self.base_url()))
+                .send()
+                .is_ok_and(|response| response.status().as_u16() == 200)
+            {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        self.stop_worker();
+        Err(format!(
+            "Wrangler did not become healthy within {} seconds\n{}",
+            STARTUP_TIMEOUT.as_secs(),
+            self.logs()
+        ))
+    }
+
+    fn stop_worker(&mut self) {
+        drop(self.worker.take());
+    }
+
+    fn r2_put(&self, key: &str, bytes: &[u8]) -> Result<(), String> {
+        let fixture_path = self.root.join(format!(
+            "r2-fixture-{}-{}.bin",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::write(&fixture_path, bytes)
+            .map_err(|error| format!("write R2 fixture {}: {error}", fixture_path.display()))?;
+        let output = Command::new(&self.wrangler)
+            .current_dir(&self.manifest_dir)
+            .arg("r2")
+            .arg("object")
+            .arg("put")
+            .arg(format!("engram-objects/{key}"))
+            .arg("--file")
+            .arg(&fixture_path)
+            .arg("--local")
+            .arg("--persist-to")
+            .arg(&self.persist_dir)
+            .arg("--config")
+            .arg(self.manifest_dir.join("wrangler.toml"))
+            .arg("--force")
+            .env("CI", "1")
+            .env("NO_COLOR", "1")
+            .output()
+            .map_err(|error| format!("run local R2 put: {error}"))?;
+        let _ = fs::remove_file(&fixture_path);
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "local R2 fixture put failed with {}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ))
+        }
+    }
+
+    fn logs(&self) -> String {
+        fs::read_to_string(&self.log_path)
+            .unwrap_or_else(|error| format!("<cannot read Wrangler log: {error}>"))
+    }
+}
+
+impl Drop for WorkerHarness {
+    fn drop(&mut self) {
+        self.stop_worker();
+        drop(self.jwks.take());
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+struct WorkerProcess {
+    child: Child,
+}
+
+impl Drop for WorkerProcess {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(-(self.child.id() as i32), libc::SIGTERM);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self.child.kill();
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => thread::sleep(Duration::from_millis(50)),
+                Err(_) => break,
+            }
+        }
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct LocalJwks {
+    address: SocketAddr,
+    stop: Sender<()>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl LocalJwks {
+    fn start() -> Result<Self, String> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .map_err(|error| format!("bind local JWKS server: {error}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| format!("configure local JWKS server: {error}"))?;
+        let address = listener
+            .local_addr()
+            .map_err(|error| format!("read local JWKS address: {error}"))?;
+        let key = SigningKey::from_bytes(&JWT_SEED);
+        let body = format!(
+            "{{\"keys\":[{{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"alg\":\"EdDSA\",\"use\":\"sig\",\"kid\":\"{JWT_KID}\",\"x\":\"{}\"}}]}}",
+            engram_core::jwt::b64url_encode(&key.verifying_key().to_bytes())
+        );
+        let (stop_tx, stop_rx) = mpsc::channel();
+        let thread = thread::Builder::new()
+            .name("engram-e2e-jwks".into())
+            .spawn(move || loop {
+                if stop_rx.try_recv().is_ok() {
+                    break;
+                }
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut request = [0u8; 2048];
+                        let _ = stream.read(&mut request);
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            })
+            .map_err(|error| format!("start local JWKS thread: {error}"))?;
+        Ok(Self {
+            address,
+            stop: stop_tx,
+            thread: Some(thread),
+        })
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}/jwks.json", self.address)
+    }
+}
+
+impl Drop for LocalJwks {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+pub struct WorkerClient {
+    http: Client,
+    base_url: String,
+    account_jwt: String,
+    worker_token: Option<String>,
+    nonce_counter: u64,
+}
+
+impl WorkerClient {
+    fn new(base_url: String, account_jwt: String) -> Result<Self, String> {
+        let http = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|error| format!("build Worker HTTP client: {error}"))?;
+        Ok(Self {
+            http,
+            base_url,
+            account_jwt,
+            worker_token: None,
+            nonce_counter: 0,
+        })
+    }
+
+    pub fn mint_worker_token(
+        &mut self,
+        account_id: [u8; 16],
+        device: &SigningKey,
+        control_head: [u8; 32],
+        account_generation: u32,
+    ) -> Result<(), String> {
+        let context = engram_core::client_ops::OpContext {
+            account_id,
+            control_head,
+            account_generation,
+            expiry_do_ms: now_ms().saturating_add(120_000),
+        };
+        let idempotency = self.next_idempotency();
+        let nonce = self.next_nonce();
+        let body = engram_core::client_ops::device_auth(
+            device,
+            &context,
+            "engram-worker",
+            900,
+            idempotency,
+            nonce,
+        );
+        let response = self.send(
+            self.http
+                .post(format!(
+                    "{}/account/{}/device-auth",
+                    self.base_url,
+                    hex(&account_id)
+                ))
+                .body(body),
+        )?;
+        if response.status != 200 {
+            return Err(format!(
+                "device-auth returned {}: {}",
+                response.status,
+                response.text()
+            ));
+        }
+        let value = response.json()?;
+        self.worker_token = value["token"]
+            .as_str()
+            .or_else(|| value["workerToken"].as_str())
+            .map(str::to_string);
+        if self.worker_token.is_none() {
+            return Err("device-auth response did not contain a worker token".into());
+        }
+        Ok(())
+    }
+
+    pub fn post_signed_operation(
+        &self,
+        account_id: [u8; 16],
+        body: Vec<u8>,
+    ) -> Result<HttpResponse, String> {
+        self.send(
+            self.authorized(
+                self.http
+                    .post(format!("{}/account/{}/op", self.base_url, hex(&account_id))),
+                false,
+            )
+            .body(body),
+        )
+    }
+
+    pub fn state(&self, account_id: [u8; 16]) -> Result<HttpResponse, String> {
+        self.send(self.authorized(
+            self.http.get(format!(
+                "{}/account/{}/state",
+                self.base_url,
+                hex(&account_id)
+            )),
+            false,
+        ))
+    }
+
+    pub fn put_object(
+        &self,
+        object_id: &str,
+        wire: &[u8],
+        account_generation: u32,
+        reservation: Option<([u8; 16], u32)>,
+    ) -> Result<HttpResponse, String> {
+        let mut request = self
+            .authorized(
+                self.http.put(format!("{}/o/{object_id}", self.base_url)),
+                false,
+            )
+            .header("x-engram-generation", account_generation.to_string());
+        if let Some((pub_id, attempt)) = reservation {
+            request = request
+                .header("x-engram-pub-id", hex(&pub_id))
+                .header("x-engram-attempt", attempt.to_string());
+        }
+        self.send(request.body(wire.to_vec()))
+    }
+
+    pub fn get_object(&self, object_id: &str) -> Result<HttpResponse, String> {
+        self.send(self.authorized(
+            self.http.get(format!("{}/o/{object_id}", self.base_url)),
+            false,
+        ))
+    }
+
+    pub fn drain_gc_deletes(&self, account_id: [u8; 16]) -> Result<HttpResponse, String> {
+        self.send(self.authorized(
+            self.http.post(format!(
+                "{}/account/{}/gc-delete",
+                self.base_url,
+                hex(&account_id)
+            )),
+            true,
+        ))
+    }
+
+    pub fn next_nonce(&mut self) -> [u8; 24] {
+        self.nonce_counter = self.nonce_counter.saturating_add(1);
+        let mut value = [0u8; 24];
+        value[..8].copy_from_slice(&self.nonce_counter.to_le_bytes());
+        value[8..16].copy_from_slice(&now_ms().to_le_bytes());
+        value[16..].copy_from_slice(&(!self.nonce_counter).to_le_bytes());
+        value
+    }
+
+    fn next_idempotency(&mut self) -> [u8; 16] {
+        let nonce = self.next_nonce();
+        nonce[..16].try_into().expect("idempotency slice length")
+    }
+
+    fn authorized(&self, request: RequestBuilder, account_only: bool) -> RequestBuilder {
+        let bearer = if account_only {
+            &self.account_jwt
+        } else {
+            self.worker_token.as_ref().unwrap_or(&self.account_jwt)
+        };
+        request.bearer_auth(bearer)
+    }
+
+    fn send(&self, request: RequestBuilder) -> Result<HttpResponse, String> {
+        let response = request
+            .send()
+            .map_err(|error| format!("Worker request failed: {error}"))?;
+        let status = response.status().as_u16();
+        let body = response
+            .bytes()
+            .map_err(|error| format!("read Worker response: {error}"))?
+            .to_vec();
+        Ok(HttpResponse { status, body })
+    }
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn mint_account_jwt(account_id: [u8; 16]) -> String {
+    let key = SigningKey::from_bytes(&JWT_SEED);
+    let iat = now_ms() / 1_000;
+    let header = format!(r#"{{"alg":"EdDSA","kid":"{JWT_KID}"}}"#);
+    let payload = format!(
+        r#"{{"iss":"https://account.cortexkit.io","aud":"cortexkit-fed","sub":"{}","iat":{iat},"exp":{}}}"#,
+        hex(&account_id),
+        iat + 900
+    );
+    let signing_input = format!(
+        "{}.{}",
+        engram_core::jwt::b64url_encode(header.as_bytes()),
+        engram_core::jwt::b64url_encode(payload.as_bytes())
+    );
+    let signature = key.sign(signing_input.as_bytes());
+    format!(
+        "{signing_input}.{}",
+        engram_core::jwt::b64url_encode(&signature.to_bytes())
+    )
+}
+
+fn expire_reservation_in_local_do(
+    persist_dir: &Path,
+    pub_id: [u8; 16],
+    attempt: u32,
+) -> Result<(), String> {
+    let mut files = Vec::new();
+    collect_files(persist_dir, &mut files)?;
+    let mut updated = 0usize;
+    for file in files {
+        let connection = match Connection::open_with_flags(
+            &file,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            Ok(connection) => connection,
+            Err(_) => continue,
+        };
+        let has_reservations = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='reservations')",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            != 0;
+        if !has_reservations {
+            continue;
+        }
+        updated += connection
+            .execute(
+                "UPDATE reservations SET expires_at_ms=?1 WHERE pub_id=?2 AND attempt=?3",
+                params![vec![0u8; 8], pub_id.to_vec(), attempt as i64],
+            )
+            .map_err(|error| format!("expire reservation in {}: {error}", file.display()))?;
+    }
+    if updated == 1 {
+        Ok(())
+    } else {
+        Err(format!(
+            "expected exactly one local Durable Object reservation row, updated {updated}"
+        ))
+    }
+}
+
+fn collect_files(path: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
+    for entry in fs::read_dir(path)
+        .map_err(|error| format!("read persistence directory {}: {error}", path.display()))?
+    {
+        let entry = entry.map_err(|error| format!("read persistence entry: {error}"))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("read persistence entry type: {error}"))?;
+        if file_type.is_dir() {
+            collect_files(&entry.path(), files)?;
+        } else if file_type.is_file() {
+            files.push(entry.path());
+        }
+    }
+    Ok(())
+}
+
+fn available_port() -> Result<u16, String> {
+    TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|listener| listener.local_addr())
+        .map(|address| address.port())
+        .map_err(|error| format!("allocate local Worker port: {error}"))
+}
+
+fn unique_temp_dir() -> Result<PathBuf, String> {
+    let suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "engram-real-worker-e2e-{}-{suffix}",
+        std::process::id()
+    ));
+    fs::create_dir(&path)
+        .map_err(|error| format!("create harness directory {}: {error}", path.display()))?;
+    Ok(path)
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}

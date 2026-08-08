@@ -1,0 +1,460 @@
+#[path = "support/real_worker.rs"]
+mod real_worker;
+
+use ed25519_dalek::SigningKey;
+use engram_core::control::{bmk_commitment, record_hash, record_to_bytes, sign_record, RecordBody};
+use engram_core::envelope::{self, Encoding, ObjectContext, ObjectType};
+use libtest_mimic::{Arguments, Completion, Failed, Trial};
+use real_worker::{
+    hex, runtime_availability, R2Fixture, RuntimeAvailability, WorkerClient, WorkerHarness,
+};
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const RETIREMENT_ACCOUNT: [u8; 16] = [0x73; 16];
+const RETIREMENT_OBJECT: [u8; 16] = [0xD3; 16];
+const RETIREMENT_PUB: [u8; 16] = [0xE3; 16];
+
+type Scenario = fn(&Mutex<WorkerHarness>) -> Result<(), String>;
+
+enum SuiteFixture {
+    Available(Box<Mutex<WorkerHarness>>),
+    Missing(String),
+    Failed(String),
+}
+
+fn main() -> ExitCode {
+    let arguments = Arguments::from_args();
+    let fixture = Arc::new(match runtime_availability() {
+        RuntimeAvailability::Missing(reason) => SuiteFixture::Missing(reason),
+        RuntimeAvailability::Available(wrangler) => {
+            let wrong_bytes = object_wire(RETIREMENT_ACCOUNT, RETIREMENT_OBJECT, 0x31);
+            let r2_key = format!("{}/{}", hex(&RETIREMENT_ACCOUNT), hex(&RETIREMENT_OBJECT));
+            match WorkerHarness::start(
+                wrangler,
+                &[R2Fixture {
+                    key: r2_key,
+                    bytes: wrong_bytes,
+                }],
+            ) {
+                Ok(harness) => SuiteFixture::Available(Box::new(Mutex::new(harness))),
+                Err(error) => SuiteFixture::Failed(format!(
+                    "real Worker runtime was present but failed to start: {error}"
+                )),
+            }
+        }
+    });
+
+    let trials = vec![
+        trial(
+            "write_once_content_binding_refuses_changed_bytes_and_accepts_identical_retry",
+            Arc::clone(&fixture),
+            write_once_content_binding_refuses_changed_bytes_and_accepts_identical_retry,
+        ),
+        trial(
+            "canonical_object_ids_refuse_uppercase_and_lowercase_round_trip_exact_bytes",
+            Arc::clone(&fixture),
+            canonical_object_ids_refuse_uppercase_and_lowercase_round_trip_exact_bytes,
+        ),
+        trial(
+            "expired_unfinalized_reservation_removes_bytes_and_refuses_late_put",
+            Arc::clone(&fixture),
+            expired_unfinalized_reservation_removes_bytes_and_refuses_late_put,
+        ),
+        trial(
+            "first_mutation_after_runtime_restart_hydrates_and_updates_durable_state",
+            Arc::clone(&fixture),
+            first_mutation_after_runtime_restart_hydrates_and_updates_durable_state,
+        ),
+    ];
+
+    let conclusion = libtest_mimic::run(&arguments, trials);
+    drop(fixture);
+    conclusion.exit_code()
+}
+
+fn trial(name: &'static str, fixture: Arc<SuiteFixture>, scenario: Scenario) -> Trial {
+    Trial::ignorable_test(name, move || match fixture.as_ref() {
+        SuiteFixture::Available(harness) => scenario(harness)
+            .map(|()| Completion::Completed)
+            .map_err(Failed::from),
+        SuiteFixture::Missing(reason) => Ok(Completion::ignored_with(reason.clone())),
+        SuiteFixture::Failed(error) => Err(error.clone().into()),
+    })
+}
+
+fn write_once_content_binding_refuses_changed_bytes_and_accepts_identical_retry(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x11)?;
+    let object_id = [0x21; 16];
+    let pub_id = [0x31; 16];
+    let original = object_wire(account.id, object_id, 0x41);
+    let changed = object_wire(account.id, object_id, 0x42);
+    assert_equal(
+        original.len(),
+        changed.len(),
+        "control wires must have equal lengths so only content binding differs",
+    )?;
+    account.reserve(pub_id, 0, &[object_id], original.len() as u64)?;
+
+    let first = account
+        .client
+        .put_object(&hex(&object_id), &original, 0, Some((pub_id, 0)))?;
+    assert_status(&first, 200, "initial object PUT")?;
+    let stored = account.client.get_object(&hex(&object_id))?;
+    assert_status(&stored, 200, "initial object GET")?;
+    assert_equal(stored.body, original.clone(), "initial stored bytes")?;
+
+    let conflict = account
+        .client
+        .put_object(&hex(&object_id), &changed, 0, Some((pub_id, 0)))?;
+    assert_status(&conflict, 409, "changed-byte retry")?;
+    assert_contains(
+        &conflict.text(),
+        "another binding",
+        "changed-byte refusal body",
+    )?;
+
+    let identical = account
+        .client
+        .put_object(&hex(&object_id), &original, 0, Some((pub_id, 0)))?;
+    assert_status(&identical, 200, "identical-byte retry control arm")?;
+    let after = account.client.get_object(&hex(&object_id))?;
+    assert_status(&after, 200, "GET after both retries")?;
+    assert_equal(
+        after.body,
+        original,
+        "conflicting retry must not replace R2 bytes",
+    )?;
+    drop(harness);
+    Ok(())
+}
+
+fn canonical_object_ids_refuse_uppercase_and_lowercase_round_trip_exact_bytes(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x12)?;
+    let object_id = [0xAB; 16];
+    let pub_id = [0x32; 16];
+    let wire = object_wire(account.id, object_id, 0x51);
+    account.reserve(pub_id, 0, &[object_id], wire.len() as u64)?;
+    let lowercase = hex(&object_id);
+    let uppercase = lowercase.to_ascii_uppercase();
+
+    let uppercase_put = account
+        .client
+        .put_object(&uppercase, &wire, 0, Some((pub_id, 0)))?;
+    assert_status(&uppercase_put, 400, "uppercase object PUT")?;
+    assert_contains(
+        &uppercase_put.text(),
+        "lowercase hex",
+        "uppercase PUT refusal body",
+    )?;
+    let uppercase_get = account.client.get_object(&uppercase)?;
+    assert_status(&uppercase_get, 400, "uppercase object GET")?;
+    assert_contains(
+        &uppercase_get.text(),
+        "lowercase hex",
+        "uppercase GET refusal body",
+    )?;
+
+    let lowercase_put = account
+        .client
+        .put_object(&lowercase, &wire, 0, Some((pub_id, 0)))?;
+    assert_status(&lowercase_put, 200, "lowercase object PUT control arm")?;
+    let lowercase_get = account.client.get_object(&lowercase)?;
+    assert_status(&lowercase_get, 200, "lowercase object GET control arm")?;
+    assert_equal(
+        lowercase_get.body,
+        wire,
+        "lowercase round trip must preserve exact bytes",
+    )?;
+    Ok(())
+}
+
+fn expired_unfinalized_reservation_removes_bytes_and_refuses_late_put(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x13)?;
+    assert_equal(
+        account.id,
+        RETIREMENT_ACCOUNT,
+        "retirement fixture account id",
+    )?;
+    let claimed = object_wire(RETIREMENT_ACCOUNT, RETIREMENT_OBJECT, 0x32);
+    account.reserve(
+        RETIREMENT_PUB,
+        0,
+        &[RETIREMENT_OBJECT],
+        claimed.len() as u64,
+    )?;
+
+    // The harness preloaded a different valid envelope at this exact R2 key.
+    // The real Worker therefore persists the upload claim, loses its
+    // create-if-absent race, and refuses before finalize.
+    let interrupted = account.client.put_object(
+        &hex(&RETIREMENT_OBJECT),
+        &claimed,
+        0,
+        Some((RETIREMENT_PUB, 0)),
+    )?;
+    assert_status(&interrupted, 409, "unfinalized upload setup")?;
+    assert_contains(
+        &interrupted.text(),
+        "already bound to different bytes",
+        "unfinalized upload setup refusal",
+    )?;
+
+    let r2_key = format!("{}/{}", hex(&RETIREMENT_ACCOUNT), hex(&RETIREMENT_OBJECT));
+    harness.land_claimed_bytes_and_expire_reservation(&r2_key, &claimed, RETIREMENT_PUB, 0)?;
+
+    let before_cleanup = account.client.get_object(&hex(&RETIREMENT_OBJECT))?;
+    assert_status(&before_cleanup, 200, "GET before expired-claim cleanup")?;
+    assert_equal(
+        before_cleanup.body,
+        claimed.clone(),
+        "control arm must observe claimed bytes before cleanup",
+    )?;
+
+    // OBJECT_RESERVE performs the production expiry sweep. This request is
+    // also the first account mutation after the restart above, so it traverses
+    // checkout_gateway -> hydrating -> ready through the real entry point.
+    account.reserve([0xF3; 16], 0, &[], 0)?;
+    let state = account.client.state(account.id)?;
+    assert_status(&state, 200, "state after reservation expiry sweep")?;
+    assert_equal(
+        state.json()?["pendingR2Deletes"].as_u64(),
+        Some(1),
+        "expiry must queue the unfinalized object's R2 cleanup",
+    )?;
+
+    let drain = account.client.drain_gc_deletes(account.id)?;
+    assert_status(&drain, 200, "expired reservation R2 cleanup")?;
+    assert_equal(
+        drain.json()?["objectsDeleted"].as_u64(),
+        Some(1),
+        "cleanup must reclaim one exact R2 payload",
+    )?;
+    let after_cleanup = account.client.get_object(&hex(&RETIREMENT_OBJECT))?;
+    assert_status(&after_cleanup, 404, "GET after expired-claim cleanup")?;
+    assert_equal(
+        after_cleanup.body,
+        b"not found".to_vec(),
+        "the original bytes must no longer be observable",
+    )?;
+
+    let late_put = account.client.put_object(
+        &hex(&RETIREMENT_OBJECT),
+        &claimed,
+        0,
+        Some((RETIREMENT_PUB, 0)),
+    )?;
+    assert_status(&late_put, 409, "late PUT after retirement")?;
+    assert_contains(
+        &late_put.text(),
+        "permanently retired",
+        "late PUT must not resurrect cleaned bytes",
+    )?;
+    Ok(())
+}
+
+fn first_mutation_after_runtime_restart_hydrates_and_updates_durable_state(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x14)?;
+    let before = account.client.state(account.id)?;
+    assert_status(&before, 200, "state before runtime restart")?;
+    assert_equal(
+        before.json()?["usedBytes"].as_u64(),
+        Some(0),
+        "fresh account used bytes",
+    )?;
+
+    harness.restart()?;
+    // No account route is touched between restart and this mutation. A 200
+    // response and changed durable readback therefore require the cold account
+    // DO to hydrate, process, persist, and become ready through fetch().
+    account.reserve([0x64; 16], 0, &[], 73)?;
+    let after = account.client.state(account.id)?;
+    assert_status(&after, 200, "state after cold-hydrate mutation")?;
+    assert_equal(
+        after.json()?["usedBytes"].as_u64(),
+        Some(73),
+        "cold-hydrate mutation must update durable quota accounting",
+    )?;
+    assert_equal(
+        after.json()?["chainLen"].as_u64(),
+        Some(1),
+        "restart must preserve the existing genesis chain",
+    )?;
+    Ok(())
+}
+
+struct Account {
+    id: [u8; 16],
+    device: SigningKey,
+    control_head: [u8; 32],
+    client: WorkerClient,
+}
+
+impl Account {
+    fn create(harness: &WorkerHarness, marker: u8) -> Result<Self, String> {
+        let id = [marker.wrapping_add(0x60); 16];
+        let device = SigningKey::from_bytes(&[marker; 32]);
+        let genesis = sign_record(
+            [0; 32],
+            0,
+            &device,
+            RecordBody::Genesis {
+                account_id: id,
+                keyset_id: [marker.wrapping_add(1); 16],
+                device_pseudonym: [marker.wrapping_add(2); 16],
+                recovery_authority_pubkey: SigningKey::from_bytes(&[marker.wrapping_add(3); 32])
+                    .verifying_key()
+                    .to_bytes(),
+                bmk_commitment: bmk_commitment(
+                    &[marker.wrapping_add(1); 16],
+                    0,
+                    &[marker.wrapping_add(4); 32],
+                ),
+                wrapper_locator: [marker.wrapping_add(5); 32],
+                ts: 1,
+            },
+        );
+        let control_head = record_hash(&genesis);
+        let mut client = harness.client_for_account(id)?;
+        let context = engram_core::client_ops::OpContext {
+            account_id: id,
+            control_head: [0; 32],
+            account_generation: 0,
+            expiry_do_ms: now_ms().saturating_add(120_000),
+        };
+        let nonce = client.next_nonce();
+        let request = engram_core::client_ops::genesis_create(
+            &device,
+            &context,
+            record_to_bytes(&genesis),
+            nonce,
+        );
+        let response = client.post_signed_operation(id, request)?;
+        assert_status(&response, 200, "genesis creation")?;
+        assert_equal(
+            response.json()?["ok"].as_str(),
+            Some("genesis_created"),
+            "genesis response",
+        )?;
+        client.mint_worker_token(id, &device, control_head, 0)?;
+        Ok(Self {
+            id,
+            device,
+            control_head,
+            client,
+        })
+    }
+
+    fn reserve(
+        &mut self,
+        pub_id: [u8; 16],
+        attempt: u32,
+        upload_ids: &[[u8; 16]],
+        bytes: u64,
+    ) -> Result<(), String> {
+        let context = engram_core::client_ops::OpContext {
+            account_id: self.id,
+            control_head: self.control_head,
+            account_generation: 0,
+            expiry_do_ms: now_ms().saturating_add(120_000),
+        };
+        let nonce = self.client.next_nonce();
+        let request = engram_core::client_ops::object_reserve(
+            &self.device,
+            &context,
+            pub_id,
+            attempt,
+            [pub_id[0].wrapping_add(1); 32],
+            bytes,
+            &[],
+            upload_ids,
+            nonce,
+        );
+        let response = self.client.post_signed_operation(self.id, request)?;
+        assert_status(&response, 200, "object reservation")?;
+        let kind = response.json()?["ok"].as_str().map(str::to_string);
+        if matches!(kind.as_deref(), Some("reserved" | "reservation_state")) {
+            Ok(())
+        } else {
+            Err(format!("unexpected reservation response: {kind:?}"))
+        }
+    }
+}
+
+fn object_wire(account_id: [u8; 16], object_id: [u8; 16], marker: u8) -> Vec<u8> {
+    let context = ObjectContext {
+        account_id,
+        keyset_id: [0xB2; 16],
+        key_epoch: 0,
+        object_type: ObjectType::Chunk,
+        object_id,
+        encoding: Encoding::Raw,
+    };
+    envelope::seal(&[0x42; 32], &context, &[marker; 24], &[marker; 96])
+        .expect("fixed E2E envelope seals")
+}
+
+fn lock_harness(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<std::sync::MutexGuard<'_, WorkerHarness>, String> {
+    harness
+        .lock()
+        .map_err(|_| "real Worker harness mutex was poisoned".to_string())
+}
+
+fn assert_status(
+    response: &real_worker::HttpResponse,
+    expected: u16,
+    label: &str,
+) -> Result<(), String> {
+    if response.status == expected {
+        Ok(())
+    } else {
+        Err(format!(
+            "{label}: expected HTTP {expected}, got {}: {}",
+            response.status,
+            response.text()
+        ))
+    }
+}
+
+fn assert_contains(value: &str, expected: &str, label: &str) -> Result<(), String> {
+    if value.contains(expected) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{label}: expected `{value}` to contain `{expected}`"
+        ))
+    }
+}
+
+fn assert_equal<T>(actual: T, expected: T, label: &str) -> Result<(), String>
+where
+    T: PartialEq + std::fmt::Debug,
+{
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(format!("{label}: expected {expected:?}, got {actual:?}"))
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
