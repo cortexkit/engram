@@ -15605,9 +15605,54 @@ mod tests {
         (path, state, cloud, publish, generation, ks.device_pseudonym)
     }
 
+    fn journal_binding_path(path: &std::path::Path, pseudonym: &[u8; 16]) -> std::path::PathBuf {
+        path.join(format!("intent-binding-{}.txt", hex16(pseudonym)))
+    }
+
     fn journal_binding_text(path: &std::path::Path, pseudonym: &[u8; 16]) -> String {
-        std::fs::read_to_string(path.join(format!("intent-binding-{}.txt", hex16(pseudonym))))
-            .unwrap()
+        std::fs::read_to_string(journal_binding_path(path, pseudonym)).unwrap()
+    }
+
+    fn direct_journal_publish_args(
+        path: &std::path::Path,
+        keystore: &keystore::Keystore,
+        pub_id: [u8; 16],
+        manifest_object_id: [u8; 16],
+        commit_hash: [u8; 32],
+        journal_cursor: (u64, [u8; 16]),
+    ) -> cloud::PublishArgs {
+        let staging_dir = path.join("direct-journal-staging");
+        std::fs::create_dir_all(&staging_dir).unwrap();
+        cloud::PublishArgs {
+            account_id: keystore.account_id,
+            keyset_id: keystore.keyset_id,
+            bmk: keystore.bmk_for_epoch(0).unwrap(),
+            key_epoch: 0,
+            journal_cursor,
+            commit_hash,
+            control_head: keystore.control_head,
+            device_seed: keystore.device_seed,
+            device_pseudonym: keystore.device_pseudonym,
+            pub_id,
+            attempt: 0,
+            intent_digest: commit_hash,
+            upload_set: Vec::new(),
+            staging_dir,
+            pins: Vec::new(),
+            expected_head: None,
+            new_head: cloud::WireRefOwned {
+                object_id: manifest_object_id,
+                commit_hash,
+                key_epoch: 0,
+                encoding_id: 1,
+            },
+            progress_path: None,
+            intent_binding_path: journal_binding_path(path, &keystore.device_pseudonym),
+        }
+    }
+
+    fn direct_cloud_target(cloud: &SimCloud) -> cloud::CloudTarget {
+        cloud::CloudTarget::new(cloud.base_url.clone(), "sim-test-jwt".into(), None)
     }
 
     fn assert_local_publication_complete(
@@ -15630,6 +15675,262 @@ mod tests {
             (next_seq, previous_object_id),
             "publication completion must advance the local journal cursor"
         );
+    }
+
+    #[test]
+    fn ordinary_first_attempt_publish_records_intent_and_landed() {
+        let (path, state, _, _) = backup_test_fixture();
+        let keystore = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![keystore.genesis_wire.clone()]);
+        let target = direct_cloud_target(&cloud);
+        let commit_hash = [0x51; 32];
+        cloud.set_head(keystore.device_pseudonym, commit_hash);
+
+        let (_, cursor) = cloud::publish_blocking(
+            &target,
+            direct_journal_publish_args(
+                &path,
+                &keystore,
+                [0x31; 16],
+                [0x41; 16],
+                commit_hash,
+                (0, [0; 16]),
+            ),
+        )
+        .unwrap();
+
+        let chain = cloud.intent_bindings();
+        assert_eq!(chain.len(), 2, "first publish records INTENT and LANDED");
+        assert!(chain.contains_key(&0));
+        assert!(chain.contains_key(&1));
+        assert_eq!(cursor, (2, chain[&1]));
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn same_publication_retry_with_moved_cursor_replays_identical_journal_bytes() {
+        let (path, state, _, _) = backup_test_fixture();
+        let keystore = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![keystore.genesis_wire.clone()]);
+        let target = direct_cloud_target(&cloud);
+        let pub_id = [0x32; 16];
+        let manifest_id = [0x42; 16];
+        let commit_hash = [0x52; 32];
+        cloud.reject_operation(
+            engram_core::signed_req::Operation::ManifestHeadCas as u8,
+            500,
+            "head CAS response lost",
+        );
+
+        let first = cloud::publish_blocking(
+            &target,
+            direct_journal_publish_args(
+                &path,
+                &keystore,
+                pub_id,
+                manifest_id,
+                commit_hash,
+                (0, [0; 16]),
+            ),
+        );
+        assert!(first.is_err(), "attempt one must stop after binding INTENT");
+        let first_id = cloud.intent_bindings()[&0];
+        let first_wire = cloud
+            .object_wire(&first_id)
+            .expect("attempt one stored the bound journal wire");
+
+        cloud.clear_reject_operation();
+        cloud.set_head(keystore.device_pseudonym, commit_hash);
+        let (_, cursor) = cloud::publish_blocking(
+            &target,
+            direct_journal_publish_args(
+                &path,
+                &keystore,
+                pub_id,
+                manifest_id,
+                commit_hash,
+                (0, [0xA5; 16]),
+            ),
+        )
+        .unwrap();
+
+        let chain = cloud.intent_bindings();
+        assert_eq!(chain.len(), 2, "the retry reuses seq 0; LANDED uses seq 1");
+        assert_eq!(chain[&0], first_id);
+        assert_eq!(cursor, (2, chain[&1]));
+        assert_eq!(
+            cloud.object_wire(&first_id).unwrap(),
+            first_wire,
+            "a moved local predecessor must not change bytes already sent for this publication"
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn different_publication_at_same_sequence_gets_fresh_binding_and_converges() {
+        let (path, state, _, _) = backup_test_fixture();
+        let keystore = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![keystore.genesis_wire.clone()]);
+        let target = direct_cloud_target(&cloud);
+        cloud.reject_operation(
+            engram_core::signed_req::Operation::ManifestHeadCas as u8,
+            500,
+            "head CAS response lost",
+        );
+
+        assert!(cloud::publish_blocking(
+            &target,
+            direct_journal_publish_args(
+                &path,
+                &keystore,
+                [0x33; 16],
+                [0x43; 16],
+                [0x53; 32],
+                (0, [0; 16]),
+            ),
+        )
+        .is_err());
+        let earlier_id = cloud.intent_bindings()[&0];
+
+        cloud.clear_reject_operation();
+        cloud.set_head(keystore.device_pseudonym, [0x54; 32]);
+        let (_, cursor) = cloud::publish_blocking(
+            &target,
+            direct_journal_publish_args(
+                &path,
+                &keystore,
+                [0x34; 16],
+                [0x44; 16],
+                [0x54; 32],
+                (0, [0; 16]),
+            ),
+        )
+        .unwrap();
+
+        let chain = cloud.intent_bindings();
+        assert_eq!(chain[&0], earlier_id);
+        assert_eq!(chain.len(), 3, "conflicting seq 0, new INTENT, then LANDED");
+        assert!(chain.contains_key(&1));
+        assert!(chain.contains_key(&2));
+        assert_eq!(cursor, (3, chain[&2]));
+        let seq_zero_ids = journal_binding_text(&path, &keystore.device_pseudonym)
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.split_whitespace();
+                (parts.next()? == "0").then(|| parts.next().unwrap().to_string())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(seq_zero_ids.len(), 2);
+        assert_ne!(
+            seq_zero_ids[0], seq_zero_ids[1],
+            "two publications at one sequence must never share an object id"
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn legacy_sequence_only_binding_is_not_assigned_to_a_new_publication() {
+        let (path, state, _, _) = backup_test_fixture();
+        let keystore = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![keystore.genesis_wire.clone()]);
+        let target = direct_cloud_target(&cloud);
+        let legacy_id = [0xE1; 16];
+        let legacy_nonce = [0xE2; 24];
+        std::fs::write(
+            journal_binding_path(&path, &keystore.device_pseudonym),
+            format!("0 {} {}\n", hex16(&legacy_id), hex_bytes(&legacy_nonce)),
+        )
+        .unwrap();
+        cloud.replace_object(
+            legacy_id,
+            b"ciphertext from an unknown publication".to_vec(),
+        );
+        let commit_hash = [0x55; 32];
+        cloud.set_head(keystore.device_pseudonym, commit_hash);
+
+        cloud::publish_blocking(
+            &target,
+            direct_journal_publish_args(
+                &path,
+                &keystore,
+                [0x35; 16],
+                [0x45; 16],
+                commit_hash,
+                (0, [0; 16]),
+            ),
+        )
+        .unwrap();
+
+        assert_ne!(
+            cloud.intent_bindings()[&0],
+            legacy_id,
+            "a legacy row cannot identify which publication owns its bytes"
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn journal_object_binding_refusal_names_object_sequence_and_reason() {
+        let (path, state, _, _) = backup_test_fixture();
+        let keystore = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![keystore.genesis_wire.clone()]);
+        let target = direct_cloud_target(&cloud);
+        let pub_id = [0x36; 16];
+        let manifest_id = [0x46; 16];
+        let commit_hash = [0x56; 32];
+        cloud.reject_operation(
+            engram_core::signed_req::Operation::ManifestHeadCas as u8,
+            500,
+            "head CAS response lost",
+        );
+        assert!(cloud::publish_blocking(
+            &target,
+            direct_journal_publish_args(
+                &path,
+                &keystore,
+                pub_id,
+                manifest_id,
+                commit_hash,
+                (0, [0; 16]),
+            ),
+        )
+        .is_err());
+        let object_id = cloud.intent_bindings()[&0];
+        cloud.replace_object(object_id, b"a different upload binding".to_vec());
+        cloud.clear_reject_operation();
+
+        let error = cloud::publish_blocking(
+            &target,
+            direct_journal_publish_args(
+                &path,
+                &keystore,
+                pub_id,
+                manifest_id,
+                commit_hash,
+                (0, [0; 16]),
+            ),
+        )
+        .unwrap_err();
+        let diagnostic = format!("{error:?}");
+        assert!(diagnostic.contains(&format!("object_id={}", hex16(&object_id))));
+        assert!(diagnostic.contains("intent_seq=0"));
+        assert!(diagnostic.contains("object id already has another binding"));
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
     }
 
     #[test]
@@ -15748,12 +16049,30 @@ mod tests {
                 .contains("journal intent chain refused 16 consecutive sequences from 0"),
             "probe exhaustion must fail loudly: {exhausted:?}"
         );
-        let highest_bound = journal_binding_text(&path, &pseudonym)
+        let binding_text = journal_binding_text(&path, &pseudonym);
+        let highest_binding = binding_text
             .lines()
-            .filter_map(|line| line.split_whitespace().next()?.parse::<u64>().ok())
-            .max()
+            .filter_map(|line| {
+                let mut parts = line.split_whitespace();
+                Some((
+                    parts.next()?.parse::<u64>().ok()?,
+                    parts.next()?.to_string(),
+                ))
+            })
+            .max_by_key(|(seq, _)| *seq)
             .unwrap();
-        assert_eq!(highest_bound, 16, "the probe must stop at the shared bound");
+        assert_eq!(
+            highest_binding.0, 16,
+            "the probe must stop at the shared bound"
+        );
+        assert!(
+            exhausted
+                .1
+                .contains(&format!("object_id={}", highest_binding.1)),
+            "probe exhaustion must name the last refused object: {exhausted:?}"
+        );
+        assert!(exhausted.1.contains("intent_seq=16"));
+        assert!(exhausted.1.contains("intent seq already bound differently"));
         assert!(
             !state
                 .store
@@ -19321,6 +19640,14 @@ mod tests {
             *self.op_reject_operation.lock().unwrap() = Some((operation, status, body.to_string()));
         }
 
+        fn object_wire(&self, object_id: &[u8; 16]) -> Option<Vec<u8>> {
+            self.objects.lock().unwrap().get(&hex16(object_id)).cloned()
+        }
+
+        fn replace_object(&self, object_id: [u8; 16], wire: Vec<u8>) {
+            self.objects.lock().unwrap().insert(hex16(&object_id), wire);
+        }
+
         /// Drop one stored object, modelling an R2 miss (the store then
         /// answers 404 for it, as R2 does).
         fn forget_object(&self, object_id: &[u8; 16]) {
@@ -20218,7 +20545,11 @@ mod tests {
                 let mut store = objects.lock().unwrap();
                 match store.get(&key) {
                     Some(existing) if *existing != body => {
-                        (409, b"object id already bound to different bytes".to_vec())
+                        // Match the account gateway's actual object-binding
+                        // refusal. This module has distinct recovery rules for
+                        // an object-binding conflict and an intent-sequence
+                        // conflict.
+                        (409, b"object id already has another binding".to_vec())
                     }
                     Some(_) => (200, br#"{"ok":"stored"}"#.to_vec()),
                     None => {
