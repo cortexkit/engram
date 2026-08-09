@@ -28,6 +28,9 @@
 //!   KEY_ROTATE intent; BMKs and recovery codes are never stored here.
 //! - `generation_seq_watermark` — the durable high-water mark reserved before
 //!   signing a generation, independent of generation-ledger row retention.
+//! - `capture_refusal_latch` — the durable count of rejected fleet captures and
+//!   the generation position of the latest rejection;
+//!   `capture_refusal_modules` keeps the latest module-level reasons.
 
 use cortexkit_store::{open_sqlite, Migration, SqliteStore, StoreError};
 use cortexkit_store_types::StorageDescriptor;
@@ -453,6 +456,26 @@ const MIGRATIONS: &[Migration] = &[
             CHECK (participant_plan_digest IS NULL OR length(participant_plan_digest) = 32);
         "#,
     },
+    Migration {
+        version: 22,
+        statements: r#"
+        -- This row is created only by a real descriptor refusal. In particular,
+        -- migration does not invent a timestamp or count for legacy stores.
+        CREATE TABLE capture_refusal_latch (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            refusal_count INTEGER NOT NULL CHECK (refusal_count > 0),
+            last_refused_at INTEGER NOT NULL,
+            generation_before_refusal INTEGER CHECK (generation_before_refusal >= 0)
+        ) STRICT;
+
+        -- A fleet refusal can name more than one rejected descriptor. Keep each
+        -- module paired with its reason while the single latch counts attempts.
+        CREATE TABLE capture_refusal_modules (
+            module_id TEXT PRIMARY KEY,
+            reason TEXT NOT NULL
+        ) STRICT;
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -657,6 +680,21 @@ pub struct GenerationStats {
     pub staged: u64,
     pub staged_unpublished: u64,
     pub last_published: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureRefusalModule {
+    pub module_id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureRefusalStatus {
+    pub count: u64,
+    pub last_refused_at: i64,
+    pub generation_before_refusal: Option<u64>,
+    pub last_successful_generation: Option<u64>,
+    pub modules: Vec<CaptureRefusalModule>,
 }
 
 /// A restore-journal row (§9).
@@ -1345,6 +1383,95 @@ impl EngramStore {
                 .unwrap_or(0) as u64)
         })?;
         Ok(v)
+    }
+
+    /// Latch one refused fleet-capture attempt and replace its module-level
+    /// diagnosis. The generation position, refusal count, and reasons are
+    /// updated atomically, so status cannot pair a new count with stale reasons.
+    pub fn record_capture_refusal(
+        &self,
+        modules: &[(String, String)],
+    ) -> Result<(), EngramStoreError> {
+        if modules.is_empty() {
+            return Err(EngramStoreError::InvalidData(
+                "capture refusal must name at least one module".into(),
+            ));
+        }
+        self.inner.with_conn_fenced(|conn| {
+            let generation_before_refusal =
+                conn.query_row("SELECT MAX(device_seq) FROM generations", [], |row| {
+                    row.get::<_, Option<i64>>(0)
+                })?;
+            conn.execute(
+                "INSERT INTO capture_refusal_latch
+                     (id, refusal_count, last_refused_at, generation_before_refusal)
+                 VALUES (1, 1, unixepoch(), ?1)
+                 ON CONFLICT(id) DO UPDATE SET
+                     refusal_count = capture_refusal_latch.refusal_count + 1,
+                     last_refused_at = excluded.last_refused_at,
+                     generation_before_refusal = excluded.generation_before_refusal",
+                params![generation_before_refusal],
+            )?;
+            conn.execute("DELETE FROM capture_refusal_modules", [])?;
+            for (module_id, reason) in modules {
+                conn.execute(
+                    "INSERT INTO capture_refusal_modules(module_id, reason) VALUES (?1, ?2)",
+                    params![module_id, reason],
+                )?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// The durable refusal latch plus the newest completed generation. Keeping
+    /// both positions in this result lets callers render resolved vs unresolved
+    /// without consulting a separate status surface.
+    pub fn capture_refusal_status(&self) -> Result<Option<CaptureRefusalStatus>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                let latch = conn
+                    .query_row(
+                        "SELECT refusal_count, last_refused_at, generation_before_refusal
+                         FROM capture_refusal_latch WHERE id = 1",
+                        [],
+                        |row| {
+                            Ok((
+                                row.get::<_, i64>(0)? as u64,
+                                row.get::<_, i64>(1)?,
+                                row.get::<_, Option<i64>>(2)?.map(|value| value as u64),
+                            ))
+                        },
+                    )
+                    .optional()?;
+                let Some((count, last_refused_at, generation_before_refusal)) = latch else {
+                    return Ok(None);
+                };
+                let last_successful_generation =
+                    conn.query_row("SELECT MAX(device_seq) FROM generations", [], |row| {
+                        row.get::<_, Option<i64>>(0)
+                            .map(|value| value.map(|value| value as u64))
+                    })?;
+                let mut statement = conn.prepare(
+                    "SELECT module_id, reason FROM capture_refusal_modules ORDER BY module_id",
+                )?;
+                let modules = statement
+                    .query_map([], |row| {
+                        Ok(CaptureRefusalModule {
+                            module_id: row.get(0)?,
+                            reason: row.get(1)?,
+                        })
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(Some(CaptureRefusalStatus {
+                    count,
+                    last_refused_at,
+                    generation_before_refusal,
+                    last_successful_generation,
+                    modules,
+                }))
+            })
+            .map_err(Into::into)
     }
 
     /// The newest PUBLISHED generation (highest device_seq with published=1),
@@ -3507,6 +3634,82 @@ mod tests {
                 1,
             )
             .is_err());
+    }
+
+    #[test]
+    fn capture_refusal_latch_counts_attempts_and_keeps_generation_position() {
+        let (_dir, s) = store();
+        assert_eq!(s.capture_refusal_status().unwrap(), None);
+
+        s.record_capture_refusal(&[
+            ("beta".into(), "descriptor rejected: eof".into()),
+            ("gamma".into(), "descriptor metadata unreadable".into()),
+        ])
+        .unwrap();
+        let first = s.capture_refusal_status().unwrap().unwrap();
+        assert_eq!(first.count, 1);
+        assert_eq!(first.generation_before_refusal, None);
+        assert_eq!(first.last_successful_generation, None);
+        assert_eq!(
+            first.modules,
+            vec![
+                CaptureRefusalModule {
+                    module_id: "beta".into(),
+                    reason: "descriptor rejected: eof".into(),
+                },
+                CaptureRefusalModule {
+                    module_id: "gamma".into(),
+                    reason: "descriptor metadata unreadable".into(),
+                },
+            ]
+        );
+
+        let generation = s
+            .record_generation(
+                s.reserve_generation().unwrap(),
+                [0x31; 16],
+                [0x32; 32],
+                [0x33; 16],
+                0,
+                ChunkPolicy::ContentDefined,
+                1,
+                1,
+            )
+            .unwrap();
+        s.record_capture_refusal(&[("delta".into(), "descriptor rejected: shape".into())])
+            .unwrap();
+        let second = s.capture_refusal_status().unwrap().unwrap();
+        assert_eq!(second.count, 2);
+        assert_eq!(second.generation_before_refusal, Some(generation));
+        assert_eq!(second.last_successful_generation, Some(generation));
+        assert_eq!(
+            second.modules,
+            vec![CaptureRefusalModule {
+                module_id: "delta".into(),
+                reason: "descriptor rejected: shape".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn migration_22_leaves_a_legacy_store_without_a_refusal_latch() {
+        let (_dir, s) = store();
+        s.inner
+            .with_conn_fenced(|conn| {
+                conn.execute_batch(
+                    "DROP TABLE capture_refusal_modules;
+                     DROP TABLE capture_refusal_latch;",
+                )?;
+                let migration = MIGRATIONS
+                    .iter()
+                    .find(|migration| migration.version == 22)
+                    .expect("capture refusal migration");
+                conn.execute_batch(migration.statements)?;
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(s.capture_refusal_status().unwrap(), None);
     }
 
     #[test]
