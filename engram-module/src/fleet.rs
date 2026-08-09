@@ -30,18 +30,54 @@ pub enum ModuleCatalog {
     Invalid { module_id: String, error: String },
 }
 
+/// The complete result of one fleet walk, or the reason no complete result exists.
+#[derive(Debug)]
+pub struct FleetDiscovery {
+    pub modules: Vec<ModuleCatalog>,
+    pub error: Option<String>,
+}
+
 /// Walk `<data_home>/cortexkit/*/engram-catalog.json`.
-pub fn discover(cortexkit_data_home: &Path) -> Vec<ModuleCatalog> {
-    let mut out = Vec::new();
-    let Ok(entries) = std::fs::read_dir(cortexkit_data_home) else {
-        return out;
+pub fn discover(cortexkit_data_home: &Path) -> FleetDiscovery {
+    let entries = match std::fs::read_dir(cortexkit_data_home) {
+        Ok(entries) => entries,
+        Err(error) => {
+            return FleetDiscovery {
+                modules: Vec::new(),
+                error: Some(format!(
+                    "reading fleet data home {}: {error}",
+                    cortexkit_data_home.display()
+                )),
+            };
+        }
     };
-    let mut dirs: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
+    let mut dirs = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                return FleetDiscovery {
+                    modules: Vec::new(),
+                    error: Some(format!("reading fleet data home entry: {error}")),
+                };
+            }
+        };
+        match entry.file_type() {
+            Ok(file_type) if file_type.is_dir() => dirs.push(entry.path()),
+            Ok(_) => {}
+            Err(error) => {
+                return FleetDiscovery {
+                    modules: Vec::new(),
+                    error: Some(format!(
+                        "reading fleet entry type for {}: {error}",
+                        entry.path().display()
+                    )),
+                };
+            }
+        }
+    }
     dirs.sort();
+    let mut modules = Vec::new();
     for dir in dirs {
         let module_id = dir
             .file_name()
@@ -49,7 +85,7 @@ pub fn discover(cortexkit_data_home: &Path) -> Vec<ModuleCatalog> {
             .unwrap_or_default();
         let descriptor_path = dir.join("engram-catalog.json");
         if !descriptor_path.exists() {
-            out.push(ModuleCatalog::NotEnrolled { module_id });
+            modules.push(ModuleCatalog::NotEnrolled { module_id });
             continue;
         }
         let outcome = match std::fs::read_to_string(&descriptor_path) {
@@ -82,9 +118,12 @@ pub fn discover(cortexkit_data_home: &Path) -> Vec<ModuleCatalog> {
                 }
             },
         };
-        out.push(outcome);
+        modules.push(outcome);
     }
-    out
+    FleetDiscovery {
+        modules,
+        error: None,
+    }
 }
 
 #[cfg(test)]
@@ -134,7 +173,9 @@ mod tests {
         std::fs::create_dir_all(&broken).unwrap();
         std::fs::write(broken.join("engram-catalog.json"), "{").unwrap();
 
-        let found = discover(&home);
+        let discovery = discover(&home);
+        assert_eq!(discovery.error, None);
+        let found = discovery.modules;
         assert_eq!(found.len(), 4);
         assert!(
             matches!(&found[0], ModuleCatalog::NotEnrolled { module_id } if module_id == "bare")
@@ -153,7 +194,9 @@ mod tests {
     }
 
     #[test]
-    fn missing_home_is_empty_not_error() {
-        assert!(discover(Path::new("/nonexistent/engram-test")).is_empty());
+    fn missing_home_has_no_modules_and_marks_walk_incomplete() {
+        let discovery = discover(Path::new("/nonexistent/engram-test"));
+        assert!(discovery.modules.is_empty());
+        assert!(discovery.error.is_some());
     }
 }

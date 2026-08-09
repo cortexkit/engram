@@ -988,9 +988,16 @@ impl EngramState {
         // walk backup.run uses — status never invents a catalog).
         let mut fleet = Vec::new();
         let mut excluded = Vec::new();
+        let mut uncapturable_entry_count = None;
+        let mut invalid_descriptor_count = None;
         if let Some(kf) = self.keystore.as_ref() {
             if let Some(data_home) = kf.data_dir().parent() {
-                for found in fleet::discover(data_home) {
+                let discovery = fleet::discover(data_home);
+                if discovery.error.is_none() {
+                    uncapturable_entry_count = Some(0usize);
+                    invalid_descriptor_count = Some(0usize);
+                }
+                for found in discovery.modules {
                     match found {
                         fleet::ModuleCatalog::Enrolled {
                             module_id, plan, ..
@@ -1042,6 +1049,9 @@ impl EngramState {
                                 .iter()
                                 .filter(|entry| entry.mechanism.is_implemented())
                                 .count();
+                            if let Some(count) = uncapturable_entry_count.as_mut() {
+                                *count += plan.include.len() - capturable;
+                            }
                             fleet.push(json!({
                                 "module": module_id,
                                 "status": "enrolled",
@@ -1056,6 +1066,9 @@ impl EngramState {
                             }
                         }
                         fleet::ModuleCatalog::Invalid { module_id, error } => {
+                            if let Some(count) = invalid_descriptor_count.as_mut() {
+                                *count += 1;
+                            }
                             fleet.push(json!({
                                 "module": module_id, "status": "invalid", "error": error,
                             }));
@@ -1280,6 +1293,8 @@ impl EngramState {
             "devicePseudonym": enrollment.as_ref().map(|k| hex16(&k.device_pseudonym)),
             "lastGeneration": last_generation,
             "staleness": staleness,
+            "uncapturableEntries": uncapturable_entry_count,
+            "invalidDescriptors": invalid_descriptor_count,
             "fleet": fleet,
             "excludedEntries": excluded,
             "gc": gc,
@@ -7208,7 +7223,11 @@ impl EngramState {
                     "no_storage".to_string(),
                     "data dir has no parent".to_string(),
                 ))?;
-                for found in fleet::discover(&data_home) {
+                let discovery = fleet::discover(&data_home);
+                if let Some(error) = discovery.error {
+                    return Err(("capture_failed".to_string(), error));
+                }
+                for found in discovery.modules {
                     match found {
                         fleet::ModuleCatalog::Enrolled {
                             module_id,
@@ -7225,8 +7244,11 @@ impl EngramState {
                             }
                         }
                         fleet::ModuleCatalog::Invalid { module_id, error } => {
-                            // Loud but non-blocking: one module's bad
-                            // descriptor never stops the fleet backup.
+                            // Continue capturing healthy modules, but log this rejection because
+                            // the scheduler's success message omits fleet reply details.
+                            eprintln!(
+                                "engram: rejected fleet descriptor for module {module_id}: {error}"
+                            );
                             fleet_status.push(json!({
                                 "module": module_id, "status": "invalid", "error": error,
                             }));
@@ -14614,6 +14636,112 @@ mod tests {
             ),
         )
         .unwrap();
+    }
+
+    fn write_fleet_descriptor(data_home: &std::path::Path, directory: &str, descriptor: &str) {
+        let module_dir = data_home.join(directory);
+        std::fs::create_dir_all(&module_dir).unwrap();
+        std::fs::write(module_dir.join("engram-catalog.json"), descriptor).unwrap();
+    }
+
+    #[test]
+    fn backup_status_rolls_up_broca_log_stream_as_uncapturable_and_keeps_plan_detail() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_descriptor(
+            &data_home,
+            "broca",
+            r#"{"schema_version":1,"module_id":"broca","entries":[
+                {"entry_id":"broca/wal","class":"portable","mechanism":"log-stream",
+                 "path":"wal","cursor_authority":"seq"}
+            ]}"#,
+        );
+
+        let status = state.status(&json!({}));
+        assert_eq!(status["uncapturableEntries"], json!(1));
+        assert_eq!(status["invalidDescriptors"], json!(0));
+        let broca = status["fleet"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|module| module["module"] == "broca")
+            .unwrap();
+        assert_eq!(broca["entries"], json!(1));
+        assert_eq!(broca["capturable"], json!(0));
+        assert_eq!(
+            broca["plannedEntries"],
+            json!([{
+                "entryId": "broca/wal",
+                "mechanism": "LogStream",
+                "capturable": false,
+            }])
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[test]
+    fn backup_status_rolls_up_rejected_descriptor_module_id_mismatches() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_descriptor(
+            &data_home,
+            "llm-runner-state",
+            r#"{"schema_version":1,"module_id":"broca","entries":[]}"#,
+        );
+
+        let status = state.status(&json!({}));
+        assert_eq!(status["uncapturableEntries"], json!(0));
+        assert_eq!(status["invalidDescriptors"], json!(1));
+        let invalid = status["fleet"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|module| module["module"] == "llm-runner-state")
+            .unwrap();
+        assert_eq!(invalid["status"], json!("invalid"));
+        assert!(invalid["error"]
+            .as_str()
+            .unwrap()
+            .contains("descriptor module_id 'broca' does not match directory 'llm-runner-state'"));
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[test]
+    fn backup_status_reports_zero_problem_counts_for_a_healthy_fleet() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
+
+        let status = state.status(&json!({}));
+        let status_object = status.as_object().unwrap();
+        assert_eq!(status_object.get("uncapturableEntries").unwrap(), &json!(0));
+        assert_eq!(status_object.get("invalidDescriptors").unwrap(), &json!(0));
+        let alpha = status["fleet"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|module| module["module"] == "alpha")
+            .unwrap();
+        assert_eq!(alpha["entries"], json!(1));
+        assert_eq!(alpha["capturable"], json!(1));
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[test]
+    fn backup_status_marks_fleet_counts_unmeasured_without_a_discovery_root() {
+        let status = EngramState::default().status(&json!({}));
+        let status_object = status.as_object().unwrap();
+        assert_eq!(
+            status_object.get("uncapturableEntries").unwrap(),
+            &serde_json::Value::Null
+        );
+        assert_eq!(
+            status_object.get("invalidDescriptors").unwrap(),
+            &serde_json::Value::Null
+        );
     }
 
     #[test]
