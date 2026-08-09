@@ -377,7 +377,22 @@ struct MintChainSqlRow {
     #[serde(with = "serde_bytes")]
     wire: Vec<u8>,
 }
-
+#[derive(Deserialize)]
+struct ChainReadSqlRow {
+    #[serde(with = "serde_bytes")]
+    seq: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    wire: Vec<u8>,
+}
+#[derive(Deserialize)]
+struct SeqSqlRow {
+    #[serde(with = "serde_bytes")]
+    seq: Vec<u8>,
+}
+#[derive(Deserialize)]
+struct CountSqlRow {
+    count: i64,
+}
 #[derive(Deserialize)]
 struct ExistsSqlRow {
     present: i64,
@@ -679,6 +694,71 @@ pub struct CommittedDeviceAuth {
     pub receipt: IssuedToken,
 }
 
+const MAX_CONTROL_RECORD_BYTES: usize = 1024 * 1024;
+
+pub struct ChainRead {
+    sql: SqlStorage,
+    next_seq: u64,
+    last_seq: Option<u64>,
+    quarantine_count: u64,
+}
+
+impl ChainRead {
+    pub fn quarantine_count(&self) -> u64 {
+        self.quarantine_count
+    }
+
+    fn next_chunk(mut self) -> Result<Option<(Vec<u8>, Self)>> {
+        let Some(last_seq) = self.last_seq else {
+            return Ok(None);
+        };
+        if self.next_seq > last_seq {
+            return Ok(None);
+        }
+        let rows: Vec<ChainReadSqlRow> = self
+            .sql
+            .exec(
+                "SELECT seq,substr(wire,1,?) AS wire FROM control_chain WHERE seq>=? AND seq<=? ORDER BY seq LIMIT 1",
+                vec![
+                    i64::try_from(MAX_CONTROL_RECORD_BYTES + 1)
+                        .map_err(|_| err("control-record limit is not representable"))?
+                        .into(),
+                    be(self.next_seq).into(),
+                    be(last_seq).into(),
+                ],
+            )?
+            .to_array()?;
+        let Some(row) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        let seq = u64be(&row.seq)?;
+        if seq > last_seq {
+            return Err(err("control-chain cursor exceeded its read snapshot"));
+        }
+        if let Some(next_seq) = seq.checked_add(1) {
+            self.next_seq = next_seq;
+        } else {
+            self.last_seq = None;
+        }
+        Ok(Some((frame_chain_wire(row.wire)?, self)))
+    }
+
+    pub fn into_stream(self) -> impl futures_util::Stream<Item = Result<Vec<u8>>> {
+        futures_util::stream::try_unfold(self, |read| async move { read.next_chunk() })
+    }
+}
+
+fn frame_chain_wire(wire: Vec<u8>) -> Result<Vec<u8>> {
+    if wire.len() > MAX_CONTROL_RECORD_BYTES {
+        return Err(err("control-chain record exceeds the wire limit"));
+    }
+    let length = u32::try_from(wire.len()).map_err(|_| err("control-chain record is too large"))?;
+    let mut framed = Vec::with_capacity(4 + wire.len());
+    framed.extend_from_slice(&length.to_le_bytes());
+    framed.extend_from_slice(&wire);
+    Ok(framed)
+}
+
 fn validate_issued_tokens(tokens: &[IssuedToken]) -> Result<()> {
     if tokens.len() > 64
         || tokens
@@ -923,7 +1003,7 @@ fn row_exists(sql: &SqlStorage, query: &str, args: Vec<SqlStorageValue>) -> Resu
     }
 }
 
-fn prepare_mint_schema(sql: &SqlStorage) -> Result<()> {
+fn prepare_narrow_schema(sql: &SqlStorage) -> Result<()> {
     ensure_schema(sql)?;
     let marker: Vec<MarkerSqlRow> = sql
         .exec("SELECT version FROM schema_marker LIMIT 1", None)?
@@ -936,6 +1016,43 @@ fn prepare_mint_schema(sql: &SqlStorage) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Read only the requested control-chain suffix and compute the GC-alert
+/// population without materializing any object row. The high-water sequence is
+/// fixed before streaming so concurrent appends belong to the next request.
+/// Each SQL page contains one record truncated to one byte over the wire limit,
+/// bounding both the SQL result and the response chunk even for corrupt storage.
+pub fn read_chain(state: &State, from_seq: u64) -> Result<ChainRead> {
+    let sql = state.storage().sql();
+    prepare_narrow_schema(&sql)?;
+    // Gateway::active_quarantines includes both lifecycle states: state 2 is
+    // awaiting a GC decision and state 3 is awaiting durable R2 deletion.
+    let count: CountSqlRow = sql
+        .exec(
+            "SELECT COUNT(*) AS count FROM objects WHERE state IN (2,3)",
+            None,
+        )?
+        .one()?;
+    let quarantine_count =
+        u64::try_from(count.count).map_err(|_| err("invalid quarantine count"))?;
+    let last_seq: Vec<SeqSqlRow> = sql
+        .exec(
+            "SELECT seq FROM control_chain ORDER BY seq DESC LIMIT 1",
+            None,
+        )?
+        .to_array()?;
+    let last_seq = last_seq
+        .into_iter()
+        .next()
+        .map(|row| u64be(&row.seq))
+        .transpose()?;
+    Ok(ChainRead {
+        sql,
+        next_seq: from_seq,
+        last_seq,
+        quarantine_count,
+    })
 }
 
 pub async fn process_device_auth(
@@ -953,7 +1070,7 @@ pub async fn process_device_auth(
     let transaction_outcome = Rc::clone(&outcome);
     storage
         .transaction(move |_txn| async move {
-            prepare_mint_schema(&sql)?;
+            prepare_narrow_schema(&sql)?;
             let mut mint_state = match read_mint_state(&sql)? {
                 Some(state) => state,
                 None => match backfill_mint_state(&sql)? {
@@ -3008,6 +3125,15 @@ mod tests {
         ReservationRow, RestorePinRow,
     };
     use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn chain_wire_framing_is_length_prefixed_and_record_bounded() {
+        let framed = frame_chain_wire(vec![0xA5; 17]).unwrap();
+        assert_eq!(&framed[..4], &17u32.to_le_bytes());
+        assert_eq!(&framed[4..], &[0xA5; 17]);
+
+        assert!(frame_chain_wire(vec![0; MAX_CONTROL_RECORD_BYTES + 1]).is_err());
+    }
 
     #[derive(Clone)]
     struct SqlSim {

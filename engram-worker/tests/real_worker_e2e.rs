@@ -3,7 +3,9 @@ mod real_worker;
 
 use ed25519_dalek::SigningKey;
 use engram_core::cloud::gateway::{GcCandidate, GcPlan};
-use engram_core::control::{bmk_commitment, record_hash, record_to_bytes, sign_record, RecordBody};
+use engram_core::control::{
+    bmk_commitment, record_from_bytes, record_hash, record_to_bytes, sign_record, RecordBody,
+};
 use engram_core::envelope::{self, Encoding, ObjectContext, ObjectType};
 use libtest_mimic::{Arguments, Completion, Failed, Trial};
 use real_worker::{
@@ -78,6 +80,11 @@ fn main() -> ExitCode {
             "stale_roster_projection_rebuilds_before_rekeyed_device_auth",
             Arc::clone(&fixture),
             stale_roster_projection_rebuilds_before_rekeyed_device_auth,
+        ),
+        trial(
+            "chain_cold_read_does_not_hydrate_populated_objects",
+            Arc::clone(&fixture),
+            chain_cold_read_does_not_hydrate_populated_objects,
         ),
         trial(
             "gc_plan_preimage_round_trips_stored_bytes_through_parameterized_edge_route",
@@ -364,6 +371,82 @@ fn device_auth_cold_backfill_does_not_hydrate_populated_objects(
     let replayed = account.client.post_device_auth(account.id, request)?;
     assert_status(&replayed, 409, "durable DeviceAuth nonce replay")?;
     assert_contains(&replayed.text(), "nonce replayed", "nonce replay refusal")?;
+    Ok(())
+}
+
+fn chain_cold_read_does_not_hydrate_populated_objects(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x18)?;
+    let quarantined_id = [0xA8; 16];
+    let delete_pending_id = [0xB8; 16];
+    let pub_id = [0xC8; 16];
+    let quarantined_wire = object_wire(account.id, quarantined_id, 0xD8);
+    let delete_pending_wire = object_wire(account.id, delete_pending_id, 0xE8);
+    account.reserve(
+        pub_id,
+        0,
+        &[quarantined_id, delete_pending_id],
+        (quarantined_wire.len() + delete_pending_wire.len()) as u64,
+    )?;
+    let quarantined = account.client.put_object(
+        &hex(&quarantined_id),
+        &quarantined_wire,
+        0,
+        Some((pub_id, 0)),
+    )?;
+    assert_status(&quarantined, 200, "quarantined object fixture")?;
+    let delete_pending = account.client.put_object(
+        &hex(&delete_pending_id),
+        &delete_pending_wire,
+        0,
+        Some((pub_id, 0)),
+    )?;
+    assert_status(&delete_pending, 200, "delete-pending object fixture")?;
+
+    harness.poison_object_hydration_and_set_quarantine_states(quarantined_id, delete_pending_id)?;
+    let chain = account.client.get_chain(account.id, 0)?;
+    assert_status(&chain, 200, "cold narrow chain read")?;
+    assert_equal(
+        chain.header("x-engram-gc-alert"),
+        Some("true"),
+        "chain GC-alert header",
+    )?;
+    assert_equal(
+        chain.header("x-engram-quarantine-count"),
+        Some("2"),
+        "chain quarantine-count header",
+    )?;
+
+    let length_bytes: [u8; 4] = chain
+        .body
+        .get(..4)
+        .ok_or_else(|| "chain response omitted the first length prefix".to_string())?
+        .try_into()
+        .map_err(|_| "chain response length prefix has the wrong size".to_string())?;
+    let wire_len = u32::from_le_bytes(length_bytes) as usize;
+    assert_equal(
+        chain.body.len(),
+        4 + wire_len,
+        "single-record chain response framing",
+    )?;
+    let genesis = record_from_bytes(&chain.body[4..])
+        .ok_or_else(|| "chain response genesis is malformed".to_string())?;
+    assert_equal(genesis.seq, 0, "served genesis sequence")?;
+    assert_equal(
+        record_hash(&genesis),
+        account.control_head,
+        "served genesis control head",
+    )?;
+
+    let empty_suffix = account.client.get_chain(account.id, 1)?;
+    assert_status(&empty_suffix, 200, "chain read after current head")?;
+    assert_equal(
+        empty_suffix.body,
+        Vec::<u8>::new(),
+        "chain suffix after current head",
+    )?;
     Ok(())
 }
 

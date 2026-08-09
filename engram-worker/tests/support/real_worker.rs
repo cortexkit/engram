@@ -19,6 +19,7 @@
 use ed25519_dalek::{Signer, SigningKey};
 use engram_core::control::{record_from_bytes, RecordBody};
 use reqwest::blocking::{Client, RequestBuilder};
+use reqwest::header::HeaderMap;
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::Value;
 use std::fs::{self, OpenOptions};
@@ -39,6 +40,7 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(240);
 #[derive(Debug)]
 pub struct HttpResponse {
     pub status: u16,
+    pub headers: HeaderMap,
     pub body: Vec<u8>,
 }
 
@@ -50,6 +52,10 @@ impl HttpResponse {
     pub fn json(&self) -> Result<Value, String> {
         serde_json::from_slice(&self.body)
             .map_err(|error| format!("response is not JSON (status {}): {error}", self.status))
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|value| value.to_str().ok())
     }
 }
 
@@ -167,6 +173,24 @@ impl WorkerHarness {
         self.stop_worker();
         let result =
             poison_object_hydration_and_clear_mint_projection(&self.persist_dir, object_id);
+        let restart = self.spawn_worker();
+        result.and(restart)
+    }
+
+    /// Leave two populated object rows in the lifecycle states represented by
+    /// the quarantine header, and corrupt one byte-count field so any full
+    /// account hydration fails before the chain can be served.
+    pub fn poison_object_hydration_and_set_quarantine_states(
+        &mut self,
+        quarantined_id: [u8; 16],
+        delete_pending_id: [u8; 16],
+    ) -> Result<(), String> {
+        self.stop_worker();
+        let result = poison_object_hydration_and_set_quarantine_states(
+            &self.persist_dir,
+            quarantined_id,
+            delete_pending_id,
+        );
         let restart = self.spawn_worker();
         result.and(restart)
     }
@@ -576,6 +600,17 @@ impl WorkerClient {
         ))
     }
 
+    pub fn get_chain(&self, account_id: [u8; 16], from_seq: u64) -> Result<HttpResponse, String> {
+        self.send(self.authorized(
+            self.http.get(format!(
+                "{}/account/{}/chain?from={from_seq}",
+                self.base_url,
+                hex(&account_id)
+            )),
+            false,
+        ))
+    }
+
     pub fn put_gc_plan_preimage(
         &self,
         account_id: [u8; 16],
@@ -673,11 +708,16 @@ impl WorkerClient {
             .send()
             .map_err(|error| format!("Worker request failed: {error}"))?;
         let status = response.status().as_u16();
+        let headers = response.headers().clone();
         let body = response
             .bytes()
             .map_err(|error| format!("read Worker response: {error}"))?
             .to_vec();
-        Ok(HttpResponse { status, body })
+        Ok(HttpResponse {
+            status,
+            headers,
+            body,
+        })
     }
 }
 
@@ -798,6 +838,70 @@ fn poison_object_hydration_and_clear_mint_projection(
     } else {
         Err(format!(
             "expected exactly one populated Durable Object row to poison, updated {poisoned}"
+        ))
+    }
+}
+
+fn poison_object_hydration_and_set_quarantine_states(
+    persist_dir: &Path,
+    quarantined_id: [u8; 16],
+    delete_pending_id: [u8; 16],
+) -> Result<(), String> {
+    let mut files = Vec::new();
+    collect_files(persist_dir, &mut files)?;
+    let mut matched_databases = 0usize;
+    for file in files {
+        let connection = match Connection::open_with_flags(
+            &file,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            Ok(connection) => connection,
+            Err(_) => continue,
+        };
+        let has_objects = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='objects')",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            != 0;
+        if !has_objects {
+            continue;
+        }
+        let quarantined = connection
+            .execute(
+                "UPDATE objects SET state=2,wire_bytes=?1,quarantined_at_ms=?2,q_plan_digest=?3 WHERE object_id=?4",
+                params![
+                    vec![0xFFu8; 7],
+                    1u64.to_be_bytes().to_vec(),
+                    vec![0xD8u8; 32],
+                    quarantined_id.to_vec()
+                ],
+            )
+            .map_err(|error| format!("poison quarantined row in {}: {error}", file.display()))?;
+        let delete_pending = connection
+            .execute(
+                "UPDATE objects SET state=3 WHERE object_id=?1",
+                params![delete_pending_id.to_vec()],
+            )
+            .map_err(|error| format!("mark delete-pending row in {}: {error}", file.display()))?;
+        if quarantined == 0 && delete_pending == 0 {
+            continue;
+        }
+        if quarantined != 1 || delete_pending != 1 {
+            return Err(format!(
+                "expected both lifecycle rows in {}, updated {quarantined} quarantined and {delete_pending} delete-pending",
+                file.display()
+            ));
+        }
+        matched_databases += 1;
+    }
+    if matched_databases == 1 {
+        Ok(())
+    } else {
+        Err(format!(
+            "expected exactly one local Durable Object database, matched {matched_databases}"
         ))
     }
 }
