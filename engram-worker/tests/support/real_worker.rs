@@ -17,6 +17,7 @@
 //! harness cannot address a deployed Worker or remote bucket.
 
 use ed25519_dalek::{Signer, SigningKey};
+use engram_core::control::{record_from_bytes, RecordBody};
 use reqwest::blocking::{Client, RequestBuilder};
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::Value;
@@ -166,6 +167,26 @@ impl WorkerHarness {
         self.stop_worker();
         let result =
             poison_object_hydration_and_clear_mint_projection(&self.persist_dir, object_id);
+        let restart = self.spawn_worker();
+        result.and(restart)
+    }
+
+    /// Append a valid control record directly while deliberately retaining the
+    /// roster projection at its prior head. The next cold DeviceAuth request
+    /// must detect that mismatch and rebuild from the control chain.
+    pub fn append_control_record_leaving_roster_projection_stale(
+        &mut self,
+        account_id: [u8; 16],
+        seq: u64,
+        wire: &[u8],
+    ) -> Result<(), String> {
+        self.stop_worker();
+        let result = append_control_record_leaving_roster_projection_stale(
+            &self.persist_dir,
+            account_id,
+            seq,
+            wire,
+        );
         let restart = self.spawn_worker();
         result.and(restart)
     }
@@ -777,6 +798,55 @@ fn poison_object_hydration_and_clear_mint_projection(
     } else {
         Err(format!(
             "expected exactly one populated Durable Object row to poison, updated {poisoned}"
+        ))
+    }
+}
+
+fn append_control_record_leaving_roster_projection_stale(
+    persist_dir: &Path,
+    account_id: [u8; 16],
+    seq: u64,
+    wire: &[u8],
+) -> Result<(), String> {
+    let mut files = Vec::new();
+    collect_files(persist_dir, &mut files)?;
+    let mut appended = 0usize;
+    for file in files {
+        let connection = match Connection::open_with_flags(
+            &file,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            Ok(connection) => connection,
+            Err(_) => continue,
+        };
+        let genesis_wire = connection
+            .query_row(
+                "SELECT wire FROM control_chain WHERE seq=?1",
+                params![0u64.to_be_bytes().to_vec()],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .ok();
+        let belongs_to_account = genesis_wire
+            .as_deref()
+            .and_then(record_from_bytes)
+            .is_some_and(|record| {
+                matches!(record.body, RecordBody::Genesis { account_id: id, .. } if id == account_id)
+            });
+        if !belongs_to_account {
+            continue;
+        }
+        appended += connection
+            .execute(
+                "INSERT INTO control_chain(seq,wire,committed_at_ms) VALUES(?1,?2,NULL)",
+                params![seq.to_be_bytes().to_vec(), wire],
+            )
+            .map_err(|error| format!("append control row in {}: {error}", file.display()))?;
+    }
+    if appended == 1 {
+        Ok(())
+    } else {
+        Err(format!(
+            "expected exactly one local Durable Object control chain, appended {appended}"
         ))
     }
 }

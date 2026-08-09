@@ -836,6 +836,12 @@ fn read_roster_projection(
     ) else {
         return Ok(None);
     };
+    // Ordinary control appends call DirtySet::mark_chain, which makes
+    // generate_delta_plan emit RosterProjection in the same transaction as the
+    // new chain row. Keep this comparison anyway: it is the fail-closed defence
+    // for accounts created before roster projections existed, and for any
+    // interrupted or externally repaired state where the derived cache did not
+    // advance with its source chain.
     if (head_seq, control_head) != latest {
         return Ok(None);
     }
