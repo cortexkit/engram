@@ -261,11 +261,15 @@ pub fn materialize_selected(
                 fs::create_dir_all(parent)?;
                 set_private_dir(parent)?;
             }
-            if dest.exists() {
-                return Err(RestoreError::ValidationFailed(format!(
-                    "duplicate selected restore path '{}'",
-                    item.path
-                )));
+            match fs::metadata(&dest) {
+                Ok(_) => {
+                    return Err(RestoreError::ValidationFailed(format!(
+                        "duplicate selected restore path '{}'",
+                        item.path
+                    )))
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => return Err(RestoreError::TargetRead { path: dest, source }),
             }
             if item.kind == crate::commit::ItemKind::Tombstone {
                 continue;
@@ -561,13 +565,15 @@ impl RestoreRun<'_> {
         if let Some(parent) = undo.parent() {
             fs::create_dir_all(parent)?;
         }
-        if live.exists() {
-            fs::rename(&live, &undo)?;
-        } else {
-            // A present original needs one atomic rename, but absence needs a
-            // directory plus its marker. Publish both with one atomic rename so
-            // observing `undo` always means the marker is complete.
-            self.publish_absent_undo(entry_id, |_| Ok(()))?;
+        match fs::metadata(&live) {
+            Ok(_) => fs::rename(&live, &undo)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // A present original needs one atomic rename, but absence needs a
+                // directory plus its marker. Publish both with one atomic rename so
+                // observing `undo` always means the marker is complete.
+                self.publish_absent_undo(entry_id, |_| Ok(()))?;
+            }
+            Err(source) => return Err(RestoreError::TargetRead { path: live, source }),
         }
         if let Some(parent) = live.parent() {
             fs::create_dir_all(parent)?;
@@ -769,20 +775,37 @@ impl RestoreRun<'_> {
         // the Installing record but before the first rename. Touch
         // NOTHING; deleting live here would destroy the very data we are
         // protecting (the restore data-loss class).
-        if !undo.exists() {
-            journal.record(entry_id, RestoreState::RolledBack);
-            return Ok(());
+        match fs::metadata(&undo) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                journal.record(entry_id, RestoreState::RolledBack);
+                return Ok(());
+            }
+            Err(source) => return Err(RestoreError::TargetRead { path: undo, source }),
         }
         // undo exists ⇒ the original was parked (rename is atomic, so
         // undo holds the WHOLE original). live now holds new content (or
         // nothing, if we crashed mid-swap): remove it, then restore.
-        if live.exists() {
-            fs::remove_dir_all(live)?;
+        match fs::metadata(live) {
+            Ok(_) => fs::remove_dir_all(live)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(RestoreError::TargetRead {
+                    path: live.clone(),
+                    source,
+                })
+            }
         }
-        if undo.join(ABSENT_MARKER).exists() {
-            fs::remove_dir_all(&undo)?;
-        } else {
-            fs::rename(&undo, live)?;
+        let absent_marker = undo.join(ABSENT_MARKER);
+        match fs::metadata(&absent_marker) {
+            Ok(_) => fs::remove_dir_all(&undo)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::rename(&undo, live)?,
+            Err(source) => {
+                return Err(RestoreError::TargetRead {
+                    path: absent_marker,
+                    source,
+                })
+            }
         }
         journal.record(entry_id, RestoreState::RolledBack);
         Ok(())
@@ -1667,6 +1690,12 @@ mod safety_tests {
         fn new(path: &std::path::Path) -> Self {
             use std::os::unix::fs::PermissionsExt;
 
+            // SAFETY: geteuid has no preconditions and does not dereference pointers.
+            assert_ne!(
+                unsafe { libc::geteuid() },
+                0,
+                "permission tests require non-root"
+            );
             let permissions = fs::metadata(path).unwrap().permissions();
             fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
             Self {
@@ -1689,6 +1718,212 @@ mod safety_tests {
                 let _ = fs::set_permissions(&self.path, permissions);
             }
         }
+    }
+
+    #[cfg(unix)]
+    fn assert_target_read_permission_denied(error: RestoreError, expected_path: &Path) {
+        match error {
+            RestoreError::TargetRead { path, source } => {
+                assert_eq!(path, expected_path);
+                assert_eq!(source.kind(), std::io::ErrorKind::PermissionDenied);
+                assert!(
+                    source.raw_os_error().is_some(),
+                    "the original OS metadata failure must remain available"
+                );
+            }
+            other => panic!("unexpected restore error: {other:?}"),
+        }
+    }
+
+    fn simulate_crash_after_install(
+        run: &RestoreRun<'_>,
+        entries: &[Entry],
+        journal: &mut MemJournal,
+    ) -> PathBuf {
+        run.prepare(entries, journal).unwrap();
+        let live = &run.targets["e"];
+        let undo = run.undo_root("e").unwrap();
+        fs::create_dir_all(undo.parent().unwrap()).unwrap();
+        fs::rename(live, &undo).unwrap();
+        fs::rename(run.temp_root("e").unwrap(), live).unwrap();
+        journal.record("e", RestoreState::Installed);
+        undo
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_duplicate_destination_metadata_refuses_materialization() {
+        let original = b"existing destination bytes";
+        let (source, entries) = fixture(b"replacement");
+        let destination = tempdir("duplicate-destination").join("selected");
+        fs::create_dir_all(&destination).unwrap();
+        let blocked_parent = tempdir("duplicate-destination-target");
+        let target = blocked_parent.join("target");
+        fs::write(&target, original).unwrap();
+        let duplicate = destination.join("f");
+        std::os::unix::fs::symlink(&target, &duplicate).unwrap();
+        let mut unreadable = UnreadablePathGuard::new(&blocked_parent);
+
+        let error = materialize_selected(&entries, None, &source, &destination)
+            .expect_err("unknown duplicate-destination metadata must refuse materialization");
+        unreadable.restore();
+
+        assert_target_read_permission_denied(error, &duplicate);
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            original,
+            "the destination target must not be overwritten when its presence is unknown"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_live_metadata_refuses_install_and_preserves_original_bytes() {
+        let original = b"precious original";
+        let (source, entries) = fixture(b"replacement");
+        let work = tempdir("unreadable-install-work");
+        let live_parent = tempdir("unreadable-install-live");
+        let live = live_parent.join("live");
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("f"), original).unwrap();
+        let run = RestoreRun {
+            targets: BTreeMap::from([("e".to_string(), live.clone())]),
+            work_dir: work,
+            source: &source,
+            retain_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut journal).unwrap();
+        let mut unreadable = UnreadablePathGuard::new(&live_parent);
+
+        let error = run
+            .install_entry("e", &mut journal, &|_| Ok(()))
+            .expect_err("unknown live metadata must refuse before the original is parked");
+        unreadable.restore();
+
+        assert_target_read_permission_denied(error, &live);
+        assert_eq!(fs::read(live.join("f")).unwrap(), original);
+        assert_eq!(journal.0["e"], RestoreState::Installing);
+        assert_eq!(run.recover(&mut journal).unwrap(), vec!["e".to_string()]);
+        assert_eq!(journal.0["e"], RestoreState::RolledBack);
+        assert_eq!(
+            fs::read(live.join("f")).unwrap(),
+            original,
+            "recovery after an install refusal must leave the original byte-exact"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_undo_metadata_refuses_then_recovery_restores_original_bytes() {
+        let original = b"original parked in undo";
+        let (source, entries) = fixture(b"installed replacement");
+        let work = tempdir("unreadable-undo-work");
+        let live = tempdir("unreadable-undo-live").join("live");
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("f"), original).unwrap();
+        let run = RestoreRun {
+            targets: BTreeMap::from([("e".to_string(), live.clone())]),
+            work_dir: work,
+            source: &source,
+            retain_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        let undo = simulate_crash_after_install(&run, &entries, &mut journal);
+        let mut unreadable = UnreadablePathGuard::new(undo.parent().unwrap());
+
+        let error = run
+            .recover(&mut journal)
+            .expect_err("unknown undo metadata must keep recovery pending");
+        unreadable.restore();
+
+        assert_target_read_permission_denied(error, &undo);
+        assert_eq!(fs::read(undo.join("f")).unwrap(), original);
+        assert_eq!(fs::read(live.join("f")).unwrap(), b"installed replacement");
+        assert_eq!(run.recover(&mut journal).unwrap(), vec!["e".to_string()]);
+        assert_eq!(journal.0["e"], RestoreState::RolledBack);
+        assert_eq!(
+            fs::read(live.join("f")).unwrap(),
+            original,
+            "a later recovery pass must restore the parked original byte-exact"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_rollback_live_metadata_refuses_then_recovery_converges() {
+        let original = b"original waiting in undo";
+        let (source, entries) = fixture(b"installed replacement");
+        let work = tempdir("unreadable-rollback-live-work");
+        let live_parent = tempdir("unreadable-rollback-live");
+        let live = live_parent.join("live");
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("f"), original).unwrap();
+        let run = RestoreRun {
+            targets: BTreeMap::from([("e".to_string(), live.clone())]),
+            work_dir: work,
+            source: &source,
+            retain_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        let undo = simulate_crash_after_install(&run, &entries, &mut journal);
+        let mut unreadable = UnreadablePathGuard::new(&live_parent);
+
+        let error = run
+            .recover(&mut journal)
+            .expect_err("unknown live metadata must keep rollback pending");
+        unreadable.restore();
+
+        assert_target_read_permission_denied(error, &live);
+        assert_eq!(fs::read(undo.join("f")).unwrap(), original);
+        assert_eq!(fs::read(live.join("f")).unwrap(), b"installed replacement");
+        assert_eq!(run.recover(&mut journal).unwrap(), vec!["e".to_string()]);
+        assert_eq!(journal.0["e"], RestoreState::RolledBack);
+        assert_eq!(
+            fs::read(live.join("f")).unwrap(),
+            original,
+            "retrying rollback must replace the installed tree with the original"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_absence_marker_metadata_refuses_then_recovery_converges() {
+        let original = b"original behind unreadable undo";
+        let (source, entries) = fixture(b"installed replacement");
+        let work = tempdir("unreadable-marker-work");
+        let live = tempdir("unreadable-marker-live").join("live");
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("f"), original).unwrap();
+        let run = RestoreRun {
+            targets: BTreeMap::from([("e".to_string(), live.clone())]),
+            work_dir: work,
+            source: &source,
+            retain_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        let undo = simulate_crash_after_install(&run, &entries, &mut journal);
+        let marker = undo.join(ABSENT_MARKER);
+        let mut unreadable = UnreadablePathGuard::new(&undo);
+
+        let error = run
+            .recover(&mut journal)
+            .expect_err("unknown absence-marker metadata must keep rollback pending");
+        unreadable.restore();
+
+        assert_target_read_permission_denied(error, &marker);
+        assert_eq!(
+            fs::read(undo.join("f")).unwrap(),
+            original,
+            "refusal must leave the user's original parked safely"
+        );
+        assert_eq!(run.recover(&mut journal).unwrap(), vec!["e".to_string()]);
+        assert_eq!(journal.0["e"], RestoreState::RolledBack);
+        assert_eq!(
+            fs::read(live.join("f")).unwrap(),
+            original,
+            "the next recovery pass must take the genuinely-absent marker branch"
+        );
     }
 
     /// COMMITTED with a retain dir keeps the pre-restore state
