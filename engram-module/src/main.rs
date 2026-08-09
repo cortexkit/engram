@@ -8554,9 +8554,7 @@ impl EngramState {
                     key_epoch: generation.key_epoch,
                     encoding_id: 1,
                 },
-                progress_path: Some(
-                    staging_dir.join(format!("uploaded-{}-0.hex", hex16(&generation.pub_id))),
-                ),
+                progress_path: Some(upload_progress_path(kf, &generation.pub_id, 0)),
                 // Survives the staging dir, unlike the upload sidecar: the
                 // binding is what a LATER attempt needs, and an attempt can
                 // begin after the directory has been swept.
@@ -10755,6 +10753,117 @@ fn gc_quarantine_due(now_unix: u64, completed_at_unix: i64) -> bool {
     now_unix.saturating_sub(completed_at_unix as u64) >= GC_QUARANTINE_INTERVAL_SECS
 }
 
+fn upload_progress_path(
+    keystore: &keystore::KeystoreFile,
+    pub_id: &[u8; 16],
+    attempt: u32,
+) -> PathBuf {
+    let pub_id = hex16(pub_id);
+    keystore
+        .data_dir()
+        .join("staging")
+        .join(&pub_id)
+        .join(format!("uploaded-{pub_id}-{attempt}.hex"))
+}
+
+/// Maximum number of consecutive five-minute ticks on which upload progress
+/// may suppress a due capture. A 16,626-object generation at the observed
+/// healthy rate of about 600 objects per tick needs 27.7, rounded up to 28,
+/// ticks. Thirty-six ticks allow eight ticks (40 minutes) of margin and cap the
+/// suppression at three hours without relying on a configurable threshold.
+///
+/// A projected-completion predicate would react more sharply to a trickle, but
+/// its observed rate is unstable enough to move materially between consecutive
+/// readings. The absolute ceiling needs only one integer and remains predictable
+/// when the network degrades. The cost is explicit: while capture is suppressed,
+/// no new data is protected. A healthy large upload therefore creates roughly a
+/// 2.3-hour blind window on the measured machine, with a hard three-hour limit.
+///
+/// The newest-first drain is still the coverage-safe order: publishing an older
+/// snapshot can sweep a newer sibling that covers additional entries. Its missing
+/// input is sunk upload progress, which means snapshots cease to be interchangeable
+/// after thousands of confirmed objects. Capture gating preserves the drain order;
+/// any future drain policy should add uploaded progress as an input rather than
+/// merely reverse the order.
+const MAX_CONSECUTIVE_UPLOAD_PROGRESS_DEFERRALS: u32 = 36;
+
+/// Sidecar line counts observed on the previous scheduler tick, keyed by the
+/// publication identity that owns the sidecar.
+#[derive(Default)]
+struct StagedUploadProgress {
+    line_counts: std::collections::HashMap<[u8; 16], u64>,
+    consecutive_progress_ticks: u32,
+    ceiling_reached: bool,
+    last_published_generation: Option<u64>,
+}
+
+impl StagedUploadProgress {
+    fn should_defer_capture(&mut self, state: &EngramState) -> bool {
+        let Some(store) = state.store.as_ref() else {
+            self.line_counts.clear();
+            self.consecutive_progress_ticks = 0;
+            self.ceiling_reached = false;
+            self.last_published_generation = None;
+            return false;
+        };
+        let Ok(stats) = store.generation_stats() else {
+            self.line_counts.clear();
+            self.consecutive_progress_ticks = 0;
+            self.ceiling_reached = false;
+            return false;
+        };
+        if stats.last_published != self.last_published_generation {
+            self.consecutive_progress_ticks = 0;
+            self.ceiling_reached = false;
+            self.last_published_generation = stats.last_published;
+        }
+        let Some(keystore) = state.keystore.as_ref() else {
+            self.line_counts.clear();
+            self.consecutive_progress_ticks = 0;
+            self.ceiling_reached = false;
+            return false;
+        };
+        let Ok(generations) = store.list_unpublished_generations() else {
+            self.line_counts.clear();
+            self.consecutive_progress_ticks = 0;
+            self.ceiling_reached = false;
+            return false;
+        };
+        let current = generations
+            .into_iter()
+            .map(|generation| {
+                let count =
+                    std::fs::read_to_string(upload_progress_path(keystore, &generation.pub_id, 0))
+                        .map(|contents| contents.lines().count() as u64)
+                        .unwrap_or(0);
+                (generation.pub_id, count)
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        let advanced = current.iter().any(|(pub_id, count)| {
+            self.line_counts
+                .get(pub_id)
+                .is_some_and(|previous| count > previous)
+        });
+        self.line_counts = current;
+        if self.ceiling_reached {
+            return false;
+        }
+        if !advanced {
+            self.consecutive_progress_ticks = 0;
+            return false;
+        }
+        if self.consecutive_progress_ticks >= MAX_CONSECUTIVE_UPLOAD_PROGRESS_DEFERRALS {
+            // Once exhausted, the progress gate stays open until a publish
+            // changes last_published_generation. Otherwise an idle (not-due)
+            // ceiling tick could re-arm another full suppression window.
+            self.ceiling_reached = true;
+            return false;
+        }
+        self.consecutive_progress_ticks += 1;
+        true
+    }
+}
+
 /// Publish at most one healthy staged generation, preferring the freshest
 /// snapshot while continuing past plans that delete themselves as unpublishable.
 /// Keeping the walk here makes the queue progress rule directly testable without
@@ -10803,8 +10912,83 @@ async fn drain_staged_backlog(state: Arc<EngramState>, publish_params: serde_jso
     }
 }
 
+async fn capture_scheduler_tick<F>(
+    state: Arc<EngramState>,
+    inputs: &engram_core::scheduler::SchedulerInputs,
+    q_due: bool,
+    upload_progress: &mut StagedUploadProgress,
+    capture_params: F,
+) where
+    F: FnOnce(bool) -> serde_json::Value + Send + 'static,
+{
+    // Sample even on idle ticks so progress is measured between adjacent ticks.
+    // The tracker releases stalled uploads immediately and trickling uploads at
+    // the absolute ceiling, preventing either condition from starving capture.
+    let defer_for_upload = upload_progress.should_defer_capture(&state);
+    match engram_core::scheduler::decide(inputs) {
+        engram_core::scheduler::Decision::RunFull if defer_for_upload => {
+            eprintln!(
+                "engram scheduler: staged upload advanced since the previous tick; \
+                 skipping this capture within the bounded progress window"
+            );
+        }
+        engram_core::scheduler::Decision::RunFull => {
+            let network_upload = matches!(
+                engram_core::scheduler::upload_gate(inputs),
+                engram_core::scheduler::UploadGate::Upload
+            );
+            let upload = network_upload
+                && cloud_target(&json!({}))
+                    .zip(state.enrollment())
+                    .is_some_and(|(target, ks)| target.ensure_worker_token(&ks).is_ok());
+            let run_state = Arc::clone(&state);
+            // backup_run performs blocking filesystem and network work, so run
+            // it on Tokio's blocking pool rather than the async runtime.
+            let outcome =
+                tokio::task::spawn_blocking(move || run_state.backup_run(&capture_params(upload)))
+                    .await;
+            match outcome {
+                Ok(Ok(r)) => {
+                    eprintln!(
+                        "engram scheduler: capture ok (generation {}, published {})",
+                        r["generation"], r["published"]
+                    );
+                    if q_due
+                        && r["published"] == true
+                        && upload
+                        && cloud_target(&json!({"phase":"q"})).is_some()
+                    {
+                        let state = Arc::clone(&state);
+                        let _ = tokio::task::spawn_blocking({
+                            let state = Arc::clone(&state);
+                            move || state.gc_run(&json!({"phase":"q"}))
+                        })
+                        .await;
+                        let _ = tokio::task::spawn_blocking({
+                            let state = Arc::clone(&state);
+                            move || state.retire(&json!({"phase":"q"}))
+                        })
+                        .await;
+                    }
+                }
+                Ok(Err((code, msg))) if code == "busy" => {
+                    let _ = msg; // manual run in flight — next tick retries
+                }
+                Ok(Err((code, msg))) => {
+                    eprintln!("engram scheduler: capture failed [{code}]: {msg}");
+                    log_cloud_quota(&state);
+                }
+                Err(join) => eprintln!("engram scheduler: capture panicked: {join}"),
+            }
+        }
+        engram_core::scheduler::Decision::RunIncrements
+        | engram_core::scheduler::Decision::Idle => {}
+    }
+}
+
 async fn scheduler_loop(state: Arc<EngramState>) {
     const SAMPLE_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+    let mut upload_progress = StagedUploadProgress::default();
     loop {
         tokio::time::sleep(SAMPLE_EVERY).await;
         // Enrolled + store present, else nothing to schedule.
@@ -10980,67 +11164,23 @@ async fn scheduler_loop(state: Arc<EngramState>) {
             }
         }
 
-        match engram_core::scheduler::decide(&inputs) {
-            engram_core::scheduler::Decision::RunFull => {
-                let network_upload = matches!(
-                    engram_core::scheduler::upload_gate(&inputs),
-                    engram_core::scheduler::UploadGate::Upload
-                );
-                let upload = network_upload
-                    && cloud_target(&json!({}))
-                        .zip(state.enrollment())
-                        .is_some_and(|(target, ks)| target.ensure_worker_token(&ks).is_ok());
-                let run_state = Arc::clone(&state);
-                // Blocking pool — same as the wire-driven path.
-                let outcome = tokio::task::spawn_blocking(move || {
-                    // Fleet discovery params; the metered gate drops the
-                    // cloud half by clearing the config-derived target
-                    // (staging still runs — §14's stage-only rule).
-                    let params = if upload {
-                        serde_json::json!({})
-                    } else {
-                        serde_json::json!({"stageOnly": true})
-                    };
-                    run_state.backup_run(&params)
-                })
-                .await;
-                match outcome {
-                    Ok(Ok(r)) => {
-                        eprintln!(
-                            "engram scheduler: capture ok (generation {}, published {})",
-                            r["generation"], r["published"]
-                        );
-                        if q_due
-                            && r["published"] == true
-                            && upload
-                            && cloud_target(&json!({"phase":"q"})).is_some()
-                        {
-                            let state = Arc::clone(&state);
-                            let _ = tokio::task::spawn_blocking({
-                                let state = Arc::clone(&state);
-                                move || state.gc_run(&json!({"phase":"q"}))
-                            })
-                            .await;
-                            let _ = tokio::task::spawn_blocking({
-                                let state = Arc::clone(&state);
-                                move || state.retire(&json!({"phase":"q"}))
-                            })
-                            .await;
-                        }
-                    }
-                    Ok(Err((code, msg))) if code == "busy" => {
-                        let _ = msg; // manual run in flight — next tick retries
-                    }
-                    Ok(Err((code, msg))) => {
-                        eprintln!("engram scheduler: capture failed [{code}]: {msg}");
-                        log_cloud_quota(&state);
-                    }
-                    Err(join) => eprintln!("engram scheduler: capture panicked: {join}"),
+        capture_scheduler_tick(
+            Arc::clone(&state),
+            &inputs,
+            q_due,
+            &mut upload_progress,
+            |upload| {
+                // Fleet discovery params; the metered gate drops the cloud half
+                // by clearing the config-derived target (staging still runs —
+                // §14's stage-only rule).
+                if upload {
+                    serde_json::json!({})
+                } else {
+                    serde_json::json!({"stageOnly": true})
                 }
-            }
-            engram_core::scheduler::Decision::RunIncrements
-            | engram_core::scheduler::Decision::Idle => {}
-        }
+            },
+        )
+        .await;
     }
 }
 
@@ -17847,6 +17987,178 @@ mod tests {
         );
 
         drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    fn due_capture_inputs() -> engram_core::scheduler::SchedulerInputs {
+        engram_core::scheduler::SchedulerInputs {
+            now_ms: 1,
+            on_ac: true,
+            network_metered: true,
+            metered_upload_optin: false,
+            last_full_capture_ms: 0,
+            last_any_capture_ms: 0,
+            event_trigger_pending: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_advancing_staged_upload_keeps_a_scheduler_tick_from_creating_a_second_generation() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let capture = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+        state.backup_run(&capture).unwrap();
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        let mut upload_progress = StagedUploadProgress::default();
+        assert!(!upload_progress.should_defer_capture(&state));
+        std::fs::write(
+            upload_progress_path(state.keystore.as_ref().unwrap(), &generation.pub_id, 0),
+            format!("{}\n", hex16(&[0xa5; 16])),
+        )
+        .unwrap();
+
+        let state = Arc::new(state);
+        capture_scheduler_tick(
+            Arc::clone(&state),
+            &due_capture_inputs(),
+            false,
+            &mut upload_progress,
+            move |_| capture,
+        )
+        .await;
+
+        assert_eq!(
+            state.store.as_ref().unwrap().unpublished_count().unwrap(),
+            1,
+            "an upload that added a confirmed-object line since the prior tick must keep its sole staged generation"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn one_confirmed_object_per_scheduler_tick_creates_a_new_generation_after_the_ceiling() {
+        use std::io::Write as _;
+
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let capture = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+        state.backup_run(&capture).unwrap();
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        let sidecar = upload_progress_path(state.keystore.as_ref().unwrap(), &generation.pub_id, 0);
+        let mut upload_progress = StagedUploadProgress::default();
+        assert!(!upload_progress.should_defer_capture(&state));
+        let state = Arc::new(state);
+
+        for tick in 1..=MAX_CONSECUTIVE_UPLOAD_PROGRESS_DEFERRALS + 1 {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&sidecar)
+                .unwrap();
+            writeln!(file, "{}", hex16(&[tick as u8; 16])).unwrap();
+            file.sync_data().unwrap();
+            let capture = capture.clone();
+            capture_scheduler_tick(
+                Arc::clone(&state),
+                &due_capture_inputs(),
+                false,
+                &mut upload_progress,
+                move |_| capture,
+            )
+            .await;
+
+            let expected = if tick <= MAX_CONSECUTIVE_UPLOAD_PROGRESS_DEFERRALS {
+                1
+            } else {
+                2
+            };
+            assert_eq!(
+                state.store.as_ref().unwrap().unpublished_count().unwrap(),
+                expected,
+                "one new confirmed object on tick {tick} must not extend capture suppression past the absolute ceiling"
+            );
+        }
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn a_stationary_staged_upload_does_not_keep_a_scheduler_tick_from_capturing() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let capture = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+        state.backup_run(&capture).unwrap();
+        let mut upload_progress = StagedUploadProgress::default();
+        assert!(!upload_progress.should_defer_capture(&state));
+
+        let state = Arc::new(state);
+        capture_scheduler_tick(
+            Arc::clone(&state),
+            &due_capture_inputs(),
+            false,
+            &mut upload_progress,
+            move |_| capture,
+        )
+        .await;
+
+        assert_eq!(
+            state.store.as_ref().unwrap().unpublished_count().unwrap(),
+            2,
+            "a staged upload with an unchanged sidecar must not suppress a due capture"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn an_empty_staged_queue_leaves_scheduler_capture_unchanged() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let capture = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+        let state = Arc::new(state);
+        let mut upload_progress = StagedUploadProgress::default();
+
+        capture_scheduler_tick(
+            Arc::clone(&state),
+            &due_capture_inputs(),
+            false,
+            &mut upload_progress,
+            move |_| capture,
+        )
+        .await;
+
+        assert_eq!(
+            state.store.as_ref().unwrap().unpublished_count().unwrap(),
+            1,
+            "a due tick with no staged generation must still capture"
+        );
         drop(state);
         let _ = std::fs::remove_dir_all(path);
     }
