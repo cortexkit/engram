@@ -227,7 +227,28 @@ impl Staging<'_> {
                 CaptureMechanism::Filetree => {
                     let declared_basename = declared_filetree_basename(&entry.rel_path)?;
                     let root = refuse_symlink_root(roots.resolve(entry.root)?, &entry.rel_path)?;
-                    let candidates = walk_files(&root)?
+                    let walked = walk_files(&root)?;
+                    if !walked.non_regular.is_empty() {
+                        let paths = walked
+                            .non_regular
+                            .iter()
+                            .map(|path| filetree_item_path(&root, path, &declared_basename))
+                            .collect::<Vec<_>>()
+                            .join("', '");
+                        // A FIFO, socket, or device has no persistent byte stream this
+                        // file-only manifest could restore. Keep the regular files, but
+                        // use the existing visible-skip report so the local generation is
+                        // honest about the filesystem entries it did not represent.
+                        journal.skipped.insert(
+                            entry.entry_id.clone(),
+                            format!(
+                                "non-regular filesystem entries have no restorable file content and \
+                                 were skipped: '{paths}'"
+                            ),
+                        );
+                    }
+                    let candidates = walked
+                        .regular
                         .into_iter()
                         .map(|file| {
                             let item_path = filetree_item_path(&root, &file, &declared_basename);
@@ -693,29 +714,48 @@ fn filetree_item_path(root: &Path, file: &Path, declared_basename: &str) -> Stri
     }
 }
 
+#[derive(Debug, Default)]
+struct WalkedFiles {
+    regular: Vec<PathBuf>,
+    non_regular: Vec<PathBuf>,
+}
+
 /// Depth-first file walk, symlinks NOT followed (§8.1/F21 rule).
-fn walk_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let mut out = Vec::new();
-    if root.is_file() {
-        out.push(root.to_path_buf());
-        return Ok(out);
+///
+/// The type check happens before the later open, so it narrows rather than closes
+/// the replacement race. Closing it requires opening safely and checking the
+/// descriptor with `fstat` before reading it.
+fn walk_files(root: &Path) -> std::io::Result<WalkedFiles> {
+    let mut walked = WalkedFiles::default();
+    let root_type = fs::symlink_metadata(root)?.file_type();
+    if root_type.is_file() {
+        walked.regular.push(root.to_path_buf());
+        return Ok(walked);
     }
+    if !root_type.is_dir() {
+        walked.non_regular.push(root.to_path_buf());
+        return Ok(walked);
+    }
+
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        for e in fs::read_dir(&dir)? {
-            let e = e?;
-            let ty = e.file_type()?;
-            if ty.is_symlink() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() {
                 continue; // never followed at capture (§8.1)
-            } else if ty.is_dir() {
-                stack.push(e.path());
+            } else if file_type.is_dir() {
+                stack.push(entry.path());
+            } else if file_type.is_file() {
+                walked.regular.push(entry.path());
             } else {
-                out.push(e.path());
+                walked.non_regular.push(entry.path());
             }
         }
     }
-    out.sort();
-    Ok(out)
+    walked.regular.sort();
+    walked.non_regular.sort();
+    Ok(walked)
 }
 
 #[cfg(all(test, feature = "capture-db"))]
@@ -854,6 +894,198 @@ mod sweep_tests {
         ));
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // `path` is NUL-terminated and remains alive for the duration of the call.
+        let result = unsafe { libc::mkfifo(path.as_ptr(), libc::S_IRUSR | libc::S_IWUSR) };
+        assert_eq!(
+            result,
+            0,
+            "create test FIFO: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_in_declared_tree_is_visibly_skipped_and_capture_returns_before_timeout() {
+        let src = tempdir("fifo-src");
+        fs::create_dir_all(src.join("tree")).unwrap();
+        fs::write(src.join("tree/regular.txt"), b"regular bytes").unwrap();
+        make_fifo(&src.join("tree/events.fifo"));
+        let plan = crate::catalog::plan(
+            r#"{"schema_version":1,"module_id":"m","entries":[
+                {"entry_id":"m/tree","class":"portable","mechanism":"filetree","path":"tree"}
+            ]}"#,
+        )
+        .unwrap();
+        let stage_dir = tempdir("fifo-stage");
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let capture = std::thread::spawn(move || {
+            let bmk = [0x42u8; 32];
+            let staging = Staging {
+                bmk: &bmk,
+                account_id: [1; 16],
+                keyset_id: [2; 16],
+                key_epoch: 0,
+                dir: stage_dir,
+            };
+            let mut n = 0u128;
+            let mut ids = || {
+                n += 1;
+                n.to_le_bytes()
+            };
+            let result = staging.capture_filetrees(&plan, CaptureRoots::data(&src), &mut ids, None);
+            tx.send(result).unwrap();
+        });
+
+        let journal = rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("capture must return instead of blocking while opening the FIFO")
+            .expect("a skipped FIFO must not fail the capture");
+        capture.join().unwrap();
+
+        let items = &journal.entries["m/tree"];
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].path, "regular.txt");
+        assert_eq!(items[0].digest, *blake3::hash(b"regular bytes").as_bytes());
+        assert_eq!(
+            journal.skipped.get("m/tree").map(String::as_str),
+            Some(
+                "non-regular filesystem entries have no restorable file content and were skipped: \
+                 'events.fifo'"
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_and_device_nodes_are_visibly_skipped_without_failing_capture() {
+        use std::os::unix::fs::FileTypeExt;
+        use std::os::unix::net::UnixListener;
+
+        let src = tempdir("special-src");
+        fs::create_dir_all(src.join("tree")).unwrap();
+        fs::write(src.join("tree/regular.txt"), b"regular bytes").unwrap();
+        let _listener = UnixListener::bind(src.join("tree/service.sock")).unwrap();
+        let plan = crate::catalog::plan(
+            r#"{"schema_version":1,"module_id":"m","entries":[
+                {"entry_id":"m/tree","class":"portable","mechanism":"filetree","path":"tree"}
+            ]}"#,
+        )
+        .unwrap();
+        let bmk = [0x42u8; 32];
+        let socket_staging = Staging {
+            bmk: &bmk,
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            key_epoch: 0,
+            dir: tempdir("socket-stage"),
+        };
+        let mut socket_ids = (1u128..).map(u128::to_le_bytes);
+        let socket_journal = socket_staging
+            .capture_filetrees(
+                &plan,
+                CaptureRoots::data(&src),
+                &mut || socket_ids.next().unwrap(),
+                None,
+            )
+            .expect("a skipped socket must not fail the capture");
+        assert_eq!(socket_journal.entries["m/tree"].len(), 1);
+        assert_eq!(
+            socket_journal.skipped.get("m/tree").map(String::as_str),
+            Some(
+                "non-regular filesystem entries have no restorable file content and were skipped: \
+                 'service.sock'"
+            )
+        );
+
+        // Use the system null device as the declared filetree root so this arm
+        // exercises a real device without requiring privileges to create one.
+        let device_type = fs::symlink_metadata("/dev/null").unwrap().file_type();
+        assert!(
+            device_type.is_char_device() || device_type.is_block_device(),
+            "/dev/null must be a device node on Unix"
+        );
+        let device_plan = crate::catalog::plan(
+            r#"{"schema_version":1,"module_id":"m","entries":[
+                {"entry_id":"m/device","class":"portable","mechanism":"filetree","path":"null"}
+            ]}"#,
+        )
+        .unwrap();
+        let device_staging = Staging {
+            bmk: &bmk,
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            key_epoch: 0,
+            dir: tempdir("device-stage"),
+        };
+        let mut device_ids = (100u128..).map(u128::to_le_bytes);
+        let device_journal = device_staging
+            .capture_filetrees(
+                &device_plan,
+                CaptureRoots::data(Path::new("/dev")),
+                &mut || device_ids.next().unwrap(),
+                None,
+            )
+            .expect("a skipped device node must not fail the capture");
+        assert!(device_journal.entries["m/device"].is_empty());
+        assert_eq!(
+            device_journal.skipped.get("m/device").map(String::as_str),
+            Some(
+                "non-regular filesystem entries have no restorable file content and were skipped: \
+                 'null'"
+            )
+        );
+    }
+
+    #[test]
+    fn ordinary_tree_preserves_item_count_paths_and_content_digests() {
+        let src = tempdir("ordinary-src");
+        fs::create_dir_all(src.join("tree/nested")).unwrap();
+        fs::write(src.join("tree/alpha.txt"), b"alpha").unwrap();
+        fs::write(src.join("tree/nested/beta.bin"), b"beta").unwrap();
+        let plan = crate::catalog::plan(
+            r#"{"schema_version":1,"module_id":"m","entries":[
+                {"entry_id":"m/tree","class":"portable","mechanism":"filetree","path":"tree"}
+            ]}"#,
+        )
+        .unwrap();
+        let bmk = [0x42u8; 32];
+        let staging = Staging {
+            bmk: &bmk,
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            key_epoch: 0,
+            dir: tempdir("ordinary-stage"),
+        };
+        let mut ids = (1u128..).map(u128::to_le_bytes);
+        let journal = staging
+            .capture_filetrees(
+                &plan,
+                CaptureRoots::data(&src),
+                &mut || ids.next().unwrap(),
+                None,
+            )
+            .unwrap();
+
+        assert!(journal.skipped.is_empty());
+        assert_eq!(
+            journal.entries["m/tree"]
+                .iter()
+                .map(|item| (item.path.as_str(), item.digest))
+                .collect::<Vec<_>>(),
+            vec![
+                ("alpha.txt", *blake3::hash(b"alpha").as_bytes()),
+                ("nested/beta.bin", *blake3::hash(b"beta").as_bytes()),
+            ]
+        );
     }
 
     /// The boot sweep removes exactly the §7 discard classes: stranded

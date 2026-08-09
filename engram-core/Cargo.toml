@@ -41,4 +41,5 @@ unicode-normalization = { workspace = true }
 # issuer's real output), so the over-ceiling arm has to be minted locally
 # or it cannot exist at all.
 ed25519-dalek = { workspace = true }
+libc = "0.2"
 proptest = "1"
