@@ -6543,6 +6543,29 @@ fn stale_publication_plan_reason(error: &cloud::CloudError) -> Option<String> {
     }
 }
 
+fn finish_staged_plan_retirement(
+    kf: &keystore::KeystoreFile,
+    device_seq: u64,
+    pub_id: [u8; 16],
+    reason: &str,
+) {
+    let staging_dir = kf.data_dir().join("staging").join(hex16(&pub_id));
+    match std::fs::remove_dir_all(&staging_dir) {
+        Ok(()) => eprintln!(
+            "engram: retired stale staged generation {device_seq} (pub_id {}) ({reason})",
+            hex16(&pub_id)
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => eprintln!(
+            "engram: retired stale staged generation {device_seq} (pub_id {}) ({reason}; staging was already absent)",
+            hex16(&pub_id)
+        ),
+        Err(error) => eprintln!(
+            "engram: retired stale staged generation {device_seq} (pub_id {}) ({reason}; staging cleanup failed: {error})",
+            hex16(&pub_id)
+        ),
+    }
+}
+
 /// The head this device's own unconfirmed appends would produce, if it has
 /// any and if they form an unbroken chain from the head it already trusts.
 ///
@@ -8492,6 +8515,15 @@ impl EngramState {
         // part of this generation's per-object publication cost.
         let uploaded_objects = upload_set.len() as u64;
         let journal_cursor = store.journal_cursor().map_err(store_error)?;
+        // CloudTarget owns only transport classification. Give it the exact
+        // staged-unpublished commit set, while retaining the rows here so an
+        // observed match can be reconciled through the local store.
+        let staged_generations = store.list_unpublished_generations().map_err(store_error)?;
+        let staged_commit_hashes = staged_generations
+            .iter()
+            .filter(|row| row.device_seq != generation.device_seq)
+            .map(|row| row.commit_hash)
+            .collect();
         let bmk = ks.bmk_for_epoch(generation.key_epoch).ok_or((
             "keystore_corrupt".into(),
             format!("generation {} BMK is unavailable", generation.device_seq),
@@ -8515,6 +8547,7 @@ impl EngramState {
                 staging_dir: staging_dir.clone(),
                 pins: pin_ids,
                 expected_head,
+                staged_commit_hashes,
                 new_head: cloud::WireRefOwned {
                     object_id: generation.manifest_object_id,
                     commit_hash: generation.commit_hash,
@@ -8549,6 +8582,55 @@ impl EngramState {
             Err(cloud::CloudError::StagingMissing(detail)) => {
                 return Err(("staging_missing".into(), detail));
             }
+            Err(cloud::CloudError::ObservedStagedHead(commit_hash)) => {
+                let adopted = staged_generations
+                    .iter()
+                    .find(|row| row.commit_hash == commit_hash)
+                    .ok_or_else(|| {
+                        (
+                            "cloud_equivocation_detected".into(),
+                            format!(
+                                "cloud classified staged commit {}, but no exact local staged row remains",
+                                hex32(&commit_hash)
+                            ),
+                        )
+                    })?;
+                // expected_head is part of the immutable reservation digest, so
+                // later plans cannot be retargeted safely. One fenced store
+                // transaction adopts the exact observed row and retires every
+                // later staged plan. A crash before commit changes nothing; a
+                // crash after commit leaves only unindexed staging directories,
+                // which startup reclaim removes.
+                let retired = store
+                    .reconcile_observed_staged_head(adopted.device_seq, commit_hash)
+                    .map_err(store_error)?;
+                let _ = store.clear_dedup_map();
+                eprintln!(
+                    "engram: RECONCILIATION adopted staged generation {} commit {}: \
+                     this exact device head was observed in the cloud, not confirmed by our own CAS",
+                    adopted.device_seq,
+                    hex32(&commit_hash)
+                );
+                for (retired_seq, retired_pub_id) in &retired {
+                    finish_staged_plan_retirement(
+                        kf,
+                        *retired_seq,
+                        *retired_pub_id,
+                        &format!(
+                            "RECONCILIATION after adopting generation {}; immutable expected_head is superseded and fresh capture will re-plan",
+                            adopted.device_seq
+                        ),
+                    );
+                }
+                return Err((
+                    "stale_dedup_plan".into(),
+                    format!(
+                        "RECONCILIATION adopted staged generation {} after observing its exact commit in the cloud; retired {} later immutable publication plan(s). Re-run backup.run to capture with fresh publication identities",
+                        adopted.device_seq,
+                        retired.len()
+                    ),
+                ));
+            }
             Err(cloud::CloudError::Equivocation(detail)) => {
                 return Err((
                     "cloud_equivocation_detected".into(),
@@ -8569,12 +8651,12 @@ impl EngramState {
                 // mint a fresh plan. Source data and already-live cloud objects
                 // remain intact; re-planning can only cause duplicate uploads.
                 let broken_seq = generation.device_seq;
-                let broken_dir = staging_dir.clone();
                 if store.delete_generation(broken_seq).is_ok() {
-                    let _ = std::fs::remove_dir_all(&broken_dir);
-                    eprintln!(
-                        "engram: deleted unpublishable staged generation {broken_seq} \
-                         ({reason}; re-capture will re-plan)"
+                    finish_staged_plan_retirement(
+                        kf,
+                        broken_seq,
+                        generation.pub_id,
+                        &format!("{reason}; re-capture will re-plan"),
                     );
                 }
                 return Err((
@@ -15640,6 +15722,7 @@ mod tests {
             staging_dir,
             pins: Vec::new(),
             expected_head: None,
+            staged_commit_hashes: Vec::new(),
             new_head: cloud::WireRefOwned {
                 object_id: manifest_object_id,
                 commit_hash,
@@ -16274,6 +16357,110 @@ mod tests {
             cloud.intent_bindings().keys().copied().max().unwrap() > stranded,
             "the publication must have moved onto a later sequence than the \
              one it could not satisfy"
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// False-positive regression: an exact staged commit is local publication
+    /// evidence, so reconciliation adopts that generation and retires every
+    /// later plan that is immutably bound to the superseded head.
+    #[test]
+    fn an_observed_unpublished_generation_is_adopted_and_every_later_plan_is_retired() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        let capture = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "workerUrl": cloud.base_url,
+            "accountJwt": "sim-test-jwt",
+            "captureOnly": true,
+        });
+        for _ in 0..3 {
+            state.backup_run(&capture).unwrap();
+        }
+        let staged = state
+            .store
+            .as_ref()
+            .unwrap()
+            .list_unpublished_generations()
+            .unwrap();
+        assert_eq!(staged.len(), 3);
+        let adopted = staged[0].clone();
+        let later = staged[1..].to_vec();
+        let later_dirs = later
+            .iter()
+            .map(|generation| path.join("staging").join(hex16(&generation.pub_id)))
+            .collect::<Vec<_>>();
+
+        // SimCloud can model a cloud head owned by an unpublished local row
+        // independently of the generation this publish attempt is draining.
+        cloud.set_head(ks.device_pseudonym, adopted.commit_hash);
+        let outcome = state.backup_publish(&cloud.params()).unwrap_err();
+        assert_eq!(
+            outcome.0, "stale_dedup_plan",
+            "the attempted newer plan is stale after adoption: {outcome:?}"
+        );
+        assert!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .generation(Some(adopted.device_seq))
+                .unwrap()
+                .is_some_and(|generation| generation.published),
+            "the exact staged commit observed in the cloud must become published locally"
+        );
+        for (generation, staging_dir) in later.iter().zip(later_dirs) {
+            assert!(
+                state
+                    .store
+                    .as_ref()
+                    .unwrap()
+                    .generation(Some(generation.device_seq))
+                    .unwrap()
+                    .is_none(),
+                "later generation {} retained its stale immutable plan",
+                generation.device_seq
+            );
+            assert!(
+                !staging_dir.exists(),
+                "later generation {} retained its staging directory",
+                generation.device_seq
+            );
+        }
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// Detector control: a cloud head with no exact staged commit match remains
+    /// rollback/equivocation evidence and must not mutate the local ledger.
+    #[test]
+    fn an_observed_head_unknown_to_every_staged_generation_still_raises_equivocation() {
+        let (path, state, cloud, publish, generation, pseudonym) = staged_sim_publication();
+        let mut unknown = [0xA5; 32];
+        if unknown == generation.commit_hash {
+            unknown[0] ^= 0xff;
+        }
+        cloud.set_head(pseudonym, unknown);
+
+        let error = state.backup_publish(&publish).unwrap_err();
+        assert_eq!(error.0, "publish_cloud_equivocation_detected", "{error:?}");
+        assert!(error.1.contains("possible rollback/equivocation"));
+        assert!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .generation(Some(generation.device_seq))
+                .unwrap()
+                .is_some_and(|generation| !generation.published),
+            "an unknown cloud head must not mark any staged generation published"
         );
 
         drop(cloud);
