@@ -470,6 +470,10 @@ pub struct PublishArgs {
     pub staging_dir: std::path::PathBuf,
     pub pins: Vec<[u8; 16]>,
     pub expected_head: Option<WireRefOwned>,
+    /// Commit hashes of this device's other staged-unpublished generations.
+    /// The transport layer can classify an exact readback match but cannot
+    /// reconcile it because generation state belongs to the local store.
+    pub staged_commit_hashes: Vec<[u8; 32]>,
     pub new_head: WireRefOwned,
     /// Durable upload-progress sidecar (staging dir). Confirmed PUTs are
     /// appended (fsync'd) so a publish killed mid-upload — supervisor
@@ -2166,11 +2170,15 @@ pub enum CloudError {
     /// expected/prior value). The publication is NOT durable; never
     /// mark PUBLISHED. Retryable on the same pub_id/attempt.
     CasNotLanded,
+    /// Readback found an exact commit belonging to another local
+    /// staged-unpublished generation. The cloud layer has no store access, so
+    /// its caller must atomically adopt that generation and retire plans made
+    /// against the superseded head.
+    ObservedStagedHead([u8; 32]),
     /// §2 rollback/equivocation EVIDENCE: the readback shows our device
-    /// head at a value that is neither the commit we published nor the
-    /// head we expected. Device heads move ONLY via this device, so a
-    /// third value is impossible absent server misbehavior — surface it
-    /// loudly, never silently continue. (§7 AMBIGUOUS case 3.)
+    /// head at a value that is neither the commit we published, the head we
+    /// expected, nor another exact staged commit from this device. Surface it
+    /// loudly and never silently continue. (§7 AMBIGUOUS case 3.)
     Equivocation(#[allow(dead_code)] String),
     /// A staged wire file could not be read at PUT time (deleted under
     /// us, swept, or never written). Caller maps this to the typed
@@ -2592,10 +2600,10 @@ impl CloudTarget {
         // if the readback agrees the head never moved.
         let cas_outcome = self.post_op(&p.account_id, body);
 
-        // 5. READBACK (§7 AMBIGUOUS reconcile, three cases): the CAS
-        // response alone is not proof — READ our own head cell and
-        // classify. Device heads move ONLY via this device, so the
-        // observed value is one of exactly three things.
+        // 5. READBACK (§7 AMBIGUOUS reconcile): the CAS response alone is
+        // not proof — READ our own head cell and classify. Besides this
+        // publication and its expected predecessor, the head may name another
+        // staged commit whose cloud success was never recorded locally.
         let state = match self.get_state(&p.account_id) {
             Ok(state) => state,
             // Without a readback there is nothing to classify, so the
@@ -2649,9 +2657,20 @@ impl CloudTarget {
             // head did not move, where CasNotLanded says only that it
             // did not.
             Err(cas_outcome.err().unwrap_or(CloudError::CasNotLanded))
+        } else if let Some(staged_commit) = p
+            .staged_commit_hashes
+            .iter()
+            .find(|commit| hex(*commit) == observed_norm)
+        {
+            // A different local generation demonstrably reached this device's
+            // cloud head. Store reconciliation belongs to the caller; widening
+            // Equivocation here would erase the distinction between our own
+            // stranded publication and a genuinely foreign head.
+            Err(CloudError::ObservedStagedHead(*staged_commit))
         } else {
-            // Case 3 — a head value we neither published nor expected.
-            // Impossible without server misbehavior: §2 evidence.
+            // Case 3 — no current publication, expected predecessor, or exact
+            // staged commit owned by this device matches. This remains loud
+            // rollback/equivocation evidence.
             Err(CloudError::Equivocation(format!(
                 "device head is {observed_norm}, expected our {ours} or prior {expected_norm}"
             )))

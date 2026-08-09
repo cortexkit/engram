@@ -1370,6 +1370,73 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
+    /// Reconcile an exact cloud-head match against one staged generation.
+    ///
+    /// The matched row becomes published while every later unpublished row and
+    /// its store-level dependents are retired in the same fenced transaction.
+    /// Later plans cannot be retargeted: their immutable reservation digest
+    /// includes the stale expected head. The caller removes their staging
+    /// directories after this transaction commits; a crash before commit changes
+    /// nothing, while startup's unindexed-staging reclaim finishes a crash after
+    /// commit.
+    pub fn reconcile_observed_staged_head(
+        &self,
+        device_seq: u64,
+        commit_hash: [u8; 32],
+    ) -> Result<Vec<(u64, [u8; 16])>, EngramStoreError> {
+        self.inner
+            .with_conn_fenced(|conn| {
+                let retired = {
+                    let mut stmt = conn.prepare(
+                        "SELECT device_seq, pub_id FROM generations
+                         WHERE published = 0 AND device_seq > ?1
+                         ORDER BY device_seq ASC",
+                    )?;
+                    let rows = stmt
+                        .query_map(params![device_seq as i64], |row| {
+                            Ok((
+                                row.get::<_, i64>(0)? as u64,
+                                fixed_bytes::<16>(
+                                    row.get::<_, Vec<u8>>(1)?,
+                                    "generation pub_id must be 16 bytes",
+                                )?,
+                            ))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    rows
+                };
+
+                let changed = conn.execute(
+                    "UPDATE generations SET published = 1
+                     WHERE device_seq = ?1 AND commit_hash = ?2 AND published = 0",
+                    params![device_seq as i64, commit_hash],
+                )?;
+                if changed != 1 {
+                    return Err(rusqlite::Error::QueryReturnedNoRows);
+                }
+
+                for (retired_seq, pub_id) in &retired {
+                    conn.execute(
+                        "DELETE FROM staging_journal WHERE pub_id = ?1",
+                        params![pub_id],
+                    )?;
+                    conn.execute(
+                        "DELETE FROM restore_unit_runs WHERE generation = ?1",
+                        params![*retired_seq as i64],
+                    )?;
+                    let changed = conn.execute(
+                        "DELETE FROM generations WHERE device_seq = ?1 AND published = 0",
+                        params![*retired_seq as i64],
+                    )?;
+                    if changed != 1 {
+                        return Err(rusqlite::Error::QueryReturnedNoRows);
+                    }
+                }
+                Ok(retired)
+            })
+            .map_err(Into::into)
+    }
+
     /// Unix seconds of the most recent recorded generation (0 = never)
     /// — the scheduler's last-full-capture input.
     pub fn latest_capture_unix(&self) -> Result<u64, EngramStoreError> {
