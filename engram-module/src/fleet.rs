@@ -26,7 +26,7 @@ pub enum ModuleCatalog {
     },
     /// Data dir exists, no descriptor — honest status line, no capture.
     NotEnrolled { module_id: String },
-    /// Descriptor present but rejected — loud, blocks nothing else.
+    /// Descriptor present or expected but unreadable/rejected — fleet capture must refuse.
     Invalid { module_id: String, error: String },
 }
 
@@ -84,9 +84,22 @@ pub fn discover(cortexkit_data_home: &Path) -> FleetDiscovery {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let descriptor_path = dir.join("engram-catalog.json");
-        if !descriptor_path.exists() {
-            modules.push(ModuleCatalog::NotEnrolled { module_id });
-            continue;
+        match std::fs::metadata(&descriptor_path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                modules.push(ModuleCatalog::NotEnrolled { module_id });
+                continue;
+            }
+            Err(error) => {
+                modules.push(ModuleCatalog::Invalid {
+                    module_id,
+                    error: format!(
+                        "reading descriptor metadata {}: {error}",
+                        descriptor_path.display()
+                    ),
+                });
+                continue;
+            }
         }
         let outcome = match std::fs::read_to_string(&descriptor_path) {
             Err(e) => ModuleCatalog::Invalid {
