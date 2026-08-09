@@ -6481,6 +6481,20 @@ fn publish_phase_error(error: (String, String)) -> (String, String) {
     }
 }
 
+fn stale_publication_plan_reason(error: &cloud::CloudError) -> Option<String> {
+    match error {
+        cloud::CloudError::ReservationNotOpen(state) => Some(format!(
+            "the cloud reports reservation state {state}, but only state 0 is open"
+        )),
+        cloud::CloudError::Rejected(409, detail) => {
+            let detail = detail.to_ascii_lowercase();
+            (detail.contains("pin refused") || detail.contains("delete_pending_reuse"))
+                .then(|| "the reserve refused an object selected by the dedup plan".to_string())
+        }
+        _ => None,
+    }
+}
+
 /// The head this device's own unconfirmed appends would produce, if it has
 /// any and if they form an unbroken chain from the head it already trusts.
 ///
@@ -8464,47 +8478,37 @@ impl EngramState {
                     format!("device head anomaly (possible rollback/equivocation): {detail}"),
                 ));
             }
-            Err(cloud::CloudError::Rejected(409, ref detail))
-                if {
-                    let detail = detail.to_ascii_lowercase();
-                    detail.contains("pin refused") || detail.contains("delete_pending_reuse")
-                } =>
-            {
-                // Pin-refusal self-heal (Bug 2b): the dedup map pointed a
-                // digest at an object_id the cloud does not hold (a
-                // never-published generation's chunks were warmed into the
-                // map at capture time). The server does not name the refused
-                // ids and the whole map is suspect, so delete the local map
-                // (it is a cache; the module doc explicitly blesses
-                // rebuild-from-scratch).
+            Err(error) => {
+                let Some(reason) = stale_publication_plan_reason(&error) else {
+                    return Err(("cloud_publish_failed".into(), format!("{error:?}")));
+                };
+                // Pin refusal and a terminal reservation have the same local
+                // consequence: the sealed upload/pin plan is no longer
+                // admissible. Reuse the existing self-heal so both clear the
+                // cache and retire the unpublishable generation.
                 let _ = store.clear_dedup_map();
-                // This generation's plan pins cloud objects that do not exist,
-                // so it can never publish as planned. Delete the broken staged
-                // generation (row + staging dir) so it cannot pin the
-                // unpublished count forever and deadlock the scheduler
-                // backpressure gate; the next capture re-plans against an
-                // honest map. Data is not lost: the catalog content lives in
-                // the published head, and a fresh capture re-stages any delta.
-                // Worst case duplicate uploads, never corruption.
+                // Removing the row and staging directory lets the scheduler
+                // continue past this generation and makes the next capture
+                // mint a fresh plan. Source data and already-live cloud objects
+                // remain intact; re-planning can only cause duplicate uploads.
                 let broken_seq = generation.device_seq;
                 let broken_dir = staging_dir.clone();
                 if store.delete_generation(broken_seq).is_ok() {
                     let _ = std::fs::remove_dir_all(&broken_dir);
                     eprintln!(
                         "engram: deleted unpublishable staged generation {broken_seq} \
-                         (stale dedup plan; re-capture will re-plan)"
+                         ({reason}; re-capture will re-plan)"
                     );
                 }
                 return Err((
                     "stale_dedup_plan".into(),
-                    "the dedup map referenced cloud objects that do not exist \
-                     (pin refused at reserve); the local map and the broken \
-                     staged generation have been deleted. Re-run backup.run to \
-                     re-capture with a fresh plan"
-                        .into(),
+                    format!(
+                        "the staged cloud publication plan is no longer admissible ({reason}); \
+                         the local dedup map and broken staged generation have been deleted. \
+                         Re-run backup.run to re-capture with a fresh plan"
+                    ),
                 ));
             }
-            Err(error) => return Err(("cloud_publish_failed".into(), format!("{error:?}"))),
         };
         store
             .complete_publication(
@@ -10583,6 +10587,49 @@ fn gc_quarantine_due(now_unix: u64, completed_at_unix: i64) -> bool {
     now_unix.saturating_sub(completed_at_unix as u64) >= GC_QUARANTINE_INTERVAL_SECS
 }
 
+/// Publish at most one healthy staged generation, continuing past plans that
+/// delete themselves as unpublishable. Keeping the walk here makes the queue
+/// progress rule directly testable without waiting for the five-minute ticker.
+async fn drain_staged_backlog(state: Arc<EngramState>, publish_params: serde_json::Value) {
+    let unpublished = state
+        .store
+        .as_ref()
+        .and_then(|store| store.list_unpublished_generations().ok())
+        .unwrap_or_default();
+    for row in unpublished {
+        let drain_state = Arc::clone(&state);
+        let seq = row.device_seq;
+        let mut params = publish_params.clone();
+        params["generation"] = json!(seq);
+        let outcome =
+            tokio::task::spawn_blocking(move || drain_state.backup_publish(&params)).await;
+        match outcome {
+            Ok(Ok(response)) => {
+                eprintln!(
+                    "engram scheduler: drained backlog generation {} (published)",
+                    response["generation"]
+                );
+                break;
+            }
+            Ok(Err((code, message))) => {
+                eprintln!("engram scheduler: backlog drain gen {seq} failed [{code}]: {message}");
+                // CloudTarget uses reqwest's blocking client. Keep its quota
+                // diagnostic on the blocking pool too; dropping that client's
+                // private runtime on this async task panics and kills the drain.
+                let quota_state = Arc::clone(&state);
+                let _ = tokio::task::spawn_blocking(move || log_cloud_quota(&quota_state)).await;
+                if code != "stale_dedup_plan" {
+                    break;
+                }
+            }
+            Err(join) => {
+                eprintln!("engram scheduler: backlog drain panicked: {join}");
+                break;
+            }
+        }
+    }
+}
+
 async fn scheduler_loop(state: Arc<EngramState>) {
     const SAMPLE_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
     loop {
@@ -10743,41 +10790,7 @@ async fn scheduler_loop(state: Arc<EngramState>) {
                 // on; any other outcome stops the walk for this tick (a healthy
                 // gen published and drained, or a transient failure to retry
                 // next tick). Either way the count makes progress.
-                let unpublished = state
-                    .store
-                    .as_ref()
-                    .and_then(|s| s.list_unpublished_generations().ok())
-                    .unwrap_or_default();
-                for row in unpublished {
-                    let drain_state = Arc::clone(&state);
-                    let seq = row.device_seq;
-                    let outcome = tokio::task::spawn_blocking(move || {
-                        drain_state.backup_publish(&serde_json::json!({ "generation": seq }))
-                    })
-                    .await;
-                    match outcome {
-                        Ok(Ok(response)) => {
-                            eprintln!(
-                                "engram scheduler: drained backlog generation {} (published)",
-                                response["generation"]
-                            );
-                            break;
-                        }
-                        Ok(Err((code, msg))) => {
-                            eprintln!(
-                                "engram scheduler: backlog drain gen {seq} failed [{code}]: {msg}"
-                            );
-                            log_cloud_quota(&state);
-                            if code != "stale_dedup_plan" {
-                                break;
-                            }
-                        }
-                        Err(join) => {
-                            eprintln!("engram scheduler: backlog drain panicked: {join}");
-                            break;
-                        }
-                    }
-                }
+                drain_staged_backlog(Arc::clone(&state), json!({})).await;
             }
             // Re-check after draining: capture stays gated at >=3 (backpressure
             // against an unbounded staging pile). Below that, fall through to
@@ -16802,6 +16815,204 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
+    #[test]
+    fn terminal_reservation_deletes_staged_generation_and_fresh_capture_replans_once() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        let capture = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "workerUrl": cloud.base_url,
+            "accountJwt": "sim-test-jwt",
+            "captureOnly": true,
+        });
+
+        state.backup_run(&capture).unwrap();
+        let terminal = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        let terminal_dir = path.join("staging").join(hex16(&terminal.pub_id));
+        cloud.queue_reservation_state(3);
+
+        let error = state.backup_publish(&cloud.params()).unwrap_err();
+        assert_eq!(error.0, "stale_dedup_plan", "typed self-heal: {error:?}");
+        assert!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .generation(Some(terminal.device_seq))
+                .unwrap()
+                .is_none(),
+            "the terminal generation's durable row must be deleted"
+        );
+        assert!(
+            !terminal_dir.exists(),
+            "the terminal generation's staging directory must be deleted"
+        );
+        assert_eq!(
+            cloud.reservation_request_count(),
+            1,
+            "a terminal response must stop before any same-generation retry loop"
+        );
+
+        let replanned = state.backup_run(&capture).unwrap();
+        assert!(
+            replanned["generation"].as_u64().unwrap() > terminal.device_seq,
+            "the next capture must mint a fresh generation plan"
+        );
+        assert_eq!(
+            cloud.reservation_request_count(),
+            1,
+            "capture-only re-planning must not retry the terminal reservation"
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn scheduler_drain_publishes_newer_work_after_oldest_reservation_turns_terminal() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        let capture = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+        for _ in 0..3 {
+            state.backup_run(&capture).unwrap();
+            state.store.as_ref().unwrap().clear_dedup_map().unwrap();
+        }
+        let generations = state
+            .store
+            .as_ref()
+            .unwrap()
+            .list_unpublished_generations()
+            .unwrap();
+        assert_eq!(generations.len(), 3, "the drain starts at backpressure");
+
+        cloud.queue_reservation_state(3);
+        cloud.set_head(ks.device_pseudonym, generations[1].commit_hash);
+        let state = Arc::new(state);
+        drain_staged_backlog(Arc::clone(&state), cloud.params()).await;
+
+        assert!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .generation(Some(generations[0].device_seq))
+                .unwrap()
+                .is_none(),
+            "the oldest terminal generation must self-delete"
+        );
+        assert!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .generation(Some(generations[1].device_seq))
+                .unwrap()
+                .is_some_and(|generation| generation.published),
+            "the same oldest-first walk must continue and publish newer work"
+        );
+        assert_eq!(
+            state.store.as_ref().unwrap().unpublished_count().unwrap(),
+            0,
+            "publishing the newer generation sweeps its now-stale sibling and releases backpressure"
+        );
+        assert_eq!(
+            cloud.reservation_request_count(),
+            2,
+            "the walk must reserve the generation after the terminal one"
+        );
+
+        drop(state);
+        drop(cloud);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn reservation_state_zero_still_publishes_end_to_end() {
+        let (path, state, cloud, publish, generation, pseudonym) = staged_sim_publication();
+        cloud.queue_reservation_state(0);
+        cloud.set_head(pseudonym, generation.commit_hash);
+
+        let published = state.backup_publish(&publish).unwrap();
+        assert_eq!(published["published"], json!(true));
+        assert!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .generation(Some(generation.device_seq))
+                .unwrap()
+                .is_some_and(|generation| generation.published),
+            "state 0 is the open reservation and must remain publishable"
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn interrupted_open_reservation_resumes_without_retransferring_confirmed_objects() {
+        let (path, state, cloud, publish, generation, pseudonym) = staged_sim_publication();
+        cloud.reject_operation(
+            engram_core::signed_req::Operation::ManifestHeadCas as u8,
+            500,
+            r#"{"code":"simulated_interruption"}"#,
+        );
+
+        let first = state.backup_publish(&publish).unwrap_err();
+        assert_eq!(first.0, "publish_cloud_publish_failed");
+        assert_eq!(cloud.reservation_request_count(), 1);
+
+        let ks = state.enrollment().unwrap();
+        let bmk = ks.bmk_for_epoch(generation.key_epoch).unwrap();
+        let staging_dir = path.join("staging").join(hex16(&generation.pub_id));
+        let staging = engram_core::staging::Staging {
+            bmk: &bmk,
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            key_epoch: generation.key_epoch,
+            dir: staging_dir.clone(),
+        };
+        let journal = staging.resume().unwrap();
+        let mut upload_ids = journal.publication.unwrap().upload_ids;
+        upload_ids.push(generation.manifest_object_id);
+        for object_id in upload_ids {
+            let wire_path = staging_dir.join(hex16(&object_id));
+            let mut changed = std::fs::read(&wire_path).unwrap();
+            assert!(!changed.is_empty());
+            changed[0] ^= 0xff;
+            std::fs::write(wire_path, changed).unwrap();
+        }
+
+        cloud.clear_reject_operation();
+        cloud.set_head(pseudonym, generation.commit_hash);
+        let resumed = state.backup_publish(&publish).unwrap();
+        assert_eq!(resumed["published"], json!(true));
+        assert_eq!(
+            cloud.reservation_request_count(),
+            2,
+            "the retry must receive the recorded open state"
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
     /// Test 5 (Bug 2b): pin-refusal self-heal. SimCloud returns 409 "pin
     /// refused" at reserve → publish returns error code `stale_dedup_plan`
     /// AND the local dedup map is gone from the store.
@@ -18181,6 +18392,16 @@ mod tests {
     type SimDeleteOnOp = std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>;
     type SimObjects = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>;
     type SimRejectOperation = std::sync::Arc<std::sync::Mutex<Option<(u8, u16, String)>>>;
+
+    #[derive(Default)]
+    struct SimReservationState {
+        rows: std::collections::HashMap<([u8; 16], u32), u8>,
+        forced_states: std::collections::VecDeque<u8>,
+        request_count: usize,
+    }
+
+    type SimReservations = std::sync::Arc<std::sync::Mutex<SimReservationState>>;
+
     /// Journal intent chain: seq -> bound object id, mirroring the gateway's
     /// gapless per-device chain. Modelled rather than blanket-accepted
     /// because the binding rule is exactly what a retry must satisfy, and a
@@ -18255,6 +18476,10 @@ mod tests {
         /// Uploaded object and wrapper bodies, keyed by their path segment.
         /// PUTs store, GETs return the stored body or 404 — R2's contract.
         objects: SimObjects,
+        /// Reservation rows keyed by (pub_id, attempt). The harness does not
+        /// run a TTL clock, but tests can queue the terminal state expiry would
+        /// have persisted and retries receive the recorded state.
+        reservations: SimReservations,
         /// Reject exactly one operation byte, admitting all others.
         op_reject_operation: SimRejectOperation,
         drop_key_rotate_response: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -18301,6 +18526,8 @@ mod tests {
             let jwt_expired = std::sync::Arc::new(AtomicBool::new(false));
             let objects: SimObjects =
                 std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+            let reservations: SimReservations =
+                std::sync::Arc::new(std::sync::Mutex::new(SimReservationState::default()));
             let op_reject_operation: SimRejectOperation =
                 std::sync::Arc::new(std::sync::Mutex::new(None));
             let drop_key_rotate_response =
@@ -18345,6 +18572,7 @@ mod tests {
             let thread_delete = std::sync::Arc::clone(&delete_on_first_op);
             let thread_jwt_expired = std::sync::Arc::clone(&jwt_expired);
             let thread_objects = std::sync::Arc::clone(&objects);
+            let thread_reservations = std::sync::Arc::clone(&reservations);
             let thread_reject_operation = std::sync::Arc::clone(&op_reject_operation);
             let thread_drop_key_rotate_response = std::sync::Arc::clone(&drop_key_rotate_response);
             let thread_drop_revoke_response = std::sync::Arc::clone(&drop_revoke_response);
@@ -18390,6 +18618,7 @@ mod tests {
                             &thread_delete,
                             &thread_jwt_expired,
                             &thread_objects,
+                            &thread_reservations,
                             &thread_intents,
                             &thread_journal_faults,
                         ),
@@ -18424,6 +18653,7 @@ mod tests {
                 delete_on_first_op,
                 jwt_expired,
                 objects,
+                reservations,
                 op_reject_operation,
                 drop_key_rotate_response,
                 drop_revoke_response,
@@ -18493,6 +18723,20 @@ mod tests {
 
         fn request_count(&self) -> usize {
             self.requests.load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        /// Make the next distinct ObjectReserve return a recorded state. The
+        /// state is retained for retries of that exact publication attempt.
+        fn queue_reservation_state(&self, state: u8) {
+            self.reservations
+                .lock()
+                .unwrap()
+                .forced_states
+                .push_back(state);
+        }
+
+        fn reservation_request_count(&self) -> usize {
+            self.reservations.lock().unwrap().request_count
         }
 
         fn state_request_count(&self) -> usize {
@@ -18674,6 +18918,7 @@ mod tests {
         delete_on_first_op: &SimDeleteOnOp,
         jwt_expired: &std::sync::Arc<std::sync::atomic::AtomicBool>,
         objects: &SimObjects,
+        reservations: &SimReservations,
         intents: &SimIntents,
         journal_faults: &SimJournalFaults,
     ) {
@@ -19139,6 +19384,49 @@ mod tests {
             }
             let mut drop_journal_response_after_commit = false;
             let response = match operation {
+                // ObjectReserve: first admission is open, while an idempotent
+                // retry reports the recorded state in the Worker's exact JSON
+                // shape. Tests may force a terminal state for one new key to
+                // model an expired reservation without implementing a clock.
+                Some(operation)
+                    if operation == engram_core::signed_req::Operation::ObjectReserve as u8 =>
+                {
+                    let signed_len = body
+                        .get(..4)
+                        .and_then(|prefix| prefix.try_into().ok())
+                        .map(u32::from_le_bytes)
+                        .map(|length| length as usize)
+                        .unwrap_or(0);
+                    let op = body.get(4 + signed_len..).unwrap_or_default();
+                    if op.len() < 20 {
+                        (400, br#"{"code":"malformed"}"#.to_vec())
+                    } else {
+                        let pub_id: [u8; 16] = op[..16].try_into().unwrap();
+                        let attempt = u32::from_le_bytes(op[16..20].try_into().unwrap());
+                        let key = (pub_id, attempt);
+                        let mut reservations = reservations.lock().unwrap();
+                        reservations.request_count += 1;
+                        let recorded = if let Some(state) = reservations.forced_states.pop_front() {
+                            reservations.rows.insert(key, state);
+                            Some(state)
+                        } else if let Some(state) = reservations.rows.get(&key).copied() {
+                            Some(state)
+                        } else {
+                            reservations.rows.insert(key, 0);
+                            None
+                        };
+                        match recorded {
+                            Some(state) => (
+                                200,
+                                serde_json::to_vec(
+                                    &json!({"ok":"reservation_state","state":state}),
+                                )
+                                .unwrap(),
+                            ),
+                            None => (200, br#"{"ok":"reserved"}"#.to_vec()),
+                        }
+                    }
+                }
                 // LeaseAcquire: the sweeper needs an epoch and a cutoff.
                 Some(7) => (
                     200,
