@@ -566,6 +566,7 @@ dependencies = [
  "ed25519-dalek",
  "engram-core",
  "futures-executor",
+ "futures-util",
  "libc",
  "libtest-mimic",
  "reqwest",

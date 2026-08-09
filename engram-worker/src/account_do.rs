@@ -547,13 +547,17 @@ impl DurableObject for EngramAccountDo {
                 self.execute_purge(&account).await
             }
             (Method::Get, p) if p.contains("/chain") => {
+                let account = p.trim_matches('/').split('/').nth(1).unwrap_or_default();
+                let Some(account_id) = hex_to_array::<16>(account) else {
+                    return Response::error("malformed account id", 400);
+                };
                 let from_seq = req
                     .url()?
                     .query_pairs()
                     .find(|(k, _)| k == "from")
                     .and_then(|(_, v)| v.parse().ok())
                     .unwrap_or(0);
-                self.read_chain(from_seq).await
+                self.read_chain(account_id, from_seq).await
             }
             _ => Response::error("not found", 404),
         }
@@ -3123,29 +3127,27 @@ impl EngramAccountDo {
     }
 
     /// Serve the raw control chain from `seq` onward (wire records,
-    /// length-prefixed). Plaintext by design (6.6): clients re-verify
-    /// every record; the server cannot forge what it cannot sign. The
-    /// chain is seq-ordered by construction, so `from_seq` is a skip.
-    async fn read_chain(&self, from_seq: u64) -> Result<Response> {
+    /// length-prefixed). Plaintext by design: clients re-verify every record,
+    /// so the server cannot forge records it cannot sign.
+    async fn read_chain(&self, account_id: [u8; 16], from_seq: u64) -> Result<Response> {
         if self.rebuilding() {
             return self.rebuilding_response();
         }
-        let gs = self.load_state().await?.snapshot();
-        // The quarantine count rides two response headers so the daemon can
-        // alert on GC pressure. It depends only on the object lifecycle states
-        // already in the hydration, so read it directly instead of loading a
-        // full Gateway: that load re-verifies every control-chain signature
-        // and re-scans all state, and the cache eviction that used to
-        // accompany it forced the next mutating request to re-hydrate from
-        // scratch. A plaintext read mutates nothing, so the warm gateway stays
-        // cached.
-        let quarantine_count = gs.quarantine_count();
-        let mut out = Vec::new();
-        for wire in gs.chain.iter().skip(from_seq as usize) {
-            out.extend_from_slice(&(wire.len() as u32).to_le_bytes());
-            out.extend_from_slice(wire);
-        }
-        let mut response = Response::from_bytes(out)?;
+        // Metering writes before the chain read. The only await is Durable
+        // Object storage, whose input gate prevents another request from
+        // interleaving; after the narrow SELECTs below there is no await or
+        // write based on their result.
+        self.record_read_meter_for_account(account_id, MeterDelta::default())
+            .await;
+        let chain = sql_state::read_chain(&self.state, from_seq)?;
+        let quarantine_count = chain.quarantine_count();
+        // The stream runs one bounded SQL page per response pull. The isolate
+        // therefore retains one capped record rather than a Vec containing the
+        // account's entire control chain.
+        let mut response = Response::from_stream(chain.into_stream())?;
+        response
+            .headers_mut()
+            .set("Content-Type", "application/octet-stream")?;
         response.headers_mut().set(
             "x-engram-gc-alert",
             if quarantine_count == 0 {
@@ -3157,7 +3159,6 @@ impl EngramAccountDo {
         response
             .headers_mut()
             .set("x-engram-quarantine-count", &quarantine_count.to_string())?;
-        self.record_read_meter(&gs, MeterDelta::default()).await;
         Ok(response)
     }
 }
