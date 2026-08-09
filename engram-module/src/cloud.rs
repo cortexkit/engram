@@ -2023,12 +2023,16 @@ impl Drop for CloudRestorePin {
 #[derive(Debug)]
 pub enum CloudError {
     // Payloads surface through Debug formatting in the module's typed
-    // route errors; nothing reads them programmatically except the 409
-    // genesis-race check on Rejected.0.
+    // route errors. Publication additionally classifies Rejected pin failures
+    // and ReservationNotOpen as an unpublishable staged plan.
     #[allow(dead_code)]
     Http(String),
     /// Typed server rejection: (status, body).
     Rejected(u16, #[allow(dead_code)] String),
+    /// The idempotent reserve call succeeded, but reported a recorded state
+    /// other than the sole open state (0). Uploading under that reservation is
+    /// impossible, so the caller must discard and re-plan the staged generation.
+    ReservationNotOpen(u8),
     /// §7 AMBIGUOUS case 2: the CAS returned success but the readback
     /// shows our head did NOT move to the published commit (still at the
     /// expected/prior value). The publication is NOT durable; never
@@ -2336,7 +2340,28 @@ impl CloudTarget {
             &upload_ids,
             nonce(),
         );
-        self.post_op(&p.account_id, body)?;
+        let reserve = self.post_op(&p.account_id, body)?;
+        match reserve["ok"].as_str() {
+            Some("reserved") => {}
+            Some("reservation_state") => {
+                let state = reserve["state"]
+                    .as_u64()
+                    .and_then(|state| u8::try_from(state).ok())
+                    .ok_or_else(|| {
+                        CloudError::Http(format!(
+                            "invalid object reserve response (missing u8 state): {reserve}"
+                        ))
+                    })?;
+                if state != 0 {
+                    return Err(CloudError::ReservationNotOpen(state));
+                }
+            }
+            _ => {
+                return Err(CloudError::Http(format!(
+                    "unexpected object reserve response: {reserve}"
+                )));
+            }
+        }
 
         // 2. Each PUT is claimed and Worker-registered before success.
         // Confirmed ids land in the progress sidecar (fsync per append) so
