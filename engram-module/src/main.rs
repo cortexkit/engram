@@ -654,6 +654,49 @@ fn manifest_object_count(
     )
 }
 
+fn validate_capture_entry_ids<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<(), (String, String)> {
+    let entry_owners = entries.into_iter().collect::<Vec<_>>();
+    engram_core::restore::validate_restore_entry_ids(
+        entry_owners.iter().map(|(entry_id, _)| *entry_id),
+    )
+    .map_err(|error| match error {
+        engram_core::restore::RestoreError::InvalidEntryId(entry_id) => (
+            "capture_failed".to_string(),
+            format!(
+                "catalog entry_id '{entry_id}' cannot derive a canonical restore filesystem key"
+            ),
+        ),
+        engram_core::restore::RestoreError::EntryKeyCollision { key, first, second } => {
+            let mut first_module = None;
+            let mut second_module = None;
+            for &(candidate, module_id) in &entry_owners {
+                if first_module.is_none() && candidate == first.as_str() {
+                    first_module = Some(module_id);
+                    continue;
+                }
+                if second_module.is_none() && candidate == second.as_str() {
+                    second_module = Some(module_id);
+                }
+            }
+            (
+                "capture_failed".to_string(),
+                format!(
+                    "catalog entry_ids '{first}' from module '{}' and '{second}' from module '{}' \
+                     share restore filesystem key '{key}'; refusing an ambiguous fleet capture",
+                    first_module.unwrap_or("unknown"),
+                    second_module.unwrap_or("unknown"),
+                ),
+            )
+        }
+        error => (
+            "capture_failed".to_string(),
+            format!("restore entry ID validation failed unexpectedly: {error:?}"),
+        ),
+    })
+}
+
 fn saturation_status(
     rows: &[engram_store::GenerationRow],
     capture_gated: bool,
@@ -7192,6 +7235,15 @@ impl EngramState {
             }
         }
 
+        // Per-catalog planning cannot see cross-module collisions. Discovery has
+        // now assembled every planned entry ID, making this the earliest point
+        // where the complete capture set can be checked before staging exists.
+        validate_capture_entry_ids(capture_set.iter().flat_map(|(module_id, plan, _)| {
+            plan.include
+                .iter()
+                .map(move |entry| (entry.entry_id.as_str(), module_id.as_str()))
+        }))?;
+
         // Staging under the keystore's data dir (module-owned space).
         // Every mechanism chunks content-defined; the column stays so a future
         // policy change is still visible as a transition rather than as an
@@ -7312,7 +7364,6 @@ impl EngramState {
             module_id: "fleet".to_string(),
             ..Default::default()
         };
-        let mut entry_owners = std::collections::BTreeMap::<String, (String, String)>::new();
         let config_home = config::config_home();
         for (module_id, plan, source_root) in &capture_set {
             let roots =
@@ -7326,20 +7377,6 @@ impl EngramState {
                     )
                 })?;
             for (entry_id, items) in one.entries {
-                let comparison_key =
-                    engram_core::path_identity::filesystem_path_comparison_key(&entry_id);
-                if let Some((first_entry_id, first_module)) =
-                    entry_owners.insert(comparison_key, (entry_id.clone(), module_id.clone()))
-                {
-                    return Err((
-                        "capture_failed".to_string(),
-                        format!(
-                            "catalog entry_ids '{first_entry_id}' and '{entry_id}' from modules \
-                             '{first_module}' and '{module_id}' collide after filesystem folding; \
-                             refusing an ambiguous fleet capture"
-                        ),
-                    ));
-                }
                 journal.entries.insert(entry_id, items);
             }
             // Carry every module's skipped entries into the fleet
@@ -13038,19 +13075,86 @@ mod tests {
             .unwrap()
     }
 
+    fn stage_historical_colliding_manifest(state: &EngramState) -> engram_store::GenerationRow {
+        // Capture now rejects the colliding entry IDs `a/b` and `a_b`, but
+        // restore must still defend against signed generations produced before
+        // capture adopted restore's derived-key collision rule.
+        let entries = ["a/b", "a_b"].map(|entry_id| engram_core::commit::Entry {
+            entry_id: entry_id.to_string(),
+            adapter_version: 1,
+            class: 2,
+            capture_stamp: 1,
+            cursor_authority: 0,
+            items: vec![],
+        });
+        let ks = state.enrollment().unwrap();
+        let store = state.store.as_ref().unwrap();
+        let reservation = store.reserve_generation().unwrap();
+        let device_seq = reservation.device_seq();
+        let signer = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
+        let commit = engram_core::commit::SignedCommit::build(
+            engram_core::commit::CommitHeader {
+                fmt_features: 0,
+                writer_device_id: ks.device_pseudonym,
+                writer_device_seq: device_seq,
+                control_head: ks.control_head,
+                parents: vec![],
+                key_epoch: 0,
+                entries_hash: [0; 32],
+                state_root: [0; 32],
+                checkpoint: false,
+                checkpoint_anchors: vec![],
+                header_archives: vec![],
+            },
+            &entries,
+            &signer,
+        );
+        let pub_id = [0xb1; 16];
+        let manifest_object_id = [0xb2; 16];
+        let plaintext = commit.to_manifest_plaintext(&entries);
+        let manifest_context = engram_core::envelope::ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id: manifest_object_id,
+            object_type: engram_core::envelope::ObjectType::Manifest,
+            key_epoch: 0,
+            encoding: engram_core::envelope::Encoding::Zstd,
+        };
+        let wire = engram_core::envelope::seal(
+            &ks.bmk_for_epoch(0).unwrap(),
+            &manifest_context,
+            &[0xb3; 24],
+            &plaintext,
+        )
+        .unwrap();
+        let staging_dir = state
+            .keystore
+            .as_ref()
+            .unwrap()
+            .data_dir()
+            .join("staging")
+            .join(hex16(&pub_id));
+        std::fs::create_dir_all(&staging_dir).unwrap();
+        std::fs::write(staging_dir.join(hex16(&manifest_object_id)), &wire).unwrap();
+        store
+            .record_generation(
+                reservation,
+                pub_id,
+                commit.commit_hash(),
+                manifest_object_id,
+                0,
+                engram_store::ChunkPolicy::ContentDefined,
+                entries.len() as u64,
+                wire.len() as u64,
+            )
+            .unwrap();
+        store.generation(Some(device_seq)).unwrap().unwrap()
+    }
+
     #[test]
     fn restore_refuses_colliding_normalized_keys_before_work_or_journal() {
         let (data_home, state) = fleet_backup_test_fixture();
-        write_fleet_module(&data_home, "alpha", "a/b", 0x11);
-        write_fleet_module(&data_home, "beta", "a_b", 0x22);
-        state.backup_run(&json!({"captureOnly": true})).unwrap();
-        let generation = state
-            .store
-            .as_ref()
-            .unwrap()
-            .unpublished_generation(None)
-            .unwrap()
-            .unwrap();
+        let generation = stage_historical_colliding_manifest(&state);
         let data_dir = state.keystore.as_ref().unwrap().data_dir();
         let target_root = data_home.join("restore-target");
         assert_eq!(restore_journal_row_count(&data_dir), 0);
@@ -14109,9 +14213,9 @@ mod tests {
             }))
             .unwrap_err();
         assert_eq!(error.0, "capture_failed");
-        assert!(error
-            .1
-            .contains("DuplicatePortableEntryId(\"configs/shared\")"));
+        assert!(error.1.contains("PortableEntryIdCollision"));
+        assert!(error.1.contains("configs/shared"));
+        assert!(error.1.contains("configs_shared"));
         assert!(
             !path.join("staging").exists(),
             "catalog validation must fail before staging is created"
@@ -14178,6 +14282,40 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "a colliding fleet must not record a generation"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[test]
+    fn fleet_refuses_restore_derived_entry_key_collision_before_staging_or_generation() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_module(&data_home, "alpha", "probe/a/b", 0x11);
+        write_fleet_module(&data_home, "beta", "probe/a_b", 0x22);
+
+        let error = state.backup_run(&json!({"captureOnly": true})).unwrap_err();
+
+        assert_eq!(error.0, "capture_failed");
+        assert!(error.1.contains("probe/a/b"));
+        assert!(error.1.contains("probe/a_b"));
+        assert!(error.1.contains("probe_a_b"));
+        assert!(error.1.contains("alpha"));
+        assert!(error.1.contains("beta"));
+        let staging_root = state.keystore.as_ref().unwrap().data_dir().join("staging");
+        assert!(
+            !staging_root.exists(),
+            "the complete entry-ID set must be refused before staging is created"
+        );
+        assert!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .list_unpublished_generations()
+                .unwrap()
+                .is_empty(),
+            "a restore-key collision must not record a generation"
         );
 
         drop(state);
@@ -14279,19 +14417,23 @@ mod tests {
             &[
                 ("broca/session-wals", "session-wals", 0x11),
                 ("broca/run-index", "run-index", 0x22),
+                ("broca/leases", "leases", 0x33),
+                ("broca/request-dumps", "request-dumps", 0x44),
             ],
         );
         write_fleet_module_entries(
             &data_home,
             "magic-context",
             &[
-                ("magic-context/context-db", "context-db", 0x33),
-                ("magic-context/module-store", "module-store", 0x44),
+                ("magic-context/context-db", "context-db", 0x55),
+                ("magic-context/module-store", "module-store", 0x66),
+                ("magic-context/embedding-models", "embedding-models", 0x77),
+                ("magic-context/rpc", "rpc", 0x88),
             ],
         );
 
         let result = state.backup_run(&json!({"captureOnly": true})).unwrap();
-        assert_eq!(result["entries"], json!(4));
+        assert_eq!(result["entries"], json!(8));
         let generations = state
             .store
             .as_ref()
@@ -14299,7 +14441,7 @@ mod tests {
             .list_unpublished_generations()
             .unwrap();
         assert_eq!(generations.len(), 1);
-        assert_eq!(generations[0].entry_count, 4);
+        assert_eq!(generations[0].entry_count, 8);
 
         drop(state);
         let _ = std::fs::remove_dir_all(data_home);
