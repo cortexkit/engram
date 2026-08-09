@@ -8557,12 +8557,11 @@ impl EngramState {
     /// - a legacy journal with NO plan (`publication: None`) is NEVER stale
     ///   by this predicate (its publish path recomputes expected_head fresh;
     ///   compat fallback, none exist in prod);
-    /// - a journal that fails to open/resume (missing dir, wrong epoch,
-    ///   corrupt) counts as STALE — it can never publish anyway (publish
-    ///   would fail with `staging_missing`) — but ONLY when at least one
-    ///   published generation exists; on a never-published account, leave
-    ///   unreadable rows alone (fail-safe: no destruction on a box that never
-    ///   proved cloud contact).
+    /// - a journal that is definitively absent, incomplete, or corrupt counts
+    ///   as STALE — it can never publish anyway (publish would fail with
+    ///   `staging_missing`) — but ONLY when at least one published generation
+    ///   exists; the sweep does not call this predicate when an I/O failure
+    ///   leaves the journal state unknown.
     ///
     /// Returns true when the generation should be swept.
     fn generation_is_stale(
@@ -8571,7 +8570,7 @@ impl EngramState {
     ) -> bool {
         match journal {
             None => {
-                // Unreadable journal: stale only if something has published
+                // Definitively unusable journal: stale only if something has published
                 // (fail-safe: never destroy on a never-published account).
                 newest_published.is_some()
             }
@@ -8858,10 +8857,7 @@ impl EngramState {
     /// generations row + its store-level dependents (staging_journal,
     /// restore_unit_runs) and remove the on-disk staging dir. Logs one line
     /// per swept generation (eprintln, matching the boot plaintext sweep
-    /// style). Called at two moments: immediately after a successful publish
-    /// (re-evaluates every OTHER unpublished generation against the new head)
-    /// and at module boot (recovery for a publish that landed on a binary
-    /// without this fix).
+    /// style). Called after successful publication and on every scheduler tick.
     fn sweep_stale_generations(
         &self,
         store: &engram_store::EngramStore,
@@ -8882,16 +8878,34 @@ impl EngramState {
                 .data_dir()
                 .join("staging")
                 .join(hex16(&generation.pub_id));
-            let journal = ks.bmk_for_epoch(generation.key_epoch).and_then(|bmk| {
-                let staging = engram_core::staging::Staging {
-                    bmk: &bmk,
-                    account_id: ks.account_id,
-                    keyset_id: ks.keyset_id,
-                    key_epoch: generation.key_epoch,
-                    dir: staging_dir.clone(),
-                };
-                staging.resume().ok()
-            });
+            let journal = match ks.bmk_for_epoch(generation.key_epoch) {
+                None => None,
+                Some(bmk) => {
+                    let staging = engram_core::staging::Staging {
+                        bmk: &bmk,
+                        account_id: ks.account_id,
+                        keyset_id: ks.keyset_id,
+                        key_epoch: generation.key_epoch,
+                        dir: staging_dir.clone(),
+                    };
+                    match staging.resume() {
+                        Ok(journal) => Some(journal),
+                        Err(engram_core::staging::StageError::Incomplete)
+                        | Err(engram_core::staging::StageError::Envelope(_)) => None,
+                        Err(error) => {
+                            // A scheduler or post-publish sweep must keep making
+                            // progress, but an unknown journal state cannot justify deletion.
+                            eprintln!(
+                                "engram: skipped stale staged generation {} (pub_id {}): \
+                                 staging journal state is unknown ({error:?})",
+                                generation.device_seq,
+                                hex16(&generation.pub_id)
+                            );
+                            continue;
+                        }
+                    }
+                }
+            };
             if !Self::generation_is_stale(journal.as_ref(), newest_published.as_ref()) {
                 continue;
             }
@@ -13093,6 +13107,10 @@ mod tests {
         fn new(path: &std::path::Path) -> Self {
             use std::os::unix::fs::PermissionsExt;
 
+            assert!(
+                !rustix::process::geteuid().is_root(),
+                "permission tests require non-root"
+            );
             let permissions = std::fs::metadata(path).unwrap().permissions();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
             Self {
@@ -15689,6 +15707,54 @@ mod tests {
         serde_json::from_slice::<engram_core::dedup::DedupMap>(&body).ok()
     }
 
+    fn staged_successor_after_published_head() -> (
+        std::path::PathBuf,
+        EngramState,
+        SimCloud,
+        keystore::Keystore,
+        engram_store::GenerationRow,
+    ) {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        let jwt_path = path.join("account.jwt");
+        std::fs::write(&jwt_path, "fresh-jwt").unwrap();
+        let capture = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "workerUrl": cloud.base_url,
+            "jwtPath": jwt_path,
+            "captureOnly": true,
+        });
+
+        state.backup_run(&capture).unwrap();
+        let published = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        cloud.set_head(ks.device_pseudonym, published.commit_hash);
+        state
+            .backup_publish(&json!({
+                "workerUrl": cloud.base_url,
+                "jwtPath": jwt_path,
+                "generation": published.device_seq,
+            }))
+            .unwrap();
+
+        state.backup_run(&capture).unwrap();
+        let successor = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        (path, state, cloud, ks, successor)
+    }
+
     /// Test 1 (Bug 1): a successful publish sweeps a stale sibling — its
     /// generations row is gone, its staging dir is gone — while the
     /// published generation stays warm (its staging dir remains).
@@ -15847,6 +15913,100 @@ mod tests {
         assert!(
             gen2_staging.is_dir(),
             "chaining sibling staging dir must remain"
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_staging_defers_sweep_and_resumes_same_journal_after_permissions_return() {
+        let (path, state, cloud, ks, generation) = staged_successor_after_published_head();
+        let staging_dir = path.join("staging").join(hex16(&generation.pub_id));
+        let bmk = ks.bmk_for_epoch(generation.key_epoch).unwrap();
+        let staging = engram_core::staging::Staging {
+            bmk: &bmk,
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            key_epoch: generation.key_epoch,
+            dir: staging_dir.clone(),
+        };
+        let expected_journal = staging.resume().unwrap();
+        let mut unreadable = UnreadablePathGuard::new(&staging_dir);
+        let fault = std::fs::read_dir(&staging_dir)
+            .expect_err("mode 000 must make the staging directory unreadable");
+        assert_eq!(fault.kind(), std::io::ErrorKind::PermissionDenied);
+
+        state.sweep_stale_generations(
+            state.store.as_ref().unwrap(),
+            state.keystore.as_ref().unwrap(),
+        );
+        assert!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .generation(Some(generation.device_seq))
+                .unwrap()
+                .is_some(),
+            "an unknown journal state must not authorize durable row deletion"
+        );
+
+        unreadable.restore();
+        let resumed = staging
+            .resume()
+            .expect("restoring access must make the deferred generation resumable");
+        assert_eq!(
+            resumed, expected_journal,
+            "deferral must preserve the exact publishable journal"
+        );
+        assert!(
+            resumed.publication.is_some(),
+            "the journal must decode its plan"
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn incomplete_staging_with_absent_journal_bin_is_still_swept() {
+        let (path, state, cloud, ks, generation) = staged_successor_after_published_head();
+        let staging_dir = path.join("staging").join(hex16(&generation.pub_id));
+        std::fs::remove_file(staging_dir.join("journal.bin")).unwrap();
+        let bmk = ks.bmk_for_epoch(generation.key_epoch).unwrap();
+        let staging = engram_core::staging::Staging {
+            bmk: &bmk,
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            key_epoch: generation.key_epoch,
+            dir: staging_dir.clone(),
+        };
+        assert!(matches!(
+            staging.resume(),
+            Err(engram_core::staging::StageError::Incomplete)
+        ));
+
+        state.sweep_stale_generations(
+            state.store.as_ref().unwrap(),
+            state.keystore.as_ref().unwrap(),
+        );
+        assert!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .generation(Some(generation.device_seq))
+                .unwrap()
+                .is_none(),
+            "a definitely incomplete staging journal must still be swept"
+        );
+        assert!(
+            !staging_dir.exists(),
+            "the incomplete generation's staging directory must be removed"
         );
 
         drop(cloud);

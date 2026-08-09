@@ -30,4 +30,5 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 rusqlite = { workspace = true }
+rustix = { version = "1", features = ["process"] }
 subc-core = { workspace = true }

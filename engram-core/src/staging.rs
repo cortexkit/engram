@@ -631,18 +631,24 @@ impl Staging<'_> {
         Ok(())
     }
 
-    /// Resume: decrypt + validate the journal. Missing/partial journal
-    /// (or complete=false) ⇒ Incomplete ⇒ caller discards staging and
-    /// restarts capture (§7 crash table, CAPTURING row).
+    /// Resume: decrypt + validate the journal. A definitely missing or partial
+    /// journal (or `complete=false`) is `Incomplete`. Other filesystem errors
+    /// remain `Io` so callers can defer destructive cleanup when state is unknown.
     pub fn resume(&self) -> Result<Journal, StageError> {
         let jf = self.dir.join("journal.bin");
         let idf = self.dir.join("journal.id");
-        if !jf.exists() || !idf.exists() {
-            return Err(StageError::Incomplete);
-        }
-        let id_bytes = fs::read(&idf)?;
+        let read_committed = |path: &Path| {
+            fs::read(path).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    StageError::Incomplete
+                } else {
+                    StageError::Io(error)
+                }
+            })
+        };
+        let id_bytes = read_committed(&idf)?;
         let object_id: [u8; 16] = id_bytes.try_into().map_err(|_| StageError::Incomplete)?;
-        let wire = fs::read(&jf)?;
+        let wire = read_committed(&jf)?;
         let body = open(
             self.bmk,
             &self.ctx(object_id, ObjectType::StagingJournal),
@@ -663,6 +669,122 @@ impl Staging<'_> {
             return Err(StageError::Envelope(EnvelopeError::ObjectCorrupt));
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+
+    fn tempdir(label: &str) -> PathBuf {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "engram-resume-{label}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn staging<'a>(bmk: &'a [u8; 32], dir: PathBuf) -> Staging<'a> {
+        Staging {
+            bmk,
+            account_id: [0xA1; 16],
+            keyset_id: [0xB2; 16],
+            key_epoch: 0,
+            dir,
+        }
+    }
+
+    #[test]
+    fn absent_journal_bin_is_incomplete() {
+        let root = tempdir("absent-bin");
+        let bmk = [0x30; 32];
+        let staging = staging(&bmk, root.join("stage"));
+        fs::create_dir_all(&staging.dir).unwrap();
+        fs::write(staging.dir.join("journal.id"), [0u8; 16]).unwrap();
+
+        assert!(!staging.dir.join("journal.bin").try_exists().unwrap());
+        assert!(matches!(staging.resume(), Err(StageError::Incomplete)));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    struct UnreadableDirectoryGuard {
+        path: PathBuf,
+        permissions: Option<fs::Permissions>,
+    }
+
+    #[cfg(unix)]
+    impl UnreadableDirectoryGuard {
+        fn new(path: &Path) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+
+            // SAFETY: geteuid has no preconditions and does not dereference pointers.
+            assert_ne!(
+                unsafe { libc::geteuid() },
+                0,
+                "permission tests require non-root"
+            );
+            let permissions = fs::metadata(path).unwrap().permissions();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+            Self {
+                path: path.to_path_buf(),
+                permissions: Some(permissions),
+            }
+        }
+
+        fn restore(&mut self) {
+            if let Some(permissions) = self.permissions.take() {
+                fs::set_permissions(&self.path, permissions).unwrap();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for UnreadableDirectoryGuard {
+        fn drop(&mut self) {
+            if let Some(permissions) = self.permissions.take() {
+                let _ = fs::set_permissions(&self.path, permissions);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_journal_directory_returns_io_error_not_incomplete() {
+        let root = tempdir("unreadable");
+        let bmk = [0x31; 32];
+        let staging = staging(&bmk, root.join("stage"));
+        fs::create_dir_all(&staging.dir).unwrap();
+        let journal = Journal {
+            module_id: "permission-probe".into(),
+            complete: true,
+            ..Default::default()
+        };
+        let mut mint = || [0x44; 16];
+        staging.write_journal(&journal, &mut mint, &[]).unwrap();
+        let mut unreadable = UnreadableDirectoryGuard::new(&staging.dir);
+
+        let error = staging
+            .resume()
+            .expect_err("an unreadable journal directory must remain an I/O failure");
+        match error {
+            StageError::Io(source) => {
+                assert_eq!(source.kind(), std::io::ErrorKind::PermissionDenied)
+            }
+            other => panic!("unreadable journal collapsed into {other:?}"),
+        }
+
+        unreadable.restore();
+        assert_eq!(
+            staging.resume().unwrap(),
+            journal,
+            "restoring access must decode the same journal"
+        );
+        let _ = fs::remove_dir_all(root);
     }
 }
 
