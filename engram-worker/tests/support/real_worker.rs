@@ -155,6 +155,21 @@ impl WorkerHarness {
         self.spawn_worker()
     }
 
+    /// Force the next DeviceAuth request to rebuild the roster projection from
+    /// the control chain and the mint-state projection from register fields,
+    /// while leaving a populated object row that makes accidental full Gateway
+    /// hydration fail deterministically.
+    pub fn poison_object_hydration_and_clear_mint_projection(
+        &mut self,
+        object_id: [u8; 16],
+    ) -> Result<(), String> {
+        self.stop_worker();
+        let result =
+            poison_object_hydration_and_clear_mint_projection(&self.persist_dir, object_id);
+        let restart = self.spawn_worker();
+        result.and(restart)
+    }
+
     /// Model a process loss after an R2 PUT landed but before the account DO
     /// finalized its upload claim. The runtime must be stopped while the local
     /// R2 fixture and Durable Object expiry are advanced so workerd cannot hold
@@ -479,15 +494,7 @@ impl WorkerClient {
             idempotency,
             nonce,
         );
-        let response = self.send(
-            self.http
-                .post(format!(
-                    "{}/account/{}/device-auth",
-                    self.base_url,
-                    hex(&account_id)
-                ))
-                .body(body),
-        )?;
+        let response = self.post_device_auth(account_id, body)?;
         if response.status != 200 {
             return Err(format!(
                 "device-auth returned {}: {}",
@@ -504,6 +511,22 @@ impl WorkerClient {
             return Err("device-auth response did not contain a worker token".into());
         }
         Ok(())
+    }
+
+    pub fn post_device_auth(
+        &self,
+        account_id: [u8; 16],
+        body: Vec<u8>,
+    ) -> Result<HttpResponse, String> {
+        self.send(
+            self.http
+                .post(format!(
+                    "{}/account/{}/device-auth",
+                    self.base_url,
+                    hex(&account_id)
+                ))
+                .body(body),
+        )
     }
 
     pub fn post_signed_operation(
@@ -701,6 +724,59 @@ fn expire_reservation_in_local_do(
     } else {
         Err(format!(
             "expected exactly one local Durable Object reservation row, updated {updated}"
+        ))
+    }
+}
+
+fn poison_object_hydration_and_clear_mint_projection(
+    persist_dir: &Path,
+    object_id: [u8; 16],
+) -> Result<(), String> {
+    let mut files = Vec::new();
+    collect_files(persist_dir, &mut files)?;
+    let mut poisoned = 0usize;
+    for file in files {
+        let connection = match Connection::open_with_flags(
+            &file,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            Ok(connection) => connection,
+            Err(_) => continue,
+        };
+        let has_objects = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='objects')",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            != 0;
+        if !has_objects {
+            continue;
+        }
+        let updated = connection
+            .execute(
+                "UPDATE objects SET wire_bytes=?1 WHERE object_id=?2",
+                params![vec![0xFFu8; 7], object_id.to_vec()],
+            )
+            .map_err(|error| format!("poison object row in {}: {error}", file.display()))?;
+        if updated == 0 {
+            continue;
+        }
+        poisoned += updated;
+        for table in ["mint_roster_devices", "mint_roster_meta", "mint_state"] {
+            connection
+                .execute(&format!("DELETE FROM {table}"), [])
+                .map_err(|error| {
+                    format!("clear {table} projection in {}: {error}", file.display())
+                })?;
+        }
+    }
+    if poisoned == 1 {
+        Ok(())
+    } else {
+        Err(format!(
+            "expected exactly one populated Durable Object row to poison, updated {poisoned}"
         ))
     }
 }

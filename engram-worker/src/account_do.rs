@@ -293,6 +293,15 @@ impl GatewayCache {
         )
     }
 
+    fn supersede_checkout(&self) {
+        let epoch = self
+            .checkout_epoch
+            .get()
+            .checked_add(1)
+            .expect("checkout epoch exhausted");
+        self.checkout_epoch.set(epoch);
+    }
+
     fn ensure_owner(
         &self,
         epoch: CheckoutEpoch,
@@ -329,6 +338,37 @@ impl GatewayCache {
     fn ready_reconstructed(&self, gateway: Gateway) {
         *self.state.borrow_mut() =
             CacheState::Ready(Box::new(gateway.with_bootstrap(BootstrapAuthz::default())));
+    }
+
+    fn apply_device_auth_commit(
+        &self,
+        req: &engram_core::signed_req::SignedReq,
+        committed: &sql_state::CommittedDeviceAuth,
+    ) {
+        // The storage input gate keeps other requests paused until the narrow
+        // transaction commits. Supersede any checkout that was suspended on a
+        // non-storage await before it can persist a snapshot missing this nonce.
+        self.supersede_checkout();
+        let inconsistent = {
+            let mut state = self.state.borrow_mut();
+            match &mut *state {
+                CacheState::Ready(gateway) => {
+                    gateway.apply_committed_device_auth(
+                        req,
+                        committed.now_do_ms,
+                        committed.receipt.clone(),
+                    );
+                    false
+                }
+                CacheState::Cold => false,
+                CacheState::Hydrating | CacheState::CheckedOut | CacheState::Reconstructing => true,
+            }
+        };
+        if inconsistent {
+            // The SQL commit is authoritative. Discard an impossible stale
+            // cache state rather than letting a later checkout overwrite it.
+            self.drop();
+        }
     }
 
     fn begin_reconstructing(
@@ -413,21 +453,22 @@ impl DurableObject for EngramAccountDo {
                         request.operation == engram_core::signed_req::Operation::DeviceAuth
                     })
                     .unwrap_or(false);
-                // Device-auth is the one bearer-less signed route. It is
-                // already bound to a roster device key, so the bootstrap
-                // attestation gate must not run for it.
-                let bootstrap = if is_device_auth {
-                    BootstrapAuthz::default()
+                // DeviceAuth is the one bearer-less signed route and uses a
+                // dedicated SQL transaction. It must never enter
+                // checkout_gateway, whose cold path hydrates the object table.
+                if is_device_auth {
+                    self.handle_device_auth(&body).await
                 } else {
-                    match crate::auth::verify_request_attestation(&req, &self.env).await {
-                        Ok(att) => BootstrapAuthz {
-                            enforce: crate::auth::attestation_enforced(&self.env),
-                            verified_genesis_hash: att.map(|a| a.genesis_hash),
-                        },
-                        Err(resp) => return resp,
-                    }
-                };
-                self.handle_op(&account, &body, bootstrap).await
+                    let bootstrap =
+                        match crate::auth::verify_request_attestation(&req, &self.env).await {
+                            Ok(att) => BootstrapAuthz {
+                                enforce: crate::auth::attestation_enforced(&self.env),
+                                verified_genesis_hash: att.map(|a| a.genesis_hash),
+                            },
+                            Err(resp) => return resp,
+                        };
+                    self.handle_op(&account, &body, bootstrap).await
+                }
             }
             (Method::Post, p) if p.ends_with("/authorize-session-op") => {
                 self.authorize_session_op(&mut req).await
@@ -1963,6 +2004,45 @@ impl EngramAccountDo {
             .execute()
             .await?
             .is_some())
+    }
+
+    async fn handle_device_auth(&self, body: &[u8]) -> Result<Response> {
+        let (request, op_body) = match split_signed_wire(body) {
+            Ok(parts) => parts,
+            Err(_) => return Response::error("malformed request", 400),
+        };
+        let worker_token_seed = crate::auth::worker_token_seed(&self.env);
+        let platform_now_ms = Date::now().as_millis();
+        // The single await is the Durable Object storage transaction; all
+        // reads, authorization checks, nonce insertion, clock update, and
+        // receipt write occur without yielding to process another request.
+        let outcome = match sql_state::process_device_auth(
+            &self.state,
+            &request,
+            op_body,
+            platform_now_ms,
+            worker_token_seed,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(_) => return Response::error("device-auth state transaction failed", 500),
+        };
+        match outcome {
+            Ok(committed) => {
+                self.cache.apply_device_auth_commit(&request, &committed);
+                let mut response = Response::from_json(&serde_json::json!({
+                    "ok": "token_minted",
+                    "token": committed.token,
+                }))?;
+                response.headers_mut().set("Cache-Control", "no-store")?;
+                Ok(response)
+            }
+            Err(error) => {
+                let (message, status) = gateway_error(&error);
+                Response::error(message, status)
+            }
+        }
     }
 
     async fn handle_op(
@@ -4154,6 +4234,20 @@ mod tests {
         assert!(first_error.contains("superseded"), "{first_error}");
         assert!(backend.cache.is_cold());
         assert!(backend.durable.borrow().snapshot().objects.is_empty());
+    }
+
+    #[test]
+    fn narrow_commit_supersedes_a_suspended_full_checkout() {
+        let cache = GatewayCache::new();
+        let (_, suspended_epoch) = cache.checkout();
+
+        cache.supersede_checkout();
+
+        assert_eq!(
+            cache.ensure_owner(suspended_epoch),
+            Err(CheckoutOwnershipError::Lost)
+        );
+        assert!(cache.is_checked_out());
     }
 
     #[test]
