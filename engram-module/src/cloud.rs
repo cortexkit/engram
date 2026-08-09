@@ -477,10 +477,9 @@ pub struct PublishArgs {
     /// banked objects' bytes. Server-side write-once makes re-PUT safe but
     /// not free: each skipped re-PUT saves the full object transfer.
     pub progress_path: Option<std::path::PathBuf>,
-    /// Durable (intent_seq -> object id) bindings for this publication's
-    /// journal records. The gateway accepts a repeat of a bound seq only
-    /// when the object id matches, so a retry that cannot reproduce the id
-    /// is refused forever. Persisting it is what makes a retry converge.
+    /// Durable signed journal records plus their object-id/nonce bindings.
+    /// Same-publication retries replay exact bytes; different publications at
+    /// one local sequence receive distinct object identities.
     pub intent_binding_path: std::path::PathBuf,
 }
 
@@ -489,16 +488,71 @@ pub struct PublishArgs {
 /// normal history; a long run means the local cursor is far behind the
 /// server's and the mismatch wants a human rather than a probe loop.
 const MAX_INTENT_SEQ_PROBE: u64 = 16;
+const INTENT_SEQ_BOUND_DIFFERENTLY: &str = "intent seq already bound differently";
+const OBJECT_ID_HAS_ANOTHER_BINDING: &str = "object id already has another binding";
 
-/// Durable map from journal intent sequence to the object id and sealing nonce
-/// bound to it, so a retried publish presents the SAME ciphertext and the
-/// gateway's idempotent replay path accepts it.
+#[derive(Clone, Copy)]
+enum JournalBindingRefusal {
+    IntentSequence,
+    ObjectId,
+}
+
+impl JournalBindingRefusal {
+    /// The server currently sends a bare reason while some test/deployment
+    /// adapters wrap it. Classify the stable reason at this transport boundary
+    /// so recovery code does not compare arbitrary response bodies itself.
+    fn classify(body: &str) -> Option<Self> {
+        if body.contains(INTENT_SEQ_BOUND_DIFFERENTLY) {
+            Some(Self::IntentSequence)
+        } else if body.contains(OBJECT_ID_HAS_ANOTHER_BINDING) {
+            Some(Self::ObjectId)
+        } else {
+            None
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::IntentSequence => INTENT_SEQ_BOUND_DIFFERENTLY,
+            Self::ObjectId => OBJECT_ID_HAS_ANOTHER_BINDING,
+        }
+    }
+}
+
+fn journal_refusal_diagnostic(
+    intent_seq: u64,
+    object_id: &[u8; 16],
+    refusal: JournalBindingRefusal,
+) -> String {
+    format!(
+        "object_id={} intent_seq={intent_seq} refusal=\"{}\"",
+        hex(object_id),
+        refusal.reason()
+    )
+}
+
+type JournalBindingKey = (u64, [u8; 16], u8);
+
+#[derive(Clone)]
+struct BoundJournalRecord {
+    object_id: [u8; 16],
+    nonce: [u8; 24],
+    record: engram_core::journal_records::JournalRecord,
+}
+
+/// Durable journal records keyed by sequence, publication, and record kind.
+/// A retry of one publication replays the exact signed plaintext, object id,
+/// and nonce it first sent. Another publication starting at the same local
+/// cursor gets a fresh object id instead of reusing ciphertext identity for
+/// different record bytes.
 ///
-/// Plain `<seq> <hex id> <hex nonce>` lines, appended and fsync'd. Unreadable
-/// content degrades to empty, which costs a fresh id and a bounded forward step.
+/// New lines append the publication and signed record to the legacy prefix:
+/// `<seq> <id> <nonce> <pub_id> <kind> <record_hex>`. Three-field legacy rows
+/// remain on disk but are deliberately not assigned to a publication: doing so
+/// would recreate the cross-generation collision this format prevents.
 struct IntentBinding {
     file: std::fs::File,
-    bound: std::collections::HashMap<u64, ([u8; 16], [u8; 24])>,
+    bound: std::collections::HashMap<JournalBindingKey, BoundJournalRecord>,
 }
 
 impl IntentBinding {
@@ -511,15 +565,53 @@ impl IntentBinding {
                 else {
                     continue;
                 };
-                // A line without a nonce cannot reproduce the ciphertext, so
-                // it is not a usable binding -- skipped rather than partially
-                // trusted, which sends the retry down the step-forward path
-                // instead of into a write-once refusal.
-                if let (Ok(seq), Some(id), Some(nonce)) =
-                    (seq.parse::<u64>(), hex_to_array(id), hex_to_nonce(nonce))
-                {
-                    bound.insert(seq, (id, nonce));
+                let Some(pub_id) = parts.next() else {
+                    // Legacy rows identify only a sequence. They cannot prove
+                    // which publication's signed bytes the id and nonce sealed.
+                    continue;
+                };
+                let (Some(kind), Some(record_wire)) = (parts.next(), parts.next()) else {
+                    continue;
+                };
+                if parts.next().is_some() {
+                    continue;
                 }
+                let Ok(seq) = seq.parse::<u64>() else {
+                    continue;
+                };
+                let Some(object_id) = hex_to_array(id) else {
+                    continue;
+                };
+                let Some(nonce) = hex_to_nonce(nonce) else {
+                    continue;
+                };
+                let Some(pub_id) = hex_to_array(pub_id) else {
+                    continue;
+                };
+                let Ok(kind) = kind.parse::<u8>() else {
+                    continue;
+                };
+                let Some(record_wire) = hex_decode_public(record_wire) else {
+                    continue;
+                };
+                let Some(record) =
+                    engram_core::journal_records::journal_record_from_bytes(&record_wire)
+                else {
+                    continue;
+                };
+                if record.intent_seq != seq || record.pub_id != pub_id || record.kind != kind {
+                    continue;
+                }
+                // The first durable row is the byte identity that could have
+                // reached the server. A later duplicate may be crash debris;
+                // never let it reinterpret an earlier send.
+                bound
+                    .entry((seq, pub_id, kind))
+                    .or_insert(BoundJournalRecord {
+                        object_id,
+                        nonce,
+                        record,
+                    });
             }
         }
         let file = std::fs::OpenOptions::new()
@@ -535,26 +627,45 @@ impl IntentBinding {
         Ok(Self { file, bound })
     }
 
-    /// Return a reproducible binding, making a fresh one durable before any
-    /// request can bind its sequence server-side.
-    fn binding_for(&mut self, seq: u64) -> Result<([u8; 16], [u8; 24]), CloudError> {
-        if let Some(binding) = self.bound.get(&seq) {
-            return Ok(*binding);
+    /// Return the exact durable record for this publication, making a fresh
+    /// byte identity durable before any request can bind its sequence.
+    fn binding_for(
+        &mut self,
+        record: engram_core::journal_records::JournalRecord,
+    ) -> Result<BoundJournalRecord, CloudError> {
+        let key = (record.intent_seq, record.pub_id, record.kind);
+        if let Some(binding) = self.bound.get(&key) {
+            return Ok(binding.clone());
         }
 
         let mut object_id = [0u8; 16];
         getrandom::getrandom(&mut object_id).expect("OS CSPRNG");
         let mut nonce = [0u8; 24];
         getrandom::getrandom(&mut nonce).expect("OS CSPRNG");
+        let record_wire = engram_core::journal_records::journal_record_to_bytes(&record);
 
         use std::io::Write;
-        writeln!(self.file, "{seq} {} {}", hex(&object_id), hex(&nonce))
-            .map_err(|error| CloudError::Http(format!("write journal binding sidecar: {error}")))?;
+        writeln!(
+            self.file,
+            "{} {} {} {} {} {}",
+            record.intent_seq,
+            hex(&object_id),
+            hex(&nonce),
+            hex(&record.pub_id),
+            record.kind,
+            hex(&record_wire)
+        )
+        .map_err(|error| CloudError::Http(format!("write journal binding sidecar: {error}")))?;
         self.file
             .sync_all()
             .map_err(|error| CloudError::Http(format!("sync journal binding sidecar: {error}")))?;
-        self.bound.insert(seq, (object_id, nonce));
-        Ok((object_id, nonce))
+        let binding = BoundJournalRecord {
+            object_id,
+            nonce,
+            record,
+        };
+        self.bound.insert(key, binding.clone());
+        Ok(binding)
     }
 }
 
@@ -591,7 +702,7 @@ impl<'a> JournalAppender<'a> {
         prev_object_id: [u8; 16],
     ) -> Result<[u8; 16], CloudError> {
         loop {
-            let record = engram_core::journal_records::sign_journal_record(
+            let candidate = engram_core::journal_records::sign_journal_record(
                 kind,
                 *next_seq,
                 self.args.device_pseudonym,
@@ -602,9 +713,10 @@ impl<'a> JournalAppender<'a> {
                 prev_object_id,
                 self.device_key,
             );
-            // Persist first: a response lost after the server commits can then
-            // replay the same object bytes instead of minting a conflicting id.
-            let binding = self.bindings.binding_for(*next_seq)?;
+            // Persist the signed record itself before sending. Recomputing it
+            // from a later store cursor can change its predecessor even while
+            // the sequence, object id, and nonce remain bound.
+            let binding = self.bindings.binding_for(candidate)?;
             match self.target.put_journal_record(
                 self.args.account_id,
                 self.args.keyset_id,
@@ -613,27 +725,40 @@ impl<'a> JournalAppender<'a> {
                 self.args.device_pseudonym,
                 self.args.control_head,
                 self.account_generation,
-                &record,
-                binding,
+                &binding.record,
+                (binding.object_id, binding.nonce),
             ) {
-                Ok(()) => return Ok(binding.0),
-                // The sequence is bound to an object id this device cannot reproduce,
-                // so advance under the shared bound. The next record cannot name the
-                // skipped predecessor, leaving a tolerated `prev_object_id` hole while
-                // the gateway's own sequence chain remains gapless. No verifier reads
-                // that link today; one must tolerate holes until the server exposes the
-                // intent chain.
-                Err(CloudError::Rejected(409, ref body))
-                    if body.contains("already bound differently") =>
-                {
-                    *next_seq = next_seq.saturating_add(1);
-                    if next_seq.saturating_sub(self.args.journal_cursor.0) > MAX_INTENT_SEQ_PROBE {
-                        return Err(CloudError::Http(format!(
-                            "journal intent chain refused {MAX_INTENT_SEQ_PROBE} consecutive \
-                             sequences from {}; the local cursor is far behind the server's \
-                             and publishing cannot proceed",
-                            self.args.journal_cursor.0
-                        )));
+                Ok(()) => return Ok(binding.object_id),
+                Err(CloudError::Rejected(409, body)) => {
+                    let Some(refusal) = JournalBindingRefusal::classify(&body) else {
+                        return Err(CloudError::Rejected(409, body));
+                    };
+                    let diagnostic =
+                        journal_refusal_diagnostic(*next_seq, &binding.object_id, refusal);
+                    eprintln!("engram: journal record refused {diagnostic}");
+                    match refusal {
+                        // A different object is already indexed at this
+                        // sequence. This publication has a fresh content-bound
+                        // object id, so move to the next gapless position.
+                        JournalBindingRefusal::IntentSequence => {
+                            *next_seq = next_seq.saturating_add(1);
+                            if next_seq.saturating_sub(self.args.journal_cursor.0)
+                                > MAX_INTENT_SEQ_PROBE
+                            {
+                                return Err(CloudError::Http(format!(
+                                    "journal intent chain refused {MAX_INTENT_SEQ_PROBE} consecutive \
+                                     sequences from {}; the local cursor is far behind the server's \
+                                     and publishing cannot proceed; last refusal: {diagnostic}",
+                                    self.args.journal_cursor.0
+                                )));
+                            }
+                        }
+                        // The same object id is already bound to another
+                        // upload. Stepping would hide a failure of this
+                        // publication's byte-replay invariant, so surface it.
+                        JournalBindingRefusal::ObjectId => {
+                            return Err(CloudError::JournalRecordRefused(diagnostic));
+                        }
                     }
                 }
                 Err(error) => return Err(error),
@@ -2029,6 +2154,9 @@ pub enum CloudError {
     Http(String),
     /// Typed server rejection: (status, body).
     Rejected(u16, #[allow(dead_code)] String),
+    /// A journal object-id binding refusal with the object and intent sequence
+    /// added at the call site where both are known.
+    JournalRecordRefused(#[allow(dead_code)] String),
     /// The idempotent reserve call succeeded, but reported a recorded state
     /// other than the sole open state (0). Uploading under that reservation is
     /// impossible, so the caller must discard and re-plan the staged generation.
@@ -2394,8 +2522,8 @@ impl CloudTarget {
         let (mut next_seq, mut prev_oid) = p.journal_cursor;
         let mut journal_appender = JournalAppender::open(self, p, device_key, account_generation)?;
         // Both INTENT and LANDED use JournalAppender::append. The shared rule
-        // durably binds the candidate before sending and steps past only the
-        // gateway's exact "already bound differently" refusal.
+        // durably binds the signed record before sending and steps past only a
+        // sequence owned by another record.
         //
         // The seq may already be taken by an id this device cannot reproduce --
         // for example, a record from before the binding sidecar existed.
@@ -2405,11 +2533,12 @@ impl CloudTarget {
         // contradictory, and stepping forward preserves the gateway's gapless
         // sequence chain.
         //
-        // MATCHING A SUBSTRING IS DELIBERATE. The gateway's typed refusals
-        // reach us through `Response::error(reason, status)`, whose body is a
-        // bare reason string, but test doubles have wrapped the same condition
-        // in JSON. Until every producer has one agreed shape, the substring is
-        // the stable part of the wire contract.
+        // STRING CLASSIFICATION IS DELIBERATE AT THE TRANSPORT BOUNDARY. The
+        // gateway's typed refusals reach us through `Response::error(reason,
+        // status)` as bare text, while adapters may wrap that text in JSON.
+        // There is no structured refusal shape a client-only change can decode.
+        // JournalBindingRefusal immediately converts the two stable reasons to
+        // local typed cases so recovery never branches on arbitrary body text.
         prev_oid = journal_appender.append(
             engram_core::journal_records::KIND_INTENT,
             &mut next_seq,
