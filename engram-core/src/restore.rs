@@ -64,6 +64,12 @@ pub trait ChunkSource {
 #[derive(Debug)]
 pub enum RestoreError {
     Io(std::io::Error),
+    /// The current filesystem target could not be read, so restore cannot
+    /// determine which action to perform for that path.
+    TargetRead {
+        path: PathBuf,
+        source: std::io::Error,
+    },
     /// Digest mismatch, missing object, length mismatch — §4.6 collapse.
     ObjectCorrupt([u8; 16]),
     /// The manifest names a key epoch this device does not hold.
@@ -676,7 +682,15 @@ impl RestoreRun<'_> {
                 let staged = fs::read(&path)?;
                 let target = live.join(&rel);
                 let action = match fs::read(&target) {
-                    Err(_) => PlannedAction::Add,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        PlannedAction::Add
+                    }
+                    Err(source) => {
+                        return Err(RestoreError::TargetRead {
+                            path: target,
+                            source,
+                        })
+                    }
                     Ok(existing) if blake3::hash(&existing) == blake3::hash(&staged) => {
                         PlannedAction::Unchanged
                     }
@@ -1623,6 +1637,41 @@ mod safety_tests {
         )
     }
 
+    #[cfg(unix)]
+    struct UnreadableFileGuard {
+        path: std::path::PathBuf,
+        permissions: Option<std::fs::Permissions>,
+    }
+
+    #[cfg(unix)]
+    impl UnreadableFileGuard {
+        fn new(path: &std::path::Path) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+
+            let permissions = fs::metadata(path).unwrap().permissions();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+            Self {
+                path: path.to_path_buf(),
+                permissions: Some(permissions),
+            }
+        }
+
+        fn restore(&mut self) {
+            if let Some(permissions) = self.permissions.take() {
+                fs::set_permissions(&self.path, permissions).unwrap();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for UnreadableFileGuard {
+        fn drop(&mut self) {
+            if let Some(permissions) = self.permissions.take() {
+                let _ = fs::set_permissions(&self.path, permissions);
+            }
+        }
+    }
+
     /// COMMITTED with a retain dir keeps the pre-restore state
     /// (including the was-absent marker for un-restore semantics).
     #[test]
@@ -1714,6 +1763,46 @@ mod safety_tests {
         // is a no-op rather than an error or a lost backup.
         assert!(run.recover(&mut j).unwrap().is_empty());
         assert_eq!(fs::read(kept.join("f")).unwrap(), b"precious original");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_existing_target_refuses_to_plan_as_add() {
+        let original = b"precious original";
+        let (source, entries) = fixture(b"replacement");
+        let work = tempdir("unreadable-plan-work");
+        let live = tempdir("unreadable-plan-live").join("live");
+        fs::create_dir_all(&live).unwrap();
+        let target = live.join("f");
+        fs::write(&target, original).unwrap();
+
+        let run = RestoreRun {
+            targets: BTreeMap::from([("e".to_string(), live)]),
+            work_dir: work,
+            source: &source,
+            retain_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut journal).unwrap();
+        let mut unreadable = UnreadableFileGuard::new(&target);
+
+        let error = run
+            .plan_entry("e")
+            .expect_err("an unreadable existing target has no honest planned action");
+        unreadable.restore();
+
+        match error {
+            RestoreError::TargetRead { path, source } => {
+                assert_eq!(path, target);
+                assert_eq!(source.kind(), std::io::ErrorKind::PermissionDenied);
+                assert!(
+                    source.raw_os_error().is_some(),
+                    "the original OS read failure must remain available"
+                );
+            }
+            other => panic!("unexpected planning error: {other:?}"),
+        }
+        assert_eq!(fs::read(&target).unwrap(), original);
     }
 
     /// plan_entry reports add/replace/delete/unchanged without touching the
