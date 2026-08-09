@@ -20,7 +20,7 @@
 - Used by: `engram-module`, `engram-worker` (without client-side feature flags).
 
 **Local Store (`engram-store`):**
-- Purpose: Manages durable storage of the local state journals, ledger generations, deduplication caches, and lease states using a SQLite database.
+- Purpose: Manages durable storage of the local state journals, ledger generations (allocating signed generation identities durably via `allocate_generation_id`), deduplication caches, and lease states using a SQLite database.
 - Location: `engram-store/`
 - Contains: Sqlite migrations, queries, and store wrappers.
 - Depends on: `cortexkit-store`, `rusqlite`.
@@ -46,7 +46,7 @@
 
 1. Discover capture plans by scanning `<data_home>/cortexkit/<module_id>/engram-catalog.json` — `engram-module/src/fleet.rs`
 2. Sample power state and network class to determine capture decisions (`Decision::RunFull` vs `RunIncrements`) and upload gates — `engram-core/src/scheduler.rs`. Drain any backlogged unpublished generations (`unpublished_count() >= 1`) oldest-first every scheduler tick before capture, self-deleting unpublishable pin-refused generations. Skip capture if 3 or more staged-unpublished generations remain in backpressure (`unpublished_count() >= 3`), reporting status as `degraded` in `backup.status` to name the halted capture loop (with health snapshot refreshed asynchronously on scheduler ticks via the blocking pool) — `engram-module/src/main.rs`. Reset the local `DedupMap` strictly to the published head entries on every capture to reflect cloud-live objects and prevent map poisoning from failed publish attempts — `engram-module/src/main.rs`
-3. Walk catalog file trees (refusing symlinks at any cumulative path component of a declared capture path before walking descendants, failing the generation if a declared `PORTABLE` path is absent or contains entry-id overwrite collisions, while skipping absent `DEVICE_LOCAL` paths), perform CDC chunking, compress via Zstd, encrypt under derived keys, write encrypted chunks to the staging folder, and execute a single batch fsync barrier over the staged chunk set, manifest object, and staging directory before writing the staging journal — `engram-core/src/staging.rs` & `engram-core/src/capture_db.rs`
+3. Walk catalog file trees (refusing symlinks at any cumulative path component of a declared capture path before walking descendants, filtering non-regular files such as FIFOs, failing the generation if a declared `PORTABLE` path is absent or contains entry-id overwrite collisions, while skipping absent `DEVICE_LOCAL` paths), perform CDC chunking, compress via Zstd, encrypt under derived keys, write encrypted chunks to the staging folder, erase temporary WholeDb plaintext snapshots upon completion, and execute a single batch fsync barrier over the staged chunk set, manifest object, and staging directory before writing the staging journal — `engram-core/src/staging.rs` & `engram-core/src/capture_db.rs`
 4. Encrypt and write staging metadata to the local staging journal — `engram-core/src/staging.rs`
 5. Move the staging journal from the staging folder to the SQLite `staging_journal` table — `engram-store/src/lib.rs`
 
@@ -63,12 +63,12 @@
 
 **Restore:**
 
-1. Verify manifest paths are relative and clean of traversal characters, and optionally filter to an exact subset of requested paths (selective restore) — `engram-core/src/restore.rs` and `engram-module/src/main.rs`
-2. If the requested generation is a non-head (historical) generation, label the restore as historical with best-effort durability — `engram-module/src/main.rs`
-3. Transition the restore job through the state machine (Prepared -> Installing -> Installed -> ValidatedOffline -> Committed) inside the SQLite database — `engram-store/src/lib.rs`
+1. Verify manifest paths are relative and clean of traversal characters, check entry keys and item paths for collisions using NFD caseless Unicode folding (`filesystem_path_comparison_key`), and optionally filter to an exact subset of requested paths (selective restore) — `engram-core/src/restore.rs`, `engram-core/src/path_identity.rs`, and `engram-module/src/main.rs`
+2. If the requested generation is a non-head (historical) generation, label the restore as historical with best-effort durability, authorizing historical manifests at their own historical control head — `engram-module/src/main.rs` & `engram-core/src/signed_req.rs`
+3. Transition the restore job through the state machine (Prepared -> Installing -> Installed -> ValidatedOffline -> Committed) inside the SQLite database — `engram-store/src/lib.rs`. Run restore journal crash recovery at startup before processing new requests — `engram-module/src/main.rs`
 4. Fetch missing objects from local staging directory or cloud — `engram-module/src/main.rs` (via `StagingSource`). If objects are missing during preparation of an historical restore, abort with a `historical_chunks_collected` error.
-5. Verify chunk BLAKE3 digests using each object's envelope key epoch and decrypt data into the temporary target directory — `engram-core/src/restore.rs`
-6. Log the `Installing` state to the restore journal before mutational renames, perform final swap installation, run user offline verification, record `Committed` state to the restore journal, and then retire the undo tree as bookkeeping — `engram-core/src/restore.rs`
+5. Verify chunk BLAKE3 digests using each object's envelope key epoch and decrypt data into the temporary target directory, erasing prepared plaintext on any path returning before installation or when sibling steps move on — `engram-core/src/restore.rs`
+6. Log the `Installing` state to the restore journal before mutational renames, publish absent-original undo markers atomically, perform final swap installation, run user offline verification, record `Committed` state to the restore journal, and then retire the undo tree as bookkeeping — `engram-core/src/restore.rs`
 
 **Account Genesis & Enrollment:**
 
