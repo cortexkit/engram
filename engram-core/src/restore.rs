@@ -958,8 +958,12 @@ mod tests {
         let live_ids = [
             "broca/session-wals",
             "broca/run-index",
+            "broca/leases",
+            "broca/request-dumps",
             "magic-context/context-db",
             "magic-context/module-store",
+            "magic-context/embedding-models",
+            "magic-context/rpc",
         ];
         validate_restore_entry_ids(live_ids).unwrap();
         assert_eq!(
@@ -1020,8 +1024,12 @@ mod tests {
         validate_restore_entry_ids([
             "broca/session-wals",
             "broca/run-index",
+            "broca/leases",
+            "broca/request-dumps",
             "magic-context/context-db",
             "magic-context/module-store",
+            "magic-context/embedding-models",
+            "magic-context/rpc",
         ])
         .unwrap();
         validate_restore_entry_ids(["a/b", "a/bc"]).unwrap();

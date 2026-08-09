@@ -149,9 +149,14 @@ pub enum CatalogError {
     PathEscape(String),
     /// OwnerExport entry without an export contract version.
     MissingExportContract(String),
-    /// Two PORTABLE entry IDs compare equal after filesystem folding and cannot
-    /// safely coexist in one captured generation.
-    DuplicatePortableEntryId(String),
+    /// A PORTABLE entry ID cannot derive a canonical restore filesystem key.
+    InvalidPortableEntryId(String),
+    /// Two PORTABLE entry IDs derive restore filesystem keys that compare equal.
+    PortableEntryIdCollision {
+        key: String,
+        first: String,
+        second: String,
+    },
 }
 
 /// A walkable capture plan: PORTABLE entries only, with validated
@@ -196,7 +201,6 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
         return Err(CatalogError::UnsupportedSchema(d.schema_version));
     }
     let mut include = Vec::new();
-    let mut portable_entry_ids = BTreeMap::new();
     let mut excluded = BTreeMap::new();
     let mut excluded_filetrees = Vec::new();
     for e in d.entries {
@@ -219,14 +223,6 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
                         validate_rel_path(p).ok_or_else(|| CatalogError::PathEscape(p.clone()))?
                     }
                 };
-                let comparison_key =
-                    crate::path_identity::filesystem_path_comparison_key(&e.entry_id);
-                if portable_entry_ids
-                    .insert(comparison_key, e.entry_id.clone())
-                    .is_some()
-                {
-                    return Err(CatalogError::DuplicatePortableEntryId(e.entry_id));
-                }
                 include.push(PlannedEntry {
                     entry_id: e.entry_id,
                     mechanism: e.mechanism,
@@ -253,6 +249,19 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
             }
         }
     }
+    crate::restore::validate_restore_entry_ids(include.iter().map(|entry| entry.entry_id.as_str()))
+        .map_err(|error| match error {
+            crate::restore::RestoreError::InvalidEntryId(entry_id) => {
+                CatalogError::InvalidPortableEntryId(entry_id)
+            }
+            crate::restore::RestoreError::EntryKeyCollision { key, first, second } => {
+                CatalogError::PortableEntryIdCollision { key, first, second }
+            }
+            error => CatalogError::Malformed(format!(
+                "restore entry ID validation failed unexpectedly: {error:?}"
+            )),
+        })?;
+
     Ok(CapturePlan {
         module_id: d.module_id,
         include,
@@ -414,7 +423,11 @@ mod tests {
         );
         assert_eq!(
             plan(&json).unwrap_err(),
-            CatalogError::DuplicatePortableEntryId("thalamus/state".into())
+            CatalogError::PortableEntryIdCollision {
+                key: "thalamus_state".into(),
+                first: "thalamus/state".into(),
+                second: "thalamus/state".into(),
+            }
         );
     }
 
@@ -428,11 +441,93 @@ mod tests {
                 r#"{{"entry_id":"{first}","class":"portable","mechanism":"filetree","path":"state-a"}},
                    {{"entry_id":"{second}","class":"portable","mechanism":"filetree","path":"state-b"}}"#,
             ));
+            let expected_key = crate::restore::restore_entry_key(second).unwrap();
             assert_eq!(
                 plan(&json).unwrap_err(),
-                CatalogError::DuplicatePortableEntryId(second.into())
+                CatalogError::PortableEntryIdCollision {
+                    key: expected_key,
+                    first: first.into(),
+                    second: second.into(),
+                }
             );
         }
+    }
+
+    #[test]
+    fn restore_derived_entry_key_collision_is_refused_at_plan_time() {
+        let json = base(
+            r#"{"entry_id":"probe/a/b","class":"portable","mechanism":"filetree","path":"state-a"},
+               {"entry_id":"probe/a_b","class":"portable","mechanism":"filetree","path":"state-b"}"#,
+        );
+
+        assert_eq!(
+            plan(&json).unwrap_err(),
+            CatalogError::PortableEntryIdCollision {
+                key: "probe_a_b".into(),
+                first: "probe/a/b".into(),
+                second: "probe/a_b".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn portable_entry_ids_must_be_restore_canonical_at_plan_time() {
+        for entry_id in ["", ".", "..", "/a", "a/", "a//b", "a/./b", r"a\b", "C:/a"] {
+            let json = serde_json::json!({
+                "schema_version": 1,
+                "module_id": "thalamus",
+                "entries": [{
+                    "entry_id": entry_id,
+                    "class": "portable",
+                    "mechanism": "filetree",
+                    "path": "state",
+                }],
+            })
+            .to_string();
+
+            assert_eq!(
+                plan(&json).unwrap_err(),
+                CatalogError::InvalidPortableEntryId(entry_id.into()),
+                "unsafe restore entry ID {entry_id:?} must fail during planning"
+            );
+        }
+    }
+
+    #[test]
+    fn live_entry_ids_and_prefix_neighbors_still_plan() {
+        let entry_ids = [
+            "broca/session-wals",
+            "broca/run-index",
+            "broca/leases",
+            "broca/request-dumps",
+            "magic-context/context-db",
+            "magic-context/module-store",
+            "magic-context/embedding-models",
+            "magic-context/rpc",
+            "a/b",
+            "a/bc",
+        ];
+        let declarations = entry_ids
+            .iter()
+            .enumerate()
+            .map(|(index, entry_id)| {
+                format!(
+                    r#"{{"entry_id":"{entry_id}","class":"portable","mechanism":"filetree","path":"state-{index}"}}"#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+
+        let capture_plan = plan(&base(&declarations)).unwrap();
+        assert_eq!(capture_plan.include.len(), entry_ids.len());
+        assert_eq!(
+            capture_plan
+                .include
+                .iter()
+                .map(|entry| entry.entry_id.as_str())
+                .collect::<Vec<_>>(),
+            entry_ids
+        );
     }
 
     #[test]
