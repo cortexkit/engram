@@ -75,6 +75,11 @@ fn main() -> ExitCode {
             device_auth_cold_backfill_does_not_hydrate_populated_objects,
         ),
         trial(
+            "stale_roster_projection_rebuilds_before_rekeyed_device_auth",
+            Arc::clone(&fixture),
+            stale_roster_projection_rebuilds_before_rekeyed_device_auth,
+        ),
+        trial(
             "gc_plan_preimage_round_trips_stored_bytes_through_parameterized_edge_route",
             Arc::clone(&fixture),
             gc_plan_preimage_round_trips_stored_bytes_through_parameterized_edge_route,
@@ -362,6 +367,66 @@ fn device_auth_cold_backfill_does_not_hydrate_populated_objects(
     Ok(())
 }
 
+fn stale_roster_projection_rebuilds_before_rekeyed_device_auth(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x17)?;
+    let armed = device_auth_wire(
+        &mut account.client,
+        account.id,
+        &account.device,
+        account.control_head,
+        0xD7,
+    );
+    let armed = account.client.post_device_auth(account.id, armed)?;
+    assert_status(&armed, 200, "roster projection setup mint")?;
+
+    let rotated_device = SigningKey::from_bytes(&[0x27; 32]);
+    let rekey = sign_record(
+        account.control_head,
+        1,
+        &account.device,
+        RecordBody::RosterRekey {
+            old_pubkey: account.device.verifying_key().to_bytes(),
+            new_pubkey: rotated_device.verifying_key().to_bytes(),
+            device_pseudonym: [0x19; 16],
+            ts: 2,
+        },
+    );
+    let rekey_head = record_hash(&rekey);
+    let rekey_wire = record_to_bytes(&rekey);
+    harness.append_control_record_leaving_roster_projection_stale(account.id, 1, &rekey_wire)?;
+
+    // The retired key presents the old head that the stale projection still
+    // carries. Reusing that projection would authorize this mint; rebuilding
+    // from the chain instead rejects it before any token is returned.
+    let retired_request = device_auth_wire(
+        &mut account.client,
+        account.id,
+        &account.device,
+        account.control_head,
+        0xE7,
+    );
+    let retired = account
+        .client
+        .post_device_auth(account.id, retired_request)?;
+    assert_status(&retired, 403, "rekeyed device mint")?;
+
+    let rotated_request = device_auth_wire(
+        &mut account.client,
+        account.id,
+        &rotated_device,
+        rekey_head,
+        0xF7,
+    );
+    let rotated = account
+        .client
+        .post_device_auth(account.id, rotated_request)?;
+    assert_status(&rotated, 200, "rotated device mint")?;
+    Ok(())
+}
+
 fn first_mutation_after_runtime_restart_hydrates_and_updates_durable_state(
     harness: &Mutex<WorkerHarness>,
 ) -> Result<(), String> {
@@ -491,6 +556,30 @@ impl Account {
             Err(format!("unexpected reservation response: {kind:?}"))
         }
     }
+}
+
+fn device_auth_wire(
+    client: &mut WorkerClient,
+    account_id: [u8; 16],
+    device: &SigningKey,
+    control_head: [u8; 32],
+    marker: u8,
+) -> Vec<u8> {
+    let context = engram_core::client_ops::OpContext {
+        account_id,
+        control_head,
+        account_generation: 0,
+        expiry_do_ms: now_ms().saturating_add(120_000),
+    };
+    let nonce = client.next_nonce();
+    engram_core::client_ops::device_auth(
+        device,
+        &context,
+        "engram-worker",
+        900,
+        [marker; 16],
+        nonce,
+    )
 }
 
 fn gc_plan_wire(plan_digest: [u8; 32]) -> Result<Vec<u8>, String> {
