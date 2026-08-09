@@ -920,6 +920,38 @@ impl EngramState {
             .store
             .as_ref()
             .and_then(|store| store.generation(None).ok().flatten());
+        let capture_refusal = match self
+            .store
+            .as_ref()
+            .map(engram_store::EngramStore::capture_refusal_status)
+        {
+            None | Some(Ok(None)) => serde_json::Value::Null,
+            Some(Ok(Some(refusal))) => {
+                let resolved = match (
+                    refusal.generation_before_refusal,
+                    refusal.last_successful_generation,
+                ) {
+                    (None, Some(_)) => true,
+                    (Some(before), Some(last)) => last > before,
+                    _ => false,
+                };
+                json!({
+                    "state": if resolved { "resolved" } else { "unresolved" },
+                    "count": refusal.count,
+                    "lastRefusedUnix": refusal.last_refused_at,
+                    "lastRefusalAfterGeneration": refusal.generation_before_refusal,
+                    "lastSuccessfulGeneration": refusal.last_successful_generation,
+                    "modules": refusal.modules.into_iter().map(|module| json!({
+                        "module": module.module_id,
+                        "reason": module.reason,
+                    })).collect::<Vec<_>>(),
+                })
+            }
+            Some(Err(error)) => json!({
+                "state": "unknown",
+                "error": format!("reading durable capture refusal: {error}"),
+            }),
+        };
         let newest_published = self
             .store
             .as_ref()
@@ -1293,6 +1325,7 @@ impl EngramState {
             "devicePseudonym": enrollment.as_ref().map(|k| hex16(&k.device_pseudonym)),
             "lastGeneration": last_generation,
             "staleness": staleness,
+            "captureRefusal": capture_refusal,
             "uncapturableEntries": uncapturable_entry_count,
             "invalidDescriptors": invalid_descriptor_count,
             "fleet": fleet,
@@ -7261,6 +7294,15 @@ impl EngramState {
                         .map(|(module_id, error)| format!("{module_id}: {error}"))
                         .collect::<Vec<_>>()
                         .join("; ");
+                    if let Err(error) = store.record_capture_refusal(&invalid_descriptors) {
+                        return Err((
+                            "capture_failed".to_string(),
+                            format!(
+                                "fleet capture refused because descriptor discovery failed: \
+                                 {details}; durable refusal alarm failed: {error}"
+                            ),
+                        ));
+                    }
                     return Err((
                         "capture_failed".to_string(),
                         format!(
@@ -14800,6 +14842,122 @@ mod tests {
             .unwrap();
         assert_eq!(alpha["entries"], json!(1));
         assert_eq!(alpha["capturable"], json!(1));
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[test]
+    fn a_successful_healthy_fleet_keeps_the_capture_refusal_field_present_and_null() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
+
+        state
+            .backup_run(&json!({"captureOnly": true}))
+            .expect("healthy fleet capture");
+        let status = state.status(&json!({}));
+        assert_eq!(
+            status
+                .as_object()
+                .unwrap()
+                .get("captureRefusal")
+                .expect("captureRefusal must remain present when it is null"),
+            &serde_json::Value::Null
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[test]
+    fn an_unresolved_capture_refusal_survives_a_store_reopen_with_its_diagnosis() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
+        write_fleet_descriptor(&data_home, "beta", "{");
+
+        for expected_count in 1..=2 {
+            let error = state.backup_run(&json!({"captureOnly": true})).unwrap_err();
+            assert_eq!(error.0, "capture_failed");
+            assert!(error.1.contains("beta"), "{}", error.1);
+            assert_eq!(
+                state.status(&json!({}))["captureRefusal"]["count"],
+                json!(expected_count)
+            );
+        }
+        let before_reopen = state
+            .status(&json!({}))
+            .as_object()
+            .unwrap()
+            .get("captureRefusal")
+            .expect("captureRefusal status field")
+            .clone();
+        assert_eq!(before_reopen["state"], json!("unresolved"));
+        assert_eq!(before_reopen["lastRefusalAfterGeneration"], json!(null));
+        assert_eq!(before_reopen["lastSuccessfulGeneration"], json!(null));
+        assert!(before_reopen["lastRefusedUnix"].as_i64().unwrap() > 0);
+        assert_eq!(before_reopen["modules"][0]["module"], json!("beta"));
+        assert!(before_reopen["modules"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("descriptor rejected"));
+
+        drop(state);
+        let (_, reopened) = ceremony_test_state_at(data_home.join("engram"));
+        assert_eq!(
+            reopened
+                .status(&json!({}))
+                .as_object()
+                .unwrap()
+                .get("captureRefusal")
+                .expect("reopened captureRefusal status field"),
+            &before_reopen
+        );
+
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[test]
+    fn a_successful_generation_resolves_but_does_not_clear_the_capture_refusal_latch() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
+        let before = state
+            .backup_run(&json!({"captureOnly": true}))
+            .expect("initial healthy capture")["generation"]
+            .as_u64()
+            .unwrap();
+        write_fleet_descriptor(&data_home, "beta", "{");
+
+        state
+            .backup_run(&json!({"captureOnly": true}))
+            .expect_err("malformed beta descriptor must refuse the fleet");
+        let unresolved = &state.status(&json!({}))["captureRefusal"];
+        assert_eq!(unresolved["state"], json!("unresolved"));
+        assert_eq!(unresolved["lastRefusalAfterGeneration"], json!(before));
+        assert_eq!(unresolved["lastSuccessfulGeneration"], json!(before));
+
+        write_fleet_module(&data_home, "beta", "beta/state", 0x22);
+        let after = state
+            .backup_run(&json!({"captureOnly": true}))
+            .expect("fixed fleet capture")["generation"]
+            .as_u64()
+            .unwrap();
+        assert!(after > before);
+        let status = state.status(&json!({}));
+        let resolved = status
+            .as_object()
+            .unwrap()
+            .get("captureRefusal")
+            .expect("resolved captureRefusal remains present");
+        assert_eq!(resolved["state"], json!("resolved"));
+        assert_eq!(resolved["count"], json!(1));
+        assert_eq!(resolved["lastRefusalAfterGeneration"], json!(before));
+        assert_eq!(resolved["lastSuccessfulGeneration"], json!(after));
+        assert_eq!(resolved["modules"][0]["module"], json!("beta"));
+        assert!(resolved["modules"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("descriptor rejected"));
 
         drop(state);
         let _ = std::fs::remove_dir_all(data_home);
