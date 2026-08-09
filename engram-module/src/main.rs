@@ -10673,16 +10673,21 @@ fn gc_quarantine_due(now_unix: u64, completed_at_unix: i64) -> bool {
     now_unix.saturating_sub(completed_at_unix as u64) >= GC_QUARANTINE_INTERVAL_SECS
 }
 
-/// Publish at most one healthy staged generation, continuing past plans that
-/// delete themselves as unpublishable. Keeping the walk here makes the queue
-/// progress rule directly testable without waiting for the five-minute ticker.
+/// Publish at most one healthy staged generation, preferring the freshest
+/// snapshot while continuing past plans that delete themselves as unpublishable.
+/// Keeping the walk here makes the queue progress rule directly testable without
+/// waiting for the five-minute ticker.
 async fn drain_staged_backlog(state: Arc<EngramState>, publish_params: serde_json::Value) {
     let unpublished = state
         .store
         .as_ref()
         .and_then(|store| store.list_unpublished_generations().ok())
         .unwrap_or_default();
-    for row in unpublished {
+    // The store API stays oldest-first for its sweep and inspection callers.
+    // Reverse only this recovery walk so a successful publish preserves the
+    // freshest sibling, while typed self-healing failures still expose older
+    // viable work instead of pinning the backpressure gate.
+    for row in unpublished.into_iter().rev() {
         let drain_state = Arc::clone(&state);
         let seq = row.device_seq;
         let mut params = publish_params.clone();
@@ -10812,7 +10817,7 @@ async fn scheduler_loop(state: Arc<EngramState>) {
             .as_ref()
             .and_then(|s| s.unpublished_count().ok())
             .unwrap_or(0);
-        // Drain ANY backlog (>=1) every tick, oldest-first, independently of
+        // Drain ANY backlog (>=1) every tick, newest-first, independently of
         // the capture-backpressure threshold. A generation that staged but did
         // not publish inline (a transient publish failure, or one stranded by a
         // publish outage) would otherwise wait for the next cadence-driven
@@ -10867,15 +10872,13 @@ async fn scheduler_loop(state: Arc<EngramState>) {
                 }
             }
             if can_publish {
-                // Drain OLDEST-first: backup_publish with no generation targets
-                // the NEWEST unpublished (query_generation is DESC), which would
-                // retry a healthy fresh capture forever while the broken older
-                // generations (poisoned dedup pins) pin the count. Walk the
-                // backlog ascending; a stale_dedup_plan failure self-deletes its
-                // generation (publish_generation's self-heal) and the walk moves
-                // on; any other outcome stops the walk for this tick (a healthy
-                // gen published and drained, or a transient failure to retry
-                // next tick). Either way the count makes progress.
+                // Prefer the freshest complete snapshot: publishing any sibling
+                // makes the others stale, so starting newest-first prevents an
+                // outage recovery from discarding data captured later. A bare
+                // newest-only retry can still wedge behind an unpublishable plan,
+                // so the drain continues past typed stale_dedup_plan failures
+                // after their existing self-heal removes the broken generation.
+                // A successful publish or any transient failure stops this tick.
                 drain_staged_backlog(Arc::clone(&state), json!({})).await;
             }
             // Re-check after draining: capture stays gated at >=3 (backpressure
@@ -17405,7 +17408,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scheduler_drain_publishes_newer_work_after_oldest_reservation_turns_terminal() {
+    async fn scheduler_drain_skips_terminal_newest_and_publishes_next_newest_viable_snapshot() {
         let (path, state, source, descriptor) = backup_test_fixture();
         let ks = state.enrollment().unwrap();
         let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
@@ -17431,15 +17434,32 @@ mod tests {
         let state = Arc::new(state);
         drain_staged_backlog(Arc::clone(&state), cloud.params()).await;
 
+        let reservations = cloud.reservations.lock().unwrap();
+        assert_eq!(
+            reservations.rows.get(&(generations[2].pub_id, 0)),
+            Some(&3),
+            "the newest generation must be the terminal reservation"
+        );
+        assert_eq!(
+            reservations.rows.get(&(generations[1].pub_id, 0)),
+            Some(&0),
+            "the drain must continue to the next-newest viable generation"
+        );
+        assert!(
+            !reservations.rows.contains_key(&(generations[0].pub_id, 0)),
+            "the drain must stop after the first successful publish"
+        );
+        drop(reservations);
+
         assert!(
             state
                 .store
                 .as_ref()
                 .unwrap()
-                .generation(Some(generations[0].device_seq))
+                .generation(Some(generations[2].device_seq))
                 .unwrap()
                 .is_none(),
-            "the oldest terminal generation must self-delete"
+            "the terminal newest generation must self-delete"
         );
         assert!(
             state
@@ -17449,17 +17469,27 @@ mod tests {
                 .generation(Some(generations[1].device_seq))
                 .unwrap()
                 .is_some_and(|generation| generation.published),
-            "the same oldest-first walk must continue and publish newer work"
+            "the next-newest viable generation must become the published head"
+        );
+        assert!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .generation(Some(generations[0].device_seq))
+                .unwrap()
+                .is_none(),
+            "the older sibling must be swept after publication"
         );
         assert_eq!(
             state.store.as_ref().unwrap().unpublished_count().unwrap(),
             0,
-            "publishing the newer generation sweeps its now-stale sibling and releases backpressure"
+            "the terminal skip and successful publish must release backpressure"
         );
         assert_eq!(
             cloud.reservation_request_count(),
             2,
-            "the walk must reserve the generation after the terminal one"
+            "the drain must reserve the generation after the terminal one"
         );
 
         drop(state);
@@ -17682,60 +17712,124 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
-    /// Test 6 (Bug 1, scheduler input): unpublished_count drains to 0 after
-    /// a publish sweeps the stale backlog (the scheduler backpressure input).
-    #[test]
-    fn unpublished_count_drains_after_publish_sweeps_stale_backlog() {
+    /// Every staged sibling is a complete snapshot. A successful drain may sweep
+    /// siblings, but only when the published snapshot covers every entry they did.
+    #[tokio::test]
+    async fn drain_never_deletes_staged_coverage_absent_from_the_published_head() {
         let (path, state, source, descriptor) = backup_test_fixture();
         let ks = state.enrollment().unwrap();
         let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
-        let jwt_path = path.join("account.jwt");
-        std::fs::write(&jwt_path, "fresh-jwt").unwrap();
         let capture = json!({
             "descriptorPath": descriptor,
             "sourceRoot": source,
-            "workerUrl": cloud.base_url,
-            "jwtPath": jwt_path,
             "captureOnly": true,
         });
 
-        // Stage a backlog: gen 1, 2, 3, all unpublished (each captured while
-        // publish was blocked, all with expected_head = None).
-        for _ in 0..3 {
-            state.backup_run(&capture).unwrap();
+        state.backup_run(&capture).unwrap();
+        state.store.as_ref().unwrap().clear_dedup_map().unwrap();
+
+        std::fs::create_dir_all(source.join("second-tree")).unwrap();
+        std::fs::write(source.join("second-tree/data.bin"), vec![0x6b; 64_000]).unwrap();
+        std::fs::write(
+            &descriptor,
+            r#"{"schema_version":1,"module_id":"configs","entries":[
+                {"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"},
+                {"entry_id":"configs/second-tree","class":"portable","mechanism":"filetree","path":"second-tree"}
+            ]}"#,
+        )
+        .unwrap();
+        state.backup_run(&capture).unwrap();
+        state.store.as_ref().unwrap().clear_dedup_map().unwrap();
+
+        std::fs::create_dir_all(source.join("third-tree")).unwrap();
+        std::fs::write(source.join("third-tree/data.bin"), vec![0x7c; 32_000]).unwrap();
+        std::fs::write(
+            &descriptor,
+            r#"{"schema_version":1,"module_id":"configs","entries":[
+                {"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"},
+                {"entry_id":"configs/second-tree","class":"portable","mechanism":"filetree","path":"second-tree"},
+                {"entry_id":"configs/third-tree","class":"portable","mechanism":"filetree","path":"third-tree"}
+            ]}"#,
+        )
+        .unwrap();
+        state.backup_run(&capture).unwrap();
+
+        let store = state.store.as_ref().unwrap();
+        let generations = store.list_unpublished_generations().unwrap();
+        assert_eq!(generations.len(), 3, "the drain starts at backpressure");
+        assert_eq!(
+            generations
+                .iter()
+                .map(|generation| generation.entry_count)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "the staged snapshots must have distinguishable coverage"
+        );
+
+        let mut staged_coverage = std::collections::BTreeMap::new();
+        for generation in &generations {
+            let bmk = ks.bmk_for_epoch(generation.key_epoch).unwrap();
+            let staging = engram_core::staging::Staging {
+                bmk: &bmk,
+                account_id: ks.account_id,
+                keyset_id: ks.keyset_id,
+                key_epoch: generation.key_epoch,
+                dir: path.join("staging").join(hex16(&generation.pub_id)),
+            };
+            staged_coverage.insert(
+                generation.device_seq,
+                staging
+                    .resume()
+                    .unwrap()
+                    .entries
+                    .into_keys()
+                    .collect::<std::collections::BTreeSet<_>>(),
+            );
         }
-        assert_eq!(
-            state.store.as_ref().unwrap().unpublished_count().unwrap(),
-            3,
-            "backlog of 3 staged-unpublished before publish"
-        );
 
-        // Publish gen 1. The post-publish sweep retires gens 2 and 3 (both
-        // stale: expected_head = None ≠ gen 1's manifest). Only gen 1
-        // remains, now published → unpublished_count drains to 0.
-        let gen1 = state
-            .store
-            .as_ref()
+        cloud.follow_manifest_cas_head();
+        let state = Arc::new(state);
+        drain_staged_backlog(Arc::clone(&state), cloud.params()).await;
+
+        let store = state.store.as_ref().unwrap();
+        let published = store
+            .newest_published_generation()
             .unwrap()
-            .unpublished_generation(Some(1))
-            .unwrap()
-            .unwrap();
-        cloud.set_head(ks.device_pseudonym, gen1.commit_hash);
-        state
-            .backup_publish(&json!({
-                "workerUrl": cloud.base_url,
-                "jwtPath": jwt_path,
-                "generation": gen1.device_seq,
-            }))
-            .unwrap();
+            .expect("the viable backlog must publish one snapshot");
+        let published_coverage = staged_coverage
+            .get(&published.device_seq)
+            .expect("the published generation came from the staged backlog");
+        let mut swept = 0;
+        for generation in &generations {
+            if store
+                .generation(Some(generation.device_seq))
+                .unwrap()
+                .is_some()
+            {
+                continue;
+            }
+            swept += 1;
+            let deleted_coverage = staged_coverage.get(&generation.device_seq).unwrap();
+            let absent = deleted_coverage
+                .difference(published_coverage)
+                .cloned()
+                .collect::<Vec<_>>();
+            assert!(
+                absent.is_empty(),
+                "swept generation {} covered entries absent from published generation {}: {absent:?}",
+                generation.device_seq,
+                published.device_seq
+            );
+        }
+        assert_eq!(swept, 2, "the successful publish must sweep both siblings");
         assert_eq!(
-            state.store.as_ref().unwrap().unpublished_count().unwrap(),
+            store.unpublished_count().unwrap(),
             0,
-            "unpublished_count must drain to 0 after publish sweeps stale backlog"
+            "the safe sweep must release scheduler backpressure"
         );
 
-        drop(cloud);
         drop(state);
+        drop(cloud);
         let _ = std::fs::remove_dir_all(path);
     }
 
@@ -18925,6 +19019,7 @@ mod tests {
         rows: std::collections::HashMap<([u8; 16], u32), u8>,
         forced_states: std::collections::VecDeque<u8>,
         request_count: usize,
+        follow_manifest_cas_head: bool,
     }
 
     type SimReservations = std::sync::Arc<std::sync::Mutex<SimReservationState>>;
@@ -19264,6 +19359,14 @@ mod tests {
 
         fn reservation_request_count(&self) -> usize {
             self.reservations.lock().unwrap().request_count
+        }
+
+        /// Make an accepted manifest compare-and-swap advance the simulated
+        /// published head. Tests with a predetermined head can still seed the
+        /// readback, while ordering tests can compare coverage without choosing
+        /// the winning generation in advance.
+        fn follow_manifest_cas_head(&self) {
+            self.reservations.lock().unwrap().follow_manifest_cas_head = true;
         }
 
         fn state_request_count(&self) -> usize {
@@ -20044,6 +20147,36 @@ mod tests {
                             response
                         }
                     }
+                }
+                Some(operation)
+                    if operation == engram_core::signed_req::Operation::ManifestHeadCas as u8 =>
+                {
+                    let signed_len = body
+                        .get(..4)
+                        .and_then(|prefix| prefix.try_into().ok())
+                        .map(u32::from_le_bytes)
+                        .map(|length| length as usize)
+                        .unwrap_or(0);
+                    let op = body.get(4 + signed_len..).unwrap_or_default();
+                    if reservations.lock().unwrap().follow_manifest_cas_head {
+                        let expected_ref_len = match op.get(36) {
+                            Some(0) => Some(0),
+                            Some(1) => Some(53),
+                            _ => None,
+                        };
+                        if let Some(new_ref_start) =
+                            expected_ref_len.map(|length| 37usize.saturating_add(length))
+                        {
+                            let device = op.get(..16).and_then(|value| value.try_into().ok());
+                            let commit = op
+                                .get(new_ref_start + 16..new_ref_start + 48)
+                                .and_then(|value| value.try_into().ok());
+                            if let (Some(device), Some(commit)) = (device, commit) {
+                                *head.lock().unwrap() = Some((device, commit));
+                            }
+                        }
+                    }
+                    (200, br#"{"ok":"head_cas"}"#.to_vec())
                 }
                 Some(1) => {
                     let head = chain
