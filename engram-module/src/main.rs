@@ -7227,6 +7227,7 @@ impl EngramState {
                 if let Some(error) = discovery.error {
                     return Err(("capture_failed".to_string(), error));
                 }
+                let mut invalid_descriptors = Vec::new();
                 for found in discovery.modules {
                     match found {
                         fleet::ModuleCatalog::Enrolled {
@@ -7244,16 +7245,28 @@ impl EngramState {
                             }
                         }
                         fleet::ModuleCatalog::Invalid { module_id, error } => {
-                            // Continue capturing healthy modules, but log this rejection because
-                            // the scheduler's success message omits fleet reply details.
                             eprintln!(
                                 "engram: rejected fleet descriptor for module {module_id}: {error}"
                             );
                             fleet_status.push(json!({
                                 "module": module_id, "status": "invalid", "error": error,
                             }));
+                            invalid_descriptors.push((module_id, error));
                         }
                     }
+                }
+                if !invalid_descriptors.is_empty() {
+                    let details = invalid_descriptors
+                        .iter()
+                        .map(|(module_id, error)| format!("{module_id}: {error}"))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    return Err((
+                        "capture_failed".to_string(),
+                        format!(
+                            "fleet capture refused because descriptor discovery failed: {details}"
+                        ),
+                    ));
                 }
                 if capture_set.is_empty() {
                     return Err((
@@ -14783,6 +14796,108 @@ mod tests {
 
         drop(state);
         let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn malformed_descriptor_in_two_module_fleet_refuses_before_staging_or_generation() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
+        write_fleet_descriptor(&data_home, "beta", "{");
+
+        let error = state.backup_run(&json!({"captureOnly": true})).unwrap_err();
+        assert_eq!(error.0, "capture_failed");
+        assert!(error.1.contains("beta"), "{}", error.1);
+        assert!(error.1.contains("descriptor rejected"), "{}", error.1);
+        assert!(state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation(None)
+            .unwrap()
+            .is_none());
+        let staging_root = state.keystore.as_ref().unwrap().data_dir().join("staging");
+        assert_eq!(
+            std::fs::read_dir(staging_root)
+                .map(|entries| entries.count())
+                .unwrap_or(0),
+            0,
+            "descriptor refusal must happen before staging plaintext exists"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_descriptor_metadata_is_invalid_and_refuses_fleet_capture() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
+        write_fleet_module(&data_home, "beta", "beta/state", 0x22);
+        let beta_dir = data_home.join("beta");
+        let mut unreadable = UnreadablePathGuard::new(&beta_dir);
+
+        let discovery = fleet::discover(&data_home);
+        assert_eq!(discovery.error, None);
+        assert!(
+            discovery.modules.iter().any(|module| matches!(
+                module,
+                fleet::ModuleCatalog::Invalid { module_id, error }
+                    if module_id == "beta" && error.contains("descriptor metadata")
+            )),
+            "permission uncertainty must be invalid, not not-enrolled: {:?}",
+            discovery.modules
+        );
+
+        let error = state.backup_run(&json!({"captureOnly": true})).unwrap_err();
+        assert_eq!(error.0, "capture_failed");
+        assert!(error.1.contains("beta"), "{}", error.1);
+        assert!(error.1.contains("descriptor metadata"), "{}", error.1);
+        assert!(state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation(None)
+            .unwrap()
+            .is_none());
+        let staging_root = state.keystore.as_ref().unwrap().data_dir().join("staging");
+        assert_eq!(
+            std::fs::read_dir(staging_root)
+                .map(|entries| entries.count())
+                .unwrap_or(0),
+            0,
+            "descriptor refusal must happen before staging plaintext exists"
+        );
+
+        unreadable.restore();
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[test]
+    fn module_without_descriptor_is_skipped_without_refusing_healthy_fleet() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
+        std::fs::create_dir_all(data_home.join("bare")).unwrap();
+
+        let result = state.backup_run(&json!({"captureOnly": true})).unwrap();
+        assert_eq!(result["entries"], json!(1));
+        assert!(result["fleet"].as_array().unwrap().iter().any(|module| {
+            module["module"] == json!("bare") && module["status"] == json!("not_enrolled")
+        }));
+        assert_eq!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .list_unpublished_generations()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
     }
 
     #[test]
