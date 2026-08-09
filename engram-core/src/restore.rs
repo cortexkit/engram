@@ -705,7 +705,26 @@ impl RestoreRun<'_> {
             }
         }
 
-        if live.is_dir() {
+        let live_is_dir = match fs::metadata(live) {
+            Ok(metadata) if metadata.is_dir() => true,
+            Ok(_) => {
+                return Err(RestoreError::TargetRead {
+                    path: live.clone(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::NotADirectory,
+                        "restore target is not a directory",
+                    ),
+                })
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(source) => {
+                return Err(RestoreError::TargetRead {
+                    path: live.clone(),
+                    source,
+                })
+            }
+        };
+        if live_is_dir {
             let mut stack = vec![live.clone()];
             while let Some(dir) = stack.pop() {
                 for e in fs::read_dir(&dir)? {
@@ -1638,13 +1657,13 @@ mod safety_tests {
     }
 
     #[cfg(unix)]
-    struct UnreadableFileGuard {
+    struct UnreadablePathGuard {
         path: std::path::PathBuf,
         permissions: Option<std::fs::Permissions>,
     }
 
     #[cfg(unix)]
-    impl UnreadableFileGuard {
+    impl UnreadablePathGuard {
         fn new(path: &std::path::Path) -> Self {
             use std::os::unix::fs::PermissionsExt;
 
@@ -1664,7 +1683,7 @@ mod safety_tests {
     }
 
     #[cfg(unix)]
-    impl Drop for UnreadableFileGuard {
+    impl Drop for UnreadablePathGuard {
         fn drop(&mut self) {
             if let Some(permissions) = self.permissions.take() {
                 let _ = fs::set_permissions(&self.path, permissions);
@@ -1784,7 +1803,7 @@ mod safety_tests {
         };
         let mut journal = MemJournal(BTreeMap::new());
         run.prepare(&entries, &mut journal).unwrap();
-        let mut unreadable = UnreadableFileGuard::new(&target);
+        let mut unreadable = UnreadablePathGuard::new(&target);
 
         let error = run
             .plan_entry("e")
@@ -1803,6 +1822,73 @@ mod safety_tests {
             other => panic!("unexpected planning error: {other:?}"),
         }
         assert_eq!(fs::read(&target).unwrap(), original);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_live_tree_metadata_refuses_to_skip_delete_planning() {
+        let source = MemSource(HashMap::new());
+        let entries = vec![entry("e", vec![])];
+        let work = tempdir("unreadable-tree-plan-work");
+        let live_parent = tempdir("unreadable-tree-plan-live");
+        let live = live_parent.join("live");
+        fs::create_dir_all(&live).unwrap();
+        let live_only = live.join("extra");
+        fs::write(&live_only, b"user-only bytes").unwrap();
+
+        let run = RestoreRun {
+            targets: BTreeMap::from([("e".to_string(), live.clone())]),
+            work_dir: work,
+            source: &source,
+            retain_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut journal).unwrap();
+        let mut unreadable = UnreadablePathGuard::new(&live_parent);
+
+        let error = run
+            .plan_entry("e")
+            .expect_err("unknown live-tree metadata cannot mean no deletions");
+        unreadable.restore();
+
+        match error {
+            RestoreError::TargetRead { path, source } => {
+                assert_eq!(path, live);
+                assert_eq!(source.kind(), std::io::ErrorKind::PermissionDenied);
+                assert!(
+                    source.raw_os_error().is_some(),
+                    "the original metadata failure must remain available"
+                );
+            }
+            other => panic!("unexpected planning error: {other:?}"),
+        }
+        assert_eq!(fs::read(&live_only).unwrap(), b"user-only bytes");
+    }
+
+    #[test]
+    fn non_directory_live_target_is_refused_with_its_path_and_reason() {
+        let source = MemSource(HashMap::new());
+        let entries = vec![entry("e", vec![])];
+        let work = tempdir("non-directory-plan-work");
+        let live = tempdir("non-directory-plan-live").join("live");
+        fs::write(&live, b"not a tree").unwrap();
+
+        let run = RestoreRun {
+            targets: BTreeMap::from([("e".to_string(), live.clone())]),
+            work_dir: work,
+            source: &source,
+            retain_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut journal).unwrap();
+
+        match run.plan_entry("e").unwrap_err() {
+            RestoreError::TargetRead { path, source } => {
+                assert_eq!(path, live);
+                assert_eq!(source.kind(), std::io::ErrorKind::NotADirectory);
+            }
+            other => panic!("unexpected planning error: {other:?}"),
+        }
     }
 
     /// plan_entry reports add/replace/delete/unchanged without touching the

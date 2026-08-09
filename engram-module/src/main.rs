@@ -13052,14 +13052,44 @@ mod tests {
         (path, state, generation.device_seq, target_root, live_entry)
     }
 
+    fn empty_restore_safety_fixture() -> (
+        std::path::PathBuf,
+        EngramState,
+        u64,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        std::fs::remove_file(source.join("tree/data.bin")).unwrap();
+        state
+            .backup_run(&json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
+            .unwrap();
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        let target_root = path.join("restore-target");
+        let live_entry = target_root.join("configs_tree");
+        std::fs::create_dir_all(&live_entry).unwrap();
+        std::fs::write(live_entry.join("extra"), b"newer live data").unwrap();
+        (path, state, generation.device_seq, target_root, live_entry)
+    }
+
     #[cfg(unix)]
-    struct UnreadableFileGuard {
+    struct UnreadablePathGuard {
         path: std::path::PathBuf,
         permissions: Option<std::fs::Permissions>,
     }
 
     #[cfg(unix)]
-    impl UnreadableFileGuard {
+    impl UnreadablePathGuard {
         fn new(path: &std::path::Path) -> Self {
             use std::os::unix::fs::PermissionsExt;
 
@@ -13079,7 +13109,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    impl Drop for UnreadableFileGuard {
+    impl Drop for UnreadablePathGuard {
         fn drop(&mut self) {
             if let Some(permissions) = self.permissions.take() {
                 let _ = std::fs::set_permissions(&self.path, permissions);
@@ -13304,7 +13334,7 @@ mod tests {
         let target = live_entry.join("data.bin");
         let original = b"the user's only original";
         std::fs::write(&target, original).unwrap();
-        let mut unreadable = UnreadableFileGuard::new(&target);
+        let mut unreadable = UnreadablePathGuard::new(&target);
 
         let error = state
             .restore_run(&json!({
@@ -13335,7 +13365,7 @@ mod tests {
         let target = live_entry.join("data.bin");
         let original = b"the user's dry-run original";
         std::fs::write(&target, original).unwrap();
-        let mut unreadable = UnreadableFileGuard::new(&target);
+        let mut unreadable = UnreadablePathGuard::new(&target);
 
         let error = state
             .restore_run(&json!({
@@ -13350,6 +13380,93 @@ mod tests {
         assert_unreadable_target_error(&error, &target);
         assert_eq!(std::fs::read(&target).unwrap(), original);
         assert_restore_work_root_empty(&path);
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_live_tree_refuses_restore_and_preserves_live_only_bytes() {
+        let (path, state, generation, target_root, live_entry) = empty_restore_safety_fixture();
+        let live_only = live_entry.join("extra");
+        let mut unreadable = UnreadablePathGuard::new(&target_root);
+
+        let error = state
+            .restore_run(&json!({
+                "generation": generation,
+                "targetRoot": target_root,
+                "keepBackup": false,
+                "captureOnly": true,
+            }))
+            .expect_err("unknown live-tree metadata must stop restore before installation");
+        unreadable.restore();
+
+        assert_unreadable_target_error(&error, &live_entry);
+        assert_eq!(
+            std::fs::read(&live_only).unwrap(),
+            b"newer live data",
+            "planning refusal must preserve the live-only bytes"
+        );
+        assert_restore_work_root_empty(&path);
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_live_tree_makes_dry_run_fail_with_path_and_reason() {
+        let (path, state, generation, target_root, live_entry) = empty_restore_safety_fixture();
+        let live_only = live_entry.join("extra");
+        let mut unreadable = UnreadablePathGuard::new(&target_root);
+
+        let error = state
+            .restore_run(&json!({
+                "generation": generation,
+                "targetRoot": target_root,
+                "dryRun": true,
+                "captureOnly": true,
+            }))
+            .expect_err("a dry run cannot report a plan for unknown live-tree metadata");
+        unreadable.restore();
+
+        assert_unreadable_target_error(&error, &live_entry);
+        assert_eq!(std::fs::read(&live_only).unwrap(), b"newer live data");
+        assert_restore_work_root_empty(&path);
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn absent_live_tree_restores_without_overwrite_or_delete_plan() {
+        let (path, state, generation, target_root, live_entry) = restore_safety_fixture(false);
+        std::fs::remove_dir_all(&target_root).unwrap();
+
+        let result = state
+            .restore_run(&json!({
+                "generation": generation,
+                "targetRoot": target_root,
+                "captureOnly": true,
+            }))
+            .unwrap();
+
+        assert_eq!(
+            result["plan"],
+            json!([{
+                "entry": "configs/tree",
+                "path": "data.bin",
+                "action": "add",
+                "bytes": 96_000,
+            }]),
+            "an absent live tree plans the restored file as an addition"
+        );
+        assert_eq!(
+            std::fs::read(live_entry.join("data.bin")).unwrap(),
+            vec![0x5a; 96_000],
+            "the ordinary first restore must install without overwrite consent"
+        );
 
         drop(state);
         let _ = std::fs::remove_dir_all(path);
