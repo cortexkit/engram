@@ -10766,33 +10766,41 @@ fn upload_progress_path(
         .join(format!("uploaded-{pub_id}-{attempt}.hex"))
 }
 
-/// Maximum number of consecutive five-minute ticks on which upload progress
-/// may suppress a due capture. A 16,626-object generation at the observed
-/// healthy rate of about 600 objects per tick needs 27.7, rounded up to 28,
-/// ticks. Thirty-six ticks allow eight ticks (40 minutes) of margin and cap the
-/// suppression at three hours without relying on a configurable threshold.
+/// Maximum consecutive five-minute ticks without upload progress before a due
+/// capture resumes. Three idle ticks times five minutes is a 15-minute stall
+/// budget. Any advancing tick resets this budget, so a healthy upload is not
+/// interrupted merely because it is slow.
+///
+/// A second, independent ceiling bounds continuous capture suppression at 144
+/// ticks times five minutes, or 12 hours. The largest measured healthy upload
+/// takes about 3.5 hours; 12 hours is an order-of-magnitude backstop chosen far
+/// above that observation, not a completion estimate derived from an object rate.
+/// The stalled-time bound catches a dead upload quickly, while this absolute bound
+/// catches a dying upload that makes negligible progress forever.
 ///
 /// A projected-completion predicate would react more sharply to a trickle, but
 /// its observed rate is unstable enough to move materially between consecutive
-/// readings. The absolute ceiling needs only one integer and remains predictable
-/// when the network degrades. The cost is explicit: while capture is suppressed,
-/// no new data is protected. A healthy large upload therefore creates roughly a
-/// 2.3-hour blind window on the measured machine, with a hard three-hour limit.
+/// readings. These ceilings need only tick counts and do not inherit that unstable
+/// rate. The cost is explicit: while capture is suppressed, no new data is
+/// protected. A dead upload can delay capture by at most three idle ticks (15
+/// minutes), and a continuously trickling upload by at most 144 ticks (12 hours).
 ///
-/// The newest-first drain is still the coverage-safe order: publishing an older
-/// snapshot can sweep a newer sibling that covers additional entries. Its missing
-/// input is sunk upload progress, which means snapshots cease to be interchangeable
-/// after thousands of confirmed objects. Capture gating preserves the drain order;
-/// any future drain policy should add uploaded progress as an input rather than
-/// merely reverse the order.
-const MAX_CONSECUTIVE_UPLOAD_PROGRESS_DEFERRALS: u32 = 36;
+/// Drain the newest snapshot first because publishing an older snapshot can
+/// also remove a newer snapshot that covers additional entries. This ordering
+/// preserves coverage, but it does not account for upload progress: after many
+/// objects have been confirmed, snapshots are no longer interchangeable. Keep
+/// capture gating tied to that progress; any future drain policy should consider
+/// confirmed progress rather than simply reversing the order.
+const MAX_CONSECUTIVE_STALLED_UPLOAD_TICKS: u32 = 3;
+const MAX_CONTINUOUS_UPLOAD_SUPPRESSION_TICKS: u32 = 144;
 
 /// Sidecar line counts observed on the previous scheduler tick, keyed by the
 /// publication identity that owns the sidecar.
 #[derive(Default)]
 struct StagedUploadProgress {
     line_counts: std::collections::HashMap<[u8; 16], u64>,
-    consecutive_progress_ticks: u32,
+    consecutive_stalled_ticks: u32,
+    continuous_suppression_ticks: u32,
     ceiling_reached: bool,
     last_published_generation: Option<u64>,
 }
@@ -10801,31 +10809,36 @@ impl StagedUploadProgress {
     fn should_defer_capture(&mut self, state: &EngramState) -> bool {
         let Some(store) = state.store.as_ref() else {
             self.line_counts.clear();
-            self.consecutive_progress_ticks = 0;
+            self.consecutive_stalled_ticks = 0;
+            self.continuous_suppression_ticks = 0;
             self.ceiling_reached = false;
             self.last_published_generation = None;
             return false;
         };
         let Ok(stats) = store.generation_stats() else {
             self.line_counts.clear();
-            self.consecutive_progress_ticks = 0;
+            self.consecutive_stalled_ticks = 0;
+            self.continuous_suppression_ticks = 0;
             self.ceiling_reached = false;
             return false;
         };
         if stats.last_published != self.last_published_generation {
-            self.consecutive_progress_ticks = 0;
+            self.consecutive_stalled_ticks = 0;
+            self.continuous_suppression_ticks = 0;
             self.ceiling_reached = false;
             self.last_published_generation = stats.last_published;
         }
         let Some(keystore) = state.keystore.as_ref() else {
             self.line_counts.clear();
-            self.consecutive_progress_ticks = 0;
+            self.consecutive_stalled_ticks = 0;
+            self.continuous_suppression_ticks = 0;
             self.ceiling_reached = false;
             return false;
         };
         let Ok(generations) = store.list_unpublished_generations() else {
             self.line_counts.clear();
-            self.consecutive_progress_ticks = 0;
+            self.consecutive_stalled_ticks = 0;
+            self.continuous_suppression_ticks = 0;
             self.ceiling_reached = false;
             return false;
         };
@@ -10846,20 +10859,31 @@ impl StagedUploadProgress {
         });
         self.line_counts = current;
         if self.ceiling_reached {
+            // After either limit is reached, keep capture open until a publish
+            // advances last_published_generation. Clearing this latch on a
+            // non-advancing tick would let later trickle progress suppress
+            // capture for another full window.
             return false;
         }
-        if !advanced {
-            self.consecutive_progress_ticks = 0;
-            return false;
+        if advanced {
+            self.consecutive_stalled_ticks = 0;
+        } else {
+            if !self.line_counts.values().any(|count| *count > 0) {
+                self.consecutive_stalled_ticks = 0;
+                self.continuous_suppression_ticks = 0;
+                return false;
+            }
+            self.consecutive_stalled_ticks += 1;
+            if self.consecutive_stalled_ticks >= MAX_CONSECUTIVE_STALLED_UPLOAD_TICKS {
+                self.ceiling_reached = true;
+                return false;
+            }
         }
-        if self.consecutive_progress_ticks >= MAX_CONSECUTIVE_UPLOAD_PROGRESS_DEFERRALS {
-            // Once exhausted, the progress gate stays open until a publish
-            // changes last_published_generation. Otherwise an idle (not-due)
-            // ceiling tick could re-arm another full suppression window.
+        self.continuous_suppression_ticks += 1;
+        if self.continuous_suppression_ticks >= MAX_CONTINUOUS_UPLOAD_SUPPRESSION_TICKS {
             self.ceiling_reached = true;
             return false;
         }
-        self.consecutive_progress_ticks += 1;
         true
     }
 }
@@ -10921,15 +10945,16 @@ async fn capture_scheduler_tick<F>(
 ) where
     F: FnOnce(bool) -> serde_json::Value + Send + 'static,
 {
-    // Sample even on idle ticks so progress is measured between adjacent ticks.
-    // The tracker releases stalled uploads immediately and trickling uploads at
-    // the absolute ceiling, preventing either condition from starving capture.
+    // Check upload progress on every scheduler tick, including ticks when no
+    // capture is due: progress resets the stalled-tick counter, while no progress
+    // consumes it. After the budget permits capture, the latch stays open until
+    // a successful publication advances last_published.
     let defer_for_upload = upload_progress.should_defer_capture(&state);
     match engram_core::scheduler::decide(inputs) {
         engram_core::scheduler::Decision::RunFull if defer_for_upload => {
             eprintln!(
-                "engram scheduler: staged upload advanced since the previous tick; \
-                 skipping this capture within the bounded progress window"
+                "engram scheduler: staged upload is within its capture-suppression bounds; \
+                 skipping this capture while publication can still advance"
             );
         }
         engram_core::scheduler::Decision::RunFull => {
@@ -18003,6 +18028,18 @@ mod tests {
         }
     }
 
+    fn append_upload_progress_line(sidecar: &std::path::Path, marker: u8) {
+        use std::io::Write as _;
+
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(sidecar)
+            .unwrap();
+        writeln!(file, "{}", hex16(&[marker; 16])).unwrap();
+        file.sync_data().unwrap();
+    }
+
     #[tokio::test]
     async fn an_advancing_staged_upload_keeps_a_scheduler_tick_from_creating_a_second_generation() {
         let (path, state, source, descriptor) = backup_test_fixture();
@@ -18047,9 +18084,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_confirmed_object_per_scheduler_tick_creates_a_new_generation_after_the_ceiling() {
-        use std::io::Write as _;
-
+    async fn a_healthy_but_slow_upload_that_advances_one_object_per_tick_never_triggers_capture() {
         let (path, state, source, descriptor) = backup_test_fixture();
         let capture = json!({
             "descriptorPath": descriptor,
@@ -18069,14 +18104,8 @@ mod tests {
         assert!(!upload_progress.should_defer_capture(&state));
         let state = Arc::new(state);
 
-        for tick in 1..=MAX_CONSECUTIVE_UPLOAD_PROGRESS_DEFERRALS + 1 {
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&sidecar)
-                .unwrap();
-            writeln!(file, "{}", hex16(&[tick as u8; 16])).unwrap();
-            file.sync_data().unwrap();
+        for tick in 1..=40 {
+            append_upload_progress_line(&sidecar, tick);
             let capture = capture.clone();
             capture_scheduler_tick(
                 Arc::clone(&state),
@@ -18087,7 +18116,51 @@ mod tests {
             )
             .await;
 
-            let expected = if tick <= MAX_CONSECUTIVE_UPLOAD_PROGRESS_DEFERRALS {
+            assert_eq!(
+                state.store.as_ref().unwrap().unpublished_count().unwrap(),
+                1,
+                "tick {tick}: steady progress must keep the sole staged generation even beyond the removed total-time ceiling"
+            );
+        }
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn one_confirmed_object_per_scheduler_tick_releases_capture_at_the_absolute_backstop() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let capture = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+        state.backup_run(&capture).unwrap();
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        let sidecar = upload_progress_path(state.keystore.as_ref().unwrap(), &generation.pub_id, 0);
+        let mut upload_progress = StagedUploadProgress::default();
+        assert!(!upload_progress.should_defer_capture(&state));
+        let state = Arc::new(state);
+
+        for tick in 1..=MAX_CONTINUOUS_UPLOAD_SUPPRESSION_TICKS {
+            append_upload_progress_line(&sidecar, tick as u8);
+            let capture = capture.clone();
+            capture_scheduler_tick(
+                Arc::clone(&state),
+                &due_capture_inputs(),
+                false,
+                &mut upload_progress,
+                move |_| capture,
+            )
+            .await;
+
+            let expected = if tick < MAX_CONTINUOUS_UPLOAD_SUPPRESSION_TICKS {
                 1
             } else {
                 2
@@ -18095,9 +18168,121 @@ mod tests {
             assert_eq!(
                 state.store.as_ref().unwrap().unpublished_count().unwrap(),
                 expected,
-                "one new confirmed object on tick {tick} must not extend capture suppression past the absolute ceiling"
+                "tick {tick}: one confirmed object per tick must release capture exactly at the absolute backstop"
             );
         }
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_upload_releases_capture_at_the_idle_tick_ceiling() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let capture = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+        state.backup_run(&capture).unwrap();
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        let sidecar = upload_progress_path(state.keystore.as_ref().unwrap(), &generation.pub_id, 0);
+        let mut upload_progress = StagedUploadProgress::default();
+        assert!(!upload_progress.should_defer_capture(&state));
+        append_upload_progress_line(&sidecar, 1);
+        let state = Arc::new(state);
+
+        let capture_after_progress = capture.clone();
+        capture_scheduler_tick(
+            Arc::clone(&state),
+            &due_capture_inputs(),
+            false,
+            &mut upload_progress,
+            move |_| capture_after_progress,
+        )
+        .await;
+        assert_eq!(
+            state.store.as_ref().unwrap().unpublished_count().unwrap(),
+            1,
+            "an advancing upload must suppress capture before it stalls"
+        );
+
+        for idle_tick in 1..=MAX_CONSECUTIVE_STALLED_UPLOAD_TICKS {
+            let capture = capture.clone();
+            capture_scheduler_tick(
+                Arc::clone(&state),
+                &due_capture_inputs(),
+                false,
+                &mut upload_progress,
+                move |_| capture,
+            )
+            .await;
+
+            let expected = if idle_tick < MAX_CONSECUTIVE_STALLED_UPLOAD_TICKS {
+                1
+            } else {
+                2
+            };
+            assert_eq!(
+                state.store.as_ref().unwrap().unpublished_count().unwrap(),
+                expected,
+                "idle tick {idle_tick}: capture must resume exactly at the stalled-tick ceiling"
+            );
+        }
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn a_trickle_that_pauses_and_resumes_does_not_reset_the_reached_stall_ceiling() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        state
+            .backup_run(&json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
+            .unwrap();
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        let sidecar = upload_progress_path(state.keystore.as_ref().unwrap(), &generation.pub_id, 0);
+        let mut upload_progress = StagedUploadProgress::default();
+        assert!(!upload_progress.should_defer_capture(&state));
+
+        append_upload_progress_line(&sidecar, 1);
+        assert!(upload_progress.should_defer_capture(&state));
+        for idle_tick in 1..MAX_CONSECUTIVE_STALLED_UPLOAD_TICKS {
+            assert!(
+                upload_progress.should_defer_capture(&state),
+                "idle tick {idle_tick} must remain inside the stall budget"
+            );
+        }
+        assert!(
+            !upload_progress.should_defer_capture(&state),
+            "the last allowed idle tick must open capture"
+        );
+        assert!(
+            !upload_progress.should_defer_capture(&state),
+            "a further idle tick must not clear the reached ceiling"
+        );
+
+        append_upload_progress_line(&sidecar, 2);
+        assert!(
+            !upload_progress.should_defer_capture(&state),
+            "resumed trickle progress must not buy a fresh suppression window before publication"
+        );
 
         drop(state);
         let _ = std::fs::remove_dir_all(path);
