@@ -16,7 +16,7 @@
 //!   `-wal`/`-shm` files.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::backup::{Backup, StepResult};
@@ -33,6 +33,14 @@ pub enum DbCaptureError {
     IntegrityFailed(String),
     Stage(StageError),
     Io(std::io::Error),
+    PlaintextSnapshotCleanupFailed {
+        snapshot_dir: PathBuf,
+        source: std::io::Error,
+    },
+    CaptureAndCleanupFailed {
+        capture: Box<DbCaptureError>,
+        cleanup: Box<DbCaptureError>,
+    },
 }
 
 impl From<std::io::Error> for DbCaptureError {
@@ -101,6 +109,17 @@ fn integrity_check(db: &Path) -> Result<(), DbCaptureError> {
     Ok(())
 }
 
+fn remove_plaintext_snapshot_dir(snapshot_dir: &Path) -> Result<(), DbCaptureError> {
+    match fs::remove_dir_all(snapshot_dir) {
+        Ok(()) => Ok(()),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(DbCaptureError::PlaintextSnapshotCleanupFailed {
+            snapshot_dir: snapshot_dir.to_path_buf(),
+            source,
+        }),
+    }
+}
+
 impl Staging<'_> {
     /// Capture one WholeDb entry: snapshot → integrity check → chunk +
     /// seal via the normal staging path → DELETE the plaintext
@@ -130,10 +149,18 @@ impl Staging<'_> {
             Ok(vec![item])
         })();
 
-        // Delete-after-seal (and delete-after-failure): no plaintext
-        // snapshot survives this function.
-        let _ = fs::remove_dir_all(&snap_dir);
-        result
+        let cleanup = remove_plaintext_snapshot_dir(&snap_dir);
+        match (result, cleanup) {
+            (Ok(items), Ok(())) => Ok(items),
+            (Err(capture), Ok(())) => Err(capture),
+            (Ok(_), Err(cleanup)) => Err(cleanup),
+            // The capture error explains the discarded work; the cleanup error
+            // warns that the decrypted database may still be on disk.
+            (Err(capture), Err(cleanup)) => Err(DbCaptureError::CaptureAndCleanupFailed {
+                capture: Box::new(capture),
+                cleanup: Box::new(cleanup),
+            }),
+        }
     }
 }
 
@@ -210,6 +237,135 @@ mod tests {
             n += 1;
             n.to_le_bytes()
         }
+    }
+
+    #[cfg(unix)]
+    fn verify_snapshot_then_deny_cleanup(staging: &Staging<'_>) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let snapshot_dir = staging.dir.join("snapshot");
+        let snapshot = snapshot_dir.join("db-snapshot");
+        let connection = Connection::open_with_flags(&snapshot, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("the completed snapshot must be readable before cleanup is denied");
+        let integrity: String = connection
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .expect("the completed snapshot must pass its integrity check");
+        assert_eq!(integrity, "ok");
+        drop(connection);
+
+        fs::write(snapshot_dir.join("marker"), b"plaintext remains").unwrap();
+        fs::set_permissions(&snapshot_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    }
+
+    #[test]
+    fn absent_snapshot_directory_already_satisfies_cleanup() {
+        let tmp = tempdir("cleanup-not-found");
+        let absent = tmp.join("snapshot");
+
+        remove_plaintext_snapshot_dir(&absent)
+            .expect("an already-absent snapshot must not fail capture cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_failure_refuses_success_and_names_plaintext_snapshot_cleanup() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir("cleanup-denied");
+        let db = tmp.join("live.db");
+        make_db(&db, 500);
+        let st = staging(&[0x61; 32], &tmp.join("stage"));
+        let mut ids = seq_ids();
+        let mut denied = false;
+        let error = st
+            .capture_whole_db(
+                "mod/db",
+                &db,
+                &mut || {
+                    if !denied {
+                        // capture_whole_db requests this object ID after its integrity
+                        // check. Verify again before denying deletion so cleanup acts
+                        // on a complete snapshot rather than partial output.
+                        verify_snapshot_then_deny_cleanup(&st);
+                        denied = true;
+                    }
+                    ids()
+                },
+                None,
+            )
+            .expect_err("cleanup failure must prevent a successful capture result");
+
+        assert!(
+            matches!(
+                &error,
+                DbCaptureError::PlaintextSnapshotCleanupFailed { source, .. }
+                    if source.kind() == std::io::ErrorKind::PermissionDenied
+            ),
+            "cleanup refusal must preserve its permission error, got {error:?}"
+        );
+        let report = format!("{error:?}");
+        assert!(
+            report.contains("PlaintextSnapshotCleanupFailed"),
+            "the operator-visible error must name plaintext snapshot cleanup: {report}"
+        );
+        assert!(st.dir.join("snapshot/db-snapshot").exists());
+        assert!(st.dir.join("snapshot/marker").exists());
+
+        fs::set_permissions(st.dir.join("snapshot"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_and_cleanup_failures_are_both_returned() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir("capture-and-cleanup-fail");
+        let db = tmp.join("live.db");
+        make_db(&db, 500);
+        let st = staging(&[0x62; 32], &tmp.join("stage"));
+        let object_id = [0xEE; 16];
+        let object_path = st.dir.join("ee".repeat(16));
+        let mut armed = false;
+        let error = st
+            .capture_whole_db(
+                "mod/db",
+                &db,
+                &mut || {
+                    if !armed {
+                        verify_snapshot_then_deny_cleanup(&st);
+                        fs::create_dir(&object_path).unwrap();
+                        armed = true;
+                    }
+                    object_id
+                },
+                None,
+            )
+            .expect_err("staging and cleanup must both fail");
+
+        match &error {
+            DbCaptureError::CaptureAndCleanupFailed { capture, cleanup } => {
+                assert!(
+                    matches!(capture.as_ref(), DbCaptureError::Stage(StageError::Io(_))),
+                    "the staging failure must be retained: {capture:?}"
+                );
+                assert!(
+                    matches!(
+                        cleanup.as_ref(),
+                        DbCaptureError::PlaintextSnapshotCleanupFailed { source, .. }
+                            if source.kind() == std::io::ErrorKind::PermissionDenied
+                    ),
+                    "the cleanup failure must be retained: {cleanup:?}"
+                );
+            }
+            other => panic!("both failures must be represented together, got {other:?}"),
+        }
+        let report = format!("{error:?}");
+        assert!(report.contains("Stage"));
+        assert!(report.contains("PlaintextSnapshotCleanupFailed"));
+
+        fs::set_permissions(st.dir.join("snapshot"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(tmp).unwrap();
     }
 
     /// Snapshot a live WAL-mode DB, verify the staged chunks reassemble
