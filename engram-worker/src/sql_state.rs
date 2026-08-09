@@ -2,13 +2,17 @@ use crate::metering::{
     self, MeterDelta, StorageFoldState, UsageFactKind, UsageFactRow, UsageResource,
 };
 use engram_core::cloud::gateway::{
-    ActiveGcPlan, AppliedPlan, DeleteQueueEntry, EntryState, Gateway, GatewayHydration,
-    GatewayState, GcLease, GenerationEntry, ObjectState, ReconstructionCursor, ReservationRow,
-    RestorePinRow, RetireReceipt, SessionIndexRow, SessionTailLedgerRow, SweepState, UploadBinding,
+    mint_device_auth, verify_device_auth_fences, ActiveGcPlan, AppliedPlan, DeleteQueueEntry,
+    DeviceAuthMint, EntryState, Gateway, GatewayError, GatewayHydration, GatewayState, GcLease,
+    GenerationEntry, IssuedToken, ObjectState, ReconstructionCursor, ReservationRow, RestorePinRow,
+    RetireReceipt, SessionIndexRow, SessionTailLedgerRow, SweepState, UploadBinding,
 };
+use engram_core::control::{record_from_bytes, record_hash, RosterFold, RosterState};
+use engram_core::signed_req::SignedReq;
 use serde::{Deserialize, Serialize};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use worker::{console_error, Error, Result, SqlStorage, SqlStorageValue, State};
 
 pub const V3_SCHEMA: i64 = 3;
@@ -326,6 +330,59 @@ struct RankHiSqlRow {
     rank_hi: Vec<u8>,
 }
 
+#[derive(Deserialize)]
+struct MintStateSqlRow {
+    account_generation: i64,
+    #[serde(with = "serde_bytes")]
+    last_do_ms: Vec<u8>,
+    purging: i64,
+    reseed_inventory_pending: i64,
+    #[serde(with = "serde_bytes")]
+    issued_tokens: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+struct LegacyMintStateSqlRow {
+    account_generation: i64,
+    last_do_ms: i64,
+    purging: i64,
+    reseed_inventory_pending: i64,
+    issued_tokens: String,
+}
+
+#[derive(Deserialize)]
+struct MintRosterMetaSqlRow {
+    #[serde(with = "serde_bytes")]
+    account_id: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    control_head: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    head_seq: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    roster_digest: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+struct MintRosterDeviceSqlRow {
+    #[serde(with = "serde_bytes")]
+    signer_pubkey: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    device_pseudonym: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+struct MintChainSqlRow {
+    #[serde(with = "serde_bytes")]
+    seq: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    wire: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+struct ExistsSqlRow {
+    present: i64,
+}
+
 #[allow(dead_code)]
 #[derive(Deserialize)]
 struct UsageFactSqlRow {
@@ -356,6 +413,9 @@ CREATE TABLE IF NOT EXISTS retired_ids (object_id BLOB PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS control_chain (seq BLOB PRIMARY KEY, wire BLOB NOT NULL, committed_at_ms BLOB);
 CREATE TABLE IF NOT EXISTS nonces (nonce BLOB PRIMARY KEY, expires_at_ms BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS nonces_by_expiry ON nonces(expires_at_ms);
+CREATE TABLE IF NOT EXISTS mint_state (id INTEGER PRIMARY KEY CHECK (id = 1), account_generation INTEGER NOT NULL, last_do_ms BLOB NOT NULL, purging INTEGER NOT NULL, reseed_inventory_pending INTEGER NOT NULL, issued_tokens BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS mint_roster_meta (id INTEGER PRIMARY KEY CHECK (id = 1), account_id BLOB NOT NULL, control_head BLOB NOT NULL, head_seq BLOB NOT NULL, roster_digest BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS mint_roster_devices (signer_pubkey BLOB PRIMARY KEY, device_pseudonym BLOB NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS heads (device_pseudonym BLOB PRIMARY KEY, object_id BLOB NOT NULL, commit_hash BLOB NOT NULL, key_epoch INTEGER NOT NULL, encoding_id INTEGER NOT NULL, closure_complete INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS reservations (pub_id BLOB NOT NULL, attempt INTEGER NOT NULL, intent_digest BLOB NOT NULL, reserved_bytes BLOB NOT NULL, state INTEGER NOT NULL, expires_at_ms BLOB NOT NULL, PRIMARY KEY (pub_id, attempt));
 CREATE TABLE IF NOT EXISTS reservation_pins (pub_id BLOB NOT NULL, attempt INTEGER NOT NULL, ordinal INTEGER NOT NULL, object_id BLOB NOT NULL, PRIMARY KEY (pub_id, attempt, ordinal));
@@ -595,6 +655,386 @@ fn u32_sql(value: i64, label: &str) -> Result<u32> {
     u32::try_from(value).map_err(|_| err(format!("invalid {label}")))
 }
 
+fn bool_sql(value: i64, label: &str) -> Result<bool> {
+    match value {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(err(format!("invalid {label}"))),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MintState {
+    account_generation: u32,
+    last_do_ms: u64,
+    purging: bool,
+    reseed_inventory_pending: bool,
+    issued_tokens: Vec<IssuedToken>,
+}
+
+#[derive(Debug)]
+pub struct CommittedDeviceAuth {
+    pub token: String,
+    pub now_do_ms: u64,
+    pub receipt: IssuedToken,
+}
+
+fn validate_issued_tokens(tokens: &[IssuedToken]) -> Result<()> {
+    if tokens.len() > 64
+        || tokens
+            .windows(2)
+            .any(|pair| pair[0].iat_ms > pair[1].iat_ms)
+    {
+        Err(err("mint receipt state is corrupt"))
+    } else {
+        Ok(())
+    }
+}
+
+fn read_mint_state(sql: &SqlStorage) -> Result<Option<MintState>> {
+    let rows: Vec<MintStateSqlRow> = sql
+        .exec(
+            "SELECT account_generation,last_do_ms,purging,reseed_inventory_pending,issued_tokens FROM mint_state WHERE id=1",
+            None,
+        )?
+        .to_array()?;
+    let Some(row) = rows.into_iter().next() else {
+        return Ok(None);
+    };
+    let issued_tokens: Vec<IssuedToken> = decode(&row.issued_tokens)?;
+    validate_issued_tokens(&issued_tokens)?;
+    Ok(Some(MintState {
+        account_generation: u32_sql(row.account_generation, "mint account generation")?,
+        last_do_ms: u64be(&row.last_do_ms)?,
+        purging: bool_sql(row.purging, "mint purge flag")?,
+        reseed_inventory_pending: bool_sql(
+            row.reseed_inventory_pending,
+            "mint inventory-reseed flag",
+        )?,
+        issued_tokens,
+    }))
+}
+
+fn write_mint_state(sql: &SqlStorage, state: &MintState) -> Result<()> {
+    exec(
+        sql,
+        "INSERT OR REPLACE INTO mint_state(id,account_generation,last_do_ms,purging,reseed_inventory_pending,issued_tokens) VALUES(1,?,?,?,?,?)",
+        vec![
+            (state.account_generation as i64).into(),
+            be(state.last_do_ms).into(),
+            (state.purging as i64).into(),
+            (state.reseed_inventory_pending as i64).into(),
+            encode(&state.issued_tokens)?.into(),
+        ],
+    )
+}
+
+fn backfill_mint_state(sql: &SqlStorage) -> Result<Option<MintState>> {
+    // SQLite extracts only the four scalar fence fields and the capped token
+    // receipt list. The unbounded maps in the registers JSON never cross into
+    // the Durable Object isolate on this path.
+    let rows: Vec<LegacyMintStateSqlRow> = sql
+        .exec(
+            "SELECT CAST(json_extract(payload,'$.account_generation') AS INTEGER) AS account_generation,CAST(json_extract(payload,'$.last_do_ms') AS INTEGER) AS last_do_ms,CAST(json_extract(payload,'$.purging') AS INTEGER) AS purging,CAST(json_extract(payload,'$.reseed_inventory_pending') AS INTEGER) AS reseed_inventory_pending,COALESCE(CAST(json_extract(payload,'$.issued_tokens') AS TEXT),'[]') AS issued_tokens FROM registers WHERE id=1",
+            None,
+        )?
+        .to_array()?;
+    let Some(row) = rows.into_iter().next() else {
+        return Ok(None);
+    };
+    let issued_tokens: Vec<IssuedToken> = serde_json::from_str(&row.issued_tokens)
+        .map_err(|error| err(format!("mint receipt state is corrupt: {error}")))?;
+    validate_issued_tokens(&issued_tokens)?;
+    let state = MintState {
+        account_generation: u32_sql(row.account_generation, "mint account generation")?,
+        last_do_ms: u64::try_from(row.last_do_ms).map_err(|_| err("invalid mint clock"))?,
+        purging: bool_sql(row.purging, "mint purge flag")?,
+        reseed_inventory_pending: bool_sql(
+            row.reseed_inventory_pending,
+            "mint inventory-reseed flag",
+        )?,
+        issued_tokens,
+    };
+    write_mint_state(sql, &state)?;
+    Ok(Some(state))
+}
+
+fn roster_digest(roster: &RosterState) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"engram/mint-roster/v1");
+    hasher.update(&roster.account_id);
+    hasher.update(&roster.head);
+    hasher.update(&roster.head_seq.to_be_bytes());
+    for (key, pseudonym) in &roster.devices {
+        hasher.update(key);
+        hasher.update(pseudonym);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+fn emit_roster_projection(sql: &SqlStorage, roster: Option<&RosterState>) -> Result<()> {
+    exec(sql, "DELETE FROM mint_roster_devices", vec![])?;
+    exec(sql, "DELETE FROM mint_roster_meta", vec![])?;
+    let Some(roster) = roster else {
+        return Ok(());
+    };
+    for (key, pseudonym) in &roster.devices {
+        exec(
+            sql,
+            "INSERT INTO mint_roster_devices(signer_pubkey,device_pseudonym) VALUES(?,?)",
+            vec![key.to_vec().into(), pseudonym.to_vec().into()],
+        )?;
+    }
+    exec(
+        sql,
+        "INSERT INTO mint_roster_meta(id,account_id,control_head,head_seq,roster_digest) VALUES(1,?,?,?,?)",
+        vec![
+            roster.account_id.to_vec().into(),
+            roster.head.to_vec().into(),
+            be(roster.head_seq).into(),
+            roster_digest(roster).to_vec().into(),
+        ],
+    )
+}
+
+fn latest_chain_head(sql: &SqlStorage) -> Result<Option<(u64, [u8; 32])>> {
+    let rows: Vec<MintChainSqlRow> = sql
+        .exec(
+            "SELECT seq,wire FROM control_chain ORDER BY seq DESC LIMIT 1",
+            None,
+        )?
+        .to_array()?;
+    let Some(row) = rows.into_iter().next() else {
+        return Ok(None);
+    };
+    let seq = u64be(&row.seq)?;
+    let record = record_from_bytes(&row.wire).ok_or_else(|| err("control head row is corrupt"))?;
+    if record.seq != seq {
+        return Err(err("control head sequence is corrupt"));
+    }
+    Ok(Some((seq, record_hash(&record))))
+}
+
+fn read_roster_projection(
+    sql: &SqlStorage,
+    latest: (u64, [u8; 32]),
+) -> Result<Option<RosterState>> {
+    let rows: Vec<MintRosterMetaSqlRow> = sql
+        .exec(
+            "SELECT account_id,control_head,head_seq,roster_digest FROM mint_roster_meta WHERE id=1",
+            None,
+        )?
+        .to_array()?;
+    let Some(meta) = rows.into_iter().next() else {
+        return Ok(None);
+    };
+    let (Ok(account_id), Ok(control_head), Ok(head_seq), Ok(expected_digest)) = (
+        meta.account_id.try_into(),
+        meta.control_head.try_into(),
+        u64be(&meta.head_seq),
+        <Vec<u8> as TryInto<[u8; 32]>>::try_into(meta.roster_digest),
+    ) else {
+        return Ok(None);
+    };
+    if (head_seq, control_head) != latest {
+        return Ok(None);
+    }
+    let device_rows: Vec<MintRosterDeviceSqlRow> = sql
+        .exec(
+            "SELECT signer_pubkey,device_pseudonym FROM mint_roster_devices ORDER BY signer_pubkey",
+            None,
+        )?
+        .to_array()?;
+    let mut roster = RosterState {
+        account_id,
+        head: control_head,
+        head_seq,
+        ..Default::default()
+    };
+    for row in device_rows {
+        let (Ok(key), Ok(pseudonym)) = (
+            row.signer_pubkey.try_into(),
+            row.device_pseudonym.try_into(),
+        ) else {
+            return Ok(None);
+        };
+        if roster.devices.insert(key, pseudonym).is_some() {
+            return Ok(None);
+        }
+    }
+    if roster.devices.is_empty() || roster_digest(&roster) != expected_digest {
+        return Ok(None);
+    }
+    Ok(Some(roster))
+}
+
+fn rebuild_roster_projection(sql: &SqlStorage, latest: (u64, [u8; 32])) -> Result<RosterState> {
+    let mut fold = RosterFold::default();
+    // This exact SELECT rebuilds a missing roster projection, including for
+    // accounts written before that cache existed. SqlCursor::next folds and
+    // drops each control record, so the one-time replay is O(roster) memory and
+    // never calls load() or reads the objects table.
+    let cursor = sql.exec("SELECT seq,wire FROM control_chain ORDER BY seq", None)?;
+    for row in cursor.next::<MintChainSqlRow>() {
+        let row = row?;
+        let seq = u64be(&row.seq)?;
+        let record = record_from_bytes(&row.wire)
+            .ok_or_else(|| err("control chain row is corrupt during roster backfill"))?;
+        if record.seq != seq {
+            return Err(err(
+                "control chain sequence is corrupt during roster backfill",
+            ));
+        }
+        fold.push(&record)
+            .map_err(|error| err(format!("control chain backfill failed: {error:?}")))?;
+    }
+    let roster = fold
+        .finish()
+        .map_err(|error| err(format!("control chain backfill failed: {error:?}")))?;
+    if (roster.head_seq, roster.head) != latest {
+        return Err(err("control chain changed during roster backfill"));
+    }
+    emit_roster_projection(sql, Some(&roster))?;
+    Ok(roster)
+}
+
+fn load_or_rebuild_roster(sql: &SqlStorage) -> Result<Option<RosterState>> {
+    let Some(latest) = latest_chain_head(sql)? else {
+        return Ok(None);
+    };
+    if let Some(roster) = read_roster_projection(sql, latest)? {
+        return Ok(Some(roster));
+    }
+    rebuild_roster_projection(sql, latest).map(Some)
+}
+
+fn row_exists(sql: &SqlStorage, query: &str, args: Vec<SqlStorageValue>) -> Result<bool> {
+    let rows: Vec<ExistsSqlRow> = sql.exec(query, args)?.to_array()?;
+    match rows.first().map(|row| row.present) {
+        Some(0) | None => Ok(false),
+        Some(1) => Ok(true),
+        _ => Err(err("invalid SQL existence result")),
+    }
+}
+
+fn prepare_mint_schema(sql: &SqlStorage) -> Result<()> {
+    ensure_schema(sql)?;
+    let marker: Vec<MarkerSqlRow> = sql
+        .exec("SELECT version FROM schema_marker LIMIT 1", None)?
+        .to_array()?;
+    if let Some(marker) = marker.first() {
+        if marker.version == V3_SCHEMA {
+            migrate_v3_schema(sql)?;
+        } else if marker.version != V4_SCHEMA {
+            return Err(err("account DO schema version mismatch"));
+        }
+    }
+    Ok(())
+}
+
+pub async fn process_device_auth(
+    state: &State,
+    req: &SignedReq,
+    op_body: &[u8],
+    platform_now_ms: u64,
+    worker_token_seed: Option<[u8; 32]>,
+) -> Result<std::result::Result<CommittedDeviceAuth, GatewayError>> {
+    let storage = state.storage();
+    let sql = storage.sql();
+    let req = req.clone();
+    let op_body = op_body.to_vec();
+    let outcome = Rc::new(RefCell::new(None));
+    let transaction_outcome = Rc::clone(&outcome);
+    storage
+        .transaction(move |_txn| async move {
+            prepare_mint_schema(&sql)?;
+            let mut mint_state = match read_mint_state(&sql)? {
+                Some(state) => state,
+                None => match backfill_mint_state(&sql)? {
+                    Some(state) => state,
+                    None => {
+                        *transaction_outcome.borrow_mut() =
+                            Some(Err(GatewayError::Precondition("no account")));
+                        return Ok(());
+                    }
+                },
+            };
+            let now_do_ms = mint_state.last_do_ms.max(platform_now_ms);
+            let nonce_seen = row_exists(
+                &sql,
+                "SELECT EXISTS(SELECT 1 FROM nonces WHERE nonce=? LIMIT 1) AS present",
+                vec![req.nonce.to_vec().into()],
+            )?;
+            let reseed_unconfirmed = row_exists(
+                &sql,
+                "SELECT EXISTS(SELECT 1 FROM reseed_unconfirmed LIMIT 1) AS present",
+                vec![],
+            )?;
+            let session_reseed_unacked = row_exists(
+                &sql,
+                "SELECT EXISTS(SELECT 1 FROM session_reseed_unacked LIMIT 1) AS present",
+                vec![],
+            )?;
+            if let Err(error) = verify_device_auth_fences(
+                &req,
+                now_do_ms,
+                mint_state.account_generation,
+                nonce_seen,
+                mint_state.purging,
+                mint_state.reseed_inventory_pending || reseed_unconfirmed || session_reseed_unacked,
+            ) {
+                *transaction_outcome.borrow_mut() = Some(Err(error));
+                return Ok(());
+            }
+            let Some(roster) = load_or_rebuild_roster(&sql)? else {
+                *transaction_outcome.borrow_mut() =
+                    Some(Err(GatewayError::Precondition("no account")));
+                return Ok(());
+            };
+            let DeviceAuthMint { token, receipt } = match mint_device_auth(
+                &req,
+                &op_body,
+                &roster,
+                mint_state.account_generation,
+                now_do_ms,
+                worker_token_seed,
+            ) {
+                Ok(minted) => minted,
+                Err(error) => {
+                    *transaction_outcome.borrow_mut() = Some(Err(error));
+                    return Ok(());
+                }
+            };
+
+            mint_state.last_do_ms = now_do_ms;
+            mint_state.issued_tokens.push(receipt.clone());
+            if mint_state.issued_tokens.len() > 64 {
+                let remove = mint_state.issued_tokens.len() - 64;
+                mint_state.issued_tokens.drain(..remove);
+            }
+            write_mint_state(&sql, &mint_state)?;
+            exec(
+                &sql,
+                "INSERT INTO nonces(nonce,expires_at_ms) VALUES(?,?)",
+                vec![req.nonce.to_vec().into(), be(req.expiry_do_ms).into()],
+            )?;
+            exec(
+                &sql,
+                "DELETE FROM nonces WHERE expires_at_ms<=?",
+                vec![be(now_do_ms).into()],
+            )?;
+            *transaction_outcome.borrow_mut() = Some(Ok(CommittedDeviceAuth {
+                token,
+                now_do_ms,
+                receipt,
+            }));
+            Ok(())
+        })
+        .await?;
+    let outcome = outcome.borrow_mut().take();
+    outcome.ok_or_else(|| err("device-auth transaction produced no outcome"))
+}
+
 pub async fn load(state: &State) -> Result<GatewayState> {
     reset_load_rows();
     let storage = state.storage();
@@ -717,6 +1157,19 @@ pub async fn load(state: &State) -> Result<GatewayState> {
             .collect::<Result<_>>()?,
         ..Default::default()
     };
+    // Narrow DeviceAuth commits its monotonic clock and capped receipts without
+    // rewriting the large registers JSON. A later full hydrate overlays those
+    // two fields while requiring the static fence projection to agree exactly.
+    if let Some(mint_state) = read_mint_state(&sql)? {
+        if mint_state.account_generation != view.account_generation
+            || mint_state.purging != view.purging
+            || mint_state.reseed_inventory_pending != view.reseed_inventory_pending
+        {
+            return Err(err("mint fence projection disagrees with registers"));
+        }
+        view.last_do_ms = mint_state.last_do_ms;
+        view.issued_tokens = mint_state.issued_tokens;
+    }
     let object_rows: Vec<ObjectSqlRow> = sql
         .exec("SELECT object_id,object_type,state,wire_bytes,wire_b3,upload_seq,pin_count,quarantined_at_ms,q_plan_digest,binding FROM objects", None)?
         .to_array()?;
@@ -1391,6 +1844,9 @@ pub async fn persist_with_meter(
     let marker: Vec<MarkerSqlRow> = sql
         .exec("SELECT version FROM schema_marker LIMIT 1", None)?
         .to_array()?;
+    // Capture the verified, chain-derived roster before draining the Gateway.
+    // SQL stores it only as a head-bound cache for the narrow mint path.
+    let roster_projection = gateway.roster_projection();
     // The schema marker decides whether persistence needs every table row.
     // Decide it before preparing the drain so ordinary mutations copy only
     // their dirty rows, while a missing marker still receives the full reset.
@@ -1458,6 +1914,7 @@ pub async fn persist_with_meter(
                 &facts,
                 schema_present,
                 &plan,
+                roster_projection.as_ref(),
             )
         })
         .await;
@@ -1705,6 +2162,7 @@ fn persist_rows(
     facts: &[UsageFactRow],
     schema_present: bool,
     plan: &[DeltaOp],
+    roster_projection: Option<&RosterState>,
 ) -> Result<()> {
     // The durable schema_marker proves the schema exists, so the full DDL batch
     // runs only when it is absent (fresh account) or a full reset is forced; a
@@ -1712,9 +2170,16 @@ fn persist_rows(
     let mode = persist_mode(schema_present, dirty.bulk_reset);
     if mode == PersistMode::Full {
         ensure_schema(sql)?;
-        persist_full_rows(sql, view, register_payload)?;
+        persist_full_rows(sql, view, register_payload, roster_projection)?;
     } else {
-        persist_delta_rows(sql, view, chain_start, register_payload, plan)?;
+        persist_delta_rows(
+            sql,
+            view,
+            chain_start,
+            register_payload,
+            plan,
+            roster_projection,
+        )?;
     }
     if let Some(version) = schema_marker_version_to_write(mode) {
         exec(
@@ -1731,6 +2196,7 @@ fn persist_full_rows(
     sql: &SqlStorage,
     view: &GatewayHydration,
     register_payload: &[u8],
+    roster_projection: Option<&RosterState>,
 ) -> Result<()> {
     // The caller (persist_rows) already ran the DDL batch when it was required;
     // this full reset only rewrites every table row.
@@ -1740,6 +2206,9 @@ fn persist_full_rows(
         "retired_ids",
         "control_chain",
         "nonces",
+        "mint_state",
+        "mint_roster_devices",
+        "mint_roster_meta",
         "heads",
         "reservations",
         "reservation_pins",
@@ -1766,6 +2235,17 @@ fn persist_full_rows(
         "INSERT INTO registers(id,payload) VALUES(1,?)",
         vec![register_payload.to_vec().into()],
     )?;
+    write_mint_state(
+        sql,
+        &MintState {
+            account_generation: view.account_generation,
+            last_do_ms: view.last_do_ms,
+            purging: view.purging,
+            reseed_inventory_pending: view.reseed_inventory_pending,
+            issued_tokens: view.issued_tokens.clone(),
+        },
+    )?;
+    emit_roster_projection(sql, roster_projection)?;
     for (key, row) in &view.objects {
         let (state, q_at, q_digest) = match row.state {
             ObjectState::UploadPending => (0, None, None),
@@ -2106,6 +2586,8 @@ fn emit_pin(sql: &SqlStorage, view: &GatewayHydration, pin: &[u8; 16]) -> Result
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DeltaOp {
     Registers,
+    MintState,
+    RosterProjection,
     Object([u8; 16]),
     Retired([u8; 16]),
     Head([u8; 16]),
@@ -2133,7 +2615,7 @@ fn generate_delta_plan(
     dirty: &engram_core::cloud::gateway::DirtySet,
     chain_start: Option<u64>,
 ) -> Vec<DeltaOp> {
-    let mut plan = vec![DeltaOp::Registers];
+    let mut plan = vec![DeltaOp::Registers, DeltaOp::MintState];
     plan.extend(dirty.objects.iter().copied().map(DeltaOp::Object));
     plan.extend(dirty.retired.iter().copied().map(DeltaOp::Retired));
     plan.extend(dirty.heads.iter().copied().map(DeltaOp::Head));
@@ -2199,6 +2681,9 @@ fn generate_delta_plan(
     } else if let Some(from) = dirty.chain_appended_from {
         plan.extend((from as usize..view.chain.len()).map(|seq| DeltaOp::Chain(seq as u64)));
     }
+    if chain_start.is_some() || dirty.chain_appended_from.is_some() {
+        plan.push(DeltaOp::RosterProjection);
+    }
     plan.extend(dirty.nonces_touched.iter().copied().map(DeltaOp::Nonce));
     plan.extend(dirty.delete_queue.iter().copied().map(DeltaOp::DeleteQueue));
     plan.extend(dirty.pins.iter().copied().map(DeltaOp::Pin));
@@ -2221,6 +2706,7 @@ fn persist_delta_rows(
     chain_start: Option<u64>,
     register_payload: &[u8],
     plan: &[DeltaOp],
+    roster_projection: Option<&RosterState>,
 ) -> Result<()> {
     // The caller (persist_with_meter) already generated this plan for the row
     // meter; iterate that same Vec instead of regenerating an identical one.
@@ -2231,6 +2717,17 @@ fn persist_delta_rows(
                 "INSERT OR REPLACE INTO registers(id,payload) VALUES(1,?)",
                 vec![register_payload.to_vec().into()],
             )?,
+            DeltaOp::MintState => write_mint_state(
+                sql,
+                &MintState {
+                    account_generation: view.account_generation,
+                    last_do_ms: view.last_do_ms,
+                    purging: view.purging,
+                    reseed_inventory_pending: view.reseed_inventory_pending,
+                    issued_tokens: view.issued_tokens.clone(),
+                },
+            )?,
+            DeltaOp::RosterProjection => emit_roster_projection(sql, roster_projection)?,
             DeltaOp::Object(key) => emit_object(sql, view, &key)?,
             DeltaOp::Retired(key) => {
                 if view.retired_ids.contains(&key) {
@@ -2536,6 +3033,7 @@ mod tests {
         fn apply(&mut self, plan: &[DeltaOp], source: &GatewayHydration, chain_start: Option<u64>) {
             for operation in plan {
                 match operation {
+                    DeltaOp::MintState | DeltaOp::RosterProjection => {}
                     DeltaOp::Registers => {
                         self.view.account_generation = source.account_generation;
                         self.view.quota_bytes = source.quota_bytes;
@@ -3531,7 +4029,9 @@ mod tests {
         let mut dirty = engram_core::cloud::gateway::DirtySet::default();
         dirty.objects.insert([7; 16]);
         dirty.nonces_touched.insert([8; 24]);
-        assert_eq!(super::generate_delta_plan(&view, &dirty, None).len(), 3);
+        // Registers and the bounded mint-state singleton are fixed overhead;
+        // the remaining operations stay proportional to the two dirty keys.
+        assert_eq!(super::generate_delta_plan(&view, &dirty, None).len(), 4);
     }
 
     #[test]
@@ -3734,6 +4234,12 @@ mod tests {
             .iter()
             .any(|op| matches!(op, super::DeltaOp::ReseedUnconfirmed)));
         assert!(plan.iter().any(|op| matches!(op, super::DeltaOp::Chain(0))));
-        assert_eq!(plan.len(), 13);
+        assert!(plan
+            .iter()
+            .any(|op| matches!(op, super::DeltaOp::MintState)));
+        assert!(plan
+            .iter()
+            .any(|op| matches!(op, super::DeltaOp::RosterProjection)));
+        assert_eq!(plan.len(), 15);
     }
 }

@@ -70,6 +70,11 @@ fn main() -> ExitCode {
             first_mutation_after_runtime_restart_hydrates_and_updates_durable_state,
         ),
         trial(
+            "device_auth_cold_backfill_does_not_hydrate_populated_objects",
+            Arc::clone(&fixture),
+            device_auth_cold_backfill_does_not_hydrate_populated_objects,
+        ),
+        trial(
             "gc_plan_preimage_round_trips_stored_bytes_through_parameterized_edge_route",
             Arc::clone(&fixture),
             gc_plan_preimage_round_trips_stored_bytes_through_parameterized_edge_route,
@@ -305,6 +310,55 @@ fn gc_plan_preimage_round_trips_stored_bytes_through_parameterized_edge_route(
         body,
         "refused paths must not change the stored preimage",
     )?;
+    Ok(())
+}
+
+fn device_auth_cold_backfill_does_not_hydrate_populated_objects(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x16)?;
+    let object_id = [0xA6; 16];
+    let pub_id = [0xB6; 16];
+    let wire = object_wire(account.id, object_id, 0xC6);
+    account.reserve(pub_id, 0, &[object_id], wire.len() as u64)?;
+    let stored = account
+        .client
+        .put_object(&hex(&object_id), &wire, 0, Some((pub_id, 0)))?;
+    assert_status(&stored, 200, "populated object fixture")?;
+
+    // Keep the object row populated but make its wire_bytes invalid for full
+    // hydration, then remove the derived roster and mint-state projections. A
+    // successful mint must rebuild the roster from the streaming control-chain
+    // SELECT and read only scalar register fields; checkout_gateway calling
+    // sql_state::load() would read the invalid object and fail.
+    harness.poison_object_hydration_and_clear_mint_projection(object_id)?;
+    let context = engram_core::client_ops::OpContext {
+        account_id: account.id,
+        control_head: account.control_head,
+        account_generation: 0,
+        expiry_do_ms: now_ms().saturating_add(120_000),
+    };
+    let nonce = account.client.next_nonce();
+    let request = engram_core::client_ops::device_auth(
+        &account.device,
+        &context,
+        "engram-worker",
+        900,
+        [0xD6; 16],
+        nonce,
+    );
+    let minted = account
+        .client
+        .post_device_auth(account.id, request.clone())?;
+    assert_status(&minted, 200, "cold narrow DeviceAuth")?;
+
+    // A runtime restart proves replay protection came from the durable nonce
+    // row, not from a warm in-memory Gateway cache.
+    harness.restart()?;
+    let replayed = account.client.post_device_auth(account.id, request)?;
+    assert_status(&replayed, 409, "durable DeviceAuth nonce replay")?;
+    assert_contains(&replayed.text(), "nonce replayed", "nonce replay refusal")?;
     Ok(())
 }
 

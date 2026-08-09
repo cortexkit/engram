@@ -631,6 +631,15 @@ pub struct IssuedToken {
     pub exp_ms: u64,
 }
 
+/// Pure output of the DeviceAuth mint predicate. The Worker persists the
+/// receipt and nonce in the same Durable Object transaction before returning
+/// the bearer token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceAuthMint {
+    pub token: String,
+    pub receipt: IssuedToken,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionIndexRow {
     pub session_ref: [u8; 16],
@@ -1305,6 +1314,104 @@ fn check_envelope_freshness(req: &SignedReq, now_do_ms: u64) -> Result<(), Gatew
         ));
     }
     Ok(())
+}
+
+/// Enforce the state fences that `process_with_seed` applies before dispatch.
+/// Keeping this predicate public lets the Worker use a narrow SQL transaction
+/// without creating a second, weaker DeviceAuth policy.
+pub fn verify_device_auth_fences(
+    req: &SignedReq,
+    now_do_ms: u64,
+    current_generation: u32,
+    nonce_seen: bool,
+    purging: bool,
+    reseed_frozen: bool,
+) -> Result<(), GatewayError> {
+    // Envelope freshness: expiry is future and no farther than the server cap.
+    check_envelope_freshness(req, now_do_ms)?;
+    // Reject a nonce already recorded durably before exposing any result from
+    // roster-derived authorization.
+    if nonce_seen {
+        return Err(GatewayError::NonceReplayed);
+    }
+    // Account generation is exact equality, never a floor.
+    if req.account_generation != current_generation {
+        return Err(GatewayError::Req(ReqError::StaleGeneration));
+    }
+    if purging {
+        return Err(GatewayError::Precondition("account is being purged"));
+    }
+    if reseed_frozen {
+        return Err(GatewayError::Precondition(
+            "account writes are frozen pending post-reseed head confirmation",
+        ));
+    }
+    Ok(())
+}
+
+/// Verify the roster-bound DeviceAuth envelope and mint its unchanged worker
+/// token format. `verify_req` is the single line enforcing signature/body
+/// binding, exact control-head equality, roster membership, and exact account
+/// generation for both the full Gateway and the narrow Worker path.
+pub fn mint_device_auth(
+    req: &SignedReq,
+    op_body: &[u8],
+    roster: &RosterState,
+    account_generation: u32,
+    now_do_ms: u64,
+    worker_token_seed: Option<[u8; 32]>,
+) -> Result<DeviceAuthMint, GatewayError> {
+    verify_req(req, op_body, roster, account_generation).map_err(GatewayError::Req)?;
+    if op_body.len() < 5 {
+        return Err(GatewayError::Malformed);
+    }
+    let suffix_len = op_body[0] as usize;
+    if op_body.len() != 1 + suffix_len + 4 {
+        return Err(GatewayError::Malformed);
+    }
+    let suffix = &op_body[1..1 + suffix_len];
+    if !suffix.is_ascii() {
+        return Err(GatewayError::Malformed);
+    }
+    let suffix = std::str::from_utf8(suffix).map_err(|_| GatewayError::Malformed)?;
+    if suffix != "engram-worker" {
+        return Err(GatewayError::Precondition(
+            "unsupported worker token audience",
+        ));
+    }
+    let requested_ttl_s = u32::from_le_bytes(
+        op_body[1 + suffix_len..]
+            .try_into()
+            .map_err(|_| GatewayError::Malformed)?,
+    ) as u64;
+    let ttl_s = requested_ttl_s.clamp(60, crate::worker_token::MAX_TTL_S);
+    let seed = worker_token_seed.ok_or(GatewayError::Precondition("token minting unavailable"))?;
+    let device_pseudonym = *roster
+        .devices
+        .get(&req.signer_pubkey)
+        .ok_or(GatewayError::Req(ReqError::UnauthorizedSigner))?;
+    let mut jti = [0u8; 16];
+    OsRng.fill_bytes(&mut jti);
+    let token = crate::worker_token::mint_for_audience_suffix(
+        seed,
+        req.account_id,
+        device_pseudonym,
+        account_generation,
+        now_do_ms,
+        ttl_s,
+        jti,
+        suffix,
+    );
+    let exp_ms = now_do_ms.saturating_add(ttl_s.saturating_mul(1_000));
+    Ok(DeviceAuthMint {
+        token,
+        receipt: IssuedToken {
+            jti,
+            device_pseudonym,
+            iat_ms: now_do_ms,
+            exp_ms,
+        },
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2610,6 +2717,32 @@ impl Gateway {
             .unwrap_or_default()
     }
 
+    /// Snapshot the chain-derived roster for the Worker's derived SQL cache.
+    /// The control chain remains authoritative; the cache records its exact
+    /// head and is rebuilt whenever that head changes.
+    pub fn roster_projection(&self) -> Option<RosterState> {
+        self.roster.clone()
+    }
+
+    /// Mirror an already-committed narrow DeviceAuth mutation into a warm
+    /// Gateway cache. No dirty rows are marked because the SQL transaction has
+    /// durably written this exact nonce, clock, and receipt already.
+    pub fn apply_committed_device_auth(
+        &mut self,
+        req: &SignedReq,
+        now_do_ms: u64,
+        receipt: IssuedToken,
+    ) {
+        self.state.last_do_ms = self.state.last_do_ms.max(now_do_ms);
+        self.state.nonces.insert(req.nonce, req.expiry_do_ms);
+        self.state.nonces.retain(|_, expiry| *expiry > now_do_ms);
+        self.state.issued_tokens.push(receipt);
+        if self.state.issued_tokens.len() > 64 {
+            let remove = self.state.issued_tokens.len() - 64;
+            self.state.issued_tokens.drain(..remove);
+        }
+    }
+
     /// Canonical optional suffix for DO_RESEED requests.  Callers append it
     /// after the legacy intent list when rebuilding the session index.
     pub fn session_recovery_wire(&self) -> Vec<u8> {
@@ -2654,67 +2787,37 @@ impl Gateway {
         now_do_ms: u64,
         worker_token_seed: Option<[u8; 32]>,
     ) -> Result<GatewayOk, GatewayError> {
+        verify_device_auth_fences(
+            req,
+            now_do_ms,
+            self.state.account_generation,
+            self.state.nonces.contains_key(&req.nonce),
+            self.state.purging,
+            self.state.reseed_inventory_pending
+                || self.state.reseed_unconfirmed.is_some()
+                || !self.state.session_reseed_unacked.is_empty(),
+        )?;
         let roster = self
             .roster
             .as_ref()
             .ok_or(GatewayError::Precondition("no account"))?;
-        verify_req(req, op_body, roster, self.state.account_generation)
-            .map_err(GatewayError::Req)?;
-        if op_body.len() < 5 {
-            return Err(GatewayError::Malformed);
-        }
-        let suffix_len = op_body[0] as usize;
-        if op_body.len() != 1 + suffix_len + 4 {
-            return Err(GatewayError::Malformed);
-        }
-        let suffix = &op_body[1..1 + suffix_len];
-        if !suffix.is_ascii() {
-            return Err(GatewayError::Malformed);
-        }
-        let suffix = std::str::from_utf8(suffix).map_err(|_| GatewayError::Malformed)?;
-        if suffix != "engram-worker" {
-            return Err(GatewayError::Precondition(
-                "unsupported worker token audience",
-            ));
-        }
-        let requested_ttl_s = u32::from_le_bytes(
-            op_body[1 + suffix_len..]
-                .try_into()
-                .map_err(|_| GatewayError::Malformed)?,
-        ) as u64;
-        let ttl_s = requested_ttl_s.clamp(60, crate::worker_token::MAX_TTL_S);
-        let seed =
-            worker_token_seed.ok_or(GatewayError::Precondition("token minting unavailable"))?;
-        let device_pseudonym = *roster
-            .devices
-            .get(&req.signer_pubkey)
-            .ok_or(GatewayError::Req(ReqError::UnauthorizedSigner))?;
-        let mut jti = [0u8; 16];
-        OsRng.fill_bytes(&mut jti);
-        let token = crate::worker_token::mint_for_audience_suffix(
-            seed,
-            req.account_id,
-            device_pseudonym,
+        let minted = mint_device_auth(
+            req,
+            op_body,
+            roster,
             self.state.account_generation,
             now_do_ms,
-            ttl_s,
-            jti,
-            suffix,
-        );
-        self.consume_authorization_nonce(req, now_do_ms)?;
-        let exp_ms = now_do_ms.saturating_add(ttl_s.saturating_mul(1_000));
-        self.state.issued_tokens.push(IssuedToken {
-            jti,
-            device_pseudonym,
-            iat_ms: now_do_ms,
-            exp_ms,
-        });
+            worker_token_seed,
+        )?;
+        self.state.issued_tokens.push(minted.receipt);
         if self.state.issued_tokens.len() > 64 {
             let remove = self.state.issued_tokens.len() - 64;
             self.state.issued_tokens.drain(..remove);
         }
         self.mark_registers();
-        Ok(GatewayOk::TokenMinted { token })
+        Ok(GatewayOk::TokenMinted {
+            token: minted.token,
+        })
     }
 
     /// Process one signed mutating request. `platform_now_ms` is the

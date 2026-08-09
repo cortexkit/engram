@@ -443,26 +443,27 @@ pub enum ChainError {
     },
 }
 
-/// Replay a chain once, optionally retaining the roster at one record hash.
-/// Both full-chain verification and historical authorization use this path so
-/// their state-machine rules cannot drift apart.
-fn replay_chain(
-    records: &[ControlRecord],
-    target_head: Option<[u8; 32]>,
-) -> Result<(RosterState, Option<RosterState>), ChainError> {
-    let mut state = RosterState::default();
-    let mut expected_parent = [0u8; 32];
-    let mut target_state = None;
+/// Incremental verifier for a control chain.
+///
+/// Callers that only need the current roster can feed one record at a time and
+/// retain O(roster) memory instead of materializing the whole chain.
+#[derive(Debug, Default)]
+pub struct RosterFold {
+    state: RosterState,
+    next_seq: u64,
+    expected_parent: [u8; 32],
+}
 
-    for (i, r) in records.iter().enumerate() {
-        let seq = i as u64;
+impl RosterFold {
+    pub fn push(&mut self, r: &ControlRecord) -> Result<(), ChainError> {
+        let seq = self.next_seq;
         if r.seq != seq {
             return Err(ChainError::SeqGap {
                 expected: seq,
                 got: r.seq,
             });
         }
-        if r.parent != expected_parent {
+        if r.parent != self.expected_parent {
             return Err(ChainError::ParentMismatch { seq });
         }
         let is_genesis = matches!(r.body, RecordBody::Genesis { .. });
@@ -494,41 +495,43 @@ fn replay_chain(
                 // Genesis self-signs: the signer becomes the first
                 // roster device. (The step-up attestation that gates
                 // genesis server-side is REQ-2A-8 — Worker territory.)
-                state.account_id = *account_id;
-                state.keyset_id = *keyset_id;
-                state.devices.insert(r.signer_pubkey, *device_pseudonym);
-                state.recovery_authority = *recovery_authority_pubkey;
-                state.bmk_commitments.insert(0, *bmk_commitment);
-                state.wrapper_locator = *wrapper_locator;
-                state.key_epoch = 0;
+                self.state.account_id = *account_id;
+                self.state.keyset_id = *keyset_id;
+                self.state
+                    .devices
+                    .insert(r.signer_pubkey, *device_pseudonym);
+                self.state.recovery_authority = *recovery_authority_pubkey;
+                self.state.bmk_commitments.insert(0, *bmk_commitment);
+                self.state.wrapper_locator = *wrapper_locator;
+                self.state.key_epoch = 0;
             }
             RecordBody::RosterAdd {
                 new_pubkey,
                 device_pseudonym,
                 ..
             } => {
-                if !state.devices.contains_key(&r.signer_pubkey) {
+                if !self.state.devices.contains_key(&r.signer_pubkey) {
                     return Err(ChainError::UnauthorizedSigner { seq });
                 }
-                if state.devices.contains_key(new_pubkey) {
+                if self.state.devices.contains_key(new_pubkey) {
                     return Err(ChainError::Invalid {
                         seq,
                         why: "key already enrolled",
                     });
                 }
-                if state.devices.values().any(|p| p == device_pseudonym) {
+                if self.state.devices.values().any(|p| p == device_pseudonym) {
                     return Err(ChainError::Invalid {
                         seq,
                         why: "pseudonym already bound",
                     });
                 }
-                state.devices.insert(*new_pubkey, *device_pseudonym);
+                self.state.devices.insert(*new_pubkey, *device_pseudonym);
             }
             RecordBody::RosterRevoke { revoked_pubkey, .. } => {
-                if !state.devices.contains_key(&r.signer_pubkey) {
+                if !self.state.devices.contains_key(&r.signer_pubkey) {
                     return Err(ChainError::UnauthorizedSigner { seq });
                 }
-                if state.devices.remove(revoked_pubkey).is_none() {
+                if self.state.devices.remove(revoked_pubkey).is_none() {
                     return Err(ChainError::Invalid {
                         seq,
                         why: "revoking unknown key",
@@ -544,21 +547,21 @@ fn replay_chain(
                 bmk_commitment,
                 ..
             } => {
-                if !state.devices.contains_key(&r.signer_pubkey) {
+                if !self.state.devices.contains_key(&r.signer_pubkey) {
                     return Err(ChainError::UnauthorizedSigner { seq });
                 }
-                if *new_key_epoch != state.key_epoch + 1 {
+                if *new_key_epoch != self.state.key_epoch + 1 {
                     return Err(ChainError::Invalid {
                         seq,
                         why: "epoch must advance by one",
                     });
                 }
-                state.key_epoch = *new_key_epoch;
-                state.recovery_authority = *new_recovery_authority_pubkey;
-                state
+                self.state.key_epoch = *new_key_epoch;
+                self.state.recovery_authority = *new_recovery_authority_pubkey;
+                self.state
                     .bmk_commitments
                     .insert(*new_key_epoch, *bmk_commitment);
-                state.wrapper_locator = *new_wrapper_locator;
+                self.state.wrapper_locator = *new_wrapper_locator;
             }
             RecordBody::RecoveryReset {
                 new_device_pubkey,
@@ -569,38 +572,35 @@ fn replay_chain(
                 // Signed by the CURRENT recovery authority (latest
                 // KEY_ROTATE, else GENESIS) — a rotated-out code has no
                 // reset power (2A.5).
-                if r.signer_pubkey != state.recovery_authority {
+                if r.signer_pubkey != self.state.recovery_authority {
                     return Err(ChainError::UnauthorizedSigner { seq });
                 }
-                if *recovery_authority_pubkey != state.recovery_authority {
+                if *recovery_authority_pubkey != self.state.recovery_authority {
                     return Err(ChainError::Invalid {
                         seq,
                         why: "audit field must name the verifying authority",
                     });
                 }
                 // A reset admits a FRESH device key. Reusing a key that is
-                // already enrolled would not add a device: the insert below
-                // overwrites the map entry, silently re-binding that existing
-                // key to a new pseudonym and orphaning its old one (the roster
-                // pubkey→pseudonym binding is stable identity — it keys each
-                // device's cloud head cell and journal records). Refuse the
-                // collision, exactly as ROSTER_ADD and ROSTER_REKEY do.
-                if state.devices.contains_key(new_device_pubkey) {
+                // already enrolled would silently rebind its identity.
+                if self.state.devices.contains_key(new_device_pubkey) {
                     return Err(ChainError::Invalid {
                         seq,
                         why: "reset key already enrolled",
                     });
                 }
-                if state.devices.values().any(|p| p == device_pseudonym) {
+                if self.state.devices.values().any(|p| p == device_pseudonym) {
                     return Err(ChainError::Invalid {
                         seq,
                         why: "reset pseudonym must be fresh",
                     });
                 }
-                state.devices.insert(*new_device_pubkey, *device_pseudonym);
+                self.state
+                    .devices
+                    .insert(*new_device_pubkey, *device_pseudonym);
             }
             RecordBody::GcPlan { .. } => {
-                if !state.devices.contains_key(&r.signer_pubkey) {
+                if !self.state.devices.contains_key(&r.signer_pubkey) {
                     return Err(ChainError::UnauthorizedSigner { seq });
                 }
             }
@@ -610,41 +610,67 @@ fn replay_chain(
                 device_pseudonym,
                 ..
             } => {
-                // Signed by the OLD key (possession continuity); the
-                // old key leaves the roster, the new key inherits the
-                // SAME pseudonym.
+                // Signed by the OLD key (possession continuity); the old key
+                // leaves the roster and the new key inherits its pseudonym.
                 if r.signer_pubkey != *old_pubkey {
                     return Err(ChainError::BadRekey { seq });
                 }
-                let Some(bound) = state.devices.get(old_pubkey).copied() else {
-                    return Err(ChainError::BadRekey { seq }); // revoked/unknown
+                let Some(bound) = self.state.devices.get(old_pubkey).copied() else {
+                    return Err(ChainError::BadRekey { seq });
                 };
                 if bound != *device_pseudonym {
-                    return Err(ChainError::BadRekey { seq }); // pseudonym must not change
+                    return Err(ChainError::BadRekey { seq });
                 }
-                if state.devices.contains_key(new_pubkey) {
+                if self.state.devices.contains_key(new_pubkey) {
                     return Err(ChainError::Invalid {
                         seq,
                         why: "rekey target already enrolled",
                     });
                 }
-                state.devices.remove(old_pubkey);
-                state.devices.insert(*new_pubkey, *device_pseudonym);
+                self.state.devices.remove(old_pubkey);
+                self.state.devices.insert(*new_pubkey, *device_pseudonym);
             }
         }
 
-        expected_parent = record_digest(&canonical);
-        state.head = expected_parent;
-        state.head_seq = seq;
-        if target_head == Some(state.head) {
-            target_state = Some(state.clone());
-        }
+        self.expected_parent = digest;
+        self.state.head = digest;
+        self.state.head_seq = seq;
+        self.next_seq = self.next_seq.checked_add(1).ok_or(ChainError::Invalid {
+            seq,
+            why: "control sequence exhausted",
+        })?;
+        Ok(())
     }
 
-    if records.is_empty() {
-        return Err(ChainError::BadGenesis);
+    pub fn state(&self) -> &RosterState {
+        &self.state
     }
-    Ok((state, target_state))
+
+    pub fn finish(self) -> Result<RosterState, ChainError> {
+        if self.next_seq == 0 {
+            Err(ChainError::BadGenesis)
+        } else {
+            Ok(self.state)
+        }
+    }
+}
+
+/// Replay a chain once, optionally retaining the roster at one record hash.
+/// Both full-chain verification and historical authorization use this path so
+/// their state-machine rules cannot drift apart.
+fn replay_chain(
+    records: &[ControlRecord],
+    target_head: Option<[u8; 32]>,
+) -> Result<(RosterState, Option<RosterState>), ChainError> {
+    let mut fold = RosterFold::default();
+    let mut target_state = None;
+    for record in records {
+        fold.push(record)?;
+        if target_head == Some(fold.state().head) {
+            target_state = Some(fold.state().clone());
+        }
+    }
+    Ok((fold.finish()?, target_state))
 }
 
 /// Verify a full chain from GENESIS; returns the resulting roster state.
