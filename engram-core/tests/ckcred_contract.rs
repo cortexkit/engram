@@ -1,7 +1,11 @@
 //! CKCRED account-JWT and engram-enable attestation contract fixtures,
-//! vendored from cortexkit-account commit 3282b414 (workers/account/
-//! test/fixtures/). They prove our verifier against REAL Ed25519 key
-//! material and the REAL production claim shape.
+//! vendored from cortexkit-account:
+//! - commit 3282b414 (`workers/account/test/fixtures/`) for the original
+//!   account-JWT and engram-enable samples;
+//! - commit f56471b for the two-key overlap samples.
+//!
+//! Together they prove our verifier against REAL Ed25519 key material
+//! and the REAL production claim shape.
 //!
 //! TWO THINGS ABOUT THESE FIXTURES DECIDE HOW EVERY TEST BELOW IS
 //! WRITTEN, and both were bought by a defect.
@@ -70,6 +74,176 @@ fn attestation() -> Fixture {
         include_str!("fixtures/engram-attestation-sample.json"),
         "attestation_samples",
     )
+}
+
+#[test]
+fn two_key_overlap_account_profile_rows_match_ckcred_contract() {
+    const ACCEPT: &str = "accept at valid_unix_s against jwks";
+    const UNKNOWN_KID: &str = "refetch JWKS once, then reject";
+    const MATERIAL_MISMATCH: &str = "reject on signature";
+    const WRONG_ALG: &str = "reject: header claims ES256 over a valid EdDSA signature";
+    const RETIRED: &str = "accept against jwks; REJECT against post_retirement_jwks";
+    const EPOCH_PUSH: &str = "accept at valid_unix_s; reject at epoch_push_expired_beyond_skew_unix_s (a verifier with clock tolerance correctly ACCEPTS at the tight epoch_push_expired_unix_s)";
+
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/two-key-overlap-samples.json"))
+            .expect("two-key overlap fixture parses");
+    let samples = fixture["samples"]
+        .as_object()
+        .expect("overlap samples must be an object");
+    let profiles = fixture["sample_profiles"]
+        .as_object()
+        .expect("sample_profiles must be an object");
+    let outcomes = fixture["expected_outcomes"]
+        .as_object()
+        .expect("expected_outcomes must be an object");
+
+    let sample_names: std::collections::BTreeSet<_> = samples.keys().collect();
+    let profile_names: std::collections::BTreeSet<_> = profiles.keys().collect();
+    let outcome_names: std::collections::BTreeSet<_> = outcomes.keys().collect();
+    assert_eq!(
+        sample_names, profile_names,
+        "every sample must declare a profile; extra profiles cannot hide missing samples"
+    );
+    assert_eq!(
+        sample_names, outcome_names,
+        "every sample must be table-driven by an expected outcome"
+    );
+
+    let jwks = parse_jwks(&fixture["jwks"].to_string()).expect("overlap JWKS parses");
+    // Treatment control: NEW is deliberately first. Verifying both ACCEPT
+    // rows below therefore catches consumers that use keys[0] instead of kid.
+    assert_eq!(jwks[0].kid, "test-key-2");
+    assert_eq!(jwks[1].kid, "test-key-1");
+
+    let duplicate = &fixture["duplicate_kid_jwks"];
+    let duplicate_keys = duplicate["keys"]
+        .as_array()
+        .expect("duplicate-kid JWKS must carry keys");
+    assert_ne!(
+        duplicate_keys[0]["x"], duplicate_keys[1]["x"],
+        "the repeated kid must name genuinely different key material"
+    );
+    assert_eq!(
+        parse_jwks(&duplicate.to_string()).map(|keys| keys.len()),
+        Err(JwtError::DuplicateKid),
+        "the valid two-key control parses above, but repeating its kid must reject"
+    );
+
+    let post_retirement_jwks = parse_jwks(&fixture["post_retirement_jwks"].to_string())
+        .expect("post-retirement JWKS parses");
+    let times = &fixture["verification_times"];
+    let valid_at = times["valid_unix_s"]
+        .as_u64()
+        .expect("fixture must pin valid_unix_s");
+    let account_expired_at = times["account_expired_unix_s"]
+        .as_u64()
+        .expect("fixture must pin account_expired_unix_s");
+    let account_expired_beyond_skew_at = times["account_expired_beyond_skew_unix_s"]
+        .as_u64()
+        .expect("fixture must pin account_expired_beyond_skew_unix_s");
+    let max_conforming_skew = times["max_conforming_skew_s"]
+        .as_u64()
+        .expect("fixture must declare max_conforming_skew_s");
+    assert_eq!(
+        account_expired_beyond_skew_at - account_expired_at,
+        max_conforming_skew,
+        "the normative expiry arm must be beyond the fixture's conforming skew"
+    );
+
+    let verify = |token: &str, keys: &[JwksKey], now| {
+        verify_jwt(token, keys, ISS, AUD, now, ACCOUNT_JWT_MAX_LIFETIME_SECS)
+    };
+    let mut not_applicable = std::collections::BTreeSet::new();
+
+    for (name, expected) in outcomes {
+        let token = samples[name]
+            .as_str()
+            .unwrap_or_else(|| panic!("sample {name} must be a compact JWT string"));
+        let profile = profiles[name]
+            .as_str()
+            .unwrap_or_else(|| panic!("sample {name} must name a string profile"));
+        let expected = expected
+            .as_str()
+            .unwrap_or_else(|| panic!("sample {name} must name a string outcome"));
+
+        match profile {
+            "account" => match expected {
+                ACCEPT => {
+                    verify(token, &jwks, valid_at)
+                        .unwrap_or_else(|error| panic!("{name} must accept: {error:?}"));
+                    // Engram permits no clock skew, so the fixture's first
+                    // post-expiry instant rejects. The later check is required
+                    // by the producer contract because it lies beyond the
+                    // maximum conforming clock-skew window.
+                    assert_eq!(
+                        verify(token, &jwks, account_expired_at),
+                        Err(JwtError::Expired),
+                        "{name} must reject at Engram's zero-skew expiry"
+                    );
+                    assert_eq!(
+                        verify(token, &jwks, account_expired_beyond_skew_at),
+                        Err(JwtError::Expired),
+                        "{name} must reject beyond every conforming skew"
+                    );
+                }
+                UNKNOWN_KID => {
+                    // This core test receives a fixed key slice and cannot
+                    // observe fetches. It proves the UnknownKid trigger; the
+                    // worker auth seam separately asserts [cached, forced]
+                    // loads, because rejection alone cannot prove a refetch.
+                    assert_eq!(
+                        verify(token, &jwks, valid_at),
+                        Err(JwtError::UnknownKid),
+                        "{name} must trigger the worker's forced-refetch path"
+                    );
+                }
+                MATERIAL_MISMATCH => assert_eq!(
+                    verify(token, &jwks, valid_at),
+                    Err(JwtError::BadSignature),
+                    "{name} must reject on signature, not merely fail"
+                ),
+                WRONG_ALG => assert_eq!(
+                    verify(token, &jwks, valid_at),
+                    Err(JwtError::BadAlg),
+                    "{name} must reject the relabelled algorithm before key lookup"
+                ),
+                RETIRED => {
+                    verify(token, &jwks, valid_at).unwrap_or_else(|error| {
+                        panic!("{name} must accept during overlap: {error:?}")
+                    });
+                    assert_eq!(
+                        verify(token, &post_retirement_jwks, valid_at),
+                        Err(JwtError::UnknownKid),
+                        "{name} bytes must reject once their key is retired"
+                    );
+                    let new_token = samples["new_key_valid"]
+                        .as_str()
+                        .expect("new_key_valid control must be present");
+                    verify(new_token, &post_retirement_jwks, valid_at).unwrap_or_else(|error| {
+                        panic!("post-retirement control must still accept the new key: {error:?}")
+                    });
+                }
+                other => panic!("unrecognised account outcome for {name}: {other}"),
+            },
+            "epoch_push" => {
+                if expected != EPOCH_PUSH {
+                    panic!("unrecognised epoch_push outcome for {name}: {expected}");
+                }
+                eprintln!(
+                    "{name}: NOT-APPLICABLE to engram (epoch_push has no sub and belongs to a different consumer profile)"
+                );
+                not_applicable.insert(name.as_str());
+            }
+            other => panic!("unknown sample profile for {name}: {other}"),
+        }
+    }
+
+    assert_eq!(
+        not_applicable,
+        std::collections::BTreeSet::from(["epoch_push_new_key", "epoch_push_old_key"]),
+        "only the two declared epoch_push rows may be NOT-APPLICABLE"
+    );
 }
 
 #[test]
