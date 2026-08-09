@@ -8600,7 +8600,7 @@ impl EngramState {
     ///   as STALE — it can never publish anyway (publish would fail with
     ///   `staging_missing`) — but ONLY when at least one published generation
     ///   exists; the sweep does not call this predicate when an I/O failure
-    ///   leaves the journal state unknown.
+    ///   leaves the published-head or journal state unknown.
     ///
     /// Returns true when the generation should be swept.
     fn generation_is_stale(
@@ -8905,7 +8905,16 @@ impl EngramState {
         let Some(ks) = self.enrollment() else {
             return;
         };
-        let newest_published = store.newest_published_generation().ok().flatten();
+        let newest_published = match store.newest_published_generation() {
+            Ok(generation) => generation,
+            Err(error) => {
+                eprintln!(
+                    "engram: skipped stale staged-generation sweep: published head is unknown \
+                     ({error})"
+                );
+                return;
+            }
+        };
         let unpublished = match store.list_unpublished_generations() {
             Ok(rows) => rows,
             Err(_) => return,
@@ -13147,6 +13156,59 @@ mod tests {
         (path, state, generation.device_seq, target_root, live_entry)
     }
 
+    struct PublishedHeadReadFault {
+        database_path: std::path::PathBuf,
+        armed: bool,
+    }
+
+    impl PublishedHeadReadFault {
+        fn new(database_path: &std::path::Path) -> Self {
+            let connection = rusqlite::Connection::open(database_path).unwrap();
+            connection
+                .execute_batch(
+                    "ALTER TABLE generations RENAME TO readable_generations;
+                     CREATE VIEW generations AS
+                     SELECT CASE WHEN published = 1
+                                 THEN CAST(device_seq AS TEXT)
+                                 ELSE device_seq
+                            END AS device_seq,
+                            readable_generations.*
+                     FROM readable_generations;
+                     CREATE TRIGGER delete_generations_fault_view
+                     INSTEAD OF DELETE ON generations
+                     BEGIN
+                         DELETE FROM readable_generations
+                         WHERE device_seq = OLD.device_seq;
+                     END;",
+                )
+                .unwrap();
+            Self {
+                database_path: database_path.to_path_buf(),
+                armed: true,
+            }
+        }
+
+        fn restore(&mut self) {
+            if self.armed {
+                let connection = rusqlite::Connection::open(&self.database_path).unwrap();
+                connection
+                    .execute_batch(
+                        "DROP TRIGGER delete_generations_fault_view;
+                         DROP VIEW generations;
+                         ALTER TABLE readable_generations RENAME TO generations;",
+                    )
+                    .unwrap();
+                self.armed = false;
+            }
+        }
+    }
+
+    impl Drop for PublishedHeadReadFault {
+        fn drop(&mut self) {
+            self.restore();
+        }
+    }
+
     #[cfg(unix)]
     struct UnreadablePathGuard {
         path: std::path::PathBuf,
@@ -16384,6 +16446,70 @@ mod tests {
         assert!(
             gen2_staging.is_dir(),
             "chaining sibling staging dir must remain"
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn published_head_read_failure_preserves_staged_row_and_directory() {
+        let (path, state, cloud, ks, generation) = staged_successor_after_published_head();
+        let staging_dir = path.join("staging").join(hex16(&generation.pub_id));
+        let bmk = ks.bmk_for_epoch(generation.key_epoch).unwrap();
+        let staging = engram_core::staging::Staging {
+            bmk: &bmk,
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            key_epoch: generation.key_epoch,
+            dir: staging_dir.clone(),
+        };
+        let journal = staging.resume().unwrap();
+        assert!(
+            journal
+                .publication
+                .as_ref()
+                .and_then(|plan| plan.expected_head.as_ref())
+                .is_some(),
+            "the fixture must become stale if a published head is mistaken for absence"
+        );
+        assert!(
+            EngramState::generation_is_stale(Some(&journal), None),
+            "the false-absence input must reach the destructive predicate"
+        );
+
+        let mut fault = PublishedHeadReadFault::new(&path.join("store.db"));
+        let connection = rusqlite::Connection::open(path.join("store.db")).unwrap();
+        let unreadable_head: rusqlite::Result<Option<i64>> = connection.query_row(
+            "SELECT MAX(device_seq) FROM generations WHERE published = 1",
+            [],
+            |row| row.get(0),
+        );
+        assert!(
+            unreadable_head.is_err(),
+            "the populated store must expose the planted published-head read failure"
+        );
+        drop(connection);
+        state.sweep_stale_generations(
+            state.store.as_ref().unwrap(),
+            state.keystore.as_ref().unwrap(),
+        );
+        fault.restore();
+
+        assert!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .generation(Some(generation.device_seq))
+                .unwrap()
+                .is_some(),
+            "an unknown published head must not authorize durable row deletion"
+        );
+        assert!(
+            staging_dir.is_dir(),
+            "an unknown published head must not authorize staging directory deletion"
         );
 
         drop(cloud);

@@ -1353,15 +1353,12 @@ impl EngramStore {
     /// staged-unpublished generation's planned `expected_head` against.
     pub fn newest_published_generation(&self) -> Result<Option<GenerationRow>, EngramStoreError> {
         let seq = self.inner.with_conn(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT MAX(device_seq) FROM generations WHERE published = 1",
-                    [],
-                    |row| row.get::<_, Option<i64>>(0),
-                )
-                .ok()
-                .flatten()
-                .map(|value| value as u64))
+            let seq = conn.query_row(
+                "SELECT MAX(device_seq) FROM generations WHERE published = 1",
+                [],
+                |row| row.get::<_, Option<i64>>(0),
+            )?;
+            Ok(seq.map(|value| value as u64))
         })?;
         match seq {
             Some(seq) => self.generation(Some(seq)),
@@ -3360,6 +3357,69 @@ mod tests {
                 Ok(rows)
             })
             .unwrap()
+    }
+
+    #[test]
+    fn newest_published_generation_distinguishes_empty_from_unreadable() {
+        let (dir, store) = store();
+        assert!(
+            store.newest_published_generation().unwrap().is_none(),
+            "an empty generations table must report no published head"
+        );
+
+        let seq = store
+            .record_generation(
+                store.reserve_generation().unwrap(),
+                [0x11; 16],
+                [0x22; 32],
+                [0x33; 16],
+                0,
+                ChunkPolicy::ContentDefined,
+                1,
+                1,
+            )
+            .unwrap();
+        store
+            .complete_publication(seq, 1, 1, 1, [0x44; 16])
+            .unwrap();
+        assert_eq!(
+            store
+                .newest_published_generation()
+                .unwrap()
+                .unwrap()
+                .device_seq,
+            seq,
+            "the fixture must expose its populated published head while readable"
+        );
+
+        let connection = rusqlite::Connection::open(dir.join("store.db")).unwrap();
+        connection
+            .execute_batch(
+                "ALTER TABLE generations RENAME TO readable_generations;
+                 CREATE VIEW generations AS
+                 SELECT device_seq FROM readable_generations;",
+            )
+            .unwrap();
+        assert!(
+            store.newest_published_generation().is_err(),
+            "a failed published-head query must not render as an empty table"
+        );
+        connection
+            .execute_batch(
+                "DROP VIEW generations;
+                 ALTER TABLE readable_generations RENAME TO generations;",
+            )
+            .unwrap();
+
+        assert_eq!(
+            store
+                .newest_published_generation()
+                .unwrap()
+                .unwrap()
+                .device_seq,
+            seq,
+            "restoring readability must expose the same published head"
+        );
     }
 
     #[test]
