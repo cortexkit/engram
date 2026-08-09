@@ -10494,6 +10494,9 @@ where
     // staged-unpublished generation against the current published head and
     // retire the stale ones (row + dependents + staging dir). On a
     // never-published account nothing is swept (fail-safe).
+    if let (Some(store), Some(kf)) = (state.store.as_ref(), state.keystore.as_ref()) {
+        state.sweep_stale_generations(store, kf);
+    }
 
     // §14 scheduler: a background cadence loop sampling OS signals and
     // driving fleet captures. It lives exactly as long as the module
@@ -13801,6 +13804,18 @@ mod tests {
         production_startup_result(descriptor).await.unwrap();
     }
 
+    fn production_startup_result_blocking(
+        descriptor: &cortexkit_store_types::StorageDescriptor,
+    ) -> Result<(), ModuleError> {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(production_startup_result(descriptor))
+    }
+
+    fn drive_production_startup_blocking(descriptor: &cortexkit_store_types::StorageDescriptor) {
+        production_startup_result_blocking(descriptor).unwrap();
+    }
+
     #[tokio::test]
     async fn startup_removes_prepared_and_unjournaled_restore_work_trees() {
         let restore_id = [0xA0; 16];
@@ -14206,6 +14221,159 @@ mod tests {
         drive_production_startup(&descriptor).await;
 
         assert_eq!(std::fs::read(live_entry.join("data.bin")).unwrap(), before);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn startup_retires_stale_generation_before_serving() {
+        let (path, state, cloud, ks, generation) = staged_successor_after_published_head();
+        let descriptor = ceremony_test_storage_descriptor(&path);
+        let staging_dir = path.join("staging").join(hex16(&generation.pub_id));
+        make_staged_generation_stale(&path, &state, &ks, &generation);
+        drop(state);
+
+        drive_production_startup_blocking(&descriptor);
+
+        let store = engram_store::EngramStore::open(&descriptor).unwrap();
+        assert!(
+            store
+                .generation(Some(generation.device_seq))
+                .unwrap()
+                .is_none(),
+            "startup must retire the stale durable row without waiting for a scheduler tick"
+        );
+        assert!(
+            !staging_dir.exists(),
+            "startup must remove the retired generation's staging directory"
+        );
+
+        drop(store);
+        drop(cloud);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn startup_preserves_valid_generation_and_it_remains_publishable() {
+        let (path, state, cloud, ks, generation) = staged_successor_after_published_head();
+        let descriptor = ceremony_test_storage_descriptor(&path);
+        drop(state);
+
+        drive_production_startup_blocking(&descriptor);
+
+        let (_, restarted) = ceremony_test_state_at(path.clone());
+        assert!(
+            restarted
+                .store
+                .as_ref()
+                .unwrap()
+                .generation(Some(generation.device_seq))
+                .unwrap()
+                .is_some(),
+            "a generation chained to the current published head must survive startup"
+        );
+        let published_head = restarted
+            .store
+            .as_ref()
+            .unwrap()
+            .newest_published_generation()
+            .unwrap()
+            .unwrap();
+        cloud.set_projection_eligible(ks.device_pseudonym, published_head.manifest_object_id);
+        cloud.set_head(ks.device_pseudonym, generation.commit_hash);
+        let published = restarted
+            .backup_publish(&json!({
+                "workerUrl": cloud.base_url,
+                "accountJwt": "startup-valid-generation-test",
+                "generation": generation.device_seq,
+            }))
+            .unwrap();
+        assert_eq!(published["published"], json!(true));
+        assert_eq!(published["generation"], json!(generation.device_seq));
+
+        drop(restarted);
+        drop(cloud);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_io_uncertainty_preserves_generation_and_does_not_block_module() {
+        let (path, state, cloud, ks, generation) = staged_successor_after_published_head();
+        let descriptor = ceremony_test_storage_descriptor(&path);
+        let staging_dir = path.join("staging").join(hex16(&generation.pub_id));
+        let expected_journal = make_staged_generation_stale(&path, &state, &ks, &generation);
+        drop(state);
+        let mut unreadable = UnreadablePathGuard::new(&staging_dir);
+        let fault = std::fs::read_dir(&staging_dir)
+            .expect_err("mode 000 must make the staging directory unreadable");
+        assert_eq!(fault.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let startup = production_startup_result_blocking(&descriptor);
+
+        assert!(
+            startup.is_ok(),
+            "an uncertain staging read must not prevent module startup: {startup:?}"
+        );
+        let store = engram_store::EngramStore::open(&descriptor).unwrap();
+        assert!(
+            store
+                .generation(Some(generation.device_seq))
+                .unwrap()
+                .is_some(),
+            "I/O uncertainty must not authorize durable row deletion at startup"
+        );
+        unreadable.restore();
+        let bmk = ks.bmk_for_epoch(generation.key_epoch).unwrap();
+        let staging = engram_core::staging::Staging {
+            bmk: &bmk,
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            key_epoch: generation.key_epoch,
+            dir: staging_dir,
+        };
+        assert_eq!(
+            staging.resume().unwrap(),
+            expected_journal,
+            "startup deferral must preserve the exact staged journal"
+        );
+
+        drop(store);
+        drop(cloud);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn startup_sweeps_nothing_for_never_published_account() {
+        let (path, state, source, catalog_descriptor) = backup_test_fixture();
+        state
+            .backup_run(&json!({
+                "descriptorPath": catalog_descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
+            .unwrap();
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        let descriptor = ceremony_test_storage_descriptor(&path);
+        drop(state);
+
+        drive_production_startup_blocking(&descriptor);
+
+        let store = engram_store::EngramStore::open(&descriptor).unwrap();
+        assert!(
+            store
+                .generation(Some(generation.device_seq))
+                .unwrap()
+                .is_some(),
+            "startup must sweep nothing until the account has a published head"
+        );
+
+        drop(store);
         let _ = std::fs::remove_dir_all(path);
     }
 
@@ -15705,6 +15873,53 @@ mod tests {
         let bmk = ks.bmk_for_epoch(0)?;
         let body = engram_core::envelope::open(&bmk, &ctx, &blob).ok()?;
         serde_json::from_slice::<engram_core::dedup::DedupMap>(&body).ok()
+    }
+
+    fn make_staged_generation_stale(
+        path: &std::path::Path,
+        state: &EngramState,
+        ks: &keystore::Keystore,
+        generation: &engram_store::GenerationRow,
+    ) -> engram_core::staging::Journal {
+        let published = state
+            .store
+            .as_ref()
+            .unwrap()
+            .newest_published_generation()
+            .unwrap()
+            .unwrap();
+        let bmk = ks.bmk_for_epoch(generation.key_epoch).unwrap();
+        let staging = engram_core::staging::Staging {
+            bmk: &bmk,
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            key_epoch: generation.key_epoch,
+            dir: path.join("staging").join(hex16(&generation.pub_id)),
+        };
+        let mut journal = staging.resume().unwrap();
+        let mut mismatched_object_id = published.manifest_object_id;
+        mismatched_object_id[0] ^= 0xff;
+        journal
+            .publication
+            .as_mut()
+            .expect("captured generation must have a publication plan")
+            .expected_head = Some(engram_core::staging::StagedCommitRef {
+            object_id: mismatched_object_id,
+            commit_hash: published.commit_hash,
+            key_epoch: published.key_epoch,
+            encoding_id: 1,
+        });
+        assert!(EngramState::generation_is_stale(
+            Some(&journal),
+            Some(&published)
+        ));
+        let mut mint = || {
+            let mut id = [0u8; 16];
+            getrandom::getrandom(&mut id).expect("OS CSPRNG");
+            id
+        };
+        staging.write_journal(&journal, &mut mint, &[]).unwrap();
+        journal
     }
 
     fn staged_successor_after_published_head() -> (
@@ -17468,23 +17683,30 @@ mod tests {
         }
     }
 
-    /// Opens a test store and keystore under one isolated fixture directory.
-    fn ceremony_test_state() -> (std::path::PathBuf, EngramState) {
-        ceremony_test_state_at(ceremony_test_dir())
-    }
-
-    fn ceremony_test_state_at(path: std::path::PathBuf) -> (std::path::PathBuf, EngramState) {
+    fn ceremony_test_storage_descriptor(
+        path: &std::path::Path,
+    ) -> cortexkit_store_types::StorageDescriptor {
         use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
-        std::fs::create_dir_all(&path).unwrap();
-        let store = engram_store::EngramStore::open(&StorageDescriptor {
+
+        StorageDescriptor {
             module_id: "engram-ceremony-test".into(),
             storage_namespace: "engram".into(),
             isolation: Isolation::Module,
             backend: StorageBackend::Sqlite {
                 path: path.join("store.db").to_string_lossy().into_owned(),
             },
-        })
-        .unwrap();
+        }
+    }
+
+    /// Opens a test store and keystore under one isolated fixture directory.
+    fn ceremony_test_state() -> (std::path::PathBuf, EngramState) {
+        ceremony_test_state_at(ceremony_test_dir())
+    }
+
+    fn ceremony_test_state_at(path: std::path::PathBuf) -> (std::path::PathBuf, EngramState) {
+        std::fs::create_dir_all(&path).unwrap();
+        let store =
+            engram_store::EngramStore::open(&ceremony_test_storage_descriptor(&path)).unwrap();
         let keystore = keystore::KeystoreFile::new(&path);
         let connection_file_path = path.join("subc-conn.json");
         (
@@ -18708,16 +18930,18 @@ mod tests {
                 (404, br#"{"code":"account_not_found"}"#.to_vec())
             } else {
                 let heads = head
-                .lock()
-                .unwrap()
-                .map(|(device, commit)| json!({ hex16(&device): { "commitHash": hex32(&commit) } }))
-                .unwrap_or_else(|| json!({}));
+                    .lock()
+                    .unwrap()
+                    .map(|(device, commit)| json!({ hex16(&device): { "commitHash": hex32(&commit) } }))
+                    .unwrap_or_else(|| json!({}));
+                let registry_entries = projection.lock().unwrap().len();
                 (
                     200,
                     serde_json::to_vec(&json!({
                         "generation": generation.load(std::sync::atomic::Ordering::Acquire),
                         "sessionIndexIncomplete": session_index_incomplete
                             .load(std::sync::atomic::Ordering::Acquire),
+                        "registryEntries": registry_entries,
                         "heads": heads,
                     }))
                     .unwrap(),
