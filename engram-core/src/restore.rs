@@ -474,10 +474,18 @@ impl RestoreRun<'_> {
         for entry in entries {
             let tmp = self.temp_root(&entry.entry_id)?;
             fs::create_dir_all(&tmp)?;
+            // Decrypted content lands here, and this tree is later renamed into
+            // the retained pre-restore backup, so its modes outlive the run.
+            // Without this the mode is whatever the process umask allows, which
+            // on a normal account is world-readable -- `materialize_selected`
+            // already sets 0700/0600 for exactly this reason and this path was
+            // simply never given the same treatment.
+            set_private_dir(&tmp)?;
             for item in &entry.items {
                 let dest = tmp.join(&item.path);
                 if let Some(parent) = dest.parent() {
                     fs::create_dir_all(parent)?;
+                    set_private_dir(parent)?;
                 }
                 if item.kind == crate::commit::ItemKind::Symlink {
                     let target = &item.symlink_target;
@@ -520,6 +528,7 @@ impl RestoreRun<'_> {
                 // install touches live data.
                 use std::io::Write as _;
                 let mut fh = fs::File::create(&dest)?;
+                set_private_file(&dest)?;
                 let mut hasher = blake3::Hasher::new();
                 let mut raw_len = 0u64;
                 for data in &item.data {
@@ -1950,6 +1959,72 @@ mod safety_tests {
 
     /// COMMITTED with a retain dir keeps the pre-restore state
     /// (including the was-absent marker for un-restore semantics).
+    /// Decrypted content written by `prepare` must not be world-readable.
+    ///
+    /// The temp tree is renamed into the retained pre-restore backup, which has
+    /// no reaper, so whatever mode it is created with is the mode it keeps
+    /// indefinitely. `materialize_selected` already set 0700/0600; this path did
+    /// not, and the entry on the production machine was drwxr-xr-x with a
+    /// -rw-r--r-- file inside.
+    ///
+    /// Asserts the modes on the PREPARED tree rather than after install, because
+    /// that is where they are established -- a rename preserves them, so testing
+    /// only the destination would pass on a fix applied at the wrong site.
+    #[cfg(unix)]
+    #[test]
+    fn prepared_plaintext_is_not_world_readable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // A NESTED item, so the tmp-root chmod and the parent chmod are
+        // distinguishable: for a flat item the parent IS the root and either one
+        // alone would satisfy the assertion.
+        let (nested_item, (nested_oid, nested_bytes)) =
+            item_for("sub/deep/f", b"secret bytes", [7; 16]);
+        let source = MemSource(HashMap::from([(nested_oid, nested_bytes)]));
+        let entries = vec![entry("e", vec![nested_item])];
+        let work = tempdir("private-work");
+        let live = tempdir("private-live").join("live");
+        let backups = tempdir("private-bak").join("backups");
+
+        let run = RestoreRun {
+            targets: BTreeMap::from([("e".to_string(), live.clone())]),
+            work_dir: work.clone(),
+            source: &source,
+            retain_backup_dir: Some(backups.clone()),
+        };
+        let mut j = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut j).unwrap();
+
+        let tmp = run.temp_root("e").unwrap();
+        let dir_mode = fs::metadata(&tmp).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            dir_mode, 0o700,
+            "the prepared tree holds decrypted content and must be owner-only, got {dir_mode:o}"
+        );
+
+        let nested_dir = tmp.join("sub").join("deep");
+        let nested_mode = fs::metadata(&nested_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            nested_mode, 0o700,
+            "intermediate directories created for an item path must be owner-only, got {nested_mode:o}"
+        );
+
+        let file = tmp.join("sub").join("deep").join("f");
+        let file_mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            file_mode, 0o600,
+            "decrypted files must be owner-only, got {file_mode:o}"
+        );
+
+        // The retained backup is deliberately NOT asserted here, and that is a
+        // real limit rather than an omission: it holds the displaced LIVE tree,
+        // renamed, so its modes are the user's own and engram must not rewrite
+        // them. What this fix owns is the decrypted material engram itself
+        // creates. Measured: the backup lands at whatever the live target was,
+        // 0755 in this fixture.
+        run.install_entry("e", &mut j, &|_| Ok(())).unwrap();
+    }
+
     #[test]
     fn retained_backup_survives_commit() {
         let (source, entries) = fixture(b"new bytes");
