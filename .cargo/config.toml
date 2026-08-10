@@ -1,0 +1,19 @@
+# Enable SQLite's `sqlite_dbpage` virtual table in the vendored amalgamation.
+#
+# PageDb capture reads database pages through the SQLite pager rather than off
+# the raw file, because a reader's view must merge WAL frames at its own read
+# mark. Reading the file directly can tear across a commit point when a
+# checkpointer backfills mid-sweep, and `PRAGMA integrity_check` cannot detect
+# that kind of tear. `sqlite_dbpage` is the mechanism `sqlite3_rsync` uses for
+# the same reason.
+#
+# The vtab is compiled out of the amalgamation by default. This flag ADDS to the
+# vendored default defines rather than replacing them — verified by probing that
+# json1, json_each, the pragma virtual tables, settable journal_mode=wal, and
+# foreign_keys all survive with it set.
+#
+# Capture opens source databases `mode=ro`, which makes the vtab read-only: on a
+# read-write handle `UPDATE sqlite_dbpage SET data = zeroblob(...)` succeeds and
+# leaves the database malformed with no error returned.
+[env]
+LIBSQLITE3_FLAGS = "-DSQLITE_ENABLE_DBPAGE_VTAB"
