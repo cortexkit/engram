@@ -433,6 +433,23 @@ impl RunKind {
             Self::WalRecovery => 6,
         }
     }
+
+    /// Names a code read back from the health gauge. Reported on `backup.status`
+    /// so an operator seeing a `busy` refusal learns WHICH run holds the guard
+    /// rather than only that something does. An unknown code is reported as such
+    /// instead of guessed: a wrong name is worse than an honest gap, because it
+    /// sends a reader after the wrong subsystem.
+    fn name_for_metric_code(code: u8) -> &'static str {
+        match code {
+            1 => "backup",
+            2 => "publish",
+            3 => "restore",
+            4 => "garbage-collection",
+            5 => "rescue",
+            6 => "wal-recovery",
+            _ => "unknown",
+        }
+    }
 }
 
 /// One module-level guard covers every flow that can change the local or
@@ -454,7 +471,13 @@ struct RunGuard<'a> {
 
 impl<'a> RunGuard<'a> {
     fn acquire(state: &'a EngramState, kind: RunKind) -> Result<Self, (String, String)> {
-        {
+        // The claim and the guard that releases it are constructed together, so
+        // no code can run between writing the slot and owning the Drop that
+        // clears it. Nothing fallible sits there today; this removes the
+        // dependency on that staying true, since a `?` introduced between the two
+        // would strand the claim with no guard in existence to release it, and a
+        // stranded claim refuses every later run for the life of the process.
+        let guard = {
             let mut slot = state
                 .run_slot
                 .lock()
@@ -463,15 +486,17 @@ impl<'a> RunGuard<'a> {
                 return Err(("busy".into(), "another engram run is already active".into()));
             }
             *slot = Some(kind);
-            // Guard dropped here: the slot VALUE carries the claim.
-        }
+            Self {
+                run_slot: &state.run_slot,
+                active_run: &state.active_run,
+            }
+            // Lock released here: the slot VALUE carries the claim, and `guard`
+            // already owns its release.
+        };
         state
             .active_run
             .store(kind.metric_code(), std::sync::atomic::Ordering::Release);
-        Ok(Self {
-            run_slot: &state.run_slot,
-            active_run: &state.active_run,
-        })
+        Ok(guard)
     }
 
     fn set_kind(&mut self, kind: RunKind) {
@@ -884,6 +909,16 @@ impl EngramState {
                 .computed_at
                 .map(|at| at.elapsed().as_millis() as u64)
                 .unwrap_or(0),
+            // WHICH run holds the guard, not merely whether one does. Every
+            // refusal a caller sees is `busy`, and without the holder's name a
+            // divergence between this and a `busy` log line can only be settled
+            // by reconstructing a timeline from timestamps -- which is how a
+            // routine boot-time collision was once read as a stranded claim.
+            // `null` means the slot is genuinely free at read time.
+            "activeRunKind": match active_run {
+                0 => serde_json::Value::Null,
+                code => json!(RunKind::name_for_metric_code(code)),
+            },
         });
         if let Some((method, age_ms)) = oldest_op {
             metrics["oldestOpMethod"] = json!(method);
@@ -13197,6 +13232,24 @@ mod tests {
         // running". Publish is used deliberately rather than Backup, because the
         // `capturesRunning` metric is Backup-only and reads 0 during a publish --
         // which is exactly the case that produced the silent stale gauge.
+        // The reverse map is a second spelling of metric_code, so it can drift
+        // silently: a wrong name sends a reader after the wrong subsystem, which
+        // is worse than no name. Pin every variant against its own code.
+        for kind in [
+            RunKind::Backup,
+            RunKind::Publish,
+            RunKind::Restore,
+            RunKind::GarbageCollection,
+            RunKind::Rescue,
+            RunKind::WalRecovery,
+        ] {
+            let name = RunKind::name_for_metric_code(kind.metric_code());
+            assert_ne!(
+                name, "unknown",
+                "{kind:?} has a metric code the reverse map does not name"
+            );
+        }
+
         assert!(
             !detail.contains("tick=DEFERRED"),
             "no run is active, so nothing defers the tick: {detail}"
