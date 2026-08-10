@@ -6,15 +6,18 @@ use engram_core::cloud::gateway::{
     verify_put_finalize_fences, ActiveGcPlan, AppliedPlan, DeleteQueueEntry, DeviceAuthMint,
     EntryState, Gateway, GatewayError, GatewayHydration, GatewayState, GcLease, GenerationEntry,
     IssuedToken, ObjectRow, ObjectState, PutClaimFenceInput, PutClaimObjectAction, PutClaimOk,
-    PutFinalizeFenceInput, PutReservationFence, ReconstructionCursor, ReservationRow,
-    RestorePinRow, RetireReceipt, SessionIndexRow, SessionTailLedgerRow, SweepState, UploadBinding,
-    SESSION_PROTECTION_PROVISIONAL, SESSION_UPLOAD_CLAIMED, SESSION_UPLOAD_FINALIZED,
+    PutFinalizeFenceInput, PutReservationFence, QuarantineView, ReconstructionCursor,
+    ReservationRow, RestorePinRow, RetireReceipt, SessionIndexRow, SessionRootsAttestInfo,
+    SessionTailLedgerRow, SweepState, UploadBinding, GC_GRACE_MS, SESSION_PROTECTION_PROVISIONAL,
+    SESSION_UPLOAD_CLAIMED, SESSION_UPLOAD_FINALIZED,
 };
-use engram_core::control::{record_from_bytes, record_hash, RosterFold, RosterState};
+use engram_core::control::{
+    record_from_bytes, record_hash, verify_chain, ControlRecord, RosterFold, RosterState,
+};
 use engram_core::signed_req::SignedReq;
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use worker::{console_error, Error, Result, SqlStorage, SqlStorageValue, State};
 
@@ -423,6 +426,42 @@ struct CountSqlRow {
     count: i64,
 }
 #[derive(Deserialize)]
+struct AccountStateRegisterSqlRow {
+    account_generation: i64,
+    quota_bytes: String,
+    used_bytes: String,
+    current_plan: Option<String>,
+    reseed_inventory_pending: i64,
+    session_index_incomplete: i64,
+    session_roots_attested: String,
+    session_roots_attest_info: String,
+    unresolved_authorizations: String,
+    retention_n: i64,
+    retention_migration_pending: i64,
+    migration_pending_devices: String,
+    registry_incomplete: String,
+}
+#[derive(Deserialize)]
+struct AccountStateCountSqlRow {
+    pending_r2_deletes: i64,
+    registry_entries: i64,
+    retirement_eligible: i64,
+    retirement_quarantined: i64,
+    retirement_deletes_pending: i64,
+    invalid_registry_entries: i64,
+}
+#[derive(Deserialize)]
+struct QuarantineSqlRow {
+    #[serde(with = "serde_bytes")]
+    object_id: Vec<u8>,
+    object_type: i64,
+    state: i64,
+    #[serde(with = "serde_bytes")]
+    quarantined_at_ms: Option<Vec<u8>>,
+    #[serde(with = "serde_bytes")]
+    q_plan_digest: Option<Vec<u8>>,
+}
+#[derive(Deserialize)]
 struct ExistsSqlRow {
     present: i64,
 }
@@ -776,6 +815,70 @@ pub struct CommittedDeviceAuth {
 }
 
 const MAX_CONTROL_RECORD_BYTES: usize = 1024 * 1024;
+
+struct AccountStateRegisters {
+    account_generation: u32,
+    quota_bytes: u64,
+    used_bytes: u64,
+    current_plan: Option<ActiveGcPlan>,
+    reseed_inventory_pending: bool,
+    session_index_incomplete: bool,
+    session_roots_attested: BTreeMap<[u8; 16], BTreeSet<[u8; 16]>>,
+    session_roots_attest_info: BTreeMap<[u8; 16], SessionRootsAttestInfo>,
+    unresolved_authorizations: BTreeMap<([u8; 16], u8), u64>,
+    retention_n: u8,
+    retention_migration_pending: bool,
+    migration_pending_devices: BTreeSet<[u8; 16]>,
+    registry_incomplete: BTreeSet<[u8; 16]>,
+}
+
+impl Default for AccountStateRegisters {
+    fn default() -> Self {
+        Self {
+            account_generation: 0,
+            quota_bytes: 10 << 30,
+            used_bytes: 0,
+            current_plan: None,
+            reseed_inventory_pending: false,
+            session_index_incomplete: false,
+            session_roots_attested: BTreeMap::new(),
+            session_roots_attest_info: BTreeMap::new(),
+            unresolved_authorizations: BTreeMap::new(),
+            retention_n: default_retention_n(),
+            retention_migration_pending: false,
+            migration_pending_devices: BTreeSet::new(),
+            registry_incomplete: BTreeSet::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AccountStateRead {
+    pub account_id: Option<[u8; 16]>,
+    pub control_records: Vec<ControlRecord>,
+    pub heads: BTreeMap<[u8; 16], ([u8; 16], [u8; 32], u32, u8)>,
+    pub quarantines: Vec<QuarantineView>,
+    pub current_plan: Option<ActiveGcPlan>,
+    pub reseed_inventory_pending: bool,
+    pub account_generation: u32,
+    pub quota_bytes: u64,
+    pub used_bytes: u64,
+    pub pending_r2_deletes: u64,
+    pub retention_n: u8,
+    pub retention_migration_pending: bool,
+    pub migration_pending_devices: BTreeSet<[u8; 16]>,
+    pub registry_incomplete: BTreeSet<[u8; 16]>,
+    pub registry_entries: u64,
+    pub retirement_eligible: u64,
+    pub retirement_quarantined: u64,
+    pub retirement_deletes_pending: u64,
+    pub pending_session_reseed: BTreeSet<[u8; 16]>,
+    pub session_index_incomplete: bool,
+    pub missing_session_roots_attesters: Vec<[u8; 16]>,
+    pub session_roots_attest_info: BTreeMap<[u8; 16], SessionRootsAttestInfo>,
+    pub session_index: BTreeMap<[u8; 16], SessionIndexRow>,
+    pub unresolved_authorizations: BTreeMap<([u8; 16], u8), u64>,
+}
 
 pub struct ChainRead {
     sql: SqlStorage,
@@ -1499,6 +1602,462 @@ fn apply_expiry_plan(sql: &SqlStorage, plan: &PutExpiryPlan) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+fn decode_account_state_json<T: for<'a> Deserialize<'a>>(value: &str, label: &str) -> Result<T> {
+    serde_json::from_str(value).map_err(|error| err(format!("{label} is corrupt: {error}")))
+}
+
+fn decode_account_state_devices(values: Vec<Vec<u8>>, label: &str) -> Result<BTreeSet<[u8; 16]>> {
+    values.into_iter().map(|value| id(value, label)).collect()
+}
+
+fn account_state_registers(row: AccountStateRegisterSqlRow) -> Result<AccountStateRegisters> {
+    let retention_n = u8_sql(row.retention_n, "state retention window")?;
+    if retention_n > 8 {
+        return Err(err("retention window is outside the supported range"));
+    }
+    let session_roots_attested: Vec<(Vec<u8>, Vec<Vec<u8>>)> =
+        decode_account_state_json(&row.session_roots_attested, "session roots attestations")?;
+    let session_roots_attested = session_roots_attested
+        .into_iter()
+        .map(|(pseudonym, session_refs)| {
+            Ok((
+                id(pseudonym, "roots attesting device pseudonym")?,
+                session_refs
+                    .into_iter()
+                    .map(|session_ref| id(session_ref, "attested live session reference"))
+                    .collect::<Result<_>>()?,
+            ))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    let session_roots_attest_info: Vec<(Vec<u8>, SessionRootsAttestInfo)> =
+        decode_account_state_json(&row.session_roots_attest_info, "session roots summaries")?;
+    let session_roots_attest_info = session_roots_attest_info
+        .into_iter()
+        .map(|(pseudonym, info)| {
+            let pseudonym = id(pseudonym, "roots attest summary pseudonym")?;
+            if info.signer_pseudonym != pseudonym {
+                return Err(err("session roots summary signer is inconsistent"));
+            }
+            Ok((pseudonym, info))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    if session_roots_attest_info.len() != session_roots_attested.len()
+        || session_roots_attested
+            .keys()
+            .any(|pseudonym| !session_roots_attest_info.contains_key(pseudonym))
+    {
+        return Err(err("session roots summaries are inconsistent"));
+    }
+    let unresolved_authorizations: StoredUnresolvedAuthorizations =
+        decode_account_state_json(&row.unresolved_authorizations, "unresolved authorizations")?;
+    let unresolved_authorizations = unresolved_authorizations
+        .into_iter()
+        .map(|(signer, op_class, seq)| {
+            Ok((
+                (id(signer, "unresolved authorization signer")?, op_class),
+                seq,
+            ))
+        })
+        .collect::<Result<_>>()?;
+    Ok(AccountStateRegisters {
+        account_generation: u32_sql(row.account_generation, "state account generation")?,
+        quota_bytes: parse_u64_text(&row.quota_bytes, "state quota")?,
+        used_bytes: parse_u64_text(&row.used_bytes, "state used bytes")?,
+        current_plan: row
+            .current_plan
+            .map(|plan| decode_account_state_json(&plan, "current GC plan"))
+            .transpose()?,
+        reseed_inventory_pending: bool_sql(
+            row.reseed_inventory_pending,
+            "state inventory-reseed flag",
+        )?,
+        session_index_incomplete: bool_sql(
+            row.session_index_incomplete,
+            "state session-index flag",
+        )?,
+        session_roots_attested,
+        session_roots_attest_info,
+        unresolved_authorizations,
+        retention_n,
+        retention_migration_pending: bool_sql(
+            row.retention_migration_pending,
+            "state retention-migration flag",
+        )?,
+        migration_pending_devices: decode_account_state_devices(
+            decode_account_state_json(&row.migration_pending_devices, "pending migration devices")?,
+            "pending migration device",
+        )?,
+        registry_incomplete: decode_account_state_devices(
+            decode_account_state_json(&row.registry_incomplete, "incomplete registry devices")?,
+            "incomplete registry device",
+        )?,
+    })
+}
+
+fn account_state_count(value: i64, label: &str) -> Result<u64> {
+    u64::try_from(value).map_err(|_| err(format!("invalid {label}")))
+}
+
+fn account_state_roster(records: &[ControlRecord]) -> Result<Option<RosterState>> {
+    if records.is_empty() {
+        Ok(None)
+    } else {
+        verify_chain(records)
+            .map(Some)
+            .map_err(|error| err(format!("control chain verification failed: {error:?}")))
+    }
+}
+
+/// Read every value served by the account state route from its narrow SQL
+/// projection. The only object query is bounded by the indexed quarantine
+/// lifecycle states; this path never hydrates or clones the full object map.
+pub fn read_account_state(state: &State) -> Result<AccountStateRead> {
+    reset_load_rows();
+    let sql = state.storage().sql();
+    prepare_narrow_schema(&sql)?;
+
+    let register_rows: Vec<AccountStateRegisterSqlRow> = sql
+        .exec(
+            "SELECT CAST(json_extract(payload,'$.account_generation') AS INTEGER) AS account_generation,CAST(json_extract(payload,'$.quota_bytes') AS TEXT) AS quota_bytes,CAST(json_extract(payload,'$.used_bytes') AS TEXT) AS used_bytes,CAST(json_extract(payload,'$.sweep.current_plan') AS TEXT) AS current_plan,CAST(json_extract(payload,'$.reseed_inventory_pending') AS INTEGER) AS reseed_inventory_pending,COALESCE(CAST(json_extract(payload,'$.session_index_incomplete') AS INTEGER),0) AS session_index_incomplete,COALESCE(CAST(json_extract(payload,'$.session_roots_attested') AS TEXT),'[]') AS session_roots_attested,COALESCE(CAST(json_extract(payload,'$.session_roots_attest_info') AS TEXT),'[]') AS session_roots_attest_info,COALESCE(CAST(json_extract(payload,'$.unresolved_authorizations') AS TEXT),'[]') AS unresolved_authorizations,COALESCE(CAST(json_extract(payload,'$.retention_n') AS INTEGER),1) AS retention_n,COALESCE(CAST(json_extract(payload,'$.retention_migration_pending') AS INTEGER),0) AS retention_migration_pending,COALESCE(CAST(json_extract(payload,'$.migration_pending_devices') AS TEXT),'[]') AS migration_pending_devices,COALESCE(CAST(json_extract(payload,'$.registry_incomplete') AS TEXT),'[]') AS registry_incomplete FROM registers WHERE id=1",
+            None,
+        )?
+        .to_array()?;
+    let register_row_count = register_rows.len();
+    let mut registers = register_rows
+        .into_iter()
+        .next()
+        .map(account_state_registers)
+        .transpose()?
+        .unwrap_or_default();
+
+    let chain_rows: Vec<ChainSqlRow> = sql
+        .exec(
+            "SELECT seq,wire,committed_at_ms FROM control_chain ORDER BY seq",
+            None,
+        )?
+        .to_array()?;
+    let chain_row_count = chain_rows.len();
+    let mut control_records = Vec::with_capacity(chain_rows.len());
+    for row in chain_rows {
+        let seq = u64be(&row.seq)?;
+        let record = record_from_bytes(&row.wire)
+            .ok_or_else(|| err("control chain row is corrupt during state read"))?;
+        if record.seq != seq {
+            return Err(err("control chain sequence is corrupt during state read"));
+        }
+        control_records.push(record);
+    }
+    let roster = account_state_roster(&control_records)?;
+    let account_id = roster.as_ref().map(|roster| roster.account_id);
+
+    let head_rows: Vec<HeadSqlRow> = sql
+        .exec(
+            "SELECT device_pseudonym,object_id,commit_hash,key_epoch,encoding_id,closure_complete FROM heads",
+            None,
+        )?
+        .to_array()?;
+    let head_row_count = head_rows.len();
+    let mut heads = BTreeMap::new();
+    for row in head_rows {
+        heads.insert(
+            id(row.device_pseudonym, "state head device")?,
+            (
+                id(row.object_id, "state head object")?,
+                id(row.commit_hash, "state head hash")?,
+                u32_sql(row.key_epoch, "state head epoch")?,
+                u8_sql(row.encoding_id, "state head encoding")?,
+            ),
+        );
+    }
+
+    // Bounded, index-backed reads of active lifecycle rows are safe here. The
+    // expensive operation is hydrating or cloning every object, not selecting
+    // the small state IN (2,3) population through objects_by_state.
+    let quarantine_rows: Vec<QuarantineSqlRow> = sql
+        .exec(
+            "SELECT object_id,object_type,state,quarantined_at_ms,q_plan_digest FROM objects WHERE state IN (2,3) ORDER BY object_id",
+            None,
+        )?
+        .to_array()?;
+    let quarantine_row_count = quarantine_rows.len();
+    let mut quarantines = Vec::with_capacity(quarantine_rows.len());
+    for row in quarantine_rows {
+        let object_id = id(row.object_id, "state quarantine object")?;
+        let object_type = u8_sql(row.object_type, "state quarantine object type")?;
+        let quarantine = match row.state {
+            2 => {
+                let plan_digest = id(
+                    row.q_plan_digest
+                        .ok_or_else(|| err("quarantined object is missing its plan digest"))?,
+                    "state quarantine plan digest",
+                )?;
+                let quarantined_at_ms = u64be(
+                    row.quarantined_at_ms
+                        .as_deref()
+                        .ok_or_else(|| err("quarantined object is missing its timestamp"))?,
+                )?;
+                QuarantineView {
+                    object_id,
+                    object_type,
+                    plan_digest,
+                    quarantined_at_ms,
+                    delete_not_before_ms: quarantined_at_ms.saturating_add(GC_GRACE_MS),
+                    lifecycle: "quarantined",
+                }
+            }
+            3 => QuarantineView {
+                object_id,
+                object_type,
+                plan_digest: registers
+                    .current_plan
+                    .as_ref()
+                    .map(|plan| plan.plan_digest)
+                    .unwrap_or([0; 32]),
+                quarantined_at_ms: 0,
+                delete_not_before_ms: 0,
+                lifecycle: "delete_pending",
+            },
+            _ => return Err(err("invalid quarantine lifecycle")),
+        };
+        quarantines.push(quarantine);
+    }
+
+    let session_rows: Vec<SessionIndexSqlRow> = sql
+        .exec(
+            "SELECT session_ref,registered_at_generation,state,terminal_root,last_settled_token_seq FROM session_index",
+            None,
+        )?
+        .to_array()?;
+    let session_row_count = session_rows.len();
+    let mut session_index = BTreeMap::new();
+    for row in session_rows {
+        let session_ref = id(row.session_ref, "state session reference")?;
+        let state = u8_sql(row.state, "state session lifecycle")?;
+        if state > 1 {
+            return Err(err("invalid session index state"));
+        }
+        let terminal_root = row
+            .terminal_root
+            .map(|root| {
+                if root.len() == 48 {
+                    Ok(root)
+                } else {
+                    Err(err("invalid terminal session root"))
+                }
+            })
+            .transpose()?;
+        session_index.insert(
+            session_ref,
+            SessionIndexRow {
+                session_ref,
+                registered_at_generation: u32_sql(
+                    row.registered_at_generation,
+                    "state session generation",
+                )?,
+                state,
+                terminal_root,
+                last_settled_token_seq: u64be(&row.last_settled_token_seq)?,
+            },
+        );
+    }
+
+    let pending_rows: Vec<SessionReseedSqlRow> = sql
+        .exec("SELECT session_ref FROM session_reseed_unacked", None)?
+        .to_array()?;
+    let pending_row_count = pending_rows.len();
+    let pending_session_reseed: BTreeSet<[u8; 16]> = pending_rows
+        .into_iter()
+        .map(|row| id(row.session_ref, "pending state session reference"))
+        .collect::<Result<_>>()?;
+    if pending_session_reseed.iter().any(|session_ref| {
+        !session_index
+            .get(session_ref)
+            .is_some_and(|session| session.state == 0)
+    }) {
+        return Err(err("pending session reseed state is inconsistent"));
+    }
+
+    let counts: AccountStateCountSqlRow = sql
+        .exec(
+            "SELECT (SELECT COUNT(*) FROM pending_r2_delete) AS pending_r2_deletes,(SELECT COUNT(*) FROM generation_registry) AS registry_entries,(SELECT COUNT(*) FROM generation_registry WHERE state=1) AS retirement_eligible,(SELECT COUNT(*) FROM generation_registry WHERE state=2) AS retirement_quarantined,(SELECT COUNT(*) FROM delete_attribution) AS retirement_deletes_pending,(SELECT COUNT(*) FROM generation_registry WHERE state NOT IN (0,1,2,3,4)) AS invalid_registry_entries",
+            None,
+        )?
+        .one()?;
+    if counts.invalid_registry_entries != 0 {
+        return Err(err("unknown generation registry lifecycle"));
+    }
+
+    let incomplete_rows: Vec<DeviceSqlRow> = sql
+        .exec(
+            "SELECT device_pseudonym FROM (SELECT DISTINCT da.device_pseudonym AS device_pseudonym FROM delete_attribution da LEFT JOIN objects o ON o.object_id=da.object_id AND o.state=3 LEFT JOIN pending_r2_delete p ON p.object_id=da.object_id LEFT JOIN generation_registry g ON g.device_pseudonym=da.device_pseudonym AND g.rank=da.rank AND g.state=3 WHERE o.object_id IS NULL OR p.object_id IS NULL OR g.device_pseudonym IS NULL UNION SELECT g.device_pseudonym AS device_pseudonym FROM generation_registry g WHERE g.state=3 AND g.delete_completion IS NOT NULL AND g.delete_completion != (SELECT COUNT(*) FROM delete_attribution da WHERE da.device_pseudonym=g.device_pseudonym AND da.rank=g.rank)) ORDER BY device_pseudonym",
+            None,
+        )?
+        .to_array()?;
+    let incomplete_row_count = incomplete_rows.len();
+    for row in incomplete_rows {
+        registers.registry_incomplete.insert(id(
+            row.device_pseudonym,
+            "derived incomplete registry device",
+        )?);
+    }
+
+    let missing_session_roots_attesters = if registers.session_index_incomplete {
+        roster
+            .as_ref()
+            .map(|roster| {
+                roster
+                    .devices
+                    .values()
+                    .copied()
+                    .filter(|pseudonym| !registers.session_roots_attested.contains_key(pseudonym))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    add_load_rows(
+        register_row_count
+            + chain_row_count
+            + head_row_count
+            + quarantine_row_count
+            + session_row_count
+            + pending_row_count
+            + incomplete_row_count
+            + 1,
+    );
+    Ok(AccountStateRead {
+        account_id,
+        control_records,
+        heads,
+        quarantines,
+        current_plan: registers.current_plan,
+        reseed_inventory_pending: registers.reseed_inventory_pending,
+        account_generation: registers.account_generation,
+        quota_bytes: registers.quota_bytes,
+        used_bytes: registers.used_bytes,
+        pending_r2_deletes: account_state_count(
+            counts.pending_r2_deletes,
+            "pending R2 delete count",
+        )?,
+        retention_n: registers.retention_n,
+        retention_migration_pending: registers.retention_migration_pending,
+        migration_pending_devices: registers.migration_pending_devices,
+        registry_incomplete: registers.registry_incomplete,
+        registry_entries: account_state_count(counts.registry_entries, "registry entry count")?,
+        retirement_eligible: account_state_count(
+            counts.retirement_eligible,
+            "retirement eligible count",
+        )?,
+        retirement_quarantined: account_state_count(
+            counts.retirement_quarantined,
+            "retirement quarantine count",
+        )?,
+        retirement_deletes_pending: account_state_count(
+            counts.retirement_deletes_pending,
+            "retirement delete count",
+        )?,
+        pending_session_reseed,
+        session_index_incomplete: registers.session_index_incomplete,
+        missing_session_roots_attesters,
+        session_roots_attest_info: registers.session_roots_attest_info,
+        session_index,
+        unresolved_authorizations: registers.unresolved_authorizations,
+    })
+}
+
+#[cfg(test)]
+pub fn account_state_read_from_hydration(view: GatewayHydration) -> Result<AccountStateRead> {
+    let control_records = view
+        .chain
+        .iter()
+        .map(|wire| {
+            record_from_bytes(wire).ok_or_else(|| err("test account control chain is corrupt"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let roster = account_state_roster(&control_records)?;
+    let current_plan = view.sweep.current_plan.clone();
+    let quarantines = view
+        .objects
+        .iter()
+        .filter_map(|(object_id, row)| match row.state {
+            ObjectState::Quarantined {
+                plan_digest,
+                quarantined_at_ms,
+            } => Some(QuarantineView {
+                object_id: *object_id,
+                object_type: row.object_type,
+                plan_digest,
+                quarantined_at_ms,
+                delete_not_before_ms: quarantined_at_ms.saturating_add(GC_GRACE_MS),
+                lifecycle: "quarantined",
+            }),
+            ObjectState::DeletePending => Some(QuarantineView {
+                object_id: *object_id,
+                object_type: row.object_type,
+                plan_digest: current_plan
+                    .as_ref()
+                    .map(|plan| plan.plan_digest)
+                    .unwrap_or([0; 32]),
+                quarantined_at_ms: 0,
+                delete_not_before_ms: 0,
+                lifecycle: "delete_pending",
+            }),
+            ObjectState::UploadPending | ObjectState::Live => None,
+        })
+        .collect();
+    let missing_session_roots_attesters = if view.session_index_incomplete {
+        roster
+            .as_ref()
+            .map(|roster| {
+                roster
+                    .devices
+                    .values()
+                    .copied()
+                    .filter(|pseudonym| !view.session_roots_attested.contains_key(pseudonym))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Ok(AccountStateRead {
+        account_id: roster.as_ref().map(|roster| roster.account_id),
+        control_records,
+        heads: view.heads,
+        quarantines,
+        current_plan,
+        reseed_inventory_pending: view.reseed_inventory_pending,
+        account_generation: view.account_generation,
+        quota_bytes: view.quota_bytes,
+        used_bytes: view.used_bytes,
+        pending_r2_deletes: view.pending_r2_delete.len() as u64,
+        retention_n: view.retention_n,
+        retention_migration_pending: view.retention_migration_pending,
+        migration_pending_devices: view.migration_pending_devices,
+        registry_incomplete: view.registry_incomplete,
+        registry_entries: view.generation_registry.len() as u64,
+        retirement_eligible: view
+            .generation_registry
+            .values()
+            .filter(|entry| entry.state == EntryState::RetirementEligible)
+            .count() as u64,
+        retirement_quarantined: view
+            .generation_registry
+            .values()
+            .filter(|entry| entry.state == EntryState::Quarantined)
+            .count() as u64,
+        retirement_deletes_pending: view.delete_attribution.len() as u64,
+        pending_session_reseed: view.session_reseed_unacked,
+        session_index_incomplete: view.session_index_incomplete,
+        missing_session_roots_attesters,
+        session_roots_attest_info: view.session_roots_attest_info,
+        session_index: view.session_index,
+        unresolved_authorizations: view.unresolved_authorizations,
+    })
 }
 
 /// Read only the requested control-chain suffix and compute the GC-alert
