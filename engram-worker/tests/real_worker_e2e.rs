@@ -185,11 +185,27 @@ fn put_legs_skip_full_hydration_and_preserve_upload_membership_fence(
             .client
             .put_object(&hex(&poisoned_id), &poisoned_wire, 0, Some((pub_id, 0)))?;
     assert_status(&populated, 200, "object fixture before hydration poison")?;
+    let healthy_wide_read = account.client.state(account.id)?;
+    assert_status(
+        &healthy_wide_read,
+        200,
+        "wide state route before hydration poison",
+    )?;
 
-    // The poisoned row is unrelated to both requests below. A full Gateway
-    // load still reads it and fails decoding its seven-byte wire length, while
-    // the narrow path selects only each requested object and reservation row.
+    // After corrupting the stored wire length, restart so /state uses the cold,
+    // wide loader instead of hydrated state. The expected failure confirms that
+    // the invalid length is read from storage, establishing the precondition
+    // for the narrow-path checks below.
     harness.poison_object_hydration(poisoned_id)?;
+    let poisoned_wide_read = account.client.state(account.id)?;
+    assert_status(
+        &poisoned_wide_read,
+        500,
+        "wide state route after hydration poison",
+    )?;
+
+    // The poisoned row is unrelated to both requests below. The narrow path
+    // selects only each requested object and reservation row.
     let refused =
         account
             .client
