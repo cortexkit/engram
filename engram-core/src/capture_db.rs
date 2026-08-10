@@ -200,7 +200,66 @@ fn open_page_source(path: &Path) -> Result<Connection, DbCaptureError> {
     .map_err(|error| DbCaptureError::Open(format!("open PageDb source mode=ro: {error}")))
 }
 
+/// True when the database header declares the WAL file format.
+///
+/// Byte 18 is the write version: 2 means WAL, 1 means rollback journal. Read from
+/// the file so the companion check can run before any connection is opened --
+/// opening is what creates the companion the check looks for.
+fn header_declares_wal(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 19];
+    use std::io::Read;
+    file.read_exact(&mut header).is_ok() && header[18] == 2
+}
+
+/// True when the `-wal` companion of a WAL database is present.
+///
+/// The `-shm` is deliberately not required: it is a rebuildable index over the
+/// `-wal`, and SQLite recreates it. Measured on the bundled build: main+wal reads
+/// correctly, main+shm reads stale. The `-wal` is the load-bearing companion.
+fn wal_companion_present(path: &Path) -> bool {
+    let mut name = path.as_os_str().to_os_string();
+    name.push("-wal");
+    Path::new(&name).exists()
+}
+
 fn sweep_pages(source_db: &Path, image_path: &Path) -> Result<PageSweep, DbCaptureError> {
+    // Scoped to databases whose header says WAL (byte 18 == 2), read from disk so
+    // no connection is opened first. A rollback-journal database has no companion
+    // by design and must keep reaching the journal-mode refusal below with its own
+    // reason rather than being turned away for a missing file it never had.
+    //
+    // CHECKED BEFORE THE OPEN, AND THAT ORDER IS THE WHOLE GUARD: opening a
+    // companion-less WAL database CREATES a `-wal`, so the same check placed after
+    // `open_page_source` reads a file the line above it just made and can never
+    // fire. Caught by a fixture that kept passing.
+    //
+    // A WAL database whose `-wal` is absent reads back only what had been
+    // CHECKPOINTED, and says nothing about the rest. Measured on the bundled
+    // SQLite: 50 committed rows read back as 1, with `integrity_check` reporting
+    // ok. It does not fail, it answers -- so this must be checked on the
+    // filesystem before the read, because the connection will not object.
+    //
+    // The three histories are indistinguishable from the file alone: a clean
+    // close checkpoints everything and is complete, a copy taken mid-write can be
+    // empty, and a copy taken after a partial checkpoint is an arbitrary prefix.
+    // Only the last one looks like a working database, which is why capturing on
+    // a guess is worse here than refusing.
+    //
+    // Note this is BUILD-DEPENDENT in its symptom, not its danger: Apple's system
+    // SQLite keeps companions on close and refuses such a file with error 14, so
+    // testing this through the macOS sqlite3 CLI or python shows a loud failure
+    // that the bundled build does not produce.
+    if header_declares_wal(source_db) && !wal_companion_present(source_db) {
+        return Err(DbCaptureError::PageSweep(format!(
+            "{}: the -wal companion is absent, so this database would be read at its \
+             last checkpoint and silently omit every commit after it",
+            source_db.display()
+        )));
+    }
+
     let mut connection = open_page_source(source_db)?;
     let journal_mode: String = connection
         .query_row("PRAGMA main.journal_mode", [], |row| row.get(0))
@@ -1326,6 +1385,79 @@ mod tests {
             ),
             "dbpage write must be refused by SQLite's read-only engine state: {error:?}"
         );
+    }
+
+    /// A WAL database missing its `-wal` does not fail to open on the bundled
+    /// SQLite -- it opens, passes `integrity_check`, and returns only what had
+    /// been checkpointed. Capture must refuse it on the filesystem, because the
+    /// connection will never object.
+    ///
+    /// Two arms over one database so the only variable is whether the companion
+    /// is present. The intact arm is the control: a guard that refused
+    /// unconditionally would satisfy the refusal arm alone.
+    #[test]
+    fn page_db_refuses_a_database_whose_wal_companion_is_absent() {
+        let tmp = tempdir("wal-companion-refusal");
+        let database = tmp.join("live.db");
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t (id INTEGER PRIMARY KEY);")
+            .unwrap();
+        for id in 1..=50 {
+            connection
+                .execute("INSERT INTO t VALUES (?1)", [id])
+                .unwrap();
+        }
+
+        // The copy shape: main file only, taken while the writer holds the WAL.
+        let orphan = tmp.join("orphan.db");
+        std::fs::copy(&database, &orphan).unwrap();
+
+        // Precondition in its own copy: opening a companion-less database creates a
+        // -wal, so proving staleness on the file under test would create exactly the
+        // companion the guard looks for. The probe copy is discarded.
+        let probe = tmp.join("probe.db");
+        std::fs::copy(&database, &probe).unwrap();
+        {
+            let stale = Connection::open_with_flags(
+                sqlite_read_only_uri(&probe).unwrap(),
+                OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | OpenFlags::SQLITE_OPEN_URI
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .expect("the bundled SQLite opens a companion-less WAL database rather than refusing");
+            let seen: i64 = stale
+                .query_row("SELECT COUNT(*) FROM t", [], |row| row.get(0))
+                .unwrap_or(0);
+            assert!(
+                seen < 50,
+                "the fixture must produce a SHORT read, or the refusal guards nothing; saw {seen}"
+            );
+        }
+
+        let staging = staging(&[0x73; 32], &tmp.join("stage"));
+        let outcome = staging.capture_page_db("mod/db", &orphan, &mut seq_ids(), None);
+        let error = match outcome {
+            Err(error) => error,
+            Ok(capture) => panic!(
+                "a database without its -wal companion must be refused; capture returned {:?}",
+                capture.status
+            ),
+        };
+        let text = format!("{error:?}");
+        assert!(
+            text.contains("-wal companion is absent"),
+            "the refusal must name the companion, got: {text}"
+        );
+
+        // Control: the same database WITH its companion must not be refused for
+        // this reason.
+        let ok = staging.capture_page_db("mod/db", &database, &mut seq_ids(), None);
+        assert!(
+            !format!("{ok:?}").contains("-wal companion is absent"),
+            "a database holding its companion must not trip the guard: {ok:?}"
+        );
+        drop(connection);
     }
 
     #[test]

@@ -1112,6 +1112,11 @@ impl EngramState {
         // Fleet view + excluded entries from live discovery (the same
         // walk backup.run uses — status never invents a catalog).
         let mut fleet = Vec::new();
+        // Modules holding databases that no descriptor covers. Reported
+        // separately from the fleet list because that list is dominated by
+        // scratch directories, and a finding nobody can pick out of 35 rows is
+        // the same as no finding.
+        let mut unprotected_modules: Vec<serde_json::Value> = Vec::new();
         let mut excluded = Vec::new();
         let mut uncapturable_entry_count = None;
         let mut invalid_descriptor_count = None;
@@ -1185,9 +1190,25 @@ impl EngramState {
                                 "plannedEntries": planned,
                             }));
                         }
-                        fleet::ModuleCatalog::NotEnrolled { module_id } => {
+                        fleet::ModuleCatalog::NotEnrolled { module_id, stores } => {
                             if module_id != "engram" {
-                                fleet.push(json!({"module": module_id, "status": "not_enrolled"}));
+                                // A module holding databases with no descriptor is
+                                // unprotected data; one holding none is scratch. The
+                                // count is what separates them, and reporting the
+                                // undifferentiated list is how both a 1.2 GB
+                                // write-ahead log and a credential vault stayed
+                                // unbacked while this surface read healthy.
+                                if stores > 0 {
+                                    unprotected_modules.push(json!({
+                                        "module": module_id.clone(),
+                                        "stores": stores,
+                                    }));
+                                }
+                                fleet.push(json!({
+                                    "module": module_id,
+                                    "status": "not_enrolled",
+                                    "stores": stores,
+                                }));
                             }
                         }
                         fleet::ModuleCatalog::Invalid { module_id, error } => {
@@ -1421,6 +1442,7 @@ impl EngramState {
             "captureRefusal": capture_refusal,
             "pageDbFragmentation": page_db_fragmentation,
             "uncapturableEntries": uncapturable_entry_count,
+            "unprotectedModules": unprotected_modules,
             "invalidDescriptors": invalid_descriptor_count,
             "fleet": fleet,
             "excludedEntries": excluded,
@@ -7623,10 +7645,13 @@ impl EngramState {
                             fleet_status.push(json!({"module": module_id, "status": "captured"}));
                             capture_set.push((module_id, plan, data_dir));
                         }
-                        fleet::ModuleCatalog::NotEnrolled { module_id } => {
+                        fleet::ModuleCatalog::NotEnrolled { module_id, stores } => {
                             if module_id != "engram" {
-                                fleet_status
-                                    .push(json!({"module": module_id, "status": "not_enrolled"}));
+                                fleet_status.push(json!({
+                                    "module": module_id,
+                                    "status": "not_enrolled",
+                                    "stores": stores,
+                                }));
                             }
                         }
                         fleet::ModuleCatalog::Invalid { module_id, error } => {

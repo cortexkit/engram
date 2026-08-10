@@ -25,7 +25,17 @@ pub enum ModuleCatalog {
         plan: engram_core::catalog::CapturePlan,
     },
     /// Data dir exists, no descriptor — honest status line, no capture.
-    NotEnrolled { module_id: String },
+    ///
+    /// `stores` counts top-level SQLite databases in the directory. It is the
+    /// difference between a module whose data is unprotected and a scratch
+    /// directory that was never meant to be captured, and without it the two are
+    /// one undifferentiated list: this walk reports ~35 entries on a working
+    /// machine, of which most are `bin`, `logs`, `run`, `staging`, `models` and
+    /// worktrees. A genuinely unprotected module sat in that list for weeks
+    /// reading exactly like `logs/`, which is how a 1.2 GB write-ahead log and
+    /// later a credential vault both went unbacked while every surface reported
+    /// healthy backups.
+    NotEnrolled { module_id: String, stores: usize },
     /// Descriptor present or expected but unreadable/rejected — fleet capture must refuse.
     Invalid { module_id: String, error: String },
 }
@@ -35,6 +45,30 @@ pub enum ModuleCatalog {
 pub struct FleetDiscovery {
     pub modules: Vec<ModuleCatalog>,
     pub error: Option<String>,
+}
+
+/// Counts top-level SQLite databases in a directory that declares no descriptor.
+///
+/// Top-level only, and deliberately: a module keeps its store beside its
+/// descriptor, while scratch directories accumulate databases at depth (staging
+/// trees, worktrees holding checkouts of this very repo). Recursing would put
+/// every worktree back in the list and undo the separation this exists to make.
+///
+/// A read failure counts as zero rather than refusing. This feeds a status
+/// figure, not a capture decision, and a directory that cannot be listed is
+/// already reported through its own row; failing the fleet walk over an
+/// unreadable scratch directory would be a worse trade than under-reporting one.
+fn count_top_level_stores(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            entry.path().extension().is_some_and(|ext| ext == "db")
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+        })
+        .count()
 }
 
 /// Walk `<data_home>/cortexkit/*/engram-catalog.json`.
@@ -87,7 +121,8 @@ pub fn discover(cortexkit_data_home: &Path) -> FleetDiscovery {
         match std::fs::metadata(&descriptor_path) {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                modules.push(ModuleCatalog::NotEnrolled { module_id });
+                let stores = count_top_level_stores(&dir);
+                modules.push(ModuleCatalog::NotEnrolled { module_id, stores });
                 continue;
             }
             Err(error) => {
@@ -158,6 +193,64 @@ mod tests {
         d
     }
 
+    /// The discriminator that separates an unprotected module from a scratch
+    /// directory. Both are `NotEnrolled`; only one is a finding.
+    ///
+    /// Three arms over one fleet root so the only variable is what each
+    /// directory contains. The scratch arm is the control: without it, counting
+    /// every descriptor-less directory would satisfy the store-holding arm while
+    /// reproducing the undifferentiated list this exists to replace.
+    #[test]
+    fn not_enrolled_counts_only_top_level_stores() {
+        let home = tempdir();
+
+        // A module holding its store beside where its descriptor would go.
+        let unprotected = home.join("vaultmod");
+        std::fs::create_dir_all(&unprotected).unwrap();
+        std::fs::write(unprotected.join("store.db"), b"x").unwrap();
+
+        // Scratch: files, but no database. The common case in this walk.
+        let scratch = home.join("logs");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(scratch.join("today.log"), b"x").unwrap();
+
+        // Databases at depth, which is what a worktree or staging tree looks
+        // like. Recursing would put these back in the list.
+        let nested = home.join("worktrees");
+        std::fs::create_dir_all(nested.join("checkout")).unwrap();
+        std::fs::write(nested.join("checkout").join("store.db"), b"x").unwrap();
+
+        let found = discover(&home);
+        assert!(found.error.is_none(), "the walk must succeed: {found:?}");
+
+        let count = |name: &str| {
+            found
+                .modules
+                .iter()
+                .find_map(|module| match module {
+                    ModuleCatalog::NotEnrolled { module_id, stores } if module_id == name => {
+                        Some(*stores)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{name} must be reported as not enrolled"))
+        };
+
+        assert_eq!(
+            count("vaultmod"),
+            1,
+            "a module holding a store is unprotected data"
+        );
+        assert_eq!(count("logs"), 0, "a directory with no database is scratch");
+        assert_eq!(
+            count("worktrees"),
+            0,
+            "databases at depth belong to a checkout, not to the module"
+        );
+
+        let _ = std::fs::remove_dir_all(home);
+    }
+
     #[test]
     fn discovery_classifies_enrolled_missing_and_mismatched() {
         let home = tempdir();
@@ -191,7 +284,7 @@ mod tests {
         let found = discovery.modules;
         assert_eq!(found.len(), 4);
         assert!(
-            matches!(&found[0], ModuleCatalog::NotEnrolled { module_id } if module_id == "bare")
+            matches!(&found[0], ModuleCatalog::NotEnrolled { module_id, .. } if module_id == "bare")
         );
         assert!(
             matches!(&found[1], ModuleCatalog::Invalid { module_id, .. } if module_id == "broken")
