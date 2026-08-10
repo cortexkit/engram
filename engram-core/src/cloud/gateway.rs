@@ -1698,6 +1698,384 @@ pub enum PutClaimOk {
     AlreadyLive,
 }
 
+/// Scalar reservation fields needed to authorize one publication upload.
+/// The upload-set membership and claimed-byte total are supplied separately so
+/// storage backends can answer both with indexed lookups instead of hydrating
+/// every object in the account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PutReservationFence {
+    pub bytes: u64,
+    pub state: u8,
+    pub expires_do_ms: u64,
+}
+
+/// Inputs to the shared put-claim policy. Both the in-memory Gateway and the
+/// Worker's narrow SQL path use this function, keeping every admission fence in
+/// one spelling while allowing each backend to load only the named rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PutClaimFenceInput {
+    pub account_exists: bool,
+    pub account_generation: u32,
+    pub quota_bytes: u64,
+    pub used_bytes: u64,
+    pub purging: bool,
+    pub reseed_inventory_pending: bool,
+    pub reseed_unconfirmed: bool,
+    pub retired: bool,
+    pub object: Option<ObjectRow>,
+    pub existing_binding: Option<UploadBinding>,
+    pub reservation: Option<PutReservationFence>,
+    pub reservation_authorizes_object: bool,
+    pub reservation_claimed_bytes: u64,
+    pub session_state: Option<u8>,
+    pub session_claim_seq_hi: Option<u64>,
+    pub existing_session_tail: Option<SessionTailLedgerRow>,
+    pub session_protection_generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PutClaimObjectAction {
+    None,
+    BindExistingLive,
+    InsertPending,
+}
+
+/// Mutations authorized by [`verify_put_claim_fences`]. Callers apply this
+/// transition atomically to their own storage representation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PutClaimTransition {
+    pub result: PutClaimOk,
+    pub object_action: PutClaimObjectAction,
+    pub used_bytes: Option<u64>,
+    pub reservation_claimed_bytes: Option<u64>,
+    pub session_claim: Option<([u8; 16], u64)>,
+    pub session_protection_generation: Option<u64>,
+}
+
+/// Apply every fence used by `Gateway::put_claim_with_session` without
+/// depending on the Gateway's full account snapshot.
+pub fn verify_put_claim_fences(
+    input: &PutClaimFenceInput,
+    account_generation: u32,
+    binding: &UploadBinding,
+    now_do_ms: u64,
+    session_ref: Option<[u8; 16]>,
+    claim_seq: Option<u64>,
+) -> Result<PutClaimTransition, GatewayError> {
+    if session_ref.is_some() != claim_seq.is_some() {
+        return Err(GatewayError::Malformed);
+    }
+    if let Some(session_ref) = session_ref {
+        if input.session_state != Some(0) {
+            return Err(GatewayError::Precondition("session is not live"));
+        }
+        let expected = input
+            .session_claim_seq_hi
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(GatewayError::Precondition(
+                "session claim sequence exhausted",
+            ))?;
+        let existing_claim_seq = input
+            .existing_session_tail
+            .as_ref()
+            .filter(|claim| claim.session_ref == session_ref)
+            .map(|claim| claim.claim_seq);
+        if claim_seq != Some(existing_claim_seq.unwrap_or(expected)) {
+            return Err(GatewayError::Precondition(
+                "session claim sequence is not monotonic",
+            ));
+        }
+    }
+    if !input.account_exists {
+        return Err(GatewayError::Precondition("account does not exist"));
+    }
+    if account_generation != input.account_generation {
+        return Err(GatewayError::Precondition("upload generation mismatch"));
+    }
+    if input.purging || input.reseed_inventory_pending || input.reseed_unconfirmed {
+        return Err(GatewayError::Precondition("account writes are frozen"));
+    }
+    if input.retired {
+        return Err(GatewayError::Precondition(
+            "object id is permanently retired",
+        ));
+    }
+    if ObjectType::from_u8(binding.object_type).is_none() {
+        return Err(GatewayError::Precondition("unknown object type"));
+    }
+
+    let existing_reuse = input.existing_binding.is_none()
+        && matches!(
+            input.object.as_ref(),
+            Some(ObjectRow {
+                bytes,
+                object_type,
+                wire_b3,
+                state: ObjectState::Live,
+                ..
+            }) if *bytes == binding.bytes
+                && *object_type == ObjectType::Manifest as u8
+                && *object_type == binding.object_type
+                && *wire_b3 == binding.wire_b3
+                && binding.pub_id.is_some()
+        );
+    if input
+        .object
+        .as_ref()
+        .is_some_and(|row| matches!(row.state, ObjectState::DeletePending))
+    {
+        return Err(GatewayError::Precondition("delete_pending_reuse"));
+    }
+    let existing_pending = if let Some(existing) = input.existing_binding.as_ref() {
+        if existing != binding {
+            return Err(GatewayError::Precondition(
+                "object id already has another binding",
+            ));
+        }
+        match input.object.as_ref().map(|row| &row.state) {
+            Some(ObjectState::UploadPending) => true,
+            Some(ObjectState::Live) => {
+                return Ok(PutClaimTransition {
+                    result: PutClaimOk::AlreadyLive,
+                    object_action: PutClaimObjectAction::None,
+                    used_bytes: None,
+                    reservation_claimed_bytes: None,
+                    session_claim: None,
+                    session_protection_generation: None,
+                })
+            }
+            Some(ObjectState::Quarantined { .. }) => {
+                return Err(GatewayError::Precondition(
+                    "quarantined object id cannot be reused",
+                ))
+            }
+            Some(ObjectState::DeletePending) => {
+                return Err(GatewayError::Precondition("delete_pending_reuse"))
+            }
+            None => return Err(GatewayError::CorruptState),
+        }
+    } else {
+        false
+    };
+
+    let publication_class = matches!(binding.object_type, 0..=3);
+    let mut used_bytes = None;
+    let mut reservation_claimed_bytes = None;
+    if session_ref.is_some() {
+        if binding.pub_id.is_some() {
+            return Err(GatewayError::Malformed);
+        }
+        if binding.object_type != ObjectType::Slab as u8
+            && binding.object_type != ObjectType::TokenHeaderArchive as u8
+        {
+            return Err(GatewayError::Precondition(
+                "session claims accept only tail slabs or header archives",
+            ));
+        }
+        if !existing_pending {
+            let projected = input
+                .used_bytes
+                .checked_add(binding.bytes)
+                .ok_or(GatewayError::Precondition("quota accounting overflow"))?;
+            if projected > input.quota_bytes {
+                return Err(GatewayError::Precondition("quota exceeded"));
+            }
+            used_bytes = Some(projected);
+        }
+    } else {
+        match (publication_class, binding.pub_id) {
+            (true, Some(_)) => {
+                let reservation = input
+                    .reservation
+                    .ok_or(GatewayError::Precondition("no reservation for upload"))?;
+                if reservation.state != 0
+                    || reservation.expires_do_ms <= now_do_ms
+                    || !input.reservation_authorizes_object
+                {
+                    return Err(GatewayError::Precondition(
+                        "upload is not reservation-authorized",
+                    ));
+                }
+                if !existing_pending {
+                    let claimed = input
+                        .reservation_claimed_bytes
+                        .checked_add(binding.bytes)
+                        .ok_or(GatewayError::Precondition(
+                            "publication byte total overflow",
+                        ))?;
+                    if claimed > reservation.bytes {
+                        return Err(GatewayError::Precondition(
+                            "publication uploads exceed reserved bytes",
+                        ));
+                    }
+                    reservation_claimed_bytes = Some(claimed);
+                }
+            }
+            (true, None) => {
+                return Err(GatewayError::Precondition(
+                    "publication upload requires a reservation binding",
+                ))
+            }
+            (false, Some(_)) => {
+                return Err(GatewayError::Precondition(
+                    "non-publication upload must not claim a reservation",
+                ))
+            }
+            (false, None) => {}
+        }
+    }
+
+    if existing_pending {
+        return Ok(PutClaimTransition {
+            result: PutClaimOk::RetryPending,
+            object_action: PutClaimObjectAction::None,
+            used_bytes,
+            reservation_claimed_bytes: None,
+            session_claim: None,
+            session_protection_generation: None,
+        });
+    }
+    if existing_reuse {
+        return Ok(PutClaimTransition {
+            result: PutClaimOk::AlreadyLive,
+            object_action: PutClaimObjectAction::BindExistingLive,
+            used_bytes,
+            reservation_claimed_bytes,
+            session_claim: None,
+            session_protection_generation: None,
+        });
+    }
+    if input.object.is_some() {
+        return Err(GatewayError::Precondition(
+            "object id is already registered",
+        ));
+    }
+    let (session_claim, session_protection_generation) = match (session_ref, claim_seq) {
+        (Some(session_ref), Some(claim_seq)) => (
+            Some((session_ref, claim_seq)),
+            Some(input.session_protection_generation.checked_add(1).ok_or(
+                GatewayError::Precondition("session protection generation exhausted"),
+            )?),
+        ),
+        _ => (None, None),
+    };
+    Ok(PutClaimTransition {
+        result: PutClaimOk::Claimed,
+        object_action: PutClaimObjectAction::InsertPending,
+        used_bytes,
+        reservation_claimed_bytes,
+        session_claim,
+        session_protection_generation,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PutFinalizeFenceInput {
+    pub account_generation: u32,
+    pub reseed_inventory_pending: bool,
+    pub upload_seq_hi: u64,
+    pub last_do_ms: u64,
+    pub retired: bool,
+    pub object: Option<ObjectRow>,
+    pub existing_binding: Option<UploadBinding>,
+    pub reservation: Option<PutReservationFence>,
+    pub existing_session_tail: Option<SessionTailLedgerRow>,
+    pub session_protection_generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PutFinalizeTransition {
+    pub upload_seq: u64,
+    pub mark_live: bool,
+    pub last_do_ms: Option<u64>,
+    pub finalize_session_tail: bool,
+    pub session_protection_generation: Option<u64>,
+}
+
+/// Apply every fence used by `Gateway::put_finalize` without requiring a full
+/// Gateway hydration.
+pub fn verify_put_finalize_fences(
+    input: &PutFinalizeFenceInput,
+    account_generation: u32,
+    binding: &UploadBinding,
+    now_do_ms: u64,
+) -> Result<PutFinalizeTransition, GatewayError> {
+    if account_generation != input.account_generation {
+        return Err(GatewayError::Precondition("upload generation mismatch"));
+    }
+    if input.reseed_inventory_pending {
+        return Err(GatewayError::Precondition("account writes are frozen"));
+    }
+    if input.retired {
+        return Err(GatewayError::Precondition(
+            "object id is permanently retired",
+        ));
+    }
+    if input.existing_binding.as_ref() != Some(binding) {
+        return Err(GatewayError::Precondition("upload claim binding mismatch"));
+    }
+    let current = input.object.as_ref().ok_or(GatewayError::CorruptState)?;
+    let (mark_live, upload_seq) = match current.state {
+        ObjectState::UploadPending => (
+            true,
+            input
+                .upload_seq_hi
+                .checked_add(1)
+                .ok_or(GatewayError::Precondition("upload sequence exhausted"))?,
+        ),
+        ObjectState::Live
+            if current.bytes == binding.bytes
+                && current.object_type == binding.object_type
+                && current.wire_b3 == binding.wire_b3 =>
+        {
+            (false, current.upload_seq)
+        }
+        ObjectState::DeletePending => {
+            return Err(GatewayError::Precondition("delete_pending_reuse"))
+        }
+        _ => return Err(GatewayError::Precondition("upload cannot be finalized")),
+    };
+    if !mark_live {
+        return Ok(PutFinalizeTransition {
+            upload_seq,
+            mark_live: false,
+            last_do_ms: None,
+            finalize_session_tail: false,
+            session_protection_generation: None,
+        });
+    }
+
+    let last_do_ms = binding.pub_id.map(|_| input.last_do_ms.max(now_do_ms));
+    if let Some(now_do_ms) = last_do_ms {
+        let admissible = input.reservation.is_some_and(|reservation| {
+            reservation.state == 0 && reservation.expires_do_ms > now_do_ms
+        });
+        if !admissible {
+            return Err(GatewayError::Precondition("upload reservation lapsed"));
+        }
+    }
+    let finalize_session_tail = input
+        .existing_session_tail
+        .as_ref()
+        .is_some_and(|ledger| ledger.upload == SESSION_UPLOAD_CLAIMED);
+    let session_protection_generation =
+        finalize_session_tail
+            .then(|| {
+                input.session_protection_generation.checked_add(1).ok_or(
+                    GatewayError::Precondition("session protection generation exhausted"),
+                )
+            })
+            .transpose()?;
+    Ok(PutFinalizeTransition {
+        upload_seq,
+        mark_live: true,
+        last_do_ms,
+        finalize_session_tail,
+        session_protection_generation,
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeleteConfirmOk {
     Retired { freed_bytes: u64 },
@@ -3319,275 +3697,131 @@ impl Gateway {
         session_ref: Option<[u8; 16]>,
         claim_seq: Option<u64>,
     ) -> Result<PutClaimOk, GatewayError> {
-        if session_ref.is_some() != claim_seq.is_some() {
-            return Err(GatewayError::Malformed);
-        }
-        if let Some(session_ref) = session_ref {
-            let Some(row) = self
-                .state
-                .session_index
-                .get(&session_ref)
-                .filter(|row| row.state == 0)
-            else {
-                return Err(GatewayError::Precondition("session is not live"));
-            };
-            let expected = self
-                .state
-                .session_claim_seq_hi
-                .get(&session_ref)
-                .copied()
-                .unwrap_or(0)
-                .checked_add(1)
-                .ok_or(GatewayError::Precondition(
-                    "session claim sequence exhausted",
-                ))?;
-            let existing_claim_seq = self
-                .state
-                .session_tail_ledger
-                .get(&object_id)
-                .filter(|claim| claim.session_ref == session_ref)
-                .map(|claim| claim.claim_seq);
-            let _ = row;
-            if claim_seq != Some(existing_claim_seq.unwrap_or(expected)) {
-                return Err(GatewayError::Precondition(
-                    "session claim sequence is not monotonic",
-                ));
-            }
-        }
         self.state.last_do_ms = self.state.last_do_ms.max(platform_now_ms);
         self.expire_reservations(self.state.last_do_ms)?;
-        if self.roster.is_none() {
-            return Err(GatewayError::Precondition("account does not exist"));
-        }
-        if account_generation != self.state.account_generation {
-            return Err(GatewayError::Precondition("upload generation mismatch"));
-        }
-        if self.state.purging
-            || self.state.reseed_inventory_pending
-            || self.state.reseed_unconfirmed.is_some()
-        {
-            return Err(GatewayError::Precondition("account writes are frozen"));
-        }
-        if self.state.retired_ids.contains(&object_id) {
-            return Err(GatewayError::Precondition(
-                "object id is permanently retired",
-            ));
-        }
-        if ObjectType::from_u8(binding.object_type).is_none() {
-            return Err(GatewayError::Precondition("unknown object type"));
-        }
-        // A head-reuse reservation may name an already-live manifest. It is
-        // still bound to this publication before head_cas, so a later CAS can
-        // revalidate that the exact root remains Live and manifest-typed.
-        let existing_reuse = !self.state.upload_bindings.contains_key(&object_id)
-            && matches!(
-                self.state.objects.get(&object_id),
-                Some(ObjectRow {
-                    bytes,
-                    object_type,
-                    wire_b3,
-                    state: ObjectState::Live,
-                    ..
-                }) if *bytes == binding.bytes
-                    && *object_type == ObjectType::Manifest as u8
-                    && *object_type == binding.object_type
-                    && *wire_b3 == binding.wire_b3
-                    && binding.pub_id.is_some()
-            );
-        if self
-            .state
-            .objects
-            .get(&object_id)
-            .is_some_and(|row| matches!(row.state, ObjectState::DeletePending))
-        {
-            return Err(GatewayError::Precondition("delete_pending_reuse"));
-        }
-        let existing_pending = if let Some(existing) = self.state.upload_bindings.get(&object_id) {
-            if existing != &binding {
-                return Err(GatewayError::Precondition(
-                    "object id already has another binding",
-                ));
-            }
-            match self.state.objects.get(&object_id).map(|row| &row.state) {
-                Some(ObjectState::UploadPending) => true,
-                Some(ObjectState::Live) => return Ok(PutClaimOk::AlreadyLive),
-                Some(ObjectState::Quarantined { .. }) => {
-                    return Err(GatewayError::Precondition(
-                        "quarantined object id cannot be reused",
-                    ))
-                }
-                Some(ObjectState::DeletePending) => {
-                    return Err(GatewayError::Precondition("delete_pending_reuse"))
-                }
-                None => return Err(GatewayError::CorruptState),
+
+        let reservation = binding.pub_id.and_then(|pub_id| {
+            self.state
+                .reservations
+                .get(&(pub_id, binding.attempt))
+                .map(|row| PutReservationFence {
+                    bytes: row.bytes,
+                    state: row.state,
+                    expires_do_ms: row.expires_do_ms,
+                })
+        });
+        let reservation_authorizes_object = binding.pub_id.is_some_and(|pub_id| {
+            self.state
+                .reservations
+                .get(&(pub_id, binding.attempt))
+                .is_some_and(|row| row.upload_ids.contains(&object_id))
+        });
+        let reservation_claimed_bytes = if let Some(pub_id) = binding.pub_id {
+            if let Some(row) = self.state.reservations.get(&(pub_id, binding.attempt)) {
+                row.upload_ids.iter().try_fold(0u64, |total, id| {
+                    let Some(claimed) = self.state.upload_bindings.get(id) else {
+                        return Ok(total);
+                    };
+                    if claimed.pub_id == Some(pub_id) && claimed.attempt == binding.attempt {
+                        total
+                            .checked_add(claimed.bytes)
+                            .ok_or(GatewayError::Precondition(
+                                "publication byte total overflow",
+                            ))
+                    } else {
+                        Ok(total)
+                    }
+                })?
+            } else {
+                0
             }
         } else {
-            false
+            0
         };
-        let publication_class = matches!(binding.object_type, 0..=3);
-        if session_ref.is_some() {
-            // The session binding IS the tail's upload authorization: the
-            // session is live and its claim sequence monotonic (verified
-            // above), so there is no publication reservation to consult.
-            // Quota is charged at claim time against the bound byte count;
-            // an abort refunds it.
-            if binding.pub_id.is_some() {
-                return Err(GatewayError::Malformed);
-            }
-            // Tails are slabs; a fold's header archive is the only other
-            // object class a session legitimately stages in R2.
-            if binding.object_type != ObjectType::Slab as u8
-                && binding.object_type != ObjectType::TokenHeaderArchive as u8
-            {
-                return Err(GatewayError::Precondition(
-                    "session claims accept only tail slabs or header archives",
-                ));
-            }
-            if !existing_pending {
-                let projected = self
-                    .state
-                    .used_bytes
-                    .checked_add(binding.bytes)
-                    .ok_or(GatewayError::Precondition("quota accounting overflow"))?;
-                if projected > self.state.quota_bytes {
-                    return Err(GatewayError::Precondition("quota exceeded"));
-                }
-                self.state.used_bytes = projected;
+        let input = PutClaimFenceInput {
+            account_exists: self.roster.is_some(),
+            account_generation: self.state.account_generation,
+            quota_bytes: self.state.quota_bytes,
+            used_bytes: self.state.used_bytes,
+            purging: self.state.purging,
+            reseed_inventory_pending: self.state.reseed_inventory_pending,
+            reseed_unconfirmed: self.state.reseed_unconfirmed.is_some(),
+            retired: self.state.retired_ids.contains(&object_id),
+            object: self.state.objects.get(&object_id).cloned(),
+            existing_binding: self.state.upload_bindings.get(&object_id).cloned(),
+            reservation,
+            reservation_authorizes_object,
+            reservation_claimed_bytes,
+            session_state: session_ref
+                .and_then(|session_ref| self.state.session_index.get(&session_ref))
+                .map(|row| row.state),
+            session_claim_seq_hi: session_ref
+                .and_then(|session_ref| self.state.session_claim_seq_hi.get(&session_ref))
+                .copied(),
+            existing_session_tail: self.state.session_tail_ledger.get(&object_id).cloned(),
+            session_protection_generation: self.state.session_protection_generation,
+        };
+        let transition = verify_put_claim_fences(
+            &input,
+            account_generation,
+            &binding,
+            self.state.last_do_ms,
+            session_ref,
+            claim_seq,
+        )?;
+
+        if let Some(used_bytes) = transition.used_bytes {
+            self.state.used_bytes = used_bytes;
+            self.mark_registers();
+        }
+        match transition.object_action {
+            PutClaimObjectAction::None => {}
+            PutClaimObjectAction::BindExistingLive => {
+                self.state
+                    .upload_bindings
+                    .insert(object_id, binding.clone());
+                self.mark_object(object_id);
                 self.mark_registers();
             }
-        } else {
-            match (publication_class, binding.pub_id) {
-                (true, Some(pub_id)) => {
-                    let res = self
-                        .state
-                        .reservations
-                        .get(&(pub_id, binding.attempt))
-                        .ok_or(GatewayError::Precondition("no reservation for upload"))?;
-                    if res.state != 0
-                        || res.expires_do_ms <= self.state.last_do_ms
-                        || !res.upload_ids.contains(&object_id)
-                    {
-                        return Err(GatewayError::Precondition(
-                            "upload is not reservation-authorized",
-                        ));
-                    }
-                    if !existing_pending {
-                        // Sum the bytes already claimed against THIS reservation
-                        // by walking only the object ids this reservation
-                        // authorizes (res.upload_ids), not every binding in the
-                        // account. This matches a full upload_bindings scan: a
-                        // publication-class binding is inserted only after the
-                        // res.upload_ids.contains(&object_id) check above
-                        // succeeds, and head_cas clears upload_ids and flips
-                        // res.state != 0 before any later binding for
-                        // (pub_id, attempt) could attach -- while this gate only
-                        // runs for an open reservation (res.state == 0, checked
-                        // above) whose upload_ids are still intact. So every
-                        // binding matching (pub_id, attempt) is keyed by an id in
-                        // res.upload_ids during the window this check runs, and
-                        // looking up only res.upload_ids in upload_bindings
-                        // yields the same total. Bounded by this publication's
-                        // authorized set instead of O(account live objects). The
-                        // pub_id/attempt predicate is retained so an id
-                        // authorized here but bound under another attempt is
-                        // never counted.
-                        let mut already_claimed = 0u64;
-                        for id in &res.upload_ids {
-                            if let Some(claimed) = self.state.upload_bindings.get(id) {
-                                if claimed.pub_id == Some(pub_id)
-                                    && claimed.attempt == binding.attempt
-                                {
-                                    already_claimed = already_claimed
-                                        .checked_add(claimed.bytes)
-                                        .ok_or(GatewayError::Precondition(
-                                            "publication byte total overflow",
-                                        ))?;
-                                }
-                            }
-                        }
-                        if already_claimed
-                            .checked_add(binding.bytes)
-                            .is_none_or(|total| total > res.bytes)
-                        {
-                            return Err(GatewayError::Precondition(
-                                "publication uploads exceed reserved bytes",
-                            ));
-                        }
-                    }
+            PutClaimObjectAction::InsertPending => {
+                self.state
+                    .upload_bindings
+                    .insert(object_id, binding.clone());
+                self.state.objects.insert(
+                    object_id,
+                    ObjectRow {
+                        bytes: binding.bytes,
+                        pin_count: 0,
+                        object_type: binding.object_type,
+                        upload_seq: 0,
+                        wire_b3: binding.wire_b3,
+                        state: ObjectState::UploadPending,
+                    },
+                );
+                if let Some((session_ref, claim_seq)) = transition.session_claim {
+                    self.state
+                        .session_claim_seq_hi
+                        .insert(session_ref, claim_seq);
+                    self.state.session_tail_ledger.insert(
+                        object_id,
+                        SessionTailLedgerRow {
+                            object_id,
+                            session_ref,
+                            claim_seq,
+                            upload: SESSION_UPLOAD_CLAIMED,
+                            protection: SESSION_PROTECTION_PROVISIONAL,
+                        },
+                    );
+                    self.state.dirty.session_tail_ledger.insert(object_id);
+                    self.state.session_protection_generation = transition
+                        .session_protection_generation
+                        .expect("session claim transition carries its generation");
                 }
-                (true, None) => {
-                    return Err(GatewayError::Precondition(
-                        "publication upload requires a reservation binding",
-                    ))
-                }
-                (false, Some(_)) => {
-                    return Err(GatewayError::Precondition(
-                        "non-publication upload must not claim a reservation",
-                    ))
-                }
-                (false, None) => {}
+                self.mark_object(object_id);
+                self.mark_registers();
             }
         }
-
-        if existing_pending {
-            return Ok(PutClaimOk::RetryPending);
-        }
-        if existing_reuse {
-            self.state
-                .upload_bindings
-                .insert(object_id, binding.clone());
-            // The object row is unchanged, but the immutable publication
-            // binding must be persisted so a restart cannot forget that this
-            // root was admitted by the open head-reuse reservation.
-            self.mark_object(object_id);
-            self.mark_registers();
-            return Ok(PutClaimOk::AlreadyLive);
-        }
-        if self.state.objects.contains_key(&object_id) {
-            return Err(GatewayError::Precondition(
-                "object id is already registered",
-            ));
-        }
-        self.state
-            .upload_bindings
-            .insert(object_id, binding.clone());
-        self.state.objects.insert(
-            object_id,
-            ObjectRow {
-                bytes: binding.bytes,
-                pin_count: 0,
-                object_type: binding.object_type,
-                upload_seq: 0,
-                wire_b3: binding.wire_b3,
-                state: ObjectState::UploadPending,
-            },
-        );
-        if let (Some(session_ref), Some(claim_seq)) = (session_ref, claim_seq) {
-            self.state
-                .session_claim_seq_hi
-                .insert(session_ref, claim_seq);
-            self.state.session_tail_ledger.insert(
-                object_id,
-                SessionTailLedgerRow {
-                    object_id,
-                    session_ref,
-                    claim_seq,
-                    upload: SESSION_UPLOAD_CLAIMED,
-                    protection: SESSION_PROTECTION_PROVISIONAL,
-                },
-            );
-            self.state.dirty.session_tail_ledger.insert(object_id);
-            self.state.session_protection_generation = self
-                .state
-                .session_protection_generation
-                .checked_add(1)
-                .ok_or(GatewayError::Precondition(
-                    "session protection generation exhausted",
-                ))?;
-        }
-        self.mark_object(object_id);
-        self.mark_registers();
-        Ok(PutClaimOk::Claimed)
+        Ok(transition.result)
     }
 
     /// Finalize a matching claim only after the Worker has proved R2
@@ -3600,98 +3834,58 @@ impl Gateway {
         binding: &UploadBinding,
         now_do_ms: u64,
     ) -> Result<u64, GatewayError> {
-        if account_generation != self.state.account_generation {
-            return Err(GatewayError::Precondition("upload generation mismatch"));
-        }
-        if self.state.retired_ids.contains(&object_id) {
-            return Err(GatewayError::Precondition(
-                "object id is permanently retired",
-            ));
-        }
-        if self.state.upload_bindings.get(&object_id) != Some(binding) {
-            return Err(GatewayError::Precondition("upload claim binding mismatch"));
-        }
-        let (was_pending, upload_seq) = {
-            let current = self
-                .state
-                .objects
-                .get(&object_id)
-                .ok_or(GatewayError::CorruptState)?;
-            let upload_seq = match current.state {
-                ObjectState::UploadPending => self
-                    .state
-                    .upload_seq_hi
-                    .checked_add(1)
-                    .ok_or(GatewayError::Precondition("upload sequence exhausted"))?,
-                ObjectState::Live
-                    if current.bytes == binding.bytes
-                        && current.object_type == binding.object_type
-                        && current.wire_b3 == binding.wire_b3 =>
-                {
-                    current.upload_seq
-                }
-                ObjectState::DeletePending => {
-                    return Err(GatewayError::Precondition("delete_pending_reuse"))
-                }
-                _ => return Err(GatewayError::Precondition("upload cannot be finalized")),
-            };
-            (
-                matches!(current.state, ObjectState::UploadPending),
-                upload_seq,
-            )
+        let reservation = binding.pub_id.and_then(|pub_id| {
+            self.state
+                .reservations
+                .get(&(pub_id, binding.attempt))
+                .map(|row| PutReservationFence {
+                    bytes: row.bytes,
+                    state: row.state,
+                    expires_do_ms: row.expires_do_ms,
+                })
+        });
+        let input = PutFinalizeFenceInput {
+            account_generation: self.state.account_generation,
+            reseed_inventory_pending: self.state.reseed_inventory_pending,
+            upload_seq_hi: self.state.upload_seq_hi,
+            last_do_ms: self.state.last_do_ms,
+            retired: self.state.retired_ids.contains(&object_id),
+            object: self.state.objects.get(&object_id).cloned(),
+            existing_binding: self.state.upload_bindings.get(&object_id).cloned(),
+            reservation,
+            existing_session_tail: self.state.session_tail_ledger.get(&object_id).cloned(),
+            session_protection_generation: self.state.session_protection_generation,
         };
-        if was_pending {
-            // A publication upload spends the bytes its reservation charged
-            // upfront at reserve time. If that reservation has already lapsed,
-            // expire_reservations refunded those bytes, so moving the object
-            // Live now would leave its bytes out of used_bytes (the spend would
-            // be un-counted). Refuse a lapsed reservation exactly as head_cas
-            // does -- its sibling finalization guard -- so the two spend points
-            // stay symmetric. Session claims carry no reservation, and an
-            // already-Live re-finalize re-spends nothing, so neither reaches
-            // this check. The clock is advanced from the Worker-stamped time
-            // first so a late finalize cannot be judged against a stale,
-            // pre-expiry now.
-            if let Some(pub_id) = binding.pub_id {
-                self.state.last_do_ms = self.state.last_do_ms.max(now_do_ms);
-                let admissible = self
-                    .state
-                    .reservations
-                    .get(&(pub_id, binding.attempt))
-                    .is_some_and(|reservation| {
-                        reservation.state == 0 && reservation.expires_do_ms > self.state.last_do_ms
-                    });
-                if !admissible {
-                    return Err(GatewayError::Precondition("upload reservation lapsed"));
-                }
+        let transition =
+            verify_put_finalize_fences(&input, account_generation, binding, now_do_ms)?;
+        if transition.mark_live {
+            if let Some(last_do_ms) = transition.last_do_ms {
+                self.state.last_do_ms = last_do_ms;
             }
             self.mark_r2_class_a();
-            self.state.upload_seq_hi = upload_seq;
-            let row = self.state.objects.get_mut(&object_id).unwrap();
-            row.upload_seq = upload_seq;
+            self.state.upload_seq_hi = transition.upload_seq;
+            let row = self
+                .state
+                .objects
+                .get_mut(&object_id)
+                .expect("finalize transition requires an object row");
+            row.upload_seq = transition.upload_seq;
             row.state = ObjectState::Live;
-            let mut session_transitioned = false;
-            if let Some(ledger) = self.state.session_tail_ledger.get_mut(&object_id) {
-                if ledger.upload == SESSION_UPLOAD_CLAIMED {
-                    ledger.upload = SESSION_UPLOAD_FINALIZED;
-                    session_transitioned = true;
-                }
-            }
-            if session_transitioned {
+            if transition.finalize_session_tail {
+                self.state
+                    .session_tail_ledger
+                    .get_mut(&object_id)
+                    .expect("session finalize transition requires its ledger row")
+                    .upload = SESSION_UPLOAD_FINALIZED;
                 self.state.dirty.session_tail_ledger.insert(object_id);
-                self.state.session_protection_generation = self
-                    .state
+                self.state.session_protection_generation = transition
                     .session_protection_generation
-                    .checked_add(1)
-                    .ok_or(GatewayError::Precondition(
-                        "session protection generation exhausted",
-                    ))?;
-                self.mark_registers();
+                    .expect("session finalize transition carries its generation");
             }
         }
         self.mark_object(object_id);
         self.mark_registers();
-        Ok(upload_seq)
+        Ok(transition.upload_seq)
     }
 
     /// Abort a session claim that has never been referenced by a token.
@@ -8034,6 +8228,47 @@ mod tests {
     ///     (pub_id, attempt) predicate but is keyed by an id OUTSIDE
     ///     upload_ids is ignored by the gate (the old full scan would have
     ///     counted it), so unrelated account state cannot inflate the budget.
+    #[test]
+    fn put_claim_shared_fence_refuses_object_outside_reservation_upload_set() {
+        let binding = UploadBinding {
+            pub_id: Some([0x41; 16]),
+            attempt: 7,
+            object_type: ObjectType::Chunk as u8,
+            bytes: 12,
+            wire_b3: [0x51; 32],
+        };
+        let input = PutClaimFenceInput {
+            account_exists: true,
+            account_generation: 3,
+            quota_bytes: 1_000,
+            used_bytes: 12,
+            purging: false,
+            reseed_inventory_pending: false,
+            reseed_unconfirmed: false,
+            retired: false,
+            object: None,
+            existing_binding: None,
+            reservation: Some(PutReservationFence {
+                bytes: 100,
+                state: 0,
+                expires_do_ms: 1_000,
+            }),
+            reservation_authorizes_object: false,
+            reservation_claimed_bytes: 0,
+            session_state: None,
+            session_claim_seq_hi: None,
+            existing_session_tail: None,
+            session_protection_generation: 0,
+        };
+
+        assert_eq!(
+            verify_put_claim_fences(&input, 3, &binding, 100, None, None),
+            Err(GatewayError::Precondition(
+                "upload is not reservation-authorized"
+            ))
+        );
+    }
+
     #[test]
     fn put_claim_byte_gate_is_bounded_to_reservation_uploads() {
         let (mut gw, d, control_head) = fresh_with_genesis();

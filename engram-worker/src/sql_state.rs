@@ -2,10 +2,13 @@ use crate::metering::{
     self, MeterDelta, StorageFoldState, UsageFactKind, UsageFactRow, UsageResource,
 };
 use engram_core::cloud::gateway::{
-    mint_device_auth, verify_device_auth_fences, ActiveGcPlan, AppliedPlan, DeleteQueueEntry,
-    DeviceAuthMint, EntryState, Gateway, GatewayError, GatewayHydration, GatewayState, GcLease,
-    GenerationEntry, IssuedToken, ObjectState, ReconstructionCursor, ReservationRow, RestorePinRow,
-    RetireReceipt, SessionIndexRow, SessionTailLedgerRow, SweepState, UploadBinding,
+    mint_device_auth, verify_device_auth_fences, verify_put_claim_fences,
+    verify_put_finalize_fences, ActiveGcPlan, AppliedPlan, DeleteQueueEntry, DeviceAuthMint,
+    EntryState, Gateway, GatewayError, GatewayHydration, GatewayState, GcLease, GenerationEntry,
+    IssuedToken, ObjectRow, ObjectState, PutClaimFenceInput, PutClaimObjectAction, PutClaimOk,
+    PutFinalizeFenceInput, PutReservationFence, ReconstructionCursor, ReservationRow,
+    RestorePinRow, RetireReceipt, SessionIndexRow, SessionTailLedgerRow, SweepState, UploadBinding,
+    SESSION_PROTECTION_PROVISIONAL, SESSION_UPLOAD_CLAIMED, SESSION_UPLOAD_FINALIZED,
 };
 use engram_core::control::{record_from_bytes, record_hash, RosterFold, RosterState};
 use engram_core::signed_req::SignedReq;
@@ -331,6 +334,32 @@ struct RankHiSqlRow {
 }
 
 #[derive(Deserialize)]
+struct BindingSqlRow {
+    #[serde(with = "serde_bytes")]
+    binding: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+struct ClaimSeqSqlRow {
+    #[serde(with = "serde_bytes")]
+    claim_seq: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+struct PutRegisterSqlRow {
+    account_generation: i64,
+    quota_bytes: String,
+    used_bytes: String,
+    upload_seq_hi: String,
+    pin_generation: String,
+    last_do_ms: String,
+    purging: i64,
+    reseed_inventory_pending: i64,
+    session_protection_generation: String,
+    usage_fold: String,
+}
+
+#[derive(Deserialize)]
 struct MintStateSqlRow {
     account_generation: i64,
     #[serde(with = "serde_bytes")]
@@ -433,10 +462,12 @@ CREATE TABLE IF NOT EXISTS mint_roster_meta (id INTEGER PRIMARY KEY CHECK (id = 
 CREATE TABLE IF NOT EXISTS mint_roster_devices (signer_pubkey BLOB PRIMARY KEY, device_pseudonym BLOB NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS heads (device_pseudonym BLOB PRIMARY KEY, object_id BLOB NOT NULL, commit_hash BLOB NOT NULL, key_epoch INTEGER NOT NULL, encoding_id INTEGER NOT NULL, closure_complete INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS reservations (pub_id BLOB NOT NULL, attempt INTEGER NOT NULL, intent_digest BLOB NOT NULL, reserved_bytes BLOB NOT NULL, state INTEGER NOT NULL, expires_at_ms BLOB NOT NULL, PRIMARY KEY (pub_id, attempt));
+CREATE INDEX IF NOT EXISTS reservations_by_expiry ON reservations(state, expires_at_ms);
 CREATE TABLE IF NOT EXISTS reservation_pins (pub_id BLOB NOT NULL, attempt INTEGER NOT NULL, ordinal INTEGER NOT NULL, object_id BLOB NOT NULL, PRIMARY KEY (pub_id, attempt, ordinal));
 CREATE INDEX IF NOT EXISTS reservation_pins_by_object ON reservation_pins(object_id);
 CREATE TABLE IF NOT EXISTS reservation_uploads (pub_id BLOB NOT NULL, attempt INTEGER NOT NULL, ordinal INTEGER NOT NULL, object_id BLOB NOT NULL, PRIMARY KEY (pub_id, attempt, ordinal));
 CREATE INDEX IF NOT EXISTS reservation_uploads_by_object ON reservation_uploads(object_id);
+CREATE INDEX IF NOT EXISTS reservation_uploads_by_reservation_object ON reservation_uploads(pub_id, attempt, object_id);
 CREATE TABLE IF NOT EXISTS head_closures (device_pseudonym BLOB NOT NULL, object_id BLOB NOT NULL, PRIMARY KEY (device_pseudonym, object_id));
 CREATE INDEX IF NOT EXISTS head_closures_by_object ON head_closures(object_id);
 CREATE TABLE IF NOT EXISTS journal_intents (device_id BLOB NOT NULL, intent_seq BLOB NOT NULL, object_id BLOB NOT NULL, kind INTEGER NOT NULL, PRIMARY KEY (device_id, intent_seq));
@@ -447,6 +478,7 @@ CREATE TABLE IF NOT EXISTS reseed_unconfirmed (device_pseudonym BLOB PRIMARY KEY
 CREATE TABLE IF NOT EXISTS applied_plans (plan_digest BLOB PRIMARY KEY, phase INTEGER NOT NULL, chain_seq BLOB NOT NULL, affected_count INTEGER NOT NULL, applied_at_ms BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS session_index (session_ref BLOB PRIMARY KEY, registered_at_generation INTEGER NOT NULL, state INTEGER NOT NULL, terminal_root BLOB, last_settled_token_seq BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS session_tail_ledger (object_id BLOB PRIMARY KEY, session_ref BLOB NOT NULL, claim_seq BLOB NOT NULL, upload INTEGER NOT NULL, protection INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS session_tail_by_session_claim ON session_tail_ledger(session_ref, claim_seq);
 CREATE TABLE IF NOT EXISTS session_reseed_unacked (session_ref BLOB PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS session_recovery_records (ordinal INTEGER PRIMARY KEY, session_ref BLOB NOT NULL, registered_at_generation INTEGER NOT NULL, state INTEGER NOT NULL, terminal_root BLOB, last_settled_token_seq BLOB NOT NULL);
 -- Retention registry rows are additive to the v4 schema. The migration
@@ -475,6 +507,12 @@ CREATE TABLE IF NOT EXISTS usage_facts (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS usage_facts_by_state ON usage_facts(state, created_at);
+"#;
+
+const NARROW_INDEXES: &str = r#"
+CREATE INDEX IF NOT EXISTS reservations_by_expiry ON reservations(state, expires_at_ms);
+CREATE INDEX IF NOT EXISTS reservation_uploads_by_reservation_object ON reservation_uploads(pub_id, attempt, object_id);
+CREATE INDEX IF NOT EXISTS session_tail_by_session_claim ON session_tail_ledger(session_ref, claim_seq);
 "#;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -599,11 +637,23 @@ pub fn take_last_load_rows() -> u64 {
     LAST_LOAD_ROWS.with(|rows| rows.replace(0))
 }
 
-fn ensure_schema(sql: &SqlStorage) -> Result<()> {
-    for statement in SCHEMA.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+fn ensure_statements(sql: &SqlStorage, statements: &str) -> Result<()> {
+    for statement in statements
+        .split(';')
+        .map(str::trim)
+        .filter(|statement| !statement.is_empty())
+    {
         exec(sql, statement, vec![])?;
     }
     Ok(())
+}
+
+fn ensure_schema(sql: &SqlStorage) -> Result<()> {
+    ensure_statements(sql, SCHEMA)
+}
+
+fn ensure_narrow_indexes(sql: &SqlStorage) -> Result<()> {
+    ensure_statements(sql, NARROW_INDEXES)
 }
 
 /// Whether a persist must (re)create the durable schema before writing rows.
@@ -685,6 +735,37 @@ struct MintState {
     purging: bool,
     reseed_inventory_pending: bool,
     issued_tokens: Vec<IssuedToken>,
+}
+
+#[derive(Debug, Clone)]
+struct PutRegister {
+    account_generation: u32,
+    quota_bytes: u64,
+    used_bytes: u64,
+    upload_seq_hi: u64,
+    pin_generation: u64,
+    last_do_ms: u64,
+    purging: bool,
+    reseed_inventory_pending: bool,
+    session_protection_generation: u64,
+    usage_fold: StorageFoldState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommittedPutMutation {
+    Claim(PutClaimOk),
+    Finalize(u64),
+}
+
+#[derive(Debug, Clone)]
+pub struct PutMutation {
+    pub account_generation: u32,
+    pub object_id: [u8; 16],
+    pub binding: UploadBinding,
+    pub now_do_ms: u64,
+    pub session_ref: Option<[u8; 16]>,
+    pub claim_seq: Option<u64>,
+    pub finalize: bool,
 }
 
 #[derive(Debug)]
@@ -807,6 +888,73 @@ fn write_mint_state(sql: &SqlStorage, state: &MintState) -> Result<()> {
             encode(&state.issued_tokens)?.into(),
         ],
     )
+}
+
+fn parse_u64_text(value: &str, label: &str) -> Result<u64> {
+    value.parse().map_err(|_| err(format!("invalid {label}")))
+}
+
+fn read_put_register(sql: &SqlStorage) -> Result<Option<PutRegister>> {
+    let rows: Vec<PutRegisterSqlRow> = sql
+        .exec(
+            "SELECT CAST(json_extract(payload,'$.account_generation') AS INTEGER) AS account_generation,CAST(json_extract(payload,'$.quota_bytes') AS TEXT) AS quota_bytes,CAST(json_extract(payload,'$.used_bytes') AS TEXT) AS used_bytes,CAST(json_extract(payload,'$.upload_seq_hi') AS TEXT) AS upload_seq_hi,CAST(json_extract(payload,'$.pin_generation') AS TEXT) AS pin_generation,CAST(json_extract(payload,'$.last_do_ms') AS TEXT) AS last_do_ms,CAST(json_extract(payload,'$.purging') AS INTEGER) AS purging,CAST(json_extract(payload,'$.reseed_inventory_pending') AS INTEGER) AS reseed_inventory_pending,CAST(json_extract(payload,'$.session_protection_generation') AS TEXT) AS session_protection_generation,CAST(json_extract(payload,'$.usage_fold') AS TEXT) AS usage_fold FROM registers WHERE id=1",
+            None,
+        )?
+        .to_array()?;
+    rows.into_iter()
+        .next()
+        .map(|row| {
+            Ok(PutRegister {
+                account_generation: u32_sql(row.account_generation, "put account generation")?,
+                quota_bytes: parse_u64_text(&row.quota_bytes, "put quota")?,
+                used_bytes: parse_u64_text(&row.used_bytes, "put used bytes")?,
+                upload_seq_hi: parse_u64_text(&row.upload_seq_hi, "put upload sequence")?,
+                pin_generation: parse_u64_text(&row.pin_generation, "put pin generation")?,
+                last_do_ms: parse_u64_text(&row.last_do_ms, "put clock")?,
+                purging: bool_sql(row.purging, "put purge flag")?,
+                reseed_inventory_pending: bool_sql(
+                    row.reseed_inventory_pending,
+                    "put inventory-reseed flag",
+                )?,
+                session_protection_generation: parse_u64_text(
+                    &row.session_protection_generation,
+                    "put session protection generation",
+                )?,
+                usage_fold: serde_json::from_str(&row.usage_fold)
+                    .map_err(|error| err(format!("put usage fold is corrupt: {error}")))?,
+            })
+        })
+        .transpose()
+}
+
+fn write_put_register(sql: &SqlStorage, register: &PutRegister) -> Result<()> {
+    exec(
+        sql,
+        "UPDATE registers SET payload=CAST(json_set(CAST(payload AS TEXT),'$.used_bytes',json(?),'$.upload_seq_hi',json(?),'$.pin_generation',json(?),'$.last_do_ms',json(?),'$.session_protection_generation',json(?),'$.usage_fold',json(?)) AS BLOB) WHERE id=1",
+        vec![
+            register.used_bytes.to_string().into(),
+            register.upload_seq_hi.to_string().into(),
+            register.pin_generation.to_string().into(),
+            register.last_do_ms.to_string().into(),
+            register.session_protection_generation.to_string().into(),
+            serde_json::to_string(&register.usage_fold)
+                .map_err(|error| err(format!("put usage fold encoding failed: {error}")))?
+                .into(),
+        ],
+    )
+}
+
+fn read_session_claim_watermark(sql: &SqlStorage, session_ref: [u8; 16]) -> Result<Option<u64>> {
+    let rows: Vec<ClaimSeqSqlRow> = sql
+        .exec(
+            "SELECT claim_seq FROM session_tail_ledger WHERE session_ref=? ORDER BY claim_seq DESC LIMIT 1",
+            vec![session_ref.to_vec().into()],
+        )?
+        .to_array()?;
+    rows.into_iter()
+        .next()
+        .map(|row| u64be(&row.claim_seq))
+        .transpose()
 }
 
 fn backfill_mint_state(sql: &SqlStorage) -> Result<Option<MintState>> {
@@ -1004,16 +1152,351 @@ fn row_exists(sql: &SqlStorage, query: &str, args: Vec<SqlStorageValue>) -> Resu
 }
 
 fn prepare_narrow_schema(sql: &SqlStorage) -> Result<()> {
-    ensure_schema(sql)?;
-    let marker: Vec<MarkerSqlRow> = sql
-        .exec("SELECT version FROM schema_marker LIMIT 1", None)?
-        .to_array()?;
+    let mut marker: Vec<MarkerSqlRow> = sql
+        .exec("SELECT version FROM schema_marker LIMIT 1", None)
+        .and_then(|cursor| cursor.to_array())
+        .unwrap_or_default();
+    if marker.is_empty() {
+        ensure_schema(sql)?;
+        marker = sql
+            .exec("SELECT version FROM schema_marker LIMIT 1", None)?
+            .to_array()?;
+    } else {
+        // Existing v4 accounts can predate the narrow lookup indexes. Creating
+        // only those indexes avoids replaying the full DDL batch on every
+        // per-object leg.
+        ensure_narrow_indexes(sql)?;
+    }
     if let Some(marker) = marker.first() {
         if marker.version == V3_SCHEMA {
             migrate_v3_schema(sql)?;
         } else if marker.version != V4_SCHEMA {
             return Err(err("account DO schema version mismatch"));
         }
+    }
+    Ok(())
+}
+
+fn object_from_sql_row(row: ObjectSqlRow) -> Result<([u8; 16], ObjectRow, Option<UploadBinding>)> {
+    let object_id = id(row.object_id, "object id")?;
+    let state = match row.state {
+        0 => ObjectState::UploadPending,
+        1 => ObjectState::Live,
+        2 => ObjectState::Quarantined {
+            plan_digest: id(
+                row.q_plan_digest
+                    .ok_or_else(|| err("missing quarantine digest"))?,
+                "quarantine digest",
+            )?,
+            quarantined_at_ms: u64be(
+                &row.quarantined_at_ms
+                    .ok_or_else(|| err("missing quarantine timestamp"))?,
+            )?,
+        },
+        3 => ObjectState::DeletePending,
+        _ => return Err(err("unknown object lifecycle")),
+    };
+    let object = ObjectRow {
+        bytes: u64be(&row.wire_bytes)?,
+        pin_count: u32_sql(row.pin_count, "pin count")?,
+        object_type: u8_sql(row.object_type, "object type")?,
+        upload_seq: u64be(&row.upload_seq)?,
+        wire_b3: id(row.wire_b3, "object digest")?,
+        state,
+    };
+    let binding = row.binding.map(|binding| decode(&binding)).transpose()?;
+    Ok((object_id, object, binding))
+}
+
+fn read_object(
+    sql: &SqlStorage,
+    object_id: [u8; 16],
+) -> Result<Option<(ObjectRow, Option<UploadBinding>)>> {
+    let rows: Vec<ObjectSqlRow> = sql
+        .exec(
+            "SELECT object_id,object_type,state,wire_bytes,wire_b3,upload_seq,pin_count,quarantined_at_ms,q_plan_digest,binding FROM objects WHERE object_id=?",
+            vec![object_id.to_vec().into()],
+        )?
+        .to_array()?;
+    rows.into_iter()
+        .next()
+        .map(object_from_sql_row)
+        .transpose()
+        .map(|row| row.map(|(_, object, binding)| (object, binding)))
+}
+
+fn write_object(
+    sql: &SqlStorage,
+    object_id: [u8; 16],
+    object: &ObjectRow,
+    binding: Option<&UploadBinding>,
+) -> Result<()> {
+    let (state, quarantined_at_ms, q_plan_digest) = match object.state {
+        ObjectState::UploadPending => (0, None, None),
+        ObjectState::Live => (1, None, None),
+        ObjectState::Quarantined {
+            plan_digest,
+            quarantined_at_ms,
+        } => (2, Some(be(quarantined_at_ms)), Some(plan_digest.to_vec())),
+        ObjectState::DeletePending => (3, None, None),
+    };
+    exec(
+        sql,
+        "INSERT OR REPLACE INTO objects(object_id,object_type,state,wire_bytes,wire_b3,upload_seq,pin_count,quarantined_at_ms,q_plan_digest,binding) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        vec![
+            object_id.to_vec().into(),
+            (object.object_type as i64).into(),
+            state.into(),
+            be(object.bytes).into(),
+            object.wire_b3.to_vec().into(),
+            be(object.upload_seq).into(),
+            (object.pin_count as i64).into(),
+            quarantined_at_ms.into(),
+            q_plan_digest.into(),
+            binding.map(encode).transpose()?.into(),
+        ],
+    )
+}
+
+fn read_reservation(
+    sql: &SqlStorage,
+    pub_id: [u8; 16],
+    attempt: u32,
+) -> Result<Option<ReservationRow>> {
+    let rows: Vec<ReservationSqlRow> = sql
+        .exec(
+            "SELECT pub_id,attempt,intent_digest,reserved_bytes,state,expires_at_ms FROM reservations WHERE pub_id=? AND attempt=?",
+            vec![pub_id.to_vec().into(), (attempt as i64).into()],
+        )?
+        .to_array()?;
+    rows.into_iter()
+        .next()
+        .map(|row| {
+            Ok(ReservationRow {
+                pub_id: id(row.pub_id, "reservation")?,
+                attempt: u32_sql(row.attempt, "reservation attempt")?,
+                intent_digest: id(row.intent_digest, "reservation digest")?,
+                bytes: u64be(&row.reserved_bytes)?,
+                pins: Vec::new(),
+                upload_ids: Vec::new(),
+                state: u8_sql(row.state, "reservation state")?,
+                expires_do_ms: u64be(&row.expires_at_ms)?,
+            })
+        })
+        .transpose()
+}
+
+fn reservation_authorizes_object(
+    sql: &SqlStorage,
+    pub_id: [u8; 16],
+    attempt: u32,
+    object_id: [u8; 16],
+) -> Result<bool> {
+    row_exists(
+        sql,
+        "SELECT EXISTS(SELECT 1 FROM reservation_uploads WHERE pub_id=? AND attempt=? AND object_id=? LIMIT 1) AS present",
+        vec![
+            pub_id.to_vec().into(),
+            (attempt as i64).into(),
+            object_id.to_vec().into(),
+        ],
+    )
+}
+
+fn read_reservation_claimed_bytes(sql: &SqlStorage, pub_id: [u8; 16], attempt: u32) -> Result<u64> {
+    // The byte-total fence is scoped to this reservation's bounded upload set.
+    // Selecting only binding blobs avoids decoding the objects' wire lengths or
+    // touching any unrelated object row.
+    let bindings: Vec<BindingSqlRow> = sql
+        .exec(
+            "SELECT o.binding AS binding FROM reservation_uploads AS r JOIN objects AS o ON o.object_id=r.object_id WHERE r.pub_id=? AND r.attempt=? AND o.binding IS NOT NULL",
+            vec![pub_id.to_vec().into(), (attempt as i64).into()],
+        )?
+        .to_array()?;
+    bindings.into_iter().try_fold(0u64, |claimed_bytes, row| {
+        let binding: UploadBinding = decode(&row.binding)?;
+        if binding.pub_id == Some(pub_id) && binding.attempt == attempt {
+            claimed_bytes
+                .checked_add(binding.bytes)
+                .ok_or_else(|| err("publication byte total overflow"))
+        } else {
+            Ok(claimed_bytes)
+        }
+    })
+}
+
+fn read_session_state(sql: &SqlStorage, session_ref: [u8; 16]) -> Result<Option<u8>> {
+    let rows: Vec<SessionIndexSqlRow> = sql
+        .exec(
+            "SELECT session_ref,registered_at_generation,state,terminal_root,last_settled_token_seq FROM session_index WHERE session_ref=?",
+            vec![session_ref.to_vec().into()],
+        )?
+        .to_array()?;
+    rows.into_iter()
+        .next()
+        .map(|row| u8_sql(row.state, "session state"))
+        .transpose()
+}
+
+fn read_session_tail(
+    sql: &SqlStorage,
+    object_id: [u8; 16],
+) -> Result<Option<SessionTailLedgerRow>> {
+    let rows: Vec<SessionTailSqlRow> = sql
+        .exec(
+            "SELECT object_id,session_ref,claim_seq,upload,protection FROM session_tail_ledger WHERE object_id=?",
+            vec![object_id.to_vec().into()],
+        )?
+        .to_array()?;
+    rows.into_iter()
+        .next()
+        .map(|row| {
+            Ok(SessionTailLedgerRow {
+                object_id: id(row.object_id, "session tail object")?,
+                session_ref: id(row.session_ref, "session tail session")?,
+                claim_seq: u64be(&row.claim_seq)?,
+                upload: u8_sql(row.upload, "session upload state")?,
+                protection: u8_sql(row.protection, "session protection state")?,
+            })
+        })
+        .transpose()
+}
+
+#[derive(Default)]
+struct PutExpiryPlan {
+    objects: BTreeMap<[u8; 16], (ObjectRow, Option<UploadBinding>)>,
+    delete_queue: BTreeMap<[u8; 16], DeleteQueueEntry>,
+    reservations: Vec<([u8; 16], u32)>,
+    freed_bytes: u64,
+    released_pins: bool,
+}
+
+fn reservation_children(
+    sql: &SqlStorage,
+    table: &str,
+    pub_id: [u8; 16],
+    attempt: u32,
+) -> Result<Vec<[u8; 16]>> {
+    let rows: Vec<ReservationChildSqlRow> = sql
+        .exec(
+            &format!(
+                "SELECT pub_id,attempt,object_id FROM {table} WHERE pub_id=? AND attempt=? ORDER BY ordinal"
+            ),
+            vec![pub_id.to_vec().into(), (attempt as i64).into()],
+        )?
+        .to_array()?;
+    rows.into_iter()
+        .map(|row| id(row.object_id, "reservation child"))
+        .collect()
+}
+
+fn plan_expired_reservations(
+    sql: &SqlStorage,
+    account_generation: u32,
+    now_do_ms: u64,
+) -> Result<PutExpiryPlan> {
+    let expired: Vec<ReservationSqlRow> = sql
+        .exec(
+            "SELECT pub_id,attempt,intent_digest,reserved_bytes,state,expires_at_ms FROM reservations WHERE state=0 AND expires_at_ms<=? ORDER BY pub_id,attempt",
+            vec![be(now_do_ms).into()],
+        )?
+        .to_array()?;
+    let mut plan = PutExpiryPlan::default();
+    for row in expired {
+        let pub_id = id(row.pub_id, "expired reservation")?;
+        let attempt = u32_sql(row.attempt, "expired reservation attempt")?;
+        let reserved_bytes = u64be(&row.reserved_bytes)?;
+        let uploads = reservation_children(sql, "reservation_uploads", pub_id, attempt)?;
+        let pins = reservation_children(sql, "reservation_pins", pub_id, attempt)?;
+        let mut live_bytes = 0u64;
+        for object_id in uploads {
+            if !plan.objects.contains_key(&object_id) {
+                if let Some(object) = read_object(sql, object_id)? {
+                    plan.objects.insert(object_id, object);
+                }
+            }
+            let Some((object, binding)) = plan.objects.get_mut(&object_id) else {
+                continue;
+            };
+            if matches!(object.state, ObjectState::Live) {
+                live_bytes = live_bytes.saturating_add(object.bytes);
+                continue;
+            }
+            let binding_matches = binding.as_ref().is_some_and(|binding| {
+                binding.pub_id == Some(pub_id)
+                    && binding.attempt == attempt
+                    && binding.object_type == object.object_type
+                    && binding.bytes == object.bytes
+                    && binding.wire_b3 == object.wire_b3
+            });
+            if matches!(object.state, ObjectState::UploadPending)
+                && object.pin_count == 0
+                && binding_matches
+            {
+                let mut material = Vec::with_capacity(96);
+                material.extend_from_slice(b"engram/delete-token/expired-reservation");
+                material.extend_from_slice(&account_generation.to_le_bytes());
+                material.extend_from_slice(&pub_id);
+                material.extend_from_slice(&attempt.to_le_bytes());
+                material.extend_from_slice(&object_id);
+                material.extend_from_slice(&object.wire_b3);
+                let delete_token = blake3::hash(&material).as_bytes()[..16].try_into().unwrap();
+                object.state = ObjectState::DeletePending;
+                plan.delete_queue.insert(
+                    object_id,
+                    DeleteQueueEntry {
+                        account_generation,
+                        delete_token,
+                        object_type: object.object_type,
+                        bytes: object.bytes,
+                        wire_b3: object.wire_b3,
+                    },
+                );
+            }
+        }
+        for object_id in pins {
+            if !plan.objects.contains_key(&object_id) {
+                if let Some(object) = read_object(sql, object_id)? {
+                    plan.objects.insert(object_id, object);
+                }
+            }
+            if let Some((object, _)) = plan.objects.get_mut(&object_id) {
+                object.pin_count = object.pin_count.saturating_sub(1);
+            }
+            plan.released_pins = true;
+        }
+        plan.freed_bytes = plan
+            .freed_bytes
+            .saturating_add(reserved_bytes.saturating_sub(live_bytes));
+        plan.reservations.push((pub_id, attempt));
+    }
+    Ok(plan)
+}
+
+fn apply_expiry_plan(sql: &SqlStorage, plan: &PutExpiryPlan) -> Result<()> {
+    for (object_id, (object, binding)) in &plan.objects {
+        write_object(sql, *object_id, object, binding.as_ref())?;
+    }
+    for (object_id, entry) in &plan.delete_queue {
+        exec(
+            sql,
+            "INSERT OR REPLACE INTO pending_r2_delete(object_id,token,object_type,wire_b3,account_generation,wire_bytes) VALUES(?,?,?,?,?,?)",
+            vec![
+                object_id.to_vec().into(),
+                entry.delete_token.to_vec().into(),
+                (entry.object_type as i64).into(),
+                entry.wire_b3.to_vec().into(),
+                (entry.account_generation as i64).into(),
+                be(entry.bytes).into(),
+            ],
+        )?;
+    }
+    for (pub_id, attempt) in &plan.reservations {
+        exec(
+            sql,
+            "UPDATE reservations SET state=3 WHERE pub_id=? AND attempt=?",
+            vec![pub_id.to_vec().into(), (*attempt as i64).into()],
+        )?;
     }
     Ok(())
 }
@@ -1158,6 +1641,307 @@ pub async fn process_device_auth(
     outcome.ok_or_else(|| err("device-auth transaction produced no outcome"))
 }
 
+/// Execute one claim or finalize against indexed rows in a single Durable
+/// Object storage transaction. The full object table, control chain, and other
+/// account-wide ledgers are never materialized on the steady-state path.
+pub async fn process_put_mutation(
+    state: &State,
+    mutation: &PutMutation,
+    mut meter: MeterDelta,
+    meter_now_ms: i64,
+) -> Result<std::result::Result<CommittedPutMutation, GatewayError>> {
+    let storage = state.storage();
+    let sql = storage.sql();
+    let mutation = mutation.clone();
+    let outcome = Rc::new(RefCell::new(None));
+    let transaction_outcome = Rc::clone(&outcome);
+    storage
+        .transaction(move |_txn| async move {
+            prepare_narrow_schema(&sql)?;
+            let mint_state = match read_mint_state(&sql)? {
+                Some(state) => Some(state),
+                None => backfill_mint_state(&sql)?,
+            };
+            let Some(roster) = load_or_rebuild_roster(&sql)? else {
+                *transaction_outcome.borrow_mut() =
+                    Some(Err(GatewayError::Precondition("account does not exist")));
+                return Ok(());
+            };
+            let Some(mut register) = read_put_register(&sql)? else {
+                *transaction_outcome.borrow_mut() =
+                    Some(Err(GatewayError::Precondition("account does not exist")));
+                return Ok(());
+            };
+            if let Some(mint) = mint_state.as_ref() {
+                if register.account_generation != mint.account_generation
+                    || register.purging != mint.purging
+                    || register.reseed_inventory_pending != mint.reseed_inventory_pending
+                {
+                    return Err(err("put fence register disagrees with mint state"));
+                }
+                register.last_do_ms = register.last_do_ms.max(mint.last_do_ms);
+            }
+
+            let now_do_ms = register.last_do_ms.max(mutation.now_do_ms);
+            let expiry_plan = if mutation.finalize {
+                PutExpiryPlan::default()
+            } else {
+                plan_expired_reservations(&sql, register.account_generation, now_do_ms)?
+            };
+            if !mutation.finalize {
+                register.last_do_ms = now_do_ms;
+                register.used_bytes = register
+                    .used_bytes
+                    .saturating_sub(expiry_plan.freed_bytes);
+                if expiry_plan.released_pins {
+                    register.pin_generation = match register.pin_generation.checked_add(1) {
+                        Some(generation) => generation,
+                        None => {
+                            *transaction_outcome.borrow_mut() = Some(Err(
+                                GatewayError::Precondition("pin generation exhausted"),
+                            ));
+                            return Ok(());
+                        }
+                    };
+                }
+            }
+
+            let planned_object = expiry_plan.objects.get(&mutation.object_id).cloned();
+            let (object, existing_binding) = match planned_object {
+                Some(row) => (Some(row.0), row.1),
+                None => read_object(&sql, mutation.object_id)?
+                    .map_or((None, None), |(object, binding)| (Some(object), binding)),
+            };
+            let retired = row_exists(
+                &sql,
+                "SELECT EXISTS(SELECT 1 FROM retired_ids WHERE object_id=? LIMIT 1) AS present",
+                vec![mutation.object_id.to_vec().into()],
+            )?;
+            let mut reservation = match mutation.binding.pub_id {
+                Some(pub_id) => read_reservation(&sql, pub_id, mutation.binding.attempt)?,
+                None => None,
+            };
+            if let Some(row) = reservation.as_mut() {
+                if expiry_plan
+                    .reservations
+                    .contains(&(row.pub_id, row.attempt))
+                {
+                    row.state = 3;
+                }
+            }
+            let reservation_fence = reservation.as_ref().map(|row| PutReservationFence {
+                bytes: row.bytes,
+                state: row.state,
+                expires_do_ms: row.expires_do_ms,
+            });
+            let existing_session_tail = read_session_tail(&sql, mutation.object_id)?;
+
+            let committed = if mutation.finalize {
+                let input = PutFinalizeFenceInput {
+                    account_generation: register.account_generation,
+                    reseed_inventory_pending: register.reseed_inventory_pending,
+                    upload_seq_hi: register.upload_seq_hi,
+                    last_do_ms: register.last_do_ms,
+                    retired,
+                    object: object.clone(),
+                    existing_binding: existing_binding.clone(),
+                    reservation: reservation_fence,
+                    existing_session_tail: existing_session_tail.clone(),
+                    session_protection_generation: register.session_protection_generation,
+                };
+                let transition = match verify_put_finalize_fences(
+                    &input,
+                    mutation.account_generation,
+                    &mutation.binding,
+                    mutation.now_do_ms,
+                ) {
+                    Ok(transition) => transition,
+                    Err(error) => {
+                        *transaction_outcome.borrow_mut() = Some(Err(error));
+                        return Ok(());
+                    }
+                };
+                let mut object = object.expect("verified finalize has an object row");
+                if transition.mark_live {
+                    object.upload_seq = transition.upload_seq;
+                    object.state = ObjectState::Live;
+                    register.upload_seq_hi = transition.upload_seq;
+                    if let Some(last_do_ms) = transition.last_do_ms {
+                        register.last_do_ms = last_do_ms;
+                    }
+                    meter.r2_class_a_ops = meter.r2_class_a_ops.saturating_add(1);
+                    if transition.finalize_session_tail {
+                        let mut tail = existing_session_tail
+                            .expect("verified session finalize has its ledger row");
+                        tail.upload = SESSION_UPLOAD_FINALIZED;
+                        exec(
+                            &sql,
+                            "INSERT OR REPLACE INTO session_tail_ledger(object_id,session_ref,claim_seq,upload,protection) VALUES(?,?,?,?,?)",
+                            vec![
+                                tail.object_id.to_vec().into(),
+                                tail.session_ref.to_vec().into(),
+                                be(tail.claim_seq).into(),
+                                (tail.upload as i64).into(),
+                                (tail.protection as i64).into(),
+                            ],
+                        )?;
+                        register.session_protection_generation = transition
+                            .session_protection_generation
+                            .expect("session finalize transition carries its generation");
+                    }
+                }
+                write_object(
+                    &sql,
+                    mutation.object_id,
+                    &object,
+                    Some(&mutation.binding),
+                )?;
+                CommittedPutMutation::Finalize(transition.upload_seq)
+            } else {
+                let (reservation_authorizes_object, reservation_claimed_bytes) =
+                    match mutation.binding.pub_id {
+                        Some(pub_id) => (
+                            reservation_authorizes_object(
+                                &sql,
+                                pub_id,
+                                mutation.binding.attempt,
+                                mutation.object_id,
+                            )?,
+                            read_reservation_claimed_bytes(
+                                &sql,
+                                pub_id,
+                                mutation.binding.attempt,
+                            )?,
+                        ),
+                        None => (false, 0),
+                    };
+                let (session_state, session_claim_seq_hi) = match mutation.session_ref {
+                    Some(session_ref) => (
+                        read_session_state(&sql, session_ref)?,
+                        read_session_claim_watermark(&sql, session_ref)?,
+                    ),
+                    None => (None, None),
+                };
+                let reseed_unconfirmed = row_exists(
+                    &sql,
+                    "SELECT EXISTS(SELECT 1 FROM reseed_unconfirmed LIMIT 1) AS present",
+                    vec![],
+                )?;
+                let input = PutClaimFenceInput {
+                    account_exists: true,
+                    account_generation: register.account_generation,
+                    quota_bytes: register.quota_bytes,
+                    used_bytes: register.used_bytes,
+                    purging: register.purging,
+                    reseed_inventory_pending: register.reseed_inventory_pending,
+                    reseed_unconfirmed,
+                    retired,
+                    object: object.clone(),
+                    existing_binding: existing_binding.clone(),
+                    reservation: reservation_fence,
+                    reservation_authorizes_object,
+                    reservation_claimed_bytes,
+                    session_state,
+                    session_claim_seq_hi,
+                    existing_session_tail,
+                    session_protection_generation: register.session_protection_generation,
+                };
+                let transition = match verify_put_claim_fences(
+                    &input,
+                    mutation.account_generation,
+                    &mutation.binding,
+                    now_do_ms,
+                    mutation.session_ref,
+                    mutation.claim_seq,
+                ) {
+                    Ok(transition) => transition,
+                    Err(error) => {
+                        *transaction_outcome.borrow_mut() = Some(Err(error));
+                        return Ok(());
+                    }
+                };
+
+                apply_expiry_plan(&sql, &expiry_plan)?;
+                if let Some(used_bytes) = transition.used_bytes {
+                    register.used_bytes = used_bytes;
+                }
+                match transition.object_action {
+                    PutClaimObjectAction::None => {}
+                    PutClaimObjectAction::BindExistingLive => {
+                        let object = object.expect("verified live reuse has an object row");
+                        write_object(
+                            &sql,
+                            mutation.object_id,
+                            &object,
+                            Some(&mutation.binding),
+                        )?;
+                    }
+                    PutClaimObjectAction::InsertPending => {
+                        let object = ObjectRow {
+                            bytes: mutation.binding.bytes,
+                            pin_count: 0,
+                            object_type: mutation.binding.object_type,
+                            upload_seq: 0,
+                            wire_b3: mutation.binding.wire_b3,
+                            state: ObjectState::UploadPending,
+                        };
+                        write_object(
+                            &sql,
+                            mutation.object_id,
+                            &object,
+                            Some(&mutation.binding),
+                        )?;
+                        if let Some((session_ref, claim_seq)) = transition.session_claim {
+                            exec(
+                                &sql,
+                                "INSERT OR REPLACE INTO session_tail_ledger(object_id,session_ref,claim_seq,upload,protection) VALUES(?,?,?,?,?)",
+                                vec![
+                                    mutation.object_id.to_vec().into(),
+                                    session_ref.to_vec().into(),
+                                    be(claim_seq).into(),
+                                    (SESSION_UPLOAD_CLAIMED as i64).into(),
+                                    (SESSION_PROTECTION_PROVISIONAL as i64).into(),
+                                ],
+                            )?;
+                            register.session_protection_generation = transition
+                                .session_protection_generation
+                                .expect("session claim transition carries its generation");
+                        }
+                    }
+                }
+                CommittedPutMutation::Claim(transition.result)
+            };
+
+            if let Some(mut mint_state) = mint_state {
+                mint_state.last_do_ms = mint_state.last_do_ms.max(register.last_do_ms);
+                write_mint_state(&sql, &mint_state)?;
+            }
+            let mut fold = register.usage_fold.clone();
+            let mut facts = Vec::new();
+            for folded in metering::fold_storage(&mut fold, register.used_bytes, meter_now_ms) {
+                facts.push(metering::fact_for(
+                    roster.account_id,
+                    UsageResource::R2StorageByteHours,
+                    folded.quantity,
+                    folded.period_start_ms,
+                    meter_now_ms,
+                    UsageFactKind::Emission,
+                    None,
+                    folded.reason,
+                ));
+            }
+            facts.extend(counted_facts(roster.account_id, meter, meter_now_ms));
+            register.usage_fold = fold;
+            write_put_register(&sql, &register)?;
+            write_usage_facts_fail_open(&sql, &facts);
+            *transaction_outcome.borrow_mut() = Some(Ok(committed));
+            Ok(())
+        })
+        .await?;
+    let outcome = outcome.borrow_mut().take();
+    outcome.ok_or_else(|| err("put transaction produced no outcome"))
+}
+
 pub async fn load(state: &State) -> Result<GatewayState> {
     reset_load_rows();
     let storage = state.storage();
@@ -1290,7 +2074,7 @@ pub async fn load(state: &State) -> Result<GatewayState> {
         {
             return Err(err("mint fence projection disagrees with registers"));
         }
-        view.last_do_ms = mint_state.last_do_ms;
+        view.last_do_ms = view.last_do_ms.max(mint_state.last_do_ms);
         view.issued_tokens = mint_state.issued_tokens;
     }
     let object_rows: Vec<ObjectSqlRow> = sql
@@ -1299,36 +2083,10 @@ pub async fn load(state: &State) -> Result<GatewayState> {
     view.objects.clear();
     view.upload_bindings.clear();
     for row in object_rows {
-        let key = id(row.object_id, "object id")?;
-        let object_type = u8_sql(row.object_type, "object type")?;
-        let state = match row.state {
-            0 => ObjectState::UploadPending,
-            1 => ObjectState::Live,
-            2 => ObjectState::Quarantined {
-                plan_digest: id(
-                    row.q_plan_digest
-                        .ok_or_else(|| err("missing quarantine digest"))?,
-                    "quarantine digest",
-                )?,
-                quarantined_at_ms: u64be(
-                    &row.quarantined_at_ms
-                        .ok_or_else(|| err("missing quarantine timestamp"))?,
-                )?,
-            },
-            3 => ObjectState::DeletePending,
-            _ => return Err(err("unknown object lifecycle")),
-        };
-        let object = engram_core::cloud::gateway::ObjectRow {
-            bytes: u64be(&row.wire_bytes)?,
-            pin_count: u32_sql(row.pin_count, "pin count")?,
-            object_type,
-            upload_seq: u64be(&row.upload_seq)?,
-            wire_b3: id(row.wire_b3, "object digest")?,
-            state,
-        };
+        let (key, object, binding) = object_from_sql_row(row)?;
         view.objects.insert(key, object);
-        if let Some(binding) = row.binding {
-            view.upload_bindings.insert(key, decode(&binding)?);
+        if let Some(binding) = binding {
+            view.upload_bindings.insert(key, binding);
         }
     }
     let retired: Vec<IdSqlRow> = sql
@@ -1549,14 +2307,21 @@ pub async fn load(state: &State) -> Result<GatewayState> {
             None,
         )?
         .to_array()?;
+    view.session_claim_seq_hi.clear();
     for row in tails {
         let object_id = id(row.object_id, "session tail object")?;
+        let session_ref = id(row.session_ref, "session tail session")?;
+        let claim_seq = u64be(&row.claim_seq)?;
+        view.session_claim_seq_hi
+            .entry(session_ref)
+            .and_modify(|high| *high = (*high).max(claim_seq))
+            .or_insert(claim_seq);
         view.session_tail_ledger.insert(
             object_id,
             SessionTailLedgerRow {
                 object_id,
-                session_ref: id(row.session_ref, "session tail session")?,
-                claim_seq: u64be(&row.claim_seq)?,
+                session_ref,
+                claim_seq,
                 upload: u8_sql(row.upload, "session upload state")?,
                 protection: u8_sql(row.protection, "session protection state")?,
             },
