@@ -680,6 +680,26 @@ impl GenerationReservation {
     }
 }
 
+/// The columns `query_generation` selects, in select order: device_seq, pub_id,
+/// commit_hash, manifest_object_id, key_epoch, chunk_policy, entry_count,
+/// staged_bytes, uploaded_bytes, uploaded_objects, created_at, published.
+/// Named so the absent-versus-error helper has one type to speak about instead
+/// of repeating a twelve-element tuple.
+type GenerationTuple = (
+    u64,
+    Vec<u8>,
+    Vec<u8>,
+    Vec<u8>,
+    u32,
+    ChunkPolicy,
+    u64,
+    u64,
+    Option<u64>,
+    Option<u64>,
+    u64,
+    bool,
+);
+
 /// One generation-ledger row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenerationRow {
@@ -1166,6 +1186,24 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
+    /// Separates "the row is not there" from "the read failed".
+    ///
+    /// `query_row(..).ok()` collapses both into `None`, so a locked database, a
+    /// schema mismatch, or an I/O error all answer with the same silence as an
+    /// empty table. On the publish path that silence is reported as
+    /// `nothing_to_publish` and the scheduler moves on, so a transient read
+    /// failure would look exactly like a drained backlog and stop backups while
+    /// every surface reported normal.
+    fn absent_or_error(
+        result: Result<GenerationTuple, rusqlite::Error>,
+    ) -> Result<Option<GenerationTuple>, rusqlite::Error> {
+        match result {
+            Ok(row) => Ok(Some(row)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     fn query_generation(
         &self,
         seq: Option<u64>,
@@ -1188,6 +1226,9 @@ impl EngramStore {
                     r.get::<_, i64>(11)? != 0,
                 ))
             };
+            // Each arm yields a Result so a failed read stays distinguishable
+            // from an empty one; `absent_or_error` collapses only the genuine
+            // no-rows case to None.
             let row = match (seq, unpublished_only) {
                 (Some(s), true) => conn
                     .query_row(
@@ -1196,8 +1237,7 @@ impl EngramStore {
                          FROM generations WHERE device_seq = ?1 AND published = 0",
                         params![s as i64],
                         map,
-                    )
-                    .ok(),
+                    ),
                 (Some(s), false) => conn
                     .query_row(
                         "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
@@ -1205,8 +1245,7 @@ impl EngramStore {
                          FROM generations WHERE device_seq = ?1",
                         params![s as i64],
                         map,
-                    )
-                    .ok(),
+                    ),
                 (None, true) => conn
                     .query_row(
                         "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
@@ -1214,8 +1253,7 @@ impl EngramStore {
                          FROM generations WHERE published = 0 ORDER BY device_seq DESC LIMIT 1",
                         [],
                         map,
-                    )
-                    .ok(),
+                    ),
                 (None, false) => conn
                     .query_row(
                         "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
@@ -1223,10 +1261,9 @@ impl EngramStore {
                          FROM generations ORDER BY device_seq DESC LIMIT 1",
                         [],
                         map,
-                    )
-                    .ok(),
+                    ),
             };
-            Ok(row)
+            Self::absent_or_error(row)
         })?;
         Ok(row.map(
             |(
@@ -3886,6 +3923,83 @@ mod tests {
                 .device_seq,
             seq,
             "restoring readability must expose the same published head"
+        );
+    }
+
+    /// The publish path asks for a specific unpublished generation and reports
+    /// `nothing_to_publish` when the answer is None. `query_row(..).ok()` made a
+    /// failed read answer exactly like a drained backlog, so a locked or damaged
+    /// database would have stopped backups while every surface stayed normal.
+    ///
+    /// Both arms run against ONE fixture so the only variable is readability:
+    /// the row is present throughout, and only the read is broken and restored.
+    #[test]
+    fn unpublished_generation_distinguishes_absent_from_unreadable() {
+        let (dir, store) = store();
+        let seq = store
+            .record_generation(
+                store.reserve_generation().unwrap(),
+                [0xA1; 16],
+                [0xA2; 32],
+                [0xA3; 16],
+                0,
+                ChunkPolicy::ContentDefined,
+                1,
+                1,
+            )
+            .unwrap();
+
+        assert_eq!(
+            store
+                .unpublished_generation(Some(seq))
+                .unwrap()
+                .unwrap()
+                .device_seq,
+            seq,
+            "the staged generation must be visible while the table is readable"
+        );
+        assert!(
+            store
+                .unpublished_generation(Some(seq + 1))
+                .unwrap()
+                .is_none(),
+            "a genuinely absent generation is None, which is what nothing_to_publish means"
+        );
+
+        // Same shape as the published-head test above: the table is renamed
+        // behind a view missing the selected columns, so the query errors rather
+        // than returning zero rows. The generation itself is untouched.
+        let connection = rusqlite::Connection::open(dir.join("store.db")).unwrap();
+        connection
+            .execute_batch(
+                "ALTER TABLE generations RENAME TO readable_generations;
+                 CREATE VIEW generations AS
+                 SELECT device_seq FROM readable_generations;",
+            )
+            .unwrap();
+        assert!(
+            store.unpublished_generation(Some(seq)).is_err(),
+            "an unreadable ledger must surface as an error, never as an empty backlog"
+        );
+        assert!(
+            store.unpublished_generation(None).is_err(),
+            "the newest-first lookup the drain uses must refuse identically"
+        );
+        connection
+            .execute_batch(
+                "DROP VIEW generations;
+                 ALTER TABLE readable_generations RENAME TO generations;",
+            )
+            .unwrap();
+
+        assert_eq!(
+            store
+                .unpublished_generation(Some(seq))
+                .unwrap()
+                .unwrap()
+                .device_seq,
+            seq,
+            "restoring readability must expose the same staged generation"
         );
     }
 
