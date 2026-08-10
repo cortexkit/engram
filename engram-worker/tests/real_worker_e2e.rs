@@ -97,6 +97,16 @@ fn main() -> ExitCode {
             state_cold_read_does_not_hydrate_populated_objects,
         ),
         trial(
+            "registry_projection_cold_read_does_not_hydrate_populated_objects",
+            Arc::clone(&fixture),
+            registry_projection_cold_read_does_not_hydrate_populated_objects,
+        ),
+        trial(
+            "gc_snapshot_cold_read_streams_ordered_pages_without_full_hydration",
+            Arc::clone(&fixture),
+            gc_snapshot_cold_read_streams_ordered_pages_without_full_hydration,
+        ),
+        trial(
             "gc_plan_preimage_round_trips_stored_bytes_through_parameterized_edge_route",
             Arc::clone(&fixture),
             gc_plan_preimage_round_trips_stored_bytes_through_parameterized_edge_route,
@@ -190,9 +200,9 @@ fn put_legs_skip_full_hydration_and_preserve_upload_membership_fence(
             .client
             .put_object(&hex(&poisoned_id), &poisoned_wire, 0, Some((pub_id, 0)))?;
     assert_status(&populated, 200, "object fixture before hydration poison")?;
-    // Corrupting the stored wire length and restarting establishes a cold
-    // account whose full hydration cannot decode the populated row. The harness
-    // also verifies that exactly one Durable Object row was changed.
+    // Corrupt the populated object's `wire_b3` and restart. Full hydration must
+    // reject that malformed object row; the harness also verifies that exactly
+    // one object-table row changed.
     harness.poison_object_hydration(poisoned_id)?;
 
     // The poisoned row is unrelated to both requests below. The narrow path
@@ -405,7 +415,7 @@ fn device_auth_cold_backfill_does_not_hydrate_populated_objects(
         .put_object(&hex(&object_id), &wire, 0, Some((pub_id, 0)))?;
     assert_status(&stored, 200, "populated object fixture")?;
 
-    // Keep the object row populated but make its wire_bytes invalid for full
+    // Keep the object row populated but make its stored digest invalid for full
     // hydration, then remove the derived roster and mint-state projections. A
     // successful mint must rebuild the roster from the streaming control-chain
     // SELECT and read only scalar register fields; checkout_gateway calling
@@ -551,11 +561,11 @@ fn state_cold_read_does_not_hydrate_populated_objects(
     // quarantine rows. The state route must read only those bounded rows and
     // the independent projections used by its response.
     harness.poison_object_hydration_and_set_quarantine_states(quarantined_id, delete_pending_id)?;
-    let wide = account.client.registry_projection(account.id, [0x1C; 16])?;
+    let wide = account.client.session_reseed_status(account.id)?;
     assert_status(
         &wide,
         500,
-        "wide registry projection must fail the hydration poison precondition",
+        "wide session status must fail the hydration poison precondition",
     )?;
 
     let response = account.client.state(account.id)?;
@@ -600,6 +610,199 @@ fn state_cold_read_does_not_hydrate_populated_objects(
         quarantines[1]["lifecycle"].as_str(),
         Some("delete_pending"),
         "state delete-pending lifecycle",
+    )?;
+    Ok(())
+}
+
+fn registry_projection_cold_read_does_not_hydrate_populated_objects(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x1B)?;
+    let object_id = [0x9B; 16];
+    let pub_id = [0xCB; 16];
+    let device = [0x1D; 16];
+    let wire = object_wire(account.id, object_id, 0xDB);
+    account.reserve(pub_id, 0, &[object_id], wire.len() as u64)?;
+    let stored = account
+        .client
+        .put_object(&hex(&object_id), &wire, 0, Some((pub_id, 0)))?;
+    assert_status(&stored, 200, "registry poison object fixture")?;
+
+    harness.poison_object_hydration_and_seed_registry(object_id, device)?;
+    let wide = account.client.session_reseed_status(account.id)?;
+    assert_status(
+        &wide,
+        500,
+        "registry wide sibling must fail the hydration poison precondition",
+    )?;
+
+    let response = account.client.registry_projection(account.id, device)?;
+    assert_status(&response, 200, "cold narrow registry projection")?;
+    let projection = response.json()?;
+    let entries = projection["entries"]
+        .as_array()
+        .ok_or_else(|| "registry projection entries field is not an array".to_string())?;
+    assert_equal(entries.len(), 1, "registry projection row count")?;
+    let entry = &entries[0];
+    assert_equal(
+        entry["device"].as_str(),
+        Some(hex(&device).as_str()),
+        "registry projection device",
+    )?;
+    assert_equal(entry["rank"].as_u64(), Some(0), "registry projection rank")?;
+    assert_equal(
+        entry["manifestId"].as_str(),
+        Some(hex(&[0x61; 16]).as_str()),
+        "registry projection manifest",
+    )?;
+    assert_equal(
+        entry["parentManifest"].as_str(),
+        Some(hex(&[0; 16]).as_str()),
+        "registry projection parent",
+    )?;
+    assert_equal(
+        entry["state"].as_str(),
+        Some("active_retained"),
+        "registry projection lifecycle",
+    )?;
+    assert_equal(
+        entry["closureBytes"].as_u64(),
+        Some(321),
+        "registry projection closure bytes",
+    )?;
+    assert_equal(
+        entry["registeredAtMs"].as_u64(),
+        Some(1_234),
+        "registry projection registration time",
+    )?;
+    assert_equal(
+        entry["registryGeneration"].as_u64(),
+        Some(27),
+        "registry projection generation",
+    )?;
+    assert_equal(
+        projection["nextRank"].as_u64(),
+        None,
+        "registry projection terminal cursor",
+    )?;
+    Ok(())
+}
+
+fn gc_snapshot_cold_read_streams_ordered_pages_without_full_hydration(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x1C)?;
+    let first_id = [0x2C; 16];
+    let second_id = [0x3C; 16];
+    let pub_id = [0x4C; 16];
+    let lease_id = [0x7C; 16];
+    let first_wire = object_wire(account.id, first_id, 0x5C);
+    let second_wire = object_wire(account.id, second_id, 0x6C);
+    account.reserve(
+        pub_id,
+        0,
+        &[first_id, second_id],
+        (first_wire.len() + second_wire.len()) as u64,
+    )?;
+    let first_stored =
+        account
+            .client
+            .put_object(&hex(&first_id), &first_wire, 0, Some((pub_id, 0)))?;
+    assert_status(&first_stored, 200, "first GC snapshot object fixture")?;
+    let second_stored =
+        account
+            .client
+            .put_object(&hex(&second_id), &second_wire, 0, Some((pub_id, 0)))?;
+    assert_status(&second_stored, 200, "second GC snapshot object fixture")?;
+    account.acquire_gc_lease(lease_id)?;
+
+    harness.poison_object_hydration(first_id)?;
+    let wide = account.client.session_reseed_status(account.id)?;
+    assert_status(
+        &wide,
+        500,
+        "GC snapshot wide sibling must fail the hydration poison precondition",
+    )?;
+
+    let first_response = account
+        .client
+        .gc_snapshot(account.id, lease_id, None, [0; 32], 1)?;
+    assert_status(&first_response, 200, "cold narrow GC snapshot first page")?;
+    let first = first_response.json()?;
+    assert_equal(
+        first["rows"][0]["objectId"].as_str(),
+        Some(hex(&first_id).as_str()),
+        "GC snapshot first ordered row",
+    )?;
+    assert_equal(
+        first["rows"][0]["wireBytes"].as_u64(),
+        Some(first_wire.len() as u64),
+        "GC snapshot first wire length",
+    )?;
+    assert_equal(
+        first["totalCount"].as_u64(),
+        Some(2),
+        "GC snapshot total count",
+    )?;
+    assert_equal(
+        first["terminal"].as_bool(),
+        Some(false),
+        "GC snapshot first terminal flag",
+    )?;
+    assert_equal(
+        first["nextCursor"].as_str(),
+        Some(hex(&first_id).as_str()),
+        "GC snapshot first cursor",
+    )?;
+    let first_digest = gc_page_digest([0; 32], &first["rows"])?;
+    assert_equal(
+        first["pageDigest"].as_str(),
+        Some(hex(&first_digest).as_str()),
+        "GC snapshot first page digest",
+    )?;
+    let snapshot_digest = first["snapshotDigest"]
+        .as_str()
+        .ok_or_else(|| "GC snapshot omitted snapshotDigest".to_string())?
+        .to_string();
+
+    let second_response =
+        account
+            .client
+            .gc_snapshot(account.id, lease_id, Some(first_id), first_digest, 1)?;
+    assert_status(&second_response, 200, "cold narrow GC snapshot second page")?;
+    let second = second_response.json()?;
+    assert_equal(
+        second["rows"][0]["objectId"].as_str(),
+        Some(hex(&second_id).as_str()),
+        "GC snapshot second ordered row",
+    )?;
+    assert_equal(
+        second["rows"][0]["wireBytes"].as_u64(),
+        Some(second_wire.len() as u64),
+        "GC snapshot second wire length",
+    )?;
+    assert_equal(
+        second["nextCursor"].as_str(),
+        None,
+        "GC snapshot terminal cursor",
+    )?;
+    assert_equal(
+        second["terminal"].as_bool(),
+        Some(true),
+        "GC snapshot terminal flag",
+    )?;
+    assert_equal(
+        second["snapshotDigest"].as_str(),
+        Some(snapshot_digest.as_str()),
+        "GC snapshot snapshot digest across pages",
+    )?;
+    let second_digest = gc_page_digest(first_digest, &second["rows"])?;
+    assert_equal(
+        second["pageDigest"].as_str(),
+        Some(hex(&second_digest).as_str()),
+        "GC snapshot second page digest",
     )?;
     Ok(())
 }
@@ -759,6 +962,20 @@ impl Account {
         })
     }
 
+    fn acquire_gc_lease(&mut self, lease_id: [u8; 16]) -> Result<(), String> {
+        let context = engram_core::client_ops::OpContext {
+            account_id: self.id,
+            control_head: self.control_head,
+            account_generation: 0,
+            expiry_do_ms: now_ms().saturating_add(120_000),
+        };
+        let nonce = self.client.next_nonce();
+        let request =
+            engram_core::client_ops::lease_acquire(&self.device, &context, lease_id, nonce);
+        let response = self.client.post_signed_operation(self.id, request)?;
+        assert_status(&response, 200, "GC lease acquire")
+    }
+
     fn reserve(
         &mut self,
         pub_id: [u8; 16],
@@ -866,6 +1083,51 @@ fn lock_harness(
     harness
         .lock()
         .map_err(|_| "real Worker harness mutex was poisoned".to_string())
+}
+
+fn gc_page_digest(previous: [u8; 32], rows: &serde_json::Value) -> Result<[u8; 32], String> {
+    let rows = rows
+        .as_array()
+        .ok_or_else(|| "GC snapshot rows field is not an array".to_string())?;
+    let mut material = Vec::new();
+    material.extend_from_slice(b"engram/gc-snapshot-page");
+    material.extend_from_slice(&previous);
+    for row in rows {
+        let object_id = row["objectId"]
+            .as_str()
+            .and_then(parse_hex::<16>)
+            .ok_or_else(|| "GC snapshot row has an invalid objectId".to_string())?;
+        let object_type = row["type"]
+            .as_u64()
+            .and_then(|value| u8::try_from(value).ok())
+            .ok_or_else(|| "GC snapshot row has an invalid type".to_string())?;
+        let wire_bytes = row["wireBytes"]
+            .as_u64()
+            .ok_or_else(|| "GC snapshot row has an invalid wireBytes".to_string())?;
+        let upload_seq = row["uploadSeq"]
+            .as_u64()
+            .ok_or_else(|| "GC snapshot row has an invalid uploadSeq".to_string())?;
+        let gc_protected = row["gcProtected"]
+            .as_bool()
+            .ok_or_else(|| "GC snapshot row has an invalid gcProtected".to_string())?;
+        material.extend_from_slice(&object_id);
+        material.push(object_type);
+        material.extend_from_slice(&wire_bytes.to_le_bytes());
+        material.extend_from_slice(&upload_seq.to_le_bytes());
+        material.push(u8::from(gc_protected));
+    }
+    Ok(*blake3::hash(&material).as_bytes())
+}
+
+fn parse_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
+    if value.len() != N * 2 {
+        return None;
+    }
+    let mut parsed = [0u8; N];
+    for (index, byte) in parsed.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(parsed)
 }
 
 fn assert_status(

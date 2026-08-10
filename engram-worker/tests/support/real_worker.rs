@@ -162,12 +162,26 @@ impl WorkerHarness {
         self.spawn_worker()
     }
 
-    /// Corrupt one populated object's byte-count encoding and restart the
-    /// runtime. Any route that reaches full account hydration then fails before
-    /// it can process the request.
+    /// Corrupt one populated object's stored digest and restart the runtime.
+    /// Full hydration rejects the malformed `wire_b3`; narrow routes that do
+    /// not select this object or column can continue.
     pub fn poison_object_hydration(&mut self, object_id: [u8; 16]) -> Result<(), String> {
         self.stop_worker();
         let result = poison_object_hydration(&self.persist_dir, object_id, false);
+        let restart = self.spawn_worker();
+        result.and(restart)
+    }
+
+    /// Seed one valid retention-registry fact while poisoning an unrelated
+    /// object column that full hydration must decode.
+    pub fn poison_object_hydration_and_seed_registry(
+        &mut self,
+        object_id: [u8; 16],
+        device: [u8; 16],
+    ) -> Result<(), String> {
+        self.stop_worker();
+        let result = poison_object_hydration(&self.persist_dir, object_id, false)
+            .and_then(|()| seed_registry_projection(&self.persist_dir, object_id, device));
         let restart = self.spawn_worker();
         result.and(restart)
     }
@@ -186,9 +200,8 @@ impl WorkerHarness {
         result.and(restart)
     }
 
-    /// Leave two populated object rows in the lifecycle states represented by
-    /// the quarantine header, and corrupt one byte-count field so any full
-    /// account hydration fails before the chain can be served.
+    /// Set the specified rows to `Quarantined` and `DeletePending`, then corrupt
+    /// the quarantined row's `wire_b3` so full hydration fails.
     pub fn poison_object_hydration_and_set_quarantine_states(
         &mut self,
         quarantined_id: [u8; 16],
@@ -609,6 +622,17 @@ impl WorkerClient {
         ))
     }
 
+    pub fn session_reseed_status(&self, account_id: [u8; 16]) -> Result<HttpResponse, String> {
+        self.send(self.authorized(
+            self.http.get(format!(
+                "{}/account/{}/session-reseed-status",
+                self.base_url,
+                hex(&account_id)
+            )),
+            false,
+        ))
+    }
+
     pub fn registry_projection(
         &self,
         account_id: [u8; 16],
@@ -623,6 +647,28 @@ impl WorkerClient {
             )),
             false,
         ))
+    }
+
+    pub fn gc_snapshot(
+        &self,
+        account_id: [u8; 16],
+        lease_id: [u8; 16],
+        cursor: Option<[u8; 16]>,
+        previous_digest: [u8; 32],
+        page_size: usize,
+    ) -> Result<HttpResponse, String> {
+        let mut url = format!(
+            "{}/account/{}/gc-snapshot?lease={}&previousDigest={}&pageSize={page_size}",
+            self.base_url,
+            hex(&account_id),
+            hex(&lease_id),
+            hex(&previous_digest)
+        );
+        if let Some(cursor) = cursor {
+            url.push_str("&cursor=");
+            url.push_str(&hex(&cursor));
+        }
+        self.send(self.authorized(self.http.get(url), false))
     }
 
     pub fn get_chain(&self, account_id: [u8; 16], from_seq: u64) -> Result<HttpResponse, String> {
@@ -843,8 +889,8 @@ fn poison_object_hydration(
         }
         let updated = connection
             .execute(
-                "UPDATE objects SET wire_bytes=?1 WHERE object_id=?2",
-                params![vec![0xFFu8; 7], object_id.to_vec()],
+                "UPDATE objects SET wire_b3=?1 WHERE object_id=?2",
+                params![vec![0xFFu8; 31], object_id.to_vec()],
             )
             .map_err(|error| format!("poison object row in {}: {error}", file.display()))?;
         if updated == 0 {
@@ -866,6 +912,85 @@ fn poison_object_hydration(
     } else {
         Err(format!(
             "expected exactly one populated Durable Object row to poison, updated {poisoned}"
+        ))
+    }
+}
+
+fn seed_registry_projection(
+    persist_dir: &Path,
+    object_id: [u8; 16],
+    device: [u8; 16],
+) -> Result<(), String> {
+    let mut files = Vec::new();
+    collect_files(persist_dir, &mut files)?;
+    let mut seeded = 0usize;
+    for file in files {
+        let connection = match Connection::open_with_flags(
+            &file,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            Ok(connection) => connection,
+            Err(_) => continue,
+        };
+        let has_registry = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='generation_registry')",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            != 0;
+        if !has_registry {
+            continue;
+        }
+        let owns_object = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM objects WHERE object_id=?1)",
+                params![object_id.to_vec()],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            != 0;
+        if !owns_object {
+            continue;
+        }
+        let payload: Vec<u8> = connection
+            .query_row("SELECT payload FROM registers WHERE id=1", [], |row| {
+                row.get(0)
+            })
+            .map_err(|error| format!("read registers in {}: {error}", file.display()))?;
+        let mut register: Value = serde_json::from_slice(&payload)
+            .map_err(|error| format!("decode registers in {}: {error}", file.display()))?;
+        register["retention_registry_generation"] = serde_json::json!([[device.to_vec(), 27u64]]);
+        let payload = serde_json::to_vec(&register)
+            .map_err(|error| format!("encode registers in {}: {error}", file.display()))?;
+        connection
+            .execute(
+                "UPDATE registers SET payload=?1 WHERE id=1",
+                params![payload],
+            )
+            .map_err(|error| format!("write registers in {}: {error}", file.display()))?;
+        connection
+            .execute(
+                "INSERT OR REPLACE INTO generation_registry(device_pseudonym,rank,manifest_id,parent_manifest,closure,closure_bytes,state,registered_at_ms,quarantined_at_ms,q_plan_digest,delete_completion) VALUES(?1,?2,?3,?4,?5,?6,0,?7,NULL,NULL,NULL)",
+                params![
+                    device.to_vec(),
+                    0u64.to_be_bytes().to_vec(),
+                    vec![0x61u8; 16],
+                    vec![0u8; 16],
+                    b"[]".to_vec(),
+                    321u64.to_be_bytes().to_vec(),
+                    1_234u64.to_be_bytes().to_vec(),
+                ],
+            )
+            .map_err(|error| format!("seed registry in {}: {error}", file.display()))?;
+        seeded += 1;
+    }
+    if seeded == 1 {
+        Ok(())
+    } else {
+        Err(format!(
+            "expected exactly one local Durable Object registry to seed, matched {seeded}"
         ))
     }
 }
@@ -899,9 +1024,9 @@ fn poison_object_hydration_and_set_quarantine_states(
         }
         let quarantined = connection
             .execute(
-                "UPDATE objects SET state=2,wire_bytes=?1,quarantined_at_ms=?2,q_plan_digest=?3 WHERE object_id=?4",
+                "UPDATE objects SET state=2,wire_b3=?1,quarantined_at_ms=?2,q_plan_digest=?3 WHERE object_id=?4",
                 params![
-                    vec![0xFFu8; 7],
+                    vec![0xFFu8; 31],
                     1u64.to_be_bytes().to_vec(),
                     vec![0xD8u8; 32],
                     quarantined_id.to_vec()
