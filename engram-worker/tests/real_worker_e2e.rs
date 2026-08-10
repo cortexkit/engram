@@ -62,6 +62,11 @@ fn main() -> ExitCode {
             canonical_object_ids_refuse_uppercase_and_lowercase_round_trip_exact_bytes,
         ),
         trial(
+            "put_legs_skip_full_hydration_and_preserve_upload_membership_fence",
+            Arc::clone(&fixture),
+            put_legs_skip_full_hydration_and_preserve_upload_membership_fence,
+        ),
+        trial(
             "expired_unfinalized_reservation_removes_bytes_and_refuses_late_put",
             Arc::clone(&fixture),
             expired_unfinalized_reservation_removes_bytes_and_refuses_late_put,
@@ -154,6 +159,60 @@ fn write_once_content_binding_refuses_changed_bytes_and_accepts_identical_retry(
         "conflicting retry must not replace R2 bytes",
     )?;
     drop(harness);
+    Ok(())
+}
+
+fn put_legs_skip_full_hydration_and_preserve_upload_membership_fence(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x19)?;
+    let poisoned_id = [0x29; 16];
+    let allowed_id = [0x39; 16];
+    let refused_id = [0x49; 16];
+    let pub_id = [0x59; 16];
+    let poisoned_wire = object_wire(account.id, poisoned_id, 0x69);
+    let allowed_wire = object_wire(account.id, allowed_id, 0x79);
+    let refused_wire = object_wire(account.id, refused_id, 0x89);
+    account.reserve(
+        pub_id,
+        0,
+        &[poisoned_id, allowed_id],
+        (poisoned_wire.len() + allowed_wire.len()) as u64,
+    )?;
+    let populated =
+        account
+            .client
+            .put_object(&hex(&poisoned_id), &poisoned_wire, 0, Some((pub_id, 0)))?;
+    assert_status(&populated, 200, "object fixture before hydration poison")?;
+
+    // The poisoned row is unrelated to both requests below. A full Gateway
+    // load still reads it and fails decoding its seven-byte wire length, while
+    // the narrow path selects only each requested object and reservation row.
+    harness.poison_object_hydration(poisoned_id)?;
+    let refused =
+        account
+            .client
+            .put_object(&hex(&refused_id), &refused_wire, 0, Some((pub_id, 0)))?;
+    assert_status(&refused, 409, "narrow upload-set membership fence")?;
+    assert_contains(
+        &refused.text(),
+        "reservation-authorized",
+        "narrow upload-set membership refusal",
+    )?;
+
+    let stored =
+        account
+            .client
+            .put_object(&hex(&allowed_id), &allowed_wire, 0, Some((pub_id, 0)))?;
+    assert_status(&stored, 200, "cold narrow claim and finalize")?;
+    let round_trip = account.client.get_object(&hex(&allowed_id))?;
+    assert_status(&round_trip, 200, "GET after narrow put legs")?;
+    assert_equal(
+        round_trip.body,
+        allowed_wire,
+        "narrow put legs must preserve exact bytes",
+    )?;
     Ok(())
 }
 

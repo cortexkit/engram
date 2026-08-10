@@ -162,6 +162,16 @@ impl WorkerHarness {
         self.spawn_worker()
     }
 
+    /// Corrupt one populated object's byte-count encoding and restart the
+    /// runtime. Any route that reaches full account hydration then fails before
+    /// it can process the request.
+    pub fn poison_object_hydration(&mut self, object_id: [u8; 16]) -> Result<(), String> {
+        self.stop_worker();
+        let result = poison_object_hydration(&self.persist_dir, object_id, false);
+        let restart = self.spawn_worker();
+        result.and(restart)
+    }
+
     /// Force the next DeviceAuth request to rebuild the roster projection from
     /// the control chain and the mint-state projection from register fields,
     /// while leaving a populated object row that makes accidental full Gateway
@@ -171,8 +181,7 @@ impl WorkerHarness {
         object_id: [u8; 16],
     ) -> Result<(), String> {
         self.stop_worker();
-        let result =
-            poison_object_hydration_and_clear_mint_projection(&self.persist_dir, object_id);
+        let result = poison_object_hydration(&self.persist_dir, object_id, true);
         let restart = self.spawn_worker();
         result.and(restart)
     }
@@ -789,9 +798,10 @@ fn expire_reservation_in_local_do(
     }
 }
 
-fn poison_object_hydration_and_clear_mint_projection(
+fn poison_object_hydration(
     persist_dir: &Path,
     object_id: [u8; 16],
+    clear_mint_projection: bool,
 ) -> Result<(), String> {
     let mut files = Vec::new();
     collect_files(persist_dir, &mut files)?;
@@ -825,12 +835,14 @@ fn poison_object_hydration_and_clear_mint_projection(
             continue;
         }
         poisoned += updated;
-        for table in ["mint_roster_devices", "mint_roster_meta", "mint_state"] {
-            connection
-                .execute(&format!("DELETE FROM {table}"), [])
-                .map_err(|error| {
-                    format!("clear {table} projection in {}: {error}", file.display())
-                })?;
+        if clear_mint_projection {
+            for table in ["mint_roster_devices", "mint_roster_meta", "mint_state"] {
+                connection
+                    .execute(&format!("DELETE FROM {table}"), [])
+                    .map_err(|error| {
+                        format!("clear {table} projection in {}: {error}", file.display())
+                    })?;
+            }
         }
     }
     if poisoned == 1 {
