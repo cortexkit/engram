@@ -5912,9 +5912,17 @@ struct GcPreviewWalkLimits {
 enum GcPreviewWalkOutcome {
     Complete(Vec<cloud::GcSnapshotRow>, cloud::GcSnapshotPage),
     Sliced {
+        /// Cumulative across every resumed slice of this walk.
         pages_fetched: u64,
         cursor: [u8; 16],
+        /// Cumulative across every resumed slice of this walk.
         elapsed_ms: u64,
+        /// This slice alone. Carried separately because the slice budget is a
+        /// per-slice limit, so the cumulative figures cannot show whether the
+        /// bound honoured it -- and a total printed next to a per-slice budget
+        /// invites being divided by it.
+        slice_pages: u64,
+        slice_elapsed_ms: u64,
     },
 }
 
@@ -5982,6 +5990,9 @@ where
         .as_ref()
         .map(|state| state.elapsed_ms)
         .unwrap_or(0);
+    // Baseline for the slice-local page figure. Held separately from the running
+    // total so the per-slice number is a derivation of it, not a parallel count.
+    let pages_before_slice = pages_fetched;
 
     loop {
         let elapsed_ms = elapsed_before_slice
@@ -6005,6 +6016,11 @@ where
                 pages_fetched,
                 cursor: cursor.expect("a persisted non-terminal preview has a cursor"),
                 elapsed_ms,
+                // Subtracted from the persisted baseline rather than counted
+                // separately, so the slice figure cannot drift from the total it
+                // is derived from.
+                slice_pages: pages_fetched.saturating_sub(pages_before_slice),
+                slice_elapsed_ms: u64::try_from(slice_elapsed().as_millis()).unwrap_or(u64::MAX),
             });
         }
 
@@ -8524,6 +8540,7 @@ impl EngramState {
                 pages_fetched,
                 cursor,
                 elapsed_ms,
+                ..
             } => {
                 return Err((
                     "retention_migration_failed".into(),
@@ -10300,16 +10317,25 @@ impl EngramState {
                     pages_fetched,
                     cursor,
                     elapsed_ms,
+                    slice_pages,
+                    slice_elapsed_ms,
                 } => {
                     return Ok(json!({
                         "phase": phase,
                         "preview": "in_progress",
+                        // Totals are cumulative across every resumed slice; the
+                        // slice figures are this slice alone. Only the slice
+                        // elapsed is comparable to sliceBudgetMs, so both scopes
+                        // are named rather than leaving a reader to divide a
+                        // total by a per-slice limit.
                         "pagesFetched": pages_fetched,
                         "cursor": hex16(&cursor),
                         "elapsedMs": elapsed_ms,
+                        "slicePages": slice_pages,
+                        "sliceElapsedMs": slice_elapsed_ms,
                         "sliceBudgetMs": GC_PREVIEW_SLICE_BUDGET.as_millis() as u64,
                         "pageCap": GC_PREVIEW_PAGE_CAP,
-                    }))
+                    }));
                 }
             }
         } else {
@@ -10434,6 +10460,7 @@ impl EngramState {
                     pages_fetched,
                     cursor,
                     elapsed_ms,
+                    ..
                 } => {
                     return Err((
                         "gc_rescue_deferred".into(),
@@ -11591,10 +11618,12 @@ async fn scheduler_loop(state: Arc<EngramState>) {
                             // not in its name gets compared to whatever looks
                             // compatible.
                             eprintln!(
-                                "engram scheduler: GC preview sliced: total_pages={} total_elapsed_ms={} slice_budget_ms={} page_cap={}",
+                                "engram scheduler: GC preview sliced: slice_pages={} slice_elapsed_ms={} slice_budget_ms={} total_pages={} total_elapsed_ms={} page_cap={}",
+                                report["slicePages"],
+                                report["sliceElapsedMs"],
+                                report["sliceBudgetMs"],
                                 report["pagesFetched"],
                                 report["elapsedMs"],
-                                report["sliceBudgetMs"],
                                 report["pageCap"],
                             );
                         } else {
@@ -12759,6 +12788,87 @@ mod tests {
         std::fs::remove_dir_all(path).unwrap();
     }
 
+    /// A walk that slices TWICE, which is the only shape where the slice-local
+    /// figures and the cumulative totals must differ. The first slice has no
+    /// baseline so both scopes coincide there; on the SECOND slice the totals
+    /// carry the first slice's work and the slice figures must not. Without this,
+    /// an implementation that reports totals in the slice fields passes every
+    /// existing test, and the sliced log line silently invites a reader to
+    /// compare an accumulated elapsed against a per-slice budget -- which is
+    /// exactly the false overrun reading it was renamed to prevent.
+    #[test]
+    fn a_second_slice_reports_its_own_pages_not_the_running_total() {
+        let path = ceremony_test_dir();
+        let descriptor = ceremony_test_storage_descriptor(&path);
+        let store = engram_store::EngramStore::open(&descriptor).unwrap();
+        // Six pages against a two-page-per-slice budget: slice one takes pages
+        // 1-2, slice two takes 3-4, so the second slice's own count is 2 while
+        // the running total is 4.
+        let run = |slice_pages_budget: u64| {
+            let clock = std::cell::Cell::new(0u64);
+            gc_preview_pages_with(
+                &store,
+                GcPreviewWalkLimits {
+                    slice_budget: std::time::Duration::from_millis(10),
+                    page_cap: 32,
+                },
+                |cursor, previous| {
+                    clock.set(clock.get().saturating_add(6));
+                    Ok(linear_gc_preview_test_page(
+                        cursor, previous, 6, 4, [0xB7; 32],
+                    ))
+                },
+                || std::time::Duration::from_millis(clock.get()),
+            )
+            .map(|outcome| (outcome, slice_pages_budget))
+        };
+
+        let (first, _) = run(2).unwrap();
+        let first_total = match first {
+            GcPreviewWalkOutcome::Sliced {
+                pages_fetched,
+                slice_pages,
+                ..
+            } => {
+                assert_eq!(
+                    slice_pages, pages_fetched,
+                    "a first slice has no baseline, so its own count IS the total"
+                );
+                pages_fetched
+            }
+            other => panic!("first walk should slice, got {other:?}"),
+        };
+
+        let (second, _) = run(2).unwrap();
+        match second {
+            GcPreviewWalkOutcome::Sliced {
+                pages_fetched,
+                slice_pages,
+                slice_elapsed_ms,
+                elapsed_ms,
+                ..
+            } => {
+                assert!(
+                    pages_fetched > first_total,
+                    "the total must carry the first slice's work: {pages_fetched} vs {first_total}"
+                );
+                assert_eq!(
+                    slice_pages,
+                    pages_fetched - first_total,
+                    "the slice figure must be this slice's own pages, not the running total"
+                );
+                assert!(
+                    slice_elapsed_ms < elapsed_ms,
+                    "a resumed slice's own elapsed must be less than the accumulated total: \
+                     slice {slice_elapsed_ms} vs total {elapsed_ms}"
+                );
+            }
+            other => panic!("second walk should also slice, got {other:?}"),
+        }
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
     #[test]
     fn gc_preview_resumes_durable_cursor_and_fetches_each_page_once_across_two_slices() {
         let path = ceremony_test_dir();
@@ -12786,10 +12896,20 @@ mod tests {
             GcPreviewWalkOutcome::Sliced {
                 pages_fetched,
                 cursor,
+                slice_pages,
                 ..
             } => {
                 assert_eq!(pages_fetched, 2);
                 assert_eq!(cursor, [2; 16]);
+                // On a FIRST slice the totals and the slice figures coincide, so
+                // this arm cannot tell them apart. It is asserted anyway as the
+                // control: the second slice below is where they must diverge, and
+                // without this arm a bug that reports totals as slice figures
+                // would still pass there by accident on a one-slice walk.
+                assert_eq!(
+                    slice_pages, 2,
+                    "a first slice's own pages equal the total, having no baseline"
+                );
             }
             other => panic!("first walk should slice, got {other:?}"),
         }
