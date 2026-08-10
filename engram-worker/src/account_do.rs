@@ -4473,6 +4473,10 @@ mod tests {
         assert_eq!(*backend.recorded_meter.borrow(), None);
     }
 
+    // This unit test isolates payload shaping: the narrow fixture is built from
+    // hydration and therefore does not exercise SQL extraction. The real Worker
+    // poison test covers the SQL path and proves it succeeds when wide hydration
+    // fails on the same durable rows.
     #[test]
     fn narrow_state_payload_matches_every_full_state_field() {
         let calling_device = [0xCC; 16];

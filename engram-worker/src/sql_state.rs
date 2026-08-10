@@ -1711,8 +1711,23 @@ fn account_state_roster(records: &[ControlRecord]) -> Result<Option<RosterState>
 }
 
 /// Read every value served by the account state route from its narrow SQL
-/// projection. The only object query is bounded by the indexed quarantine
-/// lifecycle states; this path never hydrates or clones the full object map.
+/// projection. Keep this complete source list in sync with
+/// `account_state_payload`:
+/// - `control_chain`: account identity, chain length/head, GC-plan signers, and
+///   the roster used to find missing session-root attesters;
+/// - `heads` and the indexed `objects` lifecycle rows in states 2 and 3;
+/// - `pending_r2_delete`, `generation_registry`, and `delete_attribution`,
+///   including the cross-table consistency contribution to registry-incomplete;
+/// - `session_index` and `session_reseed_unacked`;
+/// - register fields `account_generation`, `quota_bytes`, `used_bytes`,
+///   `sweep.current_plan`, `reseed_inventory_pending`, `retention_n`,
+///   `retention_migration_pending`, `migration_pending_devices`,
+///   `registry_incomplete`, `session_index_incomplete`,
+///   `session_roots_attested`, `session_roots_attest_info`, and
+///   `unresolved_authorizations`.
+///
+/// The object read is bounded by the quarantine index; this path never hydrates
+/// or clones the full object map.
 pub fn read_account_state(state: &State) -> Result<AccountStateRead> {
     reset_load_rows();
     let sql = state.storage().sql();

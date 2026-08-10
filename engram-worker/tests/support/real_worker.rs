@@ -609,6 +609,22 @@ impl WorkerClient {
         ))
     }
 
+    pub fn registry_projection(
+        &self,
+        account_id: [u8; 16],
+        device: [u8; 16],
+    ) -> Result<HttpResponse, String> {
+        self.send(self.authorized(
+            self.http.get(format!(
+                "{}/account/{}/registry-projection?device={}",
+                self.base_url,
+                hex(&account_id),
+                hex(&device),
+            )),
+            false,
+        ))
+    }
+
     pub fn get_chain(&self, account_id: [u8; 16], from_seq: u64) -> Result<HttpResponse, String> {
         self.send(self.authorized(
             self.http.get(format!(

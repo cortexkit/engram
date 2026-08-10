@@ -551,6 +551,13 @@ fn state_cold_read_does_not_hydrate_populated_objects(
     // quarantine rows. The state route must read only those bounded rows and
     // the independent projections used by its response.
     harness.poison_object_hydration_and_set_quarantine_states(quarantined_id, delete_pending_id)?;
+    let wide = account.client.registry_projection(account.id, [0x1C; 16])?;
+    assert_status(
+        &wide,
+        500,
+        "wide registry projection must fail the hydration poison precondition",
+    )?;
+
     let response = account.client.state(account.id)?;
     assert_status(&response, 200, "cold narrow state read")?;
     let state = response.json()?;
