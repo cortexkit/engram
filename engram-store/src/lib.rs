@@ -4,12 +4,11 @@
 //! (lease-guarded single writer, versioned migrations — the fleet
 //! pattern; the module owns only its schema and queries).
 //!
-//! CIPHERTEXT DISCIPLINE: every payload column in this schema is an
-//! envelope-sealed blob (design §4). This crate stores and returns
-//! opaque bytes; sealing/opening happens in engram-core with keys this
-//! crate never sees. The only plaintext columns are non-secret
-//! bookkeeping (ids, seqs, states, timestamps) whose disclosure posture
-//! matches the design's device-local state contract (§9/§12 journals).
+//! CIPHERTEXT DISCIPLINE: sensitive payload columns are envelope-sealed blobs.
+//! This crate stores and returns opaque bytes; sealing and opening happen in
+//! engram-core with keys this crate never sees. Plaintext columns contain only
+//! non-secret bookkeeping: IDs, sequence numbers, states, timestamps, and GC
+//! inventory metadata—never object bodies.
 //!
 //! Tables (one namespace, `engram`):
 //! - `staging_journal` — the §7 STAGED journal blob per publication
@@ -31,6 +30,8 @@
 //! - `capture_refusal_latch` — the durable count of rejected fleet captures and
 //!   the generation position of the latest rejection;
 //!   `capture_refusal_modules` keeps the latest module-level reasons.
+//! - `gc_preview_walk` / `gc_preview_walk_pages` — the resumable, page-chained
+//!   account inventory used by scheduled garbage collection.
 
 use cortexkit_store::{open_sqlite, Migration, SqliteStore, StoreError};
 use cortexkit_store_types::StorageDescriptor;
@@ -473,6 +474,38 @@ const MIGRATIONS: &[Migration] = &[
         CREATE TABLE capture_refusal_modules (
             module_id TEXT PRIMARY KEY,
             reason TEXT NOT NULL
+        ) STRICT;
+        "#,
+    },
+    Migration {
+        version: 23,
+        statements: r#"
+        -- One active lease-free inventory walk. Its identity fences a resumed
+        -- cursor to the sweep epoch and full snapshot digest that produced it.
+        CREATE TABLE gc_preview_walk (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            sweep_epoch INTEGER NOT NULL CHECK (sweep_epoch >= 0),
+            snapshot_digest BLOB NOT NULL CHECK (length(snapshot_digest) = 32),
+            next_cursor BLOB CHECK (next_cursor IS NULL OR length(next_cursor) = 16),
+            previous_page_digest BLOB NOT NULL CHECK (length(previous_page_digest) = 32),
+            pages_fetched INTEGER NOT NULL CHECK (pages_fetched > 0),
+            rows_fetched INTEGER NOT NULL CHECK (rows_fetched >= 0),
+            elapsed_ms INTEGER NOT NULL CHECK (elapsed_ms >= 0),
+            updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms >= 0)
+        ) STRICT;
+
+        -- Pages append once, so advancing a cursor never rewrites an inventory-
+        -- sized JSON blob. The module decodes and joins them only at terminal.
+        CREATE TABLE gc_preview_walk_pages (
+            page_number INTEGER PRIMARY KEY CHECK (page_number > 0),
+            page_json BLOB NOT NULL CHECK (length(page_json) > 0)
+        ) STRICT;
+
+        -- Completion cadence is independent of the active slice cursor. Clearing
+        -- a consumed inventory must not make the next scheduler tick start over.
+        CREATE TABLE gc_preview_cadence (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            completed_at_ms INTEGER NOT NULL CHECK (completed_at_ms >= 0)
         ) STRICT;
         "#,
     },
@@ -922,6 +955,21 @@ pub struct GcSweepRow {
     pub wal_digest: [u8; 32],
     /// Unix timestamp in seconds because the column is written with SQLite's `unixepoch()`.
     pub completed_at: i64,
+}
+
+/// Durable position and diagnostic counters for one lease-free GC inventory walk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GcPreviewWalkRow {
+    pub sweep_epoch: u64,
+    pub snapshot_digest: [u8; 32],
+    /// The boundary to request next. `None` means the terminal page is durable.
+    pub next_cursor: Option<[u8; 16]>,
+    pub previous_page_digest: [u8; 32],
+    pub pages_fetched: u64,
+    pub rows_fetched: u64,
+    /// Network-walk time only; time parked between scheduler ticks is excluded.
+    pub elapsed_ms: u64,
+    pub updated_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1846,6 +1894,231 @@ impl EngramStore {
             })
         })
         .transpose()
+    }
+
+    /// Read the active inventory position without materializing its accumulated pages.
+    pub fn gc_preview_walk(&self) -> Result<Option<GcPreviewWalkRow>, EngramStoreError> {
+        let raw = self.inner.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT sweep_epoch,snapshot_digest,next_cursor,previous_page_digest,
+                            pages_fetched,rows_fetched,elapsed_ms,updated_at_ms
+                     FROM gc_preview_walk WHERE id=1",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, Vec<u8>>(1)?,
+                            row.get::<_, Option<Vec<u8>>>(2)?,
+                            row.get::<_, Vec<u8>>(3)?,
+                            row.get::<_, i64>(4)?,
+                            row.get::<_, i64>(5)?,
+                            row.get::<_, i64>(6)?,
+                            row.get::<_, i64>(7)?,
+                        ))
+                    },
+                )
+                .optional()?)
+        })?;
+        raw.map(
+            |(
+                sweep_epoch,
+                snapshot_digest,
+                next_cursor,
+                previous_page_digest,
+                pages_fetched,
+                rows_fetched,
+                elapsed_ms,
+                updated_at_ms,
+            )| {
+                let nonnegative = |value: i64, label: &str| {
+                    u64::try_from(value).map_err(|_| {
+                        EngramStoreError::InvalidData(format!(
+                            "GC preview {label} must be non-negative"
+                        ))
+                    })
+                };
+                Ok(GcPreviewWalkRow {
+                    sweep_epoch: nonnegative(sweep_epoch, "sweep epoch")?,
+                    snapshot_digest: snapshot_digest.try_into().map_err(|_| {
+                        EngramStoreError::InvalidData(
+                            "GC preview snapshot digest must be 32 bytes".into(),
+                        )
+                    })?,
+                    next_cursor: next_cursor
+                        .map(|value| {
+                            value.try_into().map_err(|_| {
+                                EngramStoreError::InvalidData(
+                                    "GC preview cursor must be 16 bytes".into(),
+                                )
+                            })
+                        })
+                        .transpose()?,
+                    previous_page_digest: previous_page_digest.try_into().map_err(|_| {
+                        EngramStoreError::InvalidData(
+                            "GC preview page digest must be 32 bytes".into(),
+                        )
+                    })?,
+                    pages_fetched: nonnegative(pages_fetched, "page count")?,
+                    rows_fetched: nonnegative(rows_fetched, "row count")?,
+                    elapsed_ms: nonnegative(elapsed_ms, "elapsed time")?,
+                    updated_at_ms: nonnegative(updated_at_ms, "update time")?,
+                })
+            },
+        )
+        .transpose()
+    }
+
+    /// Append one verified page and its next boundary atomically. Page one replaces
+    /// any stale walk; later pages must advance the same snapshot identity by one.
+    pub fn append_gc_preview_page(
+        &self,
+        row: &GcPreviewWalkRow,
+        page_json: &[u8],
+        completed_at_ms: Option<u64>,
+    ) -> Result<(), EngramStoreError> {
+        if row.pages_fetched == 0 || page_json.is_empty() {
+            return Err(EngramStoreError::InvalidData(
+                "GC preview append needs a numbered page payload".into(),
+            ));
+        }
+        if completed_at_ms.is_some() != row.next_cursor.is_none() {
+            return Err(EngramStoreError::InvalidData(
+                "GC preview completion must match a terminal cursor".into(),
+            ));
+        }
+        let sqlite_u64 = |value: u64, label: &str| {
+            i64::try_from(value).map_err(|_| {
+                EngramStoreError::InvalidData(format!(
+                    "GC preview {label} exceeds SQLite's integer range"
+                ))
+            })
+        };
+        let sweep_epoch = sqlite_u64(row.sweep_epoch, "sweep epoch")?;
+        let pages_fetched = sqlite_u64(row.pages_fetched, "page count")?;
+        let rows_fetched = sqlite_u64(row.rows_fetched, "row count")?;
+        let elapsed_ms = sqlite_u64(row.elapsed_ms, "elapsed time")?;
+        let updated_at_ms = sqlite_u64(row.updated_at_ms, "update time")?;
+        let completed_at_ms = completed_at_ms
+            .map(|value| sqlite_u64(value, "completion time"))
+            .transpose()?;
+        self.inner.with_conn_fenced(|conn| {
+            if pages_fetched == 1 {
+                conn.execute("DELETE FROM gc_preview_walk_pages", [])?;
+                conn.execute("DELETE FROM gc_preview_walk", [])?;
+            } else {
+                let prior = conn
+                    .query_row(
+                        "SELECT sweep_epoch,snapshot_digest,pages_fetched,next_cursor
+                         FROM gc_preview_walk WHERE id=1",
+                        [],
+                        |stored| {
+                            Ok((
+                                stored.get::<_, i64>(0)?,
+                                stored.get::<_, Vec<u8>>(1)?,
+                                stored.get::<_, i64>(2)?,
+                                stored.get::<_, Option<Vec<u8>>>(3)?,
+                            ))
+                        },
+                    )
+                    .optional()?;
+                let Some((prior_epoch, prior_digest, prior_pages, prior_cursor)) = prior else {
+                    return Err(rusqlite::Error::InvalidQuery);
+                };
+                if prior_epoch != sweep_epoch
+                    || prior_digest != row.snapshot_digest
+                    || prior_pages.checked_add(1) != Some(pages_fetched)
+                    || prior_cursor.is_none()
+                {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+            }
+            conn.execute(
+                "INSERT INTO gc_preview_walk_pages(page_number,page_json) VALUES(?1,?2)",
+                params![pages_fetched, page_json],
+            )?;
+            conn.execute(
+                "INSERT INTO gc_preview_walk(
+                    id,sweep_epoch,snapshot_digest,next_cursor,previous_page_digest,
+                    pages_fetched,rows_fetched,elapsed_ms,updated_at_ms
+                 ) VALUES(1,?1,?2,?3,?4,?5,?6,?7,?8)
+                 ON CONFLICT(id) DO UPDATE SET
+                    sweep_epoch=excluded.sweep_epoch,
+                    snapshot_digest=excluded.snapshot_digest,
+                    next_cursor=excluded.next_cursor,
+                    previous_page_digest=excluded.previous_page_digest,
+                    pages_fetched=excluded.pages_fetched,
+                    rows_fetched=excluded.rows_fetched,
+                    elapsed_ms=excluded.elapsed_ms,
+                    updated_at_ms=excluded.updated_at_ms",
+                params![
+                    sweep_epoch,
+                    row.snapshot_digest,
+                    row.next_cursor,
+                    row.previous_page_digest,
+                    pages_fetched,
+                    rows_fetched,
+                    elapsed_ms,
+                    updated_at_ms,
+                ],
+            )?;
+            if let Some(completed_at_ms) = completed_at_ms {
+                conn.execute(
+                    "INSERT INTO gc_preview_cadence(id,completed_at_ms) VALUES(1,?1)
+                     ON CONFLICT(id) DO UPDATE SET completed_at_ms=excluded.completed_at_ms",
+                    params![completed_at_ms],
+                )?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Serialized pages of the active walk, in digest-chain order.
+    pub fn gc_preview_page_blobs(&self) -> Result<Vec<Vec<u8>>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                let mut statement = conn.prepare(
+                    "SELECT page_json FROM gc_preview_walk_pages ORDER BY page_number ASC",
+                )?;
+                let rows = statement
+                    .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .map_err(Into::into)
+    }
+
+    /// Delete the consumed or refused walk and its pages, while retaining the
+    /// separate completion timestamp so the next refresh waits for its normal interval.
+    pub fn clear_gc_preview_walk(&self) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute("DELETE FROM gc_preview_walk_pages", [])?;
+            conn.execute("DELETE FROM gc_preview_walk", [])?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn latest_gc_preview_completed_ms(&self) -> Result<Option<u64>, EngramStoreError> {
+        let value = self.inner.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT completed_at_ms FROM gc_preview_cadence WHERE id=1",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?)
+        })?;
+        value
+            .map(|value| {
+                u64::try_from(value).map_err(|_| {
+                    EngramStoreError::InvalidData(
+                        "GC preview completion time must be non-negative".into(),
+                    )
+                })
+            })
+            .transpose()
     }
 
     // ---- restore journal (§9) -------------------------------------------
@@ -4095,6 +4368,81 @@ mod tests {
             detail_blob: None,
         });
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn gc_preview_walk_pages_resume_atomically_and_keep_completion_cadence() {
+        let (_dir, s) = store();
+        let first = GcPreviewWalkRow {
+            sweep_epoch: 7,
+            snapshot_digest: [0xA7; 32],
+            next_cursor: Some([1; 16]),
+            previous_page_digest: [0xB1; 32],
+            pages_fetched: 1,
+            rows_fetched: 2,
+            elapsed_ms: 40,
+            updated_at_ms: 1_000,
+        };
+        s.append_gc_preview_page(&first, br#"[{"page":1}]"#, None)
+            .unwrap();
+        assert_eq!(s.gc_preview_walk().unwrap(), Some(first.clone()));
+
+        let terminal = GcPreviewWalkRow {
+            next_cursor: None,
+            previous_page_digest: [0xB2; 32],
+            pages_fetched: 2,
+            rows_fetched: 3,
+            elapsed_ms: 75,
+            updated_at_ms: 1_100,
+            ..first
+        };
+        s.append_gc_preview_page(&terminal, br#"[{"page":2}]"#, Some(1_100))
+            .unwrap();
+        assert_eq!(s.gc_preview_walk().unwrap(), Some(terminal));
+        assert_eq!(
+            s.gc_preview_page_blobs().unwrap(),
+            vec![br#"[{"page":1}]"#.to_vec(), br#"[{"page":2}]"#.to_vec()]
+        );
+        assert_eq!(s.latest_gc_preview_completed_ms().unwrap(), Some(1_100));
+
+        s.clear_gc_preview_walk().unwrap();
+        assert_eq!(s.gc_preview_walk().unwrap(), None);
+        assert!(s.gc_preview_page_blobs().unwrap().is_empty());
+        assert_eq!(s.latest_gc_preview_completed_ms().unwrap(), Some(1_100));
+    }
+
+    #[test]
+    fn a_new_gc_preview_page_one_discards_stale_identity_and_pages() {
+        let (_dir, s) = store();
+        s.append_gc_preview_page(
+            &GcPreviewWalkRow {
+                sweep_epoch: 1,
+                snapshot_digest: [1; 32],
+                next_cursor: Some([1; 16]),
+                previous_page_digest: [2; 32],
+                pages_fetched: 1,
+                rows_fetched: 1,
+                elapsed_ms: 10,
+                updated_at_ms: 100,
+            },
+            b"old",
+            None,
+        )
+        .unwrap();
+        let fresh = GcPreviewWalkRow {
+            sweep_epoch: 2,
+            snapshot_digest: [3; 32],
+            next_cursor: Some([4; 16]),
+            previous_page_digest: [5; 32],
+            pages_fetched: 1,
+            rows_fetched: 2,
+            elapsed_ms: 20,
+            updated_at_ms: 200,
+        };
+        s.append_gc_preview_page(&fresh, b"fresh", None).unwrap();
+
+        assert_eq!(s.gc_preview_walk().unwrap(), Some(fresh));
+        assert_eq!(s.gc_preview_page_blobs().unwrap(), vec![b"fresh".to_vec()]);
     }
 
     #[test]

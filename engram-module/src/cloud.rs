@@ -321,7 +321,7 @@ pub struct RegistryProjectionPage {
     pub next_rank: Option<u64>,
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct GcSnapshotHead {
     #[serde(rename = "objectId")]
     pub object_id: String,
@@ -333,7 +333,7 @@ pub struct GcSnapshotHead {
     pub encoding_id: u8,
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct GcSnapshotRow {
     #[serde(rename = "objectId")]
     pub object_id: String,
@@ -354,7 +354,7 @@ pub struct GcSnapshotRow {
     pub delete_not_before_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct GcSnapshotPage {
     #[serde(rename = "pinGeneration")]
     pub pin_generation: u64,
