@@ -850,8 +850,23 @@ impl EngramState {
         } else {
             (HealthStatus::Ok, String::new())
         };
+        // A stale gauge under a bare `ok` is the silent form of this surface:
+        // `ok` answers "is the process alive and answering", while the snapshot
+        // age answers "is the scheduler ticking", and the two are routinely
+        // confused. A long publish legitimately holds the tick, so state the
+        // cause rather than leaving a reader to infer it from the age alone.
+        // Any RunKind holds the guard, not only Backup: `capturesRunning` is
+        // Backup-only and reads 0 during a publish, which is precisely the case
+        // that produced a stale gauge under a bare `ok`.
+        let active_run = self.active_run.load(std::sync::atomic::Ordering::Acquire);
+        let tick_detail = match active_run {
+            0 => String::new(),
+            code => format!(
+                " tick=DEFERRED (run kind {code} holds the scheduler; counters are pre-run)"
+            ),
+        };
         let detail = format!(
-            "enrolled={} staged={} lastPublished={} cloudConfigured={}{halt_detail}",
+            "enrolled={} staged={} lastPublished={} cloudConfigured={}{halt_detail}{tick_detail}",
             if snap.enrolled { "yes" } else { "no" },
             snap.staged,
             last_published,
@@ -11520,6 +11535,28 @@ async fn scheduler_loop(state: Arc<EngramState>) {
                         eprintln!("engram scheduler: D pass failed [{code}]: {message}");
                     }
                     Err(join) => eprintln!("engram scheduler: D pass panicked: {join}"),
+                    // Log every tick that ran a walk, sliced or complete. Without
+                    // a line here the bounded path's success is unobservable --
+                    // only its refusals speak -- so a walk making steady progress
+                    // and a walk that never started produce identical output, and
+                    // "the halt cleared" cannot be attributed to the bound.
+                    //
+                    // Logging ONLY the sliced case would leave the same ambiguity
+                    // one step over: a fast completion and a walk that never ran
+                    // would again be indistinguishable.
+                    Ok(Ok(report)) => {
+                        if report["preview"] == "in_progress" {
+                            eprintln!(
+                                "engram scheduler: GC preview sliced: pages_fetched={} elapsed_ms={} slice_budget_ms={} page_cap={}",
+                                report["pagesFetched"],
+                                report["elapsedMs"],
+                                report["sliceBudgetMs"],
+                                report["pageCap"],
+                            );
+                        } else {
+                            eprintln!("engram scheduler: GC preview walk completed");
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -13152,6 +13189,36 @@ mod tests {
             detail.contains("capture=HALTED"),
             "the detail must name the halt in words, got {detail}"
         );
+
+        // A run of ANY kind holds the scheduler, so the counters above go stale
+        // while the surface stays truthful about the process being alive. The
+        // detail must say WHY the tick is old: a stale gauge under a bare `ok` is
+        // read as "nothing is happening" when the real answer is "a publish is
+        // running". Publish is used deliberately rather than Backup, because the
+        // `capturesRunning` metric is Backup-only and reads 0 during a publish --
+        // which is exactly the case that produced the silent stale gauge.
+        assert!(
+            !detail.contains("tick=DEFERRED"),
+            "no run is active, so nothing defers the tick: {detail}"
+        );
+        state.active_run.store(
+            RunKind::Publish.metric_code(),
+            std::sync::atomic::Ordering::Release,
+        );
+        let (_, detail, metrics) = state.health_report();
+        assert!(
+            detail.contains("tick=DEFERRED"),
+            "a publish holding the guard must be named in the detail, got {detail}"
+        );
+        assert_eq!(
+            metrics["capturesRunning"],
+            json!(0),
+            "capturesRunning is Backup-only: it cannot report a publish, which is why \
+             the detail carries the cause instead"
+        );
+        state
+            .active_run
+            .store(0, std::sync::atomic::Ordering::Release);
 
         drop(state);
         let _ = std::fs::remove_dir_all(path);
