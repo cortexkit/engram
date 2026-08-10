@@ -92,6 +92,11 @@ fn main() -> ExitCode {
             chain_cold_read_does_not_hydrate_populated_objects,
         ),
         trial(
+            "state_cold_read_does_not_hydrate_populated_objects",
+            Arc::clone(&fixture),
+            state_cold_read_does_not_hydrate_populated_objects,
+        ),
+        trial(
             "gc_plan_preimage_round_trips_stored_bytes_through_parameterized_edge_route",
             Arc::clone(&fixture),
             gc_plan_preimage_round_trips_stored_bytes_through_parameterized_edge_route,
@@ -185,24 +190,10 @@ fn put_legs_skip_full_hydration_and_preserve_upload_membership_fence(
             .client
             .put_object(&hex(&poisoned_id), &poisoned_wire, 0, Some((pub_id, 0)))?;
     assert_status(&populated, 200, "object fixture before hydration poison")?;
-    let healthy_wide_read = account.client.state(account.id)?;
-    assert_status(
-        &healthy_wide_read,
-        200,
-        "wide state route before hydration poison",
-    )?;
-
-    // After corrupting the stored wire length, restart so /state uses the cold,
-    // wide loader instead of hydrated state. The expected failure confirms that
-    // the invalid length is read from storage, establishing the precondition
-    // for the narrow-path checks below.
+    // Corrupting the stored wire length and restarting establishes a cold
+    // account whose full hydration cannot decode the populated row. The harness
+    // also verifies that exactly one Durable Object row was changed.
     harness.poison_object_hydration(poisoned_id)?;
-    let poisoned_wide_read = account.client.state(account.id)?;
-    assert_status(
-        &poisoned_wide_read,
-        500,
-        "wide state route after hydration poison",
-    )?;
 
     // The poisoned row is unrelated to both requests below. The narrow path
     // selects only each requested object and reservation row.
@@ -521,6 +512,94 @@ fn chain_cold_read_does_not_hydrate_populated_objects(
         empty_suffix.body,
         Vec::<u8>::new(),
         "chain suffix after current head",
+    )?;
+    Ok(())
+}
+
+fn state_cold_read_does_not_hydrate_populated_objects(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x1A)?;
+    let quarantined_id = [0xA9; 16];
+    let delete_pending_id = [0xB9; 16];
+    let pub_id = [0xC9; 16];
+    let quarantined_wire = object_wire(account.id, quarantined_id, 0xD9);
+    let delete_pending_wire = object_wire(account.id, delete_pending_id, 0xE9);
+    account.reserve(
+        pub_id,
+        0,
+        &[quarantined_id, delete_pending_id],
+        (quarantined_wire.len() + delete_pending_wire.len()) as u64,
+    )?;
+    let quarantined = account.client.put_object(
+        &hex(&quarantined_id),
+        &quarantined_wire,
+        0,
+        Some((pub_id, 0)),
+    )?;
+    assert_status(&quarantined, 200, "state quarantined object fixture")?;
+    let delete_pending = account.client.put_object(
+        &hex(&delete_pending_id),
+        &delete_pending_wire,
+        0,
+        Some((pub_id, 0)),
+    )?;
+    assert_status(&delete_pending, 200, "state delete-pending object fixture")?;
+
+    // Corrupt a field required by full hydration while retaining two indexed
+    // quarantine rows. The state route must read only those bounded rows and
+    // the independent projections used by its response.
+    harness.poison_object_hydration_and_set_quarantine_states(quarantined_id, delete_pending_id)?;
+    let wide = account.client.registry_projection(account.id, [0x1C; 16])?;
+    assert_status(
+        &wide,
+        500,
+        "wide registry projection must fail the hydration poison precondition",
+    )?;
+
+    let response = account.client.state(account.id)?;
+    assert_status(&response, 200, "cold narrow state read")?;
+    let state = response.json()?;
+    assert_equal(state["gcAlert"].as_bool(), Some(true), "state GC alert")?;
+    assert_equal(
+        state["chainLen"].as_u64(),
+        Some(1),
+        "state control-chain length",
+    )?;
+    assert_equal(
+        state["pendingR2Deletes"].as_u64(),
+        Some(0),
+        "state pending-delete table count",
+    )?;
+    let quarantines = state["quarantines"]
+        .as_array()
+        .ok_or_else(|| "state quarantines field is not an array".to_string())?;
+    assert_equal(quarantines.len(), 2, "state bounded quarantine population")?;
+    assert_equal(
+        quarantines[0]["objectId"].as_str(),
+        Some(hex(&quarantined_id).as_str()),
+        "state quarantined object identity",
+    )?;
+    assert_equal(
+        quarantines[0]["lifecycle"].as_str(),
+        Some("quarantined"),
+        "state quarantined lifecycle",
+    )?;
+    assert_equal(
+        quarantines[0]["planDigest"].as_str(),
+        Some(hex(&[0xD8; 32]).as_str()),
+        "state quarantine plan digest",
+    )?;
+    assert_equal(
+        quarantines[1]["objectId"].as_str(),
+        Some(hex(&delete_pending_id).as_str()),
+        "state delete-pending object identity",
+    )?;
+    assert_equal(
+        quarantines[1]["lifecycle"].as_str(),
+        Some("delete_pending"),
+        "state delete-pending lifecycle",
     )?;
     Ok(())
 }
