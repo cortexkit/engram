@@ -2,14 +2,16 @@ use crate::metering::{
     self, MeterDelta, StorageFoldState, UsageFactKind, UsageFactRow, UsageResource,
 };
 use engram_core::cloud::gateway::{
-    mint_device_auth, verify_device_auth_fences, verify_put_claim_fences,
+    gc_snapshot_page_digest, mint_device_auth, verify_device_auth_fences, verify_put_claim_fences,
     verify_put_finalize_fences, ActiveGcPlan, AppliedPlan, DeleteQueueEntry, DeviceAuthMint,
-    EntryState, Gateway, GatewayError, GatewayHydration, GatewayState, GcLease, GenerationEntry,
-    IssuedToken, ObjectRow, ObjectState, PutClaimFenceInput, PutClaimObjectAction, PutClaimOk,
+    EntryState, Gateway, GatewayError, GatewayHydration, GatewayState, GcLease,
+    GcSnapshotDigestBuilder, GcSnapshotPage, GcSnapshotRow, GenerationEntry, IssuedToken,
+    ObjectRow, ObjectState, PutClaimFenceInput, PutClaimObjectAction, PutClaimOk,
     PutFinalizeFenceInput, PutReservationFence, QuarantineView, ReconstructionCursor,
-    ReservationRow, RestorePinRow, RetireReceipt, SessionIndexRow, SessionRootsAttestInfo,
-    SessionTailLedgerRow, SweepState, UploadBinding, GC_GRACE_MS, SESSION_PROTECTION_PROVISIONAL,
-    SESSION_UPLOAD_CLAIMED, SESSION_UPLOAD_FINALIZED,
+    RegistryProjectionEntry, ReservationRow, RestorePinRow, RetireReceipt, SessionIndexRow,
+    SessionRootsAttestInfo, SessionTailLedgerRow, SweepState, UploadBinding, GC_GRACE_MS,
+    GC_SNAPSHOT_PAGE_SIZE, MAX_RETIRE_BATCH, SESSION_PROTECTION_PROVISIONAL,
+    SESSION_PROTECTION_RELEASED, SESSION_UPLOAD_CLAIMED, SESSION_UPLOAD_FINALIZED,
 };
 use engram_core::control::{
     record_from_bytes, record_hash, verify_chain, ControlRecord, RosterFold, RosterState,
@@ -462,6 +464,48 @@ struct QuarantineSqlRow {
     q_plan_digest: Option<Vec<u8>>,
 }
 #[derive(Deserialize)]
+struct RegistryProjectionSqlRow {
+    #[serde(with = "serde_bytes")]
+    device_pseudonym: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    rank: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    manifest_id: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    parent_manifest: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    closure_bytes: Vec<u8>,
+    state: i64,
+    #[serde(with = "serde_bytes")]
+    registered_at_ms: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    quarantined_at_ms: Option<Vec<u8>>,
+    #[serde(with = "serde_bytes")]
+    q_plan_digest: Option<Vec<u8>>,
+    delete_completion: Option<i64>,
+}
+#[derive(Deserialize)]
+struct GcSnapshotSqlRow {
+    #[serde(with = "serde_bytes")]
+    object_id: Vec<u8>,
+    object_type: i64,
+    state: i64,
+    #[serde(with = "serde_bytes")]
+    wire_bytes: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    upload_seq: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    quarantined_at_ms: Option<Vec<u8>>,
+    #[serde(with = "serde_bytes")]
+    q_plan_digest: Option<Vec<u8>>,
+    gc_protected: i64,
+}
+#[derive(Deserialize)]
+struct WireSqlRow {
+    #[serde(with = "serde_bytes")]
+    wire: Vec<u8>,
+}
+#[derive(Deserialize)]
 struct ExistsSqlRow {
     present: i64,
 }
@@ -492,6 +536,7 @@ CREATE TABLE IF NOT EXISTS schema_marker (version INTEGER PRIMARY KEY CHECK (ver
 CREATE TABLE IF NOT EXISTS registers (id INTEGER PRIMARY KEY CHECK (id = 1), payload BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS objects (object_id BLOB PRIMARY KEY, object_type INTEGER NOT NULL, state INTEGER NOT NULL CHECK (state IN (0,1,2,3)), wire_bytes BLOB NOT NULL, wire_b3 BLOB NOT NULL, upload_seq BLOB NOT NULL, pin_count INTEGER NOT NULL DEFAULT 0, quarantined_at_ms BLOB, q_plan_digest BLOB, binding BLOB);
 CREATE INDEX IF NOT EXISTS objects_by_state ON objects(state);
+CREATE INDEX IF NOT EXISTS objects_by_upload_seq ON objects(upload_seq);
 CREATE TABLE IF NOT EXISTS retired_ids (object_id BLOB PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS control_chain (seq BLOB PRIMARY KEY, wire BLOB NOT NULL, committed_at_ms BLOB);
 CREATE TABLE IF NOT EXISTS nonces (nonce BLOB PRIMARY KEY, expires_at_ms BLOB NOT NULL);
@@ -510,6 +555,7 @@ CREATE INDEX IF NOT EXISTS reservation_uploads_by_reservation_object ON reservat
 CREATE TABLE IF NOT EXISTS head_closures (device_pseudonym BLOB NOT NULL, object_id BLOB NOT NULL, PRIMARY KEY (device_pseudonym, object_id));
 CREATE INDEX IF NOT EXISTS head_closures_by_object ON head_closures(object_id);
 CREATE TABLE IF NOT EXISTS journal_intents (device_id BLOB NOT NULL, intent_seq BLOB NOT NULL, object_id BLOB NOT NULL, kind INTEGER NOT NULL, PRIMARY KEY (device_id, intent_seq));
+CREATE INDEX IF NOT EXISTS journal_intents_by_object ON journal_intents(object_id);
 CREATE TABLE IF NOT EXISTS pending_r2_delete (object_id BLOB PRIMARY KEY, token BLOB NOT NULL, object_type INTEGER NOT NULL, wire_b3 BLOB NOT NULL, account_generation INTEGER NOT NULL, wire_bytes BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS restore_pins (pin_id BLOB NOT NULL, object_id BLOB NOT NULL, expires_at_ms BLOB NOT NULL, PRIMARY KEY (pin_id, object_id));
 CREATE INDEX IF NOT EXISTS restore_pins_by_object ON restore_pins(object_id);
@@ -552,6 +598,8 @@ const NARROW_INDEXES: &str = r#"
 CREATE INDEX IF NOT EXISTS reservations_by_expiry ON reservations(state, expires_at_ms);
 CREATE INDEX IF NOT EXISTS reservation_uploads_by_reservation_object ON reservation_uploads(pub_id, attempt, object_id);
 CREATE INDEX IF NOT EXISTS session_tail_by_session_claim ON session_tail_ledger(session_ref, claim_seq);
+CREATE INDEX IF NOT EXISTS journal_intents_by_object ON journal_intents(object_id);
+CREATE INDEX IF NOT EXISTS objects_by_upload_seq ON objects(upload_seq);
 "#;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -815,6 +863,7 @@ pub struct CommittedDeviceAuth {
 }
 
 const MAX_CONTROL_RECORD_BYTES: usize = 1024 * 1024;
+const GC_SNAPSHOT_SCAN_BATCH_SIZE: usize = GC_SNAPSHOT_PAGE_SIZE;
 
 struct AccountStateRegisters {
     account_generation: u32,
@@ -878,6 +927,19 @@ pub struct AccountStateRead {
     pub session_roots_attest_info: BTreeMap<[u8; 16], SessionRootsAttestInfo>,
     pub session_index: BTreeMap<[u8; 16], SessionIndexRow>,
     pub unresolved_authorizations: BTreeMap<([u8; 16], u8), u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistryProjectionRead {
+    pub account_id: Option<[u8; 16]>,
+    pub entries: Vec<RegistryProjectionEntry>,
+    pub next_rank: Option<u64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct GcSnapshotRead {
+    pub account_id: Option<[u8; 16]>,
+    pub result: std::result::Result<GcSnapshotPage, GatewayError>,
 }
 
 pub struct ChainRead {
@@ -1278,6 +1340,111 @@ fn prepare_narrow_schema(sql: &SqlStorage) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn read_register_state(sql: &SqlStorage) -> Result<RegisterState> {
+    let rows: Vec<RegisterSqlRow> = sql
+        .exec("SELECT payload FROM registers WHERE id=1", None)?
+        .to_array()?;
+    decode(
+        rows.first()
+            .ok_or_else(|| err("v4 registers row is missing"))?
+            .payload
+            .as_slice(),
+    )
+}
+
+fn read_account_id(sql: &SqlStorage) -> Result<Option<[u8; 16]>> {
+    let rows: Vec<WireSqlRow> = sql
+        .exec("SELECT wire FROM control_chain ORDER BY seq LIMIT 1", None)?
+        .to_array()?;
+    rows.into_iter()
+        .next()
+        .map(|row| {
+            let record = record_from_bytes(&row.wire)
+                .ok_or_else(|| err("account genesis is missing or malformed"))?;
+            match record.body {
+                engram_core::control::RecordBody::Genesis { account_id, .. } => Ok(account_id),
+                _ => Err(err("account genesis is missing or malformed")),
+            }
+        })
+        .transpose()
+}
+
+fn entry_state_from_sql(state: i64) -> Result<EntryState> {
+    match state {
+        0 => Ok(EntryState::ActiveRetained),
+        1 => Ok(EntryState::RetirementEligible),
+        2 => Ok(EntryState::Quarantined),
+        3 => Ok(EntryState::DeletePending),
+        4 => Ok(EntryState::RetiredMetadata),
+        _ => Err(err("unknown generation registry lifecycle")),
+    }
+}
+
+fn registry_projection_from_sql_row(
+    row: RegistryProjectionSqlRow,
+    registry_generation: u64,
+) -> Result<RegistryProjectionEntry> {
+    Ok(RegistryProjectionEntry {
+        device: id(row.device_pseudonym, "registry projection device")?,
+        rank: u64be(&row.rank)?,
+        manifest_id: id(row.manifest_id, "registry projection manifest")?,
+        parent_manifest: id(row.parent_manifest, "registry projection parent manifest")?,
+        state: entry_state_from_sql(row.state)?,
+        closure_bytes: u64be(&row.closure_bytes)?,
+        registered_at_ms: u64be(&row.registered_at_ms)?,
+        quarantined_at_ms: row.quarantined_at_ms.as_deref().map(u64be).transpose()?,
+        q_plan_digest: row
+            .q_plan_digest
+            .map(|digest| id(digest, "registry projection Q digest"))
+            .transpose()?,
+        delete_completion: row
+            .delete_completion
+            .map(|count| u32_sql(count, "registry projection delete completion"))
+            .transpose()?,
+        registry_generation,
+    })
+}
+
+fn gc_snapshot_from_sql_row(row: GcSnapshotSqlRow) -> Result<GcSnapshotRow> {
+    let state = match row.state {
+        0 => ObjectState::UploadPending,
+        1 => ObjectState::Live,
+        2 => ObjectState::Quarantined {
+            plan_digest: id(
+                row.q_plan_digest
+                    .clone()
+                    .ok_or_else(|| err("missing snapshot quarantine digest"))?,
+                "snapshot quarantine digest",
+            )?,
+            quarantined_at_ms: u64be(
+                row.quarantined_at_ms
+                    .as_deref()
+                    .ok_or_else(|| err("missing snapshot quarantine timestamp"))?,
+            )?,
+        },
+        3 => ObjectState::DeletePending,
+        _ => return Err(err("unknown snapshot object lifecycle")),
+    };
+    let (q_plan_digest, quarantined_at_ms) = match &state {
+        ObjectState::Quarantined {
+            plan_digest,
+            quarantined_at_ms,
+        } => (Some(*plan_digest), Some(*quarantined_at_ms)),
+        _ => (None, None),
+    };
+    Ok(GcSnapshotRow {
+        object_id: id(row.object_id, "snapshot object id")?,
+        object_type: u8_sql(row.object_type, "snapshot object type")?,
+        state,
+        wire_bytes: u64be(&row.wire_bytes)?,
+        upload_seq: u64be(&row.upload_seq)?,
+        gc_protected: bool_sql(row.gc_protected, "snapshot protection flag")?,
+        q_plan_digest,
+        quarantined_at_ms,
+        delete_not_before_ms: quarantined_at_ms.map(|at| at.saturating_add(GC_GRACE_MS)),
+    })
 }
 
 fn object_from_sql_row(row: ObjectSqlRow) -> Result<([u8; 16], ObjectRow, Option<UploadBinding>)> {
@@ -2073,6 +2240,432 @@ pub fn account_state_read_from_hydration(view: GatewayHydration) -> Result<Accou
         session_index: view.session_index,
         unresolved_authorizations: view.unresolved_authorizations,
     })
+}
+
+#[cfg(test)]
+pub fn registry_projection_read_from_hydration(
+    view: &GatewayHydration,
+    device: [u8; 16],
+    after_rank: Option<u64>,
+    limit: usize,
+) -> RegistryProjectionRead {
+    let limit = limit.clamp(1, MAX_RETIRE_BATCH);
+    let registry_generation = view
+        .retention_registry_generation
+        .get(&device)
+        .copied()
+        .unwrap_or(0);
+    let mut entries = view
+        .generation_registry
+        .iter()
+        .filter(|((entry_device, rank), _)| {
+            *entry_device == device && after_rank.map(|after| *rank > after).unwrap_or(true)
+        })
+        .map(|((_, rank), entry)| RegistryProjectionEntry {
+            device: entry.device,
+            rank: *rank,
+            manifest_id: entry.manifest_id,
+            parent_manifest: entry.parent_manifest,
+            state: entry.state,
+            closure_bytes: entry.closure_bytes,
+            registered_at_ms: entry.registered_at_ms,
+            quarantined_at_ms: entry.quarantined_at_ms,
+            q_plan_digest: entry.q_plan_digest,
+            delete_completion: entry.delete_completion,
+            registry_generation,
+        })
+        .take(limit + 1)
+        .collect::<Vec<_>>();
+    let next_rank = if entries.len() > limit {
+        entries.pop();
+        entries.last().map(|entry| entry.rank)
+    } else {
+        None
+    };
+    RegistryProjectionRead {
+        account_id: genesis_account_id(view),
+        entries,
+        next_rank,
+    }
+}
+
+#[cfg(test)]
+pub fn gc_snapshot_read_from_hydration(
+    view: &GatewayHydration,
+    lease_id: Option<[u8; 16]>,
+    cursor: Option<[u8; 16]>,
+    previous_page_digest: [u8; 32],
+    page_size: usize,
+    wall_now_ms: u64,
+) -> GcSnapshotRead {
+    let server_now_ms = wall_now_ms.max(view.last_do_ms);
+    let (sweep_epoch, inventory_cutoff) =
+        match lease_id {
+            Some(lease_id) => {
+                let Some(lease) = view.sweep.lease.as_ref().filter(|lease| {
+                    lease.lease_id == lease_id && lease.expires_do_ms > server_now_ms
+                }) else {
+                    return GcSnapshotRead {
+                        account_id: genesis_account_id(view),
+                        result: Err(GatewayError::Precondition("no matching active GC lease")),
+                    };
+                };
+                (lease.sweep_epoch, lease.inventory_cutoff)
+            }
+            None => (view.sweep.sweep_epoch, view.upload_seq_hi),
+        };
+    let mut protected = view
+        .head_closures
+        .values()
+        .flat_map(|objects| objects.iter().copied())
+        .collect::<BTreeSet<_>>();
+    protected.extend(
+        view.restore_pins
+            .values()
+            .flat_map(|pin| pin.object_ids.iter().copied()),
+    );
+    protected.extend(
+        view.reservations
+            .values()
+            .filter(|reservation| reservation.state == 0)
+            .flat_map(|reservation| {
+                reservation
+                    .pins
+                    .iter()
+                    .chain(reservation.upload_ids.iter())
+                    .copied()
+            }),
+    );
+    protected.extend(
+        view.journal_intents
+            .values()
+            .flat_map(|intents| intents.iter().map(|(_, object_id, _)| *object_id)),
+    );
+    protected.extend(
+        view.objects
+            .iter()
+            .filter(|(_, row)| row.pin_count != 0)
+            .map(|(object_id, _)| *object_id),
+    );
+    protected.extend(
+        view.session_tail_ledger
+            .iter()
+            .filter(|(_, row)| row.protection != SESSION_PROTECTION_RELEASED)
+            .map(|(object_id, _)| *object_id),
+    );
+    let rows = view
+        .objects
+        .iter()
+        .filter(|(_, row)| row.upload_seq != 0 && row.upload_seq <= inventory_cutoff)
+        .map(|(object_id, row)| {
+            let (q_plan_digest, quarantined_at_ms) = match &row.state {
+                ObjectState::Quarantined {
+                    plan_digest,
+                    quarantined_at_ms,
+                } => (Some(*plan_digest), Some(*quarantined_at_ms)),
+                _ => (None, None),
+            };
+            GcSnapshotRow {
+                object_id: *object_id,
+                object_type: row.object_type,
+                state: row.state.clone(),
+                wire_bytes: row.bytes,
+                upload_seq: row.upload_seq,
+                gc_protected: protected.contains(object_id),
+                q_plan_digest,
+                quarantined_at_ms,
+                delete_not_before_ms: quarantined_at_ms.map(|at| at.saturating_add(GC_GRACE_MS)),
+            }
+        })
+        .collect::<Vec<_>>();
+    let start = match cursor {
+        Some(cursor) => {
+            let Some(position) = rows.iter().position(|row| row.object_id == cursor) else {
+                return GcSnapshotRead {
+                    account_id: genesis_account_id(view),
+                    result: Err(GatewayError::Precondition(
+                        "snapshot cursor is not a row boundary",
+                    )),
+                };
+            };
+            position + 1
+        }
+        None => 0,
+    };
+    let page_size = page_size.clamp(1, GC_SNAPSHOT_PAGE_SIZE);
+    let end = (start + page_size).min(rows.len());
+    let page_rows = rows[start..end].to_vec();
+    let next_cursor = (end < rows.len()).then(|| rows[end - 1].object_id);
+    let mut digest = GcSnapshotDigestBuilder::new(
+        sweep_epoch,
+        inventory_cutoff,
+        view.pin_generation,
+        view.gc_protection_generation,
+        view.session_protection_generation,
+        &view.heads,
+        rows.len() as u64,
+    );
+    for row in &rows {
+        digest.append(row);
+    }
+    GcSnapshotRead {
+        account_id: genesis_account_id(view),
+        result: Ok(GcSnapshotPage {
+            pin_generation: view.pin_generation,
+            gc_protection_generation: view.gc_protection_generation,
+            session_protection_generation: view.session_protection_generation,
+            sweep_epoch,
+            inventory_cutoff,
+            server_now_ms,
+            heads: view.heads.clone(),
+            rows: page_rows.clone(),
+            next_cursor,
+            terminal: next_cursor.is_none(),
+            total_count: rows.len() as u64,
+            page_digest: gc_snapshot_page_digest(previous_page_digest, &page_rows),
+            snapshot_digest: digest.finish(),
+        }),
+    }
+}
+
+/// Read one bounded registry page without decoding entry closures or any object
+/// row. Rank is stored as fixed-width big-endian bytes, so SQL byte ordering is
+/// identical to the gateway's `BTreeMap<u64, _>` ordering.
+pub fn read_registry_projection(
+    state: &State,
+    device: [u8; 16],
+    after_rank: Option<u64>,
+    limit: usize,
+) -> Result<Option<RegistryProjectionRead>> {
+    reset_load_rows();
+    let sql = state.storage().sql();
+    prepare_narrow_schema(&sql)?;
+    let register = read_register_state(&sql)?;
+    if register.reseed_inventory_pending {
+        return Ok(None);
+    }
+    let mut registry_generation = 0;
+    for (stored_device, generation) in &register.retention_registry_generation {
+        if stored_device.as_slice() == device {
+            registry_generation = *generation;
+        }
+    }
+    let limit = limit.clamp(1, MAX_RETIRE_BATCH);
+    let row_limit = i64::try_from(limit + 1)
+        .map_err(|_| err("registry projection limit is not representable"))?;
+    let after_rank = after_rank.map(be);
+    let rows: Vec<RegistryProjectionSqlRow> = sql
+        .exec(
+            "SELECT device_pseudonym,rank,manifest_id,parent_manifest,closure_bytes,state,registered_at_ms,quarantined_at_ms,q_plan_digest,delete_completion FROM generation_registry WHERE device_pseudonym=?1 AND rank>COALESCE(?2,x'') ORDER BY rank LIMIT ?3",
+            vec![device.to_vec().into(), after_rank.into(), row_limit.into()],
+        )?
+        .to_array()?;
+    let row_count = rows.len();
+    let mut entries = rows
+        .into_iter()
+        .map(|row| registry_projection_from_sql_row(row, registry_generation))
+        .collect::<Result<Vec<_>>>()?;
+    let next_rank = if entries.len() > limit {
+        entries.pop();
+        entries.last().map(|entry| entry.rank)
+    } else {
+        None
+    };
+    let account_id = read_account_id(&sql)?;
+    add_load_rows(row_count + 2);
+    Ok(Some(RegistryProjectionRead {
+        account_id,
+        entries,
+        next_rank,
+    }))
+}
+
+/// Scan admitted object rows in bounded ID-ordered batches to recompute the
+/// complete snapshot digest while retaining only the requested page. The full
+/// scan makes omitted pages inadmissible without materializing the complete
+/// object map.
+pub fn read_gc_snapshot(
+    state: &State,
+    lease_id: Option<[u8; 16]>,
+    cursor: Option<[u8; 16]>,
+    previous_page_digest: [u8; 32],
+    page_size: usize,
+    wall_now_ms: u64,
+) -> Result<Option<GcSnapshotRead>> {
+    reset_load_rows();
+    let sql = state.storage().sql();
+    prepare_narrow_schema(&sql)?;
+    let register = read_register_state(&sql)?;
+    if register.reseed_inventory_pending {
+        return Ok(None);
+    }
+    let mut server_now_ms = wall_now_ms.max(register.last_do_ms);
+    if let Some(mint_state) = read_mint_state(&sql)? {
+        if mint_state.account_generation != register.account_generation
+            || mint_state.purging != register.purging
+            || mint_state.reseed_inventory_pending != register.reseed_inventory_pending
+        {
+            return Err(err("mint fence projection disagrees with registers"));
+        }
+        server_now_ms = server_now_ms.max(mint_state.last_do_ms);
+    }
+    let account_id = read_account_id(&sql)?;
+    let (sweep_epoch, inventory_cutoff) =
+        match lease_id {
+            Some(lease_id) => {
+                let Some(lease) = register.sweep.lease.as_ref().filter(|lease| {
+                    lease.lease_id == lease_id && lease.expires_do_ms > server_now_ms
+                }) else {
+                    add_load_rows(3);
+                    return Ok(Some(GcSnapshotRead {
+                        account_id,
+                        result: Err(GatewayError::Precondition("no matching active GC lease")),
+                    }));
+                };
+                (lease.sweep_epoch, lease.inventory_cutoff)
+            }
+            None => (register.sweep.sweep_epoch, register.upload_seq_hi),
+        };
+    let page_size = page_size.clamp(1, GC_SNAPSHOT_PAGE_SIZE);
+    let zero_sequence = be(0);
+    let cutoff_sequence = be(inventory_cutoff);
+
+    if let Some(cursor) = cursor {
+        let present = row_exists(
+            &sql,
+            "SELECT EXISTS(SELECT 1 FROM objects WHERE object_id=? AND upload_seq>? AND upload_seq<=?) AS present",
+            vec![
+                cursor.to_vec().into(),
+                zero_sequence.clone().into(),
+                cutoff_sequence.clone().into(),
+            ],
+        )?;
+        if !present {
+            add_load_rows(4);
+            return Ok(Some(GcSnapshotRead {
+                account_id,
+                result: Err(GatewayError::Precondition(
+                    "snapshot cursor is not a row boundary",
+                )),
+            }));
+        }
+    }
+
+    let head_rows: Vec<HeadSqlRow> = sql
+        .exec(
+            "SELECT device_pseudonym,object_id,commit_hash,key_epoch,encoding_id,closure_complete FROM heads ORDER BY device_pseudonym",
+            None,
+        )?
+        .to_array()?;
+    let head_row_count = head_rows.len();
+    let mut heads = BTreeMap::new();
+    for row in head_rows {
+        heads.insert(
+            id(row.device_pseudonym, "snapshot head device")?,
+            (
+                id(row.object_id, "snapshot head object")?,
+                id(row.commit_hash, "snapshot head hash")?,
+                u32_sql(row.key_epoch, "snapshot head epoch")?,
+                u8_sql(row.encoding_id, "snapshot head encoding")?,
+            ),
+        );
+    }
+    let count: CountSqlRow = sql
+        .exec(
+            "SELECT COUNT(*) AS count FROM objects WHERE upload_seq>? AND upload_seq<=?",
+            vec![zero_sequence.clone().into(), cutoff_sequence.clone().into()],
+        )?
+        .one()?;
+    let total_count = u64::try_from(count.count).map_err(|_| err("invalid snapshot row count"))?;
+    let mut digest = GcSnapshotDigestBuilder::new(
+        sweep_epoch,
+        inventory_cutoff,
+        register.pin_generation,
+        register.gc_protection_generation,
+        register.session_protection_generation,
+        &heads,
+        total_count,
+    );
+
+    let mut page_rows = Vec::with_capacity(page_size);
+    let mut past_cursor = cursor.is_none();
+    let mut last_page_row_id = None;
+    let mut has_row_after_page = false;
+    let mut last_scanned_id: Option<[u8; 16]> = None;
+    let mut scanned_count = 0u64;
+    loop {
+        let lower_bound = last_scanned_id.map(|object_id| object_id.to_vec());
+        let rows: Vec<GcSnapshotSqlRow> = sql
+            .exec(
+                "SELECT o.object_id,o.object_type,o.state,o.wire_bytes,o.upload_seq,o.quarantined_at_ms,o.q_plan_digest,CASE WHEN o.pin_count!=0 OR EXISTS(SELECT 1 FROM head_closures h WHERE h.object_id=o.object_id) OR EXISTS(SELECT 1 FROM restore_pins p WHERE p.object_id=o.object_id) OR EXISTS(SELECT 1 FROM reservation_pins rp JOIN reservations r ON r.pub_id=rp.pub_id AND r.attempt=rp.attempt WHERE rp.object_id=o.object_id AND r.state=0) OR EXISTS(SELECT 1 FROM reservation_uploads ru JOIN reservations r ON r.pub_id=ru.pub_id AND r.attempt=ru.attempt WHERE ru.object_id=o.object_id AND r.state=0) OR EXISTS(SELECT 1 FROM journal_intents j WHERE j.object_id=o.object_id) OR EXISTS(SELECT 1 FROM session_tail_ledger s WHERE s.object_id=o.object_id AND s.protection!=?1) THEN 1 ELSE 0 END AS gc_protected FROM objects o WHERE o.upload_seq>?2 AND o.upload_seq<=?3 AND o.object_id>COALESCE(?4,x'') ORDER BY o.object_id LIMIT ?5",
+                vec![
+                    (SESSION_PROTECTION_RELEASED as i64).into(),
+                    zero_sequence.clone().into(),
+                    cutoff_sequence.clone().into(),
+                    lower_bound.into(),
+                    (GC_SNAPSHOT_SCAN_BATCH_SIZE as i64).into(),
+                ],
+            )?
+            .to_array()?;
+        let batch_len = rows.len();
+        if batch_len == 0 {
+            break;
+        }
+        for raw_row in rows {
+            let row = gc_snapshot_from_sql_row(raw_row)?;
+            last_scanned_id = Some(row.object_id);
+            scanned_count = scanned_count.saturating_add(1);
+            digest.append(&row);
+            if !past_cursor {
+                if Some(row.object_id) == cursor {
+                    past_cursor = true;
+                }
+                continue;
+            }
+            if page_rows.len() < page_size {
+                last_page_row_id = Some(row.object_id);
+                page_rows.push(row);
+            } else {
+                has_row_after_page = true;
+            }
+        }
+        if batch_len < GC_SNAPSHOT_SCAN_BATCH_SIZE {
+            break;
+        }
+    }
+    if scanned_count != total_count {
+        return Err(err("snapshot row count changed during ordered scan"));
+    }
+    if !past_cursor {
+        return Err(err("snapshot cursor disappeared during ordered scan"));
+    }
+    let next_cursor = if has_row_after_page {
+        last_page_row_id
+    } else {
+        None
+    };
+    let terminal = next_cursor.is_none();
+    let page_digest = gc_snapshot_page_digest(previous_page_digest, &page_rows);
+    let snapshot_digest = digest.finish();
+    add_load_rows(usize::try_from(scanned_count).unwrap_or(usize::MAX) + head_row_count + 4);
+    Ok(Some(GcSnapshotRead {
+        account_id,
+        result: Ok(GcSnapshotPage {
+            pin_generation: register.pin_generation,
+            gc_protection_generation: register.gc_protection_generation,
+            session_protection_generation: register.session_protection_generation,
+            sweep_epoch,
+            inventory_cutoff,
+            server_now_ms,
+            heads,
+            rows: page_rows,
+            next_cursor,
+            terminal,
+            total_count,
+            page_digest,
+            snapshot_digest,
+        }),
+    }))
 }
 
 /// Read only the requested control-chain suffix and compute the GC-alert

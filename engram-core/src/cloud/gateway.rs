@@ -1231,6 +1231,82 @@ fn append_snapshot_digest_row(
     }
 }
 
+/// Incrementally computes the complete-inventory digest used by GC snapshot
+/// pages. Callers must append every admitted row in ascending object-id order.
+/// The row count precedes the rows in the digest preimage, so it is supplied
+/// when the builder is created rather than inferred at the end of the stream.
+pub struct GcSnapshotDigestBuilder {
+    hasher: blake3::Hasher,
+    row_material: Vec<u8>,
+}
+
+impl GcSnapshotDigestBuilder {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        sweep_epoch: u64,
+        inventory_cutoff: u64,
+        pin_generation: u64,
+        gc_protection_generation: u64,
+        session_protection_generation: u64,
+        heads: &BTreeMap<[u8; 16], HeadRef>,
+        total_count: u64,
+    ) -> Self {
+        let mut header = Vec::new();
+        header.extend_from_slice(b"engram/gc-snapshot");
+        header.push(1);
+        header.extend_from_slice(&sweep_epoch.to_le_bytes());
+        header.extend_from_slice(&inventory_cutoff.to_le_bytes());
+        header.extend_from_slice(&pin_generation.to_le_bytes());
+        header.extend_from_slice(&gc_protection_generation.to_le_bytes());
+        header.extend_from_slice(&session_protection_generation.to_le_bytes());
+        header.extend_from_slice(&(heads.len() as u32).to_le_bytes());
+        for (device, head) in heads {
+            header.extend_from_slice(device);
+            push_head_ref(&mut header, head);
+        }
+        header.extend_from_slice(&total_count.to_le_bytes());
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&header);
+        Self {
+            hasher,
+            row_material: Vec::new(),
+        }
+    }
+
+    pub fn append(&mut self, row: &GcSnapshotRow) {
+        self.row_material.clear();
+        append_snapshot_digest_row(
+            &mut self.row_material,
+            &row.object_id,
+            row.object_type,
+            row.wire_bytes,
+            row.upload_seq,
+            row.gc_protected,
+            &row.state,
+        );
+        self.hasher.update(&self.row_material);
+    }
+
+    pub fn finish(self) -> [u8; 32] {
+        *self.hasher.finalize().as_bytes()
+    }
+}
+
+/// Compute the chained digest for exactly one ordered GC snapshot page.
+pub fn gc_snapshot_page_digest(previous_page_digest: [u8; 32], rows: &[GcSnapshotRow]) -> [u8; 32] {
+    let mut material = Vec::new();
+    material.extend_from_slice(b"engram/gc-snapshot-page");
+    material.extend_from_slice(&previous_page_digest);
+    for row in rows {
+        material.extend_from_slice(&row.object_id);
+        material.push(row.object_type);
+        material.extend_from_slice(&row.wire_bytes.to_le_bytes());
+        material.extend_from_slice(&row.upload_seq.to_le_bytes());
+        material.push(u8::from(row.gc_protected));
+    }
+    *blake3::hash(&material).as_bytes()
+}
+
 fn parse_session_ref(body: &[u8]) -> Option<[u8; 16]> {
     match body.len() {
         16 => body.try_into().ok(),
@@ -4239,17 +4315,7 @@ impl Gateway {
         let next_cursor = has_row_after_page.then_some(last_page_row_id).flatten();
         let terminal = next_cursor.is_none();
 
-        let mut page_material = Vec::new();
-        page_material.extend_from_slice(b"engram/gc-snapshot-page");
-        page_material.extend_from_slice(&previous_page_digest);
-        for row in &page_rows {
-            page_material.extend_from_slice(&row.object_id);
-            page_material.push(row.object_type);
-            page_material.extend_from_slice(&row.wire_bytes.to_le_bytes());
-            page_material.extend_from_slice(&row.upload_seq.to_le_bytes());
-            page_material.push(u8::from(row.gc_protected));
-        }
-        let page_digest = *blake3::hash(&page_material).as_bytes();
+        let page_digest = gc_snapshot_page_digest(previous_page_digest, &page_rows);
 
         Ok(GcSnapshotPage {
             pin_generation: self.state.pin_generation,

@@ -983,8 +983,6 @@ impl EngramAccountDo {
             .as_deref()
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or(engram_core::cloud::gateway::GC_SNAPSHOT_PAGE_SIZE);
-        // Parse everything fallible BEFORE checkout so no early return can
-        // strand the cache in CheckedOut.
         let lease = if lease_bound {
             Some(
                 get("lease")
@@ -996,30 +994,30 @@ impl EngramAccountDo {
         } else {
             None
         };
-        let (gateway, checkout_epoch) = self
-            .checkout_wide_gateway(BootstrapAuthz::default())
-            .await?;
-        let metering_view = gateway.snapshot();
-        let server_now_ms = Date::now().as_millis().max(metering_view.last_do_ms);
-        let result = match lease {
-            Some(lease) => {
-                gateway.gc_snapshot(lease, cursor, previous_digest, page_size, server_now_ms)
-            }
-            None => gateway.gc_preview(cursor, previous_digest, page_size, server_now_ms),
+        if self.rebuilding() {
+            return self.rebuilding_response();
+        }
+        let read = sql_state::read_gc_snapshot(
+            &self.state,
+            lease,
+            cursor,
+            previous_digest,
+            page_size,
+            Date::now().as_millis(),
+        )?;
+        let Some(read) = read else {
+            return Err(self.narrow_read_rebuilding_error().await);
         };
-        // Reads never mutate the gateway: put it back Ready on BOTH paths
-        // (dropping it would force a full rehydrate on the next request;
-        // returning early would strand CheckedOut).
-        self.ready_gateway(gateway, Some(checkout_epoch))?;
-        self.record_read_meter(&metering_view, MeterDelta::default())
-            .await;
-        match result {
+        let response = match read.result {
             Ok(page) => Response::from_json(&gc_snapshot_json(&page)),
             Err(error) => {
                 let (message, status) = gateway_error(&error);
                 Response::error(message, status)
             }
-        }
+        };
+        self.record_read_meter_for_optional_account(read.account_id, MeterDelta::default())
+            .await;
+        response
     }
 
     async fn read_registry_projection(&self, request: &Request) -> Result<Response> {
@@ -1052,46 +1050,18 @@ impl EngramAccountDo {
             .transpose()?
             .unwrap_or(engram_core::cloud::gateway::MAX_RETIRE_BATCH)
             .clamp(1, engram_core::cloud::gateway::MAX_RETIRE_BATCH);
-
-        let (gateway, checkout_epoch) = self
-            .checkout_wide_gateway(BootstrapAuthz::default())
-            .await?;
-        let metering_view = gateway.snapshot();
-        let result = gateway.registry_projection(device, after_rank, limit);
-        self.ready_gateway(gateway, Some(checkout_epoch))?;
-        self.record_read_meter(&metering_view, MeterDelta::default())
-            .await;
-        let result = result.map_err(|error| {
-            let (message, status) = gateway_error(&error);
-            Error::RustError(format!("registry projection failed ({status}): {message}"))
-        })?;
-        let GatewayOk::RegistryProjection { entries, next_rank } = result else {
-            return Err(Error::RustError(
-                "registry projection returned wrong result".into(),
-            ));
+        if self.rebuilding() {
+            return self.rebuilding_response();
+        }
+        let read = sql_state::read_registry_projection(&self.state, device, after_rank, limit)?;
+        let Some(read) = read else {
+            return Err(self.narrow_read_rebuilding_error().await);
         };
-        Response::from_json(&serde_json::json!({
-            "entries": entries.iter().map(|entry| serde_json::json!({
-                "device": hex(&entry.device),
-                "rank": entry.rank,
-                "manifestId": hex(&entry.manifest_id),
-                "parentManifest": hex(&entry.parent_manifest),
-                "state": match entry.state {
-                    engram_core::cloud::gateway::EntryState::ActiveRetained => "active_retained",
-                    engram_core::cloud::gateway::EntryState::RetirementEligible => "retirement_eligible",
-                    engram_core::cloud::gateway::EntryState::Quarantined => "quarantined",
-                    engram_core::cloud::gateway::EntryState::DeletePending => "delete_pending",
-                    engram_core::cloud::gateway::EntryState::RetiredMetadata => "retired_metadata",
-                },
-                "closureBytes": entry.closure_bytes,
-                "registeredAtMs": entry.registered_at_ms,
-                "quarantinedAtMs": entry.quarantined_at_ms,
-                "qPlanDigest": entry.q_plan_digest.map(|digest| hex(&digest)),
-                "deleteCompletion": entry.delete_completion,
-                "registryGeneration": entry.registry_generation,
-            })).collect::<Vec<_>>(),
-            "nextRank": next_rank,
-        }))
+        let response =
+            Response::from_json(&registry_projection_json(&read.entries, read.next_rank));
+        self.record_read_meter_for_optional_account(read.account_id, MeterDelta::default())
+            .await;
+        response
     }
 
     async fn push_reseed_sessions(&self) -> Result<()> {
@@ -1814,6 +1784,12 @@ impl EngramAccountDo {
 
     fn rebuilding_response(&self) -> Result<Response> {
         Response::error("account rebuilding", 409)
+    }
+
+    async fn narrow_read_rebuilding_error(&self) -> Error {
+        self.cache.mark_reconstructing();
+        let _ = self.state.storage().set_alarm(1000i64).await;
+        Error::RustError("account rebuilding".into())
     }
 
     async fn checkout_wide_gateway(
@@ -3398,6 +3374,34 @@ fn gc_snapshot_json(page: &engram_core::cloud::gateway::GcSnapshotPage) -> serde
     })
 }
 
+fn registry_projection_json(
+    entries: &[engram_core::cloud::gateway::RegistryProjectionEntry],
+    next_rank: Option<u64>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "entries": entries.iter().map(|entry| serde_json::json!({
+            "device": hex(&entry.device),
+            "rank": entry.rank,
+            "manifestId": hex(&entry.manifest_id),
+            "parentManifest": hex(&entry.parent_manifest),
+            "state": match entry.state {
+                engram_core::cloud::gateway::EntryState::ActiveRetained => "active_retained",
+                engram_core::cloud::gateway::EntryState::RetirementEligible => "retirement_eligible",
+                engram_core::cloud::gateway::EntryState::Quarantined => "quarantined",
+                engram_core::cloud::gateway::EntryState::DeletePending => "delete_pending",
+                engram_core::cloud::gateway::EntryState::RetiredMetadata => "retired_metadata",
+            },
+            "closureBytes": entry.closure_bytes,
+            "registeredAtMs": entry.registered_at_ms,
+            "quarantinedAtMs": entry.quarantined_at_ms,
+            "qPlanDigest": entry.q_plan_digest.map(|digest| hex(&digest)),
+            "deleteCompletion": entry.delete_completion,
+            "registryGeneration": entry.registry_generation,
+        })).collect::<Vec<_>>(),
+        "nextRank": next_rank,
+    })
+}
+
 fn hex_to_array<const N: usize>(s: &str) -> Option<[u8; N]> {
     if s.len() != N * 2 {
         return None;
@@ -3414,9 +3418,10 @@ mod tests {
     use super::{
         account_state_payload, checkout_ownership_error, execute_meter_request,
         execute_put_mutation, execute_read_view, execute_session_registration,
-        execute_session_reseed_status, gateway_error, generation_marker_alarm_decision, hex,
-        preimage_admission, required_hex, session_reseed_status_payload, Admission, CacheState,
-        CheckoutEpoch, CheckoutOwnershipError, GatewayCache, GenerationMarkerAlarmDecision,
+        execute_session_reseed_status, gateway_error, gc_snapshot_json,
+        generation_marker_alarm_decision, hex, preimage_admission, registry_projection_json,
+        required_hex, session_reseed_status_payload, Admission, CacheState, CheckoutEpoch,
+        CheckoutOwnershipError, GatewayCache, GenerationMarkerAlarmDecision,
         GenerationMarkerAlarmState, MeterBackend, MeterDelta, MeterRefusal, PreparedPutMutation,
         PutMutationBackend, PutMutationFailure, ReadViewGateway, SessionRegistrationBackend,
         SessionRegistrationExpected, StateViewBackend, INCONSISTENT_GENERATION_ALARM_DELAY_MS,
@@ -3425,8 +3430,8 @@ mod tests {
     use ed25519_dalek::SigningKey;
     use engram_core::cloud::gateway::{
         ActiveGcPlan, DeleteQueueEntry, EntryState, Gateway, GatewayError, GatewayHydration,
-        GatewayState, GenerationEntry, ObjectRow, ObjectState, ReservationRow, SessionIndexRow,
-        SessionRootsAttestInfo, SweepState, UploadBinding,
+        GatewayOk, GatewayState, GenerationEntry, ObjectRow, ObjectState, ReservationRow,
+        SessionIndexRow, SessionRootsAttestInfo, SweepState, UploadBinding, MAX_RETIRE_BATCH,
     };
     use engram_core::control::{record_to_bytes, sign_record, RecordBody};
     use engram_core::envelope::ObjectType;
@@ -3851,36 +3856,49 @@ mod tests {
             .0
     }
 
+    fn read_registry_projection_source() -> &'static str {
+        include_str!("account_do.rs")
+            .split_once("    async fn read_registry_projection(")
+            .unwrap()
+            .1
+            .split_once("\n    async fn push_reseed_sessions(")
+            .unwrap()
+            .0
+    }
+
     #[test]
-    fn read_gc_snapshot_source_holds_one_snapshot_call() {
-        // A SOURCE-TEXT TRIPWIRE, NOT A BEHAVIOURAL TEST, and the name says so.
-        // It greps this file for the literal `gateway.snapshot()` between two
-        // function headers; it never executes read_gc_snapshot, and a second
-        // clone reached through a helper or spelled differently would pass it.
-        //
-        // It is worth keeping only because reintroducing the obvious form
-        // should be loud. What makes the change SAFE is not asserted here but
-        // read at the site: metering_view and the clock floor are adjacent
-        // lines with no mutation between them, so the two clones carried the
-        // same last_do_ms by construction.
-        let source = read_gc_snapshot_source();
-        assert_eq!(
-            source.matches("gateway.snapshot()").count(),
-            1,
-            "read_gc_snapshot must spell gateway.snapshot() exactly once"
-        );
-        assert_eq!(
-            source
-                .matches("let metering_view = gateway.snapshot();")
-                .count(),
-            1,
-            "the metering snapshot must still be captured"
-        );
-        assert_eq!(
-            source.matches("max(metering_view.last_do_ms)").count(),
-            1,
-            "the clock floor must reuse the existing snapshot"
-        );
+    fn narrow_read_route_source_holds_no_snapshot_or_wide_checkout() {
+        // This source-text tripwire is intentionally weaker than the behavioural
+        // equivalence and poisoned-hydration tests. It makes the specific deep
+        // clone regression loud if either route directly reintroduces it.
+        for (name, source, narrow_call) in [
+            (
+                "gc snapshot",
+                read_gc_snapshot_source(),
+                "sql_state::read_gc_snapshot(",
+            ),
+            (
+                "registry projection",
+                read_registry_projection_source(),
+                "sql_state::read_registry_projection(",
+            ),
+        ] {
+            assert_eq!(
+                source.matches("snapshot()").count(),
+                0,
+                "{name} must not clone a gateway snapshot"
+            );
+            assert_eq!(
+                source.matches("checkout_wide_gateway").count(),
+                0,
+                "{name} must not enter wide gateway hydration"
+            );
+            assert_eq!(
+                source.matches(narrow_call).count(),
+                1,
+                "{name} must call its narrow SQL reader exactly once"
+            );
+        }
     }
 
     #[test]
@@ -4510,6 +4528,123 @@ mod tests {
             serde_json::to_vec(&wide).unwrap(),
             "serialized state payloads must remain byte-identical"
         );
+    }
+
+    #[test]
+    fn narrow_registry_payload_matches_every_full_projection_field() {
+        let device = [0xCC; 16];
+        let mut view = populated_state_view();
+        view.retention_registry_generation.insert(device, 27);
+        let gateway = Gateway::load(GatewayState::from_hydration(view.clone())).unwrap();
+        let GatewayOk::RegistryProjection {
+            entries: wide_entries,
+            next_rank: wide_next_rank,
+        } = gateway
+            .registry_projection(device, None, MAX_RETIRE_BATCH)
+            .unwrap()
+        else {
+            panic!("wide registry projection returned the wrong result");
+        };
+        let narrow = sql_state::registry_projection_read_from_hydration(
+            &view,
+            device,
+            None,
+            MAX_RETIRE_BATCH,
+        );
+        assert_eq!(
+            narrow.entries, wide_entries,
+            "narrow registry rows and ordering diverged from the full projection"
+        );
+        assert_eq!(
+            narrow.next_rank, wide_next_rank,
+            "narrow registry cursor diverged from the full projection"
+        );
+
+        let wide = registry_projection_json(&wide_entries, wide_next_rank);
+        let narrow = registry_projection_json(&narrow.entries, narrow.next_rank);
+        let wide_fields = wide.as_object().unwrap();
+        let narrow_fields = narrow.as_object().unwrap();
+        assert_eq!(
+            narrow_fields.keys().collect::<BTreeSet<_>>(),
+            wide_fields.keys().collect::<BTreeSet<_>>(),
+            "the narrow registry route must emit exactly the full route's key set"
+        );
+        for (key, wide_value) in wide_fields {
+            assert_eq!(
+                narrow_fields.get(key),
+                Some(wide_value),
+                "narrow registry field {key} diverged from the full read"
+            );
+        }
+        assert_eq!(
+            narrow["entries"].as_array().map(Vec::len),
+            Some(3),
+            "the registry equivalence fixture must exercise every lifecycle field"
+        );
+        assert_eq!(
+            serde_json::to_vec(&narrow).unwrap(),
+            serde_json::to_vec(&wide).unwrap(),
+            "serialized registry payloads must remain byte-identical"
+        );
+    }
+
+    #[test]
+    fn narrow_gc_snapshot_matches_every_full_page_field_and_digest() {
+        let mut view = populated_state_view();
+        view.head_closures
+            .insert([0xCC; 16], BTreeSet::from([[0x41; 16]]));
+        let gateway = Gateway::load(GatewayState::from_hydration(view.clone())).unwrap();
+        let mut cursor = None;
+        let mut previous_digest = [0xA7; 32];
+        for page_index in 0..2 {
+            let wide = gateway
+                .gc_preview(cursor, previous_digest, 1, 4_000)
+                .unwrap();
+            let narrow = sql_state::gc_snapshot_read_from_hydration(
+                &view,
+                None,
+                cursor,
+                previous_digest,
+                1,
+                4_000,
+            )
+            .result
+            .unwrap();
+            assert_eq!(
+                narrow, wide,
+                "narrow GC page {page_index} diverged from the full page including row order and both digests"
+            );
+            assert_eq!(
+                narrow.rows[0].gc_protected,
+                page_index == 0,
+                "the GC equivalence fixture must exercise protected and unprotected rows"
+            );
+
+            let wide_payload = gc_snapshot_json(&wide);
+            let narrow_payload = gc_snapshot_json(&narrow);
+            let wide_fields = wide_payload.as_object().unwrap();
+            let narrow_fields = narrow_payload.as_object().unwrap();
+            assert_eq!(
+                narrow_fields.keys().collect::<BTreeSet<_>>(),
+                wide_fields.keys().collect::<BTreeSet<_>>(),
+                "narrow GC page {page_index} must emit exactly the full key set"
+            );
+            for (key, wide_value) in wide_fields {
+                assert_eq!(
+                    narrow_fields.get(key),
+                    Some(wide_value),
+                    "narrow GC page {page_index} field {key} diverged from the full read"
+                );
+            }
+            assert_eq!(
+                serde_json::to_vec(&narrow_payload).unwrap(),
+                serde_json::to_vec(&wide_payload).unwrap(),
+                "serialized GC page {page_index} must remain byte-identical"
+            );
+            previous_digest = wide.page_digest;
+            cursor = wide.next_cursor;
+        }
+        assert!(cursor.is_none(), "the second one-row page must be terminal");
     }
 
     #[test]
