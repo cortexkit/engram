@@ -609,12 +609,6 @@ struct HealthSnapshot {
 /// from a saturated publish loop; it must not alter that scheduler decision.
 const BACKPRESSURE_CAPTURE_LIMIT: u64 = 3;
 
-/// How many chunk objects this generation's manifest names, read from the
-/// sealed commit body and accepted only when the body's commit hash matches
-/// the ledger row. This is the saturation denominator, and reading it from the
-/// commit body rather than from the ledger is the point: the upload loop
-/// authors the numerator, so a denominator it also authored could agree with
-/// its own defect.
 fn manifest_object_count(
     row: &engram_store::GenerationRow,
     kf: &keystore::KeystoreFile,
@@ -641,17 +635,22 @@ fn manifest_object_count(
     if commit.commit_hash() != row.commit_hash {
         return None;
     }
-    // Chunk objects, not catalog entries: a generation's publish cost is one
-    // claim/PUT/finalize cycle per object, and `entries.len()` counts catalog
-    // entries (two, here) rather than the thousands of chunks they resolve to.
-    Some(
-        entries
-            .iter()
-            .flat_map(|entry| entry.items.iter())
-            .flat_map(|item| item.data.iter())
-            .filter(|data| matches!(data, engram_core::commit::DataRef::Whole { .. }))
-            .count() as u64,
-    )
+    // Publishing costs one claim/PUT/finalize cycle per distinct payload
+    // object. Multiple PageDb runs can name one slab, so counting DataRefs
+    // would overstate the denominator after sparse churn.
+    let mut object_ids = std::collections::BTreeSet::new();
+    for entry in &entries {
+        for item in &entry.items {
+            for data in &item.data {
+                let object_id = match data {
+                    engram_core::commit::DataRef::Whole { obj } => obj.object_id,
+                    engram_core::commit::DataRef::Slice { slab, .. } => slab.object_id,
+                };
+                object_ids.insert(object_id);
+            }
+        }
+    }
+    Some(object_ids.len() as u64)
 }
 
 fn validate_capture_entry_ids<'a>(
@@ -920,6 +919,43 @@ impl EngramState {
             .store
             .as_ref()
             .and_then(|store| store.generation(None).ok().flatten());
+        let page_db_fragmentation = match (
+            latest_row.as_ref(),
+            self.keystore.as_ref(),
+            enrollment.as_ref(),
+        ) {
+            (Some(row), Some(kf), Some(ks)) => match ks.bmk_for_epoch(row.key_epoch) {
+                Some(bmk) => {
+                    let staging = engram_core::staging::Staging {
+                        bmk: &bmk,
+                        account_id: ks.account_id,
+                        keyset_id: ks.keyset_id,
+                        key_epoch: row.key_epoch,
+                        dir: kf.data_dir().join("staging").join(hex16(&row.pub_id)),
+                    };
+                    match staging.resume() {
+                        Ok(journal) => json!({
+                            "state": "observed",
+                            "entries": journal.page_db.into_iter().map(|(entry_id, status)| json!({
+                                "entryId": entry_id,
+                                "runCount": status.run_count,
+                                "runBudget": status.run_budget,
+                                "fallbackToWholeDb": status.fallback_to_whole_db,
+                            })).collect::<Vec<_>>(),
+                        }),
+                        Err(error) => json!({
+                            "state": "unknown",
+                            "error": format!("latest staging journal is unavailable: {error:?}"),
+                        }),
+                    }
+                }
+                None => json!({
+                    "state": "unknown",
+                    "error": format!("generation {} key epoch is unavailable", row.device_seq),
+                }),
+            },
+            _ => json!({"state": "none", "entries": []}),
+        };
         let capture_refusal = match self
             .store
             .as_ref()
@@ -1326,6 +1362,7 @@ impl EngramState {
             "lastGeneration": last_generation,
             "staleness": staleness,
             "captureRefusal": capture_refusal,
+            "pageDbFragmentation": page_db_fragmentation,
             "uncapturableEntries": uncapturable_entry_count,
             "invalidDescriptors": invalid_descriptor_count,
             "fleet": fleet,
@@ -7359,9 +7396,9 @@ impl EngramState {
         }))?;
 
         // Staging under the keystore's data dir (module-owned space).
-        // Every mechanism chunks content-defined; the column stays so a future
-        // policy change is still visible as a transition rather than as an
-        // unexplained generation that dedups against nothing.
+        // This legacy generation column records the stream-chunk boundary policy:
+        // Filetree and WholeDb remain CDC, while PageDb's page/slab layout is
+        // explicit in its manifest refs and fragmentation status.
         let chunk_policy = engram_store::ChunkPolicy::ContentDefined;
         let mut pub_id = [0u8; 16];
         getrandom::getrandom(&mut pub_id).expect("OS CSPRNG");
@@ -7493,39 +7530,43 @@ impl EngramState {
             for (entry_id, items) in one.entries {
                 journal.entries.insert(entry_id, items);
             }
+            for (entry_id, status) in one.page_db {
+                journal.page_db.insert(entry_id, status);
+            }
             // Carry every module's skipped entries into the fleet
             // journal so the honesty report is complete across modules.
             for (entry_id, reason) in one.skipped {
                 journal.skipped.insert(entry_id, reason);
             }
         }
-        // Wire lengths for every chunk in the generation, including dedup
-        // hits. The hit's length comes from the durable map; an old map row
-        // without that fact makes this generation unknown rather than
-        // silently turning the reused object into a zero-byte denominator.
+        // Wire lengths for every distinct payload object, including dedup hits.
+        // PageDb can publish many logical runs into one slab; object accounting
+        // must count that slab once rather than once per manifest DataRef.
+        let mut payload_objects = std::collections::BTreeMap::new();
+        for item in journal.entries.values().flatten() {
+            for reference in &item.chunks {
+                payload_objects
+                    .entry(reference.object_id)
+                    .or_insert(reference);
+            }
+        }
         let mut staged_wire: Vec<([u8; 16], u64)> = Vec::new();
         let mut staged_lengths = Vec::new();
         let mut staged_bytes = 0u64;
         let mut staged_accounting_complete = true;
-        for item in journal.entries.values().flatten() {
-            for c in &item.chunks {
-                let len = if c.staged_locally {
-                    let path = staging_dir.join(
-                        c.object_id
-                            .iter()
-                            .map(|b| format!("{b:02x}"))
-                            .collect::<String>(),
-                    );
-                    std::fs::metadata(&path).ok().map(|m| m.len())
-                } else {
-                    c.wire_len
-                };
-                match len {
-                    Some(len) => staged_lengths.push(len),
-                    None => staged_accounting_complete = false,
-                }
-                staged_wire.push((c.object_id, len.unwrap_or(0)));
+        for (object_id, reference) in payload_objects {
+            let len = if reference.staged_locally {
+                std::fs::metadata(staging_dir.join(hex16(&object_id)))
+                    .ok()
+                    .map(|metadata| metadata.len())
+            } else {
+                reference.wire_len
+            };
+            match len {
+                Some(len) => staged_lengths.push(len),
+                None => staged_accounting_complete = false,
             }
+            staged_wire.push((object_id, len.unwrap_or(0)));
         }
 
         if staged_accounting_complete {
@@ -7799,6 +7840,18 @@ impl EngramState {
             .iter()
             .map(|(entry_id, reason)| json!({ "entry": entry_id, "reason": reason }))
             .collect();
+        let page_db = journal
+            .page_db
+            .iter()
+            .map(|(entry_id, status)| {
+                json!({
+                    "entry": entry_id,
+                    "runCount": status.run_count,
+                    "runBudget": status.run_budget,
+                    "fallbackToWholeDb": status.fallback_to_whole_db,
+                })
+            })
+            .collect::<Vec<_>>();
 
         Ok(json!({
             "generation": seq,
@@ -7812,6 +7865,7 @@ impl EngramState {
             "cloud": cloud_detail,
             "fleet": fleet_status,
             "skipped": skipped,
+            "pageDb": page_db,
             "detail": if published {
                 "captured, committed, and published to the cloud plane"
             } else if params["captureOnly"].as_bool() == Some(true) {
@@ -9187,28 +9241,52 @@ impl EngramState {
                 )
             })
             .unwrap_or_default();
+        let staging_dir = kf
+            .data_dir()
+            .join("staging")
+            .join(hex16(&generation.pub_id));
         let mut dedup = engram_core::dedup::DedupMap::default();
         dedup.warm_from_entries(&entries);
+        let mut resolve_slab = |slab: &engram_core::commit::ObjRef| -> Option<Vec<u8>> {
+            let cloud_wire =
+                target.and_then(|cloud| cloud.get_object(&slab.object_id).ok().flatten());
+            let local_wire = std::fs::read(staging_dir.join(hex16(&slab.object_id))).ok();
+            let encoding = engram_core::envelope::Encoding::from_u8(slab.encoding_id)?;
+            let slab_bmk = ks.bmk_for_epoch(slab.key_epoch)?;
+            let context = engram_core::envelope::ObjectContext {
+                account_id: ks.account_id,
+                keyset_id: ks.keyset_id,
+                object_id: slab.object_id,
+                object_type: engram_core::envelope::ObjectType::Slab,
+                key_epoch: slab.key_epoch,
+                encoding,
+            };
+            cloud_wire
+                .into_iter()
+                .chain(local_wire)
+                .find_map(|wire| engram_core::envelope::open(&slab_bmk, &context, &wire).ok())
+        };
+        if let Err(error) = dedup.warm_page_db_slices(&entries, &mut resolve_slab) {
+            eprintln!("engram: published PageDb references could not warm the dedup map: {error}");
+            return DedupRebuildOutcome::Unreadable;
+        }
         dedup.set_wire_lengths(&prior_wire_lengths);
         // The manifest carries raw lengths but not sealed wire lengths. The
         // retained staging directory is the independent source for objects
         // uploaded by this generation; preserving those lengths prevents a
         // later dedup hit from becoming a false zero-byte denominator.
-        let staging_dir = kf
-            .data_dir()
-            .join("staging")
-            .join(hex16(&generation.pub_id));
         let mut wire_lengths = std::collections::HashMap::new();
         for entry in &entries {
             for item in &entry.items {
                 for data in &item.data {
-                    if let engram_core::commit::DataRef::Whole { obj } = data {
-                        if let Ok(length) =
-                            std::fs::metadata(staging_dir.join(hex16(&obj.object_id)))
-                                .map(|metadata| metadata.len())
-                        {
-                            wire_lengths.insert(obj.object_id, length);
-                        }
+                    let object_id = match data {
+                        engram_core::commit::DataRef::Whole { obj } => obj.object_id,
+                        engram_core::commit::DataRef::Slice { slab, .. } => slab.object_id,
+                    };
+                    if let Ok(length) = std::fs::metadata(staging_dir.join(hex16(&object_id)))
+                        .map(|metadata| metadata.len())
+                    {
+                        wire_lengths.insert(object_id, length);
                     }
                 }
             }
@@ -15043,6 +15121,65 @@ mod tests {
             }])
         );
 
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[test]
+    fn backup_status_surfaces_page_db_run_budget_before_fallback() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        let source = data_home.join("page-source");
+        std::fs::create_dir_all(&source).unwrap();
+        let database = source.join("state.db");
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB NOT NULL);",
+            )
+            .unwrap();
+        let transaction = connection.unchecked_transaction().unwrap();
+        for id in 0..1_000u32 {
+            transaction
+                .execute("INSERT INTO t (v) VALUES (?1)", [vec![id as u8; 512]])
+                .unwrap();
+        }
+        transaction.commit().unwrap();
+        connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+
+        let descriptor = data_home.join("page-catalog.json");
+        std::fs::write(
+            &descriptor,
+            r#"{"schema_version":1,"module_id":"page-test","entries":[
+                {"entry_id":"page-test/db","class":"portable","mechanism":"page-db","path":"state.db","writer_interaction":"read-transaction-live"}
+            ]}"#,
+        )
+        .unwrap();
+        let run = state
+            .backup_run_inner(&json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
+            .unwrap();
+        assert_eq!(run["pageDb"][0]["entry"], json!("page-test/db"));
+        assert!(run["pageDb"][0]["runCount"].as_u64().unwrap() > 0);
+        assert_eq!(
+            run["pageDb"][0]["runBudget"],
+            json!(engram_core::capture_db::PAGE_DB_RUN_BUDGET)
+        );
+        assert_eq!(run["pageDb"][0]["fallbackToWholeDb"], json!(false));
+
+        let status = state.status(&json!({}));
+        assert_eq!(status["pageDbFragmentation"]["state"], json!("observed"));
+        let observed = &status["pageDbFragmentation"]["entries"][0];
+        assert_eq!(observed["entryId"], json!("page-test/db"));
+        assert_eq!(observed["runCount"], run["pageDb"][0]["runCount"]);
+        assert_eq!(observed["runBudget"], run["pageDb"][0]["runBudget"]);
+
+        drop(connection);
         drop(state);
         let _ = std::fs::remove_dir_all(data_home);
     }

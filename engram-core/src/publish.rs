@@ -20,8 +20,8 @@ use crate::staging::Journal;
 
 pub const CTX_INTENT: &str = "engram/v1/intent";
 
-/// The dedup split of a journal (§5.3): which staged chunks upload and
-/// which become pins on already-remote objects.
+/// The dedup split of a journal (§5.3): which staged payload objects upload
+/// and which become pins on already-remote objects.
 pub struct DedupSplit {
     pub entries: Vec<Entry>,
     /// Staged object_ids that must upload (map miss).
@@ -31,12 +31,8 @@ pub struct DedupSplit {
     pub pin_ids: Vec<[u8; 16]>,
 }
 
-/// Convert a STAGED journal into sorted §6 entries, splitting chunks
-/// into uploads vs pins via the dedup map. Every staged item becomes a
-/// File item whose chunks are Whole DataRefs (slab slicing arrives with
-/// the small-file slab slice). A map hit swaps the staged object for
-/// the remembered remote ObjRef; the staged duplicate is simply never
-/// uploaded (deleted with the staging dir after PUBLISHED).
+/// Convert whole-chunk items and PageDb slab runs into manifest entries while
+/// deriving the distinct upload and pin inventories.
 pub fn journal_to_entries(
     journal: &Journal,
     dedup: &DedupMap,
@@ -51,44 +47,79 @@ pub fn journal_to_entries(
         .map(|(entry_id, items)| Entry {
             entry_id: entry_id.clone(),
             adapter_version: 1,
-            class: 2, // filetree (log/store mechanisms land with the module slice)
+            // Class 2 identifies filetree/database entries. Log and store
+            // mechanisms will use their own classes when implemented.
+            class: 2,
             capture_stamp,
             cursor_authority: 0,
             items: items
                 .iter()
-                .map(|si| Item {
-                    path: si.path.clone(),
-                    kind: ItemKind::File,
-                    mode: 0o644,
-                    raw_len: si.raw_len,
-                    digest: si.digest,
-                    data: si
+                .map(|staged| {
+                    let data = staged
                         .chunks
                         .iter()
-                        .map(|c| {
-                            if let Some(remote) = dedup.to_objref(&c.digest) {
+                        .map(|reference| {
+                            if staged.is_db {
+                                let slice = reference
+                                    .slice
+                                    .expect("PageDb staging refs always carry a slab range");
+                                if reference.staged_locally {
+                                    upload_ids.push(reference.object_id);
+                                } else {
+                                    pin_ids.push(reference.object_id);
+                                }
+                                DataRef::Slice {
+                                    slab: ObjRef {
+                                        object_id: reference.object_id,
+                                        digest: reference.digest,
+                                        encoding_id: reference.encoding_id,
+                                        key_epoch: reference.key_epoch,
+                                        raw_len: reference.raw_len,
+                                    },
+                                    offset: slice.offset,
+                                    len: slice.len,
+                                }
+                            } else if let Some(remote) = dedup.to_objref(&reference.digest) {
                                 pin_ids.push(remote.object_id);
                                 DataRef::Whole { obj: remote }
                             } else {
-                                upload_ids.push(c.object_id);
+                                upload_ids.push(reference.object_id);
                                 DataRef::Whole {
                                     obj: ObjRef {
-                                        object_id: c.object_id,
-                                        digest: c.digest,
-                                        encoding_id: 1, // zstd — staging seals with it
-                                        key_epoch,
-                                        raw_len: c.raw_len,
+                                        object_id: reference.object_id,
+                                        digest: reference.digest,
+                                        encoding_id: reference.encoding_id,
+                                        key_epoch: if reference.staged_locally {
+                                            key_epoch
+                                        } else {
+                                            reference.key_epoch
+                                        },
+                                        raw_len: reference.raw_len,
                                     },
                                 }
                             }
                         })
-                        .collect(),
-                    symlink_target: String::new(),
+                        .collect();
+                    Item {
+                        path: staged.path.clone(),
+                        kind: if staged.is_db {
+                            ItemKind::Db
+                        } else {
+                            ItemKind::File
+                        },
+                        mode: 0o644,
+                        raw_len: staged.raw_len,
+                        digest: staged.digest,
+                        data,
+                        symlink_target: String::new(),
+                    }
                 })
                 .collect(),
         })
         .collect();
     entries.sort_by(|a, b| a.entry_id.cmp(&b.entry_id));
+    upload_ids.sort();
+    upload_ids.dedup();
     pin_ids.sort();
     pin_ids.dedup();
     DedupSplit {
@@ -177,6 +208,8 @@ pub fn build_publication(
         .iter()
         .filter(|(id, _)| split.upload_ids.contains(id))
         .copied()
+        .collect::<std::collections::BTreeMap<_, _>>()
+        .into_iter()
         .collect();
     let total_bytes: u64 = upload_set.iter().map(|(_, l)| l).sum();
     let object_count = upload_set.len() as u64;
@@ -233,10 +266,14 @@ mod tests {
                 path: "a.toml".into(),
                 raw_len: 10,
                 digest: [1; 32],
+                is_db: false,
                 chunks: vec![ChunkRef {
                     object_id: [2; 16],
                     digest: [3; 32],
                     raw_len: 10,
+                    encoding_id: 1,
+                    key_epoch: 0,
+                    slice: None,
                     wire_len: None,
                     staged_locally: true,
                 }],
@@ -311,6 +348,7 @@ mod tests {
                 encoding_id: 1,
                 key_epoch: 0,
                 raw_len: 10,
+                slice: None,
                 wire_len: None,
             },
         );
@@ -399,6 +437,7 @@ mod tests {
                 path: "d.md".into(),
                 raw_len: 1,
                 digest: [4; 32],
+                is_db: false,
                 chunks: vec![],
             }],
         );

@@ -210,6 +210,64 @@ fn set_private_file(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn fetch_data_piece(
+    source: &dyn ChunkSource,
+    data: &DataRef,
+    item_path: &str,
+) -> Result<Vec<u8>, RestoreError> {
+    let (object, object_type, offset, length) = match data {
+        DataRef::Whole { obj } => (obj, ObjectType::Chunk, 0, None),
+        DataRef::Slice { slab, offset, len } => (slab, ObjectType::Slab, *offset, Some(*len)),
+    };
+    let bytes = match source.fetch(object, object_type) {
+        Ok(bytes) => bytes,
+        Err(RestoreError::KeyUnavailable(epoch)) => {
+            return Err(RestoreError::KeyUnavailable(epoch))
+        }
+        Err(_) => return Err(RestoreError::ObjectCorrupt(object.object_id)),
+    };
+    if bytes.len() as u64 != object.raw_len || *blake3::hash(&bytes).as_bytes() != object.digest {
+        return Err(RestoreError::ObjectCorrupt(object.object_id));
+    }
+    let start = usize::try_from(offset).map_err(|_| {
+        RestoreError::ValidationFailed(format!("{item_path}: slice offset overflows"))
+    })?;
+    let end = match length {
+        Some(length) => start
+            .checked_add(usize::try_from(length).map_err(|_| {
+                RestoreError::ValidationFailed(format!("{item_path}: slice length overflows"))
+            })?)
+            .ok_or_else(|| {
+                RestoreError::ValidationFailed(format!("{item_path}: slice range overflows"))
+            })?,
+        None => bytes.len(),
+    };
+    let piece = bytes.get(start..end).ok_or_else(|| {
+        RestoreError::ValidationFailed(format!("{item_path}: slice range is outside its object"))
+    })?;
+    Ok(piece.to_vec())
+}
+
+fn verify_page_db(path: &Path) -> Result<(), RestoreError> {
+    #[cfg(feature = "capture-db")]
+    {
+        crate::capture_db::integrity_check(path).map_err(|error| {
+            RestoreError::ValidationFailed(format!(
+                "{}: restored database failed integrity_check: {error:?}",
+                path.display()
+            ))
+        })?;
+        Ok(())
+    }
+    #[cfg(not(feature = "capture-db"))]
+    {
+        Err(RestoreError::ValidationFailed(format!(
+            "{}: database restore requires the capture-db feature for integrity_check",
+            path.display()
+        )))
+    }
+}
+
 /// Materialize selected manifest items into an engram-owned directory without
 /// installing them into a live module tree. This is the shared preparation
 /// primitive for cross-module restores: every byte is fetched through the
@@ -290,47 +348,12 @@ pub fn materialize_selected(
             let mut hasher = blake3::Hasher::new();
             let mut raw_len = 0u64;
             for data in &item.data {
-                let (object, object_type, offset, length) = match data {
-                    DataRef::Whole { obj } => (obj, ObjectType::Chunk, 0, None),
-                    DataRef::Slice { slab, offset, len } => {
-                        (slab, ObjectType::Slab, *offset, Some(*len))
-                    }
-                };
-                let bytes = source.fetch(object, object_type)?;
-                if *blake3::hash(&bytes).as_bytes() != object.digest {
-                    return Err(RestoreError::ObjectCorrupt(object.object_id));
-                }
-                let start = usize::try_from(offset).map_err(|_| {
-                    RestoreError::ValidationFailed(format!("{}: slice offset overflows", item.path))
-                })?;
-                let end = match length {
-                    Some(length) => start
-                        .checked_add(usize::try_from(length).map_err(|_| {
-                            RestoreError::ValidationFailed(format!(
-                                "{}: slice length overflows",
-                                item.path
-                            ))
-                        })?)
-                        .ok_or_else(|| {
-                            RestoreError::ValidationFailed(format!(
-                                "{}: slice range overflows",
-                                item.path
-                            ))
-                        })?,
-                    None => bytes.len(),
-                };
-                if start > end || end > bytes.len() {
-                    return Err(RestoreError::ValidationFailed(format!(
-                        "{}: slice range is outside its object",
-                        item.path
-                    )));
-                }
-                let piece = &bytes[start..end];
-                hasher.update(piece);
+                let piece = fetch_data_piece(source, data, &item.path)?;
+                hasher.update(&piece);
                 raw_len = raw_len.checked_add(piece.len() as u64).ok_or_else(|| {
                     RestoreError::ValidationFailed("restore length overflow".into())
                 })?;
-                file.write_all(piece)?;
+                file.write_all(&piece)?;
             }
             if raw_len != item.raw_len || *hasher.finalize().as_bytes() != item.digest {
                 return Err(RestoreError::ValidationFailed(format!(
@@ -339,6 +362,9 @@ pub fn materialize_selected(
                 )));
             }
             file.sync_all()?;
+            if item.kind == crate::commit::ItemKind::Db {
+                verify_page_db(&dest)?;
+            }
             copied.push(item.path.clone());
         }
     }
@@ -496,28 +522,21 @@ impl RestoreRun<'_> {
                 let mut fh = fs::File::create(&dest)?;
                 let mut hasher = blake3::Hasher::new();
                 let mut raw_len = 0u64;
-                for d in &item.data {
-                    let DataRef::Whole { obj } = d else {
-                        // Slab slices arrive with the slab slice of work.
-                        continue;
-                    };
-                    let piece = match self.source.fetch(obj, ObjectType::Chunk) {
-                        Ok(p) if *blake3::hash(&p).as_bytes() == obj.digest => p,
-                        Err(RestoreError::KeyUnavailable(epoch)) => {
+                for data in &item.data {
+                    let piece = match fetch_data_piece(self.source, data, &item.path) {
+                        Ok(piece) => piece,
+                        Err(error) => {
+                            // Drop the partial temp file so no fetched prefix can
+                            // ever be installed after a corrupt object or range.
                             drop(fh);
                             let _ = fs::remove_file(&dest);
-                            return Err(RestoreError::KeyUnavailable(epoch));
-                        }
-                        Ok(_) | Err(_) => {
-                            // Corrupt/missing chunk: drop the partial temp
-                            // file so no half-written item can be installed.
-                            drop(fh);
-                            let _ = fs::remove_file(&dest);
-                            return Err(RestoreError::ObjectCorrupt(obj.object_id));
+                            return Err(error);
                         }
                     };
                     hasher.update(&piece);
-                    raw_len += piece.len() as u64;
+                    raw_len = raw_len.checked_add(piece.len() as u64).ok_or_else(|| {
+                        RestoreError::ValidationFailed("restore length overflow".into())
+                    })?;
                     fh.write_all(&piece)?;
                 }
                 if raw_len != item.raw_len || *hasher.finalize().as_bytes() != item.digest {
@@ -530,6 +549,9 @@ impl RestoreRun<'_> {
                     )));
                 }
                 fh.sync_all()?;
+                if item.kind == crate::commit::ItemKind::Db {
+                    verify_page_db(&dest)?;
+                }
             }
             journal.record(&entry.entry_id, RestoreState::Prepared);
         }

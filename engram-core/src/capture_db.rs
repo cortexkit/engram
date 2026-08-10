@@ -1,34 +1,41 @@
-//! WholeDb capture (design §8.2): SQLite online-backup-API snapshot of
-//! a single-class PORTABLE database.
+//! SQLite database capture mechanisms.
 //!
-//! Rules implemented exactly as specified:
-//! - `sqlite3_backup_*` (rusqlite's `Backup`) with the source opened
-//!   READ-ONLY; step with busy-retry — a restart-on-write re-copies
-//!   pages, which is acceptable; the result is a point-in-time
-//!   consistent DB file.
-//! - `VACUUM INTO` is NOT used (layout/rowid mutation).
-//! - Post-copy `PRAGMA integrity_check` MUST pass.
-//! - The snapshot is the §7 plaintext-snapshot case: it lives in a
-//!   0700 subdir of staging and is DELETED the moment its chunks are
-//!   sealed (the caller drives that via `capture_whole_db`, which
-//!   returns only after cleanup).
-//! - Capture never opens the live DB read-write and never touches its
-//!   `-wal`/`-shm` files.
+//! WholeDb uses the online backup API, verifies the copied image, then applies
+//! content-defined chunking. PageDb reads pager-resolved pages through
+//! `sqlite_dbpage` on a `mode=ro` WAL connection, verifies the assembled image,
+//! and packs page-dedup misses into slabs. Both paths keep plaintext only in a
+//! private staging subdirectory and delete it before returning.
 
 use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OpenFlags};
 
+use crate::commit::ObjRef;
 use crate::dedup::DedupMap;
-use crate::staging::{StageError, StagedItem, Staging};
+use crate::staging::{ChunkRef, PageDbStatus, StageError, StagedItem, StagedSlice, Staging};
+
+const PAGE_SLAB_TARGET: usize = 1024 * 1024;
+/// The format rejects an Item above 65,536 DataRefs. Refuse at 60,000 so
+/// fragmentation remains a named PageDb condition with ample manifest headroom,
+/// never a generic decoder or envelope-cap failure.
+pub const PAGE_DB_RUN_BUDGET: usize = 60_000;
 
 #[derive(Debug)]
 pub enum DbCaptureError {
     Open(String),
     Backup(String),
+    PageSweep(String),
+    PageFragmentation {
+        run_count: usize,
+        run_budget: usize,
+    },
+    /// A PageDb read transaction lets writers continue only in WAL mode;
+    /// rollback-journal modes can block the owner's writer for the whole sweep.
+    UnsupportedJournalMode(String),
     /// integrity_check did not return "ok" — the snapshot is discarded.
     IntegrityFailed(String),
     Stage(StageError),
@@ -97,7 +104,7 @@ fn snapshot_db(source_db: &Path, dest: &Path, max_wall: Duration) -> Result<(), 
 }
 
 /// `PRAGMA integrity_check` on the finished snapshot (§8.2 MUST).
-fn integrity_check(db: &Path) -> Result<(), DbCaptureError> {
+pub(crate) fn integrity_check(db: &Path) -> Result<(), DbCaptureError> {
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| DbCaptureError::Open(format!("open snapshot for check: {e}")))?;
     let result: String = conn
@@ -120,7 +127,448 @@ fn remove_plaintext_snapshot_dir(snapshot_dir: &Path) -> Result<(), DbCaptureErr
     }
 }
 
+#[derive(Debug)]
+pub struct PageDbCapture {
+    pub items: Vec<StagedItem>,
+    pub status: PageDbStatus,
+    /// Wall time from BEGIN through COMMIT. Packing, sealing, integrity check,
+    /// and plaintext cleanup all occur after this interval.
+    pub read_transaction_hold: Duration,
+    /// Test/telemetry view of the swept page digests. It is returned to the
+    /// caller but never serialized into the run-oriented manifest or journal.
+    pub page_digests: Vec<[u8; 32]>,
+}
+
+struct PageSweep {
+    page_size: usize,
+    page_digests: Vec<[u8; 32]>,
+    image_digest: [u8; 32],
+    raw_len: u64,
+    read_transaction_hold: Duration,
+}
+
+enum PageDbAttempt {
+    Captured(PageDbCapture),
+    Fragmented {
+        sweep: PageSweep,
+        run_count: usize,
+        run_budget: usize,
+    },
+}
+
+enum PlannedPage {
+    Existing {
+        slab: ObjRef,
+        offset: u64,
+        len: u64,
+        wire_len: Option<u64>,
+    },
+    New {
+        slab_index: usize,
+        offset: u64,
+    },
+}
+
+fn sqlite_read_only_uri(path: &Path) -> Result<String, DbCaptureError> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut encoded = String::with_capacity(absolute.as_os_str().as_encoded_bytes().len() + 16);
+    for byte in absolute.as_os_str().as_encoded_bytes() {
+        match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b':' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(*byte as char)
+            }
+            byte => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    Ok(format!("file:{encoded}?mode=ro"))
+}
+
+/// Open with URI processing and `mode=ro`. The open flags are intentionally
+/// read-write-capable so the URI guard is the property that makes every SQLite
+/// write surface, including the writable dbpage vtab, engine-enforced read-only.
+fn open_page_source(path: &Path) -> Result<Connection, DbCaptureError> {
+    Connection::open_with_flags(
+        sqlite_read_only_uri(path)?,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| DbCaptureError::Open(format!("open PageDb source mode=ro: {error}")))
+}
+
+fn sweep_pages(source_db: &Path, image_path: &Path) -> Result<PageSweep, DbCaptureError> {
+    let mut connection = open_page_source(source_db)?;
+    let journal_mode: String = connection
+        .query_row("PRAGMA main.journal_mode", [], |row| row.get(0))
+        .map_err(|error| DbCaptureError::PageSweep(format!("read journal_mode: {error}")))?;
+    if !journal_mode.eq_ignore_ascii_case("wal") {
+        return Err(DbCaptureError::UnsupportedJournalMode(journal_mode));
+    }
+
+    let hold_started = Instant::now();
+    let transaction = connection
+        .transaction()
+        .map_err(|error| DbCaptureError::PageSweep(format!("BEGIN read transaction: {error}")))?;
+    let page_size_i64: i64 = transaction
+        .query_row("PRAGMA main.page_size", [], |row| row.get(0))
+        .map_err(|error| DbCaptureError::PageSweep(format!("read page_size: {error}")))?;
+    let page_count_i64: i64 = transaction
+        .query_row("PRAGMA main.page_count", [], |row| row.get(0))
+        .map_err(|error| DbCaptureError::PageSweep(format!("read page_count: {error}")))?;
+    let page_size = usize::try_from(page_size_i64)
+        .ok()
+        .filter(|size| size.is_power_of_two() && (512..=65_536).contains(size))
+        .ok_or_else(|| DbCaptureError::PageSweep(format!("invalid page_size {page_size_i64}")))?;
+    let page_count = usize::try_from(page_count_i64)
+        .map_err(|_| DbCaptureError::PageSweep(format!("invalid page_count {page_count_i64}")))?;
+
+    let mut image = fs::File::create(image_path)?;
+    let mut image_hasher = blake3::Hasher::new();
+    let mut page_digests = Vec::with_capacity(page_count);
+    {
+        let mut statement = transaction
+            .prepare("SELECT pgno, data FROM sqlite_dbpage ORDER BY pgno")
+            .map_err(|error| DbCaptureError::PageSweep(format!("prepare dbpage sweep: {error}")))?;
+        let mut rows = statement
+            .query([])
+            .map_err(|error| DbCaptureError::PageSweep(format!("query dbpage sweep: {error}")))?;
+        let mut expected_page = 1u64;
+        while let Some(row) = rows
+            .next()
+            .map_err(|error| DbCaptureError::PageSweep(format!("read dbpage row: {error}")))?
+        {
+            let page_number: u64 = row
+                .get(0)
+                .map_err(|error| DbCaptureError::PageSweep(format!("read page number: {error}")))?;
+            let page: Vec<u8> = row
+                .get(1)
+                .map_err(|error| DbCaptureError::PageSweep(format!("read page bytes: {error}")))?;
+            if page_number != expected_page || page.len() != page_size {
+                return Err(DbCaptureError::PageSweep(format!(
+                    "dbpage shape mismatch: expected page {expected_page} of {page_size} bytes, got {page_number} of {} bytes",
+                    page.len()
+                )));
+            }
+            image.write_all(&page)?;
+            image_hasher.update(&page);
+            page_digests.push(*blake3::hash(&page).as_bytes());
+            expected_page += 1;
+        }
+    }
+    if page_digests.len() != page_count {
+        return Err(DbCaptureError::PageSweep(format!(
+            "dbpage count mismatch: PRAGMA reported {page_count}, sweep returned {}",
+            page_digests.len()
+        )));
+    }
+    transaction
+        .commit()
+        .map_err(|error| DbCaptureError::PageSweep(format!("COMMIT read transaction: {error}")))?;
+    let read_transaction_hold = hold_started.elapsed();
+    image.sync_all()?;
+    let raw_len = (page_count as u64)
+        .checked_mul(page_size as u64)
+        .ok_or_else(|| DbCaptureError::PageSweep("database length overflow".into()))?;
+    Ok(PageSweep {
+        page_size,
+        page_digests,
+        image_digest: *image_hasher.finalize().as_bytes(),
+        raw_len,
+        read_transaction_hold,
+    })
+}
+
+fn same_planned_run(left: &PlannedPage, right: &PlannedPage, page_size: usize) -> bool {
+    match (left, right) {
+        (
+            PlannedPage::Existing {
+                slab: left_slab,
+                offset: left_offset,
+                len: left_len,
+                wire_len: left_wire_len,
+            },
+            PlannedPage::Existing {
+                slab: right_slab,
+                offset: right_offset,
+                wire_len: right_wire_len,
+                ..
+            },
+        ) => {
+            left_slab == right_slab
+                && left_wire_len == right_wire_len
+                && left_offset.checked_add(*left_len) == Some(*right_offset)
+        }
+        (
+            PlannedPage::New {
+                slab_index: left_slab,
+                offset: left_offset,
+            },
+            PlannedPage::New {
+                slab_index: right_slab,
+                offset: right_offset,
+            },
+        ) => {
+            left_slab == right_slab
+                && left_offset.checked_add(page_size as u64) == Some(*right_offset)
+        }
+        _ => false,
+    }
+}
+
+fn planned_run_count(planned: &[PlannedPage], page_size: usize) -> usize {
+    planned
+        .iter()
+        .enumerate()
+        .filter(|(index, page)| {
+            *index == 0 || !same_planned_run(&planned[*index - 1], page, page_size)
+        })
+        .count()
+}
+
+fn check_page_db_run_budget(run_count: usize, run_budget: usize) -> Result<(), DbCaptureError> {
+    if run_count > run_budget {
+        return Err(DbCaptureError::PageFragmentation {
+            run_count,
+            run_budget,
+        });
+    }
+    Ok(())
+}
+
+fn same_slab_run(left: &ChunkRef, right: &ChunkRef) -> bool {
+    let (Some(left_slice), Some(right_slice)) = (left.slice, right.slice) else {
+        return false;
+    };
+    left.object_id == right.object_id
+        && left.digest == right.digest
+        && left.raw_len == right.raw_len
+        && left.encoding_id == right.encoding_id
+        && left.key_epoch == right.key_epoch
+        && left.wire_len == right.wire_len
+        && left.staged_locally == right.staged_locally
+        && left_slice.offset.checked_add(left_slice.len) == Some(right_slice.offset)
+}
+
+fn push_page_run(runs: &mut Vec<ChunkRef>, page: ChunkRef) -> Result<(), DbCaptureError> {
+    if let Some(last) = runs.last_mut() {
+        if same_slab_run(last, &page) {
+            let added = page.slice.expect("same_slab_run requires slices").len;
+            let last_slice = last.slice.as_mut().expect("same_slab_run requires slices");
+            last_slice.len = last_slice
+                .len
+                .checked_add(added)
+                .ok_or_else(|| DbCaptureError::PageSweep("manifest run length overflow".into()))?;
+            return Ok(());
+        }
+    }
+    runs.push(page);
+    Ok(())
+}
+
 impl Staging<'_> {
+    pub fn capture_page_db(
+        &self,
+        entry_id: &str,
+        source_db: &Path,
+        mint_object_id: &mut dyn FnMut() -> [u8; 16],
+        dedup: Option<&DedupMap>,
+    ) -> Result<PageDbCapture, DbCaptureError> {
+        self.capture_page_db_with_budget(
+            entry_id,
+            source_db,
+            mint_object_id,
+            dedup,
+            PAGE_DB_RUN_BUDGET,
+        )
+    }
+
+    fn capture_page_db_with_budget(
+        &self,
+        entry_id: &str,
+        source_db: &Path,
+        mint_object_id: &mut dyn FnMut() -> [u8; 16],
+        dedup: Option<&DedupMap>,
+        run_budget: usize,
+    ) -> Result<PageDbCapture, DbCaptureError> {
+        fs::create_dir_all(&self.dir)?;
+        let snapshot_dir = self.dir.join("snapshot");
+        fs::create_dir_all(&snapshot_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&snapshot_dir, fs::Permissions::from_mode(0o700))?;
+        }
+
+        let result = (|| {
+            let image_path = snapshot_dir.join("db-pages");
+            let sweep = sweep_pages(source_db, &image_path)?;
+            integrity_check(&image_path)?;
+
+            // Plan every page location before sealing anything. This makes the
+            // fragmentation budget a capture-time decision: crossing it falls
+            // back to WholeDb without paying to encrypt a doomed slab set.
+            let mut planned = Vec::with_capacity(sweep.page_digests.len());
+            let mut slab_index = 0usize;
+            let mut slab_len = 0usize;
+            for page_digest in &sweep.page_digests {
+                if let Some((slab, offset, len, wire_len)) =
+                    dedup.and_then(|map| map.to_slice(page_digest))
+                {
+                    if len == sweep.page_size as u64 {
+                        planned.push(PlannedPage::Existing {
+                            slab,
+                            offset,
+                            len,
+                            wire_len,
+                        });
+                        continue;
+                    }
+                }
+
+                if slab_len != 0 && slab_len.saturating_add(sweep.page_size) > PAGE_SLAB_TARGET {
+                    slab_index += 1;
+                    slab_len = 0;
+                }
+                planned.push(PlannedPage::New {
+                    slab_index,
+                    offset: slab_len as u64,
+                });
+                slab_len += sweep.page_size;
+            }
+            let run_count = planned_run_count(&planned, sweep.page_size);
+            if let Err(DbCaptureError::PageFragmentation {
+                run_count,
+                run_budget,
+            }) = check_page_db_run_budget(run_count, run_budget)
+            {
+                return Ok(PageDbAttempt::Fragmented {
+                    sweep,
+                    run_count,
+                    run_budget,
+                });
+            }
+
+            let mut image = fs::File::open(&image_path)?;
+            let mut sealed_slabs = Vec::new();
+            let mut current_slab_index = None;
+            let mut slab_bytes = Vec::with_capacity(PAGE_SLAB_TARGET);
+            for (page_index, placement) in planned.iter().enumerate() {
+                let PlannedPage::New { slab_index, offset } = placement else {
+                    continue;
+                };
+                if current_slab_index.is_some_and(|current| current != *slab_index) {
+                    sealed_slabs.push(self.seal_slab(&slab_bytes, mint_object_id)?);
+                    slab_bytes.clear();
+                }
+                current_slab_index = Some(*slab_index);
+                if slab_bytes.len() as u64 != *offset {
+                    return Err(DbCaptureError::PageSweep(
+                        "planned slab offsets are not contiguous".into(),
+                    ));
+                }
+                image.seek(SeekFrom::Start(page_index as u64 * sweep.page_size as u64))?;
+                let old_len = slab_bytes.len();
+                slab_bytes.resize(old_len + sweep.page_size, 0);
+                image.read_exact(&mut slab_bytes[old_len..])?;
+            }
+            if !slab_bytes.is_empty() {
+                sealed_slabs.push(self.seal_slab(&slab_bytes, mint_object_id)?);
+            }
+
+            let mut runs = Vec::with_capacity(run_count);
+            for placement in planned {
+                let reference = match placement {
+                    PlannedPage::Existing {
+                        slab,
+                        offset,
+                        len,
+                        wire_len,
+                    } => ChunkRef {
+                        object_id: slab.object_id,
+                        digest: slab.digest,
+                        raw_len: slab.raw_len,
+                        encoding_id: slab.encoding_id,
+                        key_epoch: slab.key_epoch,
+                        slice: Some(StagedSlice { offset, len }),
+                        wire_len,
+                        staged_locally: false,
+                    },
+                    PlannedPage::New { slab_index, offset } => {
+                        let slab = sealed_slabs.get(slab_index).ok_or_else(|| {
+                            DbCaptureError::PageSweep("missing sealed slab".into())
+                        })?;
+                        ChunkRef {
+                            slice: Some(StagedSlice {
+                                offset,
+                                len: sweep.page_size as u64,
+                            }),
+                            ..slab.clone()
+                        }
+                    }
+                };
+                push_page_run(&mut runs, reference)?;
+            }
+            if runs.len() != run_count {
+                return Err(DbCaptureError::PageSweep(format!(
+                    "planned {run_count} runs but encoded {}",
+                    runs.len()
+                )));
+            }
+
+            Ok(PageDbAttempt::Captured(PageDbCapture {
+                items: vec![StagedItem {
+                    path: "db".into(),
+                    raw_len: sweep.raw_len,
+                    digest: sweep.image_digest,
+                    is_db: true,
+                    chunks: runs,
+                }],
+                status: PageDbStatus {
+                    run_count: run_count as u32,
+                    run_budget: run_budget as u32,
+                    fallback_to_whole_db: false,
+                },
+                read_transaction_hold: sweep.read_transaction_hold,
+                page_digests: sweep.page_digests,
+            }))
+        })();
+
+        let cleanup = remove_plaintext_snapshot_dir(&snapshot_dir);
+        match (result, cleanup) {
+            (Ok(PageDbAttempt::Captured(capture)), Ok(())) => Ok(capture),
+            (
+                Ok(PageDbAttempt::Fragmented {
+                    sweep,
+                    run_count,
+                    run_budget,
+                }),
+                Ok(()),
+            ) => {
+                let items = self.capture_whole_db(entry_id, source_db, mint_object_id, dedup)?;
+                Ok(PageDbCapture {
+                    items,
+                    status: PageDbStatus {
+                        run_count: u32::try_from(run_count).unwrap_or(u32::MAX),
+                        run_budget: u32::try_from(run_budget).unwrap_or(u32::MAX),
+                        fallback_to_whole_db: true,
+                    },
+                    read_transaction_hold: sweep.read_transaction_hold,
+                    page_digests: sweep.page_digests,
+                })
+            }
+            (Err(capture), Ok(())) => Err(capture),
+            (Ok(_), Err(cleanup)) => Err(cleanup),
+            (Err(capture), Err(cleanup)) => Err(DbCaptureError::CaptureAndCleanupFailed {
+                capture: Box::new(capture),
+                cleanup: Box::new(cleanup),
+            }),
+        }
+    }
+
     /// Capture one WholeDb entry: snapshot → integrity check → chunk +
     /// seal via the normal staging path → DELETE the plaintext
     /// snapshot (§7: delete-after-seal; the 0700 subdir is removed
@@ -168,8 +616,13 @@ impl Staging<'_> {
 mod tests {
     use super::*;
     use crate::chunker::FIXED_CHUNK;
+    use crate::commit::{DataRef, Entry};
     use crate::dedup::{DedupMap, MapRow};
-    use crate::staging::{CaptureRoots, StageError, Staging};
+    use crate::envelope::ObjectType;
+    use crate::publish::journal_to_entries;
+    use crate::restore::{ChunkSource, RestoreError, RestoreJournal, RestoreRun, RestoreState};
+    use crate::staging::{CaptureRoots, Journal, StageError, Staging};
+    use std::collections::{BTreeMap, BTreeSet};
 
     fn tempdir(label: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!(
@@ -237,6 +690,123 @@ mod tests {
             n += 1;
             n.to_le_bytes()
         }
+    }
+
+    fn make_page_db(path: &Path, row_count: u32) -> Connection {
+        let connection = Connection::open(path).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA page_size=4096;
+                 PRAGMA journal_mode=WAL;
+                 PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB NOT NULL);",
+            )
+            .unwrap();
+        let transaction = connection.unchecked_transaction().unwrap();
+        for id in 0..row_count {
+            let mut value = vec![0u8; 960];
+            value[..4].copy_from_slice(&id.to_le_bytes());
+            for (index, byte) in value[4..].iter_mut().enumerate() {
+                *byte = id.wrapping_mul(31).wrapping_add(index as u32) as u8;
+            }
+            transaction
+                .execute("INSERT INTO t (id, v) VALUES (?1, ?2)", (id, value))
+                .unwrap();
+        }
+        transaction.commit().unwrap();
+        connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        connection
+    }
+
+    fn entries_for(entry_id: &str, item: StagedItem) -> Vec<Entry> {
+        let journal = Journal {
+            module_id: "dbmod".into(),
+            entries: BTreeMap::from([(entry_id.to_string(), vec![item])]),
+            complete: true,
+            ..Default::default()
+        };
+        let entries = journal_to_entries(&journal, &DedupMap::default(), 0, 1).entries;
+        let encoded = crate::commit::encode_body(&entries);
+        crate::commit::decode_body(&encoded).expect("PageDb manifest body must round-trip")
+    }
+
+    struct StagedSource<'a> {
+        staging: &'a Staging<'a>,
+        refs: BTreeMap<[u8; 16], ChunkRef>,
+    }
+
+    impl ChunkSource for StagedSource<'_> {
+        fn fetch(&self, object: &ObjRef, object_type: ObjectType) -> Result<Vec<u8>, RestoreError> {
+            let reference = self
+                .refs
+                .get(&object.object_id)
+                .ok_or(RestoreError::ObjectCorrupt(object.object_id))?;
+            let expected_type = if reference.slice.is_some() {
+                ObjectType::Slab
+            } else {
+                ObjectType::Chunk
+            };
+            if object_type != expected_type {
+                return Err(RestoreError::ObjectCorrupt(object.object_id));
+            }
+            self.staging
+                .read_chunk(reference)
+                .map_err(|_| RestoreError::ObjectCorrupt(object.object_id))
+        }
+    }
+
+    struct TestRestoreJournal(BTreeMap<String, RestoreState>);
+
+    impl RestoreJournal for TestRestoreJournal {
+        fn record(&mut self, entry_id: &str, state: RestoreState) {
+            self.0.insert(entry_id.to_string(), state);
+        }
+
+        fn states(&self) -> BTreeMap<String, RestoreState> {
+            self.0.clone()
+        }
+    }
+
+    fn staged_source<'a>(staging: &'a Staging<'a>, items: &[StagedItem]) -> StagedSource<'a> {
+        let refs = items
+            .iter()
+            .flat_map(|item| item.chunks.iter())
+            .map(|reference| (reference.object_id, reference.clone()))
+            .collect();
+        StagedSource { staging, refs }
+    }
+
+    fn restore_database(
+        root: &Path,
+        label: &str,
+        entry_id: &str,
+        entries: &[Entry],
+        source: &dyn ChunkSource,
+    ) -> PathBuf {
+        let live = root.join(format!("{label}-live"));
+        let run = RestoreRun {
+            targets: BTreeMap::from([(entry_id.to_string(), live.clone())]),
+            work_dir: root.join(format!("{label}-work")),
+            source,
+            retain_backup_dir: None,
+        };
+        let mut journal = TestRestoreJournal(BTreeMap::new());
+        run.prepare(entries, &mut journal).unwrap();
+        run.install_entry(entry_id, &mut journal, &|_| Ok(()))
+            .unwrap();
+        assert_eq!(journal.0[entry_id], RestoreState::Committed);
+        live.join("db")
+    }
+
+    fn differing_offsets(left: &[u8], right: &[u8]) -> Vec<usize> {
+        assert_eq!(left.len(), right.len(), "compared database lengths differ");
+        left.iter()
+            .zip(right)
+            .enumerate()
+            .filter_map(|(offset, (left, right))| (left != right).then_some(offset))
+            .collect()
     }
 
     #[cfg(unix)]
@@ -628,14 +1198,10 @@ mod tests {
         assert_eq!(st.resume().unwrap(), journal);
     }
 
-    /// Every mechanism chunks content-defined, and the dispatch chooses that
-    /// without exposing a policy argument to callers. Fixed page-aligned
-    /// chunking was measured against production and lost: publishing is bound
-    /// by per-object round trips rather than bandwidth, and CDC's mean chunk
-    /// is larger than any fixed size that would improve amplification, so
-    /// fixed boundaries cost cycle time to save bytes nobody is short of.
+    /// WholeDb and Filetree retain content-defined chunking. PageDb is a
+    /// separate mechanism whose fixed SQLite pages are packed into slabs.
     #[test]
-    fn mechanism_routing_uses_content_defined_for_every_mechanism() {
+    fn wholedb_and_filetree_routing_remain_content_defined() {
         let tmp = tempdir("routing");
         let src = tmp.join("src");
         fs::create_dir_all(src.join("tree")).unwrap();
@@ -718,6 +1284,7 @@ mod tests {
                     encoding_id: 1,
                     key_epoch: 0,
                     raw_len: chunk.raw_len,
+                    slice: None,
                     wire_len: None,
                 },
             );
@@ -737,6 +1304,331 @@ mod tests {
             .unwrap();
         assert_eq!(minted, 0, "warm map hits must seal no chunks");
         assert!(second[0].chunks.iter().all(|chunk| !chunk.staged_locally));
+    }
+
+    #[test]
+    fn page_db_source_mode_ro_enforces_read_only_dbpage() {
+        let tmp = tempdir("mode-ro");
+        let database = tmp.join("live.db");
+        let _writer = make_page_db(&database, 100);
+        let connection = open_page_source(&database).unwrap();
+        let error = connection
+            .execute(
+                "UPDATE sqlite_dbpage SET data = zeroblob(4096) WHERE pgno = 2",
+                [],
+            )
+            .expect_err("mode=ro must make the otherwise-writable dbpage vtab read-only");
+        assert!(
+            matches!(
+                error,
+                rusqlite::Error::SqliteFailure(ref failure, _)
+                    if failure.code == rusqlite::ErrorCode::ReadOnly
+            ),
+            "dbpage write must be refused by SQLite's read-only engine state: {error:?}"
+        );
+    }
+
+    #[test]
+    fn page_db_refuses_rollback_journal_before_sweeping() {
+        let tmp = tempdir("rollback-refusal");
+        let database = tmp.join("live.db");
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY);")
+            .unwrap();
+        drop(connection);
+        let staging = staging(&[0x71; 32], &tmp.join("stage"));
+        let error = staging
+            .capture_page_db("mod/db", &database, &mut seq_ids(), None)
+            .expect_err("rollback-journal databases must never hold a PageDb read transaction");
+        assert!(matches!(
+            error,
+            DbCaptureError::UnsupportedJournalMode(ref mode) if mode.eq_ignore_ascii_case("delete")
+        ));
+        assert!(!staging.dir.join("snapshot").exists());
+    }
+
+    #[test]
+    fn page_db_fragmentation_is_typed_and_falls_back_before_slab_sealing() {
+        assert!(matches!(
+            check_page_db_run_budget(PAGE_DB_RUN_BUDGET + 1, PAGE_DB_RUN_BUDGET),
+            Err(DbCaptureError::PageFragmentation {
+                run_count,
+                run_budget
+            }) if run_count == PAGE_DB_RUN_BUDGET + 1 && run_budget == PAGE_DB_RUN_BUDGET
+        ));
+
+        let tmp = tempdir("pagedb-fragmentation-fallback");
+        let database = tmp.join("live.db");
+        let _writer = make_page_db(&database, 4_000);
+        let staging = staging(&[0x76; 32], &tmp.join("stage"));
+        let capture = staging
+            .capture_page_db_with_budget("mod/db", &database, &mut seq_ids(), None, 1)
+            .unwrap();
+        assert!(capture.status.fallback_to_whole_db);
+        assert!(capture.status.run_count > capture.status.run_budget);
+        assert!(capture.items.iter().all(|item| !item.is_db));
+        assert!(capture.items[0]
+            .chunks
+            .iter()
+            .all(|reference| reference.slice.is_none()));
+        for reference in &capture.items[0].chunks {
+            staging
+                .read_chunk(reference)
+                .expect("fallback stages ordinary WholeDb chunks");
+        }
+    }
+
+    #[test]
+    fn page_db_catalog_dispatch_emits_db_slice_runs() {
+        let tmp = tempdir("pagedb-dispatch");
+        let source = tmp.join("source");
+        fs::create_dir_all(&source).unwrap();
+        let _writer = make_page_db(&source.join("state.db"), 2_000);
+        let descriptor = r#"{"schema_version":1,"module_id":"dbmod","entries":[
+            {"entry_id":"dbmod/db","class":"portable","mechanism":"page-db","path":"state.db","writer_interaction":"read-transaction-live"}
+        ]}"#;
+        let staging = staging(&[0x75; 32], &tmp.join("stage"));
+        let journal = staging
+            .capture_filetrees(
+                &crate::catalog::plan(descriptor).unwrap(),
+                CaptureRoots::data(&source),
+                &mut seq_ids(),
+                None,
+            )
+            .unwrap();
+        let item = &journal.entries["dbmod/db"][0];
+        assert!(journal.complete);
+        assert!(item.is_db);
+        assert!(item
+            .chunks
+            .iter()
+            .all(|reference| reference.slice.is_some()));
+        assert_eq!(staging.resume().unwrap(), journal);
+    }
+
+    #[test]
+    fn page_db_real_roundtrip_slice_restore_and_whole_db_differential() {
+        let tmp = tempdir("pagedb-roundtrip");
+        let database = tmp.join("live.db");
+        // The owner remains live and WAL-configured, but no write occurs between
+        // the two captures, so the WholeDb differential has no snapshot skew.
+        let _writer = make_page_db(&database, 6_000);
+        let source_bytes = fs::read(&database).unwrap();
+        let bmk = [0x72; 32];
+
+        let page_staging = staging(&bmk, &tmp.join("page-stage"));
+        let page_capture = page_staging
+            .capture_page_db("mod/db", &database, &mut seq_ids(), None)
+            .unwrap();
+        eprintln!(
+            "PageDb round-trip read-transaction hold: {:?}",
+            page_capture.read_transaction_hold
+        );
+        assert!(
+            page_capture.read_transaction_hold < Duration::from_secs(5),
+            "test database sweep unexpectedly pinned the read mark for {:?}",
+            page_capture.read_transaction_hold
+        );
+        assert!(!page_staging.dir.join("snapshot").exists());
+        assert!(page_capture.items[0].is_db);
+        assert!(page_capture.items[0]
+            .chunks
+            .iter()
+            .all(|reference| reference.slice.is_some()));
+        let page_entries = entries_for("mod/db", page_capture.items[0].clone());
+        assert!(page_entries[0].items[0]
+            .data
+            .iter()
+            .all(|data| matches!(data, DataRef::Slice { .. })));
+        let page_source = staged_source(&page_staging, &page_capture.items);
+        let restored_page = restore_database(&tmp, "page", "mod/db", &page_entries, &page_source);
+        let page_bytes = fs::read(&restored_page).unwrap();
+        assert_eq!(
+            page_bytes, source_bytes,
+            "pager assembly must preserve every source-file byte"
+        );
+
+        let whole_staging = staging(&bmk, &tmp.join("whole-stage"));
+        let whole_items = whole_staging
+            .capture_whole_db("mod/db", &database, &mut seq_ids(), None)
+            .unwrap();
+        let whole_entries = entries_for("mod/db", whole_items[0].clone());
+        let whole_source = staged_source(&whole_staging, &whole_items);
+        let restored_whole =
+            restore_database(&tmp, "whole", "mod/db", &whole_entries, &whole_source);
+        let whole_bytes = fs::read(&restored_whole).unwrap();
+        assert_eq!(
+            differing_offsets(&source_bytes, &whole_bytes),
+            vec![27, 95],
+            "WholeDb may rewrite only the low bytes of change-counter and version-valid-for"
+        );
+        assert_eq!(
+            differing_offsets(&page_bytes, &whole_bytes),
+            vec![27, 95],
+            "PageDb and the WholeDb oracle may differ at exactly the specified bytes"
+        );
+    }
+
+    #[test]
+    fn page_db_slice_restore_rejects_wrong_offset_and_length() {
+        let tmp = tempdir("pagedb-slice-mutation");
+        let database = tmp.join("live.db");
+        let _writer = make_page_db(&database, 2_000);
+        let bmk = [0x73; 32];
+        let staging = staging(&bmk, &tmp.join("stage"));
+        let capture = staging
+            .capture_page_db("mod/db", &database, &mut seq_ids(), None)
+            .unwrap();
+        let entries = entries_for("mod/db", capture.items[0].clone());
+        let source = staged_source(&staging, &capture.items);
+
+        let mutations: [(&str, fn(&mut DataRef)); 2] = [
+            ("offset", |data: &mut DataRef| {
+                if let DataRef::Slice { slab, offset, .. } = data {
+                    *offset = slab.raw_len;
+                }
+            }),
+            ("length", |data: &mut DataRef| {
+                if let DataRef::Slice { slab, len, .. } = data {
+                    *len = slab.raw_len.saturating_add(1);
+                }
+            }),
+        ];
+        for (label, mutate) in mutations {
+            let mut mutated = entries.clone();
+            mutate(&mut mutated[0].items[0].data[0]);
+            let run = RestoreRun {
+                targets: BTreeMap::from([(
+                    "mod/db".to_string(),
+                    tmp.join(format!("{label}-live")),
+                )]),
+                work_dir: tmp.join(format!("{label}-work")),
+                source: &source,
+                retain_backup_dir: None,
+            };
+            let mut journal = TestRestoreJournal(BTreeMap::new());
+            let error = run
+                .prepare(&mutated, &mut journal)
+                .expect_err("a mutated slab range must fail before install");
+            assert!(
+                matches!(error, RestoreError::ValidationFailed(_)),
+                "wrong {label} must be a range-validation failure, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn page_db_second_capture_keeps_page_dedup_and_packs_churn_into_slabs() {
+        let tmp = tempdir("pagedb-churn");
+        let database = tmp.join("live.db");
+        let writer = make_page_db(&database, 8_000);
+        let bmk = [0x74; 32];
+
+        let first_staging = staging(&bmk, &tmp.join("first-stage"));
+        let first = first_staging
+            .capture_page_db("mod/db", &database, &mut seq_ids(), None)
+            .unwrap();
+        let first_entries = entries_for("mod/db", first.items[0].clone());
+        let first_source = staged_source(&first_staging, &first.items);
+        let mut published_map = DedupMap::default();
+        published_map.warm_from_entries(&first_entries);
+        published_map
+            .warm_page_db_slices(&first_entries, |slab| {
+                first_source.fetch(slab, ObjectType::Slab).ok()
+            })
+            .unwrap();
+        assert!(
+            published_map.rows.values().all(|row| row.slice.is_some()),
+            "published Slice rows must rebuild as page-to-slab locations"
+        );
+
+        let transaction = writer.unchecked_transaction().unwrap();
+        for (ordinal, id) in [17u32, 701, 1_409, 2_113, 3_217, 4_333, 5_449, 6_557, 7_771]
+            .into_iter()
+            .enumerate()
+        {
+            let value = vec![0x80 + ordinal as u8; 960];
+            transaction
+                .execute("UPDATE t SET v = ?1 WHERE id = ?2", (value, id))
+                .unwrap();
+        }
+        transaction.commit().unwrap();
+        writer
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+
+        let second_staging = staging(&bmk, &tmp.join("second-stage"));
+        let second = second_staging
+            .capture_page_db("mod/db", &database, &mut seq_ids(), Some(&published_map))
+            .unwrap();
+        let before = &first.page_digests;
+        let after = &second.page_digests;
+        assert_eq!(
+            before.len(),
+            after.len(),
+            "churn must not resize the database"
+        );
+        assert!(
+            second.items[0].chunks.len() < after.len(),
+            "the manifest must encode contiguous runs, not one entry per page"
+        );
+        let changed_pages = before
+            .iter()
+            .zip(after.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            changed_pages > 1,
+            "the churn arm needs scattered page changes"
+        );
+
+        let local_slabs: BTreeSet<_> = second.items[0]
+            .chunks
+            .iter()
+            .filter(|reference| reference.staged_locally)
+            .map(|reference| reference.object_id)
+            .collect();
+        let page_size = second.items[0].raw_len as usize / after.len();
+        let packed_count = changed_pages
+            .saturating_mul(page_size)
+            .div_ceil(PAGE_SLAB_TARGET);
+        assert_eq!(local_slabs.len(), packed_count.max(1));
+        assert!(
+            local_slabs.len() < changed_pages,
+            "packing must upload fewer slabs than the {changed_pages} per-page objects"
+        );
+
+        let second_journal = Journal {
+            module_id: "dbmod".into(),
+            entries: BTreeMap::from([("mod/db".into(), second.items.clone())]),
+            complete: true,
+            ..Default::default()
+        };
+        let split = journal_to_entries(&second_journal, &published_map, 0, 2);
+        assert_eq!(split.upload_ids.len(), local_slabs.len());
+        assert!(
+            !split.pin_ids.is_empty(),
+            "unchanged pages must reuse published slabs"
+        );
+
+        let mut live_slab_bytes = BTreeMap::new();
+        for reference in &second.items[0].chunks {
+            live_slab_bytes
+                .entry(reference.object_id)
+                .or_insert(reference.raw_len);
+        }
+        let retained_raw: u64 = live_slab_bytes.values().sum();
+        let amplification = retained_raw as f64 / second.items[0].raw_len as f64;
+        eprintln!(
+            "PageDb churn: changed_pages={changed_pages}, per_page_objects={changed_pages}, packed_slab_objects={}, manifest_runs={}, run_budget={}, retained_raw_bytes={retained_raw}, database_bytes={}, amplification={amplification:.4}x, read_transaction_hold={:?}",
+            local_slabs.len(),
+            second.status.run_count,
+            second.status.run_budget,
+            second.items[0].raw_len,
+            second.read_transaction_hold
+        );
+        assert!(amplification.is_finite() && amplification > 0.0);
     }
 
     /// A corrupted source fails the integrity gate and leaves no

@@ -1,20 +1,9 @@
-//! Local staging pipeline (design §7, CAPTURING → STAGED): walk a
-//! capture plan's filetree entries, chunk (account-keyed CDC), seal
-//! (§4 envelope), and stage ciphertext + a durable encrypted journal.
+//! Local staging pipeline (design §7, CAPTURING → STAGED): capture catalog
+//! entries, seal payload objects, and commit a durable encrypted journal.
 //!
-//! Spike scope: the Filetree mechanism end-to-end. WholeDb (backup
-//! API), OwnerExport (module op), and LogStream cursors arrive with
-//! the module slice — the staging contract they feed is this one.
-//!
-//! Invariants proven by the tests:
-//! - staging holds CIPHERTEXT ONLY (F43): no source byte appears in
-//!   the staging dir in plaintext, ever (streamed seal, no snapshot
-//!   subdir needed for filetrees);
-//! - the journal is encrypted at rest under the `index` role (V2) and
-//!   round-trips the would-be commit body exactly;
-//! - re-staging after a crash mid-write discards partial staging
-//!   (journal incomplete ⇒ restart capture, §7 crash table);
-//! - staged objects re-open byte-exact under the manifest's refs.
+//! Filetree and WholeDb items use content-defined chunks. PageDb contributes
+//! run-compressed slab slices. Every mechanism shares the same ciphertext-only
+//! object staging, fsync barrier, encrypted journal, and crash-resume contract.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -26,42 +15,64 @@ use crate::chunker::Gear;
 use crate::dedup::DedupMap;
 use crate::envelope::{open, seal, Encoding, EnvelopeError, ObjectContext, ObjectType};
 
-/// One chunk reference in the would-be commit body (§6.1a Item.chunks).
+/// A range inside a slab. `len` can span consecutive database pages, so one
+/// local journal record becomes one run in the published manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StagedSlice {
+    pub offset: u64,
+    pub len: u64,
+}
+
+/// One payload-object reference in the would-be commit body. Legacy journals
+/// contain only whole chunks; PageDb records slab slices in the additive fields.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ChunkRef {
     pub object_id: [u8; 16],
-    /// BLAKE3 of the chunk plaintext (§6.0 ObjRef).
+    /// BLAKE3 of the complete chunk or slab plaintext (§6.0 ObjRef).
     pub digest: [u8; 32],
+    /// Plaintext length of the complete chunk or slab object.
     pub raw_len: u64,
+    /// Encoding and epoch of the referenced object. Whole-chunk publication
+    /// still resolves these through the dedup map; slices need them directly.
+    #[serde(default = "default_encoding_id")]
+    pub encoding_id: u8,
+    #[serde(default)]
+    pub key_epoch: u32,
+    /// Present only for PageDb slab runs.
+    #[serde(default)]
+    pub slice: Option<StagedSlice>,
     /// Sealed ciphertext length when known. A dedup hit inherits the length
     /// from the durable dedup map; old map rows leave it absent so accounting
     /// can report unknown instead of inventing a zero.
     #[serde(default)]
     pub wire_len: Option<u64>,
-    /// True when this chunk's sealed ciphertext was written to the staging
-    /// dir; false when a dedup-map hit skipped sealing and `object_id` is
-    /// the remembered REMOTE object the map already holds. The durability
-    /// barrier fsyncs only the locally-written chunks: a skipped chunk has
-    /// no local file — it is durable as a published cloud object. An absent
-    /// field deserializes as true (the safe value), so every referenced
-    /// chunk is treated as local and fsynced.
+    /// True when this object's sealed ciphertext was written to the staging
+    /// dir; false when a dedup-map hit names an already-published remote object.
     #[serde(default = "default_staged_locally")]
     pub staged_locally: bool,
 }
 
+fn default_encoding_id() -> u8 {
+    Encoding::Zstd as u8
+}
+
 /// Serde default for `ChunkRef::staged_locally`: assume local. True is the
-/// safe value — it makes the barrier fsync every chunk a journal references,
+/// safe value — it makes the barrier fsync every payload object a journal references,
 /// which is exactly right when the field carries no information.
 fn default_staged_locally() -> bool {
     true
 }
 
-/// One captured item (§6.1a Item, filetree subset).
+/// One captured file or database item awaiting manifest publication.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StagedItem {
     pub path: String,
     pub raw_len: u64,
     pub digest: [u8; 32],
+    /// PageDb items publish as `ItemKind::Db`; absent means the legacy File kind.
+    #[serde(default)]
+    pub is_db: bool,
+    /// Whole chunks for File/WholeDb, or run-compressed slab slices for PageDb.
     pub chunks: Vec<ChunkRef>,
 }
 
@@ -82,6 +93,15 @@ pub struct PublicationPlan {
     pub expected_head: Option<StagedCommitRef>,
 }
 
+/// Observable PageDb fragmentation for one catalog entry. A fallback record
+/// means this generation used WholeDb after PageDb exceeded its run budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PageDbStatus {
+    pub run_count: u32,
+    pub run_budget: u32,
+    pub fallback_to_whole_db: bool,
+}
+
 /// The staging journal: the would-be commit body plus enough state to
 /// resume (§7 STAGED). Serialized, then sealed under the INDEX role.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -99,6 +119,10 @@ pub struct Journal {
     /// local cache or cloud head has changed.
     #[serde(default)]
     pub publication: Option<PublicationPlan>,
+    /// Latest run count per PageDb entry, retained for `backup.status` and for
+    /// an explicit record when fragmentation forced a WholeDb fallback.
+    #[serde(default)]
+    pub page_db: BTreeMap<String, PageDbStatus>,
     /// Set only when every object is sealed and fsynced — the STAGED
     /// barrier. An unset flag on resume means CAPTURING crashed:
     /// discard and restart (§7 crash table).
@@ -280,10 +304,28 @@ impl Staging<'_> {
                         })?;
                     journal.entries.insert(entry.entry_id.clone(), items);
                 }
+                #[cfg(feature = "capture-db")]
+                CaptureMechanism::PageDb => {
+                    let db_path = refuse_symlink_root(roots.resolve(entry.root)?, &entry.rel_path)?;
+                    let capture = self
+                        .capture_page_db(&entry.entry_id, &db_path, mint_object_id, dedup)
+                        .map_err(|e| {
+                            StageError::Io(std::io::Error::other(format!(
+                                "{}: page-db capture: {e:?}",
+                                entry.entry_id
+                            )))
+                        })?;
+                    journal
+                        .page_db
+                        .insert(entry.entry_id.clone(), capture.status);
+                    journal
+                        .entries
+                        .insert(entry.entry_id.clone(), capture.items);
+                }
                 #[cfg(not(feature = "capture-db"))]
-                CaptureMechanism::WholeDb => {
+                CaptureMechanism::WholeDb | CaptureMechanism::PageDb => {
                     return Err(StageError::Io(std::io::Error::other(format!(
-                        "{}: whole-db capture requires the capture-db feature",
+                        "{}: database capture requires the capture-db feature",
                         entry.entry_id
                     ))));
                 }
@@ -407,13 +449,18 @@ impl Staging<'_> {
         let digest = *blake3::hash(piece).as_bytes();
         if let Some(map) = dedup {
             if let Some(row) = map.lookup(&digest) {
-                return Ok(ChunkRef {
-                    object_id: row.object_id,
-                    digest,
-                    raw_len: piece.len() as u64,
-                    wire_len: row.wire_len,
-                    staged_locally: false,
-                });
+                if row.slice.is_none() {
+                    return Ok(ChunkRef {
+                        object_id: row.object_id,
+                        digest,
+                        raw_len: piece.len() as u64,
+                        encoding_id: row.encoding_id,
+                        key_epoch: row.key_epoch,
+                        slice: None,
+                        wire_len: row.wire_len,
+                        staged_locally: false,
+                    });
+                }
             }
         }
         let object_id = mint_object_id();
@@ -431,6 +478,40 @@ impl Staging<'_> {
             object_id,
             digest,
             raw_len: piece.len() as u64,
+            encoding_id: Encoding::Zstd as u8,
+            key_epoch: self.key_epoch,
+            slice: None,
+            wire_len: Some(wire_len),
+            staged_locally: true,
+        })
+    }
+
+    /// Seal one PageDb slab. Page-level dedup has already selected the pages in
+    /// this buffer, so slab sealing never performs a second, incompatible lookup.
+    #[cfg(feature = "capture-db")]
+    pub(crate) fn seal_slab(
+        &self,
+        plaintext: &[u8],
+        mint_object_id: &mut dyn FnMut() -> [u8; 16],
+    ) -> Result<ChunkRef, StageError> {
+        let object_id = mint_object_id();
+        let digest = *blake3::hash(plaintext).as_bytes();
+        let wire = seal(
+            self.bmk,
+            &self.ctx(object_id, ObjectType::Slab),
+            &fresh_nonce(),
+            plaintext,
+        )?;
+        let wire_len = wire.len() as u64;
+        let mut file = fs::File::create(self.dir.join(hex(&object_id)))?;
+        file.write_all(&wire)?;
+        Ok(ChunkRef {
+            object_id,
+            digest,
+            raw_len: plaintext.len() as u64,
+            encoding_id: Encoding::Zstd as u8,
+            key_epoch: self.key_epoch,
+            slice: None,
             wire_len: Some(wire_len),
             staged_locally: true,
         })
@@ -514,6 +595,7 @@ impl Staging<'_> {
             path: String::new(),
             raw_len,
             digest: *hasher.finalize().as_bytes(),
+            is_db: false,
             chunks,
         })
     }
@@ -521,6 +603,7 @@ impl Staging<'_> {
     /// Stage one on-disk file via the incremental path (WholeDb
     /// snapshots and large tree files; the caller owns the file's
     /// lifecycle — e.g. delete-after-seal).
+    #[cfg(feature = "capture-db")]
     pub(crate) fn stage_file(
         &self,
         _entry_id: &str,
@@ -661,10 +744,16 @@ impl Staging<'_> {
         Ok(journal)
     }
 
-    /// Read one staged chunk back, verifying against its ref.
+    /// Read one locally staged payload object back, verifying its complete
+    /// plaintext before a caller selects a slab range.
     pub fn read_chunk(&self, r: &ChunkRef) -> Result<Vec<u8>, StageError> {
         let wire = fs::read(self.dir.join(hex(&r.object_id)))?;
-        let out = open(self.bmk, &self.ctx(r.object_id, ObjectType::Chunk), &wire)?;
+        let object_type = if r.slice.is_some() {
+            ObjectType::Slab
+        } else {
+            ObjectType::Chunk
+        };
+        let out = open(self.bmk, &self.ctx(r.object_id, object_type), &wire)?;
         if *blake3::hash(&out).as_bytes() != r.digest || out.len() as u64 != r.raw_len {
             return Err(StageError::Envelope(EnvelopeError::ObjectCorrupt));
         }
@@ -2215,6 +2304,7 @@ mod dedup_skip_tests {
                 encoding_id: 1,
                 key_epoch: 0,
                 raw_len: chunks[0].raw_len,
+                slice: None,
                 wire_len: None,
             },
         );
@@ -2296,6 +2386,7 @@ mod dedup_skip_tests {
                     encoding_id: 1,
                     key_epoch: 0,
                     raw_len: c.raw_len,
+                    slice: None,
                     wire_len: None,
                 },
             );
@@ -2404,6 +2495,7 @@ mod dedup_skip_tests {
                 encoding_id: 1,
                 key_epoch: 0,
                 raw_len: chunks[0].raw_len,
+                slice: None,
                 wire_len: None,
             },
         );
