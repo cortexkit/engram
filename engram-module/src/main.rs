@@ -11581,8 +11581,17 @@ async fn scheduler_loop(state: Arc<EngramState>) {
                     // would again be indistinguishable.
                     Ok(Ok(report)) => {
                         if report["preview"] == "in_progress" {
+                            // pagesFetched and elapsedMs are CUMULATIVE across
+                            // resumed slices; the budget and cap are per-slice and
+                            // total respectively. Printing a cumulative elapsed
+                            // beside a per-slice budget invites dividing one by the
+                            // other and reading a healthy walk as a 3x overrun --
+                            // which is exactly what I did to my own log line. Name
+                            // the scope in the field, since a number whose scope is
+                            // not in its name gets compared to whatever looks
+                            // compatible.
                             eprintln!(
-                                "engram scheduler: GC preview sliced: pages_fetched={} elapsed_ms={} slice_budget_ms={} page_cap={}",
+                                "engram scheduler: GC preview sliced: total_pages={} total_elapsed_ms={} slice_budget_ms={} page_cap={}",
                                 report["pagesFetched"],
                                 report["elapsedMs"],
                                 report["sliceBudgetMs"],
