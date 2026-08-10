@@ -760,6 +760,9 @@ fn saturation_status(
 /// exists to prevent.
 const MAX_CONSECUTIVE_STALE_DEDUP_SELF_HEALS: u32 = 3;
 
+type GcDTaskResult = Result<serde_json::Value, (String, String)>;
+type GcDTaskHandle = tokio::task::JoinHandle<GcDTaskResult>;
+
 #[derive(Default)]
 struct EngramState {
     store: Option<engram_store::EngramStore>,
@@ -783,6 +786,10 @@ struct EngramState {
     /// tick and the blocking condition typically persists for hours, so an
     /// unthrottled line would bury the log it exists to make readable.
     last_drain_skip_log: std::sync::atomic::AtomicU64,
+    /// The handle is the single-flight witness. If the scheduler waiter is
+    /// cancelled, the blocking task and this handle remain paired; a later tick
+    /// awaits that same task instead of trusting a flag that panic could leak.
+    gc_d_task: tokio::sync::Mutex<Option<GcDTaskHandle>>,
     /// In-flight management ops (corr → method + start instant). Health
     /// reports the oldest entry's age so a wedged op-serving path (e.g.
     /// the 30-minute reqwest connect hang) is visible in `ck health`
@@ -5834,44 +5841,263 @@ fn gc_snapshot_pages(
     }
 }
 
+/// One minute of inventory work leaves at least two minutes for a worst-case
+/// 120-second cloud request plus the retirement and capture work in a five-minute tick.
+const GC_PREVIEW_SLICE_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+/// At 256 rows per page this admits inventories above one million objects while
+/// still turning a cursor cycle into a finite, diagnostic refusal.
+const GC_PREVIEW_PAGE_CAP: u64 = 4_096;
+/// A completed inventory is refreshed every 30 minutes. An unfinished walk still
+/// resumes every five-minute scheduler tick, independently of this completion cadence.
+const GC_PREVIEW_COMPLETED_WALK_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(30 * 60);
+
+#[derive(Clone, Copy)]
+struct GcPreviewWalkLimits {
+    slice_budget: std::time::Duration,
+    page_cap: u64,
+}
+
+#[derive(Debug)]
+enum GcPreviewWalkOutcome {
+    Complete(Vec<cloud::GcSnapshotRow>, cloud::GcSnapshotPage),
+    Sliced {
+        pages_fetched: u64,
+        cursor: [u8; 16],
+        elapsed_ms: u64,
+    },
+}
+
 fn gc_preview_pages(
+    store: &engram_store::EngramStore,
     target: &cloud::CloudTarget,
     account_id: [u8; 16],
-) -> Result<(Vec<cloud::GcSnapshotRow>, cloud::GcSnapshotPage), String> {
-    let mut cursor = None;
-    let mut previous = [0u8; 32];
+) -> Result<GcPreviewWalkOutcome, String> {
+    let started = std::time::Instant::now();
+    gc_preview_pages_with(
+        store,
+        GcPreviewWalkLimits {
+            slice_budget: GC_PREVIEW_SLICE_BUDGET,
+            page_cap: GC_PREVIEW_PAGE_CAP,
+        },
+        |cursor, previous| {
+            target
+                .gc_preview(account_id, cursor, previous)
+                .map_err(|error| format!("{error:?}"))
+        },
+        || started.elapsed(),
+    )
+}
+
+fn gc_preview_pages_with<F, N>(
+    store: &engram_store::EngramStore,
+    limits: GcPreviewWalkLimits,
+    mut fetch: F,
+    mut slice_elapsed: N,
+) -> Result<GcPreviewWalkOutcome, String>
+where
+    F: FnMut(Option<[u8; 16]>, [u8; 32]) -> Result<cloud::GcSnapshotPage, String>,
+    N: FnMut() -> std::time::Duration,
+{
+    if limits.page_cap == 0 {
+        return Err("GC preview page cap must be positive".into());
+    }
+    let persisted = store
+        .gc_preview_walk()
+        .map_err(|error| format!("GC preview state read failed: {error}"))?;
+    if let Some(state) = persisted
+        .as_ref()
+        .filter(|state| state.next_cursor.is_none())
+    {
+        return load_completed_gc_preview(store, state);
+    }
+
+    let mut cursor = persisted.as_ref().and_then(|state| state.next_cursor);
+    let mut previous = persisted
+        .as_ref()
+        .map(|state| state.previous_page_digest)
+        .unwrap_or([0; 32]);
+    let mut identity = persisted
+        .as_ref()
+        .map(|state| (state.sweep_epoch, state.snapshot_digest));
+    let mut pages_fetched = persisted
+        .as_ref()
+        .map(|state| state.pages_fetched)
+        .unwrap_or(0);
+    let mut rows_fetched = persisted
+        .as_ref()
+        .map(|state| state.rows_fetched)
+        .unwrap_or(0);
+    let mut elapsed_before_slice = persisted
+        .as_ref()
+        .map(|state| state.elapsed_ms)
+        .unwrap_or(0);
+
+    loop {
+        let elapsed_ms = elapsed_before_slice
+            .saturating_add(u64::try_from(slice_elapsed().as_millis()).unwrap_or(u64::MAX));
+        if pages_fetched >= limits.page_cap {
+            let cursor_detail = cursor
+                .as_ref()
+                .map(hex16)
+                .unwrap_or_else(|| "<start>".into());
+            store
+                .clear_gc_preview_walk()
+                .map_err(|error| format!("GC preview state clear failed: {error}"))?;
+            return Err(format!(
+                "GC preview page cap hit: pages_fetched={pages_fetched} \
+                 page_cap={} cursor={cursor_detail} elapsed_ms={elapsed_ms}",
+                limits.page_cap
+            ));
+        }
+        if pages_fetched != 0 && slice_elapsed() >= limits.slice_budget {
+            return Ok(GcPreviewWalkOutcome::Sliced {
+                pages_fetched,
+                cursor: cursor.expect("a persisted non-terminal preview has a cursor"),
+                elapsed_ms,
+            });
+        }
+
+        let page = fetch(cursor, previous)?;
+        if !cloud::verify_gc_page_digest(previous, &page) {
+            return Err(format!(
+                "GC preview page digest mismatch: pages_fetched={pages_fetched} \
+                 cursor={} elapsed_ms={elapsed_ms}",
+                cursor
+                    .as_ref()
+                    .map(hex16)
+                    .unwrap_or_else(|| "<start>".into())
+            ));
+        }
+        let page_snapshot_digest =
+            hex_to_32(&page.snapshot_digest).ok_or("invalid GC preview snapshot digest")?;
+        let page_identity = (page.sweep_epoch, page_snapshot_digest);
+        if identity.is_some_and(|stored| stored != page_identity) {
+            // The resumed request itself is discarded: its cursor belonged to the
+            // prior identity. Restart at page one before any new rows are admitted.
+            store
+                .clear_gc_preview_walk()
+                .map_err(|error| format!("GC preview stale-state clear failed: {error}"))?;
+            cursor = None;
+            previous = [0; 32];
+            identity = None;
+            pages_fetched = 0;
+            rows_fetched = 0;
+            elapsed_before_slice = 0;
+            continue;
+        }
+        identity.get_or_insert(page_identity);
+
+        let next = page
+            .next_cursor
+            .as_deref()
+            .map(|value| hex_to_16(value).ok_or("invalid preview cursor"))
+            .transpose()?;
+        let page_digest = hex_to_32(&page.page_digest).ok_or("invalid GC preview page digest")?;
+        let next_pages_fetched = pages_fetched.saturating_add(1);
+        let next_rows_fetched = rows_fetched.saturating_add(page.rows.len() as u64);
+        let elapsed_ms = elapsed_before_slice
+            .saturating_add(u64::try_from(slice_elapsed().as_millis()).unwrap_or(u64::MAX));
+
+        if cursor.is_some() && next == cursor {
+            let repeated = cursor.expect("cursor equality checked");
+            store
+                .clear_gc_preview_walk()
+                .map_err(|error| format!("GC preview state clear failed: {error}"))?;
+            return Err(format!(
+                "GC preview cursor did not advance: pages_fetched={next_pages_fetched} \
+                 cursor={} elapsed_ms={elapsed_ms}",
+                hex16(&repeated)
+            ));
+        }
+        if page.terminal {
+            if next.is_some() || next_rows_fetched != page.total_count {
+                return Err(format!(
+                    "incomplete GC preview: pages_fetched={next_pages_fetched} \
+                     rows_fetched={next_rows_fetched} total_count={} elapsed_ms={elapsed_ms}",
+                    page.total_count
+                ));
+            }
+        } else if next.is_none() {
+            return Err(format!(
+                "non-terminal GC preview omitted cursor: \
+                 pages_fetched={next_pages_fetched} elapsed_ms={elapsed_ms}"
+            ));
+        }
+
+        let page_json = serde_json::to_vec(&page)
+            .map_err(|error| format!("GC preview page encoding failed: {error}"))?;
+        let (sweep_epoch, snapshot_digest) = identity.expect("page identity initialized");
+        let state = engram_store::GcPreviewWalkRow {
+            sweep_epoch,
+            snapshot_digest,
+            next_cursor: next,
+            previous_page_digest: page_digest,
+            pages_fetched: next_pages_fetched,
+            rows_fetched: next_rows_fetched,
+            elapsed_ms,
+            updated_at_ms: wall_now_ms(),
+        };
+        store
+            .append_gc_preview_page(
+                &state,
+                &page_json,
+                page.terminal.then_some(state.updated_at_ms),
+            )
+            .map_err(|error| format!("GC preview state write failed: {error}"))?;
+        if page.terminal {
+            return load_completed_gc_preview(store, &state);
+        }
+
+        cursor = next;
+        previous = page_digest;
+        pages_fetched = next_pages_fetched;
+        rows_fetched = next_rows_fetched;
+    }
+}
+
+fn load_completed_gc_preview(
+    store: &engram_store::EngramStore,
+    state: &engram_store::GcPreviewWalkRow,
+) -> Result<GcPreviewWalkOutcome, String> {
+    let blobs = store
+        .gc_preview_page_blobs()
+        .map_err(|error| format!("GC preview pages read failed: {error}"))?;
+    if blobs.len() as u64 != state.pages_fetched {
+        return Err(format!(
+            "GC preview durable page count mismatch: state={} stored={}",
+            state.pages_fetched,
+            blobs.len()
+        ));
+    }
     let mut rows = Vec::new();
     let mut first = None;
-    let mut snapshot_digest = None;
-    loop {
-        let page = target
-            .gc_preview(account_id, cursor, previous)
-            .map_err(|error| format!("{error:?}"))?;
-        if !cloud::verify_gc_page_digest(previous, &page) {
-            return Err("GC preview page digest mismatch".into());
-        }
-        if snapshot_digest.get_or_insert_with(|| page.snapshot_digest.clone())
-            != &page.snapshot_digest
-        {
-            return Err("GC preview digest changed between pages".into());
-        }
-        rows.extend(page.rows.clone());
+    let mut terminal = None;
+    for blob in blobs {
+        let page: cloud::GcSnapshotPage = serde_json::from_slice(&blob)
+            .map_err(|error| format!("GC preview page decoding failed: {error}"))?;
         if first.is_none() {
             first = Some(page.clone());
         }
-        let next = match page.next_cursor.as_deref() {
-            Some(value) => Some(hex_to_16(value).ok_or("invalid preview cursor")?),
-            None => None,
-        };
-        previous = hex_to_32(&page.page_digest).ok_or("invalid preview page digest")?;
-        if page.terminal {
-            if next.is_some() || rows.len() as u64 != page.total_count {
-                return Err("incomplete GC preview".into());
-            }
-            return Ok((rows, first.unwrap_or(page)));
-        }
-        cursor = Some(next.ok_or("non-terminal GC preview omitted cursor")?);
+        rows.extend(page.rows.clone());
+        terminal = Some(page);
     }
+    let terminal = terminal.ok_or("completed GC preview has no durable pages")?;
+    if !terminal.terminal
+        || terminal.next_cursor.is_some()
+        || rows.len() as u64 != state.rows_fetched
+        || state.rows_fetched != terminal.total_count
+    {
+        return Err(format!(
+            "completed GC preview is inconsistent: pages_fetched={} rows_fetched={} \
+             terminal={} total_count={}",
+            state.pages_fetched, state.rows_fetched, terminal.terminal, terminal.total_count
+        ));
+    }
+    Ok(GcPreviewWalkOutcome::Complete(
+        rows,
+        first.expect("a terminal preview has a first page"),
+    ))
 }
 
 fn wall_now_ms() -> u64 {
@@ -8227,12 +8453,38 @@ impl EngramState {
         // cannot race a walk in progress. An id missing from the snapshot
         // omits its generation, which leaves that history unregistered and
         // still protected.
-        let (inventory_rows, _) = gc_preview_pages(target, ks.account_id).map_err(|error| {
-            (
-                "retention_migration_failed".into(),
-                format!("object inventory read failed: {error}"),
-            )
-        })?;
+        let inventory_outcome =
+            gc_preview_pages(store, target, ks.account_id).map_err(|error| {
+                (
+                    "retention_migration_failed".into(),
+                    format!("object inventory read failed: {error}"),
+                )
+            })?;
+        let (inventory_rows, _) = match inventory_outcome {
+            GcPreviewWalkOutcome::Complete(rows, page) => {
+                store.clear_gc_preview_walk().map_err(|error| {
+                    (
+                        "retention_migration_failed".into(),
+                        format!("completed object inventory cleanup failed: {error}"),
+                    )
+                })?;
+                (rows, page)
+            }
+            GcPreviewWalkOutcome::Sliced {
+                pages_fetched,
+                cursor,
+                elapsed_ms,
+            } => {
+                return Err((
+                    "retention_migration_failed".into(),
+                    format!(
+                        "object inventory slice exhausted after {pages_fetched} pages at \
+                         cursor {} ({elapsed_ms} ms); retry resumes this walk",
+                        hex16(&cursor)
+                    ),
+                ))
+            }
+        };
         let inventory = inventory_rows
             .iter()
             .map(|row| {
@@ -9927,7 +10179,7 @@ impl EngramState {
                 .keystore
                 .as_ref()
                 .ok_or(("no_storage".into(), "no keystore home".into()))?;
-            let rescued = self.gc_rescue_account_wide(&target, &keystore, kf)?;
+            let rescued = self.gc_rescue_account_wide(&target, &keystore, kf, None)?;
             return Ok(json!({"rescued": rescued, "scope": "account"}));
         }
         let ids = params["objectIds"].as_array().ok_or((
@@ -9964,6 +10216,10 @@ impl EngramState {
             "cloud_unconfigured".to_string(),
             "workerUrl is required".to_string(),
         ))?;
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
         let mut ks = sync_and_mint(self, &target, kf)?;
         let dry_run = params["dryRun"].as_bool().unwrap_or(false);
         let phase = match params["phase"].as_str().unwrap_or("auto") {
@@ -9977,11 +10233,35 @@ impl EngramState {
                 ))
             }
         };
-        let preflight = if phase == "d" || phase == "auto" {
-            Some(
-                gc_preview_pages(&target, ks.account_id)
-                    .map_err(|error| ("gc_preview_failed".into(), error))?,
-            )
+        let preflight = if phase == "d" || phase == "auto" || dry_run {
+            match gc_preview_pages(store, &target, ks.account_id)
+                .map_err(|error| ("gc_preview_failed".into(), error))?
+            {
+                GcPreviewWalkOutcome::Complete(rows, page) => {
+                    store.clear_gc_preview_walk().map_err(|error| {
+                        (
+                            "gc_preview_failed".into(),
+                            format!("completed walk cleanup: {error}"),
+                        )
+                    })?;
+                    Some((rows, page))
+                }
+                GcPreviewWalkOutcome::Sliced {
+                    pages_fetched,
+                    cursor,
+                    elapsed_ms,
+                } => {
+                    return Ok(json!({
+                        "phase": phase,
+                        "preview": "in_progress",
+                        "pagesFetched": pages_fetched,
+                        "cursor": hex16(&cursor),
+                        "elapsedMs": elapsed_ms,
+                        "sliceBudgetMs": GC_PREVIEW_SLICE_BUDGET.as_millis() as u64,
+                        "pageCap": GC_PREVIEW_PAGE_CAP,
+                    }))
+                }
+            }
         } else {
             None
         };
@@ -10003,9 +10283,10 @@ impl EngramState {
             // Preview is deliberately the only source for dryRun. The shared
             // preflight has already refreshed the credentials required to read
             // it, but dryRun never acquires a lease or creates a local WAL row.
-            let (rows, page) = gc_preview_pages(&target, ks.account_id)
-                .map_err(|error| ("gc_preview_failed".into(), error))?;
-            let live_set = resolve_live_set(&target, &ks, &page)
+            let (rows, page) = preflight
+                .as_ref()
+                .expect("dry-run always performs a preview preflight");
+            let live_set = resolve_live_set(&target, &ks, page)
                 .map_err(|error| ("gc_resolver_failed".into(), error))?;
             let candidates = rows
                 .iter()
@@ -10032,7 +10313,7 @@ impl EngramState {
             .map_err(|error| ("gc_status_failed".into(), format!("{error:?}")))?;
         if !alert.quarantines.is_empty() {
             guard.set_kind(RunKind::Rescue);
-            let rescued = self.gc_rescue_account_wide(&target, &ks, kf)?;
+            let rescued = self.gc_rescue_account_wide(&target, &ks, kf, preflight.as_ref())?;
             guard.set_kind(RunKind::GarbageCollection);
             if rescued != 0 {
                 let _ = sync_chain(&target, &ks, kf)?;
@@ -10077,10 +10358,46 @@ impl EngramState {
         target: &cloud::CloudTarget,
         ks: &keystore::Keystore,
         kf: &keystore::KeystoreFile,
+        inventory: Option<&(Vec<cloud::GcSnapshotRow>, cloud::GcSnapshotPage)>,
     ) -> Result<usize, (String, String)> {
-        let (rows, page) = gc_preview_pages(target, ks.account_id)
-            .map_err(|error| ("gc_rescue_failed".into(), error))?;
-        let live = resolve_live_set(target, ks, &page);
+        let owned_inventory;
+        let (rows, page) = if let Some(inventory) = inventory {
+            (&inventory.0, &inventory.1)
+        } else {
+            let store = self
+                .store
+                .as_ref()
+                .ok_or(("no_storage".into(), "no managed storage".into()))?;
+            owned_inventory = match gc_preview_pages(store, target, ks.account_id)
+                .map_err(|error| ("gc_rescue_failed".into(), error))?
+            {
+                GcPreviewWalkOutcome::Complete(rows, page) => {
+                    store.clear_gc_preview_walk().map_err(|error| {
+                        (
+                            "gc_rescue_failed".into(),
+                            format!("completed walk cleanup: {error}"),
+                        )
+                    })?;
+                    (rows, page)
+                }
+                GcPreviewWalkOutcome::Sliced {
+                    pages_fetched,
+                    cursor,
+                    elapsed_ms,
+                } => {
+                    return Err((
+                        "gc_rescue_deferred".into(),
+                        format!(
+                            "account rescue inventory slice exhausted after {pages_fetched} pages \
+                             at cursor {} ({elapsed_ms} ms); retry resumes this walk",
+                            hex16(&cursor)
+                        ),
+                    ))
+                }
+            };
+            (&owned_inventory.0, &owned_inventory.1)
+        };
+        let live = resolve_live_set(target, ks, page);
         let ids = match live {
             Ok(live) => rows
                 .iter()
@@ -10670,6 +10987,7 @@ where
         in_flight_ops: Default::default(),
         consecutive_stale_dedup_self_heals: Default::default(),
         last_drain_skip_log: Default::default(),
+        gc_d_task: Default::default(),
     });
     state.refresh_health_cache();
 
@@ -11089,6 +11407,39 @@ async fn capture_scheduler_tick<F>(
     }
 }
 
+fn gc_preview_walk_due(
+    store: &engram_store::EngramStore,
+    now_ms: u64,
+) -> Result<bool, engram_store::EngramStoreError> {
+    if store.gc_preview_walk()?.is_some() {
+        return Ok(true);
+    }
+    Ok(store
+        .latest_gc_preview_completed_ms()?
+        .is_none_or(|completed| {
+            now_ms.saturating_sub(completed)
+                >= u64::try_from(GC_PREVIEW_COMPLETED_WALK_INTERVAL.as_millis()).unwrap_or(u64::MAX)
+        }))
+}
+
+async fn run_scheduler_gc_d_single_flight(
+    state: &Arc<EngramState>,
+) -> Result<GcDTaskResult, tokio::task::JoinError> {
+    let mut task = state.gc_d_task.lock().await;
+    if task.is_none() {
+        let gc_state = Arc::clone(state);
+        *task = Some(tokio::task::spawn_blocking(move || {
+            gc_state.gc_run(&json!({"phase":"d"}))
+        }));
+    }
+    let outcome = task
+        .as_mut()
+        .expect("the GC task is installed before it is awaited")
+        .await;
+    task.take();
+    outcome
+}
+
 async fn scheduler_loop(state: Arc<EngramState>) {
     const SAMPLE_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
     let mut upload_progress = StagedUploadProgress::default();
@@ -11139,28 +11490,43 @@ async fn scheduler_loop(state: Arc<EngramState>) {
             last_any_capture_ms: last_full_unix * 1000,
             event_trigger_pending: false,
         };
-        // Phase D (the garbage collection delete phase) is intentionally
-        // checked on every scheduler tick, independently of capture cadence.
-        // It still rides the normal upload/network gate.
+        // The scheduled garbage-collection inventory is checked on every tick,
+        // independently of capture cadence. An active inventory resumes every
+        // tick; only a fully completed walk waits for
+        // GC_PREVIEW_COMPLETED_WALK_INTERVAL. The per-tick work limit is the
+        // separate GC_PREVIEW_SLICE_BUDGET.
         if matches!(
             engram_core::scheduler::upload_gate(&inputs),
             engram_core::scheduler::UploadGate::Upload
         ) && cloud_target(&json!({"phase":"d"})).is_some()
         {
-            let gc_state = Arc::clone(&state);
-            let outcome =
-                tokio::task::spawn_blocking(move || gc_state.gc_run(&json!({"phase":"d"}))).await;
-            if let Ok(Err((code, message))) = outcome {
-                if code != "gc_snapshot_failed"
-                    && code != "gc_resolver_failed"
-                    && code != "cloud_credential_failed"
-                {
-                    eprintln!("engram scheduler: D pass failed [{code}]: {message}");
+            let task_present = state.gc_d_task.lock().await.is_some();
+            let walk_due = task_present
+                || state.store.as_ref().is_some_and(|store| {
+                    gc_preview_walk_due(store, now_unix.saturating_mul(1000)).unwrap_or_else(
+                        |error| {
+                            eprintln!("engram scheduler: GC preview cadence read failed: {error}");
+                            true
+                        },
+                    )
+                });
+            if walk_due {
+                match run_scheduler_gc_d_single_flight(&state).await {
+                    Ok(Err((code, message)))
+                        if code != "gc_snapshot_failed"
+                            && code != "gc_resolver_failed"
+                            && code != "cloud_credential_failed" =>
+                    {
+                        eprintln!("engram scheduler: D pass failed [{code}]: {message}");
+                    }
+                    Err(join) => eprintln!("engram scheduler: D pass panicked: {join}"),
+                    _ => {}
                 }
             }
-            let state = Arc::clone(&state);
+            let retire_state = Arc::clone(&state);
             let outcome =
-                tokio::task::spawn_blocking(move || state.retire(&json!({"phase":"d"}))).await;
+                tokio::task::spawn_blocking(move || retire_state.retire(&json!({"phase":"d"})))
+                    .await;
             if let Ok(Err((code, message))) = outcome {
                 if code != "registry_projection_failed" {
                     eprintln!("engram scheduler: retention D pass failed [{code}]: {message}");
@@ -12119,6 +12485,383 @@ mod tests {
             gc_quarantine_due(now_unix, completed_at(8)),
             "a sweep recorded eight days ago is due"
         );
+    }
+
+    fn gc_preview_test_page(
+        row_id: [u8; 16],
+        next_cursor: Option<[u8; 16]>,
+        terminal: bool,
+        total_count: u64,
+        sweep_epoch: u64,
+        snapshot_digest: [u8; 32],
+        previous_page_digest: [u8; 32],
+    ) -> cloud::GcSnapshotPage {
+        let row = cloud::GcSnapshotRow {
+            object_id: hex16(&row_id),
+            object_type: engram_core::envelope::ObjectType::Chunk as u8,
+            state: "live".into(),
+            wire_bytes: 1,
+            upload_seq: u64::from(row_id[0]),
+            gc_protected: false,
+            q_plan_digest: None,
+            quarantined_at_ms: None,
+            delete_not_before_ms: None,
+        };
+        let mut digest_material = Vec::new();
+        digest_material.extend_from_slice(b"engram/gc-snapshot-page");
+        digest_material.extend_from_slice(&previous_page_digest);
+        digest_material.extend_from_slice(&row_id);
+        digest_material.push(row.object_type);
+        digest_material.extend_from_slice(&row.wire_bytes.to_le_bytes());
+        digest_material.extend_from_slice(&row.upload_seq.to_le_bytes());
+        digest_material.push(u8::from(row.gc_protected));
+        cloud::GcSnapshotPage {
+            pin_generation: 1,
+            gc_protection_generation: 1,
+            session_protection_generation: 1,
+            sweep_epoch,
+            inventory_cutoff: total_count,
+            server_now_ms: 10_000,
+            heads: std::collections::BTreeMap::new(),
+            rows: vec![row],
+            next_cursor: next_cursor.map(|cursor| hex16(&cursor)),
+            terminal,
+            total_count,
+            page_digest: hex32(blake3::hash(&digest_material).as_bytes()),
+            snapshot_digest: hex32(&snapshot_digest),
+        }
+    }
+
+    fn linear_gc_preview_test_page(
+        cursor: Option<[u8; 16]>,
+        previous: [u8; 32],
+        pages: u8,
+        sweep_epoch: u64,
+        snapshot_digest: [u8; 32],
+    ) -> cloud::GcSnapshotPage {
+        let index = cursor.map(|cursor| cursor[0]).unwrap_or(0);
+        let page_number = index.saturating_add(1);
+        let terminal = page_number == pages;
+        gc_preview_test_page(
+            [page_number; 16],
+            (!terminal).then_some([page_number; 16]),
+            terminal,
+            u64::from(pages),
+            sweep_epoch,
+            snapshot_digest,
+            previous,
+        )
+    }
+
+    #[test]
+    fn gc_preview_never_terminal_refuses_at_named_page_cap() {
+        let path = ceremony_test_dir();
+        let store =
+            engram_store::EngramStore::open(&ceremony_test_storage_descriptor(&path)).unwrap();
+        let requests = std::cell::RefCell::new(Vec::new());
+        let error = gc_preview_pages_with(
+            &store,
+            GcPreviewWalkLimits {
+                slice_budget: std::time::Duration::from_secs(60),
+                page_cap: 3,
+            },
+            |cursor, previous| {
+                requests.borrow_mut().push(cursor);
+                let page_number = u8::try_from(requests.borrow().len()).unwrap();
+                Ok(gc_preview_test_page(
+                    [page_number; 16],
+                    Some([page_number; 16]),
+                    false,
+                    u64::MAX,
+                    1,
+                    [7; 32],
+                    previous,
+                ))
+            },
+            || std::time::Duration::ZERO,
+        )
+        .unwrap_err();
+
+        assert!(error.contains("GC preview page cap hit"), "{error}");
+        assert!(error.contains("pages_fetched=3"), "{error}");
+        assert!(error.contains("page_cap=3"), "{error}");
+        assert!(error.contains("cursor="), "{error}");
+        assert!(error.contains("elapsed_ms="), "{error}");
+        assert_eq!(requests.borrow().len(), 3);
+        assert_eq!(store.gc_preview_walk().unwrap(), None);
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn gc_preview_cursor_cycle_hits_page_cap_not_advance_assertion() {
+        let path = ceremony_test_dir();
+        let store =
+            engram_store::EngramStore::open(&ceremony_test_storage_descriptor(&path)).unwrap();
+        let calls = std::cell::Cell::new(0u8);
+        let error = gc_preview_pages_with(
+            &store,
+            GcPreviewWalkLimits {
+                slice_budget: std::time::Duration::from_secs(60),
+                page_cap: 4,
+            },
+            |cursor, previous| {
+                let call = calls.get().saturating_add(1);
+                calls.set(call);
+                assert!(call <= 4, "cursor cycle escaped the configured page cap");
+                let next = match cursor {
+                    None => [0xA; 16],
+                    Some(value) if value == [0xA; 16] => [0xB; 16],
+                    Some(value) if value == [0xB; 16] => [0xC; 16],
+                    Some(value) if value == [0xC; 16] => [0xA; 16],
+                    Some(other) => panic!("unexpected cursor {}", hex16(&other)),
+                };
+                Ok(gc_preview_test_page(
+                    [call; 16],
+                    Some(next),
+                    false,
+                    99,
+                    2,
+                    [8; 32],
+                    previous,
+                ))
+            },
+            || std::time::Duration::ZERO,
+        )
+        .unwrap_err();
+
+        assert!(error.contains("page cap hit"), "{error}");
+        assert!(!error.contains("did not advance"), "{error}");
+        assert_eq!(calls.get(), 4);
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn gc_preview_cursor_repeat_hits_advance_assertion_before_page_cap() {
+        let path = ceremony_test_dir();
+        let store =
+            engram_store::EngramStore::open(&ceremony_test_storage_descriptor(&path)).unwrap();
+        let calls = std::cell::Cell::new(0u8);
+        let error = gc_preview_pages_with(
+            &store,
+            GcPreviewWalkLimits {
+                slice_budget: std::time::Duration::from_secs(60),
+                page_cap: 4,
+            },
+            |cursor, previous| {
+                calls.set(calls.get().saturating_add(1));
+                let next = match cursor {
+                    None => [0xA; 16],
+                    Some(value) if value == [0xA; 16] => [0xA; 16],
+                    Some(other) => panic!("unexpected cursor {}", hex16(&other)),
+                };
+                Ok(gc_preview_test_page(
+                    [calls.get(); 16],
+                    Some(next),
+                    false,
+                    99,
+                    3,
+                    [9; 32],
+                    previous,
+                ))
+            },
+            || std::time::Duration::ZERO,
+        )
+        .unwrap_err();
+
+        assert!(error.contains("cursor did not advance"), "{error}");
+        assert!(error.contains("pages_fetched=2"), "{error}");
+        assert!(!error.contains("page cap hit"), "{error}");
+        assert_eq!(calls.get(), 2);
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn gc_preview_resumes_durable_cursor_and_fetches_each_page_once_across_two_slices() {
+        let path = ceremony_test_dir();
+        let descriptor = ceremony_test_storage_descriptor(&path);
+        let store = engram_store::EngramStore::open(&descriptor).unwrap();
+        let requests = std::cell::RefCell::new(Vec::new());
+        let first_clock = std::cell::Cell::new(0u64);
+        let first = gc_preview_pages_with(
+            &store,
+            GcPreviewWalkLimits {
+                slice_budget: std::time::Duration::from_millis(10),
+                page_cap: 8,
+            },
+            |cursor, previous| {
+                requests.borrow_mut().push(cursor);
+                first_clock.set(first_clock.get().saturating_add(6));
+                Ok(linear_gc_preview_test_page(
+                    cursor, previous, 4, 4, [0xA4; 32],
+                ))
+            },
+            || std::time::Duration::from_millis(first_clock.get()),
+        )
+        .unwrap();
+        match first {
+            GcPreviewWalkOutcome::Sliced {
+                pages_fetched,
+                cursor,
+                ..
+            } => {
+                assert_eq!(pages_fetched, 2);
+                assert_eq!(cursor, [2; 16]);
+            }
+            other => panic!("first walk should slice, got {other:?}"),
+        }
+
+        // Reopening the SQLite store proves the boundary is process-durable,
+        // not an in-memory cursor accidentally shared by the two calls.
+        drop(store);
+        let store = engram_store::EngramStore::open(&descriptor).unwrap();
+        let second_clock = std::cell::Cell::new(0u64);
+        let second = gc_preview_pages_with(
+            &store,
+            GcPreviewWalkLimits {
+                slice_budget: std::time::Duration::from_millis(10),
+                page_cap: 8,
+            },
+            |cursor, previous| {
+                requests.borrow_mut().push(cursor);
+                second_clock.set(second_clock.get().saturating_add(6));
+                Ok(linear_gc_preview_test_page(
+                    cursor, previous, 4, 4, [0xA4; 32],
+                ))
+            },
+            || std::time::Duration::from_millis(second_clock.get()),
+        )
+        .unwrap();
+        match second {
+            GcPreviewWalkOutcome::Complete(rows, page) => {
+                assert_eq!(rows.len(), 4);
+                assert_eq!(page.sweep_epoch, 4);
+            }
+            other => panic!("second walk should finish, got {other:?}"),
+        }
+        assert_eq!(
+            requests.into_inner(),
+            vec![None, Some([1; 16]), Some([2; 16]), Some([3; 16])],
+            "two slices must fetch exactly the same pages as one uninterrupted walk"
+        );
+        store.clear_gc_preview_walk().unwrap();
+        let completed = store.latest_gc_preview_completed_ms().unwrap().unwrap();
+        assert!(!gc_preview_walk_due(&store, completed).unwrap());
+        assert!(gc_preview_walk_due(
+            &store,
+            completed + u64::try_from(GC_PREVIEW_COMPLETED_WALK_INTERVAL.as_millis()).unwrap()
+        )
+        .unwrap());
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_scheduler_waiter_keeps_join_handle_as_single_flight_state() {
+        let state = Arc::new(EngramState::default());
+        let calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let task_calls = Arc::clone(&calls);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let handle = tokio::task::spawn_blocking(move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            task_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(json!({"completed": true}))
+        });
+        *state.gc_d_task.lock().await = Some(handle);
+
+        let waiting_state = Arc::clone(&state);
+        let waiter =
+            tokio::spawn(async move { run_scheduler_gc_d_single_flight(&waiting_state).await });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        assert!(state.gc_d_task.lock().await.is_some());
+
+        release_tx.send(()).unwrap();
+        let outcome = run_scheduler_gc_d_single_flight(&state)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome, json!({"completed": true}));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(state.gc_d_task.lock().await.is_none());
+    }
+
+    #[test]
+    fn changed_snapshot_digest_or_sweep_epoch_discards_stale_gc_preview_cursor() {
+        for (fresh_epoch, fresh_digest) in [(5u64, [0xB5; 32]), (6u64, [0xA5; 32])] {
+            let path = ceremony_test_dir();
+            let store =
+                engram_store::EngramStore::open(&ceremony_test_storage_descriptor(&path)).unwrap();
+            let seed_clock = std::cell::Cell::new(0u64);
+            let seed = gc_preview_pages_with(
+                &store,
+                GcPreviewWalkLimits {
+                    slice_budget: std::time::Duration::from_millis(5),
+                    page_cap: 8,
+                },
+                |cursor, previous| {
+                    seed_clock.set(6);
+                    Ok(linear_gc_preview_test_page(
+                        cursor, previous, 3, 5, [0xA5; 32],
+                    ))
+                },
+                || std::time::Duration::from_millis(seed_clock.get()),
+            )
+            .unwrap();
+            assert!(matches!(seed, GcPreviewWalkOutcome::Sliced { .. }));
+
+            let requests = std::cell::RefCell::new(Vec::new());
+            let restart_clock = std::cell::Cell::new(0u64);
+            let restarted = gc_preview_pages_with(
+                &store,
+                GcPreviewWalkLimits {
+                    slice_budget: std::time::Duration::from_millis(5),
+                    page_cap: 8,
+                },
+                |cursor, previous| {
+                    requests.borrow_mut().push(cursor);
+                    restart_clock.set(restart_clock.get().saturating_add(3));
+                    Ok(linear_gc_preview_test_page(
+                        cursor,
+                        previous,
+                        3,
+                        fresh_epoch,
+                        fresh_digest,
+                    ))
+                },
+                || std::time::Duration::from_millis(restart_clock.get()),
+            )
+            .unwrap();
+            match restarted {
+                GcPreviewWalkOutcome::Sliced {
+                    pages_fetched,
+                    cursor,
+                    ..
+                } => {
+                    assert_eq!(pages_fetched, 1);
+                    assert_eq!(cursor, [1; 16]);
+                }
+                other => panic!("changed identity should restart then slice, got {other:?}"),
+            }
+            assert_eq!(
+                requests.into_inner(),
+                vec![Some([1; 16]), None],
+                "the stale resumed response must be discarded before page one restarts"
+            );
+            let persisted = store.gc_preview_walk().unwrap().unwrap();
+            assert_eq!(persisted.sweep_epoch, fresh_epoch);
+            assert_eq!(persisted.snapshot_digest, fresh_digest);
+            assert_eq!(persisted.pages_fetched, 1);
+            drop(store);
+            std::fs::remove_dir_all(path).unwrap();
+        }
     }
 
     #[test]
@@ -19693,6 +20436,7 @@ mod tests {
                 in_flight_ops: Default::default(),
                 consecutive_stale_dedup_self_heals: Default::default(),
                 last_drain_skip_log: Default::default(),
+                gc_d_task: Default::default(),
             },
         )
     }
