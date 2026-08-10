@@ -27,6 +27,8 @@ pub enum Class {
 pub enum CaptureMechanism {
     /// SQLite backup API on the whole file (single-class PORTABLE DBs).
     WholeDb,
+    /// Pager-mediated SQLite page capture with page dedup and slab packing.
+    PageDb,
     /// Module-owned `engram.export` op (mixed-class stores).
     OwnerExport,
     /// File-level capture per §8 class rules.
@@ -55,7 +57,9 @@ impl CaptureMechanism {
     /// here rather than inheriting one from a `_` arm.
     pub fn is_implemented(self) -> bool {
         match self {
-            CaptureMechanism::WholeDb | CaptureMechanism::Filetree => true,
+            CaptureMechanism::WholeDb | CaptureMechanism::PageDb | CaptureMechanism::Filetree => {
+                true
+            }
             CaptureMechanism::OwnerExport | CaptureMechanism::LogStream => false,
         }
     }
@@ -82,6 +86,9 @@ pub enum WriterInteraction {
     BackupApiLive,
     /// The owner module must be asked to pause writes first.
     QuiesceRequired,
+    /// Capture holds a pager read transaction. WAL writers can continue, but
+    /// checkpoint progress waits until the page sweep releases its read mark.
+    ReadTransactionLive,
     /// No interaction concern declared (non-DB mechanisms).
     None,
 }
@@ -204,6 +211,14 @@ pub fn plan(json: &str) -> Result<CapturePlan, CatalogError> {
     let mut excluded = BTreeMap::new();
     let mut excluded_filetrees = Vec::new();
     for e in d.entries {
+        if e.mechanism == CaptureMechanism::PageDb
+            && e.writer_interaction != WriterInteraction::ReadTransactionLive
+        {
+            return Err(CatalogError::Malformed(format!(
+                "{}: page-db requires writer-interaction=read-transaction-live",
+                e.entry_id
+            )));
+        }
         match e.class {
             Class::Portable => {
                 if e.mechanism == CaptureMechanism::OwnerExport && e.export_contract.is_none() {
@@ -305,25 +320,27 @@ mod implemented_tests {
         let plan = plan(
             r#"{"schema_version":1,"module_id":"m","entries":[
                 {"entry_id":"m/db","class":"portable","mechanism":"whole-db","path":"a.db"},
+                {"entry_id":"m/pages","class":"portable","mechanism":"page-db","path":"b.db","writer_interaction":"read-transaction-live"},
                 {"entry_id":"m/wal","class":"portable","mechanism":"log-stream","path":"wal"}
             ]}"#,
         )
         .expect("both entries are valid declarations");
 
-        assert_eq!(plan.include.len(), 2, "both entries PLAN");
+        assert_eq!(plan.include.len(), 3, "all entries PLAN");
         assert_eq!(
             plan.include
                 .iter()
                 .filter(|entry| entry.mechanism.is_implemented())
                 .count(),
-            1,
-            "only the whole-db entry has a capture path; the log-stream entry \
-             plans, validates, and is then skipped at capture"
+            2,
+            "whole-db and page-db have capture paths; log-stream plans, validates, \
+             and is then skipped at capture"
         );
 
         // Named individually so a future wiring change reddens the
         // mechanism it actually implemented rather than a count.
         assert!(CaptureMechanism::WholeDb.is_implemented());
+        assert!(CaptureMechanism::PageDb.is_implemented());
         assert!(CaptureMechanism::Filetree.is_implemented());
         assert!(!CaptureMechanism::OwnerExport.is_implemented());
         assert!(!CaptureMechanism::LogStream.is_implemented());
@@ -336,6 +353,25 @@ mod tests {
 
     fn base(entries: &str) -> String {
         format!(r#"{{"schema_version":1,"module_id":"thalamus","entries":[{entries}]}}"#)
+    }
+
+    #[test]
+    fn page_db_requires_explicit_held_read_transaction_consent() {
+        let missing =
+            base(r#"{"entry_id":"db","class":"portable","mechanism":"page-db","path":"state.db"}"#);
+        assert!(matches!(
+            plan(&missing),
+            Err(CatalogError::Malformed(message))
+                if message.contains("page-db requires writer-interaction=read-transaction-live")
+        ));
+        let consented = base(
+            r#"{"entry_id":"db","class":"portable","mechanism":"page-db","path":"state.db","writer_interaction":"read-transaction-live"}"#,
+        );
+        let planned = plan(&consented).unwrap();
+        assert_eq!(
+            planned.include[0].writer_interaction,
+            WriterInteraction::ReadTransactionLive
+        );
     }
 
     #[test]
