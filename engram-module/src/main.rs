@@ -9566,10 +9566,15 @@ impl EngramState {
             .join(hex16(&generation.pub_id));
         let mut dedup = engram_core::dedup::DedupMap::default();
         dedup.warm_from_entries(&entries);
+        let staging_root = kf.data_dir().join("staging");
         let mut resolve_slab = |slab: &engram_core::commit::ObjRef| -> Option<Vec<u8>> {
-            let cloud_wire =
-                target.and_then(|cloud| cloud.get_object(&slab.object_id).ok().flatten());
-            let local_wire = std::fs::read(staging_dir.join(hex16(&slab.object_id))).ok();
+            let name = hex16(&slab.object_id);
+            let local_wire = read_staged_object(&staging_dir, &staging_root, &name);
+            let cloud_wire = if local_wire.is_some() {
+                None
+            } else {
+                target.and_then(|cloud| cloud.get_object(&slab.object_id).ok().flatten())
+            };
             let encoding = engram_core::envelope::Encoding::from_u8(slab.encoding_id)?;
             let slab_bmk = ks.bmk_for_epoch(slab.key_epoch)?;
             let context = engram_core::envelope::ObjectContext {
@@ -9580,9 +9585,12 @@ impl EngramState {
                 key_epoch: slab.key_epoch,
                 encoding,
             };
-            cloud_wire
+            // The AEAD open authenticates whichever wire won: the object key binds
+            // account, keyset, object id and type, so a wrong-but-present sibling
+            // file cannot be mistaken for the slab being resolved.
+            local_wire
                 .into_iter()
-                .chain(local_wire)
+                .chain(cloud_wire)
                 .find_map(|wire| engram_core::envelope::open(&slab_bmk, &context, &wire).ok())
         };
         if let Err(error) = dedup.warm_page_db_slices(&entries, &mut resolve_slab) {
@@ -11224,6 +11232,36 @@ const GC_QUARANTINE_INTERVAL_SECS: u64 = 7 * 24 * 60 * 60;
 
 fn gc_quarantine_due(now_unix: u64, completed_at_unix: i64) -> bool {
     now_unix.saturating_sub(completed_at_unix as u64) >= GC_QUARANTINE_INTERVAL_SECS
+}
+
+/// Finds a staged object by name, searching this generation's staging directory
+/// first and then its siblings.
+///
+/// A PageDb item is a set of slices INTO slabs, and a deduped slice names a slab
+/// that an EARLIER generation published. That slab is staged under the pub_id of
+/// the generation that uploaded it, not under the one being rebuilt, so a search
+/// confined to one directory finds nothing the moment dedup starts hitting. A
+/// first PageDb capture has nothing to dedup against and so can never show this;
+/// the second one always will.
+///
+/// Same own-dir-then-siblings order as `StagingSource::find`. Callers try this
+/// before any cloud GET because a local read needs no credential: a slab that is
+/// on disk must not become unreachable because a token expired. Whatever is
+/// returned is still authenticated by the AEAD open at the call site, so a
+/// same-named file from an unrelated generation cannot be mistaken for the slab.
+fn read_staged_object(
+    staging_dir: &std::path::Path,
+    staging_root: &std::path::Path,
+    name: &str,
+) -> Option<Vec<u8>> {
+    if let Ok(wire) = std::fs::read(staging_dir.join(name)) {
+        return Some(wire);
+    }
+    std::fs::read_dir(staging_root).ok().and_then(|siblings| {
+        siblings
+            .flatten()
+            .find_map(|dir| std::fs::read(dir.path().join(name)).ok())
+    })
 }
 
 fn upload_progress_path(
@@ -13307,6 +13345,45 @@ mod tests {
     /// Both arms run against one fixture so the backlog depth is the only
     /// variable. Without the below-cap arm, the halted assertion could pass
     /// on a module that was degraded for some unrelated reason.
+    /// The case that stopped production captures for four hours: a PageDb slice
+    /// deduped against an earlier generation names a slab staged under THAT
+    /// generation's pub_id. Searching only the current generation's directory
+    /// cannot find it, the dedup rebuild reports the slab unavailable, and the
+    /// capture guard then refuses every capture.
+    ///
+    /// The three arms share one directory layout so the only variable is WHERE
+    /// the bytes sit. The absent arm is the control: without it, a helper that
+    /// returned some fixed value would satisfy both positive arms.
+    #[test]
+    fn staged_object_lookup_reaches_a_sibling_generation_directory() {
+        let root = ceremony_test_dir();
+        let staging_root = root.join("staging");
+        let own = staging_root.join("aa".repeat(16));
+        let sibling = staging_root.join("bb".repeat(16));
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+
+        std::fs::write(own.join("1111"), b"own-generation-slab").unwrap();
+        std::fs::write(sibling.join("2222"), b"earlier-generation-slab").unwrap();
+
+        assert_eq!(
+            read_staged_object(&own, &staging_root, "1111").as_deref(),
+            Some(b"own-generation-slab".as_slice()),
+            "an object in this generation's own directory must resolve"
+        );
+        assert_eq!(
+            read_staged_object(&own, &staging_root, "2222").as_deref(),
+            Some(b"earlier-generation-slab".as_slice()),
+            "a slab published by an earlier generation must resolve from its sibling directory"
+        );
+        assert!(
+            read_staged_object(&own, &staging_root, "3333").is_none(),
+            "an object staged nowhere must stay absent rather than resolving to something"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn health_reports_degraded_only_when_the_backpressure_gate_halts_capture() {
         let (path, state) = ceremony_test_state();
