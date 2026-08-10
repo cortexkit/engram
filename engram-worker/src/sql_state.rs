@@ -2597,7 +2597,7 @@ pub fn read_gc_snapshot(
         let lower_bound = last_scanned_id.map(|object_id| object_id.to_vec());
         let rows: Vec<GcSnapshotSqlRow> = sql
             .exec(
-                "SELECT o.object_id,o.object_type,o.state,o.wire_bytes,o.upload_seq,o.quarantined_at_ms,o.q_plan_digest,CASE WHEN o.pin_count!=0 OR EXISTS(SELECT 1 FROM head_closures h WHERE h.object_id=o.object_id) OR EXISTS(SELECT 1 FROM restore_pins p WHERE p.object_id=o.object_id) OR EXISTS(SELECT 1 FROM reservation_pins rp JOIN reservations r ON r.pub_id=rp.pub_id AND r.attempt=rp.attempt WHERE rp.object_id=o.object_id AND r.state=0) OR EXISTS(SELECT 1 FROM reservation_uploads ru JOIN reservations r ON r.pub_id=ru.pub_id AND r.attempt=ru.attempt WHERE ru.object_id=o.object_id AND r.state=0) OR EXISTS(SELECT 1 FROM journal_intents j WHERE j.object_id=o.object_id) OR EXISTS(SELECT 1 FROM session_tail_ledger s WHERE s.object_id=o.object_id AND s.protection!=?1) THEN 1 ELSE 0 END AS gc_protected FROM objects o WHERE o.upload_seq>?2 AND o.upload_seq<=?3 AND o.object_id>COALESCE(?4,x'') ORDER BY o.object_id LIMIT ?5",
+                "SELECT o.object_id,o.object_type,o.state,o.wire_bytes,o.upload_seq,o.quarantined_at_ms,o.q_plan_digest,CASE WHEN o.pin_count!=0 OR EXISTS(SELECT 1 FROM head_closures h WHERE h.object_id=o.object_id) OR EXISTS(SELECT 1 FROM restore_pins p WHERE p.object_id=o.object_id) OR EXISTS(SELECT 1 FROM reservation_pins rp JOIN reservations r ON r.pub_id=rp.pub_id AND r.attempt=rp.attempt WHERE rp.object_id=o.object_id AND r.state=0) OR EXISTS(SELECT 1 FROM reservation_uploads ru JOIN reservations r ON r.pub_id=ru.pub_id AND r.attempt=ru.attempt WHERE ru.object_id=o.object_id AND r.state=0) OR EXISTS(SELECT 1 FROM journal_intents j WHERE j.object_id=o.object_id) OR EXISTS(SELECT 1 FROM session_tail_ledger s WHERE s.object_id=o.object_id AND s.protection!=?1) THEN 1 ELSE 0 END AS gc_protected FROM objects o WHERE +o.upload_seq>?2 AND +o.upload_seq<=?3 AND o.object_id>COALESCE(?4,x'') ORDER BY o.object_id LIMIT ?5",
                 vec![
                     (SESSION_PROTECTION_RELEASED as i64).into(),
                     zero_sequence.clone().into(),
@@ -6305,5 +6305,96 @@ mod tests {
             .iter()
             .any(|op| matches!(op, super::DeltaOp::RosterProjection)));
         assert_eq!(plan.len(), 15);
+    }
+}
+
+#[cfg(test)]
+mod gc_scan_plan_tests {
+    /// The GC inventory scan must never sort. It is executed once per 256-row
+    /// batch and there are ~1,864 batches on a 477k-row account, so a sort that
+    /// costs milliseconds in isolation becomes minutes per walk and blows the
+    /// Durable Object's 32.5s CPU ceiling. Measured before the fix: 58.3s per
+    /// walk. After: ~0.6s.
+    ///
+    /// This asserts the QUERY PLAN rather than a duration. A timing assertion
+    /// would be flaky on shared CI and would not say WHY it regressed; the plan
+    /// names the mechanism. It reads the shipped SQL out of this file's own
+    /// source so an edit to the query is planned as edited rather than against
+    /// a copy that silently drifts.
+    #[test]
+    fn gc_inventory_scan_never_sorts() {
+        let source = include_str!("sql_state.rs");
+
+        // The scan, taken from the source rather than restated.
+        let scan = source
+            .split_once("\"SELECT o.object_id,o.object_type")
+            .expect("the GC scan query must be present")
+            .1;
+        let scan = format!(
+            "SELECT o.object_id,o.object_type{}",
+            scan.split_once('"').expect("unterminated SQL literal").0
+        );
+
+        // Every CREATE the scan touches, also from source.
+        let mut ddl = String::new();
+        for line in source.lines() {
+            let line = line.trim();
+            if line.starts_with("CREATE TABLE IF NOT EXISTS")
+                || line.starts_with("CREATE INDEX IF NOT EXISTS")
+            {
+                let names = [
+                    "objects",
+                    "head_closures",
+                    "restore_pins",
+                    "reservation_pins",
+                    "reservation_uploads",
+                    "journal_intents",
+                    "session_tail_ledger",
+                    "reservations",
+                ];
+                if names.iter().any(|name| line.contains(name)) {
+                    ddl.push_str(line.trim_end_matches(';'));
+                    ddl.push_str(";\n");
+                }
+            }
+        }
+        assert!(
+            ddl.contains("CREATE TABLE IF NOT EXISTS objects "),
+            "the objects DDL must be discoverable in source, or this test plans an empty schema"
+        );
+
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(&ddl).expect("schema must build");
+
+        let planned = scan
+            .replace("?1", "0")
+            .replace("?2", "0")
+            .replace("?3", "x'ffffffffffffffff'")
+            .replace("?4", "NULL")
+            .replace("?5", "256");
+        let mut statement = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {planned}"))
+            .expect("the scan must be valid SQL");
+        let plan: Vec<String> = statement
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        let plan_text = plan.join("\n");
+
+        // Control: the plan must be non-trivial, or an empty result would pass
+        // the assertion below while proving nothing.
+        assert!(
+            plan_text.contains("SEARCH") || plan_text.contains("SCAN"),
+            "EXPLAIN returned no access path; the instrument failed rather than the query passing:\n{plan_text}"
+        );
+        assert!(
+            !plan_text.contains("TEMP B-TREE"),
+            "the GC inventory scan sorts, which costs ~58s per walk at production scale:\n{plan_text}"
+        );
+        assert!(
+            plan_text.contains("object_id>"),
+            "the scan must be driven by an object_id-ordered index, got:\n{plan_text}"
+        );
     }
 }
