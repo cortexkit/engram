@@ -823,6 +823,51 @@ struct EngramState {
     in_flight_ops: std::sync::Mutex<std::collections::HashMap<u64, (String, std::time::Instant)>>,
 }
 
+/// Whether a declared database entry names a file with no content.
+///
+/// A module can be enrolled, its descriptor valid, its capture successful and
+/// its manifest entry legitimate, while the file it names holds nothing --
+/// engram's own integrity gate certifies an empty database, because
+/// `PRAGMA integrity_check` answers "is this corrupt" and an empty file is not
+/// corrupt. That is a true answer to a question nobody asked, and it leaves
+/// "never populated" and "populated and captured" indistinguishable on the
+/// status surface. A 0-byte store superseded by a rename sat enrolled and
+/// unnoticed until an owner audited it by hand.
+///
+/// Reported, never refused. An absent or unreadable PORTABLE path is fatal to
+/// the whole fleet capture by design, so a refusal here would take every
+/// module's backup down for the seconds-to-minutes a freshly initialised store
+/// is legitimately empty -- a fleet-wide outage on a routine event, to prevent
+/// a false belief about one store.
+///
+/// Size only, and deliberately: opening a WAL database read-only CREATES its
+/// `-wal` companion, so an open from this read path would manufacture the very
+/// file the capture-time companion guard looks for. A status read must not
+/// change what a later capture decides. The cost is that this sees a 0-byte
+/// husk but not a database holding a header and no tables; the husk is the
+/// case that occurs, and a check that cannot fire is worse than a narrow one.
+///
+/// `None` when the entry names no single file (a filetree) or the size cannot
+/// be read, so unmeasured stays distinguishable from measured-and-empty.
+fn declared_store_is_empty(
+    data_dir: &std::path::Path,
+    entry: &engram_core::catalog::PlannedEntry,
+) -> Option<bool> {
+    use engram_core::catalog::CaptureMechanism;
+    if !matches!(
+        entry.mechanism,
+        CaptureMechanism::WholeDb | CaptureMechanism::PageDb
+    ) {
+        return None;
+    }
+    let path = data_dir.join(&entry.rel_path);
+    let metadata = std::fs::metadata(&path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    Some(metadata.len() == 0)
+}
+
 impl EngramState {
     fn enrollment(&self) -> Option<keystore::Keystore> {
         self.keystore
@@ -1130,7 +1175,9 @@ impl EngramState {
                 for found in discovery.modules {
                     match found {
                         fleet::ModuleCatalog::Enrolled {
-                            module_id, plan, ..
+                            module_id,
+                            data_dir,
+                            plan,
                         } => {
                             for (entry_id, class) in &plan.excluded {
                                 excluded.push(json!({
@@ -1171,6 +1218,7 @@ impl EngramState {
                                         "entryId": entry.entry_id,
                                         "mechanism": format!("{:?}", entry.mechanism),
                                         "capturable": entry.mechanism.is_implemented(),
+                                        "empty": declared_store_is_empty(&data_dir, entry),
                                     })
                                 })
                                 .collect::<Vec<_>>();
@@ -13688,6 +13736,76 @@ mod tests {
     /// "not started" and "started, no progress" identical, which is the
     /// unmeasured-versus-measured-zero confusion this store has been bitten by
     /// before.
+    /// A module can be enrolled, its descriptor valid, its capture successful
+    /// and its manifest entry legitimate while the file it names holds nothing.
+    /// `PRAGMA integrity_check` returns ok on a 0-byte database, so engram's
+    /// deepest gate certifies it -- the gate answers "is this corrupt", and an
+    /// empty file is not corrupt.
+    ///
+    /// Three arms over one fleet root so the only variable is what each entry
+    /// names. The populated arm is the control: without it, reporting `empty`
+    /// unconditionally would satisfy the husk arm. The filetree arm pins that
+    /// unmeasurable reports absent rather than false, because a directory has no
+    /// single size to read.
+    #[test]
+    fn status_flags_an_enrolled_but_empty_store() {
+        let (home, state) = fleet_backup_test_fixture();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        let module = home.join("emptymod");
+        std::fs::create_dir_all(module.join("tree")).unwrap();
+        std::fs::write(module.join("tree").join("f"), b"x").unwrap();
+        // A real database with content, and a 0-byte husk beside it.
+        let live = rusqlite::Connection::open(module.join("live.db")).unwrap();
+        live.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY);")
+            .unwrap();
+        drop(live);
+        std::fs::write(module.join("husk.db"), b"").unwrap();
+        std::fs::write(
+            module.join("engram-catalog.json"),
+            r#"{"schema_version":1,"module_id":"emptymod","entries":[
+                {"entry_id":"emptymod/live","class":"portable","mechanism":"whole-db","path":"live.db","writer_interaction":"backup-api-live"},
+                {"entry_id":"emptymod/husk","class":"portable","mechanism":"whole-db","path":"husk.db","writer_interaction":"backup-api-live"},
+                {"entry_id":"emptymod/tree","class":"portable","mechanism":"filetree","path":"tree"}
+            ]}"#,
+        )
+        .unwrap();
+
+        let status = state.status(&json!({ "workerUrl": cloud.base_url.clone() }));
+        let row = (status["fleet"].as_array().expect("fleet"))
+            .iter()
+            .find(|row| row["module"] == json!("emptymod"))
+            .expect("the fixture module must be discovered")
+            .clone();
+        let entries = row["plannedEntries"].as_array().expect("plannedEntries");
+        let flag = |id: &str| {
+            entries
+                .iter()
+                .find(|entry| entry["entryId"] == json!(id))
+                .unwrap_or_else(|| panic!("{id} must be planned"))["empty"]
+                .clone()
+        };
+
+        assert_eq!(
+            flag("emptymod/husk"),
+            json!(true),
+            "a 0-byte declared database must be flagged; it captures successfully forever"
+        );
+        assert_eq!(
+            flag("emptymod/live"),
+            json!(false),
+            "control: a populated database must not be flagged"
+        );
+        assert_eq!(
+            flag("emptymod/tree"),
+            json!(null),
+            "a filetree has no single size, so unmeasured must stay distinct from empty"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
     #[test]
     fn status_reports_inventory_walk_progress_and_absence() {
         let (path, state) = ceremony_test_state();
@@ -16326,6 +16444,11 @@ mod tests {
                 "entryId": "broca/wal",
                 "mechanism": "LogStream",
                 "capturable": false,
+                // A LogStream names no single file, so emptiness is unmeasurable
+                // rather than false. This asserts the WHOLE entry object, which
+                // is what made a new field show up here as a failure instead of
+                // passing unnoticed.
+                "empty": serde_json::Value::Null,
             }])
         );
 
