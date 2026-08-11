@@ -509,6 +509,40 @@ const MIGRATIONS: &[Migration] = &[
         ) STRICT;
         "#,
     },
+    Migration {
+        version: 24,
+        // Every capture ATTEMPT, not only refusals. `capture_refusal_latch` has
+        // exactly one writer (invalid descriptors), so the dedup refusal that
+        // halted this box for eleven hours never reached it and backup.status
+        // reported captureRefusal: null throughout.
+        //
+        // Attempts rather than failures, because the diagnostic hole was not
+        // "which failure" -- it was that `staleness: behind` with no refusal
+        // could not distinguish IDLE from HALTED from LOOP-DEAD. A routine
+        // outcome carrying its timestamp is the positive signal that the loop
+        // RAN and found nothing, and SILENCE -- no row newer than a couple of
+        // cadences -- becomes the loudest state, because it means the loop
+        // stopped reaching the funnel at all. Nothing on this box could express
+        // that state while it was in it.
+        //
+        // One row; the latest attempt supersedes. History lives in the log, and
+        // this is the gauge an operator reads at a glance.
+        statements: r#"
+        CREATE TABLE capture_attempt_latch (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            -- The refusal code verbatim, NULL for a successful capture. Stored
+            -- as the funnel wrote it, so a code this schema has never heard of
+            -- is recorded rather than dropped.
+            outcome_code TEXT,
+            detail TEXT,
+            attempted_at INTEGER NOT NULL CHECK (attempted_at >= 0),
+            -- Consecutive non-success attempts, reset on success: a STREAK, not
+            -- a lifetime total. A counter that only ever increases is a
+            -- deadline, not a threshold.
+            consecutive_failures INTEGER NOT NULL CHECK (consecutive_failures >= 0)
+        ) STRICT;
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -975,6 +1009,16 @@ pub struct GcSweepRow {
     pub wal_digest: [u8; 32],
     /// Unix timestamp in seconds because the column is written with SQLite's `unixepoch()`.
     pub completed_at: i64,
+}
+
+/// The most recent capture attempt: what it returned and when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureAttemptRow {
+    /// `None` when the attempt succeeded.
+    pub outcome_code: Option<String>,
+    pub detail: Option<String>,
+    pub attempted_at: u64,
+    pub consecutive_failures: u64,
 }
 
 /// Durable position and diagnostic counters for one lease-free GC inventory walk.
@@ -1540,6 +1584,71 @@ impl EngramStore {
     /// Latch one refused fleet-capture attempt and replace its module-level
     /// diagnosis. The generation position, refusal count, and reasons are
     /// updated atomically, so status cannot pair a new count with stale reasons.
+    /// Record a capture ATTEMPT at the single funnel every capture returns
+    /// through. `outcome_code` is `None` for success.
+    ///
+    /// The streak resets on success rather than accumulating, so it measures a
+    /// run of failures rather than a lifetime total; a lifetime counter is a
+    /// deadline wearing a threshold's name.
+    pub fn record_capture_attempt(
+        &self,
+        outcome_code: Option<&str>,
+        detail: Option<&str>,
+    ) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            let streak: i64 = if outcome_code.is_some() {
+                conn.query_row(
+                    "SELECT COALESCE(consecutive_failures, 0) FROM capture_attempt_latch WHERE id = 1",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+                .unwrap_or(0)
+                .saturating_add(1)
+            } else {
+                0
+            };
+            conn.execute(
+                "INSERT INTO capture_attempt_latch
+                     (id, outcome_code, detail, attempted_at, consecutive_failures)
+                 VALUES (1, ?1, ?2, unixepoch(), ?3)
+                 ON CONFLICT(id) DO UPDATE SET
+                     outcome_code = excluded.outcome_code,
+                     detail = excluded.detail,
+                     attempted_at = excluded.attempted_at,
+                     consecutive_failures = excluded.consecutive_failures",
+                params![outcome_code, detail, streak],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// The latest capture attempt, or `None` when none has been recorded since
+    /// the migration. Absence is a real state -- it means the loop has not
+    /// reached the funnel since this store gained the table -- and is reported
+    /// rather than defaulted.
+    pub fn capture_attempt(&self) -> Result<Option<CaptureAttemptRow>, EngramStoreError> {
+        let row = self.inner.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT outcome_code, detail, attempted_at, consecutive_failures
+                     FROM capture_attempt_latch WHERE id = 1",
+                    [],
+                    |row| {
+                        Ok(CaptureAttemptRow {
+                            outcome_code: row.get::<_, Option<String>>(0)?,
+                            detail: row.get::<_, Option<String>>(1)?,
+                            attempted_at: row.get::<_, i64>(2)?.max(0) as u64,
+                            consecutive_failures: row.get::<_, i64>(3)?.max(0) as u64,
+                        })
+                    },
+                )
+                .optional()?)
+        })?;
+        Ok(row)
+    }
+
     pub fn record_capture_refusal(
         &self,
         modules: &[(String, String)],

@@ -530,7 +530,57 @@ struct ProvisionalDirectory {
 #[derive(Debug)]
 enum DedupRebuildOutcome {
     Resolved(engram_core::dedup::DedupMap),
-    Unreadable,
+    /// Carries WHICH check failed. Four sites returned a bare `Unreadable` and
+    /// the caller printed one message for all of them -- "manifest could not be
+    /// read from cloud or staging" -- which named a cause it had not tested. On
+    /// this account the manifest was fine (it decoded independently, 5 entries)
+    /// and PageDb slab warming was failing two hundred lines later. That message
+    /// cost an hour of chasing the manifest, the keystore, file permissions and
+    /// the daemon's open file handles, while the true error sat in the log from
+    /// a site the enum could not distinguish.
+    ///
+    /// A refusal that halts every capture on the box indefinitely has to say
+    /// which of its preconditions failed, or it is not diagnosable from the
+    /// outside.
+    Unreadable(DedupRebuildFailure),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DedupRebuildFailure {
+    /// No BMK for the published generation's key epoch. Checked before any I/O.
+    KeyEpochMissing,
+    /// Neither the cloud object nor the staged copy could be read.
+    ManifestUnavailable,
+    /// The manifest bytes were read but did not decode.
+    ManifestUndecodable,
+    /// The manifest decoded and PageDb slice references could not be resolved to
+    /// their slabs. Structurally the likeliest on a steady-state box: the
+    /// predecessor sweep retains only the published head's staging, so slabs
+    /// published by earlier generations are reachable ONLY from the cloud.
+    SlabWarmFailed,
+}
+
+impl DedupRebuildFailure {
+    /// Written for the operator who sees a halted backup, so each arm names the
+    /// place to look rather than restating the enum.
+    fn describe(self) -> &'static str {
+        match self {
+            Self::KeyEpochMissing => {
+                "no base key for that generation's key epoch (keystore is missing an epoch it should hold)"
+            }
+            Self::ManifestUnavailable => {
+                "its manifest object could not be fetched from the cloud or read from local staging"
+            }
+            Self::ManifestUndecodable => {
+                "its manifest object was read but did not decode (wrong key epoch, or a corrupt or truncated object)"
+            }
+            Self::SlabWarmFailed => {
+                "its PageDb slice references could not be resolved to slabs; slabs published by earlier \
+                 generations live only in the cloud once the predecessor sweep has run, so this usually \
+                 means the cloud read failed rather than that anything is missing"
+            }
+        }
+    }
 }
 
 impl ProvisionalDirectory {
@@ -849,6 +899,33 @@ struct EngramState {
 ///
 /// `None` when the entry names no single file (a filetree) or the size cannot
 /// be read, so unmeasured stays distinguishable from measured-and-empty.
+/// How a capture outcome should read on the status surface.
+///
+/// Exhaustive over the codes `backup_run_inner` can return, so adding an eighth
+/// refuses to compile until someone decides its class. A hand-maintained list of
+/// "codes that mean halted" is the same category-alarm-wired-to-a-subset defect
+/// that let a dedup refusal report `captureRefusal: null` for eleven hours.
+///
+/// The default arm FAILS TOWARD ALARM. An unclassified code renders as halted,
+/// never as routine: an unknown code reading as routine is precisely the
+/// eleven-hour failure reborn, while one reading as alarming gets triaged once
+/// and classified forever.
+fn capture_outcome_class(code: &str) -> &'static str {
+    match code {
+        // The loop ran and had nothing to do. Not a refusal; its TIMESTAMP is
+        // the live-producer proof that the capture loop is reaching the funnel.
+        "nothing_to_capture" => "routine",
+        // A caller sent a malformed request. Nothing about the box is wrong.
+        "invalid_request" => "caller",
+        // Configuration, not failure: the module cannot capture until an
+        // operator acts, and it will not start on its own.
+        "not_enrolled" | "no_storage" => "unconfigured",
+        // Real halts: captures stop and stay stopped without intervention.
+        "capture_failed" | "dedup_map_unreadable" | "stale_dedup_plan_degraded" => "halted",
+        _ => "halted",
+    }
+}
+
 fn declared_store_is_empty(
     data_dir: &std::path::Path,
     entry: &engram_core::catalog::PlannedEntry,
@@ -1284,6 +1361,28 @@ impl EngramState {
                 })
             })
             .unwrap_or_else(|| json!({"rows": 0, "orphaned": 0, "abandoned": 0}));
+        // The capture gauge an operator reads at a glance. Three honest states
+        // plus SILENCE: a row older than a couple of cadences means the loop
+        // stopped reaching the funnel, which is the state nothing on this box
+        // could express while it was in it for eleven hours.
+        let capture_attempt = self
+            .store
+            .as_ref()
+            .and_then(|store| store.capture_attempt().ok().flatten())
+            .map(|row| {
+                let class = row
+                    .outcome_code
+                    .as_deref()
+                    .map(capture_outcome_class)
+                    .unwrap_or("ok");
+                json!({
+                    "class": class,
+                    "code": row.outcome_code,
+                    "detail": row.detail,
+                    "attemptedAt": row.attempted_at,
+                    "consecutiveFailures": row.consecutive_failures,
+                })
+            });
         let last_sweeps = json!({
             "q": self.store.as_ref().and_then(|store| store.latest_gc_sweep(1).ok().flatten()).map(|row| row.completed_at),
             "d": self.store.as_ref().and_then(|store| store.latest_gc_sweep(2).ok().flatten()).map(|row| row.completed_at),
@@ -1518,6 +1617,7 @@ impl EngramState {
             "captureRefusal": capture_refusal,
             "pageDbFragmentation": page_db_fragmentation,
             "uncapturableEntries": uncapturable_entry_count,
+            "captureAttempt": capture_attempt,
             "unprotectedModules": unprotected_modules,
             "invalidDescriptors": invalid_descriptor_count,
             "fleet": fleet,
@@ -7590,6 +7690,31 @@ impl EngramState {
     ) -> Result<serde_json::Value, (String, String)> {
         let _guard = RunGuard::acquire(self, RunKind::Backup)?;
         let result = self.backup_run_inner(params);
+        // EVERY capture attempt is latched HERE, at the one line all of them
+        // return through, rather than at the sites that happen to be about
+        // failure. The predecessor alarm had a single writer (invalid
+        // descriptors) and a name covering the whole category, so a dedup
+        // refusal that halted this box for eleven hours returned straight past
+        // it while backup.status reported captureRefusal: null. Latching at the
+        // funnel makes a future early return in `_inner` structurally unable to
+        // skip the record.
+        //
+        // Successes are latched too. The diagnostic hole was never "which
+        // failure" -- it was that a stale generation count could not separate
+        // IDLE from HALTED from LOOP-DEAD. A recorded attempt is the positive
+        // signal that the loop RAN, so silence becomes the loudest state.
+        if let Some(store) = self.store.as_ref() {
+            let (code, detail) = match &result {
+                Ok(_) => (None, None),
+                Err((code, message)) => (Some(code.as_str()), Some(message.as_str())),
+            };
+            if let Err(error) = store.record_capture_attempt(code, detail) {
+                // The attempt outcome is the report; failing to RECORD it must
+                // not replace it, or a store blip turns a real refusal into a
+                // different error and the operator chases the wrong one.
+                eprintln!("engram: capture attempt latch write failed: {error}");
+            }
+        }
         // Health serves from a cache (never a store read on the probe
         // lane); fold this run's outcome in while we still hold the guard.
         self.refresh_health_cache();
@@ -7886,14 +8011,14 @@ impl EngramState {
                 // zero-object manifest legitimately produces an empty map, while
                 // an unresolved manifest leaves the reusable set unknown even if
                 // an old cache happens to contain rows.
-                DedupRebuildOutcome::Unreadable => {
+                DedupRebuildOutcome::Unreadable(cause) => {
                     return Err((
                         "dedup_map_unreadable".to_string(),
                         format!(
-                            "published generation {} exists but its manifest could not be read \
-                             from cloud or staging. Refusing to capture, which would re-upload \
-                             the entire catalog.",
-                            newest.device_seq
+                            "published generation {} exists but {}. Refusing to capture, which \
+                             would re-upload the entire catalog.",
+                            newest.device_seq,
+                            cause.describe()
                         ),
                     ));
                 }
@@ -9581,7 +9706,7 @@ impl EngramState {
         target: Option<&cloud::CloudTarget>,
     ) -> DedupRebuildOutcome {
         let Some(bmk) = ks.bmk_for_epoch(generation.key_epoch) else {
-            return DedupRebuildOutcome::Unreadable;
+            return DedupRebuildOutcome::Unreadable(DedupRebuildFailure::KeyEpochMissing);
         };
         let manifest_ctx = engram_core::envelope::ObjectContext {
             account_id: ks.account_id,
@@ -9625,11 +9750,19 @@ impl EngramState {
                     // Neither the cloud response nor the local staging copy
                     // yielded a readable manifest, so leave the existing map
                     // unchanged rather than replacing it with incomplete data.
-                    Err(_) => return DedupRebuildOutcome::Unreadable,
+                    Err(_) => {
+                        return DedupRebuildOutcome::Unreadable(
+                            DedupRebuildFailure::ManifestUnavailable,
+                        )
+                    }
                 };
                 match decode(&wire) {
                     Some(entries) => entries,
-                    None => return DedupRebuildOutcome::Unreadable,
+                    None => {
+                        return DedupRebuildOutcome::Unreadable(
+                            DedupRebuildFailure::ManifestUndecodable,
+                        )
+                    }
                 }
             }
         };
@@ -9696,7 +9829,7 @@ impl EngramState {
         };
         if let Err(error) = dedup.warm_page_db_slices(&entries, &mut resolve_slab) {
             eprintln!("engram: published PageDb references could not warm the dedup map: {error}");
-            return DedupRebuildOutcome::Unreadable;
+            return DedupRebuildOutcome::Unreadable(DedupRebuildFailure::SlabWarmFailed);
         }
         dedup.set_wire_lengths(&prior_wire_lengths);
         // The manifest carries raw lengths but not sealed wire lengths. The
@@ -13747,6 +13880,71 @@ mod tests {
     /// unconditionally would satisfy the husk arm. The filetree arm pins that
     /// unmeasurable reports absent rather than false, because a directory has no
     /// single size to read.
+    /// Three arms over one fixture, because the diagnostic hole this closes was
+    /// not "which failure" -- it was that IDLE, HALTED and LOOP-DEAD were one
+    /// observation. A halt must latch and classify as halted; a routine outcome
+    /// must latch and NOT read as halted, since an alarm that fires in the
+    /// normal case is one an operator learns to ignore, which is how a real halt
+    /// sat unread in a log for eleven hours; and an unknown code must fail
+    /// TOWARD alarm, because an unknown code reading as routine is that same
+    /// failure reborn.
+    #[test]
+    fn capture_attempts_latch_and_classify_by_outcome() {
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        let store = state.store.as_ref().expect("fixture store");
+
+        // A routine outcome. Its TIMESTAMP is the live-producer proof, so it is
+        // recorded rather than skipped for being uninteresting.
+        store
+            .record_capture_attempt(Some("nothing_to_capture"), Some("no new data"))
+            .expect("latch a routine attempt");
+        let row = store.capture_attempt().unwrap().expect("a row must exist");
+        assert_eq!(row.outcome_code.as_deref(), Some("nothing_to_capture"));
+        assert_eq!(
+            capture_outcome_class("nothing_to_capture"),
+            "routine",
+            "an idle loop must not raise a capture alarm"
+        );
+        assert_eq!(
+            row.consecutive_failures, 1,
+            "non-success advances the streak"
+        );
+
+        // The halt that actually happened.
+        store
+            .record_capture_attempt(Some("dedup_map_unreadable"), Some("slabs unresolvable"))
+            .expect("latch a halt");
+        let row = store.capture_attempt().unwrap().expect("a row must exist");
+        assert_eq!(
+            capture_outcome_class(row.outcome_code.as_deref().unwrap()),
+            "halted",
+            "the refusal that stopped this box for eleven hours must read as halted"
+        );
+        assert_eq!(row.consecutive_failures, 2, "the streak accumulates");
+
+        // Success resets the streak: it measures a run, not a lifetime.
+        store
+            .record_capture_attempt(None, None)
+            .expect("latch a success");
+        let row = store.capture_attempt().unwrap().expect("a row must exist");
+        assert!(row.outcome_code.is_none(), "success records no code");
+        assert_eq!(
+            row.consecutive_failures, 0,
+            "a counter that only ever increases is a deadline, not a threshold"
+        );
+
+        // An unknown code must fail toward alarm.
+        assert_eq!(
+            capture_outcome_class("a_code_added_after_this_test_was_written"),
+            "halted",
+            "an unclassified refusal must read as halted, never as routine"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
     #[test]
     fn status_flags_an_enrolled_but_empty_store() {
         let (home, state) = fleet_backup_test_fixture();
