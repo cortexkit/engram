@@ -1240,6 +1240,32 @@ impl EngramState {
             "q": self.store.as_ref().and_then(|store| store.latest_gc_sweep(1).ok().flatten()).map(|row| row.completed_at),
             "d": self.store.as_ref().and_then(|store| store.latest_gc_sweep(2).ok().flatten()).map(|row| row.completed_at),
         });
+        // The inventory walk takes ~52 slices and several hours on a large
+        // account, and GC cannot run until it completes -- so "a walk is in
+        // progress" and "a walk is wedged at page 45" look identical without
+        // this. `activeRunKind` reports that garbage collection holds the
+        // scheduler; nothing reported how far it had got, and a stalled process
+        // that reports healthy is the failure this fleet keeps meeting.
+        //
+        // `sweepEpoch` is the field that distinguishes a RESUMED walk from a
+        // restarted one: a resume carries the epoch forward while a fresh walk
+        // mints a new one. Absent when no walk is banked, so unmeasured stays
+        // distinguishable from zero.
+        let preview_walk = self
+            .store
+            .as_ref()
+            .and_then(|store| store.gc_preview_walk().ok().flatten())
+            .map(|row| {
+                json!({
+                    "sweepEpoch": row.sweep_epoch,
+                    "pagesFetched": row.pages_fetched,
+                    "rowsFetched": row.rows_fetched,
+                    "walkElapsedMs": row.elapsed_ms,
+                    "updatedAtMs": row.updated_at_ms,
+                    "cursorHead": row.next_cursor.map(|cursor| hex16(&cursor)),
+                    "terminal": row.next_cursor.is_none(),
+                })
+            });
         // ONE cloud target for the whole status read. Each construction mints
         // a fresh worker token and opens its own connection pool, and this
         // function performs six-plus cloud round trips (account state, the
@@ -1383,6 +1409,7 @@ impl EngramState {
                         "quarantines": status.quarantines,
                     "wal": wal.clone(),
                     "lastSweeps": last_sweeps.clone(),
+                    "previewWalk": preview_walk.clone(),
                 }),
                 Err(error) => json!({
                         "configured": true,
@@ -1400,6 +1427,7 @@ impl EngramState {
                         "retirement_deletes_pending": 0,
                         "wal": wal.clone(),
                         "lastSweeps": last_sweeps.clone(),
+                        "previewWalk": preview_walk.clone(),
                 }),
             },
             _ => json!({
@@ -13650,6 +13678,92 @@ mod tests {
     /// talked to the cloud at all. A `params` shape that suppresses cloud
     /// construction produces precisely that, and it looks identical to a
     /// perfectly shared target.
+    /// The inventory walk gates GC and takes hours across ~52 slices, so an
+    /// operator needs to tell "progressing" from "wedged at page 45". Before
+    /// this the only way to know was to open the SQLite file directly, which is
+    /// how the resumption after an unplanned restart had to be verified.
+    ///
+    /// Two arms over one fixture. The absent arm is the control and it carries
+    /// the real risk: reporting zeroes for a walk that has never run would make
+    /// "not started" and "started, no progress" identical, which is the
+    /// unmeasured-versus-measured-zero confusion this store has been bitten by
+    /// before.
+    #[test]
+    fn status_reports_inventory_walk_progress_and_absence() {
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        let params = json!({ "workerUrl": cloud.base_url.clone() });
+
+        // Control: no walk banked yet.
+        let status = state.status(&params);
+        assert_eq!(
+            status["gc"]["configured"],
+            json!(true),
+            "control: the status call must have reached the cloud at all"
+        );
+        // Name the arm. Both the success and error arms of the gc block carry
+        // previewWalk, so an assertion about the field cannot tell which one
+        // produced it -- and a fixture whose cloud read fails would exercise
+        // only the error arm while looking like full coverage. Removing the
+        // field from the success arm left this test green, which is how the
+        // ambiguity surfaced.
+        let arm_error = status["gc"]["error"].as_str();
+        assert!(
+            arm_error.is_none(),
+            "this test must exercise the SUCCESS arm; the cloud read failed with: {arm_error:?}"
+        );
+        assert!(
+            status["gc"]["previewWalk"].is_null(),
+            "a walk that has never run must report absent, not a zeroed walk: {}",
+            status["gc"]["previewWalk"]
+        );
+
+        // Bank a walk exactly as the production slice does.
+        state
+            .store
+            .as_ref()
+            .expect("store")
+            .append_gc_preview_page(
+                &engram_store::GcPreviewWalkRow {
+                    sweep_epoch: 14,
+                    snapshot_digest: [0x11; 32],
+                    next_cursor: Some([0xAB; 16]),
+                    previous_page_digest: [0x22; 32],
+                    // Page 1: the writer enforces walk continuity (a page may
+                    // only follow its predecessor), so a fixture cannot jump to
+                    // an arbitrary page number. That refusal is the walk's own
+                    // guarantee that a resumed walk cannot skip a page.
+                    pages_fetched: 1,
+                    rows_fetched: 256,
+                    elapsed_ms: 186_755,
+                    updated_at_ms: 1_786_407_273_581,
+                },
+                b"{\"rows\":[]}",
+                None,
+            )
+            .expect("bank a walk");
+
+        let status = state.status(&params);
+        let walk = &status["gc"]["previewWalk"];
+        assert_eq!(walk["pagesFetched"], json!(1), "walk progress must surface");
+        assert_eq!(walk["rowsFetched"], json!(256));
+        assert_eq!(
+            walk["sweepEpoch"],
+            json!(14),
+            "the epoch distinguishes a resumed walk from a restarted one"
+        );
+        assert_eq!(
+            walk["terminal"],
+            json!(false),
+            "a walk holding a cursor is not terminal"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
     #[test]
     fn status_mints_one_worker_token_for_all_of_its_cloud_reads() {
         let (path, state) = ceremony_test_state();
@@ -22061,6 +22175,15 @@ mod tests {
                             .load(std::sync::atomic::Ordering::Acquire),
                         "registryEntries": registry_entries,
                         "heads": heads,
+                        // Production /state carries the GC status fields and the
+                        // module deserializes them from this same document.
+                        // Omitting them made every gc_status() call fail, so
+                        // every test asserting on status["gc"] silently read the
+                        // ERROR arm -- coverage that named the success path and
+                        // could never reach it.
+                        "gcAlert": false,
+                        "quarantines": [],
+                        "pendingR2Deletes": 0,
                     }))
                     .unwrap(),
                 )
