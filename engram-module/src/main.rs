@@ -7688,8 +7688,26 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
-        let _guard = RunGuard::acquire(self, RunKind::Backup)?;
-        let result = self.backup_run_inner(params);
+        // The guard refusal is latched too, and this is the reason `?` is not
+        // used here: `RunGuard::acquire(...)?` would return BEFORE the latch
+        // below, so a capture refused for `busy` would leave no record. That is
+        // not hypothetical -- the GC inventory slice holds this guard for ~60s
+        // of every 300s tick, so a scheduled capture colliding with a walk is a
+        // routine event that would vanish.
+        //
+        // The wider point, and the reason the previous alarm failed: a latch the
+        // control flow can leave without passing is a CONVENTION. Only a latch
+        // every exit must cross is a mechanism, and `?` is exactly how an exit
+        // gets added without anyone noticing it skipped one.
+        // Bind the guard for the whole body rather than only the inner call:
+        // the latch write and the health refresh below must both happen under
+        // it, exactly as they did when this function used `?`. A match arm would
+        // drop the guard at its own end and leave both unguarded.
+        let guard = RunGuard::acquire(self, RunKind::Backup);
+        let result = match &guard {
+            Ok(_) => self.backup_run_inner(params),
+            Err(refusal) => Err(refusal.clone()),
+        };
         // EVERY capture attempt is latched HERE, at the one line all of them
         // return through, rather than at the sites that happen to be about
         // failure. The predecessor alarm had a single writer (invalid
@@ -7718,6 +7736,7 @@ impl EngramState {
         // Health serves from a cache (never a store read on the probe
         // lane); fold this run's outcome in while we still hold the guard.
         self.refresh_health_cache();
+        drop(guard);
         result
     }
 
@@ -13888,6 +13907,59 @@ mod tests {
     /// sat unread in a log for eleven hours; and an unknown code must fail
     /// TOWARD alarm, because an unknown code reading as routine is that same
     /// failure reborn.
+    /// A capture refused because another run holds the guard must still be
+    /// recorded. This is the arm that `?` silently skipped: the guard refusal
+    /// returned before the latch, so a capture colliding with a GC inventory
+    /// slice -- which holds the guard ~60s of every 300s tick -- left no trace.
+    ///
+    /// The control arm is what makes it meaningful: the SAME fixture must latch
+    /// a normal attempt, or this test would pass against a build that latched
+    /// nothing at all and simply never reached the assertion.
+    #[test]
+    fn a_capture_refused_for_busy_is_still_latched() {
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+
+        // Control: an ordinary attempt latches.
+        let _ = state.backup_run(&json!({"captureOnly": true}));
+        let control = state
+            .store
+            .as_ref()
+            .unwrap()
+            .capture_attempt()
+            .unwrap()
+            .expect("control: an ordinary attempt must latch");
+        let control_at = control.attempted_at;
+
+        // Hold the guard, exactly as a GC slice does, and attempt a capture.
+        let held = RunGuard::acquire(&state, RunKind::GarbageCollection)
+            .expect("the fixture must be able to take the guard");
+        let refusal = state.backup_run(&json!({"captureOnly": true}));
+        drop(held);
+
+        let (code, _) = refusal.expect_err("a held guard must refuse the capture");
+        assert_eq!(code, "busy", "the refusal must be the guard's");
+        let row = state
+            .store
+            .as_ref()
+            .unwrap()
+            .capture_attempt()
+            .unwrap()
+            .expect("a row must exist");
+        assert_eq!(
+            row.outcome_code.as_deref(),
+            Some("busy"),
+            "the guard refusal must be latched, not skipped by an early return"
+        );
+        assert!(
+            row.attempted_at >= control_at,
+            "the busy attempt must supersede the control rather than leaving it in place"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
     #[test]
     fn capture_attempts_latch_and_classify_by_outcome() {
         let (path, state) = ceremony_test_state();
