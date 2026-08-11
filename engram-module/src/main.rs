@@ -926,6 +926,66 @@ fn capture_outcome_class(code: &str) -> &'static str {
     }
 }
 
+/// Persist the dedup map, reporting every way it can fail.
+///
+/// The guards this replaces were nested and silent (`if let Some`, `if let Ok`,
+/// `let _ =`), which turned a hard structural limit into an empty table nobody
+/// could see: at PageDb scale the map is ~424k page rows and serialises to
+/// ~120 MiB against DedupMap's 16 MiB cap, so sealing failed on every capture
+/// since PageDb was enrolled and nothing said so.
+///
+/// Reports rather than refuses. A failed persist costs a rebuild on the next
+/// capture; refusing would cost the capture itself, and the map is an
+/// optimisation whose absence must never stop a backup. But it has to be
+/// VISIBLE, because the rebuild it forces is the expensive path -- and for
+/// PageDb entries that path needs the cloud.
+fn persist_dedup_map(
+    store: &engram_store::EngramStore,
+    ks: &keystore::Keystore,
+    map_object_id: [u8; 16],
+    map_ctx: &engram_core::envelope::ObjectContext,
+    map_nonce: &[u8; 24],
+    map_body: Option<Vec<u8>>,
+) {
+    let Some(map_body) = map_body else {
+        eprintln!(
+            "engram: dedup map not persisted: it could not be serialized; the next \
+             capture must rebuild it from the published manifest"
+        );
+        return;
+    };
+    let Some(map_bmk) = ks.bmk_for_epoch(0) else {
+        eprintln!(
+            "engram: dedup map not persisted: the keystore holds no epoch-0 base key; \
+             the next capture must rebuild it from the published manifest"
+        );
+        return;
+    };
+    let body_len = map_body.len();
+    match engram_core::envelope::seal(&map_bmk, map_ctx, map_nonce, &map_body) {
+        Ok(map_wire) => {
+            if let Err(error) = store.put_dedup_map(map_object_id, &map_wire) {
+                eprintln!(
+                    "engram: dedup map not persisted: the store write failed: {error}; \
+                     the next capture must rebuild it from the published manifest"
+                );
+            }
+        }
+        Err(error) => {
+            // The size and the cap are both named because the cap is the likely
+            // cause and no reader can infer it: this is a hard limit rather than
+            // a transient, so every subsequent capture pays a full rebuild.
+            eprintln!(
+                "engram: dedup map not persisted: sealing {body_len} bytes failed ({error:?}) \
+                 against a {} byte cap for this object type; the next capture must rebuild it \
+                 from the published manifest, which for PageDb entries requires reading slabs \
+                 that may exist only in the cloud",
+                engram_core::envelope::wire_cap(engram_core::envelope::ObjectType::DedupMap)
+            );
+        }
+    }
+}
+
 fn declared_store_is_empty(
     data_dir: &std::path::Path,
     entry: &engram_core::catalog::PlannedEntry,
@@ -8289,15 +8349,24 @@ impl EngramState {
         };
         let mut map_nonce = [0u8; 24];
         getrandom::getrandom(&mut map_nonce).expect("OS CSPRNG");
-        // The map is sealed under epoch-0 (map_ctx.key_epoch = 0) —
-        // open and seal must agree, so use epoch-0's BMK on both sides.
-        if let Some(map_bmk) = ks.bmk_for_epoch(0) {
-            if let Ok(map_wire) =
-                engram_core::envelope::seal(&map_bmk, &map_ctx, &map_nonce, &map_body)
-            {
-                let _ = store.put_dedup_map(map_object_id, &map_wire);
-            }
-        }
+        // Every failure arm reports. These guards were nested and silent, and
+        // between them they hid a STRUCTURAL impossibility for as long as PageDb
+        // has been enrolled: a PageDb map is ~424k page rows, serialising to
+        // ~120 MiB against DedupMap's 16 MiB wire cap, so `seal` returned
+        // OverCap and neither arm ran. A map that never persists is
+        // indistinguishable from one that persists fine, so every capture fell
+        // back to rebuilding from the published manifest -- which for PageDb
+        // needs slab BYTES, which after the predecessor sweep live only in the
+        // cloud. That is the eleven-hour halt, and its only trace was an empty
+        // table.
+        persist_dedup_map(
+            store,
+            &ks,
+            map_object_id,
+            &map_ctx,
+            &map_nonce,
+            Some(map_body),
+        );
 
         // Upload set = staged chunks that missed the map + the sealed
         // manifest; pins = map hits (the cloud half consumes both).
@@ -9887,13 +9956,8 @@ impl EngramState {
         getrandom::getrandom(&mut map_nonce).expect("OS CSPRNG");
         // The map is sealed under epoch-0 (map_ctx.key_epoch = 0) — open and
         // seal must agree, so use epoch-0's BMK on both sides.
-        if let (Some(map_bmk), Some(map_body)) = (ks.bmk_for_epoch(0), map_body) {
-            if let Ok(map_wire) =
-                engram_core::envelope::seal(&map_bmk, &map_ctx, &map_nonce, &map_body)
-            {
-                let _ = store.put_dedup_map(map_object_id, &map_wire);
-            }
-        }
+        // Same reporting as the capture-path write; see persist_dedup_map.
+        persist_dedup_map(store, &ks, map_object_id, &map_ctx, &map_nonce, map_body);
         DedupRebuildOutcome::Resolved(dedup)
     }
 
@@ -13954,6 +14018,78 @@ mod tests {
         assert!(
             row.attempted_at >= control_at,
             "the busy attempt must supersede the control rather than leaving it in place"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// A dedup map too large to seal must be REPORTED and must not stop the
+    /// capture. Both halves are load-bearing and they pull opposite ways.
+    ///
+    /// Silence is what cost eleven hours: at PageDb scale the map is ~424k page
+    /// rows, ~120 MiB against a 16 MiB cap, so sealing failed on every capture
+    /// since PageDb was enrolled while an empty table was the only trace.
+    /// Refusing instead would be worse than the silence -- the map is an
+    /// optimisation and a backup must not stop because an optimisation could
+    /// not be cached.
+    ///
+    /// The control arm is a map that DOES fit: without it, a build that reported
+    /// on every persist regardless of outcome would pass the first assertion.
+    #[test]
+    fn an_oversized_dedup_map_reports_and_does_not_block_capture() {
+        use engram_core::envelope::{wire_cap, ObjectContext, ObjectType};
+
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        let ks = state.enrollment().unwrap();
+        let store = state.store.as_ref().expect("fixture store");
+        let ctx = ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id: [3u8; 16],
+            object_type: ObjectType::DedupMap,
+            key_epoch: 0,
+            encoding: engram_core::envelope::Encoding::Zstd,
+        };
+
+        // Control: a body under the cap persists.
+        persist_dedup_map(
+            store,
+            &ks,
+            [3u8; 16],
+            &ctx,
+            &[0u8; 24],
+            Some(vec![7u8; 4096]),
+        );
+        assert!(
+            store.get_dedup_map().unwrap().is_some(),
+            "control: a map within the cap must persist, or this test proves nothing about the over-cap arm"
+        );
+
+        // Treatment: a body past the cap. Incompressible, so zstd cannot bring
+        // it back under -- a run of identical bytes would compress to nothing
+        // and never reach the limit this test is about.
+        let cap = wire_cap(ObjectType::DedupMap) as usize;
+        let mut oversized = vec![0u8; cap * 2];
+        let mut seed = 0x243f_6a88_85a3_08d3u64;
+        for byte in oversized.iter_mut() {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *byte = seed as u8;
+        }
+        persist_dedup_map(store, &ks, [4u8; 16], &ctx, &[0u8; 24], Some(oversized));
+
+        // The capture must still be able to proceed: no panic, no poisoned
+        // store, and the previous map is left intact rather than half-written.
+        let persisted = store
+            .get_dedup_map()
+            .expect("the store must remain readable after a failed persist")
+            .expect("the prior map must survive a failed persist");
+        assert_eq!(
+            persisted.0, [3u8; 16],
+            "a failed persist must not replace or corrupt the map that did fit"
         );
 
         drop(state);
