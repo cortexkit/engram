@@ -12063,9 +12063,10 @@ fn capture_will_run(inputs: &engram_core::scheduler::SchedulerInputs) -> bool {
 
 fn gc_walk_should_run(
     inputs: &engram_core::scheduler::SchedulerInputs,
+    capture_admissible: bool,
     cloud_configured: bool,
 ) -> bool {
-    if capture_will_run(inputs) {
+    if capture_will_run(inputs) && capture_admissible {
         return false;
     }
     // No capture runs on this tick: the walk owns it.
@@ -12161,7 +12162,35 @@ async fn scheduler_loop(state: Arc<EngramState>) {
         //
         // The predicate is `capture_will_run`, not "the scheduler has an
         // opinion": yielding to a decision that performs no work is pure loss.
-        if capture_will_run(&inputs) {
+        // Sweep stale staged generations, then read the backlog, then decide who
+        // owns this tick. THE INVARIANT IS THE ORDER, NOT THE POSITION: the sweep
+        // DELETES generations, so a count taken before it is systematically too
+        // high, and the gate below would then surrender the tick to a capture the
+        // sweep was about to unblock -- the same inversion this fix removes, with
+        // the sign flipped, visible only on ticks where a sweep removes something.
+        // Whoever moves either of these must move BOTH, in this order.
+        //
+        // Sweeping here rather than after the gate is safe: same function, same
+        // tick, `state` already in scope, and the call is synchronous SQLite
+        // either way -- position changes, blocking character does not.
+        if let (Some(store), Some(kf)) = (state.store.as_ref(), state.keystore.as_ref()) {
+            state.sweep_stale_generations(store, kf);
+        }
+        let staged_backlog = state
+            .store
+            .as_ref()
+            .and_then(|s| s.unpublished_count().ok())
+            .unwrap_or(0);
+        let capture_admissible = staged_backlog < BACKPRESSURE_CAPTURE_LIMIT;
+        // A capture DUE is not a capture that RUNS. `decide` says the cadence
+        // wants one; the backpressure gate says whether one can happen. During a
+        // publish outage the backlog pins at the limit, so a capture is due on
+        // every tick and admissible on none -- and a gate that reads only the
+        // decision hands the tick to a capture that cannot execute, forever. That
+        // cost 18 consecutive deferrals and 90 minutes of walk starvation on
+        // 2026-08-11, on an account whose full walk takes ~2.6 hours: not a delay,
+        // a permanent block for as long as the outage lasts.
+        if capture_will_run(&inputs) && capture_admissible {
             // Named rather than silent: a walk that stops progressing for an hour
             // is otherwise indistinguishable from one that wedged, which is the
             // ambiguity that cost a process sample to resolve today.
@@ -12170,7 +12199,11 @@ async fn scheduler_loop(state: Arc<EngramState>) {
                  on this tick and holds priority; the walk resumes next tick"
             );
         }
-        if gc_walk_should_run(&inputs, cloud_target(&json!({"phase":"d"})).is_some()) {
+        if gc_walk_should_run(
+            &inputs,
+            capture_admissible,
+            cloud_target(&json!({"phase":"d"})).is_some(),
+        ) {
             let task_present = state.gc_d_task.lock().await.is_some();
             let walk_due = task_present
                 || state.store.as_ref().is_some_and(|store| {
@@ -12243,19 +12276,13 @@ async fn scheduler_loop(state: Arc<EngramState>) {
         // pipeline state; at 3+ the scheduler captures nothing further and
         // says so, until publishes drain the backlog (backup.publish) or
         // the operator sweeps it.
-        // Sweep stale staged generations on every tick, BEFORE the count:
-        // the post-publish + boot sweeps miss generations staged after the
-        // last boot that never published (a publish outage), which would pin
-        // the count at >=3 and deadlock the scheduler. Never destroys on a
-        // never-published account.
-        if let (Some(store), Some(kf)) = (state.store.as_ref(), state.keystore.as_ref()) {
-            state.sweep_stale_generations(store, kf);
-        }
-        let staged_backlog = state
-            .store
-            .as_ref()
-            .and_then(|s| s.unpublished_count().ok())
-            .unwrap_or(0);
+        //
+        // The sweep and backlog count used by the GC-walk priority gate now run
+        // earlier in the tick, above that gate, because the gate must know
+        // whether a due capture can actually run. Their order remains sweep,
+        // then count, and `staged_backlog` below stores that count. Do not
+        // re-read the backlog here: a second read could observe different state
+        // from the value the gate decided on.
         // Drain ANY backlog (>=1) every tick, newest-first, independently of
         // the capture-backpressure threshold. A generation that staged but did
         // not publish inline (a transient publish failure, or one stranded by a
@@ -14510,7 +14537,7 @@ mod tests {
             "fixture precondition: this tick must decide Idle"
         );
         assert!(
-            gc_walk_should_run(&idle_tick, true),
+            gc_walk_should_run(&idle_tick, true, true),
             "CONTROL: with no capture due the walk owns the tick"
         );
 
@@ -14525,7 +14552,7 @@ mod tests {
             "fixture precondition: this tick must decide RunFull"
         );
         assert!(
-            !gc_walk_should_run(&full_tick, true),
+            !gc_walk_should_run(&full_tick, true, true),
             "THE PRIORITY: a running capture takes the tick, because the walk \
              would hold the guard and the capture's refusal is swallowed as routine"
         );
@@ -14544,15 +14571,33 @@ mod tests {
             "fixture precondition: this tick must decide RunIncrements"
         );
         assert!(
-            gc_walk_should_run(&increment_tick, true),
+            gc_walk_should_run(&increment_tick, true, true),
             "an increment decision performs no capture, so the walk keeps the \
              tick: deferring to work that does not happen is pure loss"
+        );
+
+        // ARM 4 -- DUE BUT INADMISSIBLE. A capture is due on cadence AND the
+        // backpressure gate blocks it, which is what a publish outage produces:
+        // the backlog pins at the limit, so `decide` says RunFull on every tick
+        // and no capture ever executes. A gate reading only the decision hands
+        // the tick to a capture that cannot run -- forever. Measured on
+        // 2026-08-11: 18 consecutive deferrals, zero slices, 90 minutes, against
+        // a walk that needs ~2.6 hours of slices to finish. Not a delay; a
+        // permanent block for the duration of the outage.
+        //
+        // Arms 1-3 all pass with `capture_admissible` ignored. This is the only
+        // arm that fails when the gate forgets to ask whether the capture can
+        // actually happen.
+        assert!(
+            gc_walk_should_run(&full_tick, false, true),
+            "DUE BUT BLOCKED: a capture the backpressure gate refuses cannot \
+             claim the tick, or an outage starves the walk indefinitely"
         );
 
         // And the cloud gate still governs when no capture competes: a walk
         // needs a cloud target regardless of priority.
         assert!(
-            !gc_walk_should_run(&idle_tick, false),
+            !gc_walk_should_run(&idle_tick, true, false),
             "no cloud target means no walk, priority or not"
         );
     }
