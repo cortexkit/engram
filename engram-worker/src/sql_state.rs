@@ -2,16 +2,20 @@ use crate::metering::{
     self, MeterDelta, StorageFoldState, UsageFactKind, UsageFactRow, UsageResource,
 };
 use engram_core::cloud::gateway::{
-    gc_snapshot_page_digest, mint_device_auth, verify_device_auth_fences,
+    expired_reservation_delete_entry, expired_reservation_refund, gc_snapshot_page_digest,
+    mint_device_auth, parse_object_reserve_request, verify_device_auth_fences,
     verify_head_cas_envelope_fences, verify_head_cas_fences, verify_head_cas_request,
-    verify_put_claim_fences, verify_put_finalize_fences, ActiveGcPlan, AppliedPlan,
-    DeleteQueueEntry, DeviceAuthMint, EntryState, Gateway, GatewayError, GatewayHydration,
-    GatewayState, GcLease, GcSnapshotDigestBuilder, GcSnapshotPage, GcSnapshotRow, GenerationEntry,
-    HeadCasFenceInput, HeadCasRequest, IssuedToken, ObjectRow, ObjectState, PutClaimFenceInput,
-    PutClaimObjectAction, PutClaimOk, PutFinalizeFenceInput, PutReservationFence, QuarantineView,
-    ReconstructionCursor, RegistryProjectionEntry, ReservationRow, RestorePinRow, RetireReceipt,
-    SessionIndexRow, SessionRootsAttestInfo, SessionTailLedgerRow, SweepState, UploadBinding,
-    GC_GRACE_MS, GC_SNAPSHOT_PAGE_SIZE, MAX_RETIRE_BATCH, SESSION_PROTECTION_PROVISIONAL,
+    verify_object_reserve_authorization, verify_object_reserve_envelope_fences,
+    verify_object_reserve_fences, verify_put_claim_fences, verify_put_finalize_fences,
+    ActiveGcPlan, AppliedPlan, DeleteQueueEntry, DeviceAuthMint, EntryState, Gateway, GatewayError,
+    GatewayHydration, GatewayState, GcLease, GcSnapshotDigestBuilder, GcSnapshotPage,
+    GcSnapshotRow, GenerationEntry, HeadCasFenceInput, HeadCasRequest, IssuedToken,
+    ObjectReserveFenceInput, ObjectReservePinRefusal, ObjectReserveTransition,
+    ObjectReserveUploadRefusal, ObjectRow, ObjectState, PutClaimFenceInput, PutClaimObjectAction,
+    PutClaimOk, PutFinalizeFenceInput, PutReservationFence, QuarantineView, ReconstructionCursor,
+    RegistryProjectionEntry, ReservationRow, RestorePinRow, RetireReceipt, SessionIndexRow,
+    SessionRootsAttestInfo, SessionTailLedgerRow, SweepState, UploadBinding, GC_GRACE_MS,
+    GC_SNAPSHOT_PAGE_SIZE, MAX_RETIRE_BATCH, SESSION_PROTECTION_PROVISIONAL,
     SESSION_PROTECTION_RELEASED, SESSION_UPLOAD_CLAIMED, SESSION_UPLOAD_FINALIZED,
 };
 use engram_core::control::{
@@ -517,6 +521,33 @@ struct ExistsSqlRow {
     present: i64,
 }
 
+#[derive(Deserialize)]
+struct ObjectReserveRefusalSqlRow {
+    reason: i64,
+}
+
+#[derive(Deserialize)]
+struct ObjectReserveExpiryCandidateSqlRow {
+    ordinal: i64,
+    #[serde(with = "serde_bytes")]
+    object_id: Vec<u8>,
+    object_type: i64,
+    state: i64,
+    #[serde(with = "serde_bytes")]
+    wire_bytes: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    wire_b3: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    upload_seq: Vec<u8>,
+    pin_count: i64,
+    #[serde(with = "serde_bytes")]
+    quarantined_at_ms: Option<Vec<u8>>,
+    #[serde(with = "serde_bytes")]
+    q_plan_digest: Option<Vec<u8>>,
+    #[serde(with = "serde_bytes")]
+    binding: Option<Vec<u8>>,
+}
+
 #[allow(dead_code)]
 #[derive(Deserialize)]
 struct UsageFactSqlRow {
@@ -866,6 +897,12 @@ pub struct PutMutation {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommittedHeadCas;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommittedObjectReserve {
+    Reserved,
+    ReservationState(u8),
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct HeadCasRefusal {
@@ -1363,6 +1400,20 @@ const HEAD_CAS_CLOSURE_MISSING_OFFENDERS: &str = "WITH closure_ids(object_id) AS
 const HEAD_CAS_CLOSURE_NONCOLLECTIBLE_COUNT: &str = "WITH closure_ids(object_id) AS (SELECT object_id FROM reservation_pins INDEXED BY reservation_pins_by_reservation_object WHERE pub_id=?1 AND attempt=?2 GROUP BY object_id UNION ALL SELECT u.object_id FROM reservation_uploads AS u INDEXED BY reservation_uploads_by_reservation_object WHERE u.pub_id=?1 AND u.attempt=?2 AND NOT EXISTS (SELECT 1 FROM reservation_pins AS p INDEXED BY reservation_pins_by_reservation_object WHERE p.pub_id=?1 AND p.attempt=?2 AND p.object_id=u.object_id) GROUP BY u.object_id) SELECT COUNT(*) AS count FROM closure_ids AS c JOIN objects AS o ON o.object_id=c.object_id WHERE c.object_id!=?3 AND o.object_type NOT IN (0,1)";
 const HEAD_CAS_CLOSURE_NONCOLLECTIBLE_OFFENDERS: &str = "WITH closure_ids(object_id) AS (SELECT object_id FROM reservation_pins INDEXED BY reservation_pins_by_reservation_object WHERE pub_id=?1 AND attempt=?2 GROUP BY object_id UNION ALL SELECT u.object_id FROM reservation_uploads AS u INDEXED BY reservation_uploads_by_reservation_object WHERE u.pub_id=?1 AND u.attempt=?2 AND NOT EXISTS (SELECT 1 FROM reservation_pins AS p INDEXED BY reservation_pins_by_reservation_object WHERE p.pub_id=?1 AND p.attempt=?2 AND p.object_id=u.object_id) GROUP BY u.object_id) SELECT c.object_id FROM closure_ids AS c JOIN objects AS o ON o.object_id=c.object_id WHERE c.object_id!=?3 AND o.object_type NOT IN (0,1) LIMIT 8";
 
+const OBJECT_RESERVE_READ_RESERVATION: &str = "SELECT pub_id,attempt,intent_digest,reserved_bytes,state,expires_at_ms FROM reservations WHERE pub_id=?1 AND attempt=?2";
+const OBJECT_RESERVE_READ_OBJECT: &str = "SELECT object_id,object_type,state,wire_bytes,wire_b3,upload_seq,pin_count,quarantined_at_ms,q_plan_digest,binding FROM objects WHERE object_id=?1";
+const OBJECT_RESERVE_INTENT_MISMATCH_COUNT: &str =
+    "SELECT COUNT(*) AS count FROM reservations WHERE pub_id=?1 AND intent_digest!=?2";
+const OBJECT_RESERVE_PIN_REFUSAL: &str = "SELECT CASE WHEN o.state=3 THEN 1 WHEN o.state=1 THEN 2 ELSE 3 END AS reason FROM reservation_pins AS p LEFT JOIN objects AS o ON o.object_id=p.object_id WHERE p.pub_id=?1 AND p.attempt=?2 AND (o.object_id IS NULL OR NOT (o.state=1 AND (o.object_type IN (0,1) OR (o.object_type=2 AND EXISTS (SELECT 1 FROM reservation_uploads AS u INDEXED BY reservation_uploads_by_reservation_object WHERE u.pub_id=p.pub_id AND u.attempt=p.attempt AND u.object_id=p.object_id LIMIT 1))))) ORDER BY p.ordinal LIMIT 1";
+const OBJECT_RESERVE_UPLOAD_REFUSAL: &str = "SELECT CASE WHEN r.object_id IS NOT NULL THEN 1 WHEN o.state=3 THEN 2 ELSE 1 END AS reason FROM reservation_uploads AS u LEFT JOIN retired_ids AS r ON r.object_id=u.object_id LEFT JOIN objects AS o ON o.object_id=u.object_id WHERE u.pub_id=?1 AND u.attempt=?2 AND (r.object_id IS NOT NULL OR o.state=2 OR o.state=3 OR (o.state=1 AND o.object_type!=2)) ORDER BY u.ordinal LIMIT 1";
+const OBJECT_RESERVE_PIN_OVERFLOW_COUNT: &str = "SELECT COUNT(*) AS count FROM (SELECT p.object_id FROM reservation_pins AS p INDEXED BY reservation_pins_by_reservation_object JOIN objects AS o ON o.object_id=p.object_id WHERE p.pub_id=?1 AND p.attempt=?2 GROUP BY p.object_id HAVING o.pin_count>4294967295-COUNT(*))";
+const OBJECT_RESERVE_INCREMENT_PINS: &str = "UPDATE objects SET pin_count=pin_count+(SELECT COUNT(*) FROM reservation_pins AS p WHERE p.pub_id=?1 AND p.attempt=?2 AND p.object_id=objects.object_id) WHERE object_id IN (SELECT object_id FROM reservation_pins WHERE pub_id=?1 AND attempt=?2)";
+const OBJECT_RESERVE_EXPIRE_RESERVATION: &str =
+    "UPDATE reservations SET state=3 WHERE pub_id=?1 AND attempt=?2";
+const OBJECT_RESERVE_EXPIRY_PENDING_BATCH: &str = "SELECT u.ordinal,o.object_id,o.object_type,o.state,o.wire_bytes,o.wire_b3,o.upload_seq,o.pin_count,o.quarantined_at_ms,o.q_plan_digest,o.binding FROM reservation_uploads AS u JOIN objects AS o ON o.object_id=u.object_id WHERE u.pub_id=?1 AND u.attempt=?2 AND u.ordinal>?3 AND o.state=0 AND o.pin_count=0 AND o.binding IS NOT NULL ORDER BY u.ordinal LIMIT 128";
+const OBJECT_RESERVE_RELEASE_EXPIRED_PINS: &str = "UPDATE objects SET pin_count=MAX(pin_count-(SELECT COUNT(*) FROM reservation_pins AS p WHERE p.pub_id=?1 AND p.attempt=?2 AND p.object_id=objects.object_id),0) WHERE object_id IN (SELECT object_id FROM reservation_pins WHERE pub_id=?1 AND attempt=?2)";
+const OBJECT_RESERVE_EXPIRED_RESERVATIONS: &str = "SELECT pub_id,attempt,intent_digest,reserved_bytes,state,expires_at_ms FROM reservations INDEXED BY reservations_by_expiry WHERE state=0 AND expires_at_ms<=?1";
+
 fn query_count(sql: &SqlStorage, query: &str, args: Vec<SqlStorageValue>) -> Result<u64> {
     let row: CountSqlRow = sql.exec(query, args)?.one()?;
     u64::try_from(row.count).map_err(|_| err("invalid SQL predicate count"))
@@ -1377,6 +1428,18 @@ fn query_offenders(
     rows.into_iter()
         .map(|row| id(row.object_id, "head CAS offending object"))
         .collect()
+}
+
+fn object_reserve_refusal_reason(
+    sql: &SqlStorage,
+    query: &str,
+    pub_id: [u8; 16],
+    attempt: u32,
+) -> Result<Option<i64>> {
+    let rows: Vec<ObjectReserveRefusalSqlRow> = sql
+        .exec(query, vec![pub_id.to_vec().into(), (attempt as i64).into()])?
+        .to_array()?;
+    Ok(rows.into_iter().next().map(|row| row.reason))
 }
 
 fn sql_blob_u64_expression(column: &str) -> String {
@@ -1592,10 +1655,7 @@ fn read_object(
     object_id: [u8; 16],
 ) -> Result<Option<(ObjectRow, Option<UploadBinding>)>> {
     let rows: Vec<ObjectSqlRow> = sql
-        .exec(
-            "SELECT object_id,object_type,state,wire_bytes,wire_b3,upload_seq,pin_count,quarantined_at_ms,q_plan_digest,binding FROM objects WHERE object_id=?",
-            vec![object_id.to_vec().into()],
-        )?
+        .exec(OBJECT_RESERVE_READ_OBJECT, vec![object_id.to_vec().into()])?
         .to_array()?;
     rows.into_iter()
         .next()
@@ -1644,7 +1704,7 @@ fn read_reservation(
 ) -> Result<Option<ReservationRow>> {
     let rows: Vec<ReservationSqlRow> = sql
         .exec(
-            "SELECT pub_id,attempt,intent_digest,reserved_bytes,state,expires_at_ms FROM reservations WHERE pub_id=? AND attempt=?",
+            OBJECT_RESERVE_READ_RESERVATION,
             vec![pub_id.to_vec().into(), (attempt as i64).into()],
         )?
         .to_array()?;
@@ -1776,15 +1836,27 @@ fn plan_expired_reservations(
 ) -> Result<PutExpiryPlan> {
     let expired: Vec<ReservationSqlRow> = sql
         .exec(
-            "SELECT pub_id,attempt,intent_digest,reserved_bytes,state,expires_at_ms FROM reservations WHERE state=0 AND expires_at_ms<=? ORDER BY pub_id,attempt",
+            OBJECT_RESERVE_EXPIRED_RESERVATIONS,
             vec![be(now_do_ms).into()],
         )?
         .to_array()?;
+    let mut expired = expired
+        .into_iter()
+        .map(|row| {
+            Ok((
+                id(row.pub_id, "expired reservation")?,
+                u32_sql(row.attempt, "expired reservation attempt")?,
+                row.reserved_bytes,
+            ))
+        })
+        .collect::<Result<Vec<([u8; 16], u32, Vec<u8>)>>>()?;
+    // The hydrated model visits the BTreeMap in key order. Sorting the bounded
+    // expired set in Rust preserves which reservation owns a corrupt shared
+    // upload binding without asking SQLite for a temporary sort.
+    expired.sort_unstable_by_key(|(pub_id, attempt, _)| (*pub_id, *attempt));
     let mut plan = PutExpiryPlan::default();
-    for row in expired {
-        let pub_id = id(row.pub_id, "expired reservation")?;
-        let attempt = u32_sql(row.attempt, "expired reservation attempt")?;
-        let reserved_bytes = u64be(&row.reserved_bytes)?;
+    for (pub_id, attempt, reserved_bytes) in expired {
+        let reserved_bytes = u64be(&reserved_bytes)?;
         let uploads = reservation_children(sql, "reservation_uploads", pub_id, attempt)?;
         let pins = reservation_children(sql, "reservation_pins", pub_id, attempt)?;
         let mut live_bytes = 0u64;
@@ -1802,36 +1874,27 @@ fn plan_expired_reservations(
                 live_bytes = live_bytes.saturating_add(object.bytes);
                 continue;
             }
-            let binding_matches = binding.as_ref().is_some_and(|binding| {
-                binding.pub_id == Some(pub_id)
-                    && binding.attempt == attempt
-                    && binding.object_type == object.object_type
-                    && binding.bytes == object.bytes
-                    && binding.wire_b3 == object.wire_b3
-            });
-            if matches!(object.state, ObjectState::UploadPending)
-                && object.pin_count == 0
-                && binding_matches
+            let reservation = ReservationRow {
+                pub_id,
+                attempt,
+                intent_digest: [0; 32],
+                bytes: reserved_bytes,
+                pins: Vec::new(),
+                upload_ids: Vec::new(),
+                state: 0,
+                expires_do_ms: 0,
+            };
+            if let Some(entry) = expired_reservation_delete_entry(
+                account_generation,
+                &reservation,
+                object_id,
+                object,
+                binding.as_ref(),
+            )
+            .map_err(|_| err("expired reservation state is corrupt"))?
             {
-                let mut material = Vec::with_capacity(96);
-                material.extend_from_slice(b"engram/delete-token/expired-reservation");
-                material.extend_from_slice(&account_generation.to_le_bytes());
-                material.extend_from_slice(&pub_id);
-                material.extend_from_slice(&attempt.to_le_bytes());
-                material.extend_from_slice(&object_id);
-                material.extend_from_slice(&object.wire_b3);
-                let delete_token = blake3::hash(&material).as_bytes()[..16].try_into().unwrap();
                 object.state = ObjectState::DeletePending;
-                plan.delete_queue.insert(
-                    object_id,
-                    DeleteQueueEntry {
-                        account_generation,
-                        delete_token,
-                        object_type: object.object_type,
-                        bytes: object.bytes,
-                        wire_b3: object.wire_b3,
-                    },
-                );
+                plan.delete_queue.insert(object_id, entry);
             }
         }
         for object_id in pins {
@@ -1848,7 +1911,7 @@ fn plan_expired_reservations(
         }
         plan.freed_bytes = plan
             .freed_bytes
-            .saturating_add(reserved_bytes.saturating_sub(live_bytes));
+            .saturating_add(expired_reservation_refund(reserved_bytes, live_bytes));
         plan.reservations.push((pub_id, attempt));
     }
     Ok(plan)
@@ -1875,11 +1938,152 @@ fn apply_expiry_plan(sql: &SqlStorage, plan: &PutExpiryPlan) -> Result<()> {
     for (pub_id, attempt) in &plan.reservations {
         exec(
             sql,
-            "UPDATE reservations SET state=3 WHERE pub_id=? AND attempt=?",
+            OBJECT_RESERVE_EXPIRE_RESERVATION,
             vec![pub_id.to_vec().into(), (*attempt as i64).into()],
         )?;
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct ObjectReserveExpiryEffect {
+    freed_bytes: u64,
+    released_pins: bool,
+    rows_written: u64,
+}
+
+fn apply_object_reserve_expiry(
+    sql: &SqlStorage,
+    account_generation: u32,
+    now_do_ms: u64,
+) -> Result<ObjectReserveExpiryEffect> {
+    let expired: Vec<ReservationSqlRow> = sql
+        .exec(
+            OBJECT_RESERVE_EXPIRED_RESERVATIONS,
+            vec![be(now_do_ms).into()],
+        )?
+        .to_array()?;
+    let mut expired = expired
+        .into_iter()
+        .map(|row| {
+            Ok((
+                id(row.pub_id, "expired reservation")?,
+                u32_sql(row.attempt, "expired reservation attempt")?,
+                id(row.intent_digest, "expired reservation intent")?,
+                u64be(&row.reserved_bytes)?,
+                u64be(&row.expires_at_ms)?,
+            ))
+        })
+        .collect::<Result<Vec<([u8; 16], u32, [u8; 32], u64, u64)>>>()?;
+    expired.sort_unstable_by_key(|(pub_id, attempt, _, _, _)| (*pub_id, *attempt));
+    let mut effect = ObjectReserveExpiryEffect::default();
+    let live_bytes_query = format!(
+        "SELECT COALESCE(SUM({}),0) AS count FROM reservation_uploads AS u JOIN objects AS o ON o.object_id=u.object_id WHERE u.pub_id=?1 AND u.attempt=?2 AND o.state=1",
+        sql_blob_u64_expression("o.wire_bytes")
+    );
+    for (pub_id, attempt, intent_digest, reserved_bytes, expires_do_ms) in expired {
+        let live_bytes = query_count(
+            sql,
+            &live_bytes_query,
+            vec![pub_id.to_vec().into(), (attempt as i64).into()],
+        )?;
+        let reservation = ReservationRow {
+            pub_id,
+            attempt,
+            intent_digest,
+            bytes: reserved_bytes,
+            pins: Vec::new(),
+            upload_ids: Vec::new(),
+            state: 0,
+            expires_do_ms,
+        };
+        let mut after_ordinal = -1i64;
+        loop {
+            let candidates: Vec<ObjectReserveExpiryCandidateSqlRow> = sql
+                .exec(
+                    OBJECT_RESERVE_EXPIRY_PENDING_BATCH,
+                    vec![
+                        pub_id.to_vec().into(),
+                        (attempt as i64).into(),
+                        after_ordinal.into(),
+                    ],
+                )?
+                .to_array()?;
+            if candidates.is_empty() {
+                break;
+            }
+            for candidate in candidates {
+                if candidate.ordinal <= after_ordinal {
+                    return Err(err("expired reservation upload ordinal is not monotonic"));
+                }
+                after_ordinal = candidate.ordinal;
+                let object_id = id(candidate.object_id.clone(), "expired upload object")?;
+                let row = ObjectSqlRow {
+                    object_id: candidate.object_id,
+                    object_type: candidate.object_type,
+                    state: candidate.state,
+                    wire_bytes: candidate.wire_bytes,
+                    wire_b3: candidate.wire_b3,
+                    upload_seq: candidate.upload_seq,
+                    pin_count: candidate.pin_count,
+                    quarantined_at_ms: candidate.quarantined_at_ms,
+                    q_plan_digest: candidate.q_plan_digest,
+                    binding: candidate.binding,
+                };
+                let (_, mut object, binding) = object_from_sql_row(row)?;
+                let Some(entry) = expired_reservation_delete_entry(
+                    account_generation,
+                    &reservation,
+                    object_id,
+                    &object,
+                    binding.as_ref(),
+                )
+                .map_err(|_| err("expired reservation state is corrupt"))?
+                else {
+                    continue;
+                };
+                object.state = ObjectState::DeletePending;
+                write_object(sql, object_id, &object, binding.as_ref())?;
+                exec(
+                    sql,
+                    "INSERT OR REPLACE INTO pending_r2_delete(object_id,token,object_type,wire_b3,account_generation,wire_bytes) VALUES(?,?,?,?,?,?)",
+                    vec![
+                        object_id.to_vec().into(),
+                        entry.delete_token.to_vec().into(),
+                        (entry.object_type as i64).into(),
+                        entry.wire_b3.to_vec().into(),
+                        (entry.account_generation as i64).into(),
+                        be(entry.bytes).into(),
+                    ],
+                )?;
+                effect.rows_written = effect.rows_written.saturating_add(2);
+            }
+        }
+        let has_pins = row_exists(
+            sql,
+            "SELECT EXISTS(SELECT 1 FROM reservation_pins WHERE pub_id=?1 AND attempt=?2 LIMIT 1) AS present",
+            vec![pub_id.to_vec().into(), (attempt as i64).into()],
+        )?;
+        if has_pins {
+            exec(
+                sql,
+                OBJECT_RESERVE_RELEASE_EXPIRED_PINS,
+                vec![pub_id.to_vec().into(), (attempt as i64).into()],
+            )?;
+            effect.released_pins = true;
+            effect.rows_written = effect.rows_written.saturating_add(1);
+        }
+        exec(
+            sql,
+            OBJECT_RESERVE_EXPIRE_RESERVATION,
+            vec![pub_id.to_vec().into(), (attempt as i64).into()],
+        )?;
+        effect.freed_bytes = effect
+            .freed_bytes
+            .saturating_add(expired_reservation_refund(reserved_bytes, live_bytes));
+        effect.rows_written = effect.rows_written.saturating_add(1);
+    }
+    Ok(effect)
 }
 
 fn decode_account_state_json<T: for<'a> Deserialize<'a>>(value: &str, label: &str) -> Result<T> {
@@ -2911,6 +3115,317 @@ pub async fn process_device_auth(
         .await?;
     let outcome = outcome.borrow_mut().take();
     outcome.ok_or_else(|| err("device-auth transaction produced no outcome"))
+}
+
+type ObjectReserveOutcome = std::result::Result<CommittedObjectReserve, GatewayError>;
+
+fn stage_object_reserve_children(
+    sql: &SqlStorage,
+    request: &engram_core::cloud::gateway::ObjectReserveRequest,
+) -> Result<()> {
+    for (ordinal, object_id) in request.pins.iter().enumerate() {
+        exec(
+            sql,
+            "INSERT INTO reservation_pins(pub_id,attempt,ordinal,object_id) VALUES(?1,?2,?3,?4)",
+            vec![
+                request.pub_id.to_vec().into(),
+                (request.attempt as i64).into(),
+                (ordinal as i64).into(),
+                object_id.to_vec().into(),
+            ],
+        )?;
+    }
+    for (ordinal, object_id) in request.upload_ids.iter().enumerate() {
+        exec(
+            sql,
+            "INSERT INTO reservation_uploads(pub_id,attempt,ordinal,object_id) VALUES(?1,?2,?3,?4)",
+            vec![
+                request.pub_id.to_vec().into(),
+                (request.attempt as i64).into(),
+                (ordinal as i64).into(),
+                object_id.to_vec().into(),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Admit a reservation and its expiry sweep in one Durable Object storage
+/// transaction. The staged child rows let every set predicate use the existing
+/// reservation indexes; a typed refusal returns an error from the callback so
+/// the transaction rolls the staging and sweep back together.
+pub async fn process_object_reserve(
+    state: &State,
+    req: &SignedReq,
+    op_body: &[u8],
+    platform_now_ms: u64,
+    mut meter: MeterDelta,
+    meter_now_ms: i64,
+) -> Result<ObjectReserveOutcome> {
+    let storage = state.storage();
+    let sql = storage.sql();
+    let req = req.clone();
+    let op_body = op_body.to_vec();
+    let outcome: Rc<RefCell<Option<ObjectReserveOutcome>>> = Rc::new(RefCell::new(None));
+    let transaction_outcome = Rc::clone(&outcome);
+    let transaction_result = storage
+        .transaction(move |_txn| async move {
+            prepare_narrow_schema(&sql)?;
+            let Some(roster) = load_or_rebuild_roster(&sql)? else {
+                *transaction_outcome.borrow_mut() =
+                    Some(Err(GatewayError::Precondition("no account")));
+                return Ok(());
+            };
+            let mut register = read_register_state(&sql)?;
+            let mut mint_state = match read_mint_state(&sql)? {
+                Some(state) => Some(state),
+                None => backfill_mint_state(&sql)?,
+            };
+            if let Some(mint) = mint_state.as_ref() {
+                if mint.account_generation != register.account_generation
+                    || mint.purging != register.purging
+                    || mint.reseed_inventory_pending != register.reseed_inventory_pending
+                {
+                    return Err(err("object reserve fence register disagrees with mint state"));
+                }
+                register.last_do_ms = register.last_do_ms.max(mint.last_do_ms);
+            }
+            let now_do_ms = register.last_do_ms.max(platform_now_ms);
+            let nonce_seen = row_exists(
+                &sql,
+                "SELECT EXISTS(SELECT 1 FROM nonces WHERE nonce=?1 LIMIT 1) AS present",
+                vec![req.nonce.to_vec().into()],
+            )?;
+            let reseed_unconfirmed = row_exists(
+                &sql,
+                "SELECT EXISTS(SELECT 1 FROM reseed_unconfirmed LIMIT 1) AS present",
+                vec![],
+            )?;
+            let session_reseed_unacked = row_exists(
+                &sql,
+                "SELECT EXISTS(SELECT 1 FROM session_reseed_unacked LIMIT 1) AS present",
+                vec![],
+            )?;
+            if let Err(error) = verify_object_reserve_envelope_fences(
+                &req,
+                now_do_ms,
+                register.account_generation,
+                nonce_seen,
+                register.purging,
+                register.reseed_inventory_pending
+                    || reseed_unconfirmed
+                    || session_reseed_unacked,
+            ) {
+                *transaction_outcome.borrow_mut() = Some(Err(error));
+                return Ok(());
+            }
+            if let Err(error) = verify_object_reserve_authorization(
+                &req,
+                &op_body,
+                &roster,
+                register.account_generation,
+            ) {
+                *transaction_outcome.borrow_mut() = Some(Err(error));
+                return Ok(());
+            }
+
+            let expiry_effect =
+                apply_object_reserve_expiry(&sql, register.account_generation, now_do_ms)?;
+            let (expiry_pin_generation, expiry_gc_generation) = if expiry_effect.released_pins {
+                let Some(pin_generation) = register.pin_generation.checked_add(1) else {
+                    *transaction_outcome.borrow_mut() = Some(Err(GatewayError::Precondition(
+                        "pin generation exhausted",
+                    )));
+                    return Err(err("object reserve expiry pin generation refused"));
+                };
+                let Some(gc_generation) = register.gc_protection_generation.checked_add(1) else {
+                    *transaction_outcome.borrow_mut() = Some(Err(GatewayError::Precondition(
+                        "protection generation exhausted",
+                    )));
+                    return Err(err("object reserve expiry protection generation refused"));
+                };
+                (pin_generation, gc_generation)
+            } else {
+                (register.pin_generation, register.gc_protection_generation)
+            };
+            register.last_do_ms = now_do_ms;
+            register.used_bytes = register
+                .used_bytes
+                .saturating_sub(expiry_effect.freed_bytes);
+            register.pin_generation = expiry_pin_generation;
+            register.gc_protection_generation = expiry_gc_generation;
+
+            let request = match parse_object_reserve_request(&op_body) {
+                Ok(request) => request,
+                Err(error) => {
+                    *transaction_outcome.borrow_mut() = Some(Err(error));
+                    return Err(err("object reserve refused after expiry staging"));
+                }
+            };
+            let existing = read_reservation(&sql, request.pub_id, request.attempt)?;
+            if existing.is_none() {
+                stage_object_reserve_children(&sql, &request)?;
+            }
+            let intent_mismatches = query_count(
+                &sql,
+                OBJECT_RESERVE_INTENT_MISMATCH_COUNT,
+                vec![
+                    request.pub_id.to_vec().into(),
+                    request.intent_digest.to_vec().into(),
+                ],
+            )?;
+            let pin_refusal = if existing.is_some() {
+                None
+            } else {
+                match object_reserve_refusal_reason(
+                    &sql,
+                    OBJECT_RESERVE_PIN_REFUSAL,
+                    request.pub_id,
+                    request.attempt,
+                )? {
+                    None => None,
+                    Some(1) => Some(ObjectReservePinRefusal::DeletePendingReuse),
+                    Some(2) => Some(ObjectReservePinRefusal::WrongType),
+                    Some(3) => Some(ObjectReservePinRefusal::Refused),
+                    Some(_) => return Err(err("invalid object reserve pin refusal")),
+                }
+            };
+            let upload_refusal = if existing.is_some() {
+                None
+            } else {
+                match object_reserve_refusal_reason(
+                    &sql,
+                    OBJECT_RESERVE_UPLOAD_REFUSAL,
+                    request.pub_id,
+                    request.attempt,
+                )? {
+                    None => None,
+                    Some(1) => Some(ObjectReserveUploadRefusal::CannotReuse),
+                    Some(2) => Some(ObjectReserveUploadRefusal::DeletePendingReuse),
+                    Some(_) => return Err(err("invalid object reserve upload refusal")),
+                }
+            };
+            let pin_counts_available = existing.is_some()
+                || query_count(
+                    &sql,
+                    OBJECT_RESERVE_PIN_OVERFLOW_COUNT,
+                    vec![
+                        request.pub_id.to_vec().into(),
+                        (request.attempt as i64).into(),
+                    ],
+                )? == 0;
+            let input = ObjectReserveFenceInput {
+                existing: existing
+                    .as_ref()
+                    .map(|row| (row.intent_digest, row.state)),
+                pub_id_intent_matches: intent_mismatches == 0,
+                pin_refusal,
+                upload_refusal,
+                pin_counts_available,
+                used_bytes: register.used_bytes,
+                quota_bytes: register.quota_bytes,
+                pin_generation: register.pin_generation,
+                gc_protection_generation: register.gc_protection_generation,
+            };
+            let committed = match verify_object_reserve_fences(&input, &request, now_do_ms) {
+                Ok(ObjectReserveTransition::Existing(state)) => {
+                    CommittedObjectReserve::ReservationState(state)
+                }
+                Ok(ObjectReserveTransition::Create {
+                    used_bytes,
+                    pin_generation,
+                    gc_protection_generation,
+                    expires_do_ms,
+                }) => {
+                    exec(
+                        &sql,
+                        OBJECT_RESERVE_INCREMENT_PINS,
+                        vec![
+                            request.pub_id.to_vec().into(),
+                            (request.attempt as i64).into(),
+                        ],
+                    )?;
+                    exec(
+                        &sql,
+                        "INSERT INTO reservations(pub_id,attempt,intent_digest,reserved_bytes,state,expires_at_ms) VALUES(?1,?2,?3,?4,0,?5)",
+                        vec![
+                            request.pub_id.to_vec().into(),
+                            (request.attempt as i64).into(),
+                            request.intent_digest.to_vec().into(),
+                            be(request.bytes).into(),
+                            be(expires_do_ms).into(),
+                        ],
+                    )?;
+                    register.used_bytes = used_bytes;
+                    register.pin_generation = pin_generation;
+                    register.gc_protection_generation = gc_protection_generation;
+                    CommittedObjectReserve::Reserved
+                }
+                Err(error) => {
+                    *transaction_outcome.borrow_mut() = Some(Err(error));
+                    return Err(err("object reserve refused after expiry staging"));
+                }
+            };
+
+            if let Some(mint) = mint_state.as_mut() {
+                mint.last_do_ms = now_do_ms;
+                write_mint_state(&sql, mint)?;
+            }
+            exec(
+                &sql,
+                "INSERT INTO nonces(nonce,expires_at_ms) VALUES(?1,?2)",
+                vec![req.nonce.to_vec().into(), be(req.expiry_do_ms).into()],
+            )?;
+            exec(
+                &sql,
+                "DELETE FROM nonces WHERE expires_at_ms<=?1",
+                vec![be(now_do_ms).into()],
+            )?;
+            meter.do_sql_rows_written = meter.do_sql_rows_written.saturating_add(
+                (request.pins.len() + request.upload_ids.len()) as u64
+                    + expiry_effect.rows_written
+                    + 4,
+            );
+            let mut facts = Vec::new();
+            for folded in metering::fold_storage(
+                &mut register.usage_fold,
+                register.used_bytes,
+                meter_now_ms,
+            ) {
+                facts.push(metering::fact_for(
+                    roster.account_id,
+                    UsageResource::R2StorageByteHours,
+                    folded.quantity,
+                    folded.period_start_ms,
+                    meter_now_ms,
+                    UsageFactKind::Emission,
+                    None,
+                    folded.reason,
+                ));
+            }
+            facts.extend(counted_facts(roster.account_id, meter, meter_now_ms));
+            exec(
+                &sql,
+                "INSERT OR REPLACE INTO registers(id,payload) VALUES(1,?1)",
+                vec![encode(&register)?.into()],
+            )?;
+            write_usage_facts_fail_open(&sql, &facts);
+            *transaction_outcome.borrow_mut() = Some(Ok(committed));
+            Ok(())
+        })
+        .await;
+    let outcome = outcome.borrow_mut().take();
+    match outcome {
+        Some(Err(error)) => Ok(Err(error)),
+        Some(Ok(committed)) => {
+            transaction_result?;
+            Ok(Ok(committed))
+        }
+        None => {
+            transaction_result?;
+            Err(err("object reserve transaction produced no outcome"))
+        }
+    }
 }
 
 fn head_cas_query_args(request: &HeadCasRequest) -> Vec<SqlStorageValue> {
@@ -5777,6 +6292,77 @@ mod tests {
                 .to_ascii_uppercase()
                 .contains("SCAN OBJECTS"),
             "plan guard must detect a full object-table scan"
+        );
+    }
+
+    #[test]
+    fn object_reserve_predicates_use_indexed_plans_without_temp_sorts() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE objects(object_id BLOB PRIMARY KEY, object_type INTEGER, state INTEGER, wire_bytes BLOB, wire_b3 BLOB, upload_seq BLOB, pin_count INTEGER, quarantined_at_ms BLOB, q_plan_digest BLOB, binding BLOB);\
+                 CREATE TABLE retired_ids(object_id BLOB PRIMARY KEY);\
+                 CREATE TABLE reservations(pub_id BLOB, attempt INTEGER, intent_digest BLOB, reserved_bytes BLOB, state INTEGER, expires_at_ms BLOB, PRIMARY KEY(pub_id,attempt));\
+                 CREATE INDEX reservations_by_expiry ON reservations(state,expires_at_ms);\
+                 CREATE TABLE reservation_pins(pub_id BLOB, attempt INTEGER, ordinal INTEGER, object_id BLOB, PRIMARY KEY(pub_id,attempt,ordinal));\
+                 CREATE INDEX reservation_pins_by_reservation_object ON reservation_pins(pub_id,attempt,object_id);\
+                 CREATE TABLE reservation_uploads(pub_id BLOB, attempt INTEGER, ordinal INTEGER, object_id BLOB, PRIMARY KEY(pub_id,attempt,ordinal));\
+                 CREATE INDEX reservation_uploads_by_reservation_object ON reservation_uploads(pub_id,attempt,object_id);",
+            )
+            .unwrap();
+        let predicates = [
+            ("read_reservation", OBJECT_RESERVE_READ_RESERVATION),
+            ("read_object", OBJECT_RESERVE_READ_OBJECT),
+            ("intent_mismatch", OBJECT_RESERVE_INTENT_MISMATCH_COUNT),
+            ("pin_refusal", OBJECT_RESERVE_PIN_REFUSAL),
+            ("upload_refusal", OBJECT_RESERVE_UPLOAD_REFUSAL),
+            ("pin_overflow", OBJECT_RESERVE_PIN_OVERFLOW_COUNT),
+            ("increment_pins", OBJECT_RESERVE_INCREMENT_PINS),
+            ("expired_reservations", OBJECT_RESERVE_EXPIRED_RESERVATIONS),
+            ("expire_reservation", OBJECT_RESERVE_EXPIRE_RESERVATION),
+            (
+                "expiry_pins",
+                "SELECT pub_id,attempt,object_id FROM reservation_pins WHERE pub_id=?1 AND attempt=?2 ORDER BY ordinal",
+            ),
+            (
+                "expiry_uploads",
+                "SELECT pub_id,attempt,object_id FROM reservation_uploads WHERE pub_id=?1 AND attempt=?2 ORDER BY ordinal",
+            ),
+            (
+                "expiry_live_bytes",
+                &format!(
+                    "SELECT COALESCE(SUM({}),0) AS count FROM reservation_uploads AS u JOIN objects AS o ON o.object_id=u.object_id WHERE u.pub_id=?1 AND u.attempt=?2 AND o.state=1",
+                    sql_blob_u64_expression("o.wire_bytes")
+                ),
+            ),
+            ("expiry_pending_batch", OBJECT_RESERVE_EXPIRY_PENDING_BATCH),
+            (
+                "expiry_has_pins",
+                "SELECT EXISTS(SELECT 1 FROM reservation_pins WHERE pub_id=?1 AND attempt=?2 LIMIT 1) AS present",
+            ),
+            (
+                "expiry_release_pins",
+                OBJECT_RESERVE_RELEASE_EXPIRED_PINS,
+            ),
+        ];
+        for (name, query) in predicates {
+            let plan = explain_plan(&connection, query);
+            eprintln!("object_reserve predicate {name}: {}", plan.join(" | "));
+            let normalized = plan.join(" ").to_ascii_uppercase();
+            assert!(!normalized.contains("SCAN OBJECTS"), "{name}: {plan:?}");
+            assert!(!normalized.contains("TEMP B-TREE"), "{name}: {plan:?}");
+        }
+
+        let deliberately_unindexed = explain_plan(
+            &connection,
+            "SELECT COUNT(*) FROM objects WHERE object_type=?1",
+        );
+        assert!(
+            deliberately_unindexed
+                .join(" ")
+                .to_ascii_uppercase()
+                .contains("SCAN OBJECTS"),
+            "object-reserve plan guard must detect a full object-table scan"
         );
     }
 

@@ -73,6 +73,18 @@ pub struct HeadCasPersistence {
     pub pin_counts: Vec<i64>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct ObjectReservePersistence {
+    pub reservation_state: i64,
+    pub reserved_bytes: u64,
+    pub reservation_pin_rows: i64,
+    pub reservation_upload_rows: i64,
+    pub used_bytes: u64,
+    pub pin_counts: Vec<i64>,
+    pub object_states: Vec<i64>,
+    pub pending_delete_rows: i64,
+}
+
 pub enum RuntimeAvailability {
     Available(PathBuf),
     Missing(String),
@@ -275,6 +287,58 @@ impl WorkerHarness {
     /// Append a valid control record directly while deliberately retaining the
     /// roster projection at its prior head. The next cold DeviceAuth request
     /// must detect that mismatch and rebuild from the control chain.
+    pub fn read_object_reserve_persistence(
+        &mut self,
+        pub_id: [u8; 16],
+        attempt: u32,
+        pins: &[[u8; 16]],
+        objects: &[[u8; 16]],
+    ) -> Result<ObjectReservePersistence, String> {
+        self.stop_worker();
+        let result =
+            read_object_reserve_persistence(&self.persist_dir, pub_id, attempt, pins, objects);
+        let restart = self.spawn_worker();
+        match (result, restart) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        }
+    }
+
+    pub fn set_object_reserve_object_field(
+        &mut self,
+        object_id: [u8; 16],
+        field: &str,
+        value: i64,
+    ) -> Result<(), String> {
+        self.stop_worker();
+        let result = update_object_field(&self.persist_dir, object_id, field, value);
+        let restart = self.spawn_worker();
+        result.and(restart)
+    }
+
+    pub fn set_object_reserve_register(
+        &mut self,
+        locator: [u8; 16],
+        field: &str,
+        value: u64,
+    ) -> Result<(), String> {
+        self.stop_worker();
+        let result = update_object_reserve_register(&self.persist_dir, locator, field, value);
+        let restart = self.spawn_worker();
+        result.and(restart)
+    }
+
+    pub fn retire_object_id_for_reserve(
+        &mut self,
+        locator: [u8; 16],
+        object_id: [u8; 16],
+    ) -> Result<(), String> {
+        self.stop_worker();
+        let result = insert_retired_object_id(&self.persist_dir, locator, object_id);
+        let restart = self.spawn_worker();
+        result.and(restart)
+    }
+
     pub fn append_control_record_leaving_roster_projection_stale(
         &mut self,
         account_id: [u8; 16],
@@ -1081,6 +1145,280 @@ fn read_head_cas_persistence(
         });
     }
     result.ok_or_else(|| "head CAS reservation was not found in local persistence".into())
+}
+
+fn read_object_reserve_persistence(
+    persist_dir: &Path,
+    pub_id: [u8; 16],
+    attempt: u32,
+    pins: &[[u8; 16]],
+    objects: &[[u8; 16]],
+) -> Result<ObjectReservePersistence, String> {
+    let mut files = Vec::new();
+    collect_files(persist_dir, &mut files)?;
+    let mut result = None;
+    for file in files {
+        let connection = match Connection::open_with_flags(
+            &file,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            Ok(connection) => connection,
+            Err(_) => continue,
+        };
+        let has_reservations = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='reservations')",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            != 0;
+        if !has_reservations {
+            continue;
+        }
+        let reservation = connection
+            .query_row(
+                "SELECT state,reserved_bytes FROM reservations WHERE pub_id=?1 AND attempt=?2",
+                params![pub_id.to_vec(), attempt as i64],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()
+            .map_err(|error| format!("read object reserve row: {error}"))?;
+        let Some((reservation_state, reserved_bytes)) = reservation else {
+            continue;
+        };
+        if result.is_some() {
+            return Err("object reserve row matched more than one local database".into());
+        }
+        let reserved_bytes = reserved_bytes
+            .try_into()
+            .map(u64::from_be_bytes)
+            .map_err(|_| "object reserve byte count has wrong width".to_string())?;
+        let reservation_pin_rows = connection
+            .query_row(
+                "SELECT COUNT(*) FROM reservation_pins WHERE pub_id=?1 AND attempt=?2",
+                params![pub_id.to_vec(), attempt as i64],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("count object reserve pins: {error}"))?;
+        let reservation_upload_rows = connection
+            .query_row(
+                "SELECT COUNT(*) FROM reservation_uploads WHERE pub_id=?1 AND attempt=?2",
+                params![pub_id.to_vec(), attempt as i64],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("count object reserve uploads: {error}"))?;
+        let register_payload: Vec<u8> = connection
+            .query_row("SELECT payload FROM registers WHERE id=1", [], |row| {
+                row.get(0)
+            })
+            .map_err(|error| format!("read object reserve register: {error}"))?;
+        let register: Value = serde_json::from_slice(&register_payload)
+            .map_err(|error| format!("decode object reserve register: {error}"))?;
+        let used_bytes = register["used_bytes"]
+            .as_u64()
+            .ok_or_else(|| "object reserve register has no used_bytes".to_string())?;
+        let pin_counts = pins
+            .iter()
+            .map(|object_id| {
+                connection
+                    .query_row(
+                        "SELECT pin_count FROM objects WHERE object_id=?1",
+                        params![object_id.to_vec()],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .map_err(|error| format!("read object reserve pin count: {error}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let object_states = objects
+            .iter()
+            .map(|object_id| {
+                connection
+                    .query_row(
+                        "SELECT state FROM objects WHERE object_id=?1",
+                        params![object_id.to_vec()],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .map_err(|error| format!("read object reserve object state: {error}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let pending_delete_rows = connection
+            .query_row("SELECT COUNT(*) FROM pending_r2_delete", [], |row| {
+                row.get(0)
+            })
+            .map_err(|error| format!("count object reserve delete rows: {error}"))?;
+        result = Some(ObjectReservePersistence {
+            reservation_state,
+            reserved_bytes,
+            reservation_pin_rows,
+            reservation_upload_rows,
+            used_bytes,
+            pin_counts,
+            object_states,
+            pending_delete_rows,
+        });
+    }
+    result.ok_or_else(|| "object reserve row was not found in local persistence".into())
+}
+
+fn update_object_field(
+    persist_dir: &Path,
+    object_id: [u8; 16],
+    field: &str,
+    value: i64,
+) -> Result<(), String> {
+    if !matches!(field, "state" | "pin_count" | "object_type") {
+        return Err("unsupported object reserve field".into());
+    }
+    let mut files = Vec::new();
+    collect_files(persist_dir, &mut files)?;
+    let mut updated = 0usize;
+    for file in files {
+        let connection = match Connection::open_with_flags(
+            &file,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            Ok(connection) => connection,
+            Err(_) => continue,
+        };
+        let query = format!("UPDATE objects SET {field}=?1 WHERE object_id=?2");
+        updated += connection
+            .execute(&query, params![value, object_id.to_vec()])
+            .unwrap_or(0);
+    }
+    if updated == 1 {
+        Ok(())
+    } else {
+        Err(format!(
+            "expected exactly one object reserve row update, updated {updated}"
+        ))
+    }
+}
+
+fn update_object_reserve_register(
+    persist_dir: &Path,
+    locator: [u8; 16],
+    field: &str,
+    value: u64,
+) -> Result<(), String> {
+    if !matches!(
+        field,
+        "used_bytes" | "quota_bytes" | "pin_generation" | "gc_protection_generation"
+    ) {
+        return Err("unsupported object reserve register field".into());
+    }
+    let mut files = Vec::new();
+    collect_files(persist_dir, &mut files)?;
+    let mut updated = 0usize;
+    for file in files {
+        let connection = match Connection::open_with_flags(
+            &file,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            Ok(connection) => connection,
+            Err(_) => continue,
+        };
+        let has_registers = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='registers')",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            != 0;
+        if !has_registers {
+            continue;
+        }
+        let owns_locator = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM objects WHERE object_id=?1)",
+                params![locator.to_vec()],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            != 0;
+        if !owns_locator {
+            continue;
+        }
+        let payload = connection
+            .query_row("SELECT payload FROM registers WHERE id=1", [], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })
+            .optional()
+            .map_err(|error| format!("read object reserve register for update: {error}"))?;
+        let Some(payload) = payload else {
+            continue;
+        };
+        let mut register: Value = serde_json::from_slice(&payload)
+            .map_err(|error| format!("decode object reserve register for update: {error}"))?;
+        register[field] = value.into();
+        let payload = serde_json::to_vec(&register)
+            .map_err(|error| format!("encode object reserve register update: {error}"))?;
+        updated += connection
+            .execute(
+                "UPDATE registers SET payload=?1 WHERE id=1",
+                params![payload],
+            )
+            .map_err(|error| format!("update object reserve register: {error}"))?;
+    }
+    if updated == 1 {
+        Ok(())
+    } else {
+        Err(format!(
+            "expected exactly one object reserve register update, updated {updated}"
+        ))
+    }
+}
+
+fn insert_retired_object_id(
+    persist_dir: &Path,
+    locator: [u8; 16],
+    object_id: [u8; 16],
+) -> Result<(), String> {
+    let mut files = Vec::new();
+    collect_files(persist_dir, &mut files)?;
+    let mut inserted = 0usize;
+    for file in files {
+        let connection = match Connection::open_with_flags(
+            &file,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            Ok(connection) => connection,
+            Err(_) => continue,
+        };
+        let has_table = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='retired_ids')",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            != 0;
+        let owns_locator = has_table
+            && connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM objects WHERE object_id=?1)",
+                    params![locator.to_vec()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                != 0;
+        if owns_locator {
+            inserted += connection
+                .execute(
+                    "INSERT OR IGNORE INTO retired_ids(object_id) VALUES(?1)",
+                    params![object_id.to_vec()],
+                )
+                .map_err(|error| format!("insert retired object reserve id: {error}"))?;
+        }
+    }
+    if inserted == 1 {
+        Ok(())
+    } else {
+        Err(format!(
+            "expected one retired object reserve row, inserted {inserted}"
+        ))
+    }
 }
 
 fn poison_object_hydration(

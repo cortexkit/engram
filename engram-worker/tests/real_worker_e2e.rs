@@ -8,10 +8,11 @@ use engram_core::control::{
     bmk_commitment, record_from_bytes, record_hash, record_to_bytes, sign_record, RecordBody,
 };
 use engram_core::envelope::{self, Encoding, ObjectContext, ObjectType};
+use engram_core::signed_req::{req_to_bytes, sign_req, Operation};
 use libtest_mimic::{Arguments, Completion, Failed, Trial};
 use real_worker::{
-    hex, runtime_availability, HeadCasPersistence, R2Fixture, RuntimeAvailability, WorkerClient,
-    WorkerHarness,
+    hex, runtime_availability, HeadCasPersistence, ObjectReservePersistence, R2Fixture,
+    RuntimeAvailability, WorkerClient, WorkerHarness,
 };
 use std::collections::BTreeMap;
 use std::process::ExitCode;
@@ -72,6 +73,91 @@ fn main() -> ExitCode {
             "expired_unfinalized_reservation_removes_bytes_and_refuses_late_put",
             Arc::clone(&fixture),
             expired_unfinalized_reservation_removes_bytes_and_refuses_late_put,
+        ),
+        trial(
+            "narrow_object_reserve_commits_without_hydration_and_accounts_bytes",
+            Arc::clone(&fixture),
+            narrow_object_reserve_commits_without_hydration_and_accounts_bytes,
+        ),
+        trial(
+            "narrow_object_reserve_expiry_preserves_live_bytes_and_releases_pins",
+            Arc::clone(&fixture),
+            narrow_object_reserve_expiry_preserves_live_bytes_and_releases_pins,
+        ),
+        trial(
+            "narrow_object_reserve_refuses_a_malformed_body",
+            Arc::clone(&fixture),
+            narrow_object_reserve_refuses_a_malformed_body,
+        ),
+        trial(
+            "narrow_object_reserve_refuses_a_different_intent",
+            Arc::clone(&fixture),
+            narrow_object_reserve_refuses_a_different_intent,
+        ),
+        trial(
+            "narrow_object_reserve_refuses_a_different_intent_on_a_later_attempt",
+            Arc::clone(&fixture),
+            narrow_object_reserve_refuses_a_different_intent_on_a_later_attempt,
+        ),
+        trial(
+            "narrow_object_reserve_refuses_a_missing_pin",
+            Arc::clone(&fixture),
+            narrow_object_reserve_refuses_a_missing_pin,
+        ),
+        trial(
+            "narrow_object_reserve_refuses_a_delete_pending_pin",
+            Arc::clone(&fixture),
+            narrow_object_reserve_refuses_a_delete_pending_pin,
+        ),
+        trial(
+            "narrow_object_reserve_refuses_a_noncollectible_pin",
+            Arc::clone(&fixture),
+            narrow_object_reserve_refuses_a_noncollectible_pin,
+        ),
+        trial(
+            "narrow_object_reserve_refuses_a_retired_upload_id",
+            Arc::clone(&fixture),
+            narrow_object_reserve_refuses_a_retired_upload_id,
+        ),
+        trial(
+            "narrow_object_reserve_refuses_a_delete_pending_upload_id",
+            Arc::clone(&fixture),
+            narrow_object_reserve_refuses_a_delete_pending_upload_id,
+        ),
+        trial(
+            "narrow_object_reserve_refuses_a_live_nonmanifest_upload_id",
+            Arc::clone(&fixture),
+            narrow_object_reserve_refuses_a_live_nonmanifest_upload_id,
+        ),
+        trial(
+            "narrow_object_reserve_refuses_a_quarantined_upload_id",
+            Arc::clone(&fixture),
+            narrow_object_reserve_refuses_a_quarantined_upload_id,
+        ),
+        trial(
+            "narrow_object_reserve_refuses_quota_exhaustion",
+            Arc::clone(&fixture),
+            narrow_object_reserve_refuses_quota_exhaustion,
+        ),
+        trial(
+            "narrow_object_reserve_refuses_pin_count_exhaustion",
+            Arc::clone(&fixture),
+            narrow_object_reserve_refuses_pin_count_exhaustion,
+        ),
+        trial(
+            "narrow_object_reserve_refuses_quota_accounting_overflow",
+            Arc::clone(&fixture),
+            narrow_object_reserve_refuses_quota_accounting_overflow,
+        ),
+        trial(
+            "narrow_object_reserve_refuses_pin_generation_exhaustion",
+            Arc::clone(&fixture),
+            narrow_object_reserve_refuses_pin_generation_exhaustion,
+        ),
+        trial(
+            "narrow_object_reserve_refuses_protection_generation_exhaustion",
+            Arc::clone(&fixture),
+            narrow_object_reserve_refuses_protection_generation_exhaustion,
         ),
         trial(
             "narrow_head_cas_moves_head_and_finalizes_reservation",
@@ -367,6 +453,22 @@ fn expired_unfinalized_reservation_removes_bytes_and_refuses_late_put(
     // also the first account mutation after the restart above, so it traverses
     // checkout_gateway -> hydrating -> ready through the real entry point.
     account.reserve([0xF3; 16], 0, &[], 0)?;
+    let persistence =
+        harness.read_object_reserve_persistence(RETIREMENT_PUB, 0, &[], &[RETIREMENT_OBJECT])?;
+    assert_equal(
+        persistence,
+        ObjectReservePersistence {
+            reservation_state: 3,
+            reserved_bytes: claimed.len() as u64,
+            reservation_pin_rows: 0,
+            reservation_upload_rows: 1,
+            used_bytes: 0,
+            pin_counts: Vec::new(),
+            object_states: vec![3],
+            pending_delete_rows: 1,
+        },
+        "narrow reserve expiry sweep persistence",
+    )?;
     let state = account.client.state(account.id)?;
     assert_status(&state, 200, "state after reservation expiry sweep")?;
     assert_equal(
@@ -938,6 +1040,362 @@ fn stale_roster_projection_rebuilds_before_rekeyed_device_auth(
     Ok(())
 }
 
+fn narrow_object_reserve_commits_without_hydration_and_accounts_bytes(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x40)?;
+    let carried = [0x11; 16];
+    publish_seed_generation(&mut account, carried, [0x12; 16], [0x13; 16], 0x14)?;
+    let before = account.client.state(account.id)?;
+    assert_status(&before, 200, "state before narrow reserve")?;
+    let before_used = before.json()?["usedBytes"]
+        .as_u64()
+        .ok_or_else(|| "state before narrow reserve has no usedBytes".to_string())?;
+
+    harness.poison_object_hydration(carried)?;
+    let wide_read = account.client.session_reseed_status(account.id)?;
+    if wide_read.status < 500 {
+        return Err(format!(
+            "poisoned wide read unexpectedly returned {}: {}",
+            wide_read.status,
+            wide_read.text()
+        ));
+    }
+
+    let pub_id = [0x15; 16];
+    let upload = [0x16; 16];
+    let response = account.reserve_response(pub_id, 0, [0x17; 32], &[carried], &[upload], 73)?;
+    assert_status(&response, 200, "narrow object reserve")?;
+    assert_equal(
+        response.json()?["ok"].as_str(),
+        Some("reserved"),
+        "narrow object reserve response",
+    )?;
+    let persistence = harness.read_object_reserve_persistence(pub_id, 0, &[carried], &[])?;
+    assert_equal(
+        persistence,
+        ObjectReservePersistence {
+            reservation_state: 0,
+            reserved_bytes: 73,
+            reservation_pin_rows: 1,
+            reservation_upload_rows: 1,
+            used_bytes: before_used + 73,
+            pin_counts: vec![1],
+            object_states: Vec::new(),
+            pending_delete_rows: 0,
+        },
+        "atomic narrow reserve persistence",
+    )
+}
+
+fn narrow_object_reserve_expiry_preserves_live_bytes_and_releases_pins(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x4E)?;
+    let carried = [0xF1; 16];
+    publish_seed_generation(&mut account, carried, [0xF2; 16], [0xF3; 16], 0xF4)?;
+    let manifest = [0xF5; 16];
+    let pub_id = [0xF6; 16];
+    let wire = object_wire_with_type(account.id, manifest, 0xF7, ObjectType::Manifest);
+    account.reserve_with_pins(pub_id, 0, &[carried], &[manifest], wire.len() as u64)?;
+    let upload = account
+        .client
+        .put_object(&hex(&manifest), &wire, 0, Some((pub_id, 0)))?;
+    assert_status(&upload, 200, "live expiry fixture upload")?;
+    let before = account.client.state(account.id)?;
+    assert_status(&before, 200, "state before live expiry sweep")?;
+    let before_used = before.json()?["usedBytes"]
+        .as_u64()
+        .ok_or_else(|| "state before live expiry has no usedBytes".to_string())?;
+    let r2_key = format!("{}/{}", hex(&account.id), hex(&manifest));
+    harness.land_claimed_bytes_and_expire_reservation(&r2_key, &wire, pub_id, 0)?;
+
+    account.reserve([0xF8; 16], 0, &[], 0)?;
+    let persistence =
+        harness.read_object_reserve_persistence(pub_id, 0, &[carried], &[manifest])?;
+    assert_equal(
+        persistence,
+        ObjectReservePersistence {
+            reservation_state: 3,
+            reserved_bytes: wire.len() as u64,
+            reservation_pin_rows: 1,
+            reservation_upload_rows: 1,
+            used_bytes: before_used,
+            pin_counts: vec![0],
+            object_states: vec![1],
+            pending_delete_rows: 0,
+        },
+        "narrow reserve live expiry effects",
+    )
+}
+
+fn narrow_object_reserve_refuses_a_malformed_body(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x3F)?;
+    let op_body = vec![0u8; 69];
+    let request = sign_req(
+        &account.device,
+        account.id,
+        Operation::ObjectReserve,
+        [0; 32],
+        &op_body,
+        [0; 16],
+        account.client.next_nonce(),
+        now_ms().saturating_add(120_000),
+        account.control_head,
+        0,
+    );
+    let request = req_to_bytes(&request);
+    let mut wire = (request.len() as u32).to_le_bytes().to_vec();
+    wire.extend_from_slice(&request);
+    wire.extend_from_slice(&op_body);
+    let refusal = account.client.post_signed_operation(account.id, wire)?;
+    assert_status(&refusal, 400, "malformed narrow reserve body")?;
+    assert_contains(
+        &refusal.text(),
+        "malformed request",
+        "malformed narrow reserve refusal",
+    )
+}
+
+fn narrow_object_reserve_refuses_a_different_intent(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x41)?;
+    let pub_id = [0x21; 16];
+    let first = account.reserve_response(pub_id, 0, [0x22; 32], &[], &[], 1)?;
+    assert_status(&first, 200, "initial reserve intent")?;
+    let refusal = account.reserve_response(pub_id, 0, [0x23; 32], &[], &[], 1)?;
+    assert_status(&refusal, 409, "changed reserve intent")?;
+    assert_contains(
+        &refusal.text(),
+        "pub_id bound to a different intent",
+        "changed reserve intent refusal",
+    )
+}
+
+fn narrow_object_reserve_refuses_a_different_intent_on_a_later_attempt(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x4F)?;
+    let pub_id = [0x28; 16];
+    let first = account.reserve_response(pub_id, 0, [0x29; 32], &[], &[], 1)?;
+    assert_status(&first, 200, "initial reserve attempt intent")?;
+    let refusal = account.reserve_response(pub_id, 1, [0x2A; 32], &[], &[], 1)?;
+    assert_status(&refusal, 409, "later reserve attempt changed intent")?;
+    assert_contains(
+        &refusal.text(),
+        "pub_id bound to a different intent",
+        "later reserve attempt intent refusal",
+    )
+}
+
+fn narrow_object_reserve_refuses_a_missing_pin(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x42)?;
+    let refusal = account.reserve_response([0x31; 16], 0, [0x32; 32], &[[0x33; 16]], &[], 1)?;
+    assert_status(&refusal, 409, "missing reserve pin")?;
+    assert_contains(
+        &refusal.text(),
+        "pin refused",
+        "missing reserve pin refusal",
+    )?;
+    let retry = account.reserve_response([0x31; 16], 0, [0x32; 32], &[], &[], 1)?;
+    assert_status(
+        &retry,
+        200,
+        "reserve retry after rolled-back pin refusal staging",
+    )
+}
+
+fn narrow_object_reserve_refuses_a_delete_pending_pin(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x43)?;
+    let chunk = [0x41; 16];
+    publish_seed_generation(&mut account, chunk, [0x42; 16], [0x43; 16], 0x44)?;
+    harness.set_object_reserve_object_field(chunk, "state", 3)?;
+    let refusal = account.reserve_response([0x45; 16], 0, [0x46; 32], &[chunk], &[], 1)?;
+    assert_status(&refusal, 409, "delete-pending reserve pin")?;
+    assert_contains(
+        &refusal.text(),
+        "delete_pending_reuse",
+        "delete-pending reserve pin refusal",
+    )
+}
+
+fn narrow_object_reserve_refuses_a_noncollectible_pin(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x44)?;
+    let manifest = [0x52; 16];
+    publish_seed_generation(&mut account, [0x51; 16], manifest, [0x53; 16], 0x54)?;
+    let refusal = account.reserve_response([0x55; 16], 0, [0x56; 32], &[manifest], &[], 1)?;
+    assert_status(&refusal, 409, "noncollectible reserve pin")?;
+    assert_contains(
+        &refusal.text(),
+        "reuse pin must be Chunk or Slab typed",
+        "noncollectible reserve pin refusal",
+    )
+}
+
+fn narrow_object_reserve_refuses_a_retired_upload_id(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x45)?;
+    let locator = [0x60; 16];
+    publish_seed_generation(&mut account, locator, [0x64; 16], [0x65; 16], 0x66)?;
+    let object_id = [0x61; 16];
+    harness.retire_object_id_for_reserve(locator, object_id)?;
+    let refusal = account.reserve_response([0x62; 16], 0, [0x63; 32], &[], &[object_id], 1)?;
+    assert_status(&refusal, 409, "retired reserve upload")?;
+    assert_contains(
+        &refusal.text(),
+        "upload id cannot be reused",
+        "retired reserve upload refusal",
+    )
+}
+
+fn narrow_object_reserve_refuses_a_delete_pending_upload_id(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x46)?;
+    let manifest = [0x72; 16];
+    publish_seed_generation(&mut account, [0x71; 16], manifest, [0x73; 16], 0x74)?;
+    harness.set_object_reserve_object_field(manifest, "state", 3)?;
+    let refusal = account.reserve_response([0x75; 16], 0, [0x76; 32], &[], &[manifest], 1)?;
+    assert_status(&refusal, 409, "delete-pending reserve upload")?;
+    assert_contains(
+        &refusal.text(),
+        "delete_pending_reuse",
+        "delete-pending reserve upload refusal",
+    )
+}
+
+fn narrow_object_reserve_refuses_a_live_nonmanifest_upload_id(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x47)?;
+    let chunk = [0x81; 16];
+    publish_seed_generation(&mut account, chunk, [0x82; 16], [0x83; 16], 0x84)?;
+    let refusal = account.reserve_response([0x85; 16], 0, [0x86; 32], &[], &[chunk], 1)?;
+    assert_status(&refusal, 409, "live nonmanifest reserve upload")?;
+    assert_contains(
+        &refusal.text(),
+        "upload id cannot be reused",
+        "live nonmanifest reserve upload refusal",
+    )
+}
+
+fn narrow_object_reserve_refuses_a_quarantined_upload_id(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x48)?;
+    let manifest = [0x92; 16];
+    publish_seed_generation(&mut account, [0x91; 16], manifest, [0x93; 16], 0x94)?;
+    harness.set_object_reserve_object_field(manifest, "state", 2)?;
+    let refusal = account.reserve_response([0x95; 16], 0, [0x96; 32], &[], &[manifest], 1)?;
+    assert_status(&refusal, 409, "quarantined reserve upload")?;
+    assert_contains(
+        &refusal.text(),
+        "upload id cannot be reused",
+        "quarantined reserve upload refusal",
+    )
+}
+
+fn narrow_object_reserve_refuses_quota_exhaustion(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x49)?;
+    let refusal = account.reserve_response([0xA1; 16], 0, [0xA2; 32], &[], &[], 11 << 30)?;
+    assert_status(&refusal, 409, "reserve quota exhaustion")?;
+    assert_contains(&refusal.text(), "quota exceeded", "reserve quota refusal")
+}
+
+fn narrow_object_reserve_refuses_pin_count_exhaustion(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x4A)?;
+    let chunk = [0xB1; 16];
+    publish_seed_generation(&mut account, chunk, [0xB2; 16], [0xB3; 16], 0xB4)?;
+    harness.set_object_reserve_object_field(chunk, "pin_count", u32::MAX as i64)?;
+    let refusal = account.reserve_response([0xB5; 16], 0, [0xB6; 32], &[chunk], &[], 1)?;
+    assert_status(&refusal, 409, "reserve pin count exhaustion")?;
+    assert_contains(
+        &refusal.text(),
+        "pin count exhausted",
+        "reserve pin count refusal",
+    )
+}
+
+fn narrow_object_reserve_refuses_quota_accounting_overflow(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x4B)?;
+    let locator = [0xC0; 16];
+    publish_seed_generation(&mut account, locator, [0xC3; 16], [0xC4; 16], 0xC5)?;
+    harness.set_object_reserve_register(locator, "used_bytes", u64::MAX)?;
+    harness.set_object_reserve_register(locator, "quota_bytes", u64::MAX)?;
+    let refusal = account.reserve_response([0xC1; 16], 0, [0xC2; 32], &[], &[], 1)?;
+    assert_status(&refusal, 409, "reserve quota accounting overflow")?;
+    assert_contains(
+        &refusal.text(),
+        "quota accounting overflow",
+        "reserve quota accounting overflow refusal",
+    )
+}
+
+fn narrow_object_reserve_refuses_pin_generation_exhaustion(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x4C)?;
+    let chunk = [0xD1; 16];
+    publish_seed_generation(&mut account, chunk, [0xD2; 16], [0xD3; 16], 0xD4)?;
+    harness.set_object_reserve_register(chunk, "pin_generation", u64::MAX)?;
+    let refusal = account.reserve_response([0xD5; 16], 0, [0xD6; 32], &[chunk], &[], 1)?;
+    assert_status(&refusal, 409, "reserve pin generation exhaustion")?;
+    assert_contains(
+        &refusal.text(),
+        "pin generation exhausted",
+        "reserve pin generation refusal",
+    )
+}
+
+fn narrow_object_reserve_refuses_protection_generation_exhaustion(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x4D)?;
+    let chunk = [0xE1; 16];
+    publish_seed_generation(&mut account, chunk, [0xE2; 16], [0xE3; 16], 0xE4)?;
+    harness.set_object_reserve_register(chunk, "gc_protection_generation", u64::MAX)?;
+    let refusal = account.reserve_response([0xE5; 16], 0, [0xE6; 32], &[chunk], &[], 1)?;
+    assert_status(&refusal, 409, "reserve protection generation exhaustion")?;
+    assert_contains(
+        &refusal.text(),
+        "protection generation exhausted",
+        "reserve protection generation refusal",
+    )
+}
+
 fn narrow_head_cas_moves_head_and_finalizes_reservation(
     harness: &Mutex<WorkerHarness>,
 ) -> Result<(), String> {
@@ -1400,6 +1858,32 @@ impl Account {
         upload_ids: &[[u8; 16]],
         bytes: u64,
     ) -> Result<(), String> {
+        let response = self.reserve_response(
+            pub_id,
+            attempt,
+            [pub_id[0].wrapping_add(1); 32],
+            pins,
+            upload_ids,
+            bytes,
+        )?;
+        assert_status(&response, 200, "object reservation")?;
+        let kind = response.json()?["ok"].as_str().map(str::to_string);
+        if matches!(kind.as_deref(), Some("reserved" | "reservation_state")) {
+            Ok(())
+        } else {
+            Err(format!("unexpected reservation response: {kind:?}"))
+        }
+    }
+
+    fn reserve_response(
+        &mut self,
+        pub_id: [u8; 16],
+        attempt: u32,
+        intent_digest: [u8; 32],
+        pins: &[[u8; 16]],
+        upload_ids: &[[u8; 16]],
+        bytes: u64,
+    ) -> Result<real_worker::HttpResponse, String> {
         let context = engram_core::client_ops::OpContext {
             account_id: self.id,
             control_head: self.control_head,
@@ -1412,20 +1896,13 @@ impl Account {
             &context,
             pub_id,
             attempt,
-            [pub_id[0].wrapping_add(1); 32],
+            intent_digest,
             bytes,
             pins,
             upload_ids,
             nonce,
         );
-        let response = self.client.post_signed_operation(self.id, request)?;
-        assert_status(&response, 200, "object reservation")?;
-        let kind = response.json()?["ok"].as_str().map(str::to_string);
-        if matches!(kind.as_deref(), Some("reserved" | "reservation_state")) {
-            Ok(())
-        } else {
-            Err(format!("unexpected reservation response: {kind:?}"))
-        }
+        self.client.post_signed_operation(self.id, request)
     }
 
     fn publish(
