@@ -331,7 +331,7 @@ fn put_legs_skip_full_hydration_and_preserve_upload_membership_fence(
     // Corrupt the populated object's `wire_b3` and restart. Full hydration must
     // reject that malformed object row; the harness also verifies that exactly
     // one object-table row changed.
-    harness.poison_object_hydration(poisoned_id)?;
+    harness.poison_object_hydration(account.id, poisoned_id)?;
 
     // The poisoned row is unrelated to both requests below. The narrow path
     // selects only each requested object and reservation row.
@@ -439,7 +439,13 @@ fn expired_unfinalized_reservation_removes_bytes_and_refuses_late_put(
     )?;
 
     let r2_key = format!("{}/{}", hex(&RETIREMENT_ACCOUNT), hex(&RETIREMENT_OBJECT));
-    harness.land_claimed_bytes_and_expire_reservation(&r2_key, &claimed, RETIREMENT_PUB, 0)?;
+    harness.land_claimed_bytes_and_expire_reservation(
+        account.id,
+        &r2_key,
+        &claimed,
+        RETIREMENT_PUB,
+        0,
+    )?;
 
     let before_cleanup = account.client.get_object(&hex(&RETIREMENT_OBJECT))?;
     assert_status(&before_cleanup, 200, "GET before expired-claim cleanup")?;
@@ -564,7 +570,7 @@ fn device_auth_cold_backfill_does_not_hydrate_populated_objects(
     // successful mint must rebuild the roster from the streaming control-chain
     // SELECT and read only scalar register fields; checkout_gateway calling
     // sql_state::load() would read the invalid object and fail.
-    harness.poison_object_hydration_and_clear_mint_projection(object_id)?;
+    harness.poison_object_hydration_and_clear_mint_projection(account.id, object_id)?;
     let context = engram_core::client_ops::OpContext {
         account_id: account.id,
         control_head: account.control_head,
@@ -625,7 +631,11 @@ fn chain_cold_read_does_not_hydrate_populated_objects(
     )?;
     assert_status(&delete_pending, 200, "delete-pending object fixture")?;
 
-    harness.poison_object_hydration_and_set_quarantine_states(quarantined_id, delete_pending_id)?;
+    harness.poison_object_hydration_and_set_quarantine_states(
+        account.id,
+        quarantined_id,
+        delete_pending_id,
+    )?;
     let chain = account.client.get_chain(account.id, 0)?;
     assert_status(&chain, 200, "cold narrow chain read")?;
     assert_equal(
@@ -704,7 +714,11 @@ fn state_cold_read_does_not_hydrate_populated_objects(
     // Corrupt a field required by full hydration while retaining two indexed
     // quarantine rows. The state route must read only those bounded rows and
     // the independent projections used by its response.
-    harness.poison_object_hydration_and_set_quarantine_states(quarantined_id, delete_pending_id)?;
+    harness.poison_object_hydration_and_set_quarantine_states(
+        account.id,
+        quarantined_id,
+        delete_pending_id,
+    )?;
     let wide = account.client.session_reseed_status(account.id)?;
     assert_status(
         &wide,
@@ -802,7 +816,7 @@ fn registry_projection_cold_read_does_not_hydrate_populated_objects(
         .put_object(&hex(&object_id), &wire, 0, Some((pub_id, 0)))?;
     assert_status(&stored, 200, "registry poison object fixture")?;
 
-    harness.poison_object_hydration_and_seed_registry(object_id, device)?;
+    harness.poison_object_hydration_and_seed_registry(account.id, object_id, device)?;
     let wide = account.client.session_reseed_status(account.id)?;
     assert_status(
         &wide,
@@ -891,7 +905,7 @@ fn gc_snapshot_cold_read_streams_ordered_pages_without_full_hydration(
     assert_status(&second_stored, 200, "second GC snapshot object fixture")?;
     account.acquire_gc_lease(lease_id)?;
 
-    harness.poison_object_hydration(first_id)?;
+    harness.poison_object_hydration(account.id, first_id)?;
     let wide = account.client.session_reseed_status(account.id)?;
     assert_status(
         &wide,
@@ -1053,7 +1067,7 @@ fn narrow_object_reserve_commits_without_hydration_and_accounts_bytes(
         .as_u64()
         .ok_or_else(|| "state before narrow reserve has no usedBytes".to_string())?;
 
-    harness.poison_object_hydration(carried)?;
+    harness.poison_object_hydration(account.id, carried)?;
     let wide_read = account.client.session_reseed_status(account.id)?;
     if wide_read.status < 500 {
         return Err(format!(
@@ -1110,7 +1124,7 @@ fn narrow_object_reserve_expiry_preserves_live_bytes_and_releases_pins(
         .as_u64()
         .ok_or_else(|| "state before live expiry has no usedBytes".to_string())?;
     let r2_key = format!("{}/{}", hex(&account.id), hex(&manifest));
-    harness.land_claimed_bytes_and_expire_reservation(&r2_key, &wire, pub_id, 0)?;
+    harness.land_claimed_bytes_and_expire_reservation(account.id, &r2_key, &wire, pub_id, 0)?;
 
     account.reserve([0xF8; 16], 0, &[], 0)?;
     let persistence =
@@ -1223,7 +1237,7 @@ fn narrow_object_reserve_refuses_a_delete_pending_pin(
     let mut account = Account::create(&harness, 0x43)?;
     let chunk = [0x41; 16];
     publish_seed_generation(&mut account, chunk, [0x42; 16], [0x43; 16], 0x44)?;
-    harness.set_object_reserve_object_field(chunk, "state", 3)?;
+    harness.set_object_reserve_object_field(account.id, chunk, "state", 3)?;
     let refusal = account.reserve_response([0x45; 16], 0, [0x46; 32], &[chunk], &[], 1)?;
     assert_status(&refusal, 409, "delete-pending reserve pin")?;
     assert_contains(
@@ -1257,7 +1271,7 @@ fn narrow_object_reserve_refuses_a_retired_upload_id(
     let locator = [0x60; 16];
     publish_seed_generation(&mut account, locator, [0x64; 16], [0x65; 16], 0x66)?;
     let object_id = [0x61; 16];
-    harness.retire_object_id_for_reserve(locator, object_id)?;
+    harness.retire_object_id_for_reserve(account.id, locator, object_id)?;
     let refusal = account.reserve_response([0x62; 16], 0, [0x63; 32], &[], &[object_id], 1)?;
     assert_status(&refusal, 409, "retired reserve upload")?;
     assert_contains(
@@ -1274,7 +1288,7 @@ fn narrow_object_reserve_refuses_a_delete_pending_upload_id(
     let mut account = Account::create(&harness, 0x46)?;
     let manifest = [0x72; 16];
     publish_seed_generation(&mut account, [0x71; 16], manifest, [0x73; 16], 0x74)?;
-    harness.set_object_reserve_object_field(manifest, "state", 3)?;
+    harness.set_object_reserve_object_field(account.id, manifest, "state", 3)?;
     let refusal = account.reserve_response([0x75; 16], 0, [0x76; 32], &[], &[manifest], 1)?;
     assert_status(&refusal, 409, "delete-pending reserve upload")?;
     assert_contains(
@@ -1307,7 +1321,7 @@ fn narrow_object_reserve_refuses_a_quarantined_upload_id(
     let mut account = Account::create(&harness, 0x48)?;
     let manifest = [0x92; 16];
     publish_seed_generation(&mut account, [0x91; 16], manifest, [0x93; 16], 0x94)?;
-    harness.set_object_reserve_object_field(manifest, "state", 2)?;
+    harness.set_object_reserve_object_field(account.id, manifest, "state", 2)?;
     let refusal = account.reserve_response([0x95; 16], 0, [0x96; 32], &[], &[manifest], 1)?;
     assert_status(&refusal, 409, "quarantined reserve upload")?;
     assert_contains(
@@ -1334,7 +1348,7 @@ fn narrow_object_reserve_refuses_pin_count_exhaustion(
     let mut account = Account::create(&harness, 0x4A)?;
     let chunk = [0xB1; 16];
     publish_seed_generation(&mut account, chunk, [0xB2; 16], [0xB3; 16], 0xB4)?;
-    harness.set_object_reserve_object_field(chunk, "pin_count", u32::MAX as i64)?;
+    harness.set_object_reserve_object_field(account.id, chunk, "pin_count", u32::MAX as i64)?;
     let refusal = account.reserve_response([0xB5; 16], 0, [0xB6; 32], &[chunk], &[], 1)?;
     assert_status(&refusal, 409, "reserve pin count exhaustion")?;
     assert_contains(
@@ -1351,8 +1365,8 @@ fn narrow_object_reserve_refuses_quota_accounting_overflow(
     let mut account = Account::create(&harness, 0x4B)?;
     let locator = [0xC0; 16];
     publish_seed_generation(&mut account, locator, [0xC3; 16], [0xC4; 16], 0xC5)?;
-    harness.set_object_reserve_register(locator, "used_bytes", u64::MAX)?;
-    harness.set_object_reserve_register(locator, "quota_bytes", u64::MAX)?;
+    harness.set_object_reserve_register(account.id, locator, "used_bytes", u64::MAX)?;
+    harness.set_object_reserve_register(account.id, locator, "quota_bytes", u64::MAX)?;
     let refusal = account.reserve_response([0xC1; 16], 0, [0xC2; 32], &[], &[], 1)?;
     assert_status(&refusal, 409, "reserve quota accounting overflow")?;
     assert_contains(
@@ -1369,7 +1383,7 @@ fn narrow_object_reserve_refuses_pin_generation_exhaustion(
     let mut account = Account::create(&harness, 0x4C)?;
     let chunk = [0xD1; 16];
     publish_seed_generation(&mut account, chunk, [0xD2; 16], [0xD3; 16], 0xD4)?;
-    harness.set_object_reserve_register(chunk, "pin_generation", u64::MAX)?;
+    harness.set_object_reserve_register(account.id, chunk, "pin_generation", u64::MAX)?;
     let refusal = account.reserve_response([0xD5; 16], 0, [0xD6; 32], &[chunk], &[], 1)?;
     assert_status(&refusal, 409, "reserve pin generation exhaustion")?;
     assert_contains(
@@ -1386,7 +1400,7 @@ fn narrow_object_reserve_refuses_protection_generation_exhaustion(
     let mut account = Account::create(&harness, 0x4D)?;
     let chunk = [0xE1; 16];
     publish_seed_generation(&mut account, chunk, [0xE2; 16], [0xE3; 16], 0xE4)?;
-    harness.set_object_reserve_register(chunk, "gc_protection_generation", u64::MAX)?;
+    harness.set_object_reserve_register(account.id, chunk, "gc_protection_generation", u64::MAX)?;
     let refusal = account.reserve_response([0xE5; 16], 0, [0xE6; 32], &[chunk], &[], 1)?;
     assert_status(&refusal, 409, "reserve protection generation exhaustion")?;
     assert_contains(
@@ -1498,7 +1512,7 @@ fn narrow_head_cas_commits_without_object_hydration_and_decrements_pins(
             .put_object(&hex(&next_manifest), &manifest_wire, 0, Some((next_pub, 0)))?;
     assert_status(&manifest_put, 200, "next manifest upload")?;
 
-    harness.poison_object_hydration(carried)?;
+    harness.poison_object_hydration(account.id, carried)?;
     let wide_read = account.client.session_reseed_status(account.id)?;
     if wide_read.status < 500 {
         return Err(format!(
@@ -1550,7 +1564,7 @@ fn narrow_head_cas_names_a_lost_reuse_pin(harness: &Mutex<WorkerHarness>) -> Res
         .client
         .put_object(&hex(&next_manifest), &wire, 0, Some((next_pub, 0)))?;
     assert_status(&upload, 200, "lost-pin manifest upload")?;
-    harness.set_head_cas_pin_count(carried, 0)?;
+    harness.set_head_cas_pin_count(account.id, carried, 0)?;
     let next_head = WireRef {
         object_id: next_manifest,
         commit_hash: [0x48; 32],
@@ -1608,7 +1622,7 @@ fn narrow_head_cas_names_a_mismatched_upload_binding(
         .client
         .put_object(&hex(&manifest), &wire, 0, Some((pub_id, 0)))?;
     assert_status(&upload, 200, "binding mismatch fixture upload")?;
-    harness.mismatch_head_cas_binding_attempt(manifest)?;
+    harness.mismatch_head_cas_binding_attempt(account.id, manifest)?;
     let head = WireRef {
         object_id: manifest,
         commit_hash: [0x94; 32],
@@ -1642,7 +1656,7 @@ fn narrow_head_cas_names_a_non_live_upload_member(
         .client
         .put_object(&hex(&manifest), &wire, 0, Some((pub_id, 0)))?;
     assert_status(&upload, 200, "non-live fixture upload")?;
-    harness.set_head_cas_object_state(manifest, 0)?;
+    harness.set_head_cas_object_state(account.id, manifest, 0)?;
     let head = WireRef {
         object_id: manifest,
         commit_hash: [0x54; 32],

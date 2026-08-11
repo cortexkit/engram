@@ -186,9 +186,13 @@ impl WorkerHarness {
     /// Corrupt one populated object's stored digest and restart the runtime.
     /// Full hydration rejects the malformed `wire_b3`; narrow routes that do
     /// not select this object or column can continue.
-    pub fn poison_object_hydration(&mut self, object_id: [u8; 16]) -> Result<(), String> {
+    pub fn poison_object_hydration(
+        &mut self,
+        account_id: [u8; 16],
+        object_id: [u8; 16],
+    ) -> Result<(), String> {
         self.stop_worker();
-        let result = poison_object_hydration(&self.persist_dir, object_id, false);
+        let result = poison_object_hydration(&self.persist_dir, account_id, object_id, false);
         let restart = self.spawn_worker();
         result.and(restart)
     }
@@ -197,12 +201,15 @@ impl WorkerHarness {
     /// object column that full hydration must decode.
     pub fn poison_object_hydration_and_seed_registry(
         &mut self,
+        account_id: [u8; 16],
         object_id: [u8; 16],
         device: [u8; 16],
     ) -> Result<(), String> {
         self.stop_worker();
-        let result = poison_object_hydration(&self.persist_dir, object_id, false)
-            .and_then(|()| seed_registry_projection(&self.persist_dir, object_id, device));
+        let result = poison_object_hydration(&self.persist_dir, account_id, object_id, false)
+            .and_then(|()| {
+                seed_registry_projection(&self.persist_dir, account_id, object_id, device)
+            });
         let restart = self.spawn_worker();
         result.and(restart)
     }
@@ -213,10 +220,11 @@ impl WorkerHarness {
     /// hydration fail deterministically.
     pub fn poison_object_hydration_and_clear_mint_projection(
         &mut self,
+        account_id: [u8; 16],
         object_id: [u8; 16],
     ) -> Result<(), String> {
         self.stop_worker();
-        let result = poison_object_hydration(&self.persist_dir, object_id, true);
+        let result = poison_object_hydration(&self.persist_dir, account_id, object_id, true);
         let restart = self.spawn_worker();
         result.and(restart)
     }
@@ -225,12 +233,14 @@ impl WorkerHarness {
     /// the quarantined row's `wire_b3` so full hydration fails.
     pub fn poison_object_hydration_and_set_quarantine_states(
         &mut self,
+        account_id: [u8; 16],
         quarantined_id: [u8; 16],
         delete_pending_id: [u8; 16],
     ) -> Result<(), String> {
         self.stop_worker();
         let result = poison_object_hydration_and_set_quarantine_states(
             &self.persist_dir,
+            account_id,
             quarantined_id,
             delete_pending_id,
         );
@@ -240,30 +250,42 @@ impl WorkerHarness {
 
     pub fn set_head_cas_object_state(
         &mut self,
+        account_id: [u8; 16],
         object_id: [u8; 16],
         state: i64,
     ) -> Result<(), String> {
         self.stop_worker();
-        let result = update_head_cas_object_field(&self.persist_dir, object_id, "state", state);
+        let result =
+            update_head_cas_object_field(&self.persist_dir, account_id, object_id, "state", state);
         let restart = self.spawn_worker();
         result.and(restart)
     }
 
     pub fn set_head_cas_pin_count(
         &mut self,
+        account_id: [u8; 16],
         object_id: [u8; 16],
         pin_count: i64,
     ) -> Result<(), String> {
         self.stop_worker();
-        let result =
-            update_head_cas_object_field(&self.persist_dir, object_id, "pin_count", pin_count);
+        let result = update_head_cas_object_field(
+            &self.persist_dir,
+            account_id,
+            object_id,
+            "pin_count",
+            pin_count,
+        );
         let restart = self.spawn_worker();
         result.and(restart)
     }
 
-    pub fn mismatch_head_cas_binding_attempt(&mut self, object_id: [u8; 16]) -> Result<(), String> {
+    pub fn mismatch_head_cas_binding_attempt(
+        &mut self,
+        account_id: [u8; 16],
+        object_id: [u8; 16],
+    ) -> Result<(), String> {
         self.stop_worker();
-        let result = mismatch_head_cas_binding_attempt(&self.persist_dir, object_id);
+        let result = mismatch_head_cas_binding_attempt(&self.persist_dir, account_id, object_id);
         let restart = self.spawn_worker();
         result.and(restart)
     }
@@ -306,35 +328,39 @@ impl WorkerHarness {
 
     pub fn set_object_reserve_object_field(
         &mut self,
+        account_id: [u8; 16],
         object_id: [u8; 16],
         field: &str,
         value: i64,
     ) -> Result<(), String> {
         self.stop_worker();
-        let result = update_object_field(&self.persist_dir, object_id, field, value);
+        let result = update_object_field(&self.persist_dir, account_id, object_id, field, value);
         let restart = self.spawn_worker();
         result.and(restart)
     }
 
     pub fn set_object_reserve_register(
         &mut self,
+        account_id: [u8; 16],
         locator: [u8; 16],
         field: &str,
         value: u64,
     ) -> Result<(), String> {
         self.stop_worker();
-        let result = update_object_reserve_register(&self.persist_dir, locator, field, value);
+        let result =
+            update_object_reserve_register(&self.persist_dir, account_id, locator, field, value);
         let restart = self.spawn_worker();
         result.and(restart)
     }
 
     pub fn retire_object_id_for_reserve(
         &mut self,
+        account_id: [u8; 16],
         locator: [u8; 16],
         object_id: [u8; 16],
     ) -> Result<(), String> {
         self.stop_worker();
-        let result = insert_retired_object_id(&self.persist_dir, locator, object_id);
+        let result = insert_retired_object_id(&self.persist_dir, account_id, locator, object_id);
         let restart = self.spawn_worker();
         result.and(restart)
     }
@@ -362,6 +388,7 @@ impl WorkerHarness {
     /// either SQLite database open or cache the pre-expiry gateway.
     pub fn land_claimed_bytes_and_expire_reservation(
         &mut self,
+        account_id: [u8; 16],
         r2_key: &str,
         claimed_bytes: &[u8],
         pub_id: [u8; 16],
@@ -370,7 +397,7 @@ impl WorkerHarness {
         self.stop_worker();
         let result = (|| {
             self.r2_put(r2_key, claimed_bytes)?;
-            expire_reservation_in_local_do(&self.persist_dir, pub_id, attempt)
+            expire_reservation_in_local_do(&self.persist_dir, account_id, pub_id, attempt)
         })();
         let restart = self.spawn_worker();
         result.and(restart)
@@ -936,15 +963,21 @@ fn mint_account_jwt(account_id: [u8; 16]) -> String {
     )
 }
 
-fn expire_reservation_in_local_do(
+// Miniflare names each SQLite file after the opaque Durable Object ID and
+// records the original `id_from_name` input inside that database. Matching the
+// stored account name scopes fault injection before any application row is read.
+fn open_account_do(
     persist_dir: &Path,
-    pub_id: [u8; 16],
-    attempt: u32,
-) -> Result<(), String> {
+    account_id: [u8; 16],
+) -> Result<(Connection, PathBuf), String> {
+    let account_name = hex(&account_id);
     let mut files = Vec::new();
     collect_files(persist_dir, &mut files)?;
-    let mut updated = 0usize;
+    let mut matched = None;
     for file in files {
+        if file.extension().and_then(|extension| extension.to_str()) != Some("sqlite") {
+            continue;
+        }
         let connection = match Connection::open_with_flags(
             &file,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -952,35 +985,66 @@ fn expire_reservation_in_local_do(
             Ok(connection) => connection,
             Err(_) => continue,
         };
-        let has_reservations = connection
+        let stored_name = connection
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='reservations')",
+                "SELECT name FROM __miniflare_do_name WHERE id=1",
                 [],
-                |row| row.get::<_, i64>(0),
+                |row| row.get::<_, String>(0),
             )
-            .unwrap_or(0)
-            != 0;
-        if !has_reservations {
+            .optional();
+        if !matches!(stored_name, Ok(Some(ref name)) if name == &account_name) {
             continue;
         }
-        updated += connection
+        if matched.is_some() {
+            return Err(format!(
+                "account Durable Object {account_name} matched more than one local database"
+            ));
+        }
+        matched = Some((connection, file));
+    }
+    matched.ok_or_else(|| {
+        format!("account Durable Object {account_name} was not found in local persistence")
+    })
+}
+
+fn expire_reservation_in_local_do(
+    persist_dir: &Path,
+    account_id: [u8; 16],
+    pub_id: [u8; 16],
+    attempt: u32,
+) -> Result<(), String> {
+    let account_name = hex(&account_id);
+    let (connection, file) = open_account_do(persist_dir, account_id)?;
+    let has_reservations = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='reservations')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        != 0;
+    let updated = if has_reservations {
+        connection
             .execute(
                 "UPDATE reservations SET expires_at_ms=?1 WHERE pub_id=?2 AND attempt=?3",
                 params![vec![0u8; 8], pub_id.to_vec(), attempt as i64],
             )
-            .map_err(|error| format!("expire reservation in {}: {error}", file.display()))?;
-    }
+            .map_err(|error| format!("expire reservation in {}: {error}", file.display()))?
+    } else {
+        0
+    };
     if updated == 1 {
         Ok(())
     } else {
         Err(format!(
-            "expected exactly one local Durable Object reservation row, updated {updated}"
+            "expected exactly one local Durable Object reservation row in account {account_name}, updated {updated}"
         ))
     }
 }
 
 fn update_head_cas_object_field(
     persist_dir: &Path,
+    account_id: [u8; 16],
     object_id: [u8; 16],
     field: &str,
     value: i64,
@@ -988,58 +1052,38 @@ fn update_head_cas_object_field(
     if !matches!(field, "state" | "pin_count") {
         return Err("unsupported head CAS object field".into());
     }
-    let mut files = Vec::new();
-    collect_files(persist_dir, &mut files)?;
-    let mut updated = 0usize;
-    for file in files {
-        let connection = match Connection::open_with_flags(
-            &file,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) {
-            Ok(connection) => connection,
-            Err(_) => continue,
-        };
-        let query = format!("UPDATE objects SET {field}=?1 WHERE object_id=?2");
-        updated += connection
-            .execute(&query, params![value, object_id.to_vec()])
-            .unwrap_or(0);
-    }
+    let account_name = hex(&account_id);
+    let (connection, file) = open_account_do(persist_dir, account_id)?;
+    let query = format!("UPDATE objects SET {field}=?1 WHERE object_id=?2");
+    let updated = connection
+        .execute(&query, params![value, object_id.to_vec()])
+        .map_err(|error| format!("update head CAS object in {}: {error}", file.display()))?;
     if updated == 1 {
         Ok(())
     } else {
         Err(format!(
-            "expected exactly one head CAS object row update, updated {updated}"
+            "expected exactly one head CAS object row update in account {account_name}, updated {updated}"
         ))
     }
 }
 
 fn mismatch_head_cas_binding_attempt(
     persist_dir: &Path,
+    account_id: [u8; 16],
     object_id: [u8; 16],
 ) -> Result<(), String> {
-    let mut files = Vec::new();
-    collect_files(persist_dir, &mut files)?;
-    let mut updated = 0usize;
-    for file in files {
-        let connection = match Connection::open_with_flags(
-            &file,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) {
-            Ok(connection) => connection,
-            Err(_) => continue,
-        };
-        let binding = connection
-            .query_row(
-                "SELECT binding FROM objects WHERE object_id=?1",
-                params![object_id.to_vec()],
-                |row| row.get::<_, Option<Vec<u8>>>(0),
-            )
-            .optional()
-            .unwrap_or(None)
-            .flatten();
-        let Some(binding) = binding else {
-            continue;
-        };
+    let account_name = hex(&account_id);
+    let (connection, file) = open_account_do(persist_dir, account_id)?;
+    let binding = connection
+        .query_row(
+            "SELECT binding FROM objects WHERE object_id=?1",
+            params![object_id.to_vec()],
+            |row| row.get::<_, Option<Vec<u8>>>(0),
+        )
+        .optional()
+        .map_err(|error| format!("read head CAS binding in {}: {error}", file.display()))?
+        .flatten();
+    let updated = if let Some(binding) = binding {
         let mut binding: Value = serde_json::from_slice(&binding)
             .map_err(|error| format!("decode head CAS binding: {error}"))?;
         let attempt = binding["attempt"]
@@ -1048,18 +1092,20 @@ fn mismatch_head_cas_binding_attempt(
         binding["attempt"] = (attempt.saturating_add(1)).into();
         let binding = serde_json::to_vec(&binding)
             .map_err(|error| format!("encode head CAS binding: {error}"))?;
-        updated += connection
+        connection
             .execute(
                 "UPDATE objects SET binding=?1 WHERE object_id=?2",
                 params![binding, object_id.to_vec()],
             )
-            .map_err(|error| format!("write mismatched head CAS binding: {error}"))?;
-    }
+            .map_err(|error| format!("write mismatched head CAS binding: {error}"))?
+    } else {
+        0
+    };
     if updated == 1 {
         Ok(())
     } else {
         Err(format!(
-            "expected exactly one head CAS binding update, updated {updated}"
+            "expected exactly one head CAS binding update in account {account_name}, updated {updated}"
         ))
     }
 }
@@ -1263,6 +1309,7 @@ fn read_object_reserve_persistence(
 
 fn update_object_field(
     persist_dir: &Path,
+    account_id: [u8; 16],
     object_id: [u8; 16],
     field: &str,
     value: i64,
@@ -1270,33 +1317,29 @@ fn update_object_field(
     if !matches!(field, "state" | "pin_count" | "object_type") {
         return Err("unsupported object reserve field".into());
     }
-    let mut files = Vec::new();
-    collect_files(persist_dir, &mut files)?;
-    let mut updated = 0usize;
-    for file in files {
-        let connection = match Connection::open_with_flags(
-            &file,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) {
-            Ok(connection) => connection,
-            Err(_) => continue,
-        };
-        let query = format!("UPDATE objects SET {field}=?1 WHERE object_id=?2");
-        updated += connection
-            .execute(&query, params![value, object_id.to_vec()])
-            .unwrap_or(0);
-    }
+    let account_name = hex(&account_id);
+    let (connection, file) = open_account_do(persist_dir, account_id)?;
+    let query = format!("UPDATE objects SET {field}=?1 WHERE object_id=?2");
+    let updated = connection
+        .execute(&query, params![value, object_id.to_vec()])
+        .map_err(|error| {
+            format!(
+                "update object reserve object in {}: {error}",
+                file.display()
+            )
+        })?;
     if updated == 1 {
         Ok(())
     } else {
         Err(format!(
-            "expected exactly one object reserve row update, updated {updated}"
+            "expected exactly one object reserve row update in account {account_name}, updated {updated}"
         ))
     }
 }
 
 fn update_object_reserve_register(
     persist_dir: &Path,
+    account_id: [u8; 16],
     locator: [u8; 16],
     field: &str,
     value: u64,
@@ -1307,29 +1350,18 @@ fn update_object_reserve_register(
     ) {
         return Err("unsupported object reserve register field".into());
     }
-    let mut files = Vec::new();
-    collect_files(persist_dir, &mut files)?;
-    let mut updated = 0usize;
-    for file in files {
-        let connection = match Connection::open_with_flags(
-            &file,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) {
-            Ok(connection) => connection,
-            Err(_) => continue,
-        };
-        let has_registers = connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='registers')",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap_or(0)
-            != 0;
-        if !has_registers {
-            continue;
-        }
-        let owns_locator = connection
+    let account_name = hex(&account_id);
+    let (connection, file) = open_account_do(persist_dir, account_id)?;
+    let has_registers = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='registers')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        != 0;
+    let owns_locator = has_registers
+        && connection
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM objects WHERE object_id=?1)",
                 params![locator.to_vec()],
@@ -1337,174 +1369,156 @@ fn update_object_reserve_register(
             )
             .unwrap_or(0)
             != 0;
-        if !owns_locator {
-            continue;
-        }
+    let updated = if owns_locator {
         let payload = connection
             .query_row("SELECT payload FROM registers WHERE id=1", [], |row| {
                 row.get::<_, Vec<u8>>(0)
             })
             .optional()
-            .map_err(|error| format!("read object reserve register for update: {error}"))?;
-        let Some(payload) = payload else {
-            continue;
-        };
-        let mut register: Value = serde_json::from_slice(&payload)
-            .map_err(|error| format!("decode object reserve register for update: {error}"))?;
-        register[field] = value.into();
-        let payload = serde_json::to_vec(&register)
-            .map_err(|error| format!("encode object reserve register update: {error}"))?;
-        updated += connection
-            .execute(
-                "UPDATE registers SET payload=?1 WHERE id=1",
-                params![payload],
-            )
-            .map_err(|error| format!("update object reserve register: {error}"))?;
-    }
+            .map_err(|error| {
+                format!(
+                    "read object reserve register in {}: {error}",
+                    file.display()
+                )
+            })?;
+        if let Some(payload) = payload {
+            let mut register: Value = serde_json::from_slice(&payload)
+                .map_err(|error| format!("decode object reserve register for update: {error}"))?;
+            register[field] = value.into();
+            let payload = serde_json::to_vec(&register)
+                .map_err(|error| format!("encode object reserve register update: {error}"))?;
+            connection
+                .execute(
+                    "UPDATE registers SET payload=?1 WHERE id=1",
+                    params![payload],
+                )
+                .map_err(|error| format!("update object reserve register: {error}"))?
+        } else {
+            0
+        }
+    } else {
+        0
+    };
     if updated == 1 {
         Ok(())
     } else {
         Err(format!(
-            "expected exactly one object reserve register update, updated {updated}"
+            "expected exactly one object reserve register update in account {account_name}, updated {updated}"
         ))
     }
 }
 
 fn insert_retired_object_id(
     persist_dir: &Path,
+    account_id: [u8; 16],
     locator: [u8; 16],
     object_id: [u8; 16],
 ) -> Result<(), String> {
-    let mut files = Vec::new();
-    collect_files(persist_dir, &mut files)?;
-    let mut inserted = 0usize;
-    for file in files {
-        let connection = match Connection::open_with_flags(
-            &file,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) {
-            Ok(connection) => connection,
-            Err(_) => continue,
-        };
-        let has_table = connection
+    let account_name = hex(&account_id);
+    let (connection, file) = open_account_do(persist_dir, account_id)?;
+    let has_table = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='retired_ids')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        != 0;
+    let owns_locator = has_table
+        && connection
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='retired_ids')",
-                [],
+                "SELECT EXISTS(SELECT 1 FROM objects WHERE object_id=?1)",
+                params![locator.to_vec()],
                 |row| row.get::<_, i64>(0),
             )
             .unwrap_or(0)
             != 0;
-        let owns_locator = has_table
-            && connection
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM objects WHERE object_id=?1)",
-                    params![locator.to_vec()],
-                    |row| row.get::<_, i64>(0),
+    let inserted = if owns_locator {
+        connection
+            .execute(
+                "INSERT OR IGNORE INTO retired_ids(object_id) VALUES(?1)",
+                params![object_id.to_vec()],
+            )
+            .map_err(|error| {
+                format!(
+                    "insert retired object reserve id in {}: {error}",
+                    file.display()
                 )
-                .unwrap_or(0)
-                != 0;
-        if owns_locator {
-            inserted += connection
-                .execute(
-                    "INSERT OR IGNORE INTO retired_ids(object_id) VALUES(?1)",
-                    params![object_id.to_vec()],
-                )
-                .map_err(|error| format!("insert retired object reserve id: {error}"))?;
-        }
-    }
+            })?
+    } else {
+        0
+    };
     if inserted == 1 {
         Ok(())
     } else {
         Err(format!(
-            "expected one retired object reserve row, inserted {inserted}"
+            "expected one retired object reserve row in account {account_name}, inserted {inserted}"
         ))
     }
 }
 
 fn poison_object_hydration(
     persist_dir: &Path,
+    account_id: [u8; 16],
     object_id: [u8; 16],
     clear_mint_projection: bool,
 ) -> Result<(), String> {
-    let mut files = Vec::new();
-    collect_files(persist_dir, &mut files)?;
-    let mut poisoned = 0usize;
-    for file in files {
-        let connection = match Connection::open_with_flags(
-            &file,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) {
-            Ok(connection) => connection,
-            Err(_) => continue,
-        };
-        let has_objects = connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='objects')",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap_or(0)
-            != 0;
-        if !has_objects {
-            continue;
-        }
-        let updated = connection
+    let account_name = hex(&account_id);
+    let (connection, file) = open_account_do(persist_dir, account_id)?;
+    let has_objects = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='objects')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        != 0;
+    let poisoned = if has_objects {
+        connection
             .execute(
                 "UPDATE objects SET wire_b3=?1 WHERE object_id=?2",
                 params![vec![0xFFu8; 31], object_id.to_vec()],
             )
-            .map_err(|error| format!("poison object row in {}: {error}", file.display()))?;
-        if updated == 0 {
-            continue;
-        }
-        poisoned += updated;
-        if clear_mint_projection {
-            for table in ["mint_roster_devices", "mint_roster_meta", "mint_state"] {
-                connection
-                    .execute(&format!("DELETE FROM {table}"), [])
-                    .map_err(|error| {
-                        format!("clear {table} projection in {}: {error}", file.display())
-                    })?;
-            }
+            .map_err(|error| format!("poison object row in {}: {error}", file.display()))?
+    } else {
+        0
+    };
+    if poisoned == 1 && clear_mint_projection {
+        for table in ["mint_roster_devices", "mint_roster_meta", "mint_state"] {
+            connection
+                .execute(&format!("DELETE FROM {table}"), [])
+                .map_err(|error| {
+                    format!("clear {table} projection in {}: {error}", file.display())
+                })?;
         }
     }
     if poisoned == 1 {
         Ok(())
     } else {
         Err(format!(
-            "expected exactly one populated Durable Object row to poison, updated {poisoned}"
+            "expected exactly one populated Durable Object row to poison in account {account_name}, updated {poisoned}"
         ))
     }
 }
 
 fn seed_registry_projection(
     persist_dir: &Path,
+    account_id: [u8; 16],
     object_id: [u8; 16],
     device: [u8; 16],
 ) -> Result<(), String> {
-    let mut files = Vec::new();
-    collect_files(persist_dir, &mut files)?;
-    let mut seeded = 0usize;
-    for file in files {
-        let connection = match Connection::open_with_flags(
-            &file,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) {
-            Ok(connection) => connection,
-            Err(_) => continue,
-        };
-        let has_registry = connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='generation_registry')",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap_or(0)
-            != 0;
-        if !has_registry {
-            continue;
-        }
-        let owns_object = connection
+    let account_name = hex(&account_id);
+    let (connection, file) = open_account_do(persist_dir, account_id)?;
+    let has_registry = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='generation_registry')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        != 0;
+    let owns_object = has_registry
+        && connection
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM objects WHERE object_id=?1)",
                 params![object_id.to_vec()],
@@ -1512,9 +1526,7 @@ fn seed_registry_projection(
             )
             .unwrap_or(0)
             != 0;
-        if !owns_object {
-            continue;
-        }
+    let seeded = if owns_object {
         let payload: Vec<u8> = connection
             .query_row("SELECT payload FROM registers WHERE id=1", [], |row| {
                 row.get(0)
@@ -1545,44 +1557,36 @@ fn seed_registry_projection(
                 ],
             )
             .map_err(|error| format!("seed registry in {}: {error}", file.display()))?;
-        seeded += 1;
-    }
+        1
+    } else {
+        0
+    };
     if seeded == 1 {
         Ok(())
     } else {
         Err(format!(
-            "expected exactly one local Durable Object registry to seed, matched {seeded}"
+            "expected exactly one local Durable Object registry to seed in account {account_name}, matched {seeded}"
         ))
     }
 }
 
 fn poison_object_hydration_and_set_quarantine_states(
     persist_dir: &Path,
+    account_id: [u8; 16],
     quarantined_id: [u8; 16],
     delete_pending_id: [u8; 16],
 ) -> Result<(), String> {
-    let mut files = Vec::new();
-    collect_files(persist_dir, &mut files)?;
-    let mut matched_databases = 0usize;
-    for file in files {
-        let connection = match Connection::open_with_flags(
-            &file,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) {
-            Ok(connection) => connection,
-            Err(_) => continue,
-        };
-        let has_objects = connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='objects')",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap_or(0)
-            != 0;
-        if !has_objects {
-            continue;
-        }
+    let account_name = hex(&account_id);
+    let (connection, file) = open_account_do(persist_dir, account_id)?;
+    let has_objects = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='objects')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        != 0;
+    let (quarantined, delete_pending) = if has_objects {
         let quarantined = connection
             .execute(
                 "UPDATE objects SET state=2,wire_b3=?1,quarantined_at_ms=?2,q_plan_digest=?3 WHERE object_id=?4",
@@ -1600,22 +1604,16 @@ fn poison_object_hydration_and_set_quarantine_states(
                 params![delete_pending_id.to_vec()],
             )
             .map_err(|error| format!("mark delete-pending row in {}: {error}", file.display()))?;
-        if quarantined == 0 && delete_pending == 0 {
-            continue;
-        }
-        if quarantined != 1 || delete_pending != 1 {
-            return Err(format!(
-                "expected both lifecycle rows in {}, updated {quarantined} quarantined and {delete_pending} delete-pending",
-                file.display()
-            ));
-        }
-        matched_databases += 1;
-    }
-    if matched_databases == 1 {
+        (quarantined, delete_pending)
+    } else {
+        (0, 0)
+    };
+    if quarantined == 1 && delete_pending == 1 {
         Ok(())
     } else {
         Err(format!(
-            "expected exactly one local Durable Object database, matched {matched_databases}"
+            "expected both lifecycle rows in account {account_name} ({}), updated {quarantined} quarantined and {delete_pending} delete-pending",
+            file.display()
         ))
     }
 }
@@ -1626,45 +1624,37 @@ fn append_control_record_leaving_roster_projection_stale(
     seq: u64,
     wire: &[u8],
 ) -> Result<(), String> {
-    let mut files = Vec::new();
-    collect_files(persist_dir, &mut files)?;
-    let mut appended = 0usize;
-    for file in files {
-        let connection = match Connection::open_with_flags(
-            &file,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) {
-            Ok(connection) => connection,
-            Err(_) => continue,
-        };
-        let genesis_wire = connection
-            .query_row(
-                "SELECT wire FROM control_chain WHERE seq=?1",
-                params![0u64.to_be_bytes().to_vec()],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-            .ok();
-        let belongs_to_account = genesis_wire
-            .as_deref()
-            .and_then(record_from_bytes)
-            .is_some_and(|record| {
-                matches!(record.body, RecordBody::Genesis { account_id: id, .. } if id == account_id)
-            });
-        if !belongs_to_account {
-            continue;
-        }
-        appended += connection
+    let account_name = hex(&account_id);
+    let (connection, file) = open_account_do(persist_dir, account_id)?;
+    let genesis_wire = connection
+        .query_row(
+            "SELECT wire FROM control_chain WHERE seq=?1",
+            params![0u64.to_be_bytes().to_vec()],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .optional()
+        .map_err(|error| format!("read genesis control row in {}: {error}", file.display()))?;
+    let belongs_to_account = genesis_wire
+        .as_deref()
+        .and_then(record_from_bytes)
+        .is_some_and(|record| {
+            matches!(record.body, RecordBody::Genesis { account_id: id, .. } if id == account_id)
+        });
+    let appended = if belongs_to_account {
+        connection
             .execute(
                 "INSERT INTO control_chain(seq,wire,committed_at_ms) VALUES(?1,?2,NULL)",
                 params![seq.to_be_bytes().to_vec(), wire],
             )
-            .map_err(|error| format!("append control row in {}: {error}", file.display()))?;
-    }
+            .map_err(|error| format!("append control row in {}: {error}", file.display()))?
+    } else {
+        0
+    };
     if appended == 1 {
         Ok(())
     } else {
         Err(format!(
-            "expected exactly one local Durable Object control chain, appended {appended}"
+            "expected exactly one local Durable Object control chain in account {account_name}, appended {appended}"
         ))
     }
 }
