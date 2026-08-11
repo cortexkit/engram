@@ -9964,7 +9964,6 @@ impl EngramState {
                     }
                 }
             };
-            let encoding = engram_core::envelope::Encoding::from_u8(slab.encoding_id)?;
             let Some(encoding) = engram_core::envelope::Encoding::from_u8(slab.encoding_id) else {
                 slab_failure = Some(format!(
                     "{name}: unknown encoding byte {}",
