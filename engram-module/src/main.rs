@@ -9934,7 +9934,9 @@ impl EngramState {
         // Same loader as the capture path. Two spellings of one read is how the
         // quarantine view drifted, and a second reader here would silently keep
         // using the unchunked table after this one moved.
-        let prior_wire_lengths = load_dedup_map(store, ks)
+        let prior_map = load_dedup_map(store, ks);
+        let prior_wire_lengths = prior_map
+            .as_ref()
             .map(|map| {
                 map.rows
                     .values()
@@ -9948,6 +9950,58 @@ impl EngramState {
             .join(hex16(&generation.pub_id));
         let mut dedup = engram_core::dedup::DedupMap::default();
         dedup.warm_from_entries(&entries);
+        // Carry forward page rows whose slab the head still names, BEFORE the
+        // resolver runs: every slab covered here is one the fetch below skips.
+        // At steady state on this account that is all of them -- 1,883 of
+        // 1,883 measured -- which is the whole 26-31 minute fetch phase.
+        let head_slabs: Vec<[u8; 32]> = entries
+            .iter()
+            .flat_map(|entry| entry.items.iter())
+            .flat_map(|item| item.data.iter())
+            .filter_map(|data| match data {
+                engram_core::commit::DataRef::Slice { slab, .. } => Some(slab.digest),
+                engram_core::commit::DataRef::Whole { .. } => None,
+            })
+            .collect();
+        // The page size the carried rows must agree with. Read from the prior
+        // map's own rows rather than assumed: SQLite guarantees one page size
+        // per database, so a mixed set means corruption and 0 disables the
+        // check (every row is then admitted on the head-membership test alone,
+        // which is today's behaviour).
+        let carried_page_sizes: std::collections::BTreeSet<u64> = prior_map
+            .as_ref()
+            .map(|prior| {
+                prior
+                    .rows
+                    .values()
+                    .filter_map(|row| row.slice.as_ref().map(|slice| slice.len))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let page_size = if carried_page_sizes.len() == 1 {
+            carried_page_sizes.iter().next().copied().unwrap_or(0)
+        } else {
+            0
+        };
+        let carried = prior_map
+            .as_ref()
+            .map(|prior| dedup.carry_forward_head_slabs(prior, &head_slabs, page_size))
+            .unwrap_or_default();
+        if carried.discarded() != 0 {
+            // Reported rather than silent: a filter that kept nothing and one
+            // that kept everything both look like success from outside. The
+            // reasons are separate because only one of them is a defect signal
+            // -- head churn is routine, a geometry mismatch is corruption.
+            eprintln!(
+                "engram: dedup carry-forward discarded {} rows ({} not named by the \
+                 published head, {} with geometry contradicting their own digest, \
+                 {} not slice rows)",
+                carried.discarded(),
+                carried.not_in_head,
+                carried.geometry_mismatch,
+                carried.not_slice
+            );
+        }
         let staging_root = kf.data_dir().join("staging");
         // Records WHY a slab could not be produced. The resolver closure must
         // return Option to satisfy `warm_page_db_slices`, so without this the
