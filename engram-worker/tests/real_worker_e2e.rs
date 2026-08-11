@@ -608,8 +608,37 @@ fn state_cold_read_does_not_hydrate_populated_objects(
     )?;
     assert_equal(
         quarantines[1]["lifecycle"].as_str(),
-        Some("delete_pending"),
+        Some("pending_deletion"),
         "state delete-pending lifecycle",
+    )?;
+    // Nothing quarantined a pending delete and no plan authored it, so the
+    // quarantine-shaped fields must be ABSENT rather than zero-filled. The
+    // previous shape emitted an all-zero digest and a planPath URL pointing at
+    // a plan that never existed. Asserting null here is what stops that
+    // returning: a reader that re-adds the zeroes fails on this line rather
+    // than on a value comparison that a zero would satisfy.
+    assert_equal(
+        quarantines[1]["planDigest"].as_str(),
+        None,
+        "state delete-pending carries no plan digest",
+    )?;
+    assert_equal(
+        quarantines[1]["planPath"].as_str(),
+        None,
+        "state delete-pending carries no plan URL",
+    )?;
+    assert_equal(
+        quarantines[1]["quarantinedAt"].as_u64(),
+        None,
+        "state delete-pending was never quarantined",
+    )?;
+    // Control: the quarantined sibling in the SAME response must still carry
+    // every field the pending delete omits, or these assertions would also pass
+    // against a build that dropped the fields for both.
+    assert_equal(
+        quarantines[0]["quarantinedAt"].is_u64(),
+        true,
+        "control: a real quarantine still reports its timestamp",
     )?;
     Ok(())
 }

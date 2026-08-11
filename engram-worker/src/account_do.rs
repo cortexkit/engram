@@ -1507,11 +1507,25 @@ fn account_state_payload(
             serde_json::json!({
                 "objectId": hex(&row.object_id),
                 "objectType": row.object_type,
-                "planDigest": hex(&row.plan_digest),
-                "planSigner": plan_signers.get(&row.plan_digest).map(|key| hex(key)),
-                "planPath": format!("/account/<account-id>/gc-plan/{}", hex(&row.plan_digest)),
+                // Absent rather than zero-filled. A pending delete has no plan,
+                // and the previous shape emitted an all-zero digest plus a
+                // planPath URL pointing at a plan that never existed -- a link
+                // an operator could follow to a 404 and conclude the plan was
+                // lost rather than absent.
+                "planDigest": row.plan_digest.as_ref().map(|digest| hex(digest)),
+                "planSigner": row
+                    .plan_digest
+                    .as_ref()
+                    .and_then(|digest| plan_signers.get(digest))
+                    .map(|key| hex(key)),
+                "planPath": row
+                    .plan_digest
+                    .as_ref()
+                    .map(|digest| format!("/account/<account-id>/gc-plan/{}", hex(digest))),
                 "quarantinedAt": row.quarantined_at_ms,
                 "deleteNotBefore": row.delete_not_before_ms,
+                // What authorized the delete, when no plan did.
+                "deleteToken": row.delete_token.as_ref().map(|token| hex(token)),
                 "lifecycle": row.lifecycle,
             })
         })
@@ -4033,11 +4047,19 @@ mod tests {
                 serde_json::json!({
                     "objectId": hex(&row.object_id),
                     "objectType": row.object_type,
-                    "planDigest": hex(&row.plan_digest),
-                    "planSigner": plan_signers.get(&row.plan_digest).map(|key| hex(key)),
-                    "planPath": format!("/account/<account-id>/gc-plan/{}", hex(&row.plan_digest)),
+                    "planDigest": row.plan_digest.as_ref().map(|digest| hex(digest)),
+                    "planSigner": row
+                        .plan_digest
+                        .as_ref()
+                        .and_then(|digest| plan_signers.get(digest))
+                        .map(|key| hex(key)),
+                    "planPath": row
+                        .plan_digest
+                        .as_ref()
+                        .map(|digest| format!("/account/<account-id>/gc-plan/{}", hex(digest))),
                     "quarantinedAt": row.quarantined_at_ms,
                     "deleteNotBefore": row.delete_not_before_ms,
+                    "deleteToken": row.delete_token.as_ref().map(|token| hex(token)),
                     "lifecycle": row.lifecycle,
                 })
             })

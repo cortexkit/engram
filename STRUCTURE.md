@@ -39,6 +39,7 @@
 - `engram-worker/src/lib.rs`: Cloud plane HTTP router and Worker edge fetch entry point.
 
 **Configuration:**
+- `.cargo/config.toml`: Workspace Cargo configuration enabling the `sqlite_dbpage` virtual table in vendored SQLite defines for PageDb capture.
 - `engram-module/src/config.rs`: Parser for comment-stripped module JSONC options (`workerUrl`, `jwtPath`, `meteredUploadOptin`).
 - `engram-worker/wrangler.toml`: Cloudflare Wrangler execution environments and bindings deployment.
 
@@ -49,10 +50,10 @@
 - `engram-core/src/signed_req.rs`: Signed request envelope verification and load-bearing head-before-membership check order protecting against replay disclosures.
 - `engram-core/src/restore.rs`: State-based file restore transaction coordinator.
 - `engram-core/src/staging.rs`: Local CDC chunking, compression, encryption, and staging journal generation.
-- `engram-core/src/capture_db.rs`: Staged chunk and manifest fsync durability barrier and database capture pipeline.
+- `engram-core/src/capture_db.rs`: Staged chunk and manifest fsync durability barrier, PageDb pager-mediated SQLite page capture with slab packing, and companion `-wal` validation.
 - `engram-core/src/scheduler.rs`: Cadence and network-metering logic.
 - `engram-core/src/ulid.rs`: Strict Crockford-base32 ULID codec mapping CKCRED identities.
-- `engram-core/src/catalog.rs`: Catalog descriptors, capture mechanism implementation status (`CaptureMechanism::is_implemented()`), and plan validation.
+- `engram-core/src/catalog.rs`: Catalog descriptors, capture mechanism implementation status (`CaptureMechanism::is_implemented()`, returning true for `WholeDb`/`PageDb`/`Filetree`), and plan validation.
 - `engram-core/src/jwt.rs`: JWKS validation (refusing duplicate `kid`), JWT token verification with profile-bound minted lifetime ceiling checks and zero time skew tolerance, and engram-enable attestation decoding.
 - `engram-core/src/path_identity.rs`: NFD caseless Unicode folding (`filesystem_path_comparison_key`) for path collision detection.
 - `engram-core/src/worker_token.rs`: Standing device-key worker token minting, lifetime management, and claims verification.
@@ -66,7 +67,7 @@
 - `engram-worker/src/auth.rs`: Authentication utilities, URL-only JWKS fetching (with single forced refetch on unknown `kid`), envelope freshness window capping, typ header validation, credential denial rules, and attestation enforcement.
 - `engram-worker/src/lib.rs`: Cloud plane HTTP router and worker token capability denial table (denying ops 0, 12, 13, 16, 17, 21, 24..=27, `gc-delete`, `purge`; admitting scheduled `ManifestRetire` op 22 and `ManifestRescue` op 23).
 - `engram-worker/src/metering.rs`: Account and worker usage metering buffer and durable SQL persistence.
-- `engram-worker/src/sql_state.rs`: SQLite persistence layout for Account Durable Object state.
+- `engram-worker/src/sql_state.rs`: SQLite persistence layout for Account Durable Object state, direct SQL query paths for per-object uploads, state views, GC snapshots, and registry projections.
 - `engram-worker/METERING.md`: Account-scoped cloud usage metering registry and state specification.
 - `RETENTION_TRACEABILITY.md`: Traceability matrix mapping all 23 retention contract obligations to gateway schedule tests and module surfaces.
 - `SCHEMAS.stage2.md`: Stage-2 management operation request/response JSON schemas specification.
@@ -86,6 +87,9 @@
 - `engram-worker/tests/real_worker_e2e.rs`: End-to-end integration test suite running the real Worker against a local Miniflare runtime harness (`support/real_worker.rs`).
 
 **Examples:**
+- `engram-core/examples/inventory_count.rs`: Read-only probe reading total count off page 1 of cloud `gc-preview`.
+- `engram-core/examples/pagedb_spike.rs`: Diagnostic driver exercising PageDb page capture against a live SQLite database.
+- `engram-core/examples/r2_latency_probe.rs`: Read-only probe timing R2 Worker GET route latency without remote subrequests.
 - `engram-module/examples/fleet_op.rs`: Sanctioned operator client runner targeting a live daemon's `ManagementSurface` for lifecycle triggers.
 - `engram-module/examples/broca_harness.rs`: Interactive E2E pairing harness driving the writer, lease, and cloud integration.
 - `engram-module/examples/drill_rig.rs`: Diagnostic stress/performance benchmark for stage2 operations.

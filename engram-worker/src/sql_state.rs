@@ -143,6 +143,12 @@ struct ObjectSqlRow {
     binding: Option<Vec<u8>>,
 }
 #[derive(Deserialize)]
+struct DeleteTokenSqlRow {
+    #[serde(with = "serde_bytes")]
+    token: Vec<u8>,
+}
+
+#[derive(Deserialize)]
 struct IdSqlRow {
     #[serde(with = "serde_bytes")]
     object_id: Vec<u8>,
@@ -1980,27 +1986,27 @@ pub fn read_account_state(state: &State) -> Result<AccountStateRead> {
                         .as_deref()
                         .ok_or_else(|| err("quarantined object is missing its timestamp"))?,
                 )?;
-                QuarantineView {
-                    object_id,
-                    object_type,
-                    plan_digest,
-                    quarantined_at_ms,
-                    delete_not_before_ms: quarantined_at_ms.saturating_add(GC_GRACE_MS),
-                    lifecycle: "quarantined",
-                }
+                QuarantineView::quarantined(object_id, object_type, plan_digest, quarantined_at_ms)
             }
-            3 => QuarantineView {
-                object_id,
-                object_type,
-                plan_digest: registers
-                    .current_plan
-                    .as_ref()
-                    .map(|plan| plan.plan_digest)
-                    .unwrap_or([0; 32]),
-                quarantined_at_ms: 0,
-                delete_not_before_ms: 0,
-                lifecycle: "delete_pending",
-            },
+            // The token is the pending delete's real provenance, so it is read
+            // rather than reconstructed. An absent row is reported as absent:
+            // the previous code borrowed whatever plan was loaded and emitted
+            // zeroes when none was, which reads as a plan digest.
+            3 => {
+                let token: Option<DeleteTokenSqlRow> = sql
+                    .exec(
+                        "SELECT token FROM pending_r2_delete WHERE object_id=?",
+                        Some(vec![object_id.to_vec().into()]),
+                    )?
+                    .to_array()?
+                    .into_iter()
+                    .next();
+                let delete_token = match token {
+                    Some(row) => Some(id(row.token, "pending delete token")?),
+                    None => None,
+                };
+                QuarantineView::pending_delete(object_id, object_type, delete_token)
+            }
             _ => return Err(err("invalid quarantine lifecycle")),
         };
         quarantines.push(quarantine);
@@ -2169,25 +2175,19 @@ pub fn account_state_read_from_hydration(view: GatewayHydration) -> Result<Accou
             ObjectState::Quarantined {
                 plan_digest,
                 quarantined_at_ms,
-            } => Some(QuarantineView {
-                object_id: *object_id,
-                object_type: row.object_type,
+            } => Some(QuarantineView::quarantined(
+                *object_id,
+                row.object_type,
                 plan_digest,
                 quarantined_at_ms,
-                delete_not_before_ms: quarantined_at_ms.saturating_add(GC_GRACE_MS),
-                lifecycle: "quarantined",
-            }),
-            ObjectState::DeletePending => Some(QuarantineView {
-                object_id: *object_id,
-                object_type: row.object_type,
-                plan_digest: current_plan
-                    .as_ref()
-                    .map(|plan| plan.plan_digest)
-                    .unwrap_or([0; 32]),
-                quarantined_at_ms: 0,
-                delete_not_before_ms: 0,
-                lifecycle: "delete_pending",
-            }),
+            )),
+            ObjectState::DeletePending => Some(QuarantineView::pending_delete(
+                *object_id,
+                row.object_type,
+                view.pending_r2_delete
+                    .get(object_id)
+                    .map(|entry| entry.delete_token),
+            )),
             ObjectState::UploadPending | ObjectState::Live => None,
         })
         .collect();

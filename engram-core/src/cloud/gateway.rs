@@ -2162,10 +2162,70 @@ pub enum DeleteConfirmOk {
 pub struct QuarantineView {
     pub object_id: [u8; 16],
     pub object_type: u8,
-    pub plan_digest: [u8; 32],
-    pub quarantined_at_ms: u64,
-    pub delete_not_before_ms: u64,
+    /// The GC plan that authored a quarantine. `None` for a pending delete,
+    /// which no plan authors -- previously this borrowed whatever plan happened
+    /// to be loaded and fell back to all-zeroes, so one field carried three
+    /// meanings: this plan authored it, no plan is loaded right now, and (during
+    /// a live sweep) a lapsed upload claim wearing the sweep's digest.
+    pub plan_digest: Option<[u8; 32]>,
+    /// Set only when something actually quarantined the object.
+    pub quarantined_at_ms: Option<u64>,
+    /// Set only when a grace window applies. A pending delete has no grace: it
+    /// is a lapsed claim being cleaned up, not a candidate awaiting rescue.
+    pub delete_not_before_ms: Option<u64>,
+    /// Provenance for a pending delete: the delete token `expire_reservations`
+    /// stamps over a named domain string and the claim's identity. This is the
+    /// answer to "what authorized this delete", which a zero digest can never
+    /// give and which the token was designed to carry.
+    pub delete_token: Option<[u8; 16]>,
     pub lifecycle: &'static str,
+}
+
+impl QuarantineView {
+    /// The single spelling of a quarantined object's view.
+    ///
+    /// Was three: core's `active_quarantines`, the worker's narrow SQL reader,
+    /// and the worker's hydration reader -- which is also the ORACLE the narrow
+    /// reader is proven equivalent against. Three copies meant the equivalence
+    /// test could only catch a divergence between them, never a defect they
+    /// shared, and they shared one.
+    pub fn quarantined(
+        object_id: [u8; 16],
+        object_type: u8,
+        plan_digest: [u8; 32],
+        quarantined_at_ms: u64,
+    ) -> Self {
+        Self {
+            object_id,
+            object_type,
+            plan_digest: Some(plan_digest),
+            quarantined_at_ms: Some(quarantined_at_ms),
+            delete_not_before_ms: Some(quarantined_at_ms.saturating_add(GC_GRACE_MS)),
+            delete_token: None,
+            lifecycle: "quarantined",
+        }
+    }
+
+    /// A lapsed upload claim moved to `DeletePending` by reservation expiry.
+    /// Nothing quarantined it, so every quarantine-shaped field is absent rather
+    /// than zero -- and the alarm text says "pending deletion" for the same
+    /// reason, since calling it quarantined sent one reader hunting a completed
+    /// sweep in an empty table.
+    pub fn pending_delete(
+        object_id: [u8; 16],
+        object_type: u8,
+        delete_token: Option<[u8; 16]>,
+    ) -> Self {
+        Self {
+            object_id,
+            object_type,
+            plan_digest: None,
+            quarantined_at_ms: None,
+            delete_not_before_ms: None,
+            delete_token,
+            lifecycle: "pending_deletion",
+        }
+    }
 }
 
 /// Bootstrap authorization context (§2A.5a) supplied by the Worker
@@ -4028,31 +4088,20 @@ impl Gateway {
                 ObjectState::Quarantined {
                     plan_digest,
                     quarantined_at_ms,
-                } => Some(QuarantineView {
-                    object_id: *object_id,
-                    object_type: row.object_type,
+                } => Some(QuarantineView::quarantined(
+                    *object_id,
+                    row.object_type,
                     plan_digest,
                     quarantined_at_ms,
-                    delete_not_before_ms: quarantined_at_ms.saturating_add(GC_GRACE_MS),
-                    lifecycle: "quarantined",
-                }),
-                ObjectState::DeletePending => {
-                    let plan_digest = self
-                        .state
-                        .sweep
-                        .current_plan
-                        .as_ref()
-                        .map(|plan| plan.plan_digest)
-                        .unwrap_or([0; 32]);
-                    Some(QuarantineView {
-                        object_id: *object_id,
-                        object_type: row.object_type,
-                        plan_digest,
-                        quarantined_at_ms: 0,
-                        delete_not_before_ms: 0,
-                        lifecycle: "delete_pending",
-                    })
-                }
+                )),
+                ObjectState::DeletePending => Some(QuarantineView::pending_delete(
+                    *object_id,
+                    row.object_type,
+                    self.state
+                        .pending_r2_delete
+                        .get(object_id)
+                        .map(|entry| entry.delete_token),
+                )),
                 _ => None,
             })
             .collect()
@@ -15038,6 +15087,62 @@ mod gc_tests {
             gw.state.generation_registry[&(target_device, 0)].delete_completion,
             Some(1),
             "the owning entry's counter is untouched"
+        );
+    }
+}
+
+#[cfg(test)]
+mod quarantine_view_property_tests {
+    use super::*;
+
+    /// A PROPERTY, not an equivalence. The narrow SQL reader is proven
+    /// field-by-field equal to the hydration reader -- and both carried this
+    /// defect, because the oracle was written by transcribing the
+    /// implementation. An oracle built that way can only catch a DIVERGENCE
+    /// between two readers, never a mistake they share, so agreement was
+    /// reported as correctness for as long as both were wrong.
+    ///
+    /// The invariant is about the state itself: a pending delete is a lapsed
+    /// upload claim that reservation expiry cleans up. Nothing quarantined it,
+    /// no plan authored it, and no grace window protects it. Any reader that
+    /// says otherwise is wrong regardless of what the other reader says.
+    #[test]
+    fn a_pending_delete_never_reports_quarantine_fields() {
+        let view = QuarantineView::pending_delete([7; 16], 1, Some([9; 16]));
+        assert_eq!(view.lifecycle, "pending_deletion");
+        assert_eq!(
+            view.plan_digest, None,
+            "no plan authors a pending delete; a zero digest reads as one that did"
+        );
+        assert_eq!(
+            view.quarantined_at_ms, None,
+            "it was never quarantined, and 0 is a valid timestamp"
+        );
+        assert_eq!(
+            view.delete_not_before_ms, None,
+            "no grace window applies, and 0 reads as deletable immediately"
+        );
+        assert_eq!(
+            view.delete_token,
+            Some([9; 16]),
+            "the token is the delete's provenance and the only honest answer to what authorized it"
+        );
+
+        // Control: the quarantined constructor must populate exactly the fields
+        // the other one leaves absent, or the assertions above would also pass
+        // on a view type that can never carry them.
+        let quarantined = QuarantineView::quarantined([7; 16], 1, [3; 32], 1_000);
+        assert_eq!(quarantined.lifecycle, "quarantined");
+        assert_eq!(quarantined.plan_digest, Some([3; 32]));
+        assert_eq!(quarantined.quarantined_at_ms, Some(1_000));
+        assert_eq!(
+            quarantined.delete_not_before_ms,
+            Some(1_000 + GC_GRACE_MS),
+            "a quarantine's grace window is measured from when it was quarantined"
+        );
+        assert_eq!(
+            quarantined.delete_token, None,
+            "a quarantine is authorized by its plan, not by a delete token"
         );
     }
 }
