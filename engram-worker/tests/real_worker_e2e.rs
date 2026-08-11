@@ -459,8 +459,13 @@ fn expired_unfinalized_reservation_removes_bytes_and_refuses_late_put(
     // also the first account mutation after the restart above, so it traverses
     // checkout_gateway -> hydrating -> ready through the real entry point.
     account.reserve([0xF3; 16], 0, &[], 0)?;
-    let persistence =
-        harness.read_object_reserve_persistence(RETIREMENT_PUB, 0, &[], &[RETIREMENT_OBJECT])?;
+    let persistence = harness.read_object_reserve_persistence(
+        account.id,
+        RETIREMENT_PUB,
+        0,
+        &[],
+        &[RETIREMENT_OBJECT],
+    )?;
     assert_equal(
         persistence,
         ObjectReservePersistence {
@@ -1086,7 +1091,8 @@ fn narrow_object_reserve_commits_without_hydration_and_accounts_bytes(
         Some("reserved"),
         "narrow object reserve response",
     )?;
-    let persistence = harness.read_object_reserve_persistence(pub_id, 0, &[carried], &[])?;
+    let persistence =
+        harness.read_object_reserve_persistence(account.id, pub_id, 0, &[carried], &[])?;
     assert_equal(
         persistence,
         ObjectReservePersistence {
@@ -1128,7 +1134,7 @@ fn narrow_object_reserve_expiry_preserves_live_bytes_and_releases_pins(
 
     account.reserve([0xF8; 16], 0, &[], 0)?;
     let persistence =
-        harness.read_object_reserve_persistence(pub_id, 0, &[carried], &[manifest])?;
+        harness.read_object_reserve_persistence(account.id, pub_id, 0, &[carried], &[manifest])?;
     assert_equal(
         persistence,
         ObjectReservePersistence {
@@ -1431,7 +1437,8 @@ fn narrow_head_cas_moves_head_and_finalizes_reservation(
     };
     let response = account.publish(pub_id, 0, None, &head)?;
     assert_status(&response, 200, "simple narrow head CAS")?;
-    let persistence = harness.read_head_cas_persistence(account.pseudonym, pub_id, 0, &[])?;
+    let persistence =
+        harness.read_head_cas_persistence(account.id, account.pseudonym, pub_id, 0, &[])?;
     assert_equal(
         persistence,
         HeadCasPersistence {
@@ -1535,8 +1542,13 @@ fn narrow_head_cas_commits_without_object_hydration_and_decrements_pins(
         Some("head_cas"),
         "narrow head CAS response",
     )?;
-    let persistence =
-        harness.read_head_cas_persistence(account.pseudonym, next_pub, 0, &[carried])?;
+    let persistence = harness.read_head_cas_persistence(
+        account.id,
+        account.pseudonym,
+        next_pub,
+        0,
+        &[carried],
+    )?;
     assert_equal(
         persistence,
         HeadCasPersistence {

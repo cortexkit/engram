@@ -292,13 +292,15 @@ impl WorkerHarness {
 
     pub fn read_head_cas_persistence(
         &mut self,
+        account_id: [u8; 16],
         device: [u8; 16],
         pub_id: [u8; 16],
         attempt: u32,
         pins: &[[u8; 16]],
     ) -> Result<HeadCasPersistence, String> {
         self.stop_worker();
-        let result = read_head_cas_persistence(&self.persist_dir, device, pub_id, attempt, pins);
+        let result =
+            read_head_cas_persistence(&self.persist_dir, account_id, device, pub_id, attempt, pins);
         let restart = self.spawn_worker();
         match (result, restart) {
             (Ok(value), Ok(())) => Ok(value),
@@ -311,14 +313,21 @@ impl WorkerHarness {
     /// must detect that mismatch and rebuild from the control chain.
     pub fn read_object_reserve_persistence(
         &mut self,
+        account_id: [u8; 16],
         pub_id: [u8; 16],
         attempt: u32,
         pins: &[[u8; 16]],
         objects: &[[u8; 16]],
     ) -> Result<ObjectReservePersistence, String> {
         self.stop_worker();
-        let result =
-            read_object_reserve_persistence(&self.persist_dir, pub_id, attempt, pins, objects);
+        let result = read_object_reserve_persistence(
+            &self.persist_dir,
+            account_id,
+            pub_id,
+            attempt,
+            pins,
+            objects,
+        );
         let restart = self.spawn_worker();
         match (result, restart) {
             (Ok(value), Ok(())) => Ok(value),
@@ -1112,199 +1121,188 @@ fn mismatch_head_cas_binding_attempt(
 
 fn read_head_cas_persistence(
     persist_dir: &Path,
+    account_id: [u8; 16],
     device: [u8; 16],
     pub_id: [u8; 16],
     attempt: u32,
     pins: &[[u8; 16]],
 ) -> Result<HeadCasPersistence, String> {
-    let mut files = Vec::new();
-    collect_files(persist_dir, &mut files)?;
-    let mut result = None;
-    for file in files {
-        let connection = match Connection::open_with_flags(
-            &file,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) {
-            Ok(connection) => connection,
-            Err(_) => continue,
-        };
-        let reservation_state = connection
-            .query_row(
-                "SELECT state FROM reservations WHERE pub_id=?1 AND attempt=?2",
-                params![pub_id.to_vec(), attempt as i64],
-                |row| row.get::<_, i64>(0),
+    let account_name = hex(&account_id);
+    let (connection, file) = open_account_do(persist_dir, account_id)?;
+    let reservation_state = connection
+        .query_row(
+            "SELECT state FROM reservations WHERE pub_id=?1 AND attempt=?2",
+            params![pub_id.to_vec(), attempt as i64],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(|error| {
+            format!(
+                "read head CAS reservation in account {account_name} ({}): {error}",
+                file.display()
             )
-            .optional()
-            .unwrap_or(None);
-        if reservation_state.is_none() {
-            continue;
-        }
-        if result.is_some() {
-            return Err("head CAS reservation matched more than one local database".into());
-        }
-        let head_object = connection
-            .query_row(
-                "SELECT object_id FROM heads WHERE device_pseudonym=?1",
-                params![device.to_vec()],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-            .optional()
-            .map_err(|error| format!("read persisted head: {error}"))?
-            .map(|value| {
-                value
-                    .try_into()
-                    .map_err(|_| "persisted head object id has wrong width".to_string())
-            })
-            .transpose()?;
-        let reservation_pin_rows = connection
-            .query_row(
-                "SELECT COUNT(*) FROM reservation_pins WHERE pub_id=?1 AND attempt=?2",
-                params![pub_id.to_vec(), attempt as i64],
-                |row| row.get(0),
-            )
-            .map_err(|error| format!("count persisted reservation pins: {error}"))?;
-        let reservation_upload_rows = connection
-            .query_row(
-                "SELECT COUNT(*) FROM reservation_uploads WHERE pub_id=?1 AND attempt=?2",
-                params![pub_id.to_vec(), attempt as i64],
-                |row| row.get(0),
-            )
-            .map_err(|error| format!("count persisted reservation uploads: {error}"))?;
-        let pin_counts = pins
-            .iter()
-            .map(|pin| {
-                connection
-                    .query_row(
-                        "SELECT pin_count FROM objects WHERE object_id=?1",
-                        params![pin.to_vec()],
-                        |row| row.get::<_, i64>(0),
-                    )
-                    .map_err(|error| format!("read persisted pin count: {error}"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        result = Some(HeadCasPersistence {
-            head_object,
-            reservation_state,
-            reservation_pin_rows,
-            reservation_upload_rows,
-            pin_counts,
-        });
+        })?;
+    if reservation_state.is_none() {
+        return Err(format!(
+            "head CAS reservation was not found in account {account_name}"
+        ));
     }
-    result.ok_or_else(|| "head CAS reservation was not found in local persistence".into())
+    let head_object = connection
+        .query_row(
+            "SELECT object_id FROM heads WHERE device_pseudonym=?1",
+            params![device.to_vec()],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .optional()
+        .map_err(|error| format!("read persisted head: {error}"))?
+        .map(|value| {
+            value
+                .try_into()
+                .map_err(|_| "persisted head object id has wrong width".to_string())
+        })
+        .transpose()?;
+    let reservation_pin_rows = connection
+        .query_row(
+            "SELECT COUNT(*) FROM reservation_pins WHERE pub_id=?1 AND attempt=?2",
+            params![pub_id.to_vec(), attempt as i64],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("count persisted reservation pins: {error}"))?;
+    let reservation_upload_rows = connection
+        .query_row(
+            "SELECT COUNT(*) FROM reservation_uploads WHERE pub_id=?1 AND attempt=?2",
+            params![pub_id.to_vec(), attempt as i64],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("count persisted reservation uploads: {error}"))?;
+    let pin_counts = pins
+        .iter()
+        .map(|pin| {
+            connection
+                .query_row(
+                    "SELECT pin_count FROM objects WHERE object_id=?1",
+                    params![pin.to_vec()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(|error| format!("read persisted pin count: {error}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(HeadCasPersistence {
+        head_object,
+        reservation_state,
+        reservation_pin_rows,
+        reservation_upload_rows,
+        pin_counts,
+    })
 }
 
 fn read_object_reserve_persistence(
     persist_dir: &Path,
+    account_id: [u8; 16],
     pub_id: [u8; 16],
     attempt: u32,
     pins: &[[u8; 16]],
     objects: &[[u8; 16]],
 ) -> Result<ObjectReservePersistence, String> {
-    let mut files = Vec::new();
-    collect_files(persist_dir, &mut files)?;
-    let mut result = None;
-    for file in files {
-        let connection = match Connection::open_with_flags(
-            &file,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) {
-            Ok(connection) => connection,
-            Err(_) => continue,
-        };
-        let has_reservations = connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='reservations')",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap_or(0)
-            != 0;
-        if !has_reservations {
-            continue;
-        }
-        let reservation = connection
+    let account_name = hex(&account_id);
+    let (connection, file) = open_account_do(persist_dir, account_id)?;
+    let has_reservations = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='reservations')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        != 0;
+    let reservation = if has_reservations {
+        connection
             .query_row(
                 "SELECT state,reserved_bytes FROM reservations WHERE pub_id=?1 AND attempt=?2",
                 params![pub_id.to_vec(), attempt as i64],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
             )
             .optional()
-            .map_err(|error| format!("read object reserve row: {error}"))?;
-        let Some((reservation_state, reserved_bytes)) = reservation else {
-            continue;
-        };
-        if result.is_some() {
-            return Err("object reserve row matched more than one local database".into());
-        }
-        let reserved_bytes = reserved_bytes
-            .try_into()
-            .map(u64::from_be_bytes)
-            .map_err(|_| "object reserve byte count has wrong width".to_string())?;
-        let reservation_pin_rows = connection
-            .query_row(
-                "SELECT COUNT(*) FROM reservation_pins WHERE pub_id=?1 AND attempt=?2",
-                params![pub_id.to_vec(), attempt as i64],
-                |row| row.get(0),
-            )
-            .map_err(|error| format!("count object reserve pins: {error}"))?;
-        let reservation_upload_rows = connection
-            .query_row(
-                "SELECT COUNT(*) FROM reservation_uploads WHERE pub_id=?1 AND attempt=?2",
-                params![pub_id.to_vec(), attempt as i64],
-                |row| row.get(0),
-            )
-            .map_err(|error| format!("count object reserve uploads: {error}"))?;
-        let register_payload: Vec<u8> = connection
-            .query_row("SELECT payload FROM registers WHERE id=1", [], |row| {
-                row.get(0)
-            })
-            .map_err(|error| format!("read object reserve register: {error}"))?;
-        let register: Value = serde_json::from_slice(&register_payload)
-            .map_err(|error| format!("decode object reserve register: {error}"))?;
-        let used_bytes = register["used_bytes"]
-            .as_u64()
-            .ok_or_else(|| "object reserve register has no used_bytes".to_string())?;
-        let pin_counts = pins
-            .iter()
-            .map(|object_id| {
-                connection
-                    .query_row(
-                        "SELECT pin_count FROM objects WHERE object_id=?1",
-                        params![object_id.to_vec()],
-                        |row| row.get::<_, i64>(0),
-                    )
-                    .map_err(|error| format!("read object reserve pin count: {error}"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let object_states = objects
-            .iter()
-            .map(|object_id| {
-                connection
-                    .query_row(
-                        "SELECT state FROM objects WHERE object_id=?1",
-                        params![object_id.to_vec()],
-                        |row| row.get::<_, i64>(0),
-                    )
-                    .map_err(|error| format!("read object reserve object state: {error}"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let pending_delete_rows = connection
-            .query_row("SELECT COUNT(*) FROM pending_r2_delete", [], |row| {
-                row.get(0)
-            })
-            .map_err(|error| format!("count object reserve delete rows: {error}"))?;
-        result = Some(ObjectReservePersistence {
-            reservation_state,
-            reserved_bytes,
-            reservation_pin_rows,
-            reservation_upload_rows,
-            used_bytes,
-            pin_counts,
-            object_states,
-            pending_delete_rows,
-        });
-    }
-    result.ok_or_else(|| "object reserve row was not found in local persistence".into())
+            .map_err(|error| {
+                format!(
+                    "read object reserve row in account {account_name} ({}): {error}",
+                    file.display()
+                )
+            })?
+    } else {
+        None
+    };
+    let Some((reservation_state, reserved_bytes)) = reservation else {
+        return Err(format!(
+            "object reserve row was not found in account {account_name}"
+        ));
+    };
+    let reserved_bytes = reserved_bytes
+        .try_into()
+        .map(u64::from_be_bytes)
+        .map_err(|_| "object reserve byte count has wrong width".to_string())?;
+    let reservation_pin_rows = connection
+        .query_row(
+            "SELECT COUNT(*) FROM reservation_pins WHERE pub_id=?1 AND attempt=?2",
+            params![pub_id.to_vec(), attempt as i64],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("count object reserve pins: {error}"))?;
+    let reservation_upload_rows = connection
+        .query_row(
+            "SELECT COUNT(*) FROM reservation_uploads WHERE pub_id=?1 AND attempt=?2",
+            params![pub_id.to_vec(), attempt as i64],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("count object reserve uploads: {error}"))?;
+    let register_payload: Vec<u8> = connection
+        .query_row("SELECT payload FROM registers WHERE id=1", [], |row| {
+            row.get(0)
+        })
+        .map_err(|error| format!("read object reserve register: {error}"))?;
+    let register: Value = serde_json::from_slice(&register_payload)
+        .map_err(|error| format!("decode object reserve register: {error}"))?;
+    let used_bytes = register["used_bytes"]
+        .as_u64()
+        .ok_or_else(|| "object reserve register has no used_bytes".to_string())?;
+    let pin_counts = pins
+        .iter()
+        .map(|object_id| {
+            connection
+                .query_row(
+                    "SELECT pin_count FROM objects WHERE object_id=?1",
+                    params![object_id.to_vec()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(|error| format!("read object reserve pin count: {error}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let object_states = objects
+        .iter()
+        .map(|object_id| {
+            connection
+                .query_row(
+                    "SELECT state FROM objects WHERE object_id=?1",
+                    params![object_id.to_vec()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(|error| format!("read object reserve object state: {error}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let pending_delete_rows = connection
+        .query_row("SELECT COUNT(*) FROM pending_r2_delete", [], |row| {
+            row.get(0)
+        })
+        .map_err(|error| format!("count object reserve delete rows: {error}"))?;
+    Ok(ObjectReservePersistence {
+        reservation_state,
+        reserved_bytes,
+        reservation_pin_rows,
+        reservation_upload_rows,
+        used_bytes,
+        pin_counts,
+        object_states,
+        pending_delete_rows,
+    })
 }
 
 fn update_object_field(
