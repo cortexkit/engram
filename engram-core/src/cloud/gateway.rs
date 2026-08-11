@@ -1490,6 +1490,247 @@ pub fn mint_device_auth(
     })
 }
 
+/// Apply the envelope-level write fences used before a manifest head CAS.
+/// The Worker supplies scalar SQL projections so the narrow path and the full
+/// Gateway expose the same freshness, replay, generation, purge, and reseed
+/// policy.
+pub fn verify_head_cas_envelope_fences(
+    req: &SignedReq,
+    now_do_ms: u64,
+    current_generation: u32,
+    nonce_seen: bool,
+    purging: bool,
+    reseed_frozen: bool,
+) -> Result<(), GatewayError> {
+    check_envelope_freshness(req, now_do_ms)?;
+    if nonce_seen {
+        return Err(GatewayError::NonceReplayed);
+    }
+    if req.account_generation != current_generation {
+        return Err(GatewayError::Req(ReqError::StaleGeneration));
+    }
+    if purging {
+        return Err(GatewayError::Precondition("account is being purged"));
+    }
+    if reseed_frozen {
+        return Err(GatewayError::Precondition(
+            "account writes are frozen pending post-reseed head confirmation",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeadCasRequest {
+    pub pseudonym: [u8; 16],
+    pub pub_id: [u8; 16],
+    pub attempt: u32,
+    pub expected: Option<HeadRef>,
+    pub new_ref: HeadRef,
+}
+
+/// Verify the signed body and parse the manifest-head transition once. This is
+/// the sole roster ownership check for both the in-memory and SQL paths.
+pub fn verify_head_cas_request(
+    req: &SignedReq,
+    op_body: &[u8],
+    roster: &RosterState,
+    account_generation: u32,
+) -> Result<HeadCasRequest, GatewayError> {
+    verify_req(req, op_body, roster, account_generation).map_err(GatewayError::Req)?;
+    let pseudonym = op_body
+        .get(0..16)
+        .ok_or(GatewayError::Malformed)?
+        .try_into()
+        .map_err(|_| GatewayError::Malformed)?;
+    let signer_pseudonym = roster
+        .devices
+        .get(&req.signer_pubkey)
+        .ok_or(GatewayError::Req(ReqError::UnauthorizedSigner))?;
+    if *signer_pseudonym != pseudonym {
+        return Err(GatewayError::Precondition(
+            "head cell belongs to another device",
+        ));
+    }
+    let pub_id = op_body
+        .get(16..32)
+        .ok_or(GatewayError::Malformed)?
+        .try_into()
+        .map_err(|_| GatewayError::Malformed)?;
+    let attempt = u32::from_le_bytes(
+        op_body
+            .get(32..36)
+            .ok_or(GatewayError::Malformed)?
+            .try_into()
+            .map_err(|_| GatewayError::Malformed)?,
+    );
+    let present = *op_body.get(36).ok_or(GatewayError::Malformed)?;
+    let (expected, new_at) = match present {
+        0 => (None, 37),
+        1 => (
+            Some(parse_head_ref(
+                op_body.get(37..90).ok_or(GatewayError::Malformed)?,
+            )?),
+            90,
+        ),
+        _ => return Err(GatewayError::Malformed),
+    };
+    let new_ref = parse_head_ref(
+        op_body
+            .get(new_at..new_at + 53)
+            .ok_or(GatewayError::Malformed)?,
+    )?;
+    if op_body.len() != new_at + 53 {
+        return Err(GatewayError::Malformed);
+    }
+    Ok(HeadCasRequest {
+        pseudonym,
+        pub_id,
+        attempt,
+        expected,
+        new_ref,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadCasFenceInput {
+    pub reservation: Option<PutReservationFence>,
+    pub new_head_is_upload: bool,
+    pub publication_members_registered: bool,
+    pub publication_member_bindings_match: bool,
+    pub publication_members_live: bool,
+    pub reuse_pins_held: bool,
+    pub current_head: Option<HeadRef>,
+    pub pin_generation: u64,
+    pub gc_protection_generation: u64,
+    pub pin_count: u64,
+    pub closure_count: u64,
+    pub migration_pending: bool,
+    pub new_head_object_type: Option<u8>,
+    pub closure_members_present: bool,
+    pub closure_members_collectible: bool,
+    pub rank_hi: Option<u64>,
+    pub registry_entry_count: u64,
+    pub migration_overage: bool,
+    pub last_retire_executed_at_ms: Option<u64>,
+    pub retention_registry_generation: u64,
+    pub retention_n: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeadCasTransition {
+    pub next_pin_generation: u64,
+    pub next_gc_protection_generation: u64,
+    pub new_rank: u64,
+    pub next_retention_registry_generation: u64,
+    pub demote_before_rank: u64,
+}
+
+/// Apply every state-dependent manifest-head fence without requiring object
+/// rows. Storage backends answer the universal object predicates separately and
+/// pass only their aggregate truth values here.
+pub fn verify_head_cas_fences(
+    input: &HeadCasFenceInput,
+    request: &HeadCasRequest,
+    now_do_ms: u64,
+) -> Result<HeadCasTransition, GatewayError> {
+    let reservation = input
+        .reservation
+        .ok_or(GatewayError::Precondition("no reservation for publication"))?;
+    if reservation.state != 0 || reservation.expires_do_ms <= now_do_ms {
+        return Err(GatewayError::Precondition("reservation not admissible"));
+    }
+    if !input.new_head_is_upload {
+        return Err(GatewayError::Precondition(
+            "new head is outside publication",
+        ));
+    }
+    if !input.publication_members_registered {
+        return Err(GatewayError::Precondition(
+            "publication member not registered",
+        ));
+    }
+    if !input.publication_member_bindings_match {
+        return Err(GatewayError::Precondition(
+            "publication member binding mismatch",
+        ));
+    }
+    if !input.publication_members_live {
+        return Err(GatewayError::Precondition("publication member is not live"));
+    }
+    if !input.reuse_pins_held {
+        return Err(GatewayError::Precondition("publication reuse pin was lost"));
+    }
+    if input.current_head != request.expected {
+        return Err(GatewayError::Precondition("head CAS mismatch"));
+    }
+    let pin_bump = u64::from(input.pin_count != 0);
+    let next_pin_generation = input
+        .pin_generation
+        .checked_add(pin_bump)
+        .ok_or(GatewayError::Precondition("pin generation exhausted"))?;
+    let next_gc_protection_generation = input
+        .gc_protection_generation
+        .checked_add(1 + pin_bump)
+        .ok_or(GatewayError::Precondition(
+            "protection generation exhausted",
+        ))?;
+    if input.closure_count > MAX_CLOSURE_IDS as u64 {
+        return Err(GatewayError::Precondition(
+            "publication closure exceeds configured cap",
+        ));
+    }
+    if input.migration_pending {
+        return Err(GatewayError::Precondition(
+            "complete migration registration first",
+        ));
+    }
+    let new_head_type = input
+        .new_head_object_type
+        .ok_or(GatewayError::Precondition("new head object row missing"))?;
+    if new_head_type != ObjectType::Manifest as u8 {
+        return Err(GatewayError::Precondition("new head is not manifest-typed"));
+    }
+    if !input.closure_members_present {
+        return Err(GatewayError::Precondition(
+            "closure member object row missing",
+        ));
+    }
+    if !input.closure_members_collectible {
+        return Err(GatewayError::Precondition(
+            "closure member is not Chunk or Slab typed",
+        ));
+    }
+    let new_rank = match input.rank_hi {
+        Some(rank) => rank
+            .checked_add(1)
+            .ok_or(GatewayError::Precondition("rank overflow"))?,
+        None => 0,
+    };
+    if input.registry_entry_count >= MAX_REGISTRY_ENTRIES_PER_DEVICE as u64 {
+        let drain_progressing = input.migration_overage
+            && input.last_retire_executed_at_ms.is_some_and(|last| {
+                last <= now_do_ms && now_do_ms - last <= OVERAGE_PROGRESS_WINDOW_MS
+            });
+        if !drain_progressing {
+            return Err(GatewayError::Precondition(
+                "registry entry cap reached; retire before publishing",
+            ));
+        }
+    }
+    let next_retention_registry_generation = input
+        .retention_registry_generation
+        .checked_add(1)
+        .ok_or(GatewayError::Precondition("registry generation exhausted"))?;
+    Ok(HeadCasTransition {
+        next_pin_generation,
+        next_gc_protection_generation,
+        new_rank,
+        next_retention_registry_generation,
+        demote_before_rank: new_rank.saturating_sub(u64::from(input.retention_n)),
+    })
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum GatewayError {
     Malformed,
@@ -3372,33 +3613,46 @@ impl Gateway {
         }
         let (req_wire, op_body) = rest.split_at(req_len);
         let req = req_from_bytes(req_wire).ok_or(GatewayError::Malformed)?;
-        check_envelope_freshness(&req, now_do_ms)?;
-        if self.state.nonces.contains_key(&req.nonce) {
-            return Err(GatewayError::NonceReplayed);
-        }
-        if !req.operation.is_bootstrap() && req.account_generation != self.state.account_generation
-        {
-            return Err(GatewayError::Req(ReqError::StaleGeneration));
-        }
-        if self.state.purging && req.operation != Operation::AccountPurgeRequest {
-            return Err(GatewayError::Precondition("account is being purged"));
-        }
-        let reseed_exempt = matches!(
-            req.operation,
-            Operation::ReseedConfirm
-                | Operation::ReseedOverride
-                | Operation::DoReseed
-                | Operation::SessionRootsAttest
-        ) || (req.operation == Operation::TokenHeadCas
-            && op_body.first() == Some(&(crate::signed_req::TokenHeadCasSubtype::Register as u8)));
-        if (self.state.reseed_inventory_pending
+        let nonce_seen = self.state.nonces.contains_key(&req.nonce);
+        let reseed_frozen = self.state.reseed_inventory_pending
             || self.state.reseed_unconfirmed.is_some()
-            || !self.state.session_reseed_unacked.is_empty())
-            && !reseed_exempt
-        {
-            return Err(GatewayError::Precondition(
-                "account writes are frozen pending post-reseed head confirmation",
-            ));
+            || !self.state.session_reseed_unacked.is_empty();
+        if req.operation == Operation::ManifestHeadCas {
+            verify_head_cas_envelope_fences(
+                &req,
+                now_do_ms,
+                self.state.account_generation,
+                nonce_seen,
+                self.state.purging,
+                reseed_frozen,
+            )?;
+        } else {
+            check_envelope_freshness(&req, now_do_ms)?;
+            if nonce_seen {
+                return Err(GatewayError::NonceReplayed);
+            }
+            if !req.operation.is_bootstrap()
+                && req.account_generation != self.state.account_generation
+            {
+                return Err(GatewayError::Req(ReqError::StaleGeneration));
+            }
+            if self.state.purging && req.operation != Operation::AccountPurgeRequest {
+                return Err(GatewayError::Precondition("account is being purged"));
+            }
+            let reseed_exempt = matches!(
+                req.operation,
+                Operation::ReseedConfirm
+                    | Operation::ReseedOverride
+                    | Operation::DoReseed
+                    | Operation::SessionRootsAttest
+            ) || (req.operation == Operation::TokenHeadCas
+                && op_body.first()
+                    == Some(&(crate::signed_req::TokenHeadCasSubtype::Register as u8)));
+            if reseed_frozen && !reseed_exempt {
+                return Err(GatewayError::Precondition(
+                    "account writes are frozen pending post-reseed head confirmation",
+                ));
+            }
         }
 
         let result = match req.operation {
@@ -7517,244 +7771,159 @@ impl Gateway {
             .roster
             .as_ref()
             .ok_or(GatewayError::Precondition("no account"))?;
-        verify_req(req, op_body, roster, self.state.account_generation)
-            .map_err(GatewayError::Req)?;
-        let pseudonym: [u8; 16] = op_body
-            .get(0..16)
-            .ok_or(GatewayError::Malformed)?
-            .try_into()
-            .unwrap();
-        let signer_pseudonym = roster
-            .devices
-            .get(&req.signer_pubkey)
-            .ok_or(GatewayError::Req(ReqError::UnauthorizedSigner))?;
-        if *signer_pseudonym != pseudonym {
-            return Err(GatewayError::Precondition(
-                "head cell belongs to another device",
-            ));
-        }
-        let pub_id = op_body
-            .get(16..32)
-            .ok_or(GatewayError::Malformed)?
-            .try_into()
-            .unwrap();
-        let attempt = u32::from_le_bytes(
-            op_body
-                .get(32..36)
-                .ok_or(GatewayError::Malformed)?
-                .try_into()
-                .unwrap(),
-        );
-        let present = *op_body.get(36).ok_or(GatewayError::Malformed)?;
-        let (expected, new_at) = match present {
-            0 => (None, 37),
-            1 => (
-                Some(parse_head_ref(
-                    op_body.get(37..90).ok_or(GatewayError::Malformed)?,
-                )?),
-                90,
-            ),
-            _ => return Err(GatewayError::Malformed),
-        };
-        let new_ref = parse_head_ref(
-            op_body
-                .get(new_at..new_at + 53)
-                .ok_or(GatewayError::Malformed)?,
-        )?;
-        if op_body.len() != new_at + 53 {
-            return Err(GatewayError::Malformed);
-        }
+        let request = verify_head_cas_request(req, op_body, roster, self.state.account_generation)?;
         let reservation = self
             .state
             .reservations
-            .get(&(pub_id, attempt))
-            .ok_or(GatewayError::Precondition("no reservation for publication"))?;
-        if reservation.state != 0 || reservation.expires_do_ms <= now_do_ms {
-            return Err(GatewayError::Precondition("reservation not admissible"));
-        }
-        if !reservation.upload_ids.contains(&new_ref.0) {
-            return Err(GatewayError::Precondition(
-                "new head is outside publication",
-            ));
-        }
-        for id in &reservation.upload_ids {
-            let binding = self
-                .state
-                .upload_bindings
-                .get(id)
-                .ok_or(GatewayError::Precondition(
-                    "publication member not registered",
-                ))?;
-            if binding.pub_id != Some(pub_id) || binding.attempt != attempt {
-                return Err(GatewayError::Precondition(
-                    "publication member binding mismatch",
-                ));
-            }
-            match self.state.objects.get(id) {
-                Some(ObjectRow {
-                    state: ObjectState::Live,
-                    ..
-                }) => {}
-                _ => return Err(GatewayError::Precondition("publication member is not live")),
-            }
-        }
-        for id in &reservation.pins {
-            match self.state.objects.get(id) {
-                Some(ObjectRow {
-                    pin_count,
-                    state: ObjectState::Live,
-                    ..
-                }) if *pin_count > 0 => {}
-                _ => return Err(GatewayError::Precondition("publication reuse pin was lost")),
-            }
-        }
-        if self.state.heads.get(&pseudonym).copied() != expected {
-            return Err(GatewayError::Precondition("head CAS mismatch"));
-        }
-        let pin_bump = u64::from(!reservation.pins.is_empty());
-        let next_pin_generation = self
-            .state
-            .pin_generation
-            .checked_add(pin_bump)
-            .ok_or(GatewayError::Precondition("pin generation exhausted"))?;
-        let next_gc_generation = self
-            .state
-            .gc_protection_generation
-            .checked_add(1 + pin_bump)
-            .ok_or(GatewayError::Precondition(
-                "protection generation exhausted",
-            ))?;
-
+            .get(&(request.pub_id, request.attempt));
         let mut closure = BTreeSet::new();
-        closure.extend(reservation.pins.iter().copied());
-        closure.extend(reservation.upload_ids.iter().copied());
-        if closure.len() > MAX_CLOSURE_IDS {
-            return Err(GatewayError::Precondition(
-                "publication closure exceeds configured cap",
-            ));
+        if let Some(reservation) = reservation {
+            closure.extend(reservation.pins.iter().copied());
+            closure.extend(reservation.upload_ids.iter().copied());
         }
-
-        // --- Retention registry integration (spec §2, §3, §5, §8) ---
-
-        // §8.6 migration/publication serialization: while a device's OWN
-        // migration registration is incomplete (started, not
-        // RegistrationComplete/excluded), head_cas refuses its publications.
-        if self.state.migration_pending_devices.contains(&pseudonym) {
-            return Err(GatewayError::Precondition(
-                "complete migration registration first",
-            ));
-        }
-
-        // §3.3 closure type restriction: the new head must be manifest-typed
-        // (it is the declared head); EVERY other closure member must be
-        // Chunk or Slab typed.
-        let new_head_id = new_ref.0;
-        let new_head_row = self
-            .state
-            .objects
-            .get(&new_head_id)
-            .ok_or(GatewayError::Precondition("new head object row missing"))?;
-        if new_head_row.object_type != ObjectType::Manifest as u8 {
-            return Err(GatewayError::Precondition("new head is not manifest-typed"));
-        }
-        for id in &closure {
-            if *id == new_head_id {
-                continue;
-            }
-            let row = self
+        let publication_members_registered = reservation.is_some_and(|reservation| {
+            reservation
+                .upload_ids
+                .iter()
+                .all(|id| self.state.upload_bindings.contains_key(id))
+        });
+        let publication_member_bindings_match = reservation.is_some_and(|reservation| {
+            reservation.upload_ids.iter().all(|id| {
+                self.state.upload_bindings.get(id).is_some_and(|binding| {
+                    binding.pub_id == Some(request.pub_id) && binding.attempt == request.attempt
+                })
+            })
+        });
+        let publication_members_live = reservation.is_some_and(|reservation| {
+            reservation.upload_ids.iter().all(|id| {
+                matches!(
+                    self.state.objects.get(id),
+                    Some(ObjectRow {
+                        state: ObjectState::Live,
+                        ..
+                    })
+                )
+            })
+        });
+        let reuse_pins_held = reservation.is_some_and(|reservation| {
+            reservation.pins.iter().all(|id| {
+                matches!(
+                    self.state.objects.get(id),
+                    Some(ObjectRow {
+                        pin_count,
+                        state: ObjectState::Live,
+                        ..
+                    }) if *pin_count > 0
+                )
+            })
+        });
+        let new_head_id = request.new_ref.0;
+        let input = HeadCasFenceInput {
+            reservation: reservation.map(|reservation| PutReservationFence {
+                bytes: reservation.bytes,
+                state: reservation.state,
+                expires_do_ms: reservation.expires_do_ms,
+            }),
+            new_head_is_upload: reservation
+                .is_some_and(|reservation| reservation.upload_ids.contains(&new_head_id)),
+            publication_members_registered,
+            publication_member_bindings_match,
+            publication_members_live,
+            reuse_pins_held,
+            current_head: self.state.heads.get(&request.pseudonym).copied(),
+            pin_generation: self.state.pin_generation,
+            gc_protection_generation: self.state.gc_protection_generation,
+            pin_count: reservation.map_or(0, |reservation| reservation.pins.len() as u64),
+            closure_count: closure.len() as u64,
+            migration_pending: self
+                .state
+                .migration_pending_devices
+                .contains(&request.pseudonym),
+            new_head_object_type: self
                 .state
                 .objects
-                .get(id)
-                .ok_or(GatewayError::Precondition(
-                    "closure member object row missing",
-                ))?;
-            if !ObjectType::is_gc_collectible_u8(row.object_type) {
-                return Err(GatewayError::Precondition(
-                    "closure member is not Chunk or Slab typed",
-                ));
-            }
-        }
-
-        // §2.1 rank allocation: rank = rank_hi[device] + 1, checked. First
-        // publication (no rank_hi entry) gets rank 0.
-        let current_rank_hi = self.state.rank_hi.get(&pseudonym).copied().unwrap_or(0);
-        let new_rank = if self.state.rank_hi.contains_key(&pseudonym) {
-            current_rank_hi
-                .checked_add(1)
-                .ok_or(GatewayError::Precondition("rank overflow"))?
-        } else {
-            0
+                .get(&new_head_id)
+                .map(|row| row.object_type),
+            closure_members_present: closure
+                .iter()
+                .filter(|id| **id != new_head_id)
+                .all(|id| self.state.objects.contains_key(id)),
+            closure_members_collectible: closure.iter().filter(|id| **id != new_head_id).all(
+                |id| {
+                    self.state
+                        .objects
+                        .get(id)
+                        .is_some_and(|row| ObjectType::is_gc_collectible_u8(row.object_type))
+                },
+            ),
+            rank_hi: self.state.rank_hi.get(&request.pseudonym).copied(),
+            registry_entry_count: self
+                .state
+                .generation_registry
+                .keys()
+                .filter(|(device, _)| *device == request.pseudonym)
+                .count() as u64,
+            migration_overage: self
+                .state
+                .migration_overage_devices
+                .contains(&request.pseudonym),
+            last_retire_executed_at_ms: self
+                .state
+                .last_retire_executed_at_ms
+                .get(&request.pseudonym)
+                .copied(),
+            retention_registry_generation: self
+                .state
+                .retention_registry_generation
+                .get(&request.pseudonym)
+                .copied()
+                .unwrap_or(0),
+            retention_n: self.state.retention_n,
         };
+        let transition = verify_head_cas_fences(&input, &request, now_do_ms)?;
+        let parent_manifest = input.current_head.map(|head| head.0).unwrap_or([0; 16]);
+        let closure_bytes = closure.iter().fold(0u64, |total, id| {
+            total.saturating_add(self.state.objects.get(id).map_or(0, |row| row.bytes))
+        });
 
-        // §3.5 / §8.5 registry backpressure. A steady-state device keeps the
-        // hard cap. Migration may temporarily admit more entries, but only
-        // while a recent ManifestRetire execution proves that the overage is
-        // actively draining; a stalled drain closes the publication gate.
-        let device_entry_count = self
+        self.state.heads.insert(request.pseudonym, request.new_ref);
+        self.state
+            .head_closures
+            .insert(request.pseudonym, closure.clone());
+        self.state.closure_incomplete.remove(&request.pseudonym);
+        self.mark_head(request.pseudonym);
+        let reservation = self
             .state
-            .generation_registry
-            .iter()
-            .filter(|((dev, _), _)| *dev == pseudonym)
-            .count();
-        if device_entry_count >= MAX_REGISTRY_ENTRIES_PER_DEVICE {
-            let drain_progressing = self.state.migration_overage_devices.contains(&pseudonym)
-                && self
-                    .state
-                    .last_retire_executed_at_ms
-                    .get(&pseudonym)
-                    .is_some_and(|last| {
-                        *last <= now_do_ms && now_do_ms - *last <= OVERAGE_PROGRESS_WINDOW_MS
-                    });
-            if !drain_progressing {
-                return Err(GatewayError::Precondition(
-                    "registry entry cap reached; retire before publishing",
-                ));
-            }
-        }
-
-        // The prior head manifest id (parent_manifest); [0;16] if none.
-        let parent_manifest = self
-            .state
-            .heads
-            .get(&pseudonym)
-            .map(|head_ref| head_ref.0)
-            .unwrap_or([0u8; 16]);
-
-        // Compute closure bytes for the registry entry.
-        let closure_bytes: u64 = closure
-            .iter()
-            .filter_map(|id| self.state.objects.get(id).map(|row| row.bytes))
-            .sum();
-
-        self.state.heads.insert(pseudonym, new_ref);
-        self.state.head_closures.insert(pseudonym, closure.clone());
-        self.state.closure_incomplete.remove(&pseudonym);
-        self.mark_head(pseudonym);
-        let reservation = self.state.reservations.get_mut(&(pub_id, attempt)).unwrap();
+            .reservations
+            .get_mut(&(request.pub_id, request.attempt))
+            .ok_or(GatewayError::Precondition("no reservation for publication"))?;
         reservation.state = 1;
         let pins = reservation.pins.clone();
-        // The head closure now owns every id needed for GC protection. Keep
-        // the finalized parent for audit, but drop its large child lists;
-        // the child dirty mark makes the same transaction delete their rows.
         reservation.pins.clear();
         reservation.upload_ids.clear();
         for pin in &pins {
-            self.state.objects.get_mut(pin).unwrap().pin_count -= 1;
+            let row = self
+                .state
+                .objects
+                .get_mut(pin)
+                .ok_or(GatewayError::Precondition("publication reuse pin was lost"))?;
+            row.pin_count = row
+                .pin_count
+                .checked_sub(1)
+                .ok_or(GatewayError::Precondition("publication reuse pin was lost"))?;
         }
-        self.state.pin_generation = next_pin_generation;
-        self.state.gc_protection_generation = next_gc_generation;
-        self.mark_reservation((pub_id, attempt), true);
+        self.state.pin_generation = transition.next_pin_generation;
+        self.state.gc_protection_generation = transition.next_gc_protection_generation;
+        self.mark_reservation((request.pub_id, request.attempt), true);
         for id in &pins {
             self.mark_object(*id);
         }
 
-        // §3.2 registry insert: the new entry is ActiveRetained. The
-        // closure is the server-computed membership (pins ∪ uploads).
         self.state.generation_registry.insert(
-            (pseudonym, new_rank),
+            (request.pseudonym, transition.new_rank),
             GenerationEntry {
-                device: pseudonym,
-                rank: new_rank,
+                device: request.pseudonym,
+                rank: transition.new_rank,
                 manifest_id: new_head_id,
                 parent_manifest,
                 closure,
@@ -7766,22 +7935,20 @@ impl Gateway {
                 delete_completion: None,
             },
         );
-        self.state.rank_hi.insert(pseudonym, new_rank);
-        self.mark_generation_registry(pseudonym, new_rank);
-        self.mark_rank_hi(pseudonym);
+        self.state
+            .rank_hi
+            .insert(request.pseudonym, transition.new_rank);
+        self.mark_generation_registry(request.pseudonym, transition.new_rank);
+        self.mark_rank_hi(request.pseudonym);
 
-        // §5.2 window demotion: demote out-of-window unpinned entries.
-        let n = self.state.retention_n;
-        let demoted = self.demote_out_of_window(pseudonym, n);
-        // §5.4 device generation bump: entry insert + window demotion.
-        self.bump_registry_generation(pseudonym)?;
-        for (dev, rank) in &demoted {
-            let _ = (dev, rank);
-            // demote_out_of_window already marked the rows; the single
-            // device generation bump above covers all mutations in this
-            // transaction (spec §5.4: one bump per transaction).
+        let demoted = self.demote_out_of_window(request.pseudonym, self.state.retention_n);
+        self.state.retention_registry_generation.insert(
+            request.pseudonym,
+            transition.next_retention_registry_generation,
+        );
+        for (device, rank) in &demoted {
+            let _ = (device, rank);
         }
-
         self.mark_registers();
         Ok(GatewayOk::HeadCasOk)
     }

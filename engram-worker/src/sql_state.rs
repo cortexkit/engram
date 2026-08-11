@@ -2,15 +2,16 @@ use crate::metering::{
     self, MeterDelta, StorageFoldState, UsageFactKind, UsageFactRow, UsageResource,
 };
 use engram_core::cloud::gateway::{
-    gc_snapshot_page_digest, mint_device_auth, verify_device_auth_fences, verify_put_claim_fences,
-    verify_put_finalize_fences, ActiveGcPlan, AppliedPlan, DeleteQueueEntry, DeviceAuthMint,
-    EntryState, Gateway, GatewayError, GatewayHydration, GatewayState, GcLease,
-    GcSnapshotDigestBuilder, GcSnapshotPage, GcSnapshotRow, GenerationEntry, IssuedToken,
-    ObjectRow, ObjectState, PutClaimFenceInput, PutClaimObjectAction, PutClaimOk,
-    PutFinalizeFenceInput, PutReservationFence, QuarantineView, ReconstructionCursor,
-    RegistryProjectionEntry, ReservationRow, RestorePinRow, RetireReceipt, SessionIndexRow,
-    SessionRootsAttestInfo, SessionTailLedgerRow, SweepState, UploadBinding, GC_GRACE_MS,
-    GC_SNAPSHOT_PAGE_SIZE, MAX_RETIRE_BATCH, SESSION_PROTECTION_PROVISIONAL,
+    gc_snapshot_page_digest, mint_device_auth, verify_device_auth_fences,
+    verify_head_cas_envelope_fences, verify_head_cas_fences, verify_head_cas_request,
+    verify_put_claim_fences, verify_put_finalize_fences, ActiveGcPlan, AppliedPlan,
+    DeleteQueueEntry, DeviceAuthMint, EntryState, Gateway, GatewayError, GatewayHydration,
+    GatewayState, GcLease, GcSnapshotDigestBuilder, GcSnapshotPage, GcSnapshotRow, GenerationEntry,
+    HeadCasFenceInput, HeadCasRequest, IssuedToken, ObjectRow, ObjectState, PutClaimFenceInput,
+    PutClaimObjectAction, PutClaimOk, PutFinalizeFenceInput, PutReservationFence, QuarantineView,
+    ReconstructionCursor, RegistryProjectionEntry, ReservationRow, RestorePinRow, RetireReceipt,
+    SessionIndexRow, SessionRootsAttestInfo, SessionTailLedgerRow, SweepState, UploadBinding,
+    GC_GRACE_MS, GC_SNAPSHOT_PAGE_SIZE, MAX_RETIRE_BATCH, SESSION_PROTECTION_PROVISIONAL,
     SESSION_PROTECTION_RELEASED, SESSION_UPLOAD_CLAIMED, SESSION_UPLOAD_FINALIZED,
 };
 use engram_core::control::{
@@ -558,6 +559,7 @@ CREATE INDEX IF NOT EXISTS reservation_pins_by_object ON reservation_pins(object
 CREATE TABLE IF NOT EXISTS reservation_uploads (pub_id BLOB NOT NULL, attempt INTEGER NOT NULL, ordinal INTEGER NOT NULL, object_id BLOB NOT NULL, PRIMARY KEY (pub_id, attempt, ordinal));
 CREATE INDEX IF NOT EXISTS reservation_uploads_by_object ON reservation_uploads(object_id);
 CREATE INDEX IF NOT EXISTS reservation_uploads_by_reservation_object ON reservation_uploads(pub_id, attempt, object_id);
+CREATE INDEX IF NOT EXISTS reservation_pins_by_reservation_object ON reservation_pins(pub_id, attempt, object_id);
 CREATE TABLE IF NOT EXISTS head_closures (device_pseudonym BLOB NOT NULL, object_id BLOB NOT NULL, PRIMARY KEY (device_pseudonym, object_id));
 CREATE INDEX IF NOT EXISTS head_closures_by_object ON head_closures(object_id);
 CREATE TABLE IF NOT EXISTS journal_intents (device_id BLOB NOT NULL, intent_seq BLOB NOT NULL, object_id BLOB NOT NULL, kind INTEGER NOT NULL, PRIMARY KEY (device_id, intent_seq));
@@ -603,6 +605,7 @@ CREATE INDEX IF NOT EXISTS usage_facts_by_state ON usage_facts(state, created_at
 const NARROW_INDEXES: &str = r#"
 CREATE INDEX IF NOT EXISTS reservations_by_expiry ON reservations(state, expires_at_ms);
 CREATE INDEX IF NOT EXISTS reservation_uploads_by_reservation_object ON reservation_uploads(pub_id, attempt, object_id);
+CREATE INDEX IF NOT EXISTS reservation_pins_by_reservation_object ON reservation_pins(pub_id, attempt, object_id);
 CREATE INDEX IF NOT EXISTS session_tail_by_session_claim ON session_tail_ledger(session_ref, claim_seq);
 CREATE INDEX IF NOT EXISTS journal_intents_by_object ON journal_intents(object_id);
 CREATE INDEX IF NOT EXISTS objects_by_upload_seq ON objects(upload_seq);
@@ -859,6 +862,15 @@ pub struct PutMutation {
     pub session_ref: Option<[u8; 16]>,
     pub claim_seq: Option<u64>,
     pub finalize: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommittedHeadCas;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct HeadCasRefusal {
+    pub error: GatewayError,
+    pub offenders: Vec<[u8; 16]>,
 }
 
 #[derive(Debug)]
@@ -1326,6 +1338,91 @@ fn row_exists(sql: &SqlStorage, query: &str, args: Vec<SqlStorageValue>) -> Resu
         Some(1) => Ok(true),
         _ => Err(err("invalid SQL existence result")),
     }
+}
+
+const HEAD_CAS_NEW_HEAD_MEMBER_COUNT: &str =
+    "SELECT COUNT(*) AS count FROM reservation_uploads WHERE pub_id=?1 AND attempt=?2 AND object_id=?3";
+const HEAD_CAS_UPLOAD_UNREGISTERED_COUNT: &str = "SELECT COUNT(*) AS count FROM reservation_uploads AS u LEFT JOIN objects AS o ON o.object_id=u.object_id WHERE u.pub_id=?1 AND u.attempt=?2 AND (o.object_id IS NULL OR o.binding IS NULL)";
+const HEAD_CAS_UPLOAD_UNREGISTERED_OFFENDERS: &str = "SELECT u.object_id FROM reservation_uploads AS u LEFT JOIN objects AS o ON o.object_id=u.object_id WHERE u.pub_id=?1 AND u.attempt=?2 AND (o.object_id IS NULL OR o.binding IS NULL) ORDER BY u.object_id LIMIT 8";
+const HEAD_CAS_UPLOAD_INVALID_BINDING_COUNT: &str = "SELECT COUNT(*) AS count FROM reservation_uploads AS u JOIN objects AS o ON o.object_id=u.object_id WHERE u.pub_id=?1 AND u.attempt=?2 AND o.binding IS NOT NULL AND json_valid(CAST(o.binding AS TEXT))=0";
+const HEAD_CAS_UPLOAD_INVALID_BINDING_OFFENDERS: &str = "SELECT u.object_id FROM reservation_uploads AS u JOIN objects AS o ON o.object_id=u.object_id WHERE u.pub_id=?1 AND u.attempt=?2 AND o.binding IS NOT NULL AND json_valid(CAST(o.binding AS TEXT))=0 ORDER BY u.object_id LIMIT 8";
+const HEAD_CAS_UPLOAD_BINDING_MISMATCH_COUNT: &str = "SELECT COUNT(*) AS count FROM reservation_uploads AS u JOIN objects AS o ON o.object_id=u.object_id WHERE u.pub_id=?1 AND u.attempt=?2 AND o.binding IS NOT NULL AND json_valid(CAST(o.binding AS TEXT))=1 AND (json_extract(CAST(o.binding AS TEXT),'$.pub_id') IS NOT json(?3) OR json_extract(CAST(o.binding AS TEXT),'$.attempt') IS NOT ?2)";
+const HEAD_CAS_UPLOAD_BINDING_MISMATCH_OFFENDERS: &str = "SELECT u.object_id FROM reservation_uploads AS u JOIN objects AS o ON o.object_id=u.object_id WHERE u.pub_id=?1 AND u.attempt=?2 AND o.binding IS NOT NULL AND json_valid(CAST(o.binding AS TEXT))=1 AND (json_extract(CAST(o.binding AS TEXT),'$.pub_id') IS NOT json(?3) OR json_extract(CAST(o.binding AS TEXT),'$.attempt') IS NOT ?2) ORDER BY u.object_id LIMIT 8";
+const HEAD_CAS_UPLOAD_NON_LIVE_COUNT: &str = "SELECT COUNT(*) AS count FROM reservation_uploads AS u LEFT JOIN objects AS o ON o.object_id=u.object_id WHERE u.pub_id=?1 AND u.attempt=?2 AND (o.object_id IS NULL OR o.state!=1)";
+const HEAD_CAS_UPLOAD_NON_LIVE_OFFENDERS: &str = "SELECT u.object_id FROM reservation_uploads AS u LEFT JOIN objects AS o ON o.object_id=u.object_id WHERE u.pub_id=?1 AND u.attempt=?2 AND (o.object_id IS NULL OR o.state!=1) ORDER BY u.object_id LIMIT 8";
+const HEAD_CAS_LOST_PIN_COUNT: &str = "SELECT COUNT(*) AS count FROM reservation_pins AS p LEFT JOIN objects AS o ON o.object_id=p.object_id WHERE p.pub_id=?1 AND p.attempt=?2 AND (o.object_id IS NULL OR o.state!=1 OR o.pin_count<=0)";
+const HEAD_CAS_LOST_PIN_OFFENDERS: &str = "SELECT p.object_id FROM reservation_pins AS p LEFT JOIN objects AS o ON o.object_id=p.object_id WHERE p.pub_id=?1 AND p.attempt=?2 AND (o.object_id IS NULL OR o.state!=1 OR o.pin_count<=0) ORDER BY p.object_id LIMIT 8";
+const HEAD_CAS_NEW_HEAD_MISSING_COUNT: &str =
+    "SELECT COUNT(*) AS count FROM objects WHERE object_id=?1";
+const HEAD_CAS_NEW_HEAD_WRONG_TYPE_COUNT: &str =
+    "SELECT COUNT(*) AS count FROM objects WHERE object_id=?1 AND object_type!=?2";
+const HEAD_CAS_CLOSURE_COUNT: &str = "WITH closure_ids(object_id) AS (SELECT object_id FROM reservation_pins INDEXED BY reservation_pins_by_reservation_object WHERE pub_id=?1 AND attempt=?2 GROUP BY object_id UNION ALL SELECT u.object_id FROM reservation_uploads AS u INDEXED BY reservation_uploads_by_reservation_object WHERE u.pub_id=?1 AND u.attempt=?2 AND NOT EXISTS (SELECT 1 FROM reservation_pins AS p INDEXED BY reservation_pins_by_reservation_object WHERE p.pub_id=?1 AND p.attempt=?2 AND p.object_id=u.object_id) GROUP BY u.object_id) SELECT COUNT(*) AS count FROM closure_ids";
+const HEAD_CAS_CLOSURE_SAMPLE: &str = "WITH closure_ids(object_id) AS (SELECT object_id FROM reservation_pins INDEXED BY reservation_pins_by_reservation_object WHERE pub_id=?1 AND attempt=?2 GROUP BY object_id UNION ALL SELECT u.object_id FROM reservation_uploads AS u INDEXED BY reservation_uploads_by_reservation_object WHERE u.pub_id=?1 AND u.attempt=?2 AND NOT EXISTS (SELECT 1 FROM reservation_pins AS p INDEXED BY reservation_pins_by_reservation_object WHERE p.pub_id=?1 AND p.attempt=?2 AND p.object_id=u.object_id) GROUP BY u.object_id) SELECT object_id FROM closure_ids LIMIT 8";
+const HEAD_CAS_CLOSURE_MISSING_COUNT: &str = "WITH closure_ids(object_id) AS (SELECT object_id FROM reservation_pins INDEXED BY reservation_pins_by_reservation_object WHERE pub_id=?1 AND attempt=?2 GROUP BY object_id UNION ALL SELECT u.object_id FROM reservation_uploads AS u INDEXED BY reservation_uploads_by_reservation_object WHERE u.pub_id=?1 AND u.attempt=?2 AND NOT EXISTS (SELECT 1 FROM reservation_pins AS p INDEXED BY reservation_pins_by_reservation_object WHERE p.pub_id=?1 AND p.attempt=?2 AND p.object_id=u.object_id) GROUP BY u.object_id) SELECT COUNT(*) AS count FROM closure_ids AS c LEFT JOIN objects AS o ON o.object_id=c.object_id WHERE c.object_id!=?3 AND o.object_id IS NULL";
+const HEAD_CAS_CLOSURE_MISSING_OFFENDERS: &str = "WITH closure_ids(object_id) AS (SELECT object_id FROM reservation_pins INDEXED BY reservation_pins_by_reservation_object WHERE pub_id=?1 AND attempt=?2 GROUP BY object_id UNION ALL SELECT u.object_id FROM reservation_uploads AS u INDEXED BY reservation_uploads_by_reservation_object WHERE u.pub_id=?1 AND u.attempt=?2 AND NOT EXISTS (SELECT 1 FROM reservation_pins AS p INDEXED BY reservation_pins_by_reservation_object WHERE p.pub_id=?1 AND p.attempt=?2 AND p.object_id=u.object_id) GROUP BY u.object_id) SELECT c.object_id FROM closure_ids AS c LEFT JOIN objects AS o ON o.object_id=c.object_id WHERE c.object_id!=?3 AND o.object_id IS NULL LIMIT 8";
+const HEAD_CAS_CLOSURE_NONCOLLECTIBLE_COUNT: &str = "WITH closure_ids(object_id) AS (SELECT object_id FROM reservation_pins INDEXED BY reservation_pins_by_reservation_object WHERE pub_id=?1 AND attempt=?2 GROUP BY object_id UNION ALL SELECT u.object_id FROM reservation_uploads AS u INDEXED BY reservation_uploads_by_reservation_object WHERE u.pub_id=?1 AND u.attempt=?2 AND NOT EXISTS (SELECT 1 FROM reservation_pins AS p INDEXED BY reservation_pins_by_reservation_object WHERE p.pub_id=?1 AND p.attempt=?2 AND p.object_id=u.object_id) GROUP BY u.object_id) SELECT COUNT(*) AS count FROM closure_ids AS c JOIN objects AS o ON o.object_id=c.object_id WHERE c.object_id!=?3 AND o.object_type NOT IN (0,1)";
+const HEAD_CAS_CLOSURE_NONCOLLECTIBLE_OFFENDERS: &str = "WITH closure_ids(object_id) AS (SELECT object_id FROM reservation_pins INDEXED BY reservation_pins_by_reservation_object WHERE pub_id=?1 AND attempt=?2 GROUP BY object_id UNION ALL SELECT u.object_id FROM reservation_uploads AS u INDEXED BY reservation_uploads_by_reservation_object WHERE u.pub_id=?1 AND u.attempt=?2 AND NOT EXISTS (SELECT 1 FROM reservation_pins AS p INDEXED BY reservation_pins_by_reservation_object WHERE p.pub_id=?1 AND p.attempt=?2 AND p.object_id=u.object_id) GROUP BY u.object_id) SELECT c.object_id FROM closure_ids AS c JOIN objects AS o ON o.object_id=c.object_id WHERE c.object_id!=?3 AND o.object_type NOT IN (0,1) LIMIT 8";
+
+fn query_count(sql: &SqlStorage, query: &str, args: Vec<SqlStorageValue>) -> Result<u64> {
+    let row: CountSqlRow = sql.exec(query, args)?.one()?;
+    u64::try_from(row.count).map_err(|_| err("invalid SQL predicate count"))
+}
+
+fn query_offenders(
+    sql: &SqlStorage,
+    query: &str,
+    args: Vec<SqlStorageValue>,
+) -> Result<Vec<[u8; 16]>> {
+    let rows: Vec<IdSqlRow> = sql.exec(query, args)?.to_array()?;
+    rows.into_iter()
+        .map(|row| id(row.object_id, "head CAS offending object"))
+        .collect()
+}
+
+fn sql_blob_u64_expression(column: &str) -> String {
+    const POWERS: [u64; 16] = [
+        1_152_921_504_606_846_976,
+        72_057_594_037_927_936,
+        4_503_599_627_370_496,
+        281_474_976_710_656,
+        17_592_186_044_416,
+        1_099_511_627_776,
+        68_719_476_736,
+        4_294_967_296,
+        268_435_456,
+        16_777_216,
+        1_048_576,
+        65_536,
+        4_096,
+        256,
+        16,
+        1,
+    ];
+    POWERS
+        .iter()
+        .enumerate()
+        .map(|(index, power)| {
+            format!(
+                "(instr('0123456789ABCDEF',substr(hex({column}),{},1))-1)*{power}",
+                index + 1
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+fn sql_object_id_json_expression(column: &str) -> String {
+    let bytes = (0..16)
+        .map(|index| {
+            let high = index * 2 + 1;
+            let low = high + 1;
+            format!(
+                "(instr('0123456789ABCDEF',substr(hex({column}),{high},1))-1)*16+(instr('0123456789ABCDEF',substr(hex({column}),{low},1))-1)"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("json_array({bytes})")
 }
 
 fn prepare_narrow_schema(sql: &SqlStorage) -> Result<()> {
@@ -2814,6 +2911,502 @@ pub async fn process_device_auth(
         .await?;
     let outcome = outcome.borrow_mut().take();
     outcome.ok_or_else(|| err("device-auth transaction produced no outcome"))
+}
+
+fn head_cas_query_args(request: &HeadCasRequest) -> Vec<SqlStorageValue> {
+    vec![
+        request.pub_id.to_vec().into(),
+        (request.attempt as i64).into(),
+    ]
+}
+
+fn head_cas_closure_query_args(request: &HeadCasRequest) -> Vec<SqlStorageValue> {
+    vec![
+        request.pub_id.to_vec().into(),
+        (request.attempt as i64).into(),
+        request.new_ref.0.to_vec().into(),
+    ]
+}
+
+fn head_cas_offenders(
+    sql: &SqlStorage,
+    request: &HeadCasRequest,
+    error: &GatewayError,
+) -> Result<Vec<[u8; 16]>> {
+    let (query, args) = match error {
+        GatewayError::Precondition("new head is outside publication")
+        | GatewayError::Precondition("new head object row missing")
+        | GatewayError::Precondition("new head is not manifest-typed") => {
+            return Ok(vec![request.new_ref.0]);
+        }
+        GatewayError::Precondition("publication member not registered") => (
+            HEAD_CAS_UPLOAD_UNREGISTERED_OFFENDERS,
+            head_cas_query_args(request),
+        ),
+        GatewayError::Precondition("publication member binding mismatch") => {
+            let mut args = head_cas_query_args(request);
+            args.push(
+                serde_json::to_string(&request.pub_id)
+                    .map_err(|error| err(format!("encode publication id: {error}")))?
+                    .into(),
+            );
+            (HEAD_CAS_UPLOAD_BINDING_MISMATCH_OFFENDERS, args)
+        }
+        GatewayError::Precondition("publication member is not live") => (
+            HEAD_CAS_UPLOAD_NON_LIVE_OFFENDERS,
+            head_cas_query_args(request),
+        ),
+        GatewayError::Precondition("publication reuse pin was lost") => {
+            (HEAD_CAS_LOST_PIN_OFFENDERS, head_cas_query_args(request))
+        }
+        GatewayError::Precondition("publication closure exceeds configured cap") => {
+            (HEAD_CAS_CLOSURE_SAMPLE, head_cas_query_args(request))
+        }
+        GatewayError::Precondition("closure member object row missing") => (
+            HEAD_CAS_CLOSURE_MISSING_OFFENDERS,
+            head_cas_closure_query_args(request),
+        ),
+        GatewayError::Precondition("closure member is not Chunk or Slab typed") => (
+            HEAD_CAS_CLOSURE_NONCOLLECTIBLE_OFFENDERS,
+            head_cas_closure_query_args(request),
+        ),
+        _ => return Ok(Vec::new()),
+    };
+    query_offenders(sql, query, args)
+}
+
+/// Commit a manifest head move using aggregate predicates and set-based SQL.
+/// Every check and mutation runs inside one Durable Object storage transaction,
+/// so no pin or object state can change between admission and the head move.
+pub async fn process_head_cas(
+    state: &State,
+    req: &SignedReq,
+    op_body: &[u8],
+    platform_now_ms: u64,
+    mut meter: MeterDelta,
+    meter_now_ms: i64,
+) -> Result<std::result::Result<CommittedHeadCas, HeadCasRefusal>> {
+    let storage = state.storage();
+    let sql = storage.sql();
+    let req = req.clone();
+    let op_body = op_body.to_vec();
+    let outcome = Rc::new(RefCell::new(None));
+    let transaction_outcome = Rc::clone(&outcome);
+    storage
+        .transaction(move |_txn| async move {
+            prepare_narrow_schema(&sql)?;
+            let Some(roster) = load_or_rebuild_roster(&sql)? else {
+                *transaction_outcome.borrow_mut() = Some(Err(HeadCasRefusal {
+                    error: GatewayError::Precondition("no account"),
+                    offenders: Vec::new(),
+                }));
+                return Ok(());
+            };
+            let mut register = read_register_state(&sql)?;
+            let mut mint_state = match read_mint_state(&sql)? {
+                Some(state) => Some(state),
+                None => backfill_mint_state(&sql)?,
+            };
+            if let Some(mint) = mint_state.as_ref() {
+                if mint.account_generation != register.account_generation
+                    || mint.purging != register.purging
+                    || mint.reseed_inventory_pending != register.reseed_inventory_pending
+                {
+                    return Err(err("head CAS fence register disagrees with mint state"));
+                }
+                register.last_do_ms = register.last_do_ms.max(mint.last_do_ms);
+            }
+            let now_do_ms = register.last_do_ms.max(platform_now_ms);
+            let nonce_seen = row_exists(
+                &sql,
+                "SELECT EXISTS(SELECT 1 FROM nonces WHERE nonce=?1 LIMIT 1) AS present",
+                vec![req.nonce.to_vec().into()],
+            )?;
+            let reseed_unconfirmed = row_exists(
+                &sql,
+                "SELECT EXISTS(SELECT 1 FROM reseed_unconfirmed LIMIT 1) AS present",
+                vec![],
+            )?;
+            let session_reseed_unacked = row_exists(
+                &sql,
+                "SELECT EXISTS(SELECT 1 FROM session_reseed_unacked LIMIT 1) AS present",
+                vec![],
+            )?;
+            if let Err(error) = verify_head_cas_envelope_fences(
+                &req,
+                now_do_ms,
+                register.account_generation,
+                nonce_seen,
+                register.purging,
+                register.reseed_inventory_pending
+                    || reseed_unconfirmed
+                    || session_reseed_unacked,
+            ) {
+                *transaction_outcome.borrow_mut() = Some(Err(HeadCasRefusal {
+                    error,
+                    offenders: Vec::new(),
+                }));
+                return Ok(());
+            }
+            let request = match verify_head_cas_request(
+                &req,
+                &op_body,
+                &roster,
+                register.account_generation,
+            ) {
+                Ok(request) => request,
+                Err(error) => {
+                    *transaction_outcome.borrow_mut() = Some(Err(HeadCasRefusal {
+                        error,
+                        offenders: Vec::new(),
+                    }));
+                    return Ok(());
+                }
+            };
+            let reservation = read_reservation(&sql, request.pub_id, request.attempt)?;
+            let reservation_fence = reservation.as_ref().map(|row| PutReservationFence {
+                bytes: row.bytes,
+                state: row.state,
+                expires_do_ms: row.expires_do_ms,
+            });
+            let new_head_is_upload = query_count(
+                &sql,
+                HEAD_CAS_NEW_HEAD_MEMBER_COUNT,
+                vec![
+                    request.pub_id.to_vec().into(),
+                    (request.attempt as i64).into(),
+                    request.new_ref.0.to_vec().into(),
+                ],
+            )? != 0;
+            let upload_unregistered = query_count(
+                &sql,
+                HEAD_CAS_UPLOAD_UNREGISTERED_COUNT,
+                head_cas_query_args(&request),
+            )?;
+            let invalid_bindings = query_count(
+                &sql,
+                HEAD_CAS_UPLOAD_INVALID_BINDING_COUNT,
+                head_cas_query_args(&request),
+            )?;
+            if invalid_bindings != 0 {
+                let offenders = query_offenders(
+                    &sql,
+                    HEAD_CAS_UPLOAD_INVALID_BINDING_OFFENDERS,
+                    head_cas_query_args(&request),
+                )?;
+                *transaction_outcome.borrow_mut() = Some(Err(HeadCasRefusal {
+                    error: GatewayError::CorruptState,
+                    offenders,
+                }));
+                return Ok(());
+            }
+            let mut binding_args = head_cas_query_args(&request);
+            binding_args.push(
+                serde_json::to_string(&request.pub_id)
+                    .map_err(|error| err(format!("encode publication id: {error}")))?
+                    .into(),
+            );
+            let binding_mismatches = query_count(
+                &sql,
+                HEAD_CAS_UPLOAD_BINDING_MISMATCH_COUNT,
+                binding_args,
+            )?;
+            let non_live_uploads = query_count(
+                &sql,
+                HEAD_CAS_UPLOAD_NON_LIVE_COUNT,
+                head_cas_query_args(&request),
+            )?;
+            let lost_pins = query_count(
+                &sql,
+                HEAD_CAS_LOST_PIN_COUNT,
+                head_cas_query_args(&request),
+            )?;
+            let pin_count = query_count(
+                &sql,
+                "SELECT COUNT(*) AS count FROM reservation_pins WHERE pub_id=?1 AND attempt=?2",
+                head_cas_query_args(&request),
+            )?;
+            let closure_count = query_count(
+                &sql,
+                HEAD_CAS_CLOSURE_COUNT,
+                head_cas_query_args(&request),
+            )?;
+            let new_head_rows = query_count(
+                &sql,
+                HEAD_CAS_NEW_HEAD_MISSING_COUNT,
+                vec![request.new_ref.0.to_vec().into()],
+            )?;
+            let wrong_head_type = query_count(
+                &sql,
+                HEAD_CAS_NEW_HEAD_WRONG_TYPE_COUNT,
+                vec![
+                    request.new_ref.0.to_vec().into(),
+                    (engram_core::envelope::ObjectType::Manifest as u8 as i64).into(),
+                ],
+            )?;
+            let missing_closure_members = query_count(
+                &sql,
+                HEAD_CAS_CLOSURE_MISSING_COUNT,
+                head_cas_closure_query_args(&request),
+            )?;
+            let noncollectible_closure_members = query_count(
+                &sql,
+                HEAD_CAS_CLOSURE_NONCOLLECTIBLE_COUNT,
+                head_cas_closure_query_args(&request),
+            )?;
+            let current_heads: Vec<HeadSqlRow> = sql
+                .exec(
+                    "SELECT device_pseudonym,object_id,commit_hash,key_epoch,encoding_id,closure_complete FROM heads WHERE device_pseudonym=?1",
+                    vec![request.pseudonym.to_vec().into()],
+                )?
+                .to_array()?;
+            let current_head = current_heads
+                .into_iter()
+                .next()
+                .map(|row| {
+                    Ok::<_, Error>((
+                        id(row.object_id, "head object")?,
+                        id(row.commit_hash, "head hash")?,
+                        u32_sql(row.key_epoch, "head epoch")?,
+                        u8_sql(row.encoding_id, "head encoding")?,
+                    ))
+                })
+                .transpose()?;
+            let rank_rows: Vec<RankHiSqlRow> = sql
+                .exec(
+                    "SELECT device_pseudonym,rank_hi FROM rank_hi WHERE device_pseudonym=?1",
+                    vec![request.pseudonym.to_vec().into()],
+                )?
+                .to_array()?;
+            let rank_hi = rank_rows
+                .into_iter()
+                .next()
+                .map(|row| u64be(&row.rank_hi))
+                .transpose()?;
+            let registry_entry_count = query_count(
+                &sql,
+                "SELECT COUNT(*) AS count FROM generation_registry WHERE device_pseudonym=?1",
+                vec![request.pseudonym.to_vec().into()],
+            )?;
+            let retention_registry_generation = register
+                .retention_registry_generation
+                .iter()
+                .find_map(|(device, generation)| {
+                    (device.as_slice() == request.pseudonym).then_some(*generation)
+                })
+                .unwrap_or(0);
+            let input = HeadCasFenceInput {
+                reservation: reservation_fence,
+                new_head_is_upload,
+                publication_members_registered: upload_unregistered == 0,
+                publication_member_bindings_match: binding_mismatches == 0,
+                publication_members_live: non_live_uploads == 0,
+                reuse_pins_held: lost_pins == 0,
+                current_head,
+                pin_generation: register.pin_generation,
+                gc_protection_generation: register.gc_protection_generation,
+                pin_count,
+                closure_count,
+                migration_pending: register
+                    .migration_pending_devices
+                    .iter()
+                    .any(|device| device.as_slice() == request.pseudonym),
+                new_head_object_type: if new_head_rows == 0 {
+                    None
+                } else if wrong_head_type == 0 {
+                    Some(engram_core::envelope::ObjectType::Manifest as u8)
+                } else {
+                    Some(u8::MAX)
+                },
+                closure_members_present: missing_closure_members == 0,
+                closure_members_collectible: noncollectible_closure_members == 0,
+                rank_hi,
+                registry_entry_count,
+                migration_overage: register
+                    .migration_overage_devices
+                    .iter()
+                    .any(|device| device.as_slice() == request.pseudonym),
+                last_retire_executed_at_ms: register
+                    .last_retire_executed_at_ms
+                    .iter()
+                    .find_map(|(device, timestamp)| {
+                        (device.as_slice() == request.pseudonym).then_some(*timestamp)
+                    }),
+                retention_registry_generation,
+                retention_n: register.retention_n,
+            };
+            let transition = match verify_head_cas_fences(&input, &request, now_do_ms) {
+                Ok(transition) => transition,
+                Err(error) => {
+                    let offenders = head_cas_offenders(&sql, &request, &error)?;
+                    *transaction_outcome.borrow_mut() = Some(Err(HeadCasRefusal {
+                        error,
+                        offenders,
+                    }));
+                    return Ok(());
+                }
+            };
+            let parent_manifest = current_head.map(|head| head.0).unwrap_or([0; 16]);
+
+            exec(
+                &sql,
+                "DELETE FROM head_closures WHERE device_pseudonym=?1",
+                vec![request.pseudonym.to_vec().into()],
+            )?;
+            exec(
+                &sql,
+                "INSERT OR IGNORE INTO head_closures(device_pseudonym,object_id) SELECT ?1,object_id FROM reservation_pins WHERE pub_id=?2 AND attempt=?3",
+                vec![
+                    request.pseudonym.to_vec().into(),
+                    request.pub_id.to_vec().into(),
+                    (request.attempt as i64).into(),
+                ],
+            )?;
+            exec(
+                &sql,
+                "INSERT OR IGNORE INTO head_closures(device_pseudonym,object_id) SELECT ?1,object_id FROM reservation_uploads WHERE pub_id=?2 AND attempt=?3",
+                vec![
+                    request.pseudonym.to_vec().into(),
+                    request.pub_id.to_vec().into(),
+                    (request.attempt as i64).into(),
+                ],
+            )?;
+            let closure_bytes_query = format!(
+                "SELECT COALESCE(SUM({}),0) AS count FROM head_closures AS h JOIN objects AS o ON o.object_id=h.object_id WHERE h.device_pseudonym=?1",
+                sql_blob_u64_expression("o.wire_bytes")
+            );
+            let closure_bytes = query_count(
+                &sql,
+                &closure_bytes_query,
+                vec![request.pseudonym.to_vec().into()],
+            )?;
+            exec(
+                &sql,
+                "INSERT OR REPLACE INTO heads(device_pseudonym,object_id,commit_hash,key_epoch,encoding_id,closure_complete) VALUES(?1,?2,?3,?4,?5,1)",
+                vec![
+                    request.pseudonym.to_vec().into(),
+                    request.new_ref.0.to_vec().into(),
+                    request.new_ref.1.to_vec().into(),
+                    (request.new_ref.2 as i64).into(),
+                    (request.new_ref.3 as i64).into(),
+                ],
+            )?;
+            exec(
+                &sql,
+                "UPDATE objects SET pin_count=pin_count-(SELECT COUNT(*) FROM reservation_pins AS p WHERE p.pub_id=?1 AND p.attempt=?2 AND p.object_id=objects.object_id) WHERE object_id IN (SELECT object_id FROM reservation_pins WHERE pub_id=?1 AND attempt=?2)",
+                head_cas_query_args(&request),
+            )?;
+            exec(
+                &sql,
+                "UPDATE reservations SET state=1 WHERE pub_id=?1 AND attempt=?2",
+                head_cas_query_args(&request),
+            )?;
+            exec(
+                &sql,
+                "DELETE FROM reservation_pins WHERE pub_id=?1 AND attempt=?2",
+                head_cas_query_args(&request),
+            )?;
+            exec(
+                &sql,
+                "DELETE FROM reservation_uploads WHERE pub_id=?1 AND attempt=?2",
+                head_cas_query_args(&request),
+            )?;
+            let object_json = sql_object_id_json_expression("object_id");
+            let registry_insert = format!(
+                "INSERT INTO generation_registry(device_pseudonym,rank,manifest_id,parent_manifest,closure,closure_bytes,state,registered_at_ms,quarantined_at_ms,q_plan_digest,delete_completion) SELECT ?1,?2,?3,?4,CAST(COALESCE((SELECT json_group_array(json(object_json)) FROM (SELECT {object_json} AS object_json FROM head_closures WHERE device_pseudonym=?1 ORDER BY object_id)),'[]') AS BLOB),?5,0,?6,NULL,NULL,NULL"
+            );
+            exec(
+                &sql,
+                &registry_insert,
+                vec![
+                    request.pseudonym.to_vec().into(),
+                    be(transition.new_rank).into(),
+                    request.new_ref.0.to_vec().into(),
+                    parent_manifest.to_vec().into(),
+                    be(closure_bytes).into(),
+                    be(now_do_ms).into(),
+                ],
+            )?;
+            exec(
+                &sql,
+                "INSERT OR REPLACE INTO rank_hi(device_pseudonym,rank_hi) VALUES(?1,?2)",
+                vec![
+                    request.pseudonym.to_vec().into(),
+                    be(transition.new_rank).into(),
+                ],
+            )?;
+            exec(
+                &sql,
+                "UPDATE generation_registry SET state=1 WHERE device_pseudonym=?1 AND rank<?2 AND state=0 AND NOT EXISTS (SELECT 1 FROM restore_pins WHERE object_id=generation_registry.manifest_id LIMIT 1)",
+                vec![
+                    request.pseudonym.to_vec().into(),
+                    be(transition.demote_before_rank).into(),
+                ],
+            )?;
+
+            register.last_do_ms = now_do_ms;
+            register.pin_generation = transition.next_pin_generation;
+            register.gc_protection_generation = transition.next_gc_protection_generation;
+            if let Some((_, generation)) = register
+                .retention_registry_generation
+                .iter_mut()
+                .find(|(device, _)| device.as_slice() == request.pseudonym)
+            {
+                *generation = transition.next_retention_registry_generation;
+            } else {
+                register.retention_registry_generation.push((
+                    request.pseudonym.to_vec(),
+                    transition.next_retention_registry_generation,
+                ));
+            }
+            if let Some(mint) = mint_state.as_mut() {
+                mint.last_do_ms = now_do_ms;
+                write_mint_state(&sql, mint)?;
+            }
+            exec(
+                &sql,
+                "INSERT INTO nonces(nonce,expires_at_ms) VALUES(?1,?2)",
+                vec![req.nonce.to_vec().into(), be(req.expiry_do_ms).into()],
+            )?;
+            exec(
+                &sql,
+                "DELETE FROM nonces WHERE expires_at_ms<=?1",
+                vec![be(now_do_ms).into()],
+            )?;
+            meter.do_sql_rows_written = meter
+                .do_sql_rows_written
+                .saturating_add(pin_count.saturating_add(10));
+            let mut facts = Vec::new();
+            for folded in metering::fold_storage(
+                &mut register.usage_fold,
+                register.used_bytes,
+                meter_now_ms,
+            ) {
+                facts.push(metering::fact_for(
+                    roster.account_id,
+                    UsageResource::R2StorageByteHours,
+                    folded.quantity,
+                    folded.period_start_ms,
+                    meter_now_ms,
+                    UsageFactKind::Emission,
+                    None,
+                    folded.reason,
+                ));
+            }
+            facts.extend(counted_facts(roster.account_id, meter, meter_now_ms));
+            let register_payload = encode(&register)?;
+            exec(
+                &sql,
+                "INSERT OR REPLACE INTO registers(id,payload) VALUES(1,?1)",
+                vec![register_payload.into()],
+            )?;
+            write_usage_facts_fail_open(&sql, &facts);
+            *transaction_outcome.borrow_mut() = Some(Ok(CommittedHeadCas));
+            Ok(())
+        })
+        .await?;
+    let outcome = outcome.borrow_mut().take();
+    outcome.ok_or_else(|| err("head CAS transaction produced no outcome"))
 }
 
 /// Execute one claim or finalize against indexed rows in a single Durable
@@ -5064,7 +5657,128 @@ mod tests {
         AppliedPlan, DeleteQueueEntry, DirtySet, GatewayOk, ObjectRow, ObjectState, PutClaimOk,
         ReservationRow, RestorePinRow,
     };
+    use rusqlite::Connection;
     use std::collections::{BTreeMap, BTreeSet};
+
+    fn explain_plan(connection: &Connection, query: &str) -> Vec<String> {
+        let sql = format!("EXPLAIN QUERY PLAN {query}");
+        let mut statement = connection.prepare(&sql).unwrap();
+        let parameter_count = statement.parameter_count();
+        let values: Vec<rusqlite::types::Value> = match parameter_count {
+            1 => vec![vec![1u8; 16].into()],
+            2 => vec![vec![1u8; 16].into(), 0i64.into()],
+            3 if query.contains("json(?3)") => vec![
+                vec![1u8; 16].into(),
+                0i64.into(),
+                serde_json::to_string(&[1u8; 16]).unwrap().into(),
+            ],
+            3 => vec![vec![1u8; 16].into(), 0i64.into(), vec![2u8; 16].into()],
+            count => panic!("unexpected predicate parameter count {count}"),
+        };
+        statement
+            .query_map(rusqlite::params_from_iter(values), |row| row.get(3))
+            .unwrap()
+            .collect::<std::result::Result<Vec<String>, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn head_cas_predicates_use_indexed_plans_without_temp_sorts() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE objects(object_id BLOB PRIMARY KEY, object_type INTEGER, state INTEGER, pin_count INTEGER, binding BLOB, wire_bytes BLOB);\
+                 CREATE TABLE reservation_pins(pub_id BLOB, attempt INTEGER, ordinal INTEGER, object_id BLOB, PRIMARY KEY(pub_id,attempt,ordinal));\
+                 CREATE INDEX reservation_pins_by_reservation_object ON reservation_pins(pub_id,attempt,object_id);\
+                 CREATE TABLE reservation_uploads(pub_id BLOB, attempt INTEGER, ordinal INTEGER, object_id BLOB, PRIMARY KEY(pub_id,attempt,ordinal));\
+                 CREATE INDEX reservation_uploads_by_reservation_object ON reservation_uploads(pub_id,attempt,object_id);\
+                 CREATE TABLE head_closures(device_pseudonym BLOB, object_id BLOB, PRIMARY KEY(device_pseudonym,object_id));",
+            )
+            .unwrap();
+        let predicates = [
+            ("new_head_member", HEAD_CAS_NEW_HEAD_MEMBER_COUNT),
+            ("upload_unregistered", HEAD_CAS_UPLOAD_UNREGISTERED_COUNT),
+            (
+                "upload_invalid_binding",
+                HEAD_CAS_UPLOAD_INVALID_BINDING_COUNT,
+            ),
+            (
+                "upload_binding_mismatch",
+                HEAD_CAS_UPLOAD_BINDING_MISMATCH_COUNT,
+            ),
+            ("upload_non_live", HEAD_CAS_UPLOAD_NON_LIVE_COUNT),
+            ("lost_pin", HEAD_CAS_LOST_PIN_COUNT),
+            ("new_head_exists", HEAD_CAS_NEW_HEAD_MISSING_COUNT),
+            ("new_head_type", HEAD_CAS_NEW_HEAD_WRONG_TYPE_COUNT),
+            ("closure_count", HEAD_CAS_CLOSURE_COUNT),
+            ("closure_missing", HEAD_CAS_CLOSURE_MISSING_COUNT),
+            ("closure_collectible", HEAD_CAS_CLOSURE_NONCOLLECTIBLE_COUNT),
+        ];
+        for (name, query) in predicates {
+            let plan = explain_plan(&connection, query);
+            eprintln!("head_cas predicate {name}: {}", plan.join(" | "));
+            let normalized = plan.join(" ").to_ascii_uppercase();
+            assert!(!normalized.contains("SCAN OBJECTS"), "{name}: {plan:?}");
+            assert!(!normalized.contains("TEMP B-TREE"), "{name}: {plan:?}");
+        }
+        let diagnostics = [
+            (
+                "upload_unregistered_offenders",
+                HEAD_CAS_UPLOAD_UNREGISTERED_OFFENDERS,
+            ),
+            (
+                "upload_invalid_binding_offenders",
+                HEAD_CAS_UPLOAD_INVALID_BINDING_OFFENDERS,
+            ),
+            (
+                "upload_binding_mismatch_offenders",
+                HEAD_CAS_UPLOAD_BINDING_MISMATCH_OFFENDERS,
+            ),
+            (
+                "upload_non_live_offenders",
+                HEAD_CAS_UPLOAD_NON_LIVE_OFFENDERS,
+            ),
+            ("lost_pin_offenders", HEAD_CAS_LOST_PIN_OFFENDERS),
+            ("closure_cap_sample", HEAD_CAS_CLOSURE_SAMPLE),
+            (
+                "closure_missing_offenders",
+                HEAD_CAS_CLOSURE_MISSING_OFFENDERS,
+            ),
+            (
+                "closure_collectible_offenders",
+                HEAD_CAS_CLOSURE_NONCOLLECTIBLE_OFFENDERS,
+            ),
+        ];
+        for (name, query) in diagnostics {
+            let plan = explain_plan(&connection, query);
+            eprintln!("head_cas diagnostic {name}: {}", plan.join(" | "));
+            let normalized = plan.join(" ").to_ascii_uppercase();
+            assert!(!normalized.contains("SCAN OBJECTS"), "{name}: {plan:?}");
+            assert!(!normalized.contains("TEMP B-TREE"), "{name}: {plan:?}");
+        }
+        let closure_bytes_query = format!(
+            "SELECT COALESCE(SUM({}),0) AS count FROM head_closures AS h JOIN objects AS o ON o.object_id=h.object_id WHERE h.device_pseudonym=?1",
+            sql_blob_u64_expression("o.wire_bytes")
+        );
+        let closure_bytes_plan = explain_plan(&connection, &closure_bytes_query);
+        eprintln!(
+            "head_cas aggregate closure_bytes: {}",
+            closure_bytes_plan.join(" | ")
+        );
+        let normalized = closure_bytes_plan.join(" ").to_ascii_uppercase();
+        assert!(!normalized.contains("SCAN OBJECTS"));
+        assert!(!normalized.contains("TEMP B-TREE"));
+
+        let deliberately_unindexed =
+            explain_plan(&connection, "SELECT COUNT(*) FROM objects WHERE state=?1");
+        assert!(
+            deliberately_unindexed
+                .join(" ")
+                .to_ascii_uppercase()
+                .contains("SCAN OBJECTS"),
+            "plan guard must detect a full object-table scan"
+        );
+    }
 
     #[test]
     fn chain_wire_framing_is_length_prefixed_and_record_bounded() {
