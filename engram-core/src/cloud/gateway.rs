@@ -4176,6 +4176,27 @@ impl Gateway {
         protected
     }
 
+    /// The rows a GC inventory page projects: finalized uploads at or below the
+    /// caller's cutoff.
+    ///
+    /// `upload_seq != 0` READS AS A MERE NULL FILTER AND IS NOT ONE. `upload_seq`
+    /// is assigned at finalize, so this clause is the only thing excluding
+    /// pre-finalize rows from the projection -- and two mutators outside GC rely
+    /// on that exclusion for their safety:
+    ///
+    /// * `abort_session_claim` removes rows, but refuses finalized claims, so
+    ///   every row it can reach is invisible here.
+    /// * `expire_reservations` writes `state = DeletePending` on existing rows,
+    ///   but admits only unpinned `UploadPending` ones -- again never projected.
+    ///
+    /// Both are therefore DISJOINT FROM THE PROJECTION BY CONSTRUCTION rather
+    /// than by rarity, which is what lets a walk treat a projected row as stable
+    /// against non-GC activity. ASSIGNING `upload_seq` EARLIER (at claim rather
+    /// than finalize), OR RELAXING THIS CLAUSE, BREAKS BOTH ARGUMENTS AT ONCE --
+    /// silently, since a walk would simply begin projecting rows that ordinary
+    /// session traffic mutates and deletes underneath it. No existing test fails
+    /// on that change; the damage appears as a GC candidate list naming rows that
+    /// no longer exist.
     fn snapshot_rows(&self, cutoff: u64) -> Vec<GcSnapshotRow> {
         let protected = self.snapshot_protected_ids();
         self.state
@@ -13038,6 +13059,59 @@ mod gc_tests {
     // ====================================================================
     // Retention registry reclamation tests (spec §13 test obligations)
     // ====================================================================
+
+    /// A pre-finalize row must never enter a GC inventory page.
+    ///
+    /// This is not a null-filter test. `upload_seq != 0` in `snapshot_rows` is
+    /// the ONLY thing keeping pre-finalize rows out of the projection, and two
+    /// non-GC mutators (`abort_session_claim`, `expire_reservations`) are safe
+    /// against an in-flight walk solely because the rows they touch are never
+    /// projected. If `upload_seq` is ever assigned at claim time instead of
+    /// finalize, or the clause is relaxed, both arguments break at once and a
+    /// walk starts projecting rows that ordinary session traffic deletes
+    /// underneath it. This test is that boundary's alarm.
+    #[test]
+    fn a_pre_finalize_row_is_never_projected_into_a_gc_page() {
+        let state = GatewayState::from_hydration(GatewayHydration {
+            quota_bytes: 1 << 30,
+            ..Default::default()
+        });
+        let mut gw = Gateway::load(state).unwrap();
+        let finalized = [1u8; 16];
+        let pre_finalize = [2u8; 16];
+
+        live_object(&mut gw, finalized, ObjectType::Chunk, 100);
+
+        // The shape `put_claim` leaves behind before `put_finalize` runs:
+        // present in the map, carrying no upload sequence.
+        gw.state.objects.insert(
+            pre_finalize,
+            ObjectRow {
+                bytes: 100,
+                pin_count: 0,
+                object_type: ObjectType::Chunk as u8,
+                upload_seq: 0,
+                wire_b3: [2u8; 32],
+                state: ObjectState::UploadPending,
+            },
+        );
+
+        let rows = gw.snapshot_rows(u64::MAX);
+        let ids: Vec<[u8; 16]> = rows.iter().map(|row| row.object_id).collect();
+
+        // CONTROL: the fixture can express the positive case, so an empty
+        // projection cannot pass this test vacuously.
+        assert!(
+            ids.contains(&finalized),
+            "CONTROL: a finalized row must be projected, else this test proves \
+             nothing about the pre-finalize one"
+        );
+        assert!(
+            !ids.contains(&pre_finalize),
+            "THE BOUNDARY: a row with upload_seq == 0 must not be projected -- \
+             abort_session_claim and expire_reservations depend on it"
+        );
+    }
 
     /// Build a live object row directly in gateway state (test-only).
     fn live_object(gw: &mut Gateway, id: [u8; 16], object_type: ObjectType, bytes: u64) {
