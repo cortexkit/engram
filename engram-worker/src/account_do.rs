@@ -42,6 +42,7 @@ enum Admission {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SignedOperationLoadPath {
     NarrowDeviceAuth,
+    NarrowObjectReserve,
     NarrowHeadCas,
     ExplicitWide,
 }
@@ -52,10 +53,10 @@ enum SignedOperationLoadPath {
 fn signed_operation_load_path(operation: Operation) -> SignedOperationLoadPath {
     match operation {
         Operation::DeviceAuth => SignedOperationLoadPath::NarrowDeviceAuth,
+        Operation::ObjectReserve => SignedOperationLoadPath::NarrowObjectReserve,
         Operation::ManifestHeadCas => SignedOperationLoadPath::NarrowHeadCas,
         Operation::GenesisCreate
         | Operation::ControlHeadCas
-        | Operation::ObjectReserve
         | Operation::ObjectCommit
         | Operation::GcPlanSubmit
         | Operation::GcUnquarantine
@@ -509,7 +510,9 @@ impl DurableObject for EngramAccountDo {
                             },
                             Err(resp) => return resp,
                         };
-                    if load_path == SignedOperationLoadPath::NarrowHeadCas {
+                    if load_path == SignedOperationLoadPath::NarrowObjectReserve {
+                        self.handle_narrow_object_reserve(&body).await
+                    } else if load_path == SignedOperationLoadPath::NarrowHeadCas {
                         self.handle_narrow_head_cas(&body).await
                     } else {
                         self.handle_explicit_wide_op(&account, &body, bootstrap)
@@ -2086,6 +2089,52 @@ impl EngramAccountDo {
         }
     }
 
+    async fn handle_narrow_object_reserve(&self, body: &[u8]) -> Result<Response> {
+        if self.rebuilding() {
+            return self.rebuilding_response();
+        }
+        let (request, op_body) = match split_signed_wire(body) {
+            Ok(parsed) => parsed,
+            Err(_) => return Response::error("malformed request", 400),
+        };
+        let mut meter = self.take_request_meter();
+        meter.do_requests = meter.do_requests.saturating_add(1);
+        let outcome = match sql_state::process_object_reserve(
+            &self.state,
+            &request,
+            op_body,
+            Date::now().as_millis(),
+            meter,
+            Date::now().as_millis() as i64,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                console_error!("narrow object reserve transaction failed: {error}");
+                return Response::error("object reserve state transaction failed", 500);
+            }
+        };
+        match outcome {
+            Ok(sql_state::CommittedObjectReserve::Reserved) => {
+                // The SQL commit supersedes every snapshot that predates this
+                // reservation or its expiry sweep.
+                self.cache.supersede_checkout();
+                self.drop_cache();
+                Response::from_json(&serde_json::json!({"ok":"reserved"}))
+            }
+            Ok(sql_state::CommittedObjectReserve::ReservationState(state)) => {
+                self.cache.supersede_checkout();
+                self.drop_cache();
+                Response::from_json(&serde_json::json!({"ok":"reservation_state","state":state}))
+            }
+            Err(error) => {
+                let (message, status) = gateway_error(&error);
+                Response::error(message, status)
+            }
+        }
+    }
+
     async fn handle_narrow_head_cas(&self, body: &[u8]) -> Result<Response> {
         if self.rebuilding() {
             return self.rebuilding_response();
@@ -3494,11 +3543,12 @@ mod tests {
         execute_put_mutation, execute_read_view, execute_session_registration,
         execute_session_reseed_status, gateway_error, gc_snapshot_json,
         generation_marker_alarm_decision, hex, preimage_admission, registry_projection_json,
-        required_hex, session_reseed_status_payload, Admission, CacheState, CheckoutEpoch,
-        CheckoutOwnershipError, GatewayCache, GenerationMarkerAlarmDecision,
-        GenerationMarkerAlarmState, MeterBackend, MeterDelta, MeterRefusal, PreparedPutMutation,
-        PutMutationBackend, PutMutationFailure, ReadViewGateway, SessionRegistrationBackend,
-        SessionRegistrationExpected, StateViewBackend, INCONSISTENT_GENERATION_ALARM_DELAY_MS,
+        required_hex, session_reseed_status_payload, signed_operation_load_path, Admission,
+        CacheState, CheckoutEpoch, CheckoutOwnershipError, GatewayCache,
+        GenerationMarkerAlarmDecision, GenerationMarkerAlarmState, MeterBackend, MeterDelta,
+        MeterRefusal, PreparedPutMutation, PutMutationBackend, PutMutationFailure, ReadViewGateway,
+        SessionRegistrationBackend, SessionRegistrationExpected, SignedOperationLoadPath,
+        StateViewBackend, INCONSISTENT_GENERATION_ALARM_DELAY_MS,
     };
     use crate::sql_state;
     use ed25519_dalek::SigningKey;
@@ -4551,6 +4601,27 @@ mod tests {
         assert_eq!(attributed, legacy_account);
         assert_eq!(*backend.recorded_account.borrow(), Some(legacy_account));
         assert_eq!(*backend.recorded_meter.borrow(), Some(meter));
+    }
+
+    #[test]
+    fn object_reserve_is_the_only_new_narrow_operation() {
+        assert_eq!(
+            signed_operation_load_path(Operation::ObjectReserve),
+            SignedOperationLoadPath::NarrowObjectReserve
+        );
+        for operation in Operation::all() {
+            if matches!(
+                operation,
+                Operation::DeviceAuth | Operation::ObjectReserve | Operation::ManifestHeadCas
+            ) {
+                continue;
+            }
+            assert_eq!(
+                signed_operation_load_path(*operation),
+                SignedOperationLoadPath::ExplicitWide,
+                "{operation:?} must remain on the existing wide path"
+            );
+        }
     }
 
     #[test]

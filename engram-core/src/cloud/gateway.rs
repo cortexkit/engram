@@ -1490,6 +1490,271 @@ pub fn mint_device_auth(
     })
 }
 
+/// Apply the envelope-level write fences used before an object reservation.
+/// The Worker supplies scalar SQL projections so the narrow path and the full
+/// Gateway expose the same freshness, replay, generation, purge, and reseed
+/// policy.
+pub fn verify_object_reserve_envelope_fences(
+    req: &SignedReq,
+    now_do_ms: u64,
+    current_generation: u32,
+    nonce_seen: bool,
+    purging: bool,
+    reseed_frozen: bool,
+) -> Result<(), GatewayError> {
+    check_envelope_freshness(req, now_do_ms)?;
+    if nonce_seen {
+        return Err(GatewayError::NonceReplayed);
+    }
+    if req.account_generation != current_generation {
+        return Err(GatewayError::Req(ReqError::StaleGeneration));
+    }
+    if purging {
+        return Err(GatewayError::Precondition("account is being purged"));
+    }
+    if reseed_frozen {
+        return Err(GatewayError::Precondition(
+            "account writes are frozen pending post-reseed head confirmation",
+        ));
+    }
+    Ok(())
+}
+
+/// Verify the roster-bound reservation envelope before the expiry sweep runs.
+pub fn verify_object_reserve_authorization(
+    req: &SignedReq,
+    op_body: &[u8],
+    roster: &RosterState,
+    account_generation: u32,
+) -> Result<(), GatewayError> {
+    verify_req(req, op_body, roster, account_generation).map_err(GatewayError::Req)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectReserveRequest {
+    pub pub_id: [u8; 16],
+    pub attempt: u32,
+    pub intent_digest: [u8; 32],
+    pub bytes: u64,
+    pub pins: Vec<[u8; 16]>,
+    pub upload_ids: Vec<[u8; 16]>,
+}
+
+/// Parse the bounded reservation body without indexing or unwrapping a slice.
+pub fn parse_object_reserve_request(op_body: &[u8]) -> Result<ObjectReserveRequest, GatewayError> {
+    fn array<const N: usize>(body: &[u8], start: usize) -> Result<[u8; N], GatewayError> {
+        body.get(start..start.saturating_add(N))
+            .ok_or(GatewayError::Malformed)?
+            .try_into()
+            .map_err(|_| GatewayError::Malformed)
+    }
+
+    let pub_id = array::<16>(op_body, 0)?;
+    let attempt = u32::from_le_bytes(array::<4>(op_body, 16)?);
+    let intent_digest = array::<32>(op_body, 20)?;
+    let bytes = u64::from_le_bytes(array::<8>(op_body, 52)?);
+    let pin_count = u32::from_le_bytes(array::<4>(op_body, 60)?) as usize;
+    if pin_count > 1 << 20 {
+        return Err(GatewayError::Malformed);
+    }
+    let pin_bytes = pin_count.checked_mul(16).ok_or(GatewayError::Malformed)?;
+    let upload_base = 64usize
+        .checked_add(pin_bytes)
+        .ok_or(GatewayError::Malformed)?;
+    let upload_count = u32::from_le_bytes(array::<4>(op_body, upload_base)?) as usize;
+    if upload_count > 1 << 20 {
+        return Err(GatewayError::Malformed);
+    }
+    let upload_bytes = upload_count
+        .checked_mul(16)
+        .ok_or(GatewayError::Malformed)?;
+    let expected_len = upload_base
+        .checked_add(4)
+        .and_then(|base| base.checked_add(upload_bytes))
+        .ok_or(GatewayError::Malformed)?;
+    if op_body.len() != expected_len {
+        return Err(GatewayError::Malformed);
+    }
+    let mut pins = Vec::with_capacity(pin_count);
+    for index in 0..pin_count {
+        let start = 64usize
+            .checked_add(index.checked_mul(16).ok_or(GatewayError::Malformed)?)
+            .ok_or(GatewayError::Malformed)?;
+        pins.push(array::<16>(op_body, start)?);
+    }
+    let mut upload_ids = Vec::with_capacity(upload_count);
+    for index in 0..upload_count {
+        let start = upload_base
+            .checked_add(4)
+            .and_then(|base| base.checked_add(index.checked_mul(16)?))
+            .ok_or(GatewayError::Malformed)?;
+        upload_ids.push(array::<16>(op_body, start)?);
+    }
+    Ok(ObjectReserveRequest {
+        pub_id,
+        attempt,
+        intent_digest,
+        bytes,
+        pins,
+        upload_ids,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectReservePinRefusal {
+    DeletePendingReuse,
+    WrongType,
+    Refused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectReserveUploadRefusal {
+    CannotReuse,
+    DeletePendingReuse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectReserveFenceInput {
+    pub existing: Option<([u8; 32], u8)>,
+    pub pub_id_intent_matches: bool,
+    pub pin_refusal: Option<ObjectReservePinRefusal>,
+    pub upload_refusal: Option<ObjectReserveUploadRefusal>,
+    pub pin_counts_available: bool,
+    pub used_bytes: u64,
+    pub quota_bytes: u64,
+    pub pin_generation: u64,
+    pub gc_protection_generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectReserveTransition {
+    Existing(u8),
+    Create {
+        used_bytes: u64,
+        pin_generation: u64,
+        gc_protection_generation: u64,
+        expires_do_ms: u64,
+    },
+}
+
+/// Return the exact unspent share of a lapsed reservation charge.
+pub fn expired_reservation_refund(reserved_bytes: u64, live_bytes: u64) -> u64 {
+    reserved_bytes.saturating_sub(live_bytes)
+}
+
+/// Build the immutable delete-queue entry for an unfinalized expired upload.
+/// Both hydrated and SQL-backed sweeps use this classifier and token material.
+pub fn expired_reservation_delete_entry(
+    account_generation: u32,
+    reservation: &ReservationRow,
+    object_id: [u8; 16],
+    object: &ObjectRow,
+    binding: Option<&UploadBinding>,
+) -> Result<Option<DeleteQueueEntry>, GatewayError> {
+    let binding_matches = binding.is_some_and(|binding| {
+        binding.pub_id == Some(reservation.pub_id)
+            && binding.attempt == reservation.attempt
+            && binding.object_type == object.object_type
+            && binding.bytes == object.bytes
+            && binding.wire_b3 == object.wire_b3
+    });
+    if !matches!(object.state, ObjectState::UploadPending)
+        || object.pin_count != 0
+        || !binding_matches
+    {
+        return Ok(None);
+    }
+    let mut material = Vec::with_capacity(96);
+    material.extend_from_slice(b"engram/delete-token/expired-reservation");
+    material.extend_from_slice(&account_generation.to_le_bytes());
+    material.extend_from_slice(&reservation.pub_id);
+    material.extend_from_slice(&reservation.attempt.to_le_bytes());
+    material.extend_from_slice(&object_id);
+    material.extend_from_slice(&object.wire_b3);
+    let delete_token = blake3::hash(&material).as_bytes()[..16]
+        .try_into()
+        .map_err(|_| GatewayError::CorruptState)?;
+    Ok(Some(DeleteQueueEntry {
+        account_generation,
+        delete_token,
+        object_type: object.object_type,
+        bytes: object.bytes,
+        wire_b3: object.wire_b3,
+    }))
+}
+
+/// Apply every reservation admission fence after storage has reduced the pin
+/// and upload sets to their first refusal, if any.
+pub fn verify_object_reserve_fences(
+    input: &ObjectReserveFenceInput,
+    request: &ObjectReserveRequest,
+    now_do_ms: u64,
+) -> Result<ObjectReserveTransition, GatewayError> {
+    if let Some((intent_digest, state)) = input.existing {
+        return if intent_digest == request.intent_digest {
+            Ok(ObjectReserveTransition::Existing(state))
+        } else {
+            Err(GatewayError::Precondition(
+                "pub_id bound to a different intent",
+            ))
+        };
+    }
+    if !input.pub_id_intent_matches {
+        return Err(GatewayError::Precondition(
+            "pub_id bound to a different intent",
+        ));
+    }
+    if let Some(refusal) = input.pin_refusal {
+        return Err(match refusal {
+            ObjectReservePinRefusal::DeletePendingReuse => {
+                GatewayError::Precondition("delete_pending_reuse")
+            }
+            ObjectReservePinRefusal::WrongType => {
+                GatewayError::Precondition("reuse pin must be Chunk or Slab typed")
+            }
+            ObjectReservePinRefusal::Refused => GatewayError::Precondition("pin refused"),
+        });
+    }
+    if let Some(refusal) = input.upload_refusal {
+        return Err(match refusal {
+            ObjectReserveUploadRefusal::CannotReuse => {
+                GatewayError::Precondition("upload id cannot be reused")
+            }
+            ObjectReserveUploadRefusal::DeletePendingReuse => {
+                GatewayError::Precondition("delete_pending_reuse")
+            }
+        });
+    }
+    let used_bytes = input
+        .used_bytes
+        .checked_add(request.bytes)
+        .ok_or(GatewayError::Precondition("quota accounting overflow"))?;
+    if used_bytes > input.quota_bytes {
+        return Err(GatewayError::Precondition("quota exceeded"));
+    }
+    if !input.pin_counts_available {
+        return Err(GatewayError::Precondition("pin count exhausted"));
+    }
+    let pin_bump = u64::from(!request.pins.is_empty());
+    let pin_generation = input
+        .pin_generation
+        .checked_add(pin_bump)
+        .ok_or(GatewayError::Precondition("pin generation exhausted"))?;
+    let gc_protection_generation =
+        input
+            .gc_protection_generation
+            .checked_add(pin_bump)
+            .ok_or(GatewayError::Precondition(
+                "protection generation exhausted",
+            ))?;
+    Ok(ObjectReserveTransition::Create {
+        used_bytes,
+        pin_generation,
+        gc_protection_generation,
+        expires_do_ms: now_do_ms.saturating_add(24 * 3600 * 1000),
+    })
+}
+
 /// Apply the envelope-level write fences used before a manifest head CAS.
 /// The Worker supplies scalar SQL projections so the narrow path and the full
 /// Gateway expose the same freshness, replay, generation, purge, and reseed
@@ -3626,6 +3891,15 @@ impl Gateway {
                 self.state.purging,
                 reseed_frozen,
             )?;
+        } else if req.operation == Operation::ObjectReserve {
+            verify_object_reserve_envelope_fences(
+                &req,
+                now_do_ms,
+                self.state.account_generation,
+                nonce_seen,
+                self.state.purging,
+                reseed_frozen,
+            )?;
         } else {
             check_envelope_freshness(&req, now_do_ms)?;
             if nonce_seen {
@@ -3842,11 +4116,8 @@ impl Gateway {
         Ok(GatewayOk::ControlAppended { head, seq })
     }
 
-    /// OBJECT_RESERVE (§7 RESERVED, V18): op body = pub_id[16] ||
-    /// attempt u32 || intent_digest[32] || total_bytes u64 ||
-    /// pin_count u32 || pins. Admission is the ONLY quota check; the
-    /// same (pub_id, attempt) with the same intent is idempotent; a
-    /// different intent under a known pub_id is rejected.
+    /// OBJECT_RESERVE (§7 RESERVED, V18): verify one reservation against the
+    /// same scalar fence inputs used by the Worker's narrow SQL path.
     fn object_reserve(
         &mut self,
         req: &SignedReq,
@@ -3857,201 +4128,147 @@ impl Gateway {
             .roster
             .as_ref()
             .ok_or(GatewayError::Precondition("no account"))?;
-        verify_req(req, op_body, roster, self.state.account_generation)
-            .map_err(GatewayError::Req)?;
+        verify_object_reserve_authorization(req, op_body, roster, self.state.account_generation)?;
 
-        // Expiry sweep first (V18 EXPIRED: bytes return, pins release).
+        // Run the expiry sweep before parsing to preserve the operation order.
+        // If a later check refuses the request, the checked-out Gateway is
+        // discarded, so the sweep has no durable effect unless reserve succeeds.
         self.expire_reservations(now_do_ms)?;
-
-        let pub_id: [u8; 16] = op_body
-            .get(0..16)
-            .ok_or(GatewayError::Malformed)?
-            .try_into()
-            .unwrap();
-        let attempt = u32::from_le_bytes(
-            op_body
-                .get(16..20)
-                .ok_or(GatewayError::Malformed)?
-                .try_into()
-                .unwrap(),
-        );
-        let intent_digest: [u8; 32] = op_body
-            .get(20..52)
-            .ok_or(GatewayError::Malformed)?
-            .try_into()
-            .unwrap();
-        let bytes = u64::from_le_bytes(
-            op_body
-                .get(52..60)
-                .ok_or(GatewayError::Malformed)?
-                .try_into()
-                .unwrap(),
-        );
-        let pin_count = u32::from_le_bytes(
-            op_body
-                .get(60..64)
-                .ok_or(GatewayError::Malformed)?
-                .try_into()
-                .unwrap(),
-        ) as usize;
-        // Publication pin sets scale with the DEDUP HIT COUNT — an
-        // incremental capture of a stable dataset pins nearly every chunk
-        // (thousands), so the bound must be publication-scale like the
-        // upload set below, NOT the session-token pin bound (§5's ≤64
-        // applies to TokenBlob pin sets, a different object). The op wire
-        // is already edge-capped; this guard only stops absurd allocations.
-        if pin_count > 1 << 20 {
-            return Err(GatewayError::Malformed);
-        }
-        let mut pins = Vec::with_capacity(pin_count);
-        for i in 0..pin_count {
-            let at = 64 + i * 16;
-            pins.push(
-                op_body
-                    .get(at..at + 16)
-                    .ok_or(GatewayError::Malformed)?
-                    .try_into()
-                    .unwrap(),
-            );
-        }
-        // Authorized upload set (audit #2b): the object-ids this
-        // reservation permits PUTting. Follows the pin list.
-        let upload_base = 64 + pin_count * 16;
-        let upload_count = u32::from_le_bytes(
-            op_body
-                .get(upload_base..upload_base + 4)
-                .ok_or(GatewayError::Malformed)?
-                .try_into()
-                .unwrap(),
-        ) as usize;
-        if upload_count > 1 << 20 {
-            return Err(GatewayError::Malformed);
-        }
-        let mut upload_ids = Vec::with_capacity(upload_count);
-        for i in 0..upload_count {
-            let at = upload_base + 4 + i * 16;
-            upload_ids.push(
-                op_body
-                    .get(at..at + 16)
-                    .ok_or(GatewayError::Malformed)?
-                    .try_into()
-                    .unwrap(),
-            );
-        }
-        if op_body.len() != upload_base + 4 + upload_count * 16 {
-            return Err(GatewayError::Malformed);
-        }
-
-        // Idempotent resume: same (pub_id, attempt) + same intent →
-        // answer the recorded state (§7 resume-by-pub_id).
-        if let Some(existing) = self.state.reservations.get(&(pub_id, attempt)) {
-            return if existing.intent_digest == intent_digest {
-                Ok(GatewayOk::ReservationState(existing.state))
-            } else {
-                Err(GatewayError::Precondition(
-                    "pub_id bound to a different intent",
-                ))
-            };
-        }
-        // A DIFFERENT attempt of a known pub_id must carry the SAME
-        // intent (V18 immutable binding).
-        if self
+        let request = parse_object_reserve_request(op_body)?;
+        let key = (request.pub_id, request.attempt);
+        let existing = self
             .state
             .reservations
-            .values()
-            .any(|r| r.pub_id == pub_id && r.intent_digest != intent_digest)
-        {
-            return Err(GatewayError::Precondition(
-                "pub_id bound to a different intent",
-            ));
-        }
-        // Reuse pins and every reserved upload id are checked before
-        // admission. A retired or non-live member forces a fresh id. The
-        // only non-Chunk/Slab pin permitted is a Live manifest explicitly
-        // named in the upload set; that is the head-reuse form of a
-        // publication, and head_cas validates it again before landing.
-        for pin in &pins {
-            match self.state.objects.get(pin) {
+            .get(&key)
+            .map(|row| (row.intent_digest, row.state));
+        let pub_id_intent_matches =
+            self.state.reservations.values().all(|row| {
+                row.pub_id != request.pub_id || row.intent_digest == request.intent_digest
+            });
+
+        let pin_refusal = request
+            .pins
+            .iter()
+            .find_map(|pin| match self.state.objects.get(pin) {
                 Some(ObjectRow {
                     state: ObjectState::Live,
                     object_type,
                     ..
                 }) if ObjectType::is_gc_collectible_u8(*object_type)
-                    || (*object_type == ObjectType::Manifest as u8 && upload_ids.contains(pin)) => {
+                    || (*object_type == ObjectType::Manifest as u8
+                        && request.upload_ids.contains(pin)) =>
+                {
+                    None
                 }
                 Some(ObjectRow {
                     state: ObjectState::DeletePending,
                     ..
-                }) => return Err(GatewayError::Precondition("delete_pending_reuse")),
+                }) => Some(ObjectReservePinRefusal::DeletePendingReuse),
                 Some(ObjectRow {
                     state: ObjectState::Live,
                     ..
-                }) => {
-                    return Err(GatewayError::Precondition(
-                        "reuse pin must be Chunk or Slab typed",
-                    ))
+                }) => Some(ObjectReservePinRefusal::WrongType),
+                _ => Some(ObjectReservePinRefusal::Refused),
+            });
+        let upload_refusal = request.upload_ids.iter().find_map(|object_id| {
+            if self.state.retired_ids.contains(object_id) {
+                return Some(ObjectReserveUploadRefusal::CannotReuse);
+            }
+            match self.state.objects.get(object_id) {
+                Some(ObjectRow {
+                    state: ObjectState::Quarantined { .. },
+                    ..
+                }) => Some(ObjectReserveUploadRefusal::CannotReuse),
+                Some(ObjectRow {
+                    state: ObjectState::DeletePending,
+                    ..
+                }) => Some(ObjectReserveUploadRefusal::DeletePendingReuse),
+                Some(ObjectRow {
+                    state: ObjectState::Live,
+                    object_type,
+                    ..
+                }) if *object_type != ObjectType::Manifest as u8 => {
+                    Some(ObjectReserveUploadRefusal::CannotReuse)
                 }
-                _ => return Err(GatewayError::Precondition("pin refused")),
+                _ => None,
+            }
+        });
+        let mut projected_pin_counts = BTreeMap::new();
+        let mut pin_counts_available = true;
+        for pin in &request.pins {
+            let Some(row) = self.state.objects.get(pin) else {
+                pin_counts_available = false;
+                break;
+            };
+            let count = projected_pin_counts.entry(*pin).or_insert(row.pin_count);
+            let Some(next) = count.checked_add(1) else {
+                pin_counts_available = false;
+                break;
+            };
+            *count = next;
+        }
+        let input = ObjectReserveFenceInput {
+            existing,
+            pub_id_intent_matches,
+            pin_refusal,
+            upload_refusal,
+            pin_counts_available,
+            used_bytes: self.state.used_bytes,
+            quota_bytes: self.state.quota_bytes,
+            pin_generation: self.state.pin_generation,
+            gc_protection_generation: self.state.gc_protection_generation,
+        };
+        match verify_object_reserve_fences(&input, &request, now_do_ms)? {
+            ObjectReserveTransition::Existing(state) => Ok(GatewayOk::ReservationState(state)),
+            ObjectReserveTransition::Create {
+                used_bytes,
+                pin_generation,
+                gc_protection_generation,
+                expires_do_ms,
+            } => {
+                for pin in &request.pins {
+                    let row = self
+                        .state
+                        .objects
+                        .get_mut(pin)
+                        .ok_or(GatewayError::CorruptState)?;
+                    row.pin_count = row
+                        .pin_count
+                        .checked_add(1)
+                        .ok_or(GatewayError::Precondition("pin count exhausted"))?;
+                }
+                self.state.used_bytes = used_bytes;
+                self.state.pin_generation = pin_generation;
+                self.state.gc_protection_generation = gc_protection_generation;
+                self.state.reservations.insert(
+                    key,
+                    ReservationRow {
+                        pub_id: request.pub_id,
+                        attempt: request.attempt,
+                        intent_digest: request.intent_digest,
+                        bytes: request.bytes,
+                        pins: request.pins,
+                        upload_ids: request.upload_ids,
+                        state: 0,
+                        expires_do_ms,
+                    },
+                );
+                self.mark_reservation(key, true);
+                let pins = self
+                    .state
+                    .reservations
+                    .get(&key)
+                    .ok_or(GatewayError::CorruptState)?
+                    .pins
+                    .clone();
+                for object_id in pins {
+                    self.state.dirty.pins.insert(object_id);
+                    self.mark_object(object_id);
+                }
+                self.mark_registers();
+                Ok(GatewayOk::Reserved)
             }
         }
-        for id in &upload_ids {
-            if self.state.retired_ids.contains(id) {
-                return Err(GatewayError::Precondition("upload id cannot be reused"));
-            }
-            match self.state.objects.get(id).map(|row| &row.state) {
-                Some(ObjectState::Quarantined { .. }) => {
-                    return Err(GatewayError::Precondition("upload id cannot be reused"))
-                }
-                Some(ObjectState::DeletePending) => {
-                    return Err(GatewayError::Precondition("delete_pending_reuse"))
-                }
-                Some(ObjectState::Live)
-                    if self.state.objects[id].object_type != ObjectType::Manifest as u8 =>
-                {
-                    return Err(GatewayError::Precondition("upload id cannot be reused"))
-                }
-                Some(ObjectState::UploadPending) | None | Some(ObjectState::Live) => {}
-            }
-        }
-        if self.state.used_bytes + bytes > self.state.quota_bytes {
-            return Err(GatewayError::Precondition("quota exceeded"));
-        }
-        for pin in &pins {
-            let row = self.state.objects.get_mut(pin).unwrap();
-            row.pin_count = row
-                .pin_count
-                .checked_add(1)
-                .ok_or(GatewayError::Precondition("pin count exhausted"))?;
-        }
-        if !pins.is_empty() {
-            self.bump_pin_protection_generation()?;
-        }
-        self.state.used_bytes = self
-            .state
-            .used_bytes
-            .checked_add(bytes)
-            .ok_or(GatewayError::Precondition("quota accounting overflow"))?;
-        self.state.reservations.insert(
-            (pub_id, attempt),
-            ReservationRow {
-                pub_id,
-                attempt,
-                intent_digest,
-                bytes,
-                pins,
-                upload_ids,
-                state: 0,
-                expires_do_ms: now_do_ms + 24 * 3600 * 1000,
-            },
-        );
-        self.mark_reservation((pub_id, attempt), true);
-        let reservation_pins = self.state.reservations[&(pub_id, attempt)].pins.clone();
-        for id in reservation_pins {
-            self.state.dirty.pins.insert(id);
-            self.mark_object(id);
-        }
-        self.mark_registers();
-        Ok(GatewayOk::Reserved)
     }
 
     /// Claim an object id before any R2 write. This is called only by
@@ -7569,7 +7786,12 @@ impl Gateway {
             // the refund. Only unpinned UploadPending rows whose binding names
             // this reservation are admitted; Live, Quarantined, pinned, and
             // unrelated rows remain untouched.
-            let reservation = self.state.reservations[&key].clone();
+            let reservation = self
+                .state
+                .reservations
+                .get(&key)
+                .cloned()
+                .ok_or(GatewayError::CorruptState)?;
             let mut live_bytes = 0u64;
             let mut pending_cleanup = Vec::new();
             for id in &reservation.upload_ids {
@@ -7580,48 +7802,44 @@ impl Gateway {
                     live_bytes = live_bytes.saturating_add(row.bytes);
                     continue;
                 }
-                let binding_matches = self.state.upload_bindings.get(id).is_some_and(|binding| {
-                    binding.pub_id == Some(reservation.pub_id)
-                        && binding.attempt == reservation.attempt
-                        && binding.object_type == row.object_type
-                        && binding.bytes == row.bytes
-                        && binding.wire_b3 == row.wire_b3
-                });
-                if matches!(row.state, ObjectState::UploadPending)
-                    && row.pin_count == 0
-                    && binding_matches
+                if expired_reservation_delete_entry(
+                    self.state.account_generation,
+                    &reservation,
+                    *id,
+                    row,
+                    self.state.upload_bindings.get(id),
+                )?
+                .is_some()
                 {
                     pending_cleanup.push((*id, row.clone()));
                 }
             }
             for (object_id, row) in pending_cleanup {
-                let account_generation = self.state.account_generation;
-                let mut material = Vec::with_capacity(96);
-                material.extend_from_slice(b"engram/delete-token/expired-reservation");
-                material.extend_from_slice(&account_generation.to_le_bytes());
-                material.extend_from_slice(&reservation.pub_id);
-                material.extend_from_slice(&reservation.attempt.to_le_bytes());
-                material.extend_from_slice(&object_id);
-                material.extend_from_slice(&row.wire_b3);
-                let delete_token = blake3::hash(&material).as_bytes()[..16].try_into().unwrap();
-                self.state.objects.get_mut(&object_id).unwrap().state = ObjectState::DeletePending;
-                self.state.pending_r2_delete.insert(
+                let entry = expired_reservation_delete_entry(
+                    self.state.account_generation,
+                    &reservation,
                     object_id,
-                    DeleteQueueEntry {
-                        account_generation,
-                        delete_token,
-                        object_type: row.object_type,
-                        bytes: row.bytes,
-                        wire_b3: row.wire_b3,
-                    },
-                );
+                    &row,
+                    self.state.upload_bindings.get(&object_id),
+                )?
+                .ok_or(GatewayError::CorruptState)?;
+                self.state
+                    .objects
+                    .get_mut(&object_id)
+                    .ok_or(GatewayError::CorruptState)?
+                    .state = ObjectState::DeletePending;
+                self.state.pending_r2_delete.insert(object_id, entry);
                 self.mark_object(object_id);
                 self.mark_delete_queue(object_id);
                 cleanup_queued = true;
             }
-            let reservation = self.state.reservations.get_mut(&key).unwrap();
+            let reservation = self
+                .state
+                .reservations
+                .get_mut(&key)
+                .ok_or(GatewayError::CorruptState)?;
             reservation.state = 3;
-            freed = freed.saturating_add(reservation.bytes.saturating_sub(live_bytes));
+            freed = freed.saturating_add(expired_reservation_refund(reservation.bytes, live_bytes));
             released.extend(reservation.pins.iter().copied());
             expired_keys.push(key);
         }
