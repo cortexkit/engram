@@ -8113,7 +8113,16 @@ impl EngramState {
         // handle that could expire while staging.
         let published_head = store.newest_published_generation().ok().flatten();
         if let Some(newest) = published_head.as_ref() {
-            let rebuild_target = cloud_target_for_publish(params).ok().flatten();
+            // MINT, do not merely construct. `cloud_target_for_publish` carries
+            // only the account JWT, which on a device-auth deployment is
+            // normally absent or long expired -- so this read was the one
+            // remaining path whose success depended on a human login, in a
+            // system designed so that none do. Falling back to the un-minted
+            // target keeps a configured-but-unmintable device working exactly
+            // as before rather than turning a mint refusal into a capture
+            // refusal: the resolver's own arms report what is missing.
+            let rebuild_target = cloud_worker_target(params, &ks)
+                .or_else(|| cloud_target_for_publish(params).ok().flatten());
             match self.rebuild_dedup_map_from_published(
                 store,
                 kf,
@@ -9919,16 +9928,57 @@ impl EngramState {
         let mut dedup = engram_core::dedup::DedupMap::default();
         dedup.warm_from_entries(&entries);
         let staging_root = kf.data_dir().join("staging");
+        // Records WHY a slab could not be produced. The resolver closure must
+        // return Option to satisfy `warm_page_db_slices`, so without this the
+        // three distinct causes -- unknown encoding, missing key epoch, and a
+        // cloud read that returned nothing -- all arrive as one
+        // "slab is unavailable" string. Two of those are local data faults and
+        // one is a cloud fact wanting an entirely different remedy.
+        let mut slab_failure: Option<String> = None;
         let mut resolve_slab = |slab: &engram_core::commit::ObjRef| -> Option<Vec<u8>> {
             let name = hex16(&slab.object_id);
             let local_wire = read_staged_object(&staging_dir, &staging_root, &name);
+            let mut cloud_status = None;
             let cloud_wire = if local_wire.is_some() {
                 None
             } else {
-                target.and_then(|cloud| cloud.get_object(&slab.object_id).ok().flatten())
+                match target {
+                    // The status is kept rather than discarded: a 404 says the
+                    // object was never uploaded (no credential will ever fix
+                    // it) and a 401/403 says it exists and the read was
+                    // refused. Opposite remedies.
+                    Some(cloud) => match cloud.get_object(&slab.object_id) {
+                        Ok(Some(wire)) => Some(wire),
+                        Ok(None) => {
+                            cloud_status = Some("absent from the cloud (404)".to_string());
+                            None
+                        }
+                        Err(error) => {
+                            cloud_status = Some(format!("cloud read failed: {error:?}"));
+                            None
+                        }
+                    },
+                    None => {
+                        cloud_status = Some("no cloud target on this capture".to_string());
+                        None
+                    }
+                }
             };
             let encoding = engram_core::envelope::Encoding::from_u8(slab.encoding_id)?;
-            let slab_bmk = ks.bmk_for_epoch(slab.key_epoch)?;
+            let Some(encoding) = engram_core::envelope::Encoding::from_u8(slab.encoding_id) else {
+                slab_failure = Some(format!(
+                    "{name}: unknown encoding byte {}",
+                    slab.encoding_id
+                ));
+                return None;
+            };
+            let Some(slab_bmk) = ks.bmk_for_epoch(slab.key_epoch) else {
+                slab_failure = Some(format!(
+                    "{name}: no key material for epoch {}",
+                    slab.key_epoch
+                ));
+                return None;
+            };
             let context = engram_core::envelope::ObjectContext {
                 account_id: ks.account_id,
                 keyset_id: ks.keyset_id,
@@ -9940,13 +9990,31 @@ impl EngramState {
             // The AEAD open authenticates whichever wire won: the object key binds
             // account, keyset, object id and type, so a wrong-but-present sibling
             // file cannot be mistaken for the slab being resolved.
-            local_wire
+            let opened = local_wire
                 .into_iter()
                 .chain(cloud_wire)
-                .find_map(|wire| engram_core::envelope::open(&slab_bmk, &context, &wire).ok())
+                .find_map(|wire| engram_core::envelope::open(&slab_bmk, &context, &wire).ok());
+            if opened.is_none() && slab_failure.is_none() {
+                // Reached only when a wire was produced but would not open:
+                // distinct from every absence above, and previously silent.
+                slab_failure = Some(format!("{name}: slab wire present but would not open"));
+            }
+            opened
         };
         if let Err(error) = dedup.warm_page_db_slices(&entries, &mut resolve_slab) {
-            eprintln!("engram: published PageDb references could not warm the dedup map: {error}");
+            // The cause, when the resolver recorded one, is what a reader needs:
+            // the aggregate message names the symptom and the cause names the
+            // remedy. Reporting only the aggregate is what cost this account a
+            // night of investigation.
+            match slab_failure {
+                Some(cause) => eprintln!(
+                    "engram: published PageDb references could not warm the dedup map: {error}; \
+                     first unresolved slab: {cause}"
+                ),
+                None => eprintln!(
+                    "engram: published PageDb references could not warm the dedup map: {error}"
+                ),
+            }
             return DedupRebuildOutcome::Unreadable(DedupRebuildFailure::SlabWarmFailed);
         }
         dedup.set_wire_lengths(&prior_wire_lengths);
