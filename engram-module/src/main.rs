@@ -12045,22 +12045,35 @@ fn gc_preview_walk_due(
 /// Extracted as a predicate so the priority can be asserted directly. Inline in
 /// the loop body it was reachable only by running a daemon, which is how the
 /// inversion survived being diagnosed twice.
+/// Does the scheduler's decision for this tick actually run a capture?
+///
+/// `decide` has THREE arms and only `RunFull` performs work: the tick handler
+/// matches `RunIncrements` together with `Idle` and does nothing, because
+/// increment capture is unimplemented until log-stream capture ships. So a
+/// predicate spelled `!= Idle` claims a capture is coming on battery ticks
+/// where nothing will run -- and anything that yields to that claim yields to
+/// no one. Deferring to a decision, rather than to the work it causes, is the
+/// error this function exists to keep out of its callers.
+fn capture_will_run(inputs: &engram_core::scheduler::SchedulerInputs) -> bool {
+    matches!(
+        engram_core::scheduler::decide(inputs),
+        engram_core::scheduler::Decision::RunFull
+    )
+}
+
 fn gc_walk_should_run(
     inputs: &engram_core::scheduler::SchedulerInputs,
     cloud_configured: bool,
 ) -> bool {
-    if matches!(
-        engram_core::scheduler::decide(inputs),
-        engram_core::scheduler::Decision::Idle
-    ) {
-        // No capture due: the walk owns the tick.
-        return cloud_configured
-            && matches!(
-                engram_core::scheduler::upload_gate(inputs),
-                engram_core::scheduler::UploadGate::Upload
-            );
+    if capture_will_run(inputs) {
+        return false;
     }
-    false
+    // No capture runs on this tick: the walk owns it.
+    cloud_configured
+        && matches!(
+            engram_core::scheduler::upload_gate(inputs),
+            engram_core::scheduler::UploadGate::Upload
+        )
 }
 
 async fn run_scheduler_gc_d_single_flight(
@@ -12137,7 +12150,7 @@ async fn scheduler_loop(state: Arc<EngramState>) {
         // GC_PREVIEW_COMPLETED_WALK_INTERVAL. The per-tick work limit is the
         // separate GC_PREVIEW_SLICE_BUDGET.
         //
-        // CAPTURE WINS THE TICK IT IS DUE ON. The walk holds the RunGuard for up
+        // CAPTURE WINS THE TICK IT RUNS ON. The walk holds the RunGuard for up
         // to a full slice budget, and it is awaited here -- so on a tick where
         // both want to run, the walk parks the capture the daemon exists to
         // perform. Ordering, not concurrency: `RunGuard::acquire` refuses rather
@@ -12145,11 +12158,10 @@ async fn scheduler_loop(state: Arc<EngramState>) {
         // manual-run collision, so the capture would be dropped silently rather
         // than delayed. Deferring the walk costs one slice on an hourly boundary;
         // the walk resumes from its durable cursor on the very next tick.
-        let capture_due = !matches!(
-            engram_core::scheduler::decide(&inputs),
-            engram_core::scheduler::Decision::Idle
-        );
-        if capture_due {
+        //
+        // The predicate is `capture_will_run`, not "the scheduler has an
+        // opinion": yielding to a decision that performs no work is pure loss.
+        if capture_will_run(&inputs) {
             // Named rather than silent: a walk that stops progressing for an hour
             // is otherwise indistinguishable from one that wedged, which is the
             // ambiguity that cost a process sample to resolve today.
@@ -14460,18 +14472,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
-    /// A capture due on this tick must not be parked behind the GC walk.
+    /// A capture that RUNS on this tick must not be parked behind the GC walk --
+    /// and a decision that runs nothing must not park the walk either.
     ///
     /// The walk holds the RunGuard for a full slice and the scheduler awaits it,
     /// so before this priority existed a walk and a due capture on the same tick
     /// meant the capture was REFUSED -- and the scheduler swallows a `busy`
     /// refusal as an ordinary manual-run collision, so it vanished silently.
+    ///
+    /// One assertion per `decide` arm, because the arms do not agree. The first
+    /// version of this priority gated on `!= Idle` and so deferred the walk for
+    /// `RunIncrements`, which the tick handler matches with `Idle` and does
+    /// nothing for: three quarters of every battery hour surrendered to a
+    /// capture that cannot happen. A two-arm test passes unchanged with that
+    /// bug, which is exactly why the third arm is written out here.
     #[test]
-    fn a_due_capture_takes_the_tick_from_the_gc_walk() {
+    fn only_a_capture_that_runs_takes_the_tick_from_the_gc_walk() {
         let hour_ms = engram_core::scheduler::HOURLY_MS;
-        let base = |last_capture_ms: u64| engram_core::scheduler::SchedulerInputs {
+        let base = |last_capture_ms: u64, on_ac: bool| engram_core::scheduler::SchedulerInputs {
             now_ms: 10 * hour_ms,
-            on_ac: true,
+            on_ac,
             network_metered: false,
             metered_upload_optin: false,
             last_full_capture_ms: last_capture_ms,
@@ -14479,34 +14499,54 @@ mod tests {
             event_trigger_pending: false,
         };
 
-        // CONTROL: no capture due (one captured minutes ago) -> the walk runs.
-        // Without this arm a predicate that always returns false would pass.
-        let idle_tick = base(10 * hour_ms - 60_000);
+        // ARM 1 -- Idle. CONTROL: no capture due, the walk runs. Without this
+        // arm a predicate that always returns false would pass.
+        let idle_tick = base(10 * hour_ms - 60_000, true);
         assert!(
             matches!(
                 engram_core::scheduler::decide(&idle_tick),
                 engram_core::scheduler::Decision::Idle
             ),
-            "fixture precondition: this tick must have no capture due"
+            "fixture precondition: this tick must decide Idle"
         );
         assert!(
             gc_walk_should_run(&idle_tick, true),
             "CONTROL: with no capture due the walk owns the tick"
         );
 
-        // A capture is due (last one over an hour ago) -> the walk defers.
-        let due_tick = base(8 * hour_ms);
+        // ARM 2 -- RunFull. THE PRIORITY: a capture that will actually run takes
+        // the tick.
+        let full_tick = base(8 * hour_ms, true);
         assert!(
-            !matches!(
-                engram_core::scheduler::decide(&due_tick),
-                engram_core::scheduler::Decision::Idle
+            matches!(
+                engram_core::scheduler::decide(&full_tick),
+                engram_core::scheduler::Decision::RunFull
             ),
-            "fixture precondition: this tick must have a capture due"
+            "fixture precondition: this tick must decide RunFull"
         );
         assert!(
-            !gc_walk_should_run(&due_tick, true),
-            "THE PRIORITY: a due capture takes the tick, because the walk would \
-             hold the guard and the capture's refusal is swallowed as routine"
+            !gc_walk_should_run(&full_tick, true),
+            "THE PRIORITY: a running capture takes the tick, because the walk \
+             would hold the guard and the capture's refusal is swallowed as routine"
+        );
+
+        // ARM 3 -- RunIncrements. On battery the scheduler asks for increments,
+        // and the tick handler matches that arm with `Idle` and performs no
+        // capture. Yielding to it surrenders the slice to nobody. This arm is
+        // what a `!= Idle` gate gets wrong, and it fails loudly if the gate ever
+        // widens back to "the scheduler has an opinion".
+        let increment_tick = base(10 * hour_ms - 20 * 60_000, false);
+        assert!(
+            matches!(
+                engram_core::scheduler::decide(&increment_tick),
+                engram_core::scheduler::Decision::RunIncrements
+            ),
+            "fixture precondition: this tick must decide RunIncrements"
+        );
+        assert!(
+            gc_walk_should_run(&increment_tick, true),
+            "an increment decision performs no capture, so the walk keeps the \
+             tick: deferring to work that does not happen is pure loss"
         );
 
         // And the cloud gate still governs when no capture competes: a walk
