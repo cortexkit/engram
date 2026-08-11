@@ -42,6 +42,7 @@ enum Admission {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SignedOperationLoadPath {
     NarrowDeviceAuth,
+    NarrowHeadCas,
     ExplicitWide,
 }
 
@@ -51,9 +52,9 @@ enum SignedOperationLoadPath {
 fn signed_operation_load_path(operation: Operation) -> SignedOperationLoadPath {
     match operation {
         Operation::DeviceAuth => SignedOperationLoadPath::NarrowDeviceAuth,
+        Operation::ManifestHeadCas => SignedOperationLoadPath::NarrowHeadCas,
         Operation::GenesisCreate
         | Operation::ControlHeadCas
-        | Operation::ManifestHeadCas
         | Operation::ObjectReserve
         | Operation::ObjectCommit
         | Operation::GcPlanSubmit
@@ -508,8 +509,12 @@ impl DurableObject for EngramAccountDo {
                             },
                             Err(resp) => return resp,
                         };
-                    self.handle_explicit_wide_op(&account, &body, bootstrap)
-                        .await
+                    if load_path == SignedOperationLoadPath::NarrowHeadCas {
+                        self.handle_narrow_head_cas(&body).await
+                    } else {
+                        self.handle_explicit_wide_op(&account, &body, bootstrap)
+                            .await
+                    }
                 }
             }
             (Method::Post, p) if p.ends_with("/authorize-session-op") => {
@@ -2081,6 +2086,57 @@ impl EngramAccountDo {
         }
     }
 
+    async fn handle_narrow_head_cas(&self, body: &[u8]) -> Result<Response> {
+        if self.rebuilding() {
+            return self.rebuilding_response();
+        }
+        let (request, op_body) = match split_signed_wire(body) {
+            Ok(parsed) => parsed,
+            Err(_) => return Response::error("malformed request", 400),
+        };
+        let mut meter = self.take_request_meter();
+        meter.do_requests = meter.do_requests.saturating_add(1);
+        let outcome = match sql_state::process_head_cas(
+            &self.state,
+            &request,
+            op_body,
+            Date::now().as_millis(),
+            meter,
+            Date::now().as_millis() as i64,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                console_error!("narrow head CAS transaction failed: {error}");
+                return Response::error("head CAS state transaction failed", 500);
+            }
+        };
+        match outcome {
+            Ok(_) => {
+                // The SQL commit is authoritative. A suspended wide checkout
+                // cannot later persist a snapshot that predates this head move.
+                self.cache.supersede_checkout();
+                self.drop_cache();
+                Response::from_json(&serde_json::json!({"ok":"head_cas"}))
+            }
+            Err(refusal) => {
+                let (mut message, status) = gateway_error(&refusal.error);
+                if !refusal.offenders.is_empty() {
+                    let ids = refusal
+                        .offenders
+                        .iter()
+                        .map(|id| hex(id))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    message.push_str("; offending object ids: ");
+                    message.push_str(&ids);
+                }
+                Response::error(message, status)
+            }
+        }
+    }
+
     async fn handle_explicit_wide_op(
         &self,
         account: &str,
@@ -3244,7 +3300,11 @@ fn split_signed_wire(body: &[u8]) -> Result<(engram_core::signed_req::SignedReq,
     if body.len() < 4 {
         return Err(Error::RustError("malformed signed request".into()));
     }
-    let request_len = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
+    let request_len = u32::from_le_bytes(
+        body[..4]
+            .try_into()
+            .map_err(|_| Error::RustError("malformed signed request".into()))?,
+    ) as usize;
     let request_wire = body
         .get(4..4 + request_len)
         .ok_or_else(|| Error::RustError("malformed signed request".into()))?;

@@ -20,7 +20,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use engram_core::control::{record_from_bytes, RecordBody};
 use reqwest::blocking::{Client, RequestBuilder};
 use reqwest::header::HeaderMap;
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -62,6 +62,15 @@ impl HttpResponse {
 pub struct R2Fixture {
     pub key: String,
     pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct HeadCasPersistence {
+    pub head_object: Option<[u8; 16]>,
+    pub reservation_state: Option<i64>,
+    pub reservation_pin_rows: i64,
+    pub reservation_upload_rows: i64,
+    pub pin_counts: Vec<i64>,
 }
 
 pub enum RuntimeAvailability {
@@ -215,6 +224,52 @@ impl WorkerHarness {
         );
         let restart = self.spawn_worker();
         result.and(restart)
+    }
+
+    pub fn set_head_cas_object_state(
+        &mut self,
+        object_id: [u8; 16],
+        state: i64,
+    ) -> Result<(), String> {
+        self.stop_worker();
+        let result = update_head_cas_object_field(&self.persist_dir, object_id, "state", state);
+        let restart = self.spawn_worker();
+        result.and(restart)
+    }
+
+    pub fn set_head_cas_pin_count(
+        &mut self,
+        object_id: [u8; 16],
+        pin_count: i64,
+    ) -> Result<(), String> {
+        self.stop_worker();
+        let result =
+            update_head_cas_object_field(&self.persist_dir, object_id, "pin_count", pin_count);
+        let restart = self.spawn_worker();
+        result.and(restart)
+    }
+
+    pub fn mismatch_head_cas_binding_attempt(&mut self, object_id: [u8; 16]) -> Result<(), String> {
+        self.stop_worker();
+        let result = mismatch_head_cas_binding_attempt(&self.persist_dir, object_id);
+        let restart = self.spawn_worker();
+        result.and(restart)
+    }
+
+    pub fn read_head_cas_persistence(
+        &mut self,
+        device: [u8; 16],
+        pub_id: [u8; 16],
+        attempt: u32,
+        pins: &[[u8; 16]],
+    ) -> Result<HeadCasPersistence, String> {
+        self.stop_worker();
+        let result = read_head_cas_persistence(&self.persist_dir, device, pub_id, attempt, pins);
+        let restart = self.spawn_worker();
+        match (result, restart) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        }
     }
 
     /// Append a valid control record directly while deliberately retaining the
@@ -858,6 +913,174 @@ fn expire_reservation_in_local_do(
             "expected exactly one local Durable Object reservation row, updated {updated}"
         ))
     }
+}
+
+fn update_head_cas_object_field(
+    persist_dir: &Path,
+    object_id: [u8; 16],
+    field: &str,
+    value: i64,
+) -> Result<(), String> {
+    if !matches!(field, "state" | "pin_count") {
+        return Err("unsupported head CAS object field".into());
+    }
+    let mut files = Vec::new();
+    collect_files(persist_dir, &mut files)?;
+    let mut updated = 0usize;
+    for file in files {
+        let connection = match Connection::open_with_flags(
+            &file,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            Ok(connection) => connection,
+            Err(_) => continue,
+        };
+        let query = format!("UPDATE objects SET {field}=?1 WHERE object_id=?2");
+        updated += connection
+            .execute(&query, params![value, object_id.to_vec()])
+            .unwrap_or(0);
+    }
+    if updated == 1 {
+        Ok(())
+    } else {
+        Err(format!(
+            "expected exactly one head CAS object row update, updated {updated}"
+        ))
+    }
+}
+
+fn mismatch_head_cas_binding_attempt(
+    persist_dir: &Path,
+    object_id: [u8; 16],
+) -> Result<(), String> {
+    let mut files = Vec::new();
+    collect_files(persist_dir, &mut files)?;
+    let mut updated = 0usize;
+    for file in files {
+        let connection = match Connection::open_with_flags(
+            &file,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            Ok(connection) => connection,
+            Err(_) => continue,
+        };
+        let binding = connection
+            .query_row(
+                "SELECT binding FROM objects WHERE object_id=?1",
+                params![object_id.to_vec()],
+                |row| row.get::<_, Option<Vec<u8>>>(0),
+            )
+            .optional()
+            .unwrap_or(None)
+            .flatten();
+        let Some(binding) = binding else {
+            continue;
+        };
+        let mut binding: Value = serde_json::from_slice(&binding)
+            .map_err(|error| format!("decode head CAS binding: {error}"))?;
+        let attempt = binding["attempt"]
+            .as_u64()
+            .ok_or_else(|| "head CAS binding has no numeric attempt".to_string())?;
+        binding["attempt"] = (attempt.saturating_add(1)).into();
+        let binding = serde_json::to_vec(&binding)
+            .map_err(|error| format!("encode head CAS binding: {error}"))?;
+        updated += connection
+            .execute(
+                "UPDATE objects SET binding=?1 WHERE object_id=?2",
+                params![binding, object_id.to_vec()],
+            )
+            .map_err(|error| format!("write mismatched head CAS binding: {error}"))?;
+    }
+    if updated == 1 {
+        Ok(())
+    } else {
+        Err(format!(
+            "expected exactly one head CAS binding update, updated {updated}"
+        ))
+    }
+}
+
+fn read_head_cas_persistence(
+    persist_dir: &Path,
+    device: [u8; 16],
+    pub_id: [u8; 16],
+    attempt: u32,
+    pins: &[[u8; 16]],
+) -> Result<HeadCasPersistence, String> {
+    let mut files = Vec::new();
+    collect_files(persist_dir, &mut files)?;
+    let mut result = None;
+    for file in files {
+        let connection = match Connection::open_with_flags(
+            &file,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            Ok(connection) => connection,
+            Err(_) => continue,
+        };
+        let reservation_state = connection
+            .query_row(
+                "SELECT state FROM reservations WHERE pub_id=?1 AND attempt=?2",
+                params![pub_id.to_vec(), attempt as i64],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .unwrap_or(None);
+        if reservation_state.is_none() {
+            continue;
+        }
+        if result.is_some() {
+            return Err("head CAS reservation matched more than one local database".into());
+        }
+        let head_object = connection
+            .query_row(
+                "SELECT object_id FROM heads WHERE device_pseudonym=?1",
+                params![device.to_vec()],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+            .map_err(|error| format!("read persisted head: {error}"))?
+            .map(|value| {
+                value
+                    .try_into()
+                    .map_err(|_| "persisted head object id has wrong width".to_string())
+            })
+            .transpose()?;
+        let reservation_pin_rows = connection
+            .query_row(
+                "SELECT COUNT(*) FROM reservation_pins WHERE pub_id=?1 AND attempt=?2",
+                params![pub_id.to_vec(), attempt as i64],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("count persisted reservation pins: {error}"))?;
+        let reservation_upload_rows = connection
+            .query_row(
+                "SELECT COUNT(*) FROM reservation_uploads WHERE pub_id=?1 AND attempt=?2",
+                params![pub_id.to_vec(), attempt as i64],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("count persisted reservation uploads: {error}"))?;
+        let pin_counts = pins
+            .iter()
+            .map(|pin| {
+                connection
+                    .query_row(
+                        "SELECT pin_count FROM objects WHERE object_id=?1",
+                        params![pin.to_vec()],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .map_err(|error| format!("read persisted pin count: {error}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        result = Some(HeadCasPersistence {
+            head_object,
+            reservation_state,
+            reservation_pin_rows,
+            reservation_upload_rows,
+            pin_counts,
+        });
+    }
+    result.ok_or_else(|| "head CAS reservation was not found in local persistence".into())
 }
 
 fn poison_object_hydration(

@@ -2,6 +2,7 @@
 mod real_worker;
 
 use ed25519_dalek::SigningKey;
+use engram_core::client_ops::WireRef;
 use engram_core::cloud::gateway::{GcCandidate, GcPlan};
 use engram_core::control::{
     bmk_commitment, record_from_bytes, record_hash, record_to_bytes, sign_record, RecordBody,
@@ -9,7 +10,8 @@ use engram_core::control::{
 use engram_core::envelope::{self, Encoding, ObjectContext, ObjectType};
 use libtest_mimic::{Arguments, Completion, Failed, Trial};
 use real_worker::{
-    hex, runtime_availability, R2Fixture, RuntimeAvailability, WorkerClient, WorkerHarness,
+    hex, runtime_availability, HeadCasPersistence, R2Fixture, RuntimeAvailability, WorkerClient,
+    WorkerHarness,
 };
 use std::collections::BTreeMap;
 use std::process::ExitCode;
@@ -70,6 +72,46 @@ fn main() -> ExitCode {
             "expired_unfinalized_reservation_removes_bytes_and_refuses_late_put",
             Arc::clone(&fixture),
             expired_unfinalized_reservation_removes_bytes_and_refuses_late_put,
+        ),
+        trial(
+            "narrow_head_cas_moves_head_and_finalizes_reservation",
+            Arc::clone(&fixture),
+            narrow_head_cas_moves_head_and_finalizes_reservation,
+        ),
+        trial(
+            "narrow_head_cas_commits_without_object_hydration_and_decrements_pins",
+            Arc::clone(&fixture),
+            narrow_head_cas_commits_without_object_hydration_and_decrements_pins,
+        ),
+        trial(
+            "narrow_head_cas_names_a_lost_reuse_pin",
+            Arc::clone(&fixture),
+            narrow_head_cas_names_a_lost_reuse_pin,
+        ),
+        trial(
+            "narrow_head_cas_names_an_unregistered_upload_member",
+            Arc::clone(&fixture),
+            narrow_head_cas_names_an_unregistered_upload_member,
+        ),
+        trial(
+            "narrow_head_cas_names_a_mismatched_upload_binding",
+            Arc::clone(&fixture),
+            narrow_head_cas_names_a_mismatched_upload_binding,
+        ),
+        trial(
+            "narrow_head_cas_names_a_non_live_upload_member",
+            Arc::clone(&fixture),
+            narrow_head_cas_names_a_non_live_upload_member,
+        ),
+        trial(
+            "narrow_head_cas_names_a_non_manifest_head",
+            Arc::clone(&fixture),
+            narrow_head_cas_names_a_non_manifest_head,
+        ),
+        trial(
+            "narrow_head_cas_names_a_non_collectible_closure_member",
+            Arc::clone(&fixture),
+            narrow_head_cas_names_a_non_collectible_closure_member,
         ),
         trial(
             "first_mutation_after_runtime_restart_hydrates_and_updates_durable_state",
@@ -896,6 +938,338 @@ fn stale_roster_projection_rebuilds_before_rekeyed_device_auth(
     Ok(())
 }
 
+fn narrow_head_cas_moves_head_and_finalizes_reservation(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x39)?;
+    let manifest = [0xA1; 16];
+    let pub_id = [0xA2; 16];
+    let wire = object_wire_with_type(account.id, manifest, 0xA3, ObjectType::Manifest);
+    account.reserve(pub_id, 0, &[manifest], wire.len() as u64)?;
+    let upload = account
+        .client
+        .put_object(&hex(&manifest), &wire, 0, Some((pub_id, 0)))?;
+    assert_status(&upload, 200, "simple head CAS manifest upload")?;
+    let head = WireRef {
+        object_id: manifest,
+        commit_hash: [0xA4; 32],
+        key_epoch: 0,
+        encoding_id: Encoding::Raw as u8,
+    };
+    let response = account.publish(pub_id, 0, None, &head)?;
+    assert_status(&response, 200, "simple narrow head CAS")?;
+    let persistence = harness.read_head_cas_persistence(account.pseudonym, pub_id, 0, &[])?;
+    assert_equal(
+        persistence,
+        HeadCasPersistence {
+            head_object: Some(manifest),
+            reservation_state: Some(1),
+            reservation_pin_rows: 0,
+            reservation_upload_rows: 0,
+            pin_counts: Vec::new(),
+        },
+        "simple head CAS persistence effects",
+    )
+}
+
+fn publish_seed_generation(
+    account: &mut Account,
+    chunk_id: [u8; 16],
+    manifest_id: [u8; 16],
+    pub_id: [u8; 16],
+    marker: u8,
+) -> Result<WireRef, String> {
+    let chunk = object_wire_with_type(account.id, chunk_id, marker, ObjectType::Chunk);
+    let manifest = object_wire_with_type(
+        account.id,
+        manifest_id,
+        marker.wrapping_add(1),
+        ObjectType::Manifest,
+    );
+    account.reserve_with_pins(
+        pub_id,
+        0,
+        &[],
+        &[chunk_id, manifest_id],
+        (chunk.len() + manifest.len()) as u64,
+    )?;
+    let chunk_put = account
+        .client
+        .put_object(&hex(&chunk_id), &chunk, 0, Some((pub_id, 0)))?;
+    assert_status(&chunk_put, 200, "seed chunk upload")?;
+    let manifest_put =
+        account
+            .client
+            .put_object(&hex(&manifest_id), &manifest, 0, Some((pub_id, 0)))?;
+    assert_status(&manifest_put, 200, "seed manifest upload")?;
+    let head = WireRef {
+        object_id: manifest_id,
+        commit_hash: [marker.wrapping_add(2); 32],
+        key_epoch: 0,
+        encoding_id: Encoding::Raw as u8,
+    };
+    let response = account.publish(pub_id, 0, None, &head)?;
+    assert_status(&response, 200, "seed generation head CAS")?;
+    Ok(head)
+}
+
+fn narrow_head_cas_commits_without_object_hydration_and_decrements_pins(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x2A)?;
+    let carried = [0x31; 16];
+    let first_manifest = [0x32; 16];
+    let first_head =
+        publish_seed_generation(&mut account, carried, first_manifest, [0x33; 16], 0x34)?;
+    let next_manifest = [0x35; 16];
+    let next_pub = [0x36; 16];
+    let manifest_wire =
+        object_wire_with_type(account.id, next_manifest, 0x37, ObjectType::Manifest);
+    account.reserve_with_pins(
+        next_pub,
+        0,
+        &[carried],
+        &[next_manifest],
+        manifest_wire.len() as u64,
+    )?;
+    let manifest_put =
+        account
+            .client
+            .put_object(&hex(&next_manifest), &manifest_wire, 0, Some((next_pub, 0)))?;
+    assert_status(&manifest_put, 200, "next manifest upload")?;
+
+    harness.poison_object_hydration(carried)?;
+    let wide_read = account.client.session_reseed_status(account.id)?;
+    if wide_read.status < 500 {
+        return Err(format!(
+            "poisoned wide read unexpectedly returned {}: {}",
+            wide_read.status,
+            wide_read.text()
+        ));
+    }
+
+    let next_head = WireRef {
+        object_id: next_manifest,
+        commit_hash: [0x38; 32],
+        key_epoch: 0,
+        encoding_id: Encoding::Raw as u8,
+    };
+    let response = account.publish(next_pub, 0, Some(&first_head), &next_head)?;
+    assert_status(&response, 200, "cold narrow head CAS")?;
+    assert_equal(
+        response.json()?["ok"].as_str(),
+        Some("head_cas"),
+        "narrow head CAS response",
+    )?;
+    let persistence =
+        harness.read_head_cas_persistence(account.pseudonym, next_pub, 0, &[carried])?;
+    assert_equal(
+        persistence,
+        HeadCasPersistence {
+            head_object: Some(next_manifest),
+            reservation_state: Some(1),
+            reservation_pin_rows: 0,
+            reservation_upload_rows: 0,
+            pin_counts: vec![0],
+        },
+        "atomic head CAS persistence effects",
+    )?;
+    Ok(())
+}
+
+fn narrow_head_cas_names_a_lost_reuse_pin(harness: &Mutex<WorkerHarness>) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x2B)?;
+    let carried = [0x41; 16];
+    let first_head = publish_seed_generation(&mut account, carried, [0x42; 16], [0x43; 16], 0x44)?;
+    let next_manifest = [0x45; 16];
+    let next_pub = [0x46; 16];
+    let wire = object_wire_with_type(account.id, next_manifest, 0x47, ObjectType::Manifest);
+    account.reserve_with_pins(next_pub, 0, &[carried], &[next_manifest], wire.len() as u64)?;
+    let upload = account
+        .client
+        .put_object(&hex(&next_manifest), &wire, 0, Some((next_pub, 0)))?;
+    assert_status(&upload, 200, "lost-pin manifest upload")?;
+    harness.set_head_cas_pin_count(carried, 0)?;
+    let next_head = WireRef {
+        object_id: next_manifest,
+        commit_hash: [0x48; 32],
+        key_epoch: 0,
+        encoding_id: Encoding::Raw as u8,
+    };
+    let refusal = account.publish(next_pub, 0, Some(&first_head), &next_head)?;
+    assert_status(&refusal, 409, "lost reuse pin refusal")?;
+    assert_contains(
+        &refusal.text(),
+        "publication reuse pin was lost",
+        "lost pin reason",
+    )?;
+    assert_contains(&refusal.text(), &hex(&carried), "lost pin offender id")
+}
+
+fn narrow_head_cas_names_an_unregistered_upload_member(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x2F)?;
+    let manifest = [0x81; 16];
+    let pub_id = [0x82; 16];
+    account.reserve(pub_id, 0, &[manifest], 512)?;
+    let head = WireRef {
+        object_id: manifest,
+        commit_hash: [0x83; 32],
+        key_epoch: 0,
+        encoding_id: Encoding::Raw as u8,
+    };
+    let refusal = account.publish(pub_id, 0, None, &head)?;
+    assert_status(&refusal, 409, "unregistered upload refusal")?;
+    assert_contains(
+        &refusal.text(),
+        "publication member not registered",
+        "unregistered upload reason",
+    )?;
+    assert_contains(
+        &refusal.text(),
+        &hex(&manifest),
+        "unregistered upload offender id",
+    )
+}
+
+fn narrow_head_cas_names_a_mismatched_upload_binding(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x30)?;
+    let manifest = [0x91; 16];
+    let pub_id = [0x92; 16];
+    let wire = object_wire_with_type(account.id, manifest, 0x93, ObjectType::Manifest);
+    account.reserve(pub_id, 0, &[manifest], wire.len() as u64)?;
+    let upload = account
+        .client
+        .put_object(&hex(&manifest), &wire, 0, Some((pub_id, 0)))?;
+    assert_status(&upload, 200, "binding mismatch fixture upload")?;
+    harness.mismatch_head_cas_binding_attempt(manifest)?;
+    let head = WireRef {
+        object_id: manifest,
+        commit_hash: [0x94; 32],
+        key_epoch: 0,
+        encoding_id: Encoding::Raw as u8,
+    };
+    let refusal = account.publish(pub_id, 0, None, &head)?;
+    assert_status(&refusal, 409, "binding mismatch refusal")?;
+    assert_contains(
+        &refusal.text(),
+        "publication member binding mismatch",
+        "binding mismatch reason",
+    )?;
+    assert_contains(
+        &refusal.text(),
+        &hex(&manifest),
+        "binding mismatch offender id",
+    )
+}
+
+fn narrow_head_cas_names_a_non_live_upload_member(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x2C)?;
+    let manifest = [0x51; 16];
+    let pub_id = [0x52; 16];
+    let wire = object_wire_with_type(account.id, manifest, 0x53, ObjectType::Manifest);
+    account.reserve(pub_id, 0, &[manifest], wire.len() as u64)?;
+    let upload = account
+        .client
+        .put_object(&hex(&manifest), &wire, 0, Some((pub_id, 0)))?;
+    assert_status(&upload, 200, "non-live fixture upload")?;
+    harness.set_head_cas_object_state(manifest, 0)?;
+    let head = WireRef {
+        object_id: manifest,
+        commit_hash: [0x54; 32],
+        key_epoch: 0,
+        encoding_id: Encoding::Raw as u8,
+    };
+    let refusal = account.publish(pub_id, 0, None, &head)?;
+    assert_status(&refusal, 409, "non-live upload refusal")?;
+    assert_contains(
+        &refusal.text(),
+        "publication member is not live",
+        "non-live reason",
+    )?;
+    assert_contains(&refusal.text(), &hex(&manifest), "non-live offender id")
+}
+
+fn narrow_head_cas_names_a_non_manifest_head(harness: &Mutex<WorkerHarness>) -> Result<(), String> {
+    let harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x2D)?;
+    let chunk = [0x61; 16];
+    let pub_id = [0x62; 16];
+    let wire = object_wire_with_type(account.id, chunk, 0x63, ObjectType::Chunk);
+    account.reserve(pub_id, 0, &[chunk], wire.len() as u64)?;
+    let upload = account
+        .client
+        .put_object(&hex(&chunk), &wire, 0, Some((pub_id, 0)))?;
+    assert_status(&upload, 200, "non-manifest fixture upload")?;
+    let head = WireRef {
+        object_id: chunk,
+        commit_hash: [0x64; 32],
+        key_epoch: 0,
+        encoding_id: Encoding::Raw as u8,
+    };
+    let refusal = account.publish(pub_id, 0, None, &head)?;
+    assert_status(&refusal, 409, "non-manifest head refusal")?;
+    assert_contains(
+        &refusal.text(),
+        "new head is not manifest-typed",
+        "head type reason",
+    )?;
+    assert_contains(&refusal.text(), &hex(&chunk), "head type offender id")
+}
+
+fn narrow_head_cas_names_a_non_collectible_closure_member(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x2E)?;
+    let manifest = [0x71; 16];
+    let archive = [0x72; 16];
+    let pub_id = [0x73; 16];
+    let manifest_wire = object_wire_with_type(account.id, manifest, 0x74, ObjectType::Manifest);
+    let archive_wire = object_wire_with_type(account.id, archive, 0x75, ObjectType::HeaderArchive);
+    account.reserve(
+        pub_id,
+        0,
+        &[manifest, archive],
+        (manifest_wire.len() + archive_wire.len()) as u64,
+    )?;
+    let manifest_upload =
+        account
+            .client
+            .put_object(&hex(&manifest), &manifest_wire, 0, Some((pub_id, 0)))?;
+    assert_status(&manifest_upload, 200, "closure manifest upload")?;
+    let archive_upload =
+        account
+            .client
+            .put_object(&hex(&archive), &archive_wire, 0, Some((pub_id, 0)))?;
+    assert_status(&archive_upload, 200, "closure archive upload")?;
+    let head = WireRef {
+        object_id: manifest,
+        commit_hash: [0x76; 32],
+        key_epoch: 0,
+        encoding_id: Encoding::Raw as u8,
+    };
+    let refusal = account.publish(pub_id, 0, None, &head)?;
+    assert_status(&refusal, 409, "non-collectible closure refusal")?;
+    assert_contains(
+        &refusal.text(),
+        "closure member is not Chunk or Slab typed",
+        "closure type reason",
+    )?;
+    assert_contains(&refusal.text(), &hex(&archive), "closure type offender id")
+}
+
 fn first_mutation_after_runtime_restart_hydrates_and_updates_durable_state(
     harness: &Mutex<WorkerHarness>,
 ) -> Result<(), String> {
@@ -931,6 +1305,7 @@ fn first_mutation_after_runtime_restart_hydrates_and_updates_durable_state(
 
 struct Account {
     id: [u8; 16],
+    pseudonym: [u8; 16],
     device: SigningKey,
     control_head: [u8; 32],
     client: WorkerClient,
@@ -940,6 +1315,7 @@ impl Account {
     fn create(harness: &WorkerHarness, marker: u8) -> Result<Self, String> {
         let id = [marker.wrapping_add(0x60); 16];
         let device = SigningKey::from_bytes(&[marker; 32]);
+        let pseudonym = [marker.wrapping_add(2); 16];
         let genesis = sign_record(
             [0; 32],
             0,
@@ -947,7 +1323,7 @@ impl Account {
             RecordBody::Genesis {
                 account_id: id,
                 keyset_id: [marker.wrapping_add(1); 16],
-                device_pseudonym: [marker.wrapping_add(2); 16],
+                device_pseudonym: pseudonym,
                 recovery_authority_pubkey: SigningKey::from_bytes(&[marker.wrapping_add(3); 32])
                     .verifying_key()
                     .to_bytes(),
@@ -985,6 +1361,7 @@ impl Account {
         client.mint_worker_token(id, &device, control_head, 0)?;
         Ok(Self {
             id,
+            pseudonym,
             device,
             control_head,
             client,
@@ -1012,6 +1389,17 @@ impl Account {
         upload_ids: &[[u8; 16]],
         bytes: u64,
     ) -> Result<(), String> {
+        self.reserve_with_pins(pub_id, attempt, &[], upload_ids, bytes)
+    }
+
+    fn reserve_with_pins(
+        &mut self,
+        pub_id: [u8; 16],
+        attempt: u32,
+        pins: &[[u8; 16]],
+        upload_ids: &[[u8; 16]],
+        bytes: u64,
+    ) -> Result<(), String> {
         let context = engram_core::client_ops::OpContext {
             account_id: self.id,
             control_head: self.control_head,
@@ -1026,7 +1414,7 @@ impl Account {
             attempt,
             [pub_id[0].wrapping_add(1); 32],
             bytes,
-            &[],
+            pins,
             upload_ids,
             nonce,
         );
@@ -1038,6 +1426,33 @@ impl Account {
         } else {
             Err(format!("unexpected reservation response: {kind:?}"))
         }
+    }
+
+    fn publish(
+        &mut self,
+        pub_id: [u8; 16],
+        attempt: u32,
+        expected: Option<&WireRef>,
+        new_head: &WireRef,
+    ) -> Result<real_worker::HttpResponse, String> {
+        let context = engram_core::client_ops::OpContext {
+            account_id: self.id,
+            control_head: self.control_head,
+            account_generation: 0,
+            expiry_do_ms: now_ms().saturating_add(120_000),
+        };
+        let nonce = self.client.next_nonce();
+        let request = engram_core::client_ops::manifest_head_cas(
+            &self.device,
+            &context,
+            self.pseudonym,
+            pub_id,
+            attempt,
+            expected,
+            new_head,
+            nonce,
+        );
+        self.client.post_signed_operation(self.id, request)
     }
 }
 
@@ -1094,11 +1509,20 @@ fn gc_plan_wire(plan_digest: [u8; 32]) -> Result<Vec<u8>, String> {
 }
 
 fn object_wire(account_id: [u8; 16], object_id: [u8; 16], marker: u8) -> Vec<u8> {
+    object_wire_with_type(account_id, object_id, marker, ObjectType::Chunk)
+}
+
+fn object_wire_with_type(
+    account_id: [u8; 16],
+    object_id: [u8; 16],
+    marker: u8,
+    object_type: ObjectType,
+) -> Vec<u8> {
     let context = ObjectContext {
         account_id,
         keyset_id: [0xB2; 16],
         key_epoch: 0,
-        object_type: ObjectType::Chunk,
+        object_type,
         object_id,
         encoding: Encoding::Raw,
     };
