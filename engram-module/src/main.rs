@@ -12032,6 +12032,37 @@ fn gc_preview_walk_due(
         }))
 }
 
+/// Whether this tick should spend its slice on the GC inventory walk.
+///
+/// CAPTURE WINS THE TICK IT IS DUE ON. The walk holds the RunGuard for up to a
+/// full slice budget and the scheduler awaits it, so on a tick where both want
+/// to run the walk parks the capture the daemon exists to perform. This is an
+/// ORDERING problem, not a concurrency one: `RunGuard::acquire` refuses rather
+/// than blocks, and the scheduler treats a `busy` refusal as an ordinary
+/// manual-run collision, so the capture would be dropped SILENTLY rather than
+/// delayed -- roughly one tick in five at a 60s slice on a 300s tick.
+///
+/// Extracted as a predicate so the priority can be asserted directly. Inline in
+/// the loop body it was reachable only by running a daemon, which is how the
+/// inversion survived being diagnosed twice.
+fn gc_walk_should_run(
+    inputs: &engram_core::scheduler::SchedulerInputs,
+    cloud_configured: bool,
+) -> bool {
+    if matches!(
+        engram_core::scheduler::decide(inputs),
+        engram_core::scheduler::Decision::Idle
+    ) {
+        // No capture due: the walk owns the tick.
+        return cloud_configured
+            && matches!(
+                engram_core::scheduler::upload_gate(inputs),
+                engram_core::scheduler::UploadGate::Upload
+            );
+    }
+    false
+}
+
 async fn run_scheduler_gc_d_single_flight(
     state: &Arc<EngramState>,
 ) -> Result<GcDTaskResult, tokio::task::JoinError> {
@@ -12105,11 +12136,29 @@ async fn scheduler_loop(state: Arc<EngramState>) {
         // tick; only a fully completed walk waits for
         // GC_PREVIEW_COMPLETED_WALK_INTERVAL. The per-tick work limit is the
         // separate GC_PREVIEW_SLICE_BUDGET.
-        if matches!(
-            engram_core::scheduler::upload_gate(&inputs),
-            engram_core::scheduler::UploadGate::Upload
-        ) && cloud_target(&json!({"phase":"d"})).is_some()
-        {
+        //
+        // CAPTURE WINS THE TICK IT IS DUE ON. The walk holds the RunGuard for up
+        // to a full slice budget, and it is awaited here -- so on a tick where
+        // both want to run, the walk parks the capture the daemon exists to
+        // perform. Ordering, not concurrency: `RunGuard::acquire` refuses rather
+        // than blocks, and the scheduler swallows a `busy` refusal as an ordinary
+        // manual-run collision, so the capture would be dropped silently rather
+        // than delayed. Deferring the walk costs one slice on an hourly boundary;
+        // the walk resumes from its durable cursor on the very next tick.
+        let capture_due = !matches!(
+            engram_core::scheduler::decide(&inputs),
+            engram_core::scheduler::Decision::Idle
+        );
+        if capture_due {
+            // Named rather than silent: a walk that stops progressing for an hour
+            // is otherwise indistinguishable from one that wedged, which is the
+            // ambiguity that cost a process sample to resolve today.
+            eprintln!(
+                "engram scheduler: GC inventory slice deferred -- a capture is due \
+                 on this tick and holds priority; the walk resumes next tick"
+            );
+        }
+        if gc_walk_should_run(&inputs, cloud_target(&json!({"phase":"d"})).is_some()) {
             let task_present = state.gc_d_task.lock().await.is_some();
             let walk_due = task_present
                 || state.store.as_ref().is_some_and(|store| {
@@ -14409,6 +14458,63 @@ mod tests {
 
         drop(state);
         let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// A capture due on this tick must not be parked behind the GC walk.
+    ///
+    /// The walk holds the RunGuard for a full slice and the scheduler awaits it,
+    /// so before this priority existed a walk and a due capture on the same tick
+    /// meant the capture was REFUSED -- and the scheduler swallows a `busy`
+    /// refusal as an ordinary manual-run collision, so it vanished silently.
+    #[test]
+    fn a_due_capture_takes_the_tick_from_the_gc_walk() {
+        let hour_ms = engram_core::scheduler::HOURLY_MS;
+        let base = |last_capture_ms: u64| engram_core::scheduler::SchedulerInputs {
+            now_ms: 10 * hour_ms,
+            on_ac: true,
+            network_metered: false,
+            metered_upload_optin: false,
+            last_full_capture_ms: last_capture_ms,
+            last_any_capture_ms: last_capture_ms,
+            event_trigger_pending: false,
+        };
+
+        // CONTROL: no capture due (one captured minutes ago) -> the walk runs.
+        // Without this arm a predicate that always returns false would pass.
+        let idle_tick = base(10 * hour_ms - 60_000);
+        assert!(
+            matches!(
+                engram_core::scheduler::decide(&idle_tick),
+                engram_core::scheduler::Decision::Idle
+            ),
+            "fixture precondition: this tick must have no capture due"
+        );
+        assert!(
+            gc_walk_should_run(&idle_tick, true),
+            "CONTROL: with no capture due the walk owns the tick"
+        );
+
+        // A capture is due (last one over an hour ago) -> the walk defers.
+        let due_tick = base(8 * hour_ms);
+        assert!(
+            !matches!(
+                engram_core::scheduler::decide(&due_tick),
+                engram_core::scheduler::Decision::Idle
+            ),
+            "fixture precondition: this tick must have a capture due"
+        );
+        assert!(
+            !gc_walk_should_run(&due_tick, true),
+            "THE PRIORITY: a due capture takes the tick, because the walk would \
+             hold the guard and the capture's refusal is swallowed as routine"
+        );
+
+        // And the cloud gate still governs when no capture competes: a walk
+        // needs a cloud target regardless of priority.
+        assert!(
+            !gc_walk_should_run(&idle_tick, false),
+            "no cloud target means no walk, priority or not"
+        );
     }
 
     /// A RUNNING capture must be distinguishable from a stalled one.
