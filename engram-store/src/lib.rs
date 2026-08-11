@@ -543,6 +543,42 @@ const MIGRATIONS: &[Migration] = &[
         ) STRICT;
         "#,
     },
+    Migration {
+        version: 25,
+        // The dedup map is one row BY SCHEMA: `CHECK (id = 1)` on dedup_map. That
+        // constraint reads as an idempotency convenience and is really a ceiling,
+        // so every encoding hits a wall and only chunking removes one. At PageDb
+        // scale the map serialises to ~120 MiB against a 16 MiB per-object wire
+        // cap, so it silently stopped persisting the day PageDb was enrolled --
+        // which forced every capture to rebuild from the published manifest, and
+        // a PageDb rebuild needs slab bytes that live only in the cloud once the
+        // predecessor sweep has run. Eleven hours of halted captures.
+        //
+        // Chunks carry a COMPLETENESS MANIFEST (chunk_count + whole-map digest)
+        // rather than being read as "whatever rows are present": a partial set
+        // must read as ABSENT, never as a smaller map. A torn map that looks
+        // valid is worse than no map, because the capture would trust it and
+        // re-upload everything it believes is new.
+        statements: r#"
+        CREATE TABLE dedup_map_chunks (
+            seq INTEGER PRIMARY KEY CHECK (seq >= 0),
+            chunk_blob BLOB NOT NULL CHECK (length(chunk_blob) > 0)
+        ) STRICT;
+
+        CREATE TABLE dedup_map_meta (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            object_id BLOB NOT NULL CHECK (length(object_id) = 16),
+            -- The number of chunks the writer committed. A reader that finds a
+            -- different count reports ABSENT: the set is torn, not smaller.
+            chunk_count INTEGER NOT NULL CHECK (chunk_count > 0),
+            -- BLAKE3 over the concatenated plaintext, so a reader can prove the
+            -- reassembly is what the writer sealed rather than trusting that the
+            -- rows it happened to find are the rows that were written.
+            body_digest BLOB NOT NULL CHECK (length(body_digest) = 32),
+            updated_at INTEGER NOT NULL
+        ) STRICT;
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1960,6 +1996,111 @@ impl EngramStore {
             Ok(())
         })?;
         Ok(())
+    }
+
+    /// Replace the chunked dedup map atomically.
+    ///
+    /// `chunks` are the sealed pieces in order; `body_digest` is BLAKE3 over the
+    /// concatenated PLAINTEXT the caller sealed. Both the chunks and the
+    /// completeness manifest are written in one transaction, so a crash leaves
+    /// either the previous map or none -- never a set whose count disagrees with
+    /// its manifest.
+    pub fn put_dedup_map_chunks(
+        &self,
+        object_id: [u8; 16],
+        chunks: &[Vec<u8>],
+        body_digest: [u8; 32],
+    ) -> Result<(), EngramStoreError> {
+        if chunks.is_empty() {
+            return Err(EngramStoreError::InvalidData(
+                "a dedup map must have at least one chunk".into(),
+            ));
+        }
+        let count = i64::try_from(chunks.len()).map_err(|_| {
+            EngramStoreError::InvalidData("dedup map chunk count exceeds SQLite range".into())
+        })?;
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute("DELETE FROM dedup_map_chunks", [])?;
+            for (seq, chunk) in chunks.iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO dedup_map_chunks (seq, chunk_blob) VALUES (?1, ?2)",
+                    params![seq as i64, chunk],
+                )?;
+            }
+            conn.execute(
+                "INSERT INTO dedup_map_meta (id, object_id, chunk_count, body_digest, updated_at)
+                 VALUES (1, ?1, ?2, ?3, unixepoch())
+                 ON CONFLICT(id) DO UPDATE SET
+                     object_id = excluded.object_id,
+                     chunk_count = excluded.chunk_count,
+                     body_digest = excluded.body_digest,
+                     updated_at = excluded.updated_at",
+                params![object_id.as_slice(), count, body_digest.as_slice()],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// The chunked dedup map, or `None` when it is absent OR INCOMPLETE.
+    ///
+    /// A partial set reads as absent by design. A torn map that looks valid is
+    /// worse than no map: the capture would trust it and re-upload everything it
+    /// wrongly believes is new, which is the failure that walled this account at
+    /// its quota. The caller still verifies the plaintext digest after opening
+    /// the seal; this checks what can be checked without the key.
+    pub fn get_dedup_map_chunks(
+        &self,
+    ) -> Result<Option<([u8; 16], Vec<Vec<u8>>, [u8; 32])>, EngramStoreError> {
+        let assembled = self.inner.with_conn(|conn| {
+            let meta = conn
+                .query_row(
+                    "SELECT object_id, chunk_count, body_digest FROM dedup_map_meta WHERE id = 1",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, Vec<u8>>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, Vec<u8>>(2)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((object_id, chunk_count, body_digest)) = meta else {
+                return Ok(None);
+            };
+            let mut statement =
+                conn.prepare("SELECT seq, chunk_blob FROM dedup_map_chunks ORDER BY seq")?;
+            let mut chunks = Vec::new();
+            let mut expected_seq = 0i64;
+            let mut gap = false;
+            for row in statement.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })? {
+                let (seq, blob) = row?;
+                // A GAP is torn, not merely short: seq 0,1,3 has three rows and
+                // is missing one, which a count check alone would not catch.
+                if seq != expected_seq {
+                    gap = true;
+                }
+                expected_seq = seq + 1;
+                chunks.push(blob);
+            }
+            if gap || i64::try_from(chunks.len()).unwrap_or(i64::MAX) != chunk_count {
+                return Ok(None);
+            }
+            Ok(Some((object_id, chunks, body_digest)))
+        })?;
+        let Some((object_id, chunks, body_digest)) = assembled else {
+            return Ok(None);
+        };
+        let object_id: [u8; 16] = object_id.try_into().map_err(|_| {
+            EngramStoreError::InvalidData("dedup map object id is not 16 bytes".into())
+        })?;
+        let body_digest: [u8; 32] = body_digest.try_into().map_err(|_| {
+            EngramStoreError::InvalidData("dedup map body digest is not 32 bytes".into())
+        })?;
+        Ok(Some((object_id, chunks, body_digest)))
     }
 
     pub fn get_dedup_map(&self) -> Result<Option<SealedBlob>, EngramStoreError> {

@@ -939,6 +939,51 @@ fn capture_outcome_class(code: &str) -> &'static str {
 /// optimisation whose absence must never stop a backup. But it has to be
 /// VISIBLE, because the rebuild it forces is the expensive path -- and for
 /// PageDb entries that path needs the cloud.
+/// Load the chunked dedup map, or `None` when it is absent, torn, or does not
+/// verify.
+///
+/// The map is stored in chunks because it is one row BY SCHEMA otherwise, and at
+/// PageDb scale a single sealed body is ~120 MiB against a 16 MiB per-object cap
+/// -- it silently never persisted, which is what forced every capture to rebuild
+/// from the manifest and made the cloud load-bearing for a local operation.
+///
+/// Verification is not decoration. A TORN map is worse than an absent one: the
+/// capture would trust it, treat everything missing as new, and re-upload the
+/// catalogue -- the exact failure that walled this account at its quota. The
+/// store already refuses a chunk set whose count or sequence disagrees with its
+/// manifest; this adds the half only the key can check, that the reassembled
+/// plaintext is what the writer sealed.
+fn load_dedup_map(
+    store: &engram_store::EngramStore,
+    ks: &keystore::Keystore,
+) -> Option<engram_core::dedup::DedupMap> {
+    let (object_id, chunks, body_digest) = store.get_dedup_map_chunks().ok().flatten()?;
+    let ctx = engram_core::envelope::ObjectContext {
+        account_id: ks.account_id,
+        keyset_id: ks.keyset_id,
+        object_id,
+        object_type: engram_core::envelope::ObjectType::DedupMap,
+        // The map rides epoch-0 (BMK-stable, like the gear): open under epoch-0's
+        // BMK explicitly, never the write epoch's.
+        key_epoch: 0,
+        encoding: engram_core::envelope::Encoding::Zstd,
+    };
+    let bmk = ks.bmk_for_epoch(0)?;
+    let mut body = Vec::new();
+    for chunk in &chunks {
+        body.extend_from_slice(&engram_core::envelope::open(&bmk, &ctx, chunk).ok()?);
+    }
+    if *blake3::hash(&body).as_bytes() != body_digest {
+        eprintln!(
+            "engram: dedup map discarded: the reassembled body does not match the digest \
+             recorded when it was written; treating it as absent rather than trusting a \
+             partial map, which would re-upload everything it wrongly believes is new"
+        );
+        return None;
+    }
+    serde_json::from_slice::<engram_core::dedup::DedupMap>(&body).ok()
+}
+
 fn persist_dedup_map(
     store: &engram_store::EngramStore,
     ks: &keystore::Keystore,
@@ -962,27 +1007,43 @@ fn persist_dedup_map(
         return;
     };
     let body_len = map_body.len();
-    match engram_core::envelope::seal(&map_bmk, map_ctx, map_nonce, &map_body) {
-        Ok(map_wire) => {
-            if let Err(error) = store.put_dedup_map(map_object_id, &map_wire) {
-                eprintln!(
-                    "engram: dedup map not persisted: the store write failed: {error}; \
-                     the next capture must rebuild it from the published manifest"
-                );
+    // CHUNKED, because the map is one row BY SCHEMA and that is a ceiling rather
+    // than a convenience: at PageDb scale the body is ~120 MiB against a 16 MiB
+    // per-object wire cap, so a single seal can never succeed and never did. The
+    // budget leaves room for the envelope header and for zstd being unable to
+    // help on already-random ciphertext-adjacent data.
+    const CHUNK_BUDGET: usize = 8 * 1024 * 1024;
+    let body_digest = *blake3::hash(&map_body).as_bytes();
+    let mut sealed = Vec::new();
+    let mut failure: Option<String> = None;
+    for (index, piece) in map_body.chunks(CHUNK_BUDGET).enumerate() {
+        // Each chunk gets its own nonce derived from the caller's, so two chunks
+        // never seal under the same (key, nonce) pair.
+        let mut nonce = *map_nonce;
+        nonce[..8].copy_from_slice(&(index as u64).to_le_bytes());
+        match engram_core::envelope::seal(&map_bmk, map_ctx, &nonce, piece) {
+            Ok(wire) => sealed.push(wire),
+            Err(error) => {
+                failure = Some(format!(
+                    "sealing chunk {index} of {body_len} bytes failed ({error:?}) against a {} \
+                     byte cap for this object type",
+                    engram_core::envelope::wire_cap(engram_core::envelope::ObjectType::DedupMap)
+                ));
+                break;
             }
         }
-        Err(error) => {
-            // The size and the cap are both named because the cap is the likely
-            // cause and no reader can infer it: this is a hard limit rather than
-            // a transient, so every subsequent capture pays a full rebuild.
-            eprintln!(
-                "engram: dedup map not persisted: sealing {body_len} bytes failed ({error:?}) \
-                 against a {} byte cap for this object type; the next capture must rebuild it \
-                 from the published manifest, which for PageDb entries requires reading slabs \
-                 that may exist only in the cloud",
-                engram_core::envelope::wire_cap(engram_core::envelope::ObjectType::DedupMap)
-            );
+    }
+    if failure.is_none() {
+        if let Err(error) = store.put_dedup_map_chunks(map_object_id, &sealed, body_digest) {
+            failure = Some(format!("the store write failed: {error}"));
         }
+    }
+    if let Some(reason) = failure {
+        eprintln!(
+            "engram: dedup map not persisted: {reason}; the next capture must rebuild it from \
+             the published manifest, which for PageDb entries requires reading slabs that may \
+             exist only in the cloud"
+        );
     }
 }
 
@@ -8028,25 +8089,7 @@ impl EngramState {
         // Dedup map from the store blob (fail-open to empty — §5.3:
         // a missing/corrupt cache costs duplicate uploads, never
         // correctness).
-        let mut dedup = store
-            .get_dedup_map()
-            .ok()
-            .flatten()
-            .and_then(|(object_id, blob)| {
-                let ctx = engram_core::envelope::ObjectContext {
-                    account_id: ks.account_id,
-                    keyset_id: ks.keyset_id,
-                    object_id,
-                    object_type: engram_core::envelope::ObjectType::DedupMap,
-                    key_epoch: 0, // map rides epoch-0 (BMK-stable, like the gear)
-                    encoding: engram_core::envelope::Encoding::Zstd,
-                };
-                // Dedup map rides epoch-0 (BMK-stable) — open under
-                // epoch-0's BMK explicitly, never the write epoch's.
-                let body = engram_core::envelope::open(&ks.bmk_for_epoch(0)?, &ctx, &blob).ok()?;
-                serde_json::from_slice::<engram_core::dedup::DedupMap>(&body).ok()
-            })
-            .unwrap_or_default();
+        let mut dedup = load_dedup_map(store, &ks).unwrap_or_default();
         // Capture-time dedup truth: ALWAYS reset the map to the newest
         // published head's manifest entries before capture. The map is warmed
         // with this capture's own just-minted object ids and persisted BEFORE
@@ -9858,28 +9901,15 @@ impl EngramState {
         // Preserve wire lengths learned for references that were published by
         // an earlier generation; those objects no longer have a local staging
         // file after the predecessor sweep.
-        let prior_wire_lengths = store
-            .get_dedup_map()
-            .ok()
-            .flatten()
-            .and_then(|(object_id, blob)| {
-                let bmk0 = ks.bmk_for_epoch(0)?;
-                let context = engram_core::envelope::ObjectContext {
-                    account_id: ks.account_id,
-                    keyset_id: ks.keyset_id,
-                    object_id,
-                    object_type: engram_core::envelope::ObjectType::DedupMap,
-                    key_epoch: 0,
-                    encoding: engram_core::envelope::Encoding::Zstd,
-                };
-                let body = engram_core::envelope::open(&bmk0, &context, &blob).ok()?;
-                let map = serde_json::from_slice::<engram_core::dedup::DedupMap>(&body).ok()?;
-                Some(
-                    map.rows
-                        .values()
-                        .filter_map(|row| row.wire_len.map(|length| (row.object_id, length)))
-                        .collect::<std::collections::HashMap<_, _>>(),
-                )
+        // Same loader as the capture path. Two spellings of one read is how the
+        // quarantine view drifted, and a second reader here would silently keep
+        // using the unchunked table after this one moved.
+        let prior_wire_lengths = load_dedup_map(store, ks)
+            .map(|map| {
+                map.rows
+                    .values()
+                    .filter_map(|row| row.wire_len.map(|length| (row.object_id, length)))
+                    .collect::<std::collections::HashMap<_, _>>()
             })
             .unwrap_or_default();
         let staging_dir = kf
@@ -14036,6 +14066,86 @@ mod tests {
     ///
     /// The control arm is a map that DOES fit: without it, a build that reported
     /// on every persist regardless of outcome would pass the first assertion.
+    /// The fix's whole point: a map at PageDb scale must persist and reload.
+    /// Before chunking, a body this size returned OverCap from a single seal and
+    /// was silently dropped, so every capture rebuilt from the manifest -- and a
+    /// PageDb rebuild needs slab bytes that live only in the cloud once the
+    /// predecessor sweep has run. With the map persisted the rebuild does not
+    /// run at all, so the arm that failed is not reachable rather than merely
+    /// more reliable.
+    ///
+    /// The body is incompressible by construction: a compressible one would fit
+    /// in a single chunk and the test would prove nothing about chunking.
+    #[test]
+    fn a_pagedb_scale_dedup_map_persists_and_reloads() {
+        use engram_core::envelope::{wire_cap, ObjectContext, ObjectType};
+
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        let ks = state.enrollment().unwrap();
+        let store = state.store.as_ref().expect("fixture store");
+        let ctx = ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id: [5u8; 16],
+            object_type: ObjectType::DedupMap,
+            key_epoch: 0,
+            encoding: engram_core::envelope::Encoding::Zstd,
+        };
+
+        // A real map, large enough that it cannot be one chunk.
+        let mut map = engram_core::dedup::DedupMap::default();
+        for index in 0..200_000u64 {
+            let mut digest = [0u8; 32];
+            digest[..8].copy_from_slice(&index.to_le_bytes());
+            map.rows.insert(
+                digest
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>(),
+                engram_core::dedup::MapRow {
+                    object_id: [7u8; 16],
+                    encoding_id: 1,
+                    key_epoch: 0,
+                    raw_len: 4096,
+                    slice: Some(engram_core::dedup::MapSlice {
+                        slab_digest: [9u8; 32],
+                        offset: index * 4096,
+                        len: 4096,
+                    }),
+                    wire_len: None,
+                },
+            );
+        }
+        let body = serde_json::to_vec(&map).expect("serialize");
+        assert!(
+            body.len() as u64 > wire_cap(ObjectType::DedupMap),
+            "precondition: the fixture must exceed the single-object cap ({} bytes) or this              test passes without exercising chunking",
+            wire_cap(ObjectType::DedupMap)
+        );
+
+        persist_dedup_map(store, &ks, [5u8; 16], &ctx, &[0u8; 24], Some(body));
+
+        let (_id, chunks, _digest) = store
+            .get_dedup_map_chunks()
+            .expect("the store must be readable")
+            .expect("a map past the cap must now persist, which is the entire fix");
+        assert!(
+            chunks.len() > 1,
+            "a body past the cap must be split, not squeezed into one chunk"
+        );
+
+        let reloaded = load_dedup_map(store, &ks).expect("the persisted map must reload");
+        assert_eq!(
+            reloaded.rows.len(),
+            map.rows.len(),
+            "every row must survive the round trip; a short map would silently re-upload the rest"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
     #[test]
     fn an_oversized_dedup_map_reports_and_does_not_block_capture() {
         use engram_core::envelope::{wire_cap, ObjectContext, ObjectType};
@@ -14063,7 +14173,7 @@ mod tests {
             Some(vec![7u8; 4096]),
         );
         assert!(
-            store.get_dedup_map().unwrap().is_some(),
+            store.get_dedup_map_chunks().unwrap().is_some(),
             "control: a map within the cap must persist, or this test proves nothing about the over-cap arm"
         );
 
@@ -14084,7 +14194,7 @@ mod tests {
         // The capture must still be able to proceed: no panic, no poisoned
         // store, and the previous map is left intact rather than half-written.
         let persisted = store
-            .get_dedup_map()
+            .get_dedup_map_chunks()
             .expect("the store must remain readable after a failed persist")
             .expect("the prior map must survive a failed persist");
         assert_eq!(
@@ -18877,28 +18987,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
-    /// Load the store's dedup map as a `DedupMap` (open the sealed blob under
-    /// epoch-0's BMK, the same way the capture path does). Returns None when
-    /// the map is absent (cleared or never written).
-    fn load_dedup_map(
-        state: &EngramState,
-        ks: &keystore::Keystore,
-    ) -> Option<engram_core::dedup::DedupMap> {
-        let store = state.store.as_ref()?;
-        let (object_id, blob) = store.get_dedup_map().ok().flatten()?;
-        let ctx = engram_core::envelope::ObjectContext {
-            account_id: ks.account_id,
-            keyset_id: ks.keyset_id,
-            object_id,
-            object_type: engram_core::envelope::ObjectType::DedupMap,
-            key_epoch: 0,
-            encoding: engram_core::envelope::Encoding::Zstd,
-        };
-        let bmk = ks.bmk_for_epoch(0)?;
-        let body = engram_core::envelope::open(&bmk, &ctx, &blob).ok()?;
-        serde_json::from_slice::<engram_core::dedup::DedupMap>(&body).ok()
-    }
-
     fn make_staged_generation_stale(
         path: &std::path::Path,
         state: &EngramState,
@@ -19672,7 +19760,7 @@ mod tests {
 
         // Before publish: the map was warmed from BOTH generations at capture
         // time, so both digests resolve.
-        let map_before = load_dedup_map(&state, &ks).unwrap_or_default();
+        let map_before = load_dedup_map(state.store.as_ref().unwrap(), &ks).unwrap_or_default();
         assert!(
             map_before.lookup(&gen1_digest).is_some(),
             "gen 1 digest in map before publish"
@@ -19693,7 +19781,7 @@ mod tests {
             }))
             .unwrap();
 
-        let map_after = load_dedup_map(&state, &ks).unwrap_or_default();
+        let map_after = load_dedup_map(state.store.as_ref().unwrap(), &ks).unwrap_or_default();
         assert!(
             map_after.lookup(&gen1_digest).is_some(),
             "gen 1 (published) digest must resolve after publish"
@@ -19749,7 +19837,7 @@ mod tests {
             }))
             .unwrap();
         assert!(
-            load_dedup_map(&state, &ks)
+            load_dedup_map(state.store.as_ref().unwrap(), &ks)
                 .unwrap_or_default()
                 .rows
                 .is_empty(),
@@ -19851,7 +19939,7 @@ mod tests {
             "control capture must commit a newer generation"
         );
         assert!(
-            !load_dedup_map(&state, &ks)
+            !load_dedup_map(state.store.as_ref().unwrap(), &ks)
                 .unwrap_or_default()
                 .rows
                 .is_empty(),
@@ -19878,7 +19966,7 @@ mod tests {
             );
         }
         assert!(
-            !load_dedup_map(&state, &ks)
+            !load_dedup_map(state.store.as_ref().unwrap(), &ks)
                 .unwrap_or_default()
                 .rows
                 .is_empty(),
@@ -20475,7 +20563,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(
-            load_dedup_map(&state, &ks).is_some(),
+            load_dedup_map(state.store.as_ref().unwrap(), &ks).is_some(),
             "map exists after capture"
         );
 
