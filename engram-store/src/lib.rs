@@ -579,6 +579,19 @@ const MIGRATIONS: &[Migration] = &[
         ) STRICT;
         "#,
     },
+    Migration {
+        version: 26,
+        // Phase visibility for a RUNNING capture. Without it the latch can only
+        // speak when a run RETURNS, so a capture and its upload -- the longest
+        // and most interesting interval -- read as the previous attempt's
+        // refusal. Nullable: NULL means no run is in a phase, which is the
+        // resting state and distinct from a phase whose name we failed to
+        // record.
+        statements: r#"
+        ALTER TABLE capture_attempt_latch ADD COLUMN phase TEXT;
+        ALTER TABLE capture_attempt_latch ADD COLUMN phase_at INTEGER;
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1055,6 +1068,12 @@ pub struct CaptureAttemptRow {
     pub detail: Option<String>,
     pub attempted_at: u64,
     pub consecutive_failures: u64,
+    /// The phase a run is in RIGHT NOW, or `None` when nothing is running.
+    ///
+    /// Load-bearing for reading the fields above: while this is `Some`, they
+    /// describe the PREVIOUS attempt, not the run in flight.
+    pub phase: Option<String>,
+    pub phase_at: Option<u64>,
 }
 
 /// Durable position and diagnostic counters for one lease-free GC inventory walk.
@@ -1626,6 +1645,15 @@ impl EngramStore {
     /// The streak resets on success rather than accumulating, so it measures a
     /// run of failures rather than a lifetime total; a lifetime counter is a
     /// deadline wearing a threshold's name.
+    /// Record a capture attempt's OUTCOME, resetting the failure streak on
+    /// success.
+    ///
+    /// Terminal only. A run that is still executing has not reached this call,
+    /// so between phases the latch necessarily reports the PREVIOUS attempt --
+    /// correct, and indistinguishable from "still refusing" for the whole
+    /// duration of a capture and its upload. `record_capture_phase` is what
+    /// makes that interval readable; the two write the same row so a reader
+    /// never has to consult two surfaces and reconcile them.
     pub fn record_capture_attempt(
         &self,
         outcome_code: Option<&str>,
@@ -1646,14 +1674,41 @@ impl EngramStore {
             };
             conn.execute(
                 "INSERT INTO capture_attempt_latch
-                     (id, outcome_code, detail, attempted_at, consecutive_failures)
-                 VALUES (1, ?1, ?2, unixepoch(), ?3)
+                     (id, outcome_code, detail, attempted_at, consecutive_failures, phase, phase_at)
+                 VALUES (1, ?1, ?2, unixepoch(), ?3, NULL, NULL)
                  ON CONFLICT(id) DO UPDATE SET
                      outcome_code = excluded.outcome_code,
                      detail = excluded.detail,
                      attempted_at = excluded.attempted_at,
-                     consecutive_failures = excluded.consecutive_failures",
+                     consecutive_failures = excluded.consecutive_failures,
+                     -- The phase is cleared by the terminal write: a finished
+                     -- run is in no phase, and leaving the last one set would
+                     -- report a completed capture as perpetually publishing.
+                     phase = NULL,
+                     phase_at = NULL",
                 params![outcome_code, detail, streak],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Record the phase a RUNNING capture has entered.
+    ///
+    /// Same row and same funnel as the outcome write, so "what is happening
+    /// now" and "how did the last attempt end" cannot drift apart. Deliberately
+    /// does not touch the streak: a phase transition is not an attempt, and
+    /// counting it as one would reset a real failure streak mid-run.
+    pub fn record_capture_phase(&self, phase: &str) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO capture_attempt_latch
+                     (id, outcome_code, detail, attempted_at, consecutive_failures, phase, phase_at)
+                 VALUES (1, NULL, NULL, unixepoch(), 0, ?1, unixepoch())
+                 ON CONFLICT(id) DO UPDATE SET
+                     phase = excluded.phase,
+                     phase_at = excluded.phase_at",
+                params![phase],
             )?;
             Ok(())
         })?;
@@ -1668,7 +1723,7 @@ impl EngramStore {
         let row = self.inner.with_conn(|conn| {
             Ok(conn
                 .query_row(
-                    "SELECT outcome_code, detail, attempted_at, consecutive_failures
+                    "SELECT outcome_code, detail, attempted_at, consecutive_failures, phase, phase_at
                      FROM capture_attempt_latch WHERE id = 1",
                     [],
                     |row| {
@@ -1677,6 +1732,8 @@ impl EngramStore {
                             detail: row.get::<_, Option<String>>(1)?,
                             attempted_at: row.get::<_, i64>(2)?.max(0) as u64,
                             consecutive_failures: row.get::<_, i64>(3)?.max(0) as u64,
+                            phase: row.get::<_, Option<String>>(4)?,
+                            phase_at: row.get::<_, Option<i64>>(5)?.map(|at| at.max(0) as u64),
                         })
                     },
                 )

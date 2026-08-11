@@ -1502,6 +1502,14 @@ impl EngramState {
                     "detail": row.detail,
                     "attemptedAt": row.attempted_at,
                     "consecutiveFailures": row.consecutive_failures,
+                    // NULL when no run is in flight. Present means a run is
+                    // executing NOW and the outcome fields above describe the
+                    // PREVIOUS attempt -- without this a reader cannot tell a
+                    // stale refusal from a current one, which is exactly how a
+                    // successful capture reads as a continuing failure for the
+                    // whole length of its upload.
+                    "phase": row.phase,
+                    "phaseAt": row.phase_at,
                 })
             });
         let last_sweeps = json!({
@@ -8113,6 +8121,12 @@ impl EngramState {
         // handle that could expire while staging.
         let published_head = store.newest_published_generation().ok().flatten();
         if let Some(newest) = published_head.as_ref() {
+            // Phase writes bracket the intervals that are otherwise silent. The
+            // rebuild's slab fetch is the longest of them and had no surface at
+            // all: during one it took a process sample to tell fetching from
+            // wedged, because staging, the latch and the map all read exactly as
+            // they do when nothing is running.
+            let _ = store.record_capture_phase("rebuilding_dedup_map");
             // MINT, do not merely construct. `cloud_target_for_publish` carries
             // only the account JWT, which on a device-auth deployment is
             // normally absent or long expired -- so this read was the one
@@ -8165,6 +8179,8 @@ impl EngramState {
             ..Default::default()
         };
         let config_home = config::config_home();
+        // The rebuild preamble is behind us; what follows is the capture walk.
+        let _ = store.record_capture_phase("capturing");
         for (module_id, plan, source_root) in &capture_set {
             let roots =
                 engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref());
@@ -8442,6 +8458,11 @@ impl EngramState {
             created_at: 0,
             published: false,
         };
+        // Publishing is the longest phase and the one an operator is most
+        // likely to mistake for a stall: the upload sidecar advances but the
+        // latch, until this write existed, still reported the PREVIOUS
+        // attempt's outcome for its whole duration.
+        let _ = store.record_capture_phase("publishing");
         let cloud_result = match self.publish_generation(params, &generation) {
             Ok(result) => result,
             Err((code, message))
@@ -14325,6 +14346,75 @@ mod tests {
             "halted",
             "an unclassified refusal must read as halted, never as routine"
         );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// A RUNNING capture must be distinguishable from a stalled one.
+    ///
+    /// The latch writes on return, so during a capture and its upload -- the
+    /// longest interval there is -- it necessarily still holds the previous
+    /// attempt. On the day this mattered the row read `dedup_map_unreadable`
+    /// with a streak of 27 while a successful capture was uploading, and no
+    /// surface could separate the two. The phase is what separates them.
+    #[test]
+    fn a_running_capture_is_distinguishable_from_a_stalled_one() {
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        let store = state.store.as_ref().expect("fixture store");
+
+        // Put the latch in the exact state that misled: a halt, with a streak.
+        store
+            .record_capture_attempt(Some("dedup_map_unreadable"), Some("slabs unresolvable"))
+            .expect("latch a halt");
+        let stalled = store.capture_attempt().unwrap().expect("row");
+        assert!(
+            stalled.phase.is_none(),
+            "CONTROL: with nothing running the phase must be absent, or every \
+             later assertion here passes for the wrong reason"
+        );
+
+        // Now a run starts. The outcome fields still describe the PREVIOUS
+        // attempt -- that is correct and is exactly what misleads without a phase.
+        store
+            .record_capture_phase("publishing")
+            .expect("record a phase");
+        let running = store.capture_attempt().unwrap().expect("row");
+        assert_eq!(
+            running.outcome_code.as_deref(),
+            Some("dedup_map_unreadable"),
+            "the outcome is deliberately unchanged: a phase write is not an attempt"
+        );
+        assert_eq!(
+            running.phase.as_deref(),
+            Some("publishing"),
+            "THE DISCRIMINATOR: a stale refusal beside a live phase is a RUNNING \
+             capture, not a continuing failure"
+        );
+        assert!(
+            running.phase_at.is_some(),
+            "a phase with no timestamp cannot answer 'since when', which is the \
+             question that separates progress from a wedge"
+        );
+        assert_eq!(
+            running.consecutive_failures, stalled.consecutive_failures,
+            "a phase transition must not touch the streak: counting it as an \
+             attempt would reset a real failure streak mid-run"
+        );
+
+        // The terminal write clears the phase. A finished run is in no phase,
+        // and leaving the last one set reports a completed capture as
+        // perpetually publishing.
+        store
+            .record_capture_attempt(None, None)
+            .expect("latch a success");
+        let done = store.capture_attempt().unwrap().expect("row");
+        assert!(
+            done.phase.is_none() && done.phase_at.is_none(),
+            "the outcome write must clear the phase"
+        );
+        assert_eq!(done.consecutive_failures, 0, "success resets the streak");
 
         drop(state);
         let _ = std::fs::remove_dir_all(path);
