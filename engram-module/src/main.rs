@@ -6392,8 +6392,7 @@ where
         let elapsed_ms = elapsed_before_slice
             .saturating_add(u64::try_from(slice_elapsed().as_millis()).unwrap_or(u64::MAX));
 
-        if cursor.is_some() && next == cursor {
-            let repeated = cursor.expect("cursor equality checked");
+        if let (Some(repeated), true) = (cursor, next == cursor) {
             store
                 .clear_gc_preview_walk()
                 .map_err(|error| format!("GC preview state clear failed: {error}"))?;
@@ -10069,9 +10068,16 @@ impl EngramState {
                 .chain(cloud_wire)
                 .find_map(|wire| engram_core::envelope::open(&slab_bmk, &context, &wire).ok());
             if opened.is_none() && slab_failure.is_none() {
-                // Reached only when a wire was produced but would not open:
-                // distinct from every absence above, and previously silent.
-                slab_failure = Some(format!("{name}: slab wire present but would not open"));
+                // The cloud arm's reason is what a reader needs here: a 404 says
+                // the object was never uploaded and no credential will ever fix
+                // it, while a 401/403 says it exists and the read was refused.
+                // Opposite remedies, and recording the reason without consuming
+                // it would collapse them back into one message -- which is the
+                // defect this whole block was written to fix.
+                slab_failure = Some(match cloud_status {
+                    Some(reason) => format!("{name}: {reason}"),
+                    None => format!("{name}: slab wire present but would not open"),
+                });
             }
             opened
         };
@@ -10129,7 +10135,7 @@ impl EngramState {
         // The map is sealed under epoch-0 (map_ctx.key_epoch = 0) — open and
         // seal must agree, so use epoch-0's BMK on both sides.
         // Same reporting as the capture-path write; see persist_dedup_map.
-        persist_dedup_map(store, &ks, map_object_id, &map_ctx, &map_nonce, map_body);
+        persist_dedup_map(store, ks, map_object_id, &map_ctx, &map_nonce, map_body);
         DedupRebuildOutcome::Resolved(dedup)
     }
 

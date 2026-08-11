@@ -907,11 +907,17 @@ impl Default for AccountStateRegisters {
     }
 }
 
+/// One device's head cell: manifest object id, commit hash, rank, and state.
+///
+/// Named because a four-tuple of two same-shaped ids and two small integers is
+/// a positional trap for every reader after the author.
+pub type HeadCell = ([u8; 16], [u8; 32], u32, u8);
+
 #[derive(Debug, Clone)]
 pub struct AccountStateRead {
     pub account_id: Option<[u8; 16]>,
     pub control_records: Vec<ControlRecord>,
-    pub heads: BTreeMap<[u8; 16], ([u8; 16], [u8; 32], u32, u8)>,
+    pub heads: BTreeMap<[u8; 16], HeadCell>,
     pub quarantines: Vec<QuarantineView>,
     pub current_plan: Option<ActiveGcPlan>,
     pub reseed_inventory_pending: bool,
@@ -1686,9 +1692,10 @@ fn plan_expired_reservations(
         let pins = reservation_children(sql, "reservation_pins", pub_id, attempt)?;
         let mut live_bytes = 0u64;
         for object_id in uploads {
-            if !plan.objects.contains_key(&object_id) {
+            if let std::collections::btree_map::Entry::Vacant(slot) = plan.objects.entry(object_id)
+            {
                 if let Some(object) = read_object(sql, object_id)? {
-                    plan.objects.insert(object_id, object);
+                    slot.insert(object);
                 }
             }
             let Some((object, binding)) = plan.objects.get_mut(&object_id) else {
@@ -1731,9 +1738,10 @@ fn plan_expired_reservations(
             }
         }
         for object_id in pins {
-            if !plan.objects.contains_key(&object_id) {
+            if let std::collections::btree_map::Entry::Vacant(slot) = plan.objects.entry(object_id)
+            {
                 if let Some(object) = read_object(sql, object_id)? {
-                    plan.objects.insert(object_id, object);
+                    slot.insert(object);
                 }
             }
             if let Some((object, _)) = plan.objects.get_mut(&object_id) {

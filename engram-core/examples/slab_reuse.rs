@@ -20,10 +20,6 @@
 
 use std::collections::BTreeSet;
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn keystore_bytes(ks: &serde_json::Value, key: &str) -> Vec<u8> {
     ks[key]
         .as_array()

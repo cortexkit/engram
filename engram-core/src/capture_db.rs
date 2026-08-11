@@ -1615,7 +1615,10 @@ mod tests {
         let entries = entries_for("mod/db", capture.items[0].clone());
         let source = staged_source(&staging, &capture.items);
 
-        let mutations: [(&str, fn(&mut DataRef)); 2] = [
+        // Named so the pair reads as what it is -- a labelled mutation -- and
+        // to keep the array literal under the type-complexity lint.
+        type Mutation = (&'static str, fn(&mut DataRef));
+        let mutations: [Mutation; 2] = [
             ("offset", |data: &mut DataRef| {
                 if let DataRef::Slice { slab, offset, .. } = data {
                     *offset = slab.raw_len;

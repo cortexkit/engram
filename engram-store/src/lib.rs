@@ -1109,6 +1109,15 @@ pub struct EngramStore {
     inner: SqliteStore,
 }
 
+/// A persisted dedup map read back from its chunk rows: the object id it was
+/// sealed under, the chunk bodies in sequence order, and the plaintext digest
+/// the writer recorded.
+///
+/// Named because the tuple is what a reader has to reason about -- three
+/// values whose ORDER is the only thing distinguishing two `[u8; 16]`-shaped
+/// mistakes from each other.
+pub type StoredDedupMap = ([u8; 16], Vec<Vec<u8>>, [u8; 32]);
+
 impl EngramStore {
     pub fn open(descriptor: &StorageDescriptor) -> Result<Self, EngramStoreError> {
         let inner = open_sqlite(descriptor)?;
@@ -1721,23 +1730,22 @@ impl EngramStore {
     /// rather than defaulted.
     pub fn capture_attempt(&self) -> Result<Option<CaptureAttemptRow>, EngramStoreError> {
         let row = self.inner.with_conn(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT outcome_code, detail, attempted_at, consecutive_failures, phase, phase_at
+            conn.query_row(
+                "SELECT outcome_code, detail, attempted_at, consecutive_failures, phase, phase_at
                      FROM capture_attempt_latch WHERE id = 1",
-                    [],
-                    |row| {
-                        Ok(CaptureAttemptRow {
-                            outcome_code: row.get::<_, Option<String>>(0)?,
-                            detail: row.get::<_, Option<String>>(1)?,
-                            attempted_at: row.get::<_, i64>(2)?.max(0) as u64,
-                            consecutive_failures: row.get::<_, i64>(3)?.max(0) as u64,
-                            phase: row.get::<_, Option<String>>(4)?,
-                            phase_at: row.get::<_, Option<i64>>(5)?.map(|at| at.max(0) as u64),
-                        })
-                    },
-                )
-                .optional()?)
+                [],
+                |row| {
+                    Ok(CaptureAttemptRow {
+                        outcome_code: row.get::<_, Option<String>>(0)?,
+                        detail: row.get::<_, Option<String>>(1)?,
+                        attempted_at: row.get::<_, i64>(2)?.max(0) as u64,
+                        consecutive_failures: row.get::<_, i64>(3)?.max(0) as u64,
+                        phase: row.get::<_, Option<String>>(4)?,
+                        phase_at: row.get::<_, Option<i64>>(5)?.map(|at| at.max(0) as u64),
+                    })
+                },
+            )
+            .optional()
         })?;
         Ok(row)
     }
@@ -2106,9 +2114,7 @@ impl EngramStore {
     /// wrongly believes is new, which is the failure that walled this account at
     /// its quota. The caller still verifies the plaintext digest after opening
     /// the seal; this checks what can be checked without the key.
-    pub fn get_dedup_map_chunks(
-        &self,
-    ) -> Result<Option<([u8; 16], Vec<Vec<u8>>, [u8; 32])>, EngramStoreError> {
+    pub fn get_dedup_map_chunks(&self) -> Result<Option<StoredDedupMap>, EngramStoreError> {
         let assembled = self.inner.with_conn(|conn| {
             let meta = conn
                 .query_row(
@@ -2243,26 +2249,25 @@ impl EngramStore {
     /// Read the active inventory position without materializing its accumulated pages.
     pub fn gc_preview_walk(&self) -> Result<Option<GcPreviewWalkRow>, EngramStoreError> {
         let raw = self.inner.with_conn(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT sweep_epoch,snapshot_digest,next_cursor,previous_page_digest,
+            conn.query_row(
+                "SELECT sweep_epoch,snapshot_digest,next_cursor,previous_page_digest,
                             pages_fetched,rows_fetched,elapsed_ms,updated_at_ms
                      FROM gc_preview_walk WHERE id=1",
-                    [],
-                    |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, Vec<u8>>(1)?,
-                            row.get::<_, Option<Vec<u8>>>(2)?,
-                            row.get::<_, Vec<u8>>(3)?,
-                            row.get::<_, i64>(4)?,
-                            row.get::<_, i64>(5)?,
-                            row.get::<_, i64>(6)?,
-                            row.get::<_, i64>(7)?,
-                        ))
-                    },
-                )
-                .optional()?)
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, Option<Vec<u8>>>(2)?,
+                        row.get::<_, Vec<u8>>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, i64>(6)?,
+                        row.get::<_, i64>(7)?,
+                    ))
+                },
+            )
+            .optional()
         })?;
         raw.map(
             |(
@@ -2446,13 +2451,12 @@ impl EngramStore {
 
     pub fn latest_gc_preview_completed_ms(&self) -> Result<Option<u64>, EngramStoreError> {
         let value = self.inner.with_conn(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT completed_at_ms FROM gc_preview_cadence WHERE id=1",
-                    [],
-                    |row| row.get::<_, i64>(0),
-                )
-                .optional()?)
+            conn.query_row(
+                "SELECT completed_at_ms FROM gc_preview_cadence WHERE id=1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
         })?;
         value
             .map(|value| {

@@ -62,7 +62,7 @@ impl CarryForward {
 ///
 /// `None` on overflow, which the callers turn into their own typed refusals.
 fn run_page_offsets(offset: u64, len: u64, page_size: usize) -> Option<Vec<u64>> {
-    if page_size == 0 || len == 0 || len % page_size as u64 != 0 {
+    if page_size == 0 || len == 0 || !(len).is_multiple_of(page_size as u64) {
         return None;
     }
     let count = (len / page_size as u64) as usize;
@@ -120,7 +120,6 @@ pub struct MapRow {
 /// slab before it can become GC-eligible. Pinning a retired slab must be a hard
 /// failure. Adding a retirement path without that ordered protocol creates a
 /// manifest that can publish successfully and become unrestorable after GC.
-
 fn hexd(d: &[u8; 32]) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -839,8 +838,9 @@ mod tests {
         // relied on the re-hash to correct it, but `or_insert` defers to the
         // incumbent, so the guard fetched, re-hashed, and changed nothing
         // observable.
-        let mut drifted_prior = DedupMap::default();
-        drifted_prior.rows = prior.rows.clone();
+        let mut drifted_prior = DedupMap {
+            rows: prior.rows.clone(),
+        };
         for row in drifted_prior.rows.values_mut() {
             if let Some(slice) = row.slice.as_mut() {
                 if slice.offset == 4096 {
