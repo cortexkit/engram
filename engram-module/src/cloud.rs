@@ -271,6 +271,18 @@ impl CloudTarget {
 
 #[derive(Debug, serde::Deserialize)]
 pub struct GcStatus {
+    // `quarantines` is deliberately UNTYPED, and that is skew tolerance rather
+    // than laziness. The Worker deploys ahead of the module, so every additive
+    // or narrowing change to a quarantine entry reaches a module built before
+    // it. Held as Value, an unknown or newly-null field cannot fail
+    // deserialization; typed for readability, each one becomes a breaking
+    // deploy that takes out every backup.status call on the account.
+    //
+    // Proven necessary rather than assumed: making planDigest optional
+    // (edf4306) turned it null for pending deletes, which a typed
+    // `plan_digest: String` would have refused. `quarantines_tolerate_an_
+    // unknown_entry_shape` reddens on exactly the tidy-up that would break
+    // this, because a comment nobody reads protects nothing.
     #[serde(rename = "gcAlert")]
     pub gc_alert: bool,
     pub quarantines: Vec<serde_json::Value>,
@@ -2707,6 +2719,63 @@ impl CloudTarget {
 
 #[cfg(test)]
 mod tests {
+    use super::GcStatus;
+
+    /// The Worker deploys BEFORE the module, so a quarantine entry always
+    /// reaches a module built before the shape it carries. This asserts the
+    /// tolerance that makes that safe, and it is written to fail on the change
+    /// that would remove it: typing `quarantines` for readability makes an
+    /// unknown field or a null a hard deserialization error, and every
+    /// backup.status call on the account starts failing on the next Worker
+    /// deploy.
+    ///
+    /// The entry below carries all three hazards at once -- a field this build
+    /// has never heard of, a field that was a string and is now null, and a
+    /// field that vanished -- because a test pinning only one of them licenses
+    /// the other two.
+    #[test]
+    fn quarantines_tolerate_an_unknown_entry_shape() {
+        let wire = serde_json::json!({
+            "gcAlert": true,
+            "pendingR2Deletes": 1,
+            "quarantines": [{
+                "objectId": "0c86dec4362b50d7452cf7a053cdf9cf",
+                "objectType": 0,
+                "planDigest": serde_json::Value::Null,
+                "lifecycle": "pending_deletion",
+                "deleteToken": "9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a",
+                "aFieldThisBuildHasNeverHeardOf": {"nested": [1, 2, 3]}
+            }]
+        });
+
+        let status: GcStatus = serde_json::from_value(wire)
+            .expect("an unknown quarantine shape must not break parsing");
+
+        assert_eq!(
+            status.quarantines.len(),
+            1,
+            "the entry must survive parsing"
+        );
+        let entry = &status.quarantines[0];
+        assert!(
+            entry["planDigest"].is_null(),
+            "a null digest must round-trip as null rather than being coerced"
+        );
+        assert_eq!(
+            entry["aFieldThisBuildHasNeverHeardOf"]["nested"][2],
+            serde_json::json!(3),
+            "an unknown field must survive intact, since backup.status forwards \
+             these entries verbatim to an operator who may understand them \
+             better than this build does"
+        );
+        // Control: the typed fields beside it must still parse, or this test
+        // would also pass against a GcStatus that parsed nothing at all.
+        assert!(status.gc_alert, "control: typed fields still deserialize");
+        assert_eq!(
+            status.pending_r2_deletes, 1,
+            "control: typed fields still deserialize"
+        );
+    }
     use super::{restore_pin_renew_due, RESTORE_PIN_RENEW_AFTER_MS};
     use std::time::{Duration, Instant};
 
