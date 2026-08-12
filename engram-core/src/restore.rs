@@ -90,11 +90,18 @@ pub enum RestoreError {
         first: String,
         second: String,
     },
-    /// The target gained a destructive consequence after the caller consented
-    /// to the original plan. Installation has not started when this is returned.
+    /// The filesystem preimage no longer matches the plan to which the caller
+    /// consented. The restore has not installed replacement data.
     PlanChanged {
         entry_id: String,
         consequences: Vec<PlannedChange>,
+    },
+    /// Recovery cannot prove that the parked tree is the consented preimage.
+    /// Any current live tree and the undo tree remain for operator inspection.
+    AmbiguousRollback {
+        entry_id: String,
+        live_path: PathBuf,
+        undo_path: PathBuf,
     },
     /// The offline validation hook rejected the installed entry.
     ValidationFailed(String),
@@ -494,7 +501,11 @@ fn new_destructive_consequences(
         .filter(|change| change.entry_id == entry_id)
         .map(|change| (change.path.as_str(), change))
         .collect::<BTreeMap<_, _>>();
-    current_plan
+    let current = current_plan
+        .iter()
+        .map(|change| (change.path.as_str(), change))
+        .collect::<BTreeMap<_, _>>();
+    let mut consequences = current_plan
         .iter()
         .filter(|change| {
             matches!(
@@ -508,8 +519,24 @@ fn new_destructive_consequences(
                     && original.target_fingerprint == change.target_fingerprint
             })
         })
-        .cloned()
-        .collect()
+        .map(|change| (change.path.clone(), change.clone()))
+        .collect::<BTreeMap<_, _>>();
+
+    for original in consented.values().filter(|change| {
+        matches!(
+            change.action,
+            PlannedAction::Replace | PlannedAction::Delete
+        )
+    }) {
+        let target_still_exists = current
+            .get(original.path.as_str())
+            .is_some_and(|change| change.target_fingerprint.is_some());
+        if !target_still_exists {
+            consequences.insert(original.path.clone(), (*original).clone());
+        }
+    }
+
+    consequences.into_values().collect()
 }
 
 #[derive(Clone, Copy)]
@@ -548,6 +575,78 @@ fn fingerprint_path(path: &Path) -> std::io::Result<Option<PathFingerprint>> {
         digest: fingerprint_bytes(domain, &content),
         bytes: content.len() as u64,
     }))
+}
+
+fn preimage_mismatches(
+    entry_id: &str,
+    root: &Path,
+    consented_plan: &[PlannedChange],
+) -> Result<Vec<PlannedChange>, RestoreError> {
+    let consented = consented_plan
+        .iter()
+        .filter(|change| change.entry_id == entry_id)
+        .map(|change| (change.path.as_str(), change))
+        .collect::<BTreeMap<_, _>>();
+    let mut matched_present_paths = BTreeSet::new();
+    let mut mismatches = BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let path = entry?.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            if metadata.is_dir() && !metadata.file_type().is_symlink() {
+                stack.push(path);
+                continue;
+            }
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|_| {
+                    RestoreError::ValidationFailed(format!(
+                        "{entry_id}: parked preimage escaped its entry root"
+                    ))
+                })?
+                .to_string_lossy()
+                .into_owned();
+            let Some(fingerprint) =
+                fingerprint_path(&path).map_err(|source| RestoreError::TargetRead {
+                    path: path.clone(),
+                    source,
+                })?
+            else {
+                continue;
+            };
+            let covered = consented
+                .get(rel.as_str())
+                .is_some_and(|change| change.target_fingerprint == Some(fingerprint.digest));
+            if covered {
+                matched_present_paths.insert(rel);
+            } else {
+                let mismatch = consented
+                    .get(rel.as_str())
+                    .map(|change| (*change).clone())
+                    .unwrap_or(PlannedChange {
+                        entry_id: entry_id.to_string(),
+                        path: rel.clone(),
+                        action: PlannedAction::Delete,
+                        bytes: fingerprint.bytes,
+                        target_fingerprint: Some(fingerprint.digest),
+                    });
+                mismatches.insert(rel, mismatch);
+            }
+        }
+    }
+
+    for change in consented
+        .values()
+        .filter(|change| change.target_fingerprint.is_some())
+    {
+        if !matched_present_paths.contains(change.path.as_str()) {
+            mismatches.insert(change.path.clone(), (*change).clone());
+        }
+    }
+
+    Ok(mismatches.into_values().collect())
 }
 
 impl RestoreRun<'_> {
@@ -682,8 +781,8 @@ impl RestoreRun<'_> {
 
     /// The handoff runs after final plan validation but before the durable
     /// `Installing` transition. Production uses it only to stop provisional
-    /// cleanup; tests use it to prove the commit-time guard covers the remaining
-    /// external-writer race.
+    /// cleanup; tests use it to verify that the parked-preimage guard detects
+    /// another writer changing the live tree after validation but before parking.
     pub fn install_entry_with_handoff(
         &self,
         entry_id: &str,
@@ -700,11 +799,10 @@ impl RestoreRun<'_> {
             .ok_or_else(|| RestoreError::ValidationFailed(format!("{entry_id}: no target")))?
             .clone();
 
-        // Revalidate while the live tree is still untouched. Equality of the
-        // complete plan would reject harmless drift such as an externally
-        // removed file changing Replace to Add. Instead, every destructive
-        // consequence that exists now must have the same action and target
-        // fingerprint in the consented plan.
+        // Revalidate while the live tree is still untouched. New destructive
+        // consequences and disappeared Replace/Delete targets are both drift:
+        // the current and consented destructive sets must agree on every target
+        // that existed when the caller consented.
         let current_plan = self.plan_entry(entry_id)?;
         let consequences = new_destructive_consequences(entry_id, consented_plan, &current_plan);
         if !consequences.is_empty() {
@@ -727,11 +825,56 @@ impl RestoreRun<'_> {
             fs::create_dir_all(parent)?;
         }
         let original_was_absent = match fs::metadata(&live) {
-            Ok(_) => {
+            Ok(metadata) if metadata.is_dir() => {
                 fs::rename(&live, &undo)?;
+                let consequences = preimage_mismatches(entry_id, &undo, consented_plan)?;
+                if !consequences.is_empty() {
+                    match fs::metadata(&live) {
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            fs::rename(&undo, &live)?;
+                            journal.record(entry_id, RestoreState::RolledBack);
+                            return Err(RestoreError::PlanChanged {
+                                entry_id: entry_id.to_string(),
+                                consequences,
+                            });
+                        }
+                        Ok(_) => {
+                            return Err(RestoreError::AmbiguousRollback {
+                                entry_id: entry_id.to_string(),
+                                live_path: live,
+                                undo_path: undo,
+                            })
+                        }
+                        Err(source) => return Err(RestoreError::TargetRead { path: live, source }),
+                    }
+                }
                 false
             }
+            Ok(_) => {
+                journal.record(entry_id, RestoreState::RolledBack);
+                return Err(RestoreError::TargetRead {
+                    path: live,
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::NotADirectory,
+                        "restore target is not a directory",
+                    ),
+                });
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let consequences = consented_plan
+                    .iter()
+                    .filter(|change| {
+                        change.entry_id == entry_id && change.target_fingerprint.is_some()
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if !consequences.is_empty() {
+                    journal.record(entry_id, RestoreState::RolledBack);
+                    return Err(RestoreError::PlanChanged {
+                        entry_id: entry_id.to_string(),
+                        consequences,
+                    });
+                }
                 // A present original needs one atomic rename, but absence needs a
                 // directory plus its marker. Publish both with one atomic rename so
                 // observing `undo` always means the marker is complete.
@@ -752,7 +895,7 @@ impl RestoreRun<'_> {
                 journal.record(entry_id, RestoreState::ValidatedOffline);
             }
             Err(why) => {
-                self.rollback_entry(entry_id, journal)?;
+                self.rollback_entry_against_plan(entry_id, Some(consented_plan), true, journal)?;
                 return Err(RestoreError::ValidationFailed(why));
             }
         }
@@ -866,47 +1009,12 @@ impl RestoreRun<'_> {
         consented_plan: Option<&[PlannedChange]>,
         original_was_absent: Option<bool>,
     ) -> Result<Vec<String>, RestoreError> {
-        let undo = self.undo_root(entry_id)?;
         if original_was_absent == Some(true) {
             return Ok(Vec::new());
         }
-        let consented = consented_plan
-            .into_iter()
-            .flatten()
-            .filter(|change| change.entry_id == entry_id)
-            .map(|change| (change.path.as_str(), change))
-            .collect::<BTreeMap<_, _>>();
-        let mut unconsented = Vec::new();
-        let mut stack = vec![undo.clone()];
-        while let Some(dir) = stack.pop() {
-            for entry in fs::read_dir(&dir)? {
-                let path = entry?.path();
-                let metadata = fs::symlink_metadata(&path)?;
-                if metadata.is_dir() && !metadata.file_type().is_symlink() {
-                    stack.push(path);
-                    continue;
-                }
-                let rel = path
-                    .strip_prefix(&undo)
-                    .expect("undo traversal stays beneath its entry root")
-                    .to_string_lossy()
-                    .into_owned();
-                let fingerprint =
-                    fingerprint_path(&path).map_err(|source| RestoreError::TargetRead {
-                        path: path.clone(),
-                        source,
-                    })?;
-                let covered = consented.get(rel.as_str()).is_some_and(|change| {
-                    change.target_fingerprint.is_some()
-                        && fingerprint.map(|value| value.digest) == change.target_fingerprint
-                });
-                if !covered {
-                    unconsented.push(rel);
-                }
-            }
-        }
-        unconsented.sort();
-        Ok(unconsented)
+        let undo = self.undo_root(entry_id)?;
+        let mismatches = preimage_mismatches(entry_id, &undo, consented_plan.unwrap_or_default())?;
+        Ok(mismatches.into_iter().map(|change| change.path).collect())
     }
 
     /// DRY RUN: compare the PREPARED temp tree against the live target
@@ -1017,20 +1125,28 @@ impl RestoreRun<'_> {
         Ok(plan)
     }
 
-    /// Roll one entry back: live tree out, undo tree in (or plain
-    /// delete when the entry was absent pre-restore).
     pub fn rollback_entry(
         &self,
         entry_id: &str,
         journal: &mut dyn RestoreJournal,
     ) -> Result<(), RestoreError> {
+        self.rollback_entry_against_plan(entry_id, None, true, journal)
+    }
+
+    fn rollback_entry_against_plan(
+        &self,
+        entry_id: &str,
+        consented_plan: Option<&[PlannedChange]>,
+        installed_state_recorded: bool,
+        journal: &mut dyn RestoreJournal,
+    ) -> Result<(), RestoreError> {
         let undo = self.undo_root(entry_id)?;
-        let live = &self.targets[entry_id];
-        // CRITICAL: if nothing was parked, the live tree is still its
-        // pristine original (present-original or absent) — a crash after
-        // the Installing record but before the first rename. Touch
-        // NOTHING; deleting live here would destroy the very data we are
-        // protecting (the restore data-loss class).
+        let live = self
+            .targets
+            .get(entry_id)
+            .ok_or_else(|| RestoreError::ValidationFailed(format!("{entry_id}: no target")))?;
+        // If nothing was parked, the live tree is still the pre-swap state. A
+        // crash after Installing but before the first rename must touch nothing.
         match fs::metadata(&undo) {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1039,9 +1155,60 @@ impl RestoreRun<'_> {
             }
             Err(source) => return Err(RestoreError::TargetRead { path: undo, source }),
         }
-        // undo exists ⇒ the original was parked (rename is atomic, so
-        // undo holds the WHOLE original). live now holds new content (or
-        // nothing, if we crashed mid-swap): remove it, then restore.
+
+        let absent_marker = undo.join(ABSENT_MARKER);
+        let original_was_recorded_absent = match fs::metadata(&absent_marker) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(source) => {
+                return Err(RestoreError::TargetRead {
+                    path: absent_marker,
+                    source,
+                })
+            }
+        };
+
+        if !installed_state_recorded {
+            match fs::metadata(live) {
+                Ok(_) => {
+                    return Err(RestoreError::AmbiguousRollback {
+                        entry_id: entry_id.to_string(),
+                        live_path: live.clone(),
+                        undo_path: undo,
+                    })
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => {
+                    return Err(RestoreError::TargetRead {
+                        path: live.clone(),
+                        source,
+                    })
+                }
+            }
+        }
+
+        if let Some(consented_plan) = consented_plan {
+            let has_entry_plan = consented_plan
+                .iter()
+                .any(|change| change.entry_id == entry_id);
+            let recorded_absence_contradicts_plan = original_was_recorded_absent
+                && consented_plan.iter().any(|change| {
+                    change.entry_id == entry_id && change.target_fingerprint.is_some()
+                });
+            let parked_tree_contradicts_plan = has_entry_plan
+                && !original_was_recorded_absent
+                && !preimage_mismatches(entry_id, &undo, consented_plan)?.is_empty();
+            if recorded_absence_contradicts_plan || parked_tree_contradicts_plan {
+                return Err(RestoreError::AmbiguousRollback {
+                    entry_id: entry_id.to_string(),
+                    live_path: live.clone(),
+                    undo_path: undo,
+                });
+            }
+        }
+
+        // The marker or a plan-bound parked tree proves which pre-swap state to
+        // restore. Only after that proof may rollback remove installed content.
         match fs::metadata(live) {
             Ok(_) => fs::remove_dir_all(live)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1052,23 +1219,18 @@ impl RestoreRun<'_> {
                 })
             }
         }
-        let absent_marker = undo.join(ABSENT_MARKER);
-        match fs::metadata(&absent_marker) {
-            Ok(_) => fs::remove_dir_all(&undo)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::rename(&undo, live)?,
-            Err(source) => {
-                return Err(RestoreError::TargetRead {
-                    path: absent_marker,
-                    source,
-                })
-            }
+        if original_was_recorded_absent {
+            fs::remove_dir_all(&undo)?;
+        } else {
+            fs::rename(&undo, live)?;
         }
         journal.record(entry_id, RestoreState::RolledBack);
         Ok(())
     }
 
-    /// Crash recovery (§9): every entry past INSTALLED but short of
-    /// COMMITTED rolls back by default. A committed entry is never rolled back,
+    /// Crash recovery (§9): entries short of COMMITTED roll back only when the
+    /// journal and filesystem prove which tree is installed. A committed entry
+    /// is never rolled back,
     /// but an interrupted undo retirement is completed. A legacy run whose
     /// journal lacks a consented plan conservatively retains non-empty undo
     /// content rather than guessing that deletion is safe.
@@ -1082,10 +1244,22 @@ impl RestoreRun<'_> {
         let mut outcome = RecoveryOutcome::default();
         for (entry_id, state) in states {
             match state {
-                RestoreState::Installing
-                | RestoreState::Installed
-                | RestoreState::ValidatedOffline => {
-                    self.rollback_entry(&entry_id, journal)?;
+                RestoreState::Installing => {
+                    self.rollback_entry_against_plan(
+                        &entry_id,
+                        Some(consented_plan),
+                        false,
+                        journal,
+                    )?;
+                    outcome.rolled_back.push(entry_id);
+                }
+                RestoreState::Installed | RestoreState::ValidatedOffline => {
+                    self.rollback_entry_against_plan(
+                        &entry_id,
+                        Some(consented_plan),
+                        true,
+                        journal,
+                    )?;
                     outcome.rolled_back.push(entry_id);
                 }
                 RestoreState::Committed => {
@@ -1638,8 +1812,196 @@ mod tests {
     }
 
     #[test]
-    fn late_write_after_revalidation_is_retained_when_backups_disabled() {
-        let (work, live, source, entries) = run_setup("late-after-revalidation");
+    fn consented_replace_disappearance_is_refused_during_revalidation() {
+        let (work, live, source, entries) = run_setup("replace-disappeared");
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("a.toml"), b"alpha = 1\n").unwrap();
+        let run = RestoreRun {
+            targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
+            work_dir: work.clone(),
+            source: &source,
+            retain_backup_dir: None,
+            unconsented_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut journal).unwrap();
+        let consented_plan = run.plan_entry("configs/tree").unwrap();
+        assert_eq!(consented_plan[0].action, PlannedAction::Replace);
+        fs::remove_dir_all(&live).unwrap();
+
+        let error = run
+            .install_entry("configs/tree", &consented_plan, &mut journal, &|_| Ok(()))
+            .expect_err("a disappeared Replace target must be plan drift");
+
+        assert!(matches!(
+            error,
+            RestoreError::PlanChanged {
+                ref consequences,
+                ..
+            } if consequences.iter().any(|change| {
+                change.path == "a.toml" && change.action == PlannedAction::Replace
+            })
+        ));
+        assert_eq!(journal.0["configs/tree"], RestoreState::Prepared);
+        assert!(
+            !live.exists(),
+            "refusal must not recreate the removed target"
+        );
+        assert_eq!(
+            fs::read(work.join("tmp/configs_tree/a.toml")).unwrap(),
+            b"alpha = 2\n",
+            "refusal must leave the prepared replacement unswapped"
+        );
+        assert!(!work.join("undo/configs_tree").exists());
+    }
+
+    #[test]
+    fn consented_delete_disappearance_is_refused_during_revalidation() {
+        let (work, live, source, entries) = run_setup("delete-disappeared");
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("a.toml"), b"alpha = 1\n").unwrap();
+        fs::write(live.join("obsolete.log"), b"consented delete").unwrap();
+        let run = RestoreRun {
+            targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
+            work_dir: work.clone(),
+            source: &source,
+            retain_backup_dir: None,
+            unconsented_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut journal).unwrap();
+        let consented_plan = run.plan_entry("configs/tree").unwrap();
+        assert!(consented_plan.iter().any(|change| {
+            change.path == "obsolete.log" && change.action == PlannedAction::Delete
+        }));
+        fs::remove_file(live.join("obsolete.log")).unwrap();
+
+        let error = run
+            .install_entry("configs/tree", &consented_plan, &mut journal, &|_| Ok(()))
+            .expect_err("a disappeared Delete target must be plan drift");
+
+        assert!(matches!(
+            error,
+            RestoreError::PlanChanged {
+                ref consequences,
+                ..
+            } if consequences.iter().any(|change| {
+                change.path == "obsolete.log" && change.action == PlannedAction::Delete
+            })
+        ));
+        assert_eq!(journal.0["configs/tree"], RestoreState::Prepared);
+        assert_eq!(fs::read(live.join("a.toml")).unwrap(), b"alpha = 1\n");
+        assert!(!live.join("obsolete.log").exists());
+        assert!(work.join("tmp/configs_tree/a.toml").exists());
+        assert!(!work.join("undo/configs_tree").exists());
+    }
+
+    #[test]
+    fn disappearance_after_revalidation_does_not_publish_an_absence_marker() {
+        let (work, live, source, entries) = run_setup("replace-raced-away");
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("a.toml"), b"alpha = 1\n").unwrap();
+        let run = RestoreRun {
+            targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
+            work_dir: work.clone(),
+            source: &source,
+            retain_backup_dir: None,
+            unconsented_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut journal).unwrap();
+        let consented_plan = run.plan_entry("configs/tree").unwrap();
+
+        let error = run
+            .install_entry_with_handoff(
+                "configs/tree",
+                &consented_plan,
+                &mut journal,
+                || fs::remove_dir_all(&live).unwrap(),
+                &|_| Ok(()),
+            )
+            .expect_err("the parked preimage cannot claim a consented target was absent");
+
+        assert!(matches!(error, RestoreError::PlanChanged { .. }));
+        assert_eq!(journal.0["configs/tree"], RestoreState::RolledBack);
+        assert!(!live.exists(), "refusal must preserve the owner's deletion");
+        assert!(!work.join("undo/configs_tree").exists());
+        assert!(work.join("tmp/configs_tree/a.toml").exists());
+    }
+
+    #[test]
+    fn parked_preimage_requires_every_consented_present_node() {
+        let (work, live, source, entries) = run_setup("parked-missing-node");
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("a.toml"), b"alpha = 1\n").unwrap();
+        let run = RestoreRun {
+            targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
+            work_dir: work.clone(),
+            source: &source,
+            retain_backup_dir: None,
+            unconsented_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut journal).unwrap();
+        let consented_plan = run.plan_entry("configs/tree").unwrap();
+
+        let error = run
+            .install_entry_with_handoff(
+                "configs/tree",
+                &consented_plan,
+                &mut journal,
+                || fs::remove_file(live.join("a.toml")).unwrap(),
+                &|_| Ok(()),
+            )
+            .expect_err("every consented present node must be parked unchanged");
+
+        assert!(matches!(error, RestoreError::PlanChanged { .. }));
+        assert_eq!(journal.0["configs/tree"], RestoreState::RolledBack);
+        assert!(live.is_dir());
+        assert!(!live.join("a.toml").exists());
+        assert!(!work.join("undo/configs_tree").exists());
+        assert!(work.join("tmp/configs_tree/a.toml").exists());
+    }
+
+    #[test]
+    fn parked_preimage_refuses_nodes_outside_the_consented_plan() {
+        let (work, live, source, entries) = run_setup("parked-extra-node");
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("a.toml"), b"alpha = 1\n").unwrap();
+        let run = RestoreRun {
+            targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
+            work_dir: work.clone(),
+            source: &source,
+            retain_backup_dir: None,
+            unconsented_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut journal).unwrap();
+        let consented_plan = run.plan_entry("configs/tree").unwrap();
+
+        let error = run
+            .install_entry_with_handoff(
+                "configs/tree",
+                &consented_plan,
+                &mut journal,
+                || fs::write(live.join("late.txt"), b"late owner write").unwrap(),
+                &|_| Ok(()),
+            )
+            .expect_err("every parked node must have been covered by consent");
+
+        assert!(matches!(error, RestoreError::PlanChanged { .. }));
+        assert_eq!(journal.0["configs/tree"], RestoreState::RolledBack);
+        assert_eq!(
+            fs::read(live.join("late.txt")).unwrap(),
+            b"late owner write"
+        );
+        assert!(!work.join("undo/configs_tree").exists());
+        assert!(work.join("tmp/configs_tree/a.toml").exists());
+    }
+
+    #[test]
+    fn late_write_after_preimage_binding_is_retained_when_backups_disabled() {
+        let (work, live, source, entries) = run_setup("late-after-binding");
         fs::create_dir_all(&live).unwrap();
         fs::write(live.join("a.toml"), b"alpha = 2\n").unwrap();
         let safety_backups = tempdir("late-safety-backups").join("restore-backups");
@@ -1655,26 +2017,29 @@ mod tests {
         let consented_plan = run.plan_entry("configs/tree").unwrap();
         assert_eq!(consented_plan[0].action, PlannedAction::Unchanged);
 
-        let outcome = run
-            .install_entry_with_handoff(
-                "configs/tree",
-                &consented_plan,
-                &mut journal,
-                || fs::write(live.join("late.txt"), b"raced after revalidation").unwrap(),
-                &|_| Ok(()),
-            )
-            .unwrap();
+        let undo = run.undo_root("configs/tree").unwrap();
+        fs::create_dir_all(undo.parent().unwrap()).unwrap();
+        journal.record("configs/tree", RestoreState::Installing);
+        fs::rename(&live, &undo).unwrap();
+        assert!(preimage_mismatches("configs/tree", &undo, &consented_plan)
+            .unwrap()
+            .is_empty());
+        fs::write(undo.join("late.txt"), b"raced after preimage binding").unwrap();
+        fs::rename(run.temp_root("configs/tree").unwrap(), &live).unwrap();
+        journal.record("configs/tree", RestoreState::Committed);
 
-        assert_eq!(journal.0["configs/tree"], RestoreState::Committed);
+        let outcome = run.recover(&consented_plan, &mut journal).unwrap();
         assert_eq!(fs::read(live.join("a.toml")).unwrap(), b"alpha = 2\n");
         let retained = outcome
             .retained_unconsented_data
+            .into_iter()
+            .next()
             .expect("the commit guard must retain a changed undo tree");
         assert_eq!(retained.path, safety_backups.join("configs_tree"));
         assert_eq!(retained.unconsented_paths, vec!["late.txt".to_string()]);
         assert_eq!(
             fs::read(retained.path.join("late.txt")).unwrap(),
-            b"raced after revalidation",
+            b"raced after preimage binding",
             "the late file must survive keep-backup-disabled commit with its contents intact"
         );
         assert!(!work.join("undo/configs_tree").exists());
@@ -1802,6 +2167,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn installing_recovery_preserves_live_tree_when_swap_completion_is_ambiguous() {
+        let (work, live, source, entries) = run_setup("installing-ambiguous-live");
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("a.toml"), b"alpha = 1\n").unwrap();
+        let run = RestoreRun {
+            targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
+            work_dir: work,
+            source: &source,
+            retain_backup_dir: None,
+            unconsented_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut journal).unwrap();
+        let consented_plan = run.plan_entry("configs/tree").unwrap();
+        let undo = run.undo_root("configs/tree").unwrap();
+        fs::create_dir_all(undo.parent().unwrap()).unwrap();
+        journal.record("configs/tree", RestoreState::Installing);
+        fs::rename(&live, &undo).unwrap();
+        fs::rename(run.temp_root("configs/tree").unwrap(), &live).unwrap();
+        fs::write(live.join("owner-write.log"), b"new data after restart").unwrap();
+
+        let recovery = run.recover(&consented_plan, &mut journal);
+
+        assert!(matches!(
+            recovery,
+            Err(RestoreError::AmbiguousRollback { .. })
+        ));
+        assert_eq!(journal.0["configs/tree"], RestoreState::Installing);
+        assert_eq!(
+            fs::read(live.join("owner-write.log")).unwrap(),
+            b"new data after restart"
+        );
+        assert_eq!(fs::read(undo.join("a.toml")).unwrap(), b"alpha = 1\n");
+    }
+
     /// Streaming reassembly: a multi-chunk item restores byte-exact,
     /// and a corrupt chunk leaves NO partial file in the temp tree
     /// (nothing to install). The item is large enough that the old
@@ -1922,6 +2323,55 @@ mod tests {
         let rolled = run.recover(&[], &mut j).unwrap();
         assert_eq!(rolled.rolled_back, vec!["configs/tree".to_string()]);
         assert_eq!(fs::read(live.join("a.toml")).unwrap(), b"alpha = 1\n");
+    }
+
+    #[test]
+    fn ambiguous_absence_recovery_preserves_owner_writes_in_the_live_tree() {
+        let (work, live, source, entries) = run_setup("ambiguous-absence-recovery");
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("a.toml"), b"alpha = 1\n").unwrap();
+        let run = RestoreRun {
+            targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
+            work_dir: work,
+            source: &source,
+            retain_backup_dir: None,
+            unconsented_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut journal).unwrap();
+        let consented_plan = run.plan_entry("configs/tree").unwrap();
+        assert_eq!(consented_plan[0].action, PlannedAction::Replace);
+
+        fs::remove_dir_all(&live).unwrap();
+        journal.record("configs/tree", RestoreState::Installing);
+        fs::create_dir_all(run.undo_root("configs/tree").unwrap().parent().unwrap()).unwrap();
+        run.publish_absent_undo("configs/tree", |_| Ok(())).unwrap();
+        fs::rename(run.temp_root("configs/tree").unwrap(), &live).unwrap();
+        journal.record("configs/tree", RestoreState::Installed);
+        fs::write(live.join("owner-write.log"), b"written after the crash").unwrap();
+
+        let recovery = run.recover(&consented_plan, &mut journal);
+
+        assert!(matches!(
+            recovery,
+            Err(RestoreError::AmbiguousRollback { .. })
+        ));
+        assert_eq!(journal.0["configs/tree"], RestoreState::Installed);
+        assert_eq!(
+            fs::read(live.join("owner-write.log")).unwrap(),
+            b"written after the crash",
+            "ambiguous rollback must retain owner data written into the installed tree"
+        );
+        assert_eq!(
+            fs::read(live.join("a.toml")).unwrap(),
+            b"alpha = 2\n",
+            "refusing ambiguous rollback must leave the current live tree intact"
+        );
+        assert!(run
+            .undo_root("configs/tree")
+            .unwrap()
+            .join(ABSENT_MARKER)
+            .exists());
     }
 
     /// F21: hostile manifest paths abort before any byte lands.
@@ -2073,13 +2523,15 @@ mod tests {
         };
         let mut j = MemJournal(BTreeMap::new());
         run.prepare(&entries, &mut j).unwrap();
-        let err = run.install_entry(
-            "configs/tree",
-            &run.plan_entry("configs/tree").unwrap(),
-            &mut j,
-            &|_| Err("hook: no".into()),
-        );
-        assert!(err.is_err());
+        let consented_plan = run.plan_entry("configs/tree").unwrap();
+        assert!(consented_plan
+            .iter()
+            .all(|change| change.target_fingerprint.is_none()));
+        let err = run.install_entry("configs/tree", &consented_plan, &mut j, &|installed| {
+            assert_eq!(fs::read(installed.join("a.toml")).unwrap(), b"alpha = 2\n");
+            Err("hook: no".into())
+        });
+        assert!(matches!(err, Err(RestoreError::ValidationFailed(_))));
         assert_eq!(j.0["configs/tree"], RestoreState::RolledBack);
         assert!(!live.exists(), "rollback of an absent-before entry deletes");
     }

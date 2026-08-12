@@ -17190,7 +17190,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn startup_reclaims_prepared_sibling_and_recovers_installing_entry() {
+    async fn startup_reclaims_prepared_sibling_and_retains_ambiguous_installing_trees() {
         let restore_id = [0xA5; 16];
         let (path, descriptor, live_entry) =
             startup_restore_fixture(restore_id, "installing", true, true);
@@ -17207,11 +17207,12 @@ mod tests {
             b"pre-restore data"
         );
 
-        drive_production_startup(&descriptor).await;
+        let error = production_startup_result(&descriptor).await.unwrap_err();
 
+        assert!(error.to_string().contains("AmbiguousRollback"));
         assert!(
             !prepared_temp_root.exists(),
-            "startup must reclaim the Prepared sibling's entire decrypted temp tree"
+            "startup may reclaim an independent Prepared sibling before recovery refuses"
         );
         assert!(
             !live_entry.parent().unwrap().join("secrets_second").exists(),
@@ -17219,12 +17220,13 @@ mod tests {
         );
         assert_eq!(
             std::fs::read(live_entry.join("data.bin")).unwrap(),
-            b"pre-restore data",
-            "the Installing sibling must still roll back to its parked original"
+            b"restored data",
+            "Installing does not prove whether this live tree came from the swap or an owner"
         );
-        assert!(
-            !installing_undo.exists(),
-            "successful rollback must return the parked original to the live tree"
+        assert_eq!(
+            std::fs::read(installing_undo.join("data.bin")).unwrap(),
+            b"pre-restore data",
+            "ambiguous recovery must retain the parked original beside the live tree"
         );
         let _ = std::fs::remove_dir_all(path);
     }
