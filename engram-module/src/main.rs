@@ -89,6 +89,8 @@ struct RestoreJournalDetail {
     paths: Option<Vec<String>>,
     target_root: PathBuf,
     keep_backup: bool,
+    #[serde(default)]
+    consented_plan: Vec<engram_core::restore::PlannedChange>,
 }
 
 /// Store-backed §9 restore journal: every state lands durably in the
@@ -104,6 +106,7 @@ struct StartupRecoverySource;
 struct RecoveredRestoreRun {
     restore_id: [u8; 16],
     rolled_back: Vec<String>,
+    retained_unconsented_data: Vec<engram_core::restore::RetainedUnconsentedData>,
 }
 
 fn validate_restore_journal_rows(
@@ -9878,14 +9881,16 @@ impl EngramState {
                 targets,
                 work_dir,
                 source: &source,
-                retain_backup_dir: detail.keep_backup.then_some(backup_dir),
+                retain_backup_dir: detail.keep_backup.then_some(backup_dir.clone()),
+                unconsented_backup_dir: Some(backup_dir),
             };
             let mut journal = StoreJournal {
                 store,
                 restore_id,
                 detail,
             };
-            let rolled_back = run.recover(&mut journal).map_err(|error| {
+            let recovery_plan = journal.detail.consented_plan.clone();
+            let outcome = run.recover(&recovery_plan, &mut journal).map_err(|error| {
                 ModuleError::Message(format!(
                     "recover restore run {}: {error:?}",
                     hex16(&restore_id)
@@ -9893,7 +9898,8 @@ impl EngramState {
             })?;
             recovered.push(RecoveredRestoreRun {
                 restore_id,
-                rolled_back,
+                rolled_back: outcome.rolled_back,
+                retained_unconsented_data: outcome.retained_unconsented_data,
             });
         }
         Ok(recovered)
@@ -10744,6 +10750,9 @@ impl EngramState {
         //   overwrite:true unlocks).
         // - keepBackup: true → pre-restore state retained under
         //   restore-backups/<restore-id>/ even after success.
+        // - final revalidation refuses destructive target drift before Installing.
+        // - commit retains an undo tree that contains content outside the
+        //   consented plan, even when keepBackup is false.
         let dry_run = params["dryRun"].as_bool().unwrap_or(false);
         let overwrite = params["overwrite"].as_bool().unwrap_or(false);
         let keep_backup = params["keepBackup"].as_bool().unwrap_or(true);
@@ -10755,6 +10764,7 @@ impl EngramState {
             work_dir: kf.data_dir().join("restore").join(&restore_hex),
             source: &source,
             retain_backup_dir: keep_backup.then(|| backup_dir.clone()),
+            unconsented_backup_dir: Some(backup_dir.clone()),
         };
         let mut work_cleanup = ProvisionalDirectory::new(run.work_dir.clone());
         let mut journal = StoreJournal {
@@ -10764,6 +10774,7 @@ impl EngramState {
                 paths: requested_paths.clone(),
                 target_root: target_root.into(),
                 keep_backup,
+                consented_plan: Vec::new(),
             },
         };
 
@@ -10800,6 +10811,18 @@ impl EngramState {
                     .map_err(|e| ("restore_failed".to_string(), format!("plan: {e:?}")))?,
             );
         }
+        journal.detail.consented_plan.clone_from(&plan);
+        // Rewrite Prepared rows with the consented plan before any entry can
+        // reach Installing. Crash recovery can then distinguish an interrupted
+        // normal commit from an undo tree that must be retained for safety.
+        for entry in &entries {
+            engram_core::restore::RestoreJournal::record(
+                &mut journal,
+                &entry.entry_id,
+                engram_core::restore::RestoreState::Prepared,
+            );
+        }
+
         let plan_json: Vec<serde_json::Value> = plan
             .iter()
             .map(|c| {
@@ -10876,19 +10899,48 @@ impl EngramState {
         }
 
         let mut installed = Vec::new();
-        // Installing is the durable handoff: from its first journal transition,
-        // the work directory may hold the only pre-restore copy while recovery
-        // repairs an interrupted swap. Disarm immediately before that transition
-        // so every earlier return still removes prepared plaintext.
-        work_cleanup.disarm();
+        let mut retained_unconsented_data = Vec::new();
         for entry in &entries {
-            run.install_entry(&entry.entry_id, &mut journal, &|_| Ok(()))
-                .map_err(|e| {
-                    (
+            // Installing is the durable handoff: from its first journal
+            // transition, the work directory may hold the only pre-restore copy
+            // while recovery repairs an interrupted swap. The core invokes this
+            // handoff only after final revalidation and immediately before the
+            // Installing record, so every earlier refusal removes prepared plaintext.
+            let outcome = run
+                .install_entry_with_handoff(
+                    &entry.entry_id,
+                    &plan,
+                    &mut journal,
+                    || work_cleanup.disarm(),
+                    &|_| Ok(()),
+                )
+                .map_err(|e| match e {
+                    engram_core::restore::RestoreError::PlanChanged {
+                        entry_id,
+                        consequences,
+                    } => (
+                        "restore_plan_changed".to_string(),
+                        format!(
+                            "restore target changed after consent for {entry_id}; refusing before installation: {}",
+                            consequences
+                                .iter()
+                                .map(|change| format!("{}:{:?}", change.path, change.action))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    ),
+                    other => (
                         "restore_failed".to_string(),
-                        format!("install {}: {e:?}", entry.entry_id),
-                    )
+                        format!("install {}: {other:?}", entry.entry_id),
+                    ),
                 })?;
+            if let Some(retained) = outcome.retained_unconsented_data {
+                retained_unconsented_data.push(json!({
+                    "entry": retained.entry_id,
+                    "path": retained.path,
+                    "unconsentedPaths": retained.unconsented_paths,
+                }));
+            }
             installed.push(entry.entry_id.clone());
         }
 
@@ -10900,7 +10952,12 @@ impl EngramState {
                     "plan": plan_json,
                     "report": report,
                     "preRestoreBackup": keep_backup.then(|| backup_dir.to_string_lossy().into_owned()),
-                    "detail": "restored; §9 journal in the module store",
+                    "retainedUnconsentedData": retained_unconsented_data,
+                    "detail": if retained_unconsented_data.is_empty() {
+                        "restored; §9 journal in the module store"
+                    } else {
+                        "restored; unconsented pre-restore data retained at the reported path"
+                    },
                 }),
                 requested_paths.as_deref(),
             ),
@@ -11772,6 +11829,14 @@ where
             hex16(&recovered.restore_id),
             recovered.rolled_back.join(", ")
         );
+        for retained in recovered.retained_unconsented_data {
+            eprintln!(
+                "engram: retained unconsented restore data for {} at {} (paths: {})",
+                retained.entry_id,
+                retained.path.display(),
+                retained.unconsented_paths.join(", ")
+            );
+        }
     }
     for path in state.reclaim_prepared_restore_entry_temp_dirs() {
         eprintln!(
@@ -16658,6 +16723,7 @@ mod tests {
                     paths: None,
                     target_root: path.join("restore-target"),
                     keep_backup: true,
+                    consented_plan: Vec::new(),
                 })
                 .unwrap(),
             )

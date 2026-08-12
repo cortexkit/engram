@@ -850,10 +850,12 @@ mod tests {
             work_dir: root.join(format!("{label}-work")),
             source,
             retain_backup_dir: None,
+            unconsented_backup_dir: None,
         };
         let mut journal = TestRestoreJournal(BTreeMap::new());
         run.prepare(entries, &mut journal).unwrap();
-        run.install_entry(entry_id, &mut journal, &|_| Ok(()))
+        let plan = run.plan_entry(entry_id).unwrap();
+        run.install_entry(entry_id, &plan, &mut journal, &|_| Ok(()))
             .unwrap();
         assert_eq!(journal.0[entry_id], RestoreState::Committed);
         live.join("db")
@@ -1641,6 +1643,7 @@ mod tests {
                 work_dir: tmp.join(format!("{label}-work")),
                 source: &source,
                 retain_backup_dir: None,
+                unconsented_backup_dir: None,
             };
             let mut journal = TestRestoreJournal(BTreeMap::new());
             let error = run

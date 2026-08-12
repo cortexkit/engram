@@ -90,6 +90,12 @@ pub enum RestoreError {
         first: String,
         second: String,
     },
+    /// The target gained a destructive consequence after the caller consented
+    /// to the original plan. Installation has not started when this is returned.
+    PlanChanged {
+        entry_id: String,
+        consequences: Vec<PlannedChange>,
+    },
     /// The offline validation hook rejected the installed entry.
     ValidationFailed(String),
 }
@@ -398,8 +404,12 @@ pub struct RestoreRun<'a> {
     /// COMMITTED keeps the pre-restore state: the undo dir moves to
     /// this directory (named per entry) instead of being deleted — a
     /// successful restore stays reversible until the caller's own
-    /// retention drops the backup. None = classic drop-at-commit.
+    /// retention drops the backup.
     pub retain_backup_dir: Option<PathBuf>,
+    /// Even when normal backup retention is disabled, an undo tree that does
+    /// not match the consented plan moves here instead of being deleted. When
+    /// absent, the guarded tree remains in `work_dir/undo`.
+    pub unconsented_backup_dir: Option<PathBuf>,
 }
 
 fn entry_temp_root(work_dir: &Path, entry_id: &str) -> Result<PathBuf, RestoreError> {
@@ -431,15 +441,20 @@ pub fn reclaim_prepared_temp_root(
 }
 
 /// One planned file action, dry-run output (nothing was written).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct PlannedChange {
     pub entry_id: String,
     pub path: String,
     pub action: PlannedAction,
     pub bytes: u64,
+    /// Fingerprint of the live node's kind and bytes, so a file and symlink
+    /// with the same text do not compare equal. `None` means it was absent.
+    #[serde(default)]
+    pub target_fingerprint: Option<[u8; 32]>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PlannedAction {
     /// Path absent at the target — restore adds it.
     Add,
@@ -449,6 +464,90 @@ pub enum PlannedAction {
     Delete,
     /// Path exists byte-identical — restore rewrites the same bytes.
     Unchanged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetainedUnconsentedData {
+    pub entry_id: String,
+    pub path: PathBuf,
+    pub unconsented_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstallOutcome {
+    pub retained_unconsented_data: Option<RetainedUnconsentedData>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecoveryOutcome {
+    pub rolled_back: Vec<String>,
+    pub retained_unconsented_data: Vec<RetainedUnconsentedData>,
+}
+
+fn new_destructive_consequences(
+    entry_id: &str,
+    consented_plan: &[PlannedChange],
+    current_plan: &[PlannedChange],
+) -> Vec<PlannedChange> {
+    let consented = consented_plan
+        .iter()
+        .filter(|change| change.entry_id == entry_id)
+        .map(|change| (change.path.as_str(), change))
+        .collect::<BTreeMap<_, _>>();
+    current_plan
+        .iter()
+        .filter(|change| {
+            matches!(
+                change.action,
+                PlannedAction::Replace | PlannedAction::Delete
+            )
+        })
+        .filter(|change| {
+            !consented.get(change.path.as_str()).is_some_and(|original| {
+                original.action == change.action
+                    && original.target_fingerprint == change.target_fingerprint
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+struct PathFingerprint {
+    digest: [u8; 32],
+    bytes: u64,
+}
+
+fn fingerprint_bytes(domain: &[u8], content: &[u8]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(domain);
+    hasher.update(content);
+    *hasher.finalize().as_bytes()
+}
+
+fn fingerprint_path(path: &Path) -> std::io::Result<Option<PathFingerprint>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let (domain, content) = if metadata.file_type().is_symlink() {
+        (
+            b"symlink\0".as_slice(),
+            fs::read_link(path)?.into_os_string().into_encoded_bytes(),
+        )
+    } else if metadata.is_file() {
+        (b"file\0".as_slice(), fs::read(path)?)
+    } else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "restore plans support only files and symlinks beneath an entry",
+        ));
+    };
+    Ok(Some(PathFingerprint {
+        digest: fingerprint_bytes(domain, &content),
+        bytes: content.len() as u64,
+    }))
 }
 
 impl RestoreRun<'_> {
@@ -574,9 +673,25 @@ impl RestoreRun<'_> {
     pub fn install_entry(
         &self,
         entry_id: &str,
+        consented_plan: &[PlannedChange],
         journal: &mut dyn RestoreJournal,
         offline_validate: &dyn Fn(&Path) -> Result<(), String>,
-    ) -> Result<(), RestoreError> {
+    ) -> Result<InstallOutcome, RestoreError> {
+        self.install_entry_with_handoff(entry_id, consented_plan, journal, || {}, offline_validate)
+    }
+
+    /// The handoff runs after final plan validation but before the durable
+    /// `Installing` transition. Production uses it only to stop provisional
+    /// cleanup; tests use it to prove the commit-time guard covers the remaining
+    /// external-writer race.
+    pub fn install_entry_with_handoff(
+        &self,
+        entry_id: &str,
+        consented_plan: &[PlannedChange],
+        journal: &mut dyn RestoreJournal,
+        before_installing: impl FnOnce(),
+        offline_validate: &dyn Fn(&Path) -> Result<(), String>,
+    ) -> Result<InstallOutcome, RestoreError> {
         let tmp = self.temp_root(entry_id)?;
         let undo = self.undo_root(entry_id)?;
         let live = self
@@ -584,6 +699,21 @@ impl RestoreRun<'_> {
             .get(entry_id)
             .ok_or_else(|| RestoreError::ValidationFailed(format!("{entry_id}: no target")))?
             .clone();
+
+        // Revalidate while the live tree is still untouched. Equality of the
+        // complete plan would reject harmless drift such as an externally
+        // removed file changing Replace to Add. Instead, every destructive
+        // consequence that exists now must have the same action and target
+        // fingerprint in the consented plan.
+        let current_plan = self.plan_entry(entry_id)?;
+        let consequences = new_destructive_consequences(entry_id, consented_plan, &current_plan);
+        if !consequences.is_empty() {
+            return Err(RestoreError::PlanChanged {
+                entry_id: entry_id.to_string(),
+                consequences,
+            });
+        }
+        before_installing();
 
         // INTENT BEFORE MUTATION (§9): record Installing while the
         // live tree is still untouched, so a crash ANYWHERE in the swap
@@ -596,16 +726,20 @@ impl RestoreRun<'_> {
         if let Some(parent) = undo.parent() {
             fs::create_dir_all(parent)?;
         }
-        match fs::metadata(&live) {
-            Ok(_) => fs::rename(&live, &undo)?,
+        let original_was_absent = match fs::metadata(&live) {
+            Ok(_) => {
+                fs::rename(&live, &undo)?;
+                false
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 // A present original needs one atomic rename, but absence needs a
                 // directory plus its marker. Publish both with one atomic rename so
                 // observing `undo` always means the marker is complete.
                 self.publish_absent_undo(entry_id, |_| Ok(()))?;
+                true
             }
             Err(source) => return Err(RestoreError::TargetRead { path: live, source }),
-        }
+        };
         if let Some(parent) = live.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -636,8 +770,13 @@ impl RestoreRun<'_> {
         // restore's correctness, so it runs after the commit record and is
         // finished by recovery if it is interrupted.
         journal.record(entry_id, RestoreState::Committed);
-        self.finish_commit(entry_id)?;
-        Ok(())
+        Ok(InstallOutcome {
+            retained_unconsented_data: self.finish_commit(
+                entry_id,
+                Some(consented_plan),
+                Some(original_was_absent),
+            )?,
+        })
     }
 
     fn publish_absent_undo(
@@ -661,33 +800,113 @@ impl RestoreRun<'_> {
         Ok(())
     }
 
-    /// Retire the undo tree for a committed entry: keep the pre-restore state
-    /// when a backup dir is configured (a successful restore stays
-    /// reversible), drop it otherwise. The was-absent marker travels with it,
-    /// so a manual un-restore knows the target should be DELETED.
+    /// Retire the undo tree for a committed entry. Configured backups retain it
+    /// unconditionally. Without normal retention, delete it only when every
+    /// displaced node still matches content covered by the consented plan.
     ///
     /// Idempotent, because it runs both at commit time and from recovery: an
-    /// already-retired undo tree is a no-op, and a `kept` left by an earlier
-    /// interrupted attempt is replaced by the tree currently parked in undo.
-    fn finish_commit(&self, entry_id: &str) -> Result<(), RestoreError> {
+    /// already-retired undo tree is a no-op. If safety retention cannot use its
+    /// configured destination because it already exists, the undo tree remains
+    /// reachable in the work directory and that exact path is reported.
+    fn finish_commit(
+        &self,
+        entry_id: &str,
+        consented_plan: Option<&[PlannedChange]>,
+        original_was_absent: Option<bool>,
+    ) -> Result<Option<RetainedUnconsentedData>, RestoreError> {
         let undo = self.undo_root(entry_id)?;
         if !undo.exists() {
-            return Ok(());
+            return Ok(None);
         }
-        match &self.retain_backup_dir {
-            Some(dir) => {
-                let kept = entry_child_root(dir, entry_id)?;
+        if let Some(dir) = &self.retain_backup_dir {
+            let kept = entry_child_root(dir, entry_id)?;
+            if let Some(parent) = kept.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if kept.exists() {
+                fs::remove_dir_all(&kept)?;
+            }
+            fs::rename(&undo, &kept)?;
+            return Ok(None);
+        }
+
+        let unconsented_paths =
+            self.unconsented_undo_paths(entry_id, consented_plan, original_was_absent)?;
+        if unconsented_paths.is_empty() {
+            fs::remove_dir_all(&undo)?;
+            return Ok(None);
+        }
+
+        let retained = if let Some(dir) = &self.unconsented_backup_dir {
+            let kept = entry_child_root(dir, entry_id)?;
+            if kept.exists() {
+                // Never make room by deleting one safety copy for another. The
+                // still-journaled undo path remains durable and reportable.
+                undo.clone()
+            } else {
                 if let Some(parent) = kept.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                if kept.exists() {
-                    fs::remove_dir_all(&kept)?;
-                }
                 fs::rename(&undo, &kept)?;
+                kept
             }
-            None => fs::remove_dir_all(&undo)?,
+        } else {
+            undo
+        };
+        Ok(Some(RetainedUnconsentedData {
+            entry_id: entry_id.to_string(),
+            path: retained,
+            unconsented_paths,
+        }))
+    }
+
+    fn unconsented_undo_paths(
+        &self,
+        entry_id: &str,
+        consented_plan: Option<&[PlannedChange]>,
+        original_was_absent: Option<bool>,
+    ) -> Result<Vec<String>, RestoreError> {
+        let undo = self.undo_root(entry_id)?;
+        if original_was_absent == Some(true) {
+            return Ok(Vec::new());
         }
-        Ok(())
+        let consented = consented_plan
+            .into_iter()
+            .flatten()
+            .filter(|change| change.entry_id == entry_id)
+            .map(|change| (change.path.as_str(), change))
+            .collect::<BTreeMap<_, _>>();
+        let mut unconsented = Vec::new();
+        let mut stack = vec![undo.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir)? {
+                let path = entry?.path();
+                let metadata = fs::symlink_metadata(&path)?;
+                if metadata.is_dir() && !metadata.file_type().is_symlink() {
+                    stack.push(path);
+                    continue;
+                }
+                let rel = path
+                    .strip_prefix(&undo)
+                    .expect("undo traversal stays beneath its entry root")
+                    .to_string_lossy()
+                    .into_owned();
+                let fingerprint =
+                    fingerprint_path(&path).map_err(|source| RestoreError::TargetRead {
+                        path: path.clone(),
+                        source,
+                    })?;
+                let covered = consented.get(rel.as_str()).is_some_and(|change| {
+                    change.target_fingerprint.is_some()
+                        && fingerprint.map(|value| value.digest) == change.target_fingerprint
+                });
+                if !covered {
+                    unconsented.push(rel);
+                }
+            }
+        }
+        unconsented.sort();
+        Ok(unconsented)
     }
 
     /// DRY RUN: compare the PREPARED temp tree against the live target
@@ -716,28 +935,28 @@ impl RestoreRun<'_> {
                     .to_string_lossy()
                     .into_owned();
                 prepared_paths.insert(rel.clone());
-                let staged = fs::read(&path)?;
+                let staged_fingerprint = fingerprint_path(&path)
+                    .map_err(RestoreError::Io)?
+                    .expect("prepared traversal yielded an existing file or symlink");
                 let target = live.join(&rel);
-                let action = match fs::read(&target) {
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        PlannedAction::Add
-                    }
-                    Err(source) => {
-                        return Err(RestoreError::TargetRead {
-                            path: target,
-                            source,
-                        })
-                    }
-                    Ok(existing) if blake3::hash(&existing) == blake3::hash(&staged) => {
+                let target_fingerprint =
+                    fingerprint_path(&target).map_err(|source| RestoreError::TargetRead {
+                        path: target.clone(),
+                        source,
+                    })?;
+                let action = match target_fingerprint {
+                    None => PlannedAction::Add,
+                    Some(existing) if existing.digest == staged_fingerprint.digest => {
                         PlannedAction::Unchanged
                     }
-                    Ok(_) => PlannedAction::Replace,
+                    Some(_) => PlannedAction::Replace,
                 };
                 plan.push(PlannedChange {
                     entry_id: entry_id.to_string(),
                     path: rel,
                     action,
-                    bytes: staged.len() as u64,
+                    bytes: staged_fingerprint.bytes,
+                    target_fingerprint: target_fingerprint.map(|value| value.digest),
                 });
             }
         }
@@ -778,11 +997,17 @@ impl RestoreRun<'_> {
                     if prepared_paths.contains(&rel) {
                         continue;
                     }
+                    let fingerprint =
+                        fingerprint_path(&path).map_err(|source| RestoreError::TargetRead {
+                            path: path.clone(),
+                            source,
+                        })?;
                     plan.push(PlannedChange {
                         entry_id: entry_id.to_string(),
                         path: rel,
                         action: PlannedAction::Delete,
-                        bytes: fs::symlink_metadata(&path)?.len(),
+                        bytes: fingerprint.map_or(0, |value| value.bytes),
+                        target_fingerprint: fingerprint.map(|value| value.digest),
                     });
                 }
             }
@@ -843,32 +1068,37 @@ impl RestoreRun<'_> {
     }
 
     /// Crash recovery (§9): every entry past INSTALLED but short of
-    /// COMMITTED rolls back by default. Returns the rolled-back ids.
-    ///
-    /// A COMMITTED entry is never rolled back -- its content is live,
-    /// digest-verified and validated -- but its undo tree may still be parked
-    /// if the crash landed between the commit record and the tree's
-    /// retirement. Finishing that retirement here is what keeps the retained
-    /// pre-restore backup in its documented place instead of stranded, so a
-    /// later restore of the same entry cannot mistake a stale parked tree for
-    /// the current original.
-    pub fn recover(&self, journal: &mut dyn RestoreJournal) -> Result<Vec<String>, RestoreError> {
+    /// COMMITTED rolls back by default. A committed entry is never rolled back,
+    /// but an interrupted undo retirement is completed. A legacy run whose
+    /// journal lacks a consented plan conservatively retains non-empty undo
+    /// content rather than guessing that deletion is safe.
+    pub fn recover(
+        &self,
+        consented_plan: &[PlannedChange],
+        journal: &mut dyn RestoreJournal,
+    ) -> Result<RecoveryOutcome, RestoreError> {
         let states = journal.states();
         validate_restore_entry_ids(states.keys().map(String::as_str))?;
-        let mut rolled = Vec::new();
+        let mut outcome = RecoveryOutcome::default();
         for (entry_id, state) in states {
             match state {
                 RestoreState::Installing
                 | RestoreState::Installed
                 | RestoreState::ValidatedOffline => {
                     self.rollback_entry(&entry_id, journal)?;
-                    rolled.push(entry_id);
+                    outcome.rolled_back.push(entry_id);
                 }
-                RestoreState::Committed => self.finish_commit(&entry_id)?,
+                RestoreState::Committed => {
+                    if let Some(retained) =
+                        self.finish_commit(&entry_id, Some(consented_plan), None)?
+                    {
+                        outcome.retained_unconsented_data.push(retained);
+                    }
+                }
                 RestoreState::Prepared | RestoreState::RolledBack => {}
             }
         }
-        Ok(rolled)
+        Ok(outcome)
     }
 
     fn temp_root(&self, entry_id: &str) -> Result<PathBuf, RestoreError> {
@@ -1132,6 +1362,7 @@ mod tests {
             work_dir: work.clone(),
             source: &PanicSource,
             retain_backup_dir: None,
+            unconsented_backup_dir: None,
         };
         let mut journal = MemJournal(BTreeMap::new());
 
@@ -1173,6 +1404,7 @@ mod tests {
             work_dir: work.clone(),
             source: &PanicSource,
             retain_backup_dir: None,
+            unconsented_backup_dir: None,
         };
         let mut journal = MemJournal(BTreeMap::new());
 
@@ -1219,6 +1451,7 @@ mod tests {
             work_dir: work.clone(),
             source: &PanicSource,
             retain_backup_dir: None,
+            unconsented_backup_dir: None,
         };
         let mut journal = MemJournal(BTreeMap::new());
 
@@ -1267,12 +1500,18 @@ mod tests {
             work_dir: work,
             source: &source,
             retain_backup_dir: None,
+            unconsented_backup_dir: None,
         };
         let mut journal = MemJournal(BTreeMap::new());
 
         run.prepare(&entries, &mut journal).unwrap();
-        run.install_entry("prefix/control", &mut journal, &|_| Ok(()))
-            .unwrap();
+        run.install_entry(
+            "prefix/control",
+            &run.plan_entry("prefix/control").unwrap(),
+            &mut journal,
+            &|_| Ok(()),
+        )
+        .unwrap();
 
         assert_eq!(journal.0["prefix/control"], RestoreState::Committed);
         assert_eq!(fs::read(live.join("a/b.txt")).unwrap(), b"one");
@@ -1340,16 +1579,134 @@ mod tests {
             work_dir: work.clone(),
             source: &source,
             retain_backup_dir: None,
+            unconsented_backup_dir: None,
         };
         let mut j = MemJournal(BTreeMap::new());
         let report = run.prepare(&entries, &mut j).unwrap();
         assert!(report.is_empty());
-        run.install_entry("configs/tree", &mut j, &|_| Ok(()))
-            .unwrap();
+        run.install_entry(
+            "configs/tree",
+            &run.plan_entry("configs/tree").unwrap(),
+            &mut j,
+            &|_| Ok(()),
+        )
+        .unwrap();
 
         assert_eq!(j.0["configs/tree"], RestoreState::Committed);
         assert_eq!(fs::read(live.join("a.toml")).unwrap(), b"alpha = 2\n");
         assert!(!work.join("undo").join("configs_tree").exists());
+    }
+
+    #[test]
+    fn late_write_before_revalidation_refuses_and_preserves_original_target() {
+        let (work, live, source, entries) = run_setup("late-before-revalidation");
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("a.toml"), b"alpha = 2\n").unwrap();
+        let run = RestoreRun {
+            targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
+            work_dir: work,
+            source: &source,
+            retain_backup_dir: None,
+            unconsented_backup_dir: None,
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut journal).unwrap();
+        let consented_plan = run.plan_entry("configs/tree").unwrap();
+        assert_eq!(consented_plan[0].action, PlannedAction::Unchanged);
+        fs::write(live.join("late.txt"), b"written after planning").unwrap();
+
+        let error = run
+            .install_entry("configs/tree", &consented_plan, &mut journal, &|_| Ok(()))
+            .expect_err("a new destructive consequence must refuse before Installing");
+
+        assert!(matches!(
+            error,
+            RestoreError::PlanChanged {
+                ref consequences,
+                ..
+            } if consequences.iter().any(|change| {
+                change.path == "late.txt" && change.action == PlannedAction::Delete
+            })
+        ));
+        assert_eq!(journal.0["configs/tree"], RestoreState::Prepared);
+        assert_eq!(fs::read(live.join("a.toml")).unwrap(), b"alpha = 2\n");
+        assert_eq!(
+            fs::read(live.join("late.txt")).unwrap(),
+            b"written after planning",
+            "refusal must leave the late file present and byte-exact in the original target"
+        );
+    }
+
+    #[test]
+    fn late_write_after_revalidation_is_retained_when_backups_disabled() {
+        let (work, live, source, entries) = run_setup("late-after-revalidation");
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("a.toml"), b"alpha = 2\n").unwrap();
+        let safety_backups = tempdir("late-safety-backups").join("restore-backups");
+        let run = RestoreRun {
+            targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
+            work_dir: work.clone(),
+            source: &source,
+            retain_backup_dir: None,
+            unconsented_backup_dir: Some(safety_backups.clone()),
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut journal).unwrap();
+        let consented_plan = run.plan_entry("configs/tree").unwrap();
+        assert_eq!(consented_plan[0].action, PlannedAction::Unchanged);
+
+        let outcome = run
+            .install_entry_with_handoff(
+                "configs/tree",
+                &consented_plan,
+                &mut journal,
+                || fs::write(live.join("late.txt"), b"raced after revalidation").unwrap(),
+                &|_| Ok(()),
+            )
+            .unwrap();
+
+        assert_eq!(journal.0["configs/tree"], RestoreState::Committed);
+        assert_eq!(fs::read(live.join("a.toml")).unwrap(), b"alpha = 2\n");
+        let retained = outcome
+            .retained_unconsented_data
+            .expect("the commit guard must retain a changed undo tree");
+        assert_eq!(retained.path, safety_backups.join("configs_tree"));
+        assert_eq!(retained.unconsented_paths, vec!["late.txt".to_string()]);
+        assert_eq!(
+            fs::read(retained.path.join("late.txt")).unwrap(),
+            b"raced after revalidation",
+            "the late file must survive keep-backup-disabled commit with its contents intact"
+        );
+        assert!(!work.join("undo/configs_tree").exists());
+    }
+
+    #[test]
+    fn unchanged_target_installs_without_safety_retention() {
+        let (work, live, source, entries) = run_setup("unchanged-normal");
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("a.toml"), b"alpha = 2\n").unwrap();
+        let safety_backups = tempdir("unchanged-safety-backups").join("restore-backups");
+        let run = RestoreRun {
+            targets: BTreeMap::from([("configs/tree".to_string(), live.clone())]),
+            work_dir: work.clone(),
+            source: &source,
+            retain_backup_dir: None,
+            unconsented_backup_dir: Some(safety_backups.clone()),
+        };
+        let mut journal = MemJournal(BTreeMap::new());
+        run.prepare(&entries, &mut journal).unwrap();
+        let consented_plan = run.plan_entry("configs/tree").unwrap();
+        assert_eq!(consented_plan[0].action, PlannedAction::Unchanged);
+
+        let outcome = run
+            .install_entry("configs/tree", &consented_plan, &mut journal, &|_| Ok(()))
+            .unwrap();
+
+        assert!(outcome.retained_unconsented_data.is_none());
+        assert_eq!(journal.0["configs/tree"], RestoreState::Committed);
+        assert_eq!(fs::read(live.join("a.toml")).unwrap(), b"alpha = 2\n");
+        assert!(!work.join("undo/configs_tree").exists());
+        assert!(!safety_backups.exists());
     }
 
     #[test]
@@ -1363,10 +1720,16 @@ mod tests {
             work_dir: work,
             source: &source,
             retain_backup_dir: None,
+            unconsented_backup_dir: None,
         };
         let mut j = MemJournal(BTreeMap::new());
         run.prepare(&entries, &mut j).unwrap();
-        let err = run.install_entry("configs/tree", &mut j, &|_| Err("owner hook: no".into()));
+        let err = run.install_entry(
+            "configs/tree",
+            &run.plan_entry("configs/tree").unwrap(),
+            &mut j,
+            &|_| Err("owner hook: no".into()),
+        );
         assert!(matches!(err, Err(RestoreError::ValidationFailed(_))));
         assert_eq!(j.0["configs/tree"], RestoreState::RolledBack);
         // Prior state is back, byte-exact.
@@ -1390,13 +1753,14 @@ mod tests {
                 work_dir: work,
                 source: &source,
                 retain_backup_dir: None,
+                unconsented_backup_dir: None,
             };
             let mut j = MemJournal(BTreeMap::new());
             run.prepare(&entries, &mut j).unwrap();
             // Simulate the crash: only the intent landed, no rename ran.
             j.record("configs/tree", RestoreState::Installing);
-            let rolled = run.recover(&mut j).unwrap();
-            assert_eq!(rolled, vec!["configs/tree".to_string()]);
+            let rolled = run.recover(&[], &mut j).unwrap();
+            assert_eq!(rolled.rolled_back, vec!["configs/tree".to_string()]);
             assert_eq!(
                 fs::read(live.join("a.toml")).unwrap(),
                 b"alpha = 1\n",
@@ -1415,6 +1779,7 @@ mod tests {
                 work_dir: work,
                 source: &source,
                 retain_backup_dir: None,
+                unconsented_backup_dir: None,
             };
             let mut j = MemJournal(BTreeMap::new());
             run.prepare(&entries, &mut j).unwrap();
@@ -1427,8 +1792,8 @@ mod tests {
                 !live.exists(),
                 "precondition: live path emptied by the swap"
             );
-            let rolled = run.recover(&mut j).unwrap();
-            assert_eq!(rolled, vec!["configs/tree".to_string()]);
+            let rolled = run.recover(&[], &mut j).unwrap();
+            assert_eq!(rolled.rolled_back, vec!["configs/tree".to_string()]);
             assert_eq!(
                 fs::read(live.join("a.toml")).unwrap(),
                 b"alpha = 1\n",
@@ -1485,12 +1850,18 @@ mod tests {
             work_dir: work.clone(),
             source: &good,
             retain_backup_dir: None,
+            unconsented_backup_dir: None,
         };
         let mut j = MemJournal(BTreeMap::new());
         run.prepare(&[entry("configs/tree", vec![item.clone()])], &mut j)
             .unwrap();
-        run.install_entry("configs/tree", &mut j, &|_| Ok(()))
-            .unwrap();
+        run.install_entry(
+            "configs/tree",
+            &run.plan_entry("configs/tree").unwrap(),
+            &mut j,
+            &|_| Ok(()),
+        )
+        .unwrap();
         assert_eq!(fs::read(live.join("big.bin")).unwrap(), full);
 
         // Corrupt the middle chunk: the item aborts, no partial file.
@@ -1507,6 +1878,7 @@ mod tests {
             work_dir: work2.clone(),
             source: &bad,
             retain_backup_dir: None,
+            unconsented_backup_dir: None,
         };
         let mut j = MemJournal(BTreeMap::new());
         let err = run.prepare(&[entry("configs/tree", vec![item])], &mut j);
@@ -1533,6 +1905,7 @@ mod tests {
             work_dir: work,
             source: &source,
             retain_backup_dir: None,
+            unconsented_backup_dir: None,
         };
         let mut j = MemJournal(BTreeMap::new());
         run.prepare(&entries, &mut j).unwrap();
@@ -1546,8 +1919,8 @@ mod tests {
         fs::rename(run.temp_root("configs/tree").unwrap(), &live).unwrap();
         j.record("configs/tree", RestoreState::Installed);
 
-        let rolled = run.recover(&mut j).unwrap();
-        assert_eq!(rolled, vec!["configs/tree".to_string()]);
+        let rolled = run.recover(&[], &mut j).unwrap();
+        assert_eq!(rolled.rolled_back, vec!["configs/tree".to_string()]);
         assert_eq!(fs::read(live.join("a.toml")).unwrap(), b"alpha = 1\n");
     }
 
@@ -1561,6 +1934,7 @@ mod tests {
             work_dir: work,
             source: &source,
             retain_backup_dir: None,
+            unconsented_backup_dir: None,
         };
         for bad in ["/etc/passwd", "../escape", "a/../../b", ""] {
             let mut item = item_for("x", b"y", [9; 16]).0;
@@ -1599,11 +1973,13 @@ mod tests {
             work_dir: work,
             source: &source,
             retain_backup_dir: None,
+            unconsented_backup_dir: None,
         };
         let mut j = MemJournal(BTreeMap::new());
         let report = run.prepare(&entries, &mut j).unwrap();
         assert_eq!(report.len(), 1, "escape reported: {report:?}");
-        run.install_entry("e", &mut j, &|_| Ok(())).unwrap();
+        run.install_entry("e", &run.plan_entry("e").unwrap(), &mut j, &|_| Ok(()))
+            .unwrap();
 
         let evil = live.join("evil");
         assert!(!evil.symlink_metadata().unwrap().file_type().is_symlink());
@@ -1624,6 +2000,7 @@ mod tests {
             work_dir: work,
             source: &source,
             retain_backup_dir: None,
+            unconsented_backup_dir: None,
         };
         let mut j = MemJournal(BTreeMap::new());
         run.prepare(&entries, &mut j).unwrap();
@@ -1643,7 +2020,7 @@ mod tests {
             RestoreError::Io(error) if error.kind() == std::io::ErrorKind::Interrupted
         ));
 
-        run.recover(&mut j).unwrap();
+        run.recover(&[], &mut j).unwrap();
         assert!(
             !live.exists(),
             "rollback must preserve an absent pre-restore target as absence"
@@ -1658,6 +2035,7 @@ mod tests {
             work_dir: work,
             source: &source,
             retain_backup_dir: None,
+            unconsented_backup_dir: None,
         };
         let mut j = MemJournal(BTreeMap::new());
         run.prepare(&entries, &mut j).unwrap();
@@ -1668,8 +2046,13 @@ mod tests {
         fs::create_dir_all(&incomplete).unwrap();
         fs::write(incomplete.join(ABSENT_MARKER), b"1").unwrap();
 
-        run.install_entry("configs/tree", &mut j, &|_| Ok(()))
-            .unwrap();
+        run.install_entry(
+            "configs/tree",
+            &run.plan_entry("configs/tree").unwrap(),
+            &mut j,
+            &|_| Ok(()),
+        )
+        .unwrap();
 
         assert_eq!(fs::read(live.join("a.toml")).unwrap(), b"alpha = 2\n");
         assert!(!incomplete.exists());
@@ -1686,10 +2069,16 @@ mod tests {
             work_dir: work,
             source: &source,
             retain_backup_dir: None,
+            unconsented_backup_dir: None,
         };
         let mut j = MemJournal(BTreeMap::new());
         run.prepare(&entries, &mut j).unwrap();
-        let err = run.install_entry("configs/tree", &mut j, &|_| Err("hook: no".into()));
+        let err = run.install_entry(
+            "configs/tree",
+            &run.plan_entry("configs/tree").unwrap(),
+            &mut j,
+            &|_| Err("hook: no".into()),
+        );
         assert!(err.is_err());
         assert_eq!(j.0["configs/tree"], RestoreState::RolledBack);
         assert!(!live.exists(), "rollback of an absent-before entry deletes");
@@ -1822,21 +2211,27 @@ mod safety_tests {
             work_dir: work,
             source: &source,
             retain_backup_dir: None,
+            unconsented_backup_dir: None,
         };
         let mut journal = MemJournal(BTreeMap::new());
         run.prepare(&entries, &mut journal).unwrap();
+        let plan = run.plan_entry("e").unwrap();
         let mut unreadable = UnreadablePathGuard::new(&live_parent);
 
         let error = run
-            .install_entry("e", &mut journal, &|_| Ok(()))
+            .install_entry("e", &plan, &mut journal, &|_| Ok(()))
             .expect_err("unknown live metadata must refuse before the original is parked");
         unreadable.restore();
 
-        assert_target_read_permission_denied(error, &live);
+        assert_target_read_permission_denied(error, &live.join("f"));
         assert_eq!(fs::read(live.join("f")).unwrap(), original);
-        assert_eq!(journal.0["e"], RestoreState::Installing);
-        assert_eq!(run.recover(&mut journal).unwrap(), vec!["e".to_string()]);
-        assert_eq!(journal.0["e"], RestoreState::RolledBack);
+        assert_eq!(journal.0["e"], RestoreState::Prepared);
+        assert!(run
+            .recover(&plan, &mut journal)
+            .unwrap()
+            .rolled_back
+            .is_empty());
+        assert_eq!(journal.0["e"], RestoreState::Prepared);
         assert_eq!(
             fs::read(live.join("f")).unwrap(),
             original,
@@ -1858,20 +2253,24 @@ mod safety_tests {
             work_dir: work,
             source: &source,
             retain_backup_dir: None,
+            unconsented_backup_dir: None,
         };
         let mut journal = MemJournal(BTreeMap::new());
         let undo = simulate_crash_after_install(&run, &entries, &mut journal);
         let mut unreadable = UnreadablePathGuard::new(undo.parent().unwrap());
 
         let error = run
-            .recover(&mut journal)
+            .recover(&[], &mut journal)
             .expect_err("unknown undo metadata must keep recovery pending");
         unreadable.restore();
 
         assert_target_read_permission_denied(error, &undo);
         assert_eq!(fs::read(undo.join("f")).unwrap(), original);
         assert_eq!(fs::read(live.join("f")).unwrap(), b"installed replacement");
-        assert_eq!(run.recover(&mut journal).unwrap(), vec!["e".to_string()]);
+        assert_eq!(
+            run.recover(&[], &mut journal).unwrap().rolled_back,
+            vec!["e".to_string()]
+        );
         assert_eq!(journal.0["e"], RestoreState::RolledBack);
         assert_eq!(
             fs::read(live.join("f")).unwrap(),
@@ -1895,20 +2294,24 @@ mod safety_tests {
             work_dir: work,
             source: &source,
             retain_backup_dir: None,
+            unconsented_backup_dir: None,
         };
         let mut journal = MemJournal(BTreeMap::new());
         let undo = simulate_crash_after_install(&run, &entries, &mut journal);
         let mut unreadable = UnreadablePathGuard::new(&live_parent);
 
         let error = run
-            .recover(&mut journal)
+            .recover(&[], &mut journal)
             .expect_err("unknown live metadata must keep rollback pending");
         unreadable.restore();
 
         assert_target_read_permission_denied(error, &live);
         assert_eq!(fs::read(undo.join("f")).unwrap(), original);
         assert_eq!(fs::read(live.join("f")).unwrap(), b"installed replacement");
-        assert_eq!(run.recover(&mut journal).unwrap(), vec!["e".to_string()]);
+        assert_eq!(
+            run.recover(&[], &mut journal).unwrap().rolled_back,
+            vec!["e".to_string()]
+        );
         assert_eq!(journal.0["e"], RestoreState::RolledBack);
         assert_eq!(
             fs::read(live.join("f")).unwrap(),
@@ -1931,6 +2334,7 @@ mod safety_tests {
             work_dir: work,
             source: &source,
             retain_backup_dir: None,
+            unconsented_backup_dir: None,
         };
         let mut journal = MemJournal(BTreeMap::new());
         let undo = simulate_crash_after_install(&run, &entries, &mut journal);
@@ -1938,7 +2342,7 @@ mod safety_tests {
         let mut unreadable = UnreadablePathGuard::new(&undo);
 
         let error = run
-            .recover(&mut journal)
+            .recover(&[], &mut journal)
             .expect_err("unknown absence-marker metadata must keep rollback pending");
         unreadable.restore();
 
@@ -1948,7 +2352,10 @@ mod safety_tests {
             original,
             "refusal must leave the user's original parked safely"
         );
-        assert_eq!(run.recover(&mut journal).unwrap(), vec!["e".to_string()]);
+        assert_eq!(
+            run.recover(&[], &mut journal).unwrap().rolled_back,
+            vec!["e".to_string()]
+        );
         assert_eq!(journal.0["e"], RestoreState::RolledBack);
         assert_eq!(
             fs::read(live.join("f")).unwrap(),
@@ -1991,6 +2398,7 @@ mod safety_tests {
             work_dir: work.clone(),
             source: &source,
             retain_backup_dir: Some(backups.clone()),
+            unconsented_backup_dir: None,
         };
         let mut j = MemJournal(BTreeMap::new());
         run.prepare(&entries, &mut j).unwrap();
@@ -2022,7 +2430,8 @@ mod safety_tests {
         // them. What this fix owns is the decrypted material engram itself
         // creates. Measured: the backup lands at whatever the live target was,
         // 0755 in this fixture.
-        run.install_entry("e", &mut j, &|_| Ok(())).unwrap();
+        run.install_entry("e", &run.plan_entry("e").unwrap(), &mut j, &|_| Ok(()))
+            .unwrap();
     }
 
     #[test]
@@ -2039,10 +2448,12 @@ mod safety_tests {
             work_dir: work,
             source: &source,
             retain_backup_dir: Some(backups.clone()),
+            unconsented_backup_dir: None,
         };
         let mut j = MemJournal(BTreeMap::new());
         run.prepare(&entries, &mut j).unwrap();
-        run.install_entry("e", &mut j, &|_| Ok(())).unwrap();
+        run.install_entry("e", &run.plan_entry("e").unwrap(), &mut j, &|_| Ok(()))
+            .unwrap();
 
         assert_eq!(fs::read(live.join("f")).unwrap(), b"new bytes");
         assert_eq!(
@@ -2078,10 +2489,12 @@ mod safety_tests {
             work_dir: work.clone(),
             source: &source,
             retain_backup_dir: Some(backups.clone()),
+            unconsented_backup_dir: None,
         };
         let mut j = MemJournal(BTreeMap::new());
         run.prepare(&entries, &mut j).unwrap();
-        run.install_entry("e", &mut j, &|_| Ok(())).unwrap();
+        run.install_entry("e", &run.plan_entry("e").unwrap(), &mut j, &|_| Ok(()))
+            .unwrap();
         assert_eq!(j.0["e"], RestoreState::Committed);
 
         // Reconstruct the crash window: the commit is recorded and the live
@@ -2092,9 +2505,9 @@ mod safety_tests {
         fs::rename(&kept, &undo).unwrap();
         assert!(undo.exists() && !kept.exists());
 
-        let rolled = run.recover(&mut j).unwrap();
+        let rolled = run.recover(&[], &mut j).unwrap();
         assert!(
-            rolled.is_empty(),
+            rolled.rolled_back.is_empty(),
             "a committed entry is never rolled back: {rolled:?}"
         );
         assert_eq!(j.0["e"], RestoreState::Committed);
@@ -2112,7 +2525,7 @@ mod safety_tests {
 
         // Recovery is idempotent: a second pass with the tree already retired
         // is a no-op rather than an error or a lost backup.
-        assert!(run.recover(&mut j).unwrap().is_empty());
+        assert!(run.recover(&[], &mut j).unwrap().rolled_back.is_empty());
         assert_eq!(fs::read(kept.join("f")).unwrap(), b"precious original");
     }
 
@@ -2132,6 +2545,7 @@ mod safety_tests {
             work_dir: work,
             source: &source,
             retain_backup_dir: None,
+            unconsented_backup_dir: None,
         };
         let mut journal = MemJournal(BTreeMap::new());
         run.prepare(&entries, &mut journal).unwrap();
@@ -2173,6 +2587,7 @@ mod safety_tests {
             work_dir: work,
             source: &source,
             retain_backup_dir: None,
+            unconsented_backup_dir: None,
         };
         let mut journal = MemJournal(BTreeMap::new());
         run.prepare(&entries, &mut journal).unwrap();
@@ -2210,6 +2625,7 @@ mod safety_tests {
             work_dir: work,
             source: &source,
             retain_backup_dir: None,
+            unconsented_backup_dir: None,
         };
         let mut journal = MemJournal(BTreeMap::new());
         run.prepare(&entries, &mut journal).unwrap();
@@ -2239,6 +2655,7 @@ mod safety_tests {
             work_dir: work,
             source: &source,
             retain_backup_dir: None,
+            unconsented_backup_dir: None,
         };
         let mut j = MemJournal(BTreeMap::new());
         run.prepare(&entries, &mut j).unwrap();
@@ -2251,12 +2668,14 @@ mod safety_tests {
                     path: "extra".into(),
                     action: PlannedAction::Delete,
                     bytes: 4,
+                    target_fingerprint: Some(fingerprint_bytes(b"file\0", b"kept")),
                 },
                 PlannedChange {
                     entry_id: "e".into(),
                     path: "f".into(),
                     action: PlannedAction::Unchanged,
                     bytes: 10,
+                    target_fingerprint: Some(fingerprint_bytes(b"file\0", b"same bytes")),
                 },
             ]
         );

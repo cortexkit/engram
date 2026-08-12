@@ -177,6 +177,7 @@ fn backup_then_restore_round_trips_byte_identical() {
         work_dir: tempdir("work"),
         source: &source,
         retain_backup_dir: None,
+        unconsented_backup_dir: None,
     };
     let mut rj = MemJournal(BTreeMap::new());
     let report = run.prepare(&split.entries, &mut rj).unwrap();
@@ -184,7 +185,8 @@ fn backup_then_restore_round_trips_byte_identical() {
         report.is_empty(),
         "no placeholder events expected: {report:?}"
     );
-    run.install_entry("configs/tree", &mut rj, &|installed| {
+    let plan = run.plan_entry("configs/tree").unwrap();
+    run.install_entry("configs/tree", &plan, &mut rj, &|installed| {
         // Offline hook stands in for an owner validation: the tree must
         // contain the expected file set before commit.
         if installed.join("a.toml").exists() {

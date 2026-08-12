@@ -1751,10 +1751,12 @@ mod sweep_tests {
             work_dir: tempdir("single-file-work"),
             source: &source,
             retain_backup_dir: None,
+            unconsented_backup_dir: None,
         };
         let mut restore_journal = MemoryRestoreJournal::default();
         run.prepare(&entries, &mut restore_journal).unwrap();
-        run.install_entry("m/file", &mut restore_journal, &|_| Ok(()))
+        let plan = run.plan_entry("m/file").unwrap();
+        run.install_entry("m/file", &plan, &mut restore_journal, &|_| Ok(()))
             .unwrap();
 
         assert_eq!(
