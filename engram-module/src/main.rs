@@ -11804,25 +11804,27 @@ async fn session_scheduler_loop(state: Arc<EngramState>) {
     }
 }
 
-/// The §14 cadence loop: sample → decide → run → sleep. Decisions are
-/// engram-core's pure scheduler; this loop only feeds it real inputs
-/// (clock, power, network, ledger timestamps) and executes RunFull as
-/// a fleet backup.run (RunIncrements is a no-op until log-stream
-/// capture ships — there is no increment-only mechanism yet, so
-/// battery time simply stays idle within the hard bound, which the
-/// bound then overrides at 24h exactly as §14 specifies).
 /// Log the account's cloud quota (usedBytes / quotaBytes) to stderr.
 /// Diagnostic for "quota exceeded" publish failures: surfaces the real
 /// numbers in the supervisor log instead of guessing whether the account
 /// is genuinely full or the reserve is inflated by duplicate objects from
 /// an empty-map capture.
+///
+/// Mints a worker token before reading. `/state` is bearer-gated, and under
+/// the collapsed device-auth profile the account JWT on disk is expired by
+/// design, so a target built without a token falls back to that dead JWT and
+/// the read fails 401 on every scheduler tick. Publishing was unaffected --
+/// it mints first -- which is why this line was mistaken for a credential
+/// outage during the 2026-08-12 publish stall while the real blocker was
+/// elsewhere. A diagnostic that cannot read is worse than none: it reports a
+/// failure of itself in the vocabulary of the thing it was watching.
 fn log_cloud_quota(state: &EngramState) {
     let Some(ks) = state.enrollment() else {
         eprintln!("engram: quota diagnostic skipped (not enrolled)");
         return;
     };
-    let Some(target) = cloud_target(&json!({})) else {
-        eprintln!("engram: quota diagnostic skipped (no cloud target configured)");
+    let Some(target) = cloud_worker_target(&json!({}), &ks) else {
+        eprintln!("engram: quota diagnostic skipped (no cloud target or no worker token)");
         return;
     };
     match target.get_state(&ks.account_id) {
@@ -12348,15 +12350,17 @@ async fn scheduler_loop(state: Arc<EngramState>) {
                         if report["preview"] == "in_progress" {
                             // pagesFetched and elapsedMs are CUMULATIVE across
                             // resumed slices; the budget and cap are per-slice and
-                            // total respectively. Printing a cumulative elapsed
-                            // beside a per-slice budget invites dividing one by the
-                            // other and reading a healthy walk as a 3x overrun --
-                            // which is exactly what I did to my own log line. Name
-                            // the scope in the field, since a number whose scope is
-                            // not in its name gets compared to whatever looks
-                            // compatible.
+                            // total respectively. The field NAMES carry the scope
+                            // because this line gets read on its own, far from any
+                            // comment: printing `total_pages` beside `slice_pages`
+                            // invited reading a slice-local 0 against a cumulative
+                            // 24 as a contradiction, and cost two wrong mechanisms
+                            // before the source settled it. Same trap on elapsed --
+                            // a cumulative elapsed next to a per-slice budget reads
+                            // as a 3x overrun. A comment protects the reader who is
+                            // already here; the name travels with every line.
                             eprintln!(
-                                "engram scheduler: GC preview sliced: slice_pages={} slice_elapsed_ms={} slice_budget_ms={} total_pages={} total_elapsed_ms={} page_cap={}",
+                                "engram scheduler: GC preview sliced: slice_pages={} slice_elapsed_ms={} slice_budget_ms={} cumulative_pages={} cumulative_elapsed_ms={} page_cap={}",
                                 report["slicePages"],
                                 report["sliceElapsedMs"],
                                 report["sliceBudgetMs"],
