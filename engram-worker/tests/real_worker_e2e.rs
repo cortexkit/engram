@@ -921,7 +921,7 @@ fn gc_snapshot_cold_read_streams_ordered_pages_without_full_hydration(
     assert_status(&second_stored, 200, "second GC snapshot object fixture")?;
     account.acquire_gc_lease(lease_id)?;
 
-    harness.poison_object_hydration(account.id, first_id)?;
+    harness.poison_object_hydration_and_seed_registry(account.id, first_id, account.pseudonym)?;
     let wide = account.client.session_reseed_status(account.id)?;
     assert_status(
         &wide,
@@ -943,6 +943,11 @@ fn gc_snapshot_cold_read_streams_ordered_pages_without_full_hydration(
         first["rows"][0]["wireBytes"].as_u64(),
         Some(first_wire.len() as u64),
         "GC snapshot first wire length",
+    )?;
+    assert_equal(
+        first["rows"][0]["gcProtected"].as_bool(),
+        Some(true),
+        "registry closure member must be protected by the production SQL projection",
     )?;
     assert_equal(
         first["totalCount"].as_u64(),

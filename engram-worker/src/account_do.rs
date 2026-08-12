@@ -4792,10 +4792,8 @@ mod tests {
     }
 
     #[test]
-    fn narrow_gc_snapshot_matches_every_full_page_field_and_digest() {
-        let mut view = populated_state_view();
-        view.head_closures
-            .insert([0xCC; 16], BTreeSet::from([[0x41; 16]]));
+    fn narrow_gc_snapshot_matches_registry_protected_set_and_digest_byte_for_byte() {
+        let view = populated_state_view();
         let gateway = Gateway::load(GatewayState::from_hydration(view.clone())).unwrap();
         let mut cursor = None;
         let mut previous_digest = [0xA7; 32];
@@ -4820,7 +4818,20 @@ mod tests {
             assert_eq!(
                 narrow.rows[0].gc_protected,
                 page_index == 0,
-                "the GC equivalence fixture must exercise protected and unprotected rows"
+                "the registry-only fixture must exercise protected and unprotected rows"
+            );
+            if page_index == 0 {
+                assert!(
+                    view.head_closures
+                        .values()
+                        .all(|closure| !closure.contains(&narrow.rows[0].object_id)),
+                    "the protected row must rely on its registry closure alone"
+                );
+            }
+            assert_eq!(
+                narrow.snapshot_digest.as_slice(),
+                wide.snapshot_digest.as_slice(),
+                "snapshot digests must match as raw bytes"
             );
 
             let wide_payload = gc_snapshot_json(&wide);

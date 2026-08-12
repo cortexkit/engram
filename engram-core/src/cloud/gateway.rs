@@ -117,6 +117,17 @@ pub mod state {
         RetiredMetadata,
     }
 
+    /// Whether a registry entry's closure refuses generic GC.
+    ///
+    /// Keep snapshot selection and plan revalidation on this one lifecycle
+    /// predicate so neither side can admit a closure member the other rejects.
+    pub(super) const fn registry_state_protects_generic_gc(state: EntryState) -> bool {
+        matches!(
+            state,
+            EntryState::ActiveRetained | EntryState::RetirementEligible | EntryState::Quarantined
+        )
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct GenerationEntry {
         pub device: [u8; 16],
@@ -4770,6 +4781,7 @@ impl Gateway {
                 .filter(|(_, row)| row.protection != SESSION_PROTECTION_RELEASED)
                 .map(|(object_id, _)| *object_id),
         );
+        protected.extend(self.registry_protected_ids());
         protected
     }
 
@@ -7998,20 +8010,15 @@ impl Gateway {
             .any(|pin| pin.object_ids.contains(&manifest_id))
     }
 
-    /// Collect every closure member protected by the registry: closures of
-    /// ActiveRetained, RetirementEligible, Quarantined, and entry-pinned
-    /// entries (spec §4.2). DeletePending members are owned by their
-    /// delete_attribution and are not protective here.
+    /// Collect every closure member protected from generic GC by the registry:
+    /// closures of ActiveRetained, RetirementEligible, and Quarantined entries
+    /// (spec §4.2). DeletePending members are owned by their delete_attribution
+    /// and are not protective here.
     fn registry_protected_ids(&self) -> BTreeSet<[u8; 16]> {
         let mut ids = BTreeSet::new();
         for entry in self.state.generation_registry.values() {
-            match entry.state {
-                EntryState::ActiveRetained
-                | EntryState::RetirementEligible
-                | EntryState::Quarantined => {
-                    ids.extend(entry.closure.iter().copied());
-                }
-                EntryState::DeletePending | EntryState::RetiredMetadata => {}
+            if state::registry_state_protects_generic_gc(entry.state) {
+                ids.extend(entry.closure.iter().copied());
             }
         }
         ids
@@ -14572,6 +14579,200 @@ mod gc_tests {
                 "closure member is not Chunk or Slab typed"
             ))
         );
+    }
+
+    #[test]
+    fn retained_registry_closure_is_filtered_before_q_while_dead_chunk_enters_q() {
+        let (mut gw, device, control_head) = fresh_with_genesis();
+        assert_eq!(
+            gw.state.retention_n, 1,
+            "the shipped default must be exercised"
+        );
+        let (_older_manifest, older_chunk) =
+            publish_generation(&mut gw, &device, control_head, 0x30, 180, None);
+        let (_head_manifest, _head_chunk) =
+            publish_generation(&mut gw, &device, control_head, 0x31, 182, Some(0x30));
+        let dead_chunk = [0xD0; 16];
+        live_object(&mut gw, dead_chunk, ObjectType::Chunk, 100);
+        assert_eq!(
+            gw.state.generation_registry[&([0x01; 16], 0)].state,
+            EntryState::ActiveRetained
+        );
+        assert!(
+            !gw.state.head_closures[&[0x01; 16]].contains(&older_chunk),
+            "the older unique chunk must rely on registry protection alone"
+        );
+
+        let lease_id = [0x41; 16];
+        let (epoch, cutoff) = acquire(&mut gw, &device, control_head, lease_id, 184, 100);
+        let snapshot = gw.gc_snapshot(lease_id, None, [0; 32], 256, 100).unwrap();
+        let protected = snapshot
+            .rows
+            .iter()
+            .filter(|row| row.gc_protected)
+            .map(|row| row.object_id)
+            .collect::<BTreeSet<_>>();
+        assert!(protected.contains(&older_chunk));
+        let candidates = snapshot
+            .rows
+            .iter()
+            .filter(|row| {
+                matches!(row.state, ObjectState::Live)
+                    && ObjectType::is_gc_collectible_u8(row.object_type)
+                    && !row.gc_protected
+            })
+            .map(|row| GcCandidate {
+                object_id: row.object_id,
+                object_type: row.object_type,
+                upload_seq: row.upload_seq,
+                quarantined_at_ms: None,
+                q_plan_digest: None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|row| row.object_id)
+                .collect::<Vec<_>>(),
+            vec![dead_chunk],
+            "selection must skip the retained unique chunk and keep genuine garbage"
+        );
+        let q = plan(
+            &gw,
+            1,
+            lease_id,
+            epoch,
+            cutoff,
+            control_head,
+            candidates,
+            None,
+        );
+        let (_, result) = commit_and_run(&mut gw, &device, control_head, q, 185, 186, 100);
+        assert!(matches!(
+            result,
+            Ok(GatewayOk::Quarantined { count: 1, .. })
+        ));
+        assert!(matches!(
+            gw.state.objects[&dead_chunk].state,
+            ObjectState::Quarantined { .. }
+        ));
+        assert!(matches!(
+            gw.state.objects[&older_chunk].state,
+            ObjectState::Live
+        ));
+    }
+
+    #[test]
+    fn quarantined_registry_closure_is_filtered_before_d_while_dead_chunk_enters_d() {
+        let (mut gw, device, control_head) = fresh_with_genesis();
+        let protected_chunk = [0xB0; 16];
+        let dead_chunk = [0xD0; 16];
+        let q_digest = [0x71; 32];
+        for (object_id, upload_seq) in [(protected_chunk, 1), (dead_chunk, 2)] {
+            gw.state.objects.insert(
+                object_id,
+                ObjectRow {
+                    bytes: 100,
+                    pin_count: 0,
+                    object_type: ObjectType::Chunk as u8,
+                    upload_seq,
+                    wire_b3: [object_id[0]; 32],
+                    state: ObjectState::Quarantined {
+                        plan_digest: q_digest,
+                        quarantined_at_ms: 100,
+                    },
+                },
+            );
+        }
+        gw.state.upload_seq_hi = 2;
+        gw.state.generation_registry.insert(
+            ([0x01; 16], 0),
+            GenerationEntry {
+                device: [0x01; 16],
+                rank: 0,
+                manifest_id: [0xA0; 16],
+                parent_manifest: [0; 16],
+                closure: BTreeSet::from([protected_chunk]),
+                closure_bytes: 100,
+                state: EntryState::Quarantined,
+                registered_at_ms: 1,
+                quarantined_at_ms: Some(100),
+                q_plan_digest: Some(q_digest),
+                delete_completion: None,
+            },
+        );
+
+        let now = GC_GRACE_MS + 200;
+        let lease_id = [0x42; 16];
+        let (epoch, cutoff) = acquire(&mut gw, &device, control_head, lease_id, 187, now);
+        let snapshot = gw.gc_snapshot(lease_id, None, [0; 32], 256, now).unwrap();
+        let candidates = snapshot
+            .rows
+            .iter()
+            .filter(|row| {
+                matches!(row.state, ObjectState::Quarantined { .. })
+                    && !row.gc_protected
+                    && row.delete_not_before_ms.is_some_and(|at| now >= at)
+                    && row.q_plan_digest == Some(q_digest)
+            })
+            .map(|row| GcCandidate {
+                object_id: row.object_id,
+                object_type: row.object_type,
+                upload_seq: row.upload_seq,
+                quarantined_at_ms: row.quarantined_at_ms,
+                q_plan_digest: row.q_plan_digest,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|row| row.object_id)
+                .collect::<Vec<_>>(),
+            vec![dead_chunk],
+            "D selection must skip the registry-owned quarantine and keep the dead row"
+        );
+        let d = plan(
+            &gw,
+            2,
+            lease_id,
+            epoch,
+            cutoff,
+            control_head,
+            candidates,
+            Some(q_digest),
+        );
+        let (_, result) = commit_and_run(&mut gw, &device, control_head, d, 188, 189, now);
+        assert!(matches!(
+            result,
+            Ok(GatewayOk::DeletePending { count: 1, .. })
+        ));
+        assert!(matches!(
+            gw.state.objects[&dead_chunk].state,
+            ObjectState::DeletePending
+        ));
+        assert!(matches!(
+            gw.state.objects[&protected_chunk].state,
+            ObjectState::Quarantined { .. }
+        ));
+    }
+
+    #[test]
+    fn registry_generic_gc_protection_states_match_revalidation_contract() {
+        assert!(state::registry_state_protects_generic_gc(
+            EntryState::ActiveRetained
+        ));
+        assert!(state::registry_state_protects_generic_gc(
+            EntryState::RetirementEligible
+        ));
+        assert!(state::registry_state_protects_generic_gc(
+            EntryState::Quarantined
+        ));
+        assert!(!state::registry_state_protects_generic_gc(
+            EntryState::DeletePending
+        ));
+        assert!(!state::registry_state_protects_generic_gc(
+            EntryState::RetiredMetadata
+        ));
     }
 
     /// Test 15: registered closure member refuses generic GC immediately.

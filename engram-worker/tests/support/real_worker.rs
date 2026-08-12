@@ -1604,20 +1604,31 @@ fn seed_registry_projection(
                 params![payload],
             )
             .map_err(|error| format!("write registers in {}: {error}", file.display()))?;
+        let rank = 0u64.to_be_bytes().to_vec();
+        let closure = serde_json::to_vec(&vec![object_id])
+            .map_err(|error| format!("encode registry closure in {}: {error}", file.display()))?;
         connection
             .execute(
                 "INSERT OR REPLACE INTO generation_registry(device_pseudonym,rank,manifest_id,parent_manifest,closure,closure_bytes,state,registered_at_ms,quarantined_at_ms,q_plan_digest,delete_completion) VALUES(?1,?2,?3,?4,?5,?6,0,?7,NULL,NULL,NULL)",
                 params![
                     device.to_vec(),
-                    0u64.to_be_bytes().to_vec(),
+                    rank.clone(),
                     vec![0x61u8; 16],
                     vec![0u8; 16],
-                    b"[]".to_vec(),
+                    closure,
                     321u64.to_be_bytes().to_vec(),
                     1_234u64.to_be_bytes().to_vec(),
                 ],
             )
             .map_err(|error| format!("seed registry in {}: {error}", file.display()))?;
+        connection
+            .execute(
+                "INSERT OR REPLACE INTO generation_registry_closures(device_pseudonym,rank,object_id) VALUES(?1,?2,?3)",
+                params![device.to_vec(), rank.clone(), hex(&object_id).to_uppercase()],
+            )
+            .map_err(|error| {
+                format!("seed registry closure index in {}: {error}", file.display())
+            })?;
         1
     } else {
         0

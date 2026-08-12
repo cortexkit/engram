@@ -624,6 +624,10 @@ CREATE TABLE IF NOT EXISTS session_recovery_records (ordinal INTEGER PRIMARY KEY
 -- reservation constants above assign their ceremony versions centrally.
 CREATE TABLE IF NOT EXISTS generation_registry (device_pseudonym BLOB NOT NULL, rank BLOB NOT NULL, manifest_id BLOB NOT NULL, parent_manifest BLOB NOT NULL, closure BLOB NOT NULL, closure_bytes BLOB NOT NULL, state INTEGER NOT NULL, registered_at_ms BLOB NOT NULL, quarantined_at_ms BLOB, q_plan_digest BLOB, delete_completion INTEGER, PRIMARY KEY (device_pseudonym, rank));
 CREATE INDEX IF NOT EXISTS generation_registry_by_manifest ON generation_registry(manifest_id);
+CREATE INDEX IF NOT EXISTS generation_registry_by_state_entry ON generation_registry(state, device_pseudonym, rank);
+CREATE TABLE IF NOT EXISTS generation_registry_closures (device_pseudonym BLOB NOT NULL, rank BLOB NOT NULL, object_id TEXT NOT NULL, PRIMARY KEY (device_pseudonym, rank, object_id));
+CREATE INDEX IF NOT EXISTS generation_registry_closures_by_object ON generation_registry_closures(object_id, device_pseudonym, rank);
+CREATE TABLE IF NOT EXISTS generation_registry_closure_index_state (id INTEGER PRIMARY KEY CHECK (id = 1));
 CREATE TABLE IF NOT EXISTS delete_attribution (object_id BLOB PRIMARY KEY, device_pseudonym BLOB NOT NULL, rank BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS retire_receipts (plan_digest BLOB PRIMARY KEY, phase INTEGER NOT NULL, candidate_count INTEGER NOT NULL, recorded_at_ms BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS rank_hi (device_pseudonym BLOB PRIMARY KEY, rank_hi BLOB NOT NULL);
@@ -655,6 +659,9 @@ CREATE INDEX IF NOT EXISTS reservation_pins_by_reservation_object ON reservation
 CREATE INDEX IF NOT EXISTS session_tail_by_session_claim ON session_tail_ledger(session_ref, claim_seq);
 CREATE INDEX IF NOT EXISTS journal_intents_by_object ON journal_intents(object_id);
 CREATE INDEX IF NOT EXISTS objects_by_upload_seq ON objects(upload_seq);
+CREATE TABLE IF NOT EXISTS generation_registry_closures (device_pseudonym BLOB NOT NULL, rank BLOB NOT NULL, object_id TEXT NOT NULL, PRIMARY KEY (device_pseudonym, rank, object_id));
+CREATE INDEX IF NOT EXISTS generation_registry_closures_by_object ON generation_registry_closures(object_id, device_pseudonym, rank);
+CREATE TABLE IF NOT EXISTS generation_registry_closure_index_state (id INTEGER PRIMARY KEY CHECK (id = 1));
 "#;
 
 const JOURNAL_OBJECT_IS_LIVE: &str = "SELECT EXISTS(SELECT 1 FROM objects WHERE object_id=?1 AND object_type=?2 AND state=?3 LIMIT 1) AS present";
@@ -662,6 +669,7 @@ const JOURNAL_CHAIN_TAIL: &str =
     "SELECT intent_seq FROM journal_intents WHERE device_id=?1 ORDER BY intent_seq DESC LIMIT 1";
 const JOURNAL_EXISTING_BINDING: &str =
     "SELECT object_id,kind FROM journal_intents WHERE device_id=?1 AND intent_seq=?2";
+const GC_SNAPSHOT_SCAN: &str = "SELECT o.object_id,o.object_type,o.state,o.wire_bytes,o.upload_seq,o.quarantined_at_ms,o.q_plan_digest,CASE WHEN o.pin_count!=0 OR EXISTS(SELECT 1 FROM head_closures h WHERE h.object_id=o.object_id) OR EXISTS(SELECT 1 FROM restore_pins p WHERE p.object_id=o.object_id) OR EXISTS(SELECT 1 FROM reservation_pins rp JOIN reservations r ON r.pub_id=rp.pub_id AND r.attempt=rp.attempt WHERE rp.object_id=o.object_id AND r.state=0) OR EXISTS(SELECT 1 FROM reservation_uploads ru JOIN reservations r ON r.pub_id=ru.pub_id AND r.attempt=ru.attempt WHERE ru.object_id=o.object_id AND r.state=0) OR EXISTS(SELECT 1 FROM journal_intents j WHERE j.object_id=o.object_id) OR EXISTS(SELECT 1 FROM session_tail_ledger s WHERE s.object_id=o.object_id AND s.protection!=?1) OR EXISTS(SELECT 1 FROM generation_registry gr JOIN generation_registry_closures grc ON grc.device_pseudonym=gr.device_pseudonym AND grc.rank=gr.rank WHERE gr.state IN (0,1,2) AND grc.object_id=hex(o.object_id)) THEN 1 ELSE 0 END AS gc_protected FROM objects o WHERE +o.upload_seq>?2 AND +o.upload_seq<=?3 AND o.object_id>COALESCE(?4,x'') ORDER BY o.object_id LIMIT ?5";
 
 #[derive(Debug, Serialize, Deserialize)]
 struct RegisterState {
@@ -1514,6 +1522,59 @@ fn sql_object_id_json_expression(column: &str) -> String {
     format!("json_array({bytes})")
 }
 
+fn registry_closure_member_hex_expression(column: &str) -> String {
+    let format = "%02X".repeat(16);
+    let bytes = (0..16)
+        .map(|index| format!("json_extract({column},'$[{index}]')"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("printf('{format}',{bytes})")
+}
+
+fn registry_closure_backfill_sql(restrict_to_entry: bool) -> String {
+    let object_id = registry_closure_member_hex_expression("member.value");
+    let restriction = if restrict_to_entry {
+        " WHERE g.device_pseudonym=?1 AND g.rank=?2"
+    } else {
+        ""
+    };
+    format!(
+        "INSERT OR IGNORE INTO generation_registry_closures(object_id,device_pseudonym,rank) SELECT {object_id},g.device_pseudonym,g.rank FROM generation_registry AS g,json_each(CAST(g.closure AS TEXT)) AS member{restriction}"
+    )
+}
+
+fn backfill_registry_closures(sql: &SqlStorage, entry: Option<([u8; 16], u64)>) -> Result<()> {
+    let args = entry
+        .map(|(device, rank)| vec![device.to_vec().into(), be(rank).into()])
+        .unwrap_or_default();
+    exec(sql, &registry_closure_backfill_sql(entry.is_some()), args)
+}
+
+fn rebuild_registry_closure_index(sql: &SqlStorage) -> Result<()> {
+    exec(sql, "DELETE FROM generation_registry_closures", vec![])?;
+    backfill_registry_closures(sql, None)?;
+    exec(
+        sql,
+        "INSERT OR REPLACE INTO generation_registry_closure_index_state(id) VALUES(1)",
+        vec![],
+    )
+}
+
+fn ensure_registry_closure_index(sql: &SqlStorage) -> Result<()> {
+    let ready = row_exists(
+        sql,
+        "SELECT EXISTS(SELECT 1 FROM generation_registry_closure_index_state WHERE id=1) AS present",
+        vec![],
+    )?;
+    if ready {
+        Ok(())
+    } else {
+        // Older v4 accounts stored each closure only as JSON. Expand that data
+        // once so inventory rows can use an indexed point lookup thereafter.
+        rebuild_registry_closure_index(sql)
+    }
+}
+
 fn prepare_narrow_schema(sql: &SqlStorage) -> Result<()> {
     let mut marker: Vec<MarkerSqlRow> = sql
         .exec("SELECT version FROM schema_marker LIMIT 1", None)
@@ -1536,6 +1597,7 @@ fn prepare_narrow_schema(sql: &SqlStorage) -> Result<()> {
         } else if marker.version != V4_SCHEMA {
             return Err(err("account DO schema version mismatch"));
         }
+        ensure_registry_closure_index(sql)?;
     }
     Ok(())
 }
@@ -2688,6 +2750,19 @@ pub fn gc_snapshot_read_from_hydration(
             .filter(|(_, row)| row.protection != SESSION_PROTECTION_RELEASED)
             .map(|(object_id, _)| *object_id),
     );
+    protected.extend(
+        view.generation_registry
+            .values()
+            .filter(|entry| {
+                matches!(
+                    entry.state,
+                    EntryState::ActiveRetained
+                        | EntryState::RetirementEligible
+                        | EntryState::Quarantined
+                )
+            })
+            .flat_map(|entry| entry.closure.iter().copied()),
+    );
     let rows = view
         .objects
         .iter()
@@ -2932,7 +3007,7 @@ pub fn read_gc_snapshot(
         let lower_bound = last_scanned_id.map(|object_id| object_id.to_vec());
         let rows: Vec<GcSnapshotSqlRow> = sql
             .exec(
-                "SELECT o.object_id,o.object_type,o.state,o.wire_bytes,o.upload_seq,o.quarantined_at_ms,o.q_plan_digest,CASE WHEN o.pin_count!=0 OR EXISTS(SELECT 1 FROM head_closures h WHERE h.object_id=o.object_id) OR EXISTS(SELECT 1 FROM restore_pins p WHERE p.object_id=o.object_id) OR EXISTS(SELECT 1 FROM reservation_pins rp JOIN reservations r ON r.pub_id=rp.pub_id AND r.attempt=rp.attempt WHERE rp.object_id=o.object_id AND r.state=0) OR EXISTS(SELECT 1 FROM reservation_uploads ru JOIN reservations r ON r.pub_id=ru.pub_id AND r.attempt=ru.attempt WHERE ru.object_id=o.object_id AND r.state=0) OR EXISTS(SELECT 1 FROM journal_intents j WHERE j.object_id=o.object_id) OR EXISTS(SELECT 1 FROM session_tail_ledger s WHERE s.object_id=o.object_id AND s.protection!=?1) THEN 1 ELSE 0 END AS gc_protected FROM objects o WHERE +o.upload_seq>?2 AND +o.upload_seq<=?3 AND o.object_id>COALESCE(?4,x'') ORDER BY o.object_id LIMIT ?5",
+                GC_SNAPSHOT_SCAN,
                 vec![
                     (SESSION_PROTECTION_RELEASED as i64).into(),
                     zero_sequence.clone().into(),
@@ -4478,6 +4553,7 @@ pub async fn load(state: &State) -> Result<GatewayState> {
     } else if marker[0].version != V4_SCHEMA {
         return Err(err("account DO schema version mismatch"));
     }
+    ensure_registry_closure_index(&sql)?;
     let rows: Vec<RegisterSqlRow> = sql
         .exec("SELECT payload FROM registers WHERE id=1", None)?
         .to_array()?;
@@ -5414,6 +5490,57 @@ fn entry_state_sql(state: EntryState) -> i64 {
     }
 }
 
+fn emit_generation_registry_entry(
+    sql: &SqlStorage,
+    view: &GatewayHydration,
+    device: [u8; 16],
+    rank: u64,
+) -> Result<()> {
+    let key_args = vec![device.to_vec().into(), be(rank).into()];
+    if let Some(entry) = view.generation_registry.get(&(device, rank)) {
+        let closure = encode(&entry.closure)?;
+        let closure_unchanged = row_exists(
+            sql,
+            "SELECT EXISTS(SELECT 1 FROM generation_registry WHERE device_pseudonym=?1 AND rank=?2 AND closure=?3) AS present",
+            vec![
+                device.to_vec().into(),
+                be(rank).into(),
+                closure.clone().into(),
+            ],
+        )?;
+        if !closure_unchanged {
+            exec(
+                sql,
+                "DELETE FROM generation_registry_closures WHERE device_pseudonym=?1 AND rank=?2",
+                key_args.clone(),
+            )?;
+        }
+        exec(sql, "INSERT OR REPLACE INTO generation_registry(device_pseudonym,rank,manifest_id,parent_manifest,closure,closure_bytes,state,registered_at_ms,quarantined_at_ms,q_plan_digest,delete_completion) VALUES(?,?,?,?,?,?,?,?,?,?,?)", vec![
+            device.to_vec().into(), be(rank).into(), entry.manifest_id.to_vec().into(),
+            entry.parent_manifest.to_vec().into(), closure.into(),
+            be(entry.closure_bytes).into(), entry_state_sql(entry.state).into(),
+            be(entry.registered_at_ms).into(), entry.quarantined_at_ms.map(be).into(),
+            entry.q_plan_digest.map(|digest| digest.to_vec()).into(),
+            entry.delete_completion.map(|count| count as i64).into(),
+        ])?;
+        if !closure_unchanged {
+            backfill_registry_closures(sql, Some((device, rank)))?;
+        }
+    } else {
+        exec(
+            sql,
+            "DELETE FROM generation_registry_closures WHERE device_pseudonym=?1 AND rank=?2",
+            key_args.clone(),
+        )?;
+        exec(
+            sql,
+            "DELETE FROM generation_registry WHERE device_pseudonym=?1 AND rank=?2",
+            key_args,
+        )?;
+    }
+    Ok(())
+}
+
 fn genesis_account_id(view: &GatewayHydration) -> Option<[u8; 16]> {
     view.chain.first().and_then(|wire| {
         engram_core::control::record_from_bytes(wire).and_then(|record| match record.body {
@@ -5617,6 +5744,8 @@ fn persist_full_rows(
         "session_tail_ledger",
         "session_reseed_unacked",
         "session_recovery_records",
+        "generation_registry_closures",
+        "generation_registry_closure_index_state",
         "generation_registry",
         "delete_attribution",
         "retire_receipts",
@@ -5788,6 +5917,7 @@ fn persist_full_rows(
             entry.delete_completion.map(|count| count as i64).into(),
         ])?;
     }
+    ensure_registry_closure_index(sql)?;
     for (object_id, (device, rank)) in &view.delete_attribution {
         exec(
             sql,
@@ -6236,22 +6366,7 @@ fn persist_delta_rows(
                 }
             }
             DeltaOp::GenerationRegistry((device, rank)) => {
-                if let Some(entry) = view.generation_registry.get(&(device, rank)) {
-                    exec(sql, "INSERT OR REPLACE INTO generation_registry(device_pseudonym,rank,manifest_id,parent_manifest,closure,closure_bytes,state,registered_at_ms,quarantined_at_ms,q_plan_digest,delete_completion) VALUES(?,?,?,?,?,?,?,?,?,?,?)", vec![
-                        device.to_vec().into(), be(rank).into(), entry.manifest_id.to_vec().into(),
-                        entry.parent_manifest.to_vec().into(), encode(&entry.closure)?.into(),
-                        be(entry.closure_bytes).into(), entry_state_sql(entry.state).into(),
-                        be(entry.registered_at_ms).into(), entry.quarantined_at_ms.map(be).into(),
-                        entry.q_plan_digest.map(|digest| digest.to_vec()).into(),
-                        entry.delete_completion.map(|count| count as i64).into(),
-                    ])?;
-                } else {
-                    exec(
-                        sql,
-                        "DELETE FROM generation_registry WHERE device_pseudonym=? AND rank=?",
-                        vec![device.to_vec().into(), be(rank).into()],
-                    )?;
-                }
+                emit_generation_registry_entry(sql, view, device, rank)?;
             }
             DeltaOp::DeleteAttribution(object_id) => {
                 if let Some((device, rank)) = view.delete_attribution.get(&object_id) {
@@ -7875,91 +7990,252 @@ mod tests {
 
 #[cfg(test)]
 mod gc_scan_plan_tests {
-    /// The GC inventory scan must never sort. It is executed once per 256-row
-    /// batch and there are ~1,864 batches on a 477k-row account, so a sort that
-    /// costs milliseconds in isolation becomes minutes per walk and blows the
-    /// Durable Object's 32.5s CPU ceiling. Measured before the fix: 58.3s per
-    /// walk. After: ~0.6s.
-    ///
-    /// This asserts the QUERY PLAN rather than a duration. A timing assertion
-    /// would be flaky on shared CI and would not say WHY it regressed; the plan
-    /// names the mechanism. It reads the shipped SQL out of this file's own
-    /// source so an edit to the query is planned as edited rather than against
-    /// a copy that silently drifts.
-    #[test]
-    fn gc_inventory_scan_never_sorts() {
-        let source = include_str!("sql_state.rs");
+    use super::*;
+    use engram_core::cloud::gateway::{GatewayState, SweepState};
+    use rusqlite::{params, Connection};
 
-        // The scan, taken from the source rather than restated.
-        let scan = source
-            .split_once("\"SELECT o.object_id,o.object_type")
-            .expect("the GC scan query must be present")
-            .1;
-        let scan = format!(
-            "SELECT o.object_id,o.object_type{}",
-            scan.split_once('"').expect("unterminated SQL literal").0
-        );
-
-        // Every CREATE the scan touches, also from source.
-        let mut ddl = String::new();
-        for line in source.lines() {
-            let line = line.trim();
-            if line.starts_with("CREATE TABLE IF NOT EXISTS")
-                || line.starts_with("CREATE INDEX IF NOT EXISTS")
-            {
-                let names = [
-                    "objects",
-                    "head_closures",
-                    "restore_pins",
-                    "reservation_pins",
-                    "reservation_uploads",
-                    "journal_intents",
-                    "session_tail_ledger",
-                    "reservations",
-                ];
-                if names.iter().any(|name| line.contains(name)) {
-                    ddl.push_str(line.trim_end_matches(';'));
-                    ddl.push_str(";\n");
-                }
-            }
-        }
-        assert!(
-            ddl.contains("CREATE TABLE IF NOT EXISTS objects "),
-            "the objects DDL must be discoverable in source, or this test plans an empty schema"
-        );
-
-        let db = rusqlite::Connection::open_in_memory().unwrap();
-        db.execute_batch(&ddl).expect("schema must build");
-
-        let planned = scan
-            .replace("?1", "0")
-            .replace("?2", "0")
-            .replace("?3", "x'ffffffffffffffff'")
-            .replace("?4", "NULL")
-            .replace("?5", "256");
-        let mut statement = db
-            .prepare(&format!("EXPLAIN QUERY PLAN {planned}"))
-            .expect("the scan must be valid SQL");
-        let plan: Vec<String> = statement
-            .query_map([], |row| row.get::<_, String>(3))
+    fn scan_plan(connection: &Connection) -> Vec<String> {
+        let mut statement = connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {GC_SNAPSHOT_SCAN}"))
+            .expect("the shipped GC scan must be valid SQL");
+        statement
+            .query_map(
+                params![
+                    SESSION_PROTECTION_RELEASED as i64,
+                    be(0),
+                    be(u64::MAX),
+                    Option::<Vec<u8>>::None,
+                    GC_SNAPSHOT_SCAN_BATCH_SIZE as i64,
+                ],
+                |row| row.get::<_, String>(3),
+            )
             .unwrap()
-            .map(|row| row.unwrap())
-            .collect();
-        let plan_text = plan.join("\n");
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
+    }
 
-        // Control: the plan must be non-trivial, or an empty result would pass
-        // the assertion below while proving nothing.
+    /// The GC inventory scan must never sort or scan a closure table. It is
+    /// executed once per 256-row batch and there are ~1,864 batches on a
+    /// 477k-row account, so either operation would exceed the Durable Object's
+    /// CPU ceiling.
+    #[test]
+    fn gc_inventory_scan_uses_indexed_registry_lookup_without_sorting() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).expect("schema must build");
+        let plan = scan_plan(&db);
+        let plan_text = plan.join("\n");
+        println!("{plan_text}");
+
         assert!(
             plan_text.contains("SEARCH") || plan_text.contains("SCAN"),
             "EXPLAIN returned no access path; the instrument failed rather than the query passing:\n{plan_text}"
         );
         assert!(
             !plan_text.contains("TEMP B-TREE"),
-            "the GC inventory scan sorts, which costs ~58s per walk at production scale:\n{plan_text}"
+            "the GC inventory scan must not sort:\n{plan_text}"
         );
         assert!(
             plan_text.contains("object_id>"),
-            "the scan must be driven by an object_id-ordered index, got:\n{plan_text}"
+            "the inventory must be driven by object ID order:\n{plan_text}"
+        );
+        assert!(
+            plan_text.contains("generation_registry_by_state_entry (state=?)"),
+            "registry protection must start from the three protected lifecycle states:\n{plan_text}"
+        );
+        assert!(
+            plan_text.contains("sqlite_autoindex_generation_registry_closures_1 (device_pseudonym=? AND rank=? AND object_id=?)"),
+            "registry membership must use the closure primary-key index:\n{plan_text}"
+        );
+        assert!(
+            !plan_text.contains("SCAN grc")
+                && !plan_text.contains("SCAN generation_registry_closures"),
+            "registry closure membership must not scan per inventory row:\n{plan_text}"
+        );
+    }
+
+    #[test]
+    fn sql_and_gateway_registry_protection_sets_and_digests_match_byte_for_byte() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).expect("schema must build");
+        let device = [0xA0; 16];
+        let states = [
+            EntryState::ActiveRetained,
+            EntryState::RetirementEligible,
+            EntryState::Quarantined,
+            EntryState::DeletePending,
+            EntryState::RetiredMetadata,
+        ];
+        let mut view = GatewayHydration {
+            upload_seq_hi: 6,
+            sweep: SweepState {
+                sweep_epoch: 9,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        for (index, state) in states.into_iter().enumerate() {
+            let rank = index as u64;
+            let object_id = [0x10 + index as u8; 16];
+            let object = ObjectRow {
+                bytes: 100 + rank,
+                pin_count: 0,
+                object_type: 0,
+                upload_seq: rank + 1,
+                wire_b3: [0x80 + index as u8; 32],
+                state: ObjectState::Live,
+            };
+            let entry = GenerationEntry {
+                device,
+                rank,
+                manifest_id: [0x30 + index as u8; 16],
+                parent_manifest: [0; 16],
+                closure: BTreeSet::from([object_id]),
+                closure_bytes: object.bytes,
+                state,
+                registered_at_ms: 1,
+                quarantined_at_ms: None,
+                q_plan_digest: None,
+                delete_completion: None,
+            };
+            view.objects.insert(object_id, object.clone());
+            view.generation_registry
+                .insert((device, rank), entry.clone());
+            db.execute(
+                "INSERT INTO objects(object_id,object_type,state,wire_bytes,wire_b3,upload_seq,pin_count,quarantined_at_ms,q_plan_digest,binding) VALUES(?1,?2,?3,?4,?5,?6,?7,NULL,NULL,NULL)",
+                params![
+                    object_id.to_vec(),
+                    object.object_type as i64,
+                    1i64,
+                    be(object.bytes),
+                    object.wire_b3.to_vec(),
+                    be(object.upload_seq),
+                    0i64,
+                ],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO generation_registry(device_pseudonym,rank,manifest_id,parent_manifest,closure,closure_bytes,state,registered_at_ms,quarantined_at_ms,q_plan_digest,delete_completion) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,NULL,NULL,NULL)",
+                params![
+                    device.to_vec(),
+                    be(rank),
+                    entry.manifest_id.to_vec(),
+                    entry.parent_manifest.to_vec(),
+                    encode(&entry.closure).unwrap(),
+                    be(entry.closure_bytes),
+                    entry_state_sql(entry.state),
+                    be(entry.registered_at_ms),
+                ],
+            )
+            .unwrap();
+        }
+        let dead_id = [0x20; 16];
+        let dead = ObjectRow {
+            bytes: 200,
+            pin_count: 0,
+            object_type: 0,
+            upload_seq: 6,
+            wire_b3: [0x90; 32],
+            state: ObjectState::Live,
+        };
+        view.objects.insert(dead_id, dead.clone());
+        db.execute(
+            "INSERT INTO objects(object_id,object_type,state,wire_bytes,wire_b3,upload_seq,pin_count,quarantined_at_ms,q_plan_digest,binding) VALUES(?1,?2,1,?3,?4,?5,0,NULL,NULL,NULL)",
+            params![
+                dead_id.to_vec(),
+                dead.object_type as i64,
+                be(dead.bytes),
+                dead.wire_b3.to_vec(),
+                be(dead.upload_seq),
+            ],
+        )
+        .unwrap();
+        db.execute(&registry_closure_backfill_sql(false), [])
+            .expect("registry closure index must backfill");
+
+        let mut statement = db.prepare(GC_SNAPSHOT_SCAN).unwrap();
+        let rows = statement
+            .query_map(
+                params![
+                    SESSION_PROTECTION_RELEASED as i64,
+                    be(0),
+                    be(view.upload_seq_hi),
+                    Option::<Vec<u8>>::None,
+                    GC_SNAPSHOT_SCAN_BATCH_SIZE as i64,
+                ],
+                |row| {
+                    let object_id: Vec<u8> = row.get(0)?;
+                    let state: i64 = row.get(2)?;
+                    Ok(GcSnapshotRow {
+                        object_id: object_id.try_into().unwrap(),
+                        object_type: row.get::<_, i64>(1)? as u8,
+                        state: match state {
+                            0 => ObjectState::UploadPending,
+                            1 => ObjectState::Live,
+                            2 => ObjectState::Quarantined {
+                                plan_digest: row
+                                    .get::<_, Option<Vec<u8>>>(6)?
+                                    .unwrap()
+                                    .try_into()
+                                    .unwrap(),
+                                quarantined_at_ms: u64be(
+                                    &row.get::<_, Option<Vec<u8>>>(5)?.unwrap(),
+                                )
+                                .unwrap(),
+                            },
+                            3 => ObjectState::DeletePending,
+                            _ => unreachable!(),
+                        },
+                        wire_bytes: u64be(&row.get::<_, Vec<u8>>(3)?).unwrap(),
+                        upload_seq: u64be(&row.get::<_, Vec<u8>>(4)?).unwrap(),
+                        gc_protected: row.get::<_, i64>(7)? != 0,
+                        q_plan_digest: None,
+                        quarantined_at_ms: None,
+                        delete_not_before_ms: None,
+                    })
+                },
+            )
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        let protected = rows
+            .iter()
+            .filter(|row| row.gc_protected)
+            .map(|row| row.object_id)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            protected,
+            BTreeSet::from([[0x10; 16], [0x11; 16], [0x12; 16]]),
+            "only ActiveRetained, RetirementEligible, and Quarantined closures protect"
+        );
+
+        let previous_page_digest = [0xA7; 32];
+        let gateway = Gateway::load(GatewayState::from_hydration(view.clone())).unwrap();
+        let pure = gateway
+            .gc_preview(None, previous_page_digest, 256, 4_000)
+            .unwrap();
+        let mut digest = GcSnapshotDigestBuilder::new(
+            view.sweep.sweep_epoch,
+            view.upload_seq_hi,
+            view.pin_generation,
+            view.gc_protection_generation,
+            view.session_protection_generation,
+            &view.heads,
+            rows.len() as u64,
+        );
+        for row in &rows {
+            digest.append(row);
+        }
+        assert_eq!(rows, pure.rows, "SQL and pure protected sets diverged");
+        assert_eq!(
+            digest.finish().as_slice(),
+            pure.snapshot_digest.as_slice(),
+            "SQL and pure snapshot digests diverged as bytes"
+        );
+        assert_eq!(
+            gc_snapshot_page_digest(previous_page_digest, &rows).as_slice(),
+            pure.page_digest.as_slice(),
+            "SQL and pure page digests diverged as bytes"
         );
     }
 }
