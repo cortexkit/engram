@@ -625,9 +625,10 @@ CREATE TABLE IF NOT EXISTS session_recovery_records (ordinal INTEGER PRIMARY KEY
 CREATE TABLE IF NOT EXISTS generation_registry (device_pseudonym BLOB NOT NULL, rank BLOB NOT NULL, manifest_id BLOB NOT NULL, parent_manifest BLOB NOT NULL, closure BLOB NOT NULL, closure_bytes BLOB NOT NULL, state INTEGER NOT NULL, registered_at_ms BLOB NOT NULL, quarantined_at_ms BLOB, q_plan_digest BLOB, delete_completion INTEGER, PRIMARY KEY (device_pseudonym, rank));
 CREATE INDEX IF NOT EXISTS generation_registry_by_manifest ON generation_registry(manifest_id);
 CREATE INDEX IF NOT EXISTS generation_registry_by_state_entry ON generation_registry(state, device_pseudonym, rank);
-CREATE TABLE IF NOT EXISTS generation_registry_closures (device_pseudonym BLOB NOT NULL, rank BLOB NOT NULL, object_id TEXT NOT NULL, PRIMARY KEY (device_pseudonym, rank, object_id));
+CREATE TABLE IF NOT EXISTS generation_registry_closures (device_pseudonym BLOB NOT NULL, rank BLOB NOT NULL, object_id BLOB NOT NULL, PRIMARY KEY (device_pseudonym, rank, object_id));
 CREATE INDEX IF NOT EXISTS generation_registry_closures_by_object ON generation_registry_closures(object_id, device_pseudonym, rank);
 CREATE TABLE IF NOT EXISTS generation_registry_closure_index_state (id INTEGER PRIMARY KEY CHECK (id = 1));
+CREATE TABLE IF NOT EXISTS generation_registry_closure_blob_state (id INTEGER PRIMARY KEY CHECK (id = 1));
 CREATE TABLE IF NOT EXISTS delete_attribution (object_id BLOB PRIMARY KEY, device_pseudonym BLOB NOT NULL, rank BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS retire_receipts (plan_digest BLOB PRIMARY KEY, phase INTEGER NOT NULL, candidate_count INTEGER NOT NULL, recorded_at_ms BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS rank_hi (device_pseudonym BLOB PRIMARY KEY, rank_hi BLOB NOT NULL);
@@ -659,9 +660,10 @@ CREATE INDEX IF NOT EXISTS reservation_pins_by_reservation_object ON reservation
 CREATE INDEX IF NOT EXISTS session_tail_by_session_claim ON session_tail_ledger(session_ref, claim_seq);
 CREATE INDEX IF NOT EXISTS journal_intents_by_object ON journal_intents(object_id);
 CREATE INDEX IF NOT EXISTS objects_by_upload_seq ON objects(upload_seq);
-CREATE TABLE IF NOT EXISTS generation_registry_closures (device_pseudonym BLOB NOT NULL, rank BLOB NOT NULL, object_id TEXT NOT NULL, PRIMARY KEY (device_pseudonym, rank, object_id));
+CREATE TABLE IF NOT EXISTS generation_registry_closures (device_pseudonym BLOB NOT NULL, rank BLOB NOT NULL, object_id BLOB NOT NULL, PRIMARY KEY (device_pseudonym, rank, object_id));
 CREATE INDEX IF NOT EXISTS generation_registry_closures_by_object ON generation_registry_closures(object_id, device_pseudonym, rank);
 CREATE TABLE IF NOT EXISTS generation_registry_closure_index_state (id INTEGER PRIMARY KEY CHECK (id = 1));
+CREATE TABLE IF NOT EXISTS generation_registry_closure_blob_state (id INTEGER PRIMARY KEY CHECK (id = 1));
 "#;
 
 const JOURNAL_OBJECT_IS_LIVE: &str = "SELECT EXISTS(SELECT 1 FROM objects WHERE object_id=?1 AND object_type=?2 AND state=?3 LIMIT 1) AS present";
@@ -669,7 +671,7 @@ const JOURNAL_CHAIN_TAIL: &str =
     "SELECT intent_seq FROM journal_intents WHERE device_id=?1 ORDER BY intent_seq DESC LIMIT 1";
 const JOURNAL_EXISTING_BINDING: &str =
     "SELECT object_id,kind FROM journal_intents WHERE device_id=?1 AND intent_seq=?2";
-const GC_SNAPSHOT_SCAN: &str = "SELECT o.object_id,o.object_type,o.state,o.wire_bytes,o.upload_seq,o.quarantined_at_ms,o.q_plan_digest,CASE WHEN o.pin_count!=0 OR EXISTS(SELECT 1 FROM head_closures h WHERE h.object_id=o.object_id) OR EXISTS(SELECT 1 FROM restore_pins p WHERE p.object_id=o.object_id) OR EXISTS(SELECT 1 FROM reservation_pins rp JOIN reservations r ON r.pub_id=rp.pub_id AND r.attempt=rp.attempt WHERE rp.object_id=o.object_id AND r.state=0) OR EXISTS(SELECT 1 FROM reservation_uploads ru JOIN reservations r ON r.pub_id=ru.pub_id AND r.attempt=ru.attempt WHERE ru.object_id=o.object_id AND r.state=0) OR EXISTS(SELECT 1 FROM journal_intents j WHERE j.object_id=o.object_id) OR EXISTS(SELECT 1 FROM session_tail_ledger s WHERE s.object_id=o.object_id AND s.protection!=?1) OR EXISTS(SELECT 1 FROM generation_registry gr JOIN generation_registry_closures grc ON grc.device_pseudonym=gr.device_pseudonym AND grc.rank=gr.rank WHERE gr.state IN (0,1,2) AND grc.object_id=hex(o.object_id)) THEN 1 ELSE 0 END AS gc_protected FROM objects o WHERE +o.upload_seq>?2 AND +o.upload_seq<=?3 AND o.object_id>COALESCE(?4,x'') ORDER BY o.object_id LIMIT ?5";
+const GC_SNAPSHOT_SCAN: &str = "SELECT o.object_id,o.object_type,o.state,o.wire_bytes,o.upload_seq,o.quarantined_at_ms,o.q_plan_digest,CASE WHEN o.pin_count!=0 OR EXISTS(SELECT 1 FROM head_closures h WHERE h.object_id=o.object_id) OR EXISTS(SELECT 1 FROM restore_pins p WHERE p.object_id=o.object_id) OR EXISTS(SELECT 1 FROM reservation_pins rp JOIN reservations r ON r.pub_id=rp.pub_id AND r.attempt=rp.attempt WHERE rp.object_id=o.object_id AND r.state=0) OR EXISTS(SELECT 1 FROM reservation_uploads ru JOIN reservations r ON r.pub_id=ru.pub_id AND r.attempt=ru.attempt WHERE ru.object_id=o.object_id AND r.state=0) OR EXISTS(SELECT 1 FROM journal_intents j WHERE j.object_id=o.object_id) OR EXISTS(SELECT 1 FROM session_tail_ledger s WHERE s.object_id=o.object_id AND s.protection!=?1) OR EXISTS(SELECT 1 FROM generation_registry gr JOIN generation_registry_closures grc ON grc.device_pseudonym=gr.device_pseudonym AND grc.rank=gr.rank WHERE gr.state IN (0,1,2) AND grc.object_id=o.object_id) THEN 1 ELSE 0 END AS gc_protected FROM objects o WHERE +o.upload_seq>?2 AND +o.upload_seq<=?3 AND o.object_id>COALESCE(?4,x'') ORDER BY o.object_id LIMIT ?5";
 
 #[derive(Debug, Serialize, Deserialize)]
 struct RegisterState {
@@ -1522,17 +1524,194 @@ fn sql_object_id_json_expression(column: &str) -> String {
     format!("json_array({bytes})")
 }
 
-fn registry_closure_member_hex_expression(column: &str) -> String {
+const REGISTRY_CLOSURE_TABLE: &str = "generation_registry_closures";
+const REGISTRY_CLOSURE_BLOB_TABLE: &str = "generation_registry_closures_blob";
+const REGISTRY_CLOSURE_TEXT_TABLE: &str = "generation_registry_closures_text";
+const REGISTRY_CLOSURE_OBJECT_INDEX: &str = "generation_registry_closures_by_object";
+const REGISTRY_CLOSURE_BLOB_STATE: &str = "generation_registry_closure_blob_state";
+
+fn table_exists_count_sql(table: &str) -> String {
+    format!("SELECT COUNT(*) AS count FROM sqlite_schema WHERE type='table' AND name='{table}'")
+}
+
+fn closure_object_declared_type_count_sql(table: &str, declared_type: &str) -> String {
+    format!(
+        "SELECT COUNT(*) AS count FROM pragma_table_info('{table}') WHERE name='object_id' AND upper(type)='{declared_type}'"
+    )
+}
+
+fn invalid_text_closure_ids_count_sql(table: &str) -> String {
+    format!(
+        "SELECT COUNT(*) AS count FROM {table} WHERE typeof(object_id)!='text' OR length(object_id)!=32 OR object_id GLOB '*[^0-9A-Fa-f]*' OR unhex(object_id) IS NULL OR length(unhex(object_id))!=16"
+    )
+}
+
+fn invalid_blob_closure_ids_count_sql(table: &str) -> String {
+    format!(
+        "SELECT COUNT(*) AS count FROM {table} WHERE typeof(object_id)!='blob' OR length(object_id)!=16"
+    )
+}
+
+fn missing_converted_closure_ids_count_sql(source: &str, target: &str) -> String {
+    format!(
+        "SELECT COUNT(*) AS count FROM {source} AS old WHERE NOT EXISTS (SELECT 1 FROM {target} AS new WHERE new.device_pseudonym=old.device_pseudonym AND new.rank=old.rank AND new.object_id=unhex(old.object_id))"
+    )
+}
+
+fn registry_closure_table_sql(table: &str) -> String {
+    format!(
+        "CREATE TABLE {table} (device_pseudonym BLOB NOT NULL, rank BLOB NOT NULL, object_id BLOB NOT NULL, PRIMARY KEY (device_pseudonym, rank, object_id))"
+    )
+}
+
+// Convert the durable projection itself rather than reconstructing it from the
+// registry JSON. Keeping the renamed TEXT table until count and membership
+// checks pass makes the exact previously protected set the migration authority
+// and leaves an intact retry source if the cutover is interrupted.
+fn run_registry_closure_blob_migration<E>(
+    execute: &mut impl FnMut(&str) -> std::result::Result<(), E>,
+    count: &mut impl FnMut(&str) -> std::result::Result<u64, E>,
+    migration_error: impl Fn(&str) -> E,
+) -> std::result::Result<(), E> {
+    let legacy_exists = count(&table_exists_count_sql(REGISTRY_CLOSURE_TEXT_TABLE))? != 0;
+    let source = if legacy_exists {
+        REGISTRY_CLOSURE_TEXT_TABLE
+    } else if count(&closure_object_declared_type_count_sql(
+        REGISTRY_CLOSURE_TABLE,
+        "BLOB",
+    ))? == 1
+    {
+        if count(&invalid_blob_closure_ids_count_sql(REGISTRY_CLOSURE_TABLE))? != 0 {
+            return Err(migration_error(
+                "generation registry closure BLOB index contains an invalid object id",
+            ));
+        }
+        return Ok(());
+    } else {
+        if count(&closure_object_declared_type_count_sql(
+            REGISTRY_CLOSURE_TABLE,
+            "TEXT",
+        ))? != 1
+        {
+            return Err(migration_error(
+                "generation registry closure object id has an unknown declared type",
+            ));
+        }
+        REGISTRY_CLOSURE_TABLE
+    };
+
+    if count(&closure_object_declared_type_count_sql(source, "TEXT"))? != 1 {
+        return Err(migration_error(
+            "generation registry closure migration source is not the expected TEXT table",
+        ));
+    }
+    if count(&invalid_text_closure_ids_count_sql(source))? != 0 {
+        return Err(migration_error(
+            "generation registry closure object id cannot be converted to a 16-byte BLOB",
+        ));
+    }
+
+    let source_count = count(&format!("SELECT COUNT(*) AS count FROM {source}"))?;
+    execute(&format!(
+        "DROP TABLE IF EXISTS {REGISTRY_CLOSURE_BLOB_TABLE}"
+    ))?;
+    execute(&registry_closure_table_sql(REGISTRY_CLOSURE_BLOB_TABLE))?;
+    execute(&format!(
+        "INSERT INTO {REGISTRY_CLOSURE_BLOB_TABLE}(device_pseudonym,rank,object_id) SELECT device_pseudonym,rank,unhex(object_id) FROM {source}"
+    ))?;
+    if count(&format!(
+        "SELECT COUNT(*) AS count FROM {REGISTRY_CLOSURE_BLOB_TABLE}"
+    ))? != source_count
+        || count(&invalid_blob_closure_ids_count_sql(
+            REGISTRY_CLOSURE_BLOB_TABLE,
+        ))? != 0
+        || count(&missing_converted_closure_ids_count_sql(
+            source,
+            REGISTRY_CLOSURE_BLOB_TABLE,
+        ))? != 0
+    {
+        return Err(migration_error(
+            "generation registry closure BLOB candidate does not preserve every source row",
+        ));
+    }
+
+    execute(&format!(
+        "DROP INDEX IF EXISTS {REGISTRY_CLOSURE_OBJECT_INDEX}"
+    ))?;
+    if source == REGISTRY_CLOSURE_TABLE {
+        execute(&format!(
+            "ALTER TABLE {REGISTRY_CLOSURE_TABLE} RENAME TO {REGISTRY_CLOSURE_TEXT_TABLE}"
+        ))?;
+    } else {
+        execute(&format!("DROP TABLE IF EXISTS {REGISTRY_CLOSURE_TABLE}"))?;
+    }
+    execute(&format!(
+        "ALTER TABLE {REGISTRY_CLOSURE_BLOB_TABLE} RENAME TO {REGISTRY_CLOSURE_TABLE}"
+    ))?;
+    execute(&format!(
+        "CREATE INDEX {REGISTRY_CLOSURE_OBJECT_INDEX} ON {REGISTRY_CLOSURE_TABLE}(object_id, device_pseudonym, rank)"
+    ))?;
+
+    if count(&format!(
+        "SELECT COUNT(*) AS count FROM {REGISTRY_CLOSURE_TABLE}"
+    ))? != source_count
+        || count(&invalid_blob_closure_ids_count_sql(REGISTRY_CLOSURE_TABLE))? != 0
+        || count(&missing_converted_closure_ids_count_sql(
+            REGISTRY_CLOSURE_TEXT_TABLE,
+            REGISTRY_CLOSURE_TABLE,
+        ))? != 0
+    {
+        return Err(migration_error(
+            "generation registry closure BLOB cutover failed membership verification",
+        ));
+    }
+    execute(&format!("DROP TABLE {REGISTRY_CLOSURE_TEXT_TABLE}"))
+}
+
+fn migrate_registry_closure_object_ids(sql: &SqlStorage) -> Result<()> {
+    if row_exists(
+        sql,
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM {REGISTRY_CLOSURE_BLOB_STATE} WHERE id=1) AS present"
+        ),
+        vec![],
+    )? {
+        return Ok(());
+    }
+    run_registry_closure_blob_migration(
+        &mut |statement| exec(sql, statement, vec![]),
+        &mut |query| query_count(sql, query, vec![]),
+        |message| err(message),
+    )?;
+    exec(
+        sql,
+        &format!("INSERT INTO {REGISTRY_CLOSURE_BLOB_STATE}(id) VALUES(1)"),
+        vec![],
+    )
+}
+
+fn registry_closure_member_blob_expression(column: &str) -> String {
     let format = "%02X".repeat(16);
     let bytes = (0..16)
         .map(|index| format!("json_extract({column},'$[{index}]')"))
         .collect::<Vec<_>>()
         .join(",");
-    format!("printf('{format}',{bytes})")
+    format!("unhex(printf('{format}',{bytes}))")
+}
+
+fn invalid_registry_closure_members_count_sql(restrict_to_entry: bool) -> String {
+    let restriction = if restrict_to_entry {
+        "g.device_pseudonym=?1 AND g.rank=?2 AND "
+    } else {
+        ""
+    };
+    format!(
+        "SELECT COUNT(*) AS count FROM generation_registry AS g,json_each(CAST(g.closure AS TEXT)) AS member WHERE {restriction}(json_type(member.value)!='array' OR json_array_length(member.value)!=16 OR EXISTS(SELECT 1 FROM json_each(member.value) AS byte WHERE byte.type!='integer' OR byte.value<0 OR byte.value>255))"
+    )
 }
 
 fn registry_closure_backfill_sql(restrict_to_entry: bool) -> String {
-    let object_id = registry_closure_member_hex_expression("member.value");
+    let object_id = registry_closure_member_blob_expression("member.value");
     let restriction = if restrict_to_entry {
         " WHERE g.device_pseudonym=?1 AND g.rank=?2"
     } else {
@@ -1547,6 +1726,16 @@ fn backfill_registry_closures(sql: &SqlStorage, entry: Option<([u8; 16], u64)>) 
     let args = entry
         .map(|(device, rank)| vec![device.to_vec().into(), be(rank).into()])
         .unwrap_or_default();
+    if query_count(
+        sql,
+        &invalid_registry_closure_members_count_sql(entry.is_some()),
+        args.clone(),
+    )? != 0
+    {
+        return Err(err(
+            "generation registry closure JSON contains an invalid object id",
+        ));
+    }
     exec(sql, &registry_closure_backfill_sql(entry.is_some()), args)
 }
 
@@ -1561,6 +1750,7 @@ fn rebuild_registry_closure_index(sql: &SqlStorage) -> Result<()> {
 }
 
 fn ensure_registry_closure_index(sql: &SqlStorage) -> Result<()> {
+    migrate_registry_closure_object_ids(sql)?;
     let ready = row_exists(
         sql,
         "SELECT EXISTS(SELECT 1 FROM generation_registry_closure_index_state WHERE id=1) AS present",
@@ -5746,6 +5936,7 @@ fn persist_full_rows(
         "session_recovery_records",
         "generation_registry_closures",
         "generation_registry_closure_index_state",
+        "generation_registry_closure_blob_state",
         "generation_registry",
         "delete_attribution",
         "retire_receipts",
@@ -8014,6 +8205,210 @@ mod gc_scan_plan_tests {
             .unwrap()
     }
 
+    fn migrate_registry_closures(connection: &Connection) -> std::result::Result<(), String> {
+        run_registry_closure_blob_migration(
+            &mut |statement| {
+                connection
+                    .execute_batch(statement)
+                    .map_err(|error| error.to_string())
+            },
+            &mut |query| {
+                connection
+                    .query_row(query, [], |row| row.get::<_, i64>(0))
+                    .map(|count| count as u64)
+                    .map_err(|error| error.to_string())
+            },
+            str::to_owned,
+        )
+    }
+
+    fn old_registry_closure_schema(connection: &Connection) {
+        connection
+            .execute_batch(
+                "DROP INDEX IF EXISTS generation_registry_closures_by_object;
+                 DROP TABLE IF EXISTS generation_registry_closures;
+                 CREATE TABLE generation_registry_closures (device_pseudonym BLOB NOT NULL, rank BLOB NOT NULL, object_id TEXT NOT NULL, PRIMARY KEY (device_pseudonym, rank, object_id));
+                 CREATE INDEX generation_registry_closures_by_object ON generation_registry_closures(object_id, device_pseudonym, rank);",
+            )
+            .unwrap();
+    }
+
+    fn gc_rows(connection: &Connection, query: &str, upload_seq_hi: u64) -> Vec<GcSnapshotRow> {
+        let mut statement = connection.prepare(query).unwrap();
+        statement
+            .query_map(
+                params![
+                    SESSION_PROTECTION_RELEASED as i64,
+                    be(0),
+                    be(upload_seq_hi),
+                    Option::<Vec<u8>>::None,
+                    GC_SNAPSHOT_SCAN_BATCH_SIZE as i64,
+                ],
+                |row| {
+                    let object_id: Vec<u8> = row.get(0)?;
+                    let state: i64 = row.get(2)?;
+                    Ok(GcSnapshotRow {
+                        object_id: object_id.try_into().unwrap(),
+                        object_type: row.get::<_, i64>(1)? as u8,
+                        state: match state {
+                            0 => ObjectState::UploadPending,
+                            1 => ObjectState::Live,
+                            2 => ObjectState::Quarantined {
+                                plan_digest: row
+                                    .get::<_, Option<Vec<u8>>>(6)?
+                                    .unwrap()
+                                    .try_into()
+                                    .unwrap(),
+                                quarantined_at_ms: u64be(
+                                    &row.get::<_, Option<Vec<u8>>>(5)?.unwrap(),
+                                )
+                                .unwrap(),
+                            },
+                            3 => ObjectState::DeletePending,
+                            _ => unreachable!(),
+                        },
+                        wire_bytes: u64be(&row.get::<_, Vec<u8>>(3)?).unwrap(),
+                        upload_seq: u64be(&row.get::<_, Vec<u8>>(4)?).unwrap(),
+                        gc_protected: row.get::<_, i64>(7)? != 0,
+                        q_plan_digest: None,
+                        quarantined_at_ms: None,
+                        delete_not_before_ms: None,
+                    })
+                },
+            )
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn text_closure_migration_preserves_count_and_logical_membership() {
+        let db = Connection::open_in_memory().unwrap();
+        old_registry_closure_schema(&db);
+        let source = [
+            ([0xA1; 16], be(1), [0x01; 16]),
+            ([0xA1; 16], be(1), [0x7F; 16]),
+            ([0xB2; 16], be(9), [0xE3; 16]),
+        ];
+        for (device, rank, object_id) in &source {
+            db.execute(
+                "INSERT INTO generation_registry_closures(device_pseudonym,rank,object_id) VALUES(?1,?2,?3)",
+                params![
+                    device.to_vec(),
+                    rank,
+                    object_id
+                        .iter()
+                        .map(|byte| format!("{byte:02X}"))
+                        .collect::<String>(),
+                ],
+            )
+            .unwrap();
+        }
+
+        migrate_registry_closures(&db).expect("valid TEXT rows must migrate");
+
+        let declared_type: String = db
+            .query_row(
+                "SELECT type FROM pragma_table_info('generation_registry_closures') WHERE name='object_id'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(declared_type, "BLOB");
+        let count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM generation_registry_closures",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, source.len() as i64);
+        let mut rows = db
+            .prepare("SELECT device_pseudonym,rank,object_id FROM generation_registry_closures")
+            .unwrap();
+        let membership = rows
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<std::result::Result<BTreeSet<_>, _>>()
+            .unwrap();
+        let expected = source
+            .iter()
+            .map(|(device, rank, object_id)| (device.to_vec(), rank.clone(), object_id.to_vec()))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(membership, expected);
+    }
+
+    #[test]
+    fn text_closure_migration_rejects_an_unconvertible_row_without_dropping_it() {
+        let db = Connection::open_in_memory().unwrap();
+        old_registry_closure_schema(&db);
+        db.execute(
+            "INSERT INTO generation_registry_closures(device_pseudonym,rank,object_id) VALUES(?1,?2,'not-a-16-byte-object-id')",
+            params![vec![0xA1u8; 16], be(1)],
+        )
+        .unwrap();
+
+        let error = migrate_registry_closures(&db).unwrap_err();
+        assert!(
+            error.contains("cannot be converted"),
+            "unexpected migration refusal: {error}"
+        );
+        let surviving: String = db
+            .query_row(
+                "SELECT object_id FROM generation_registry_closures",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(surviving, "not-a-16-byte-object-id");
+    }
+
+    #[test]
+    fn registry_closure_backfill_writes_blob_object_ids() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).expect("schema must build");
+        let object_id = [0xD4; 16];
+        db.execute(
+            "INSERT INTO generation_registry(device_pseudonym,rank,manifest_id,parent_manifest,closure,closure_bytes,state,registered_at_ms,quarantined_at_ms,q_plan_digest,delete_completion) VALUES(?1,?2,?3,?4,?5,?6,0,?7,NULL,NULL,NULL)",
+            params![
+                vec![0xA1u8; 16],
+                be(1),
+                vec![0xB2u8; 16],
+                vec![0u8; 16],
+                encode(&BTreeSet::from([object_id])).unwrap(),
+                be(1),
+                be(1),
+            ],
+        )
+        .unwrap();
+        let invalid: i64 = db
+            .query_row(
+                &invalid_registry_closure_members_count_sql(false),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(invalid, 0, "the fixture must reach the backfill write");
+        db.execute(&registry_closure_backfill_sql(false), [])
+            .expect("registry closure index must backfill");
+
+        let (storage_type, stored): (String, Vec<u8>) = db
+            .query_row(
+                "SELECT typeof(object_id),object_id FROM generation_registry_closures",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(storage_type, "blob");
+        assert_eq!(stored, object_id);
+    }
+
     /// The GC inventory scan must never sort or scan a closure table. It is
     /// executed once per 256-row batch and there are ~1,864 batches on a
     /// 477k-row account, so either operation would exceed the Durable Object's
@@ -8039,6 +8434,11 @@ mod gc_scan_plan_tests {
             "the inventory must be driven by object ID order:\n{plan_text}"
         );
         assert!(
+            !GC_SNAPSHOT_SCAN.contains("hex(o.object_id)")
+                && GC_SNAPSHOT_SCAN.contains("grc.object_id=o.object_id"),
+            "registry closure membership must compare BLOB ids directly"
+        );
+        assert!(
             plan_text.contains("generation_registry_by_state_entry (state=?)"),
             "registry protection must start from the three protected lifecycle states:\n{plan_text}"
         );
@@ -8054,9 +8454,11 @@ mod gc_scan_plan_tests {
     }
 
     #[test]
-    fn sql_and_gateway_registry_protection_sets_and_digests_match_byte_for_byte() {
+    fn sql_and_gateway_registry_protection_sets_and_digests_match_before_and_after_blob_migration()
+    {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(SCHEMA).expect("schema must build");
+        old_registry_closure_schema(&db);
         let device = [0xA0; 16];
         let states = [
             EntryState::ActiveRetained,
@@ -8128,6 +8530,18 @@ mod gc_scan_plan_tests {
                 ],
             )
             .unwrap();
+            db.execute(
+                "INSERT INTO generation_registry_closures(device_pseudonym,rank,object_id) VALUES(?1,?2,?3)",
+                params![
+                    device.to_vec(),
+                    be(rank),
+                    object_id
+                        .iter()
+                        .map(|byte| format!("{byte:02X}"))
+                        .collect::<String>(),
+                ],
+            )
+            .unwrap();
         }
         let dead_id = [0x20; 16];
         let dead = ObjectRow {
@@ -8150,54 +8564,17 @@ mod gc_scan_plan_tests {
             ],
         )
         .unwrap();
-        db.execute(&registry_closure_backfill_sql(false), [])
-            .expect("registry closure index must backfill");
-
-        let mut statement = db.prepare(GC_SNAPSHOT_SCAN).unwrap();
-        let rows = statement
-            .query_map(
-                params![
-                    SESSION_PROTECTION_RELEASED as i64,
-                    be(0),
-                    be(view.upload_seq_hi),
-                    Option::<Vec<u8>>::None,
-                    GC_SNAPSHOT_SCAN_BATCH_SIZE as i64,
-                ],
-                |row| {
-                    let object_id: Vec<u8> = row.get(0)?;
-                    let state: i64 = row.get(2)?;
-                    Ok(GcSnapshotRow {
-                        object_id: object_id.try_into().unwrap(),
-                        object_type: row.get::<_, i64>(1)? as u8,
-                        state: match state {
-                            0 => ObjectState::UploadPending,
-                            1 => ObjectState::Live,
-                            2 => ObjectState::Quarantined {
-                                plan_digest: row
-                                    .get::<_, Option<Vec<u8>>>(6)?
-                                    .unwrap()
-                                    .try_into()
-                                    .unwrap(),
-                                quarantined_at_ms: u64be(
-                                    &row.get::<_, Option<Vec<u8>>>(5)?.unwrap(),
-                                )
-                                .unwrap(),
-                            },
-                            3 => ObjectState::DeletePending,
-                            _ => unreachable!(),
-                        },
-                        wire_bytes: u64be(&row.get::<_, Vec<u8>>(3)?).unwrap(),
-                        upload_seq: u64be(&row.get::<_, Vec<u8>>(4)?).unwrap(),
-                        gc_protected: row.get::<_, i64>(7)? != 0,
-                        q_plan_digest: None,
-                        quarantined_at_ms: None,
-                        delete_not_before_ms: None,
-                    })
-                },
-            )
-            .unwrap()
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .unwrap();
+        let text_scan = GC_SNAPSHOT_SCAN.replace(
+            "grc.object_id=o.object_id",
+            "grc.object_id=hex(o.object_id)",
+        );
+        let text_rows = gc_rows(&db, &text_scan, view.upload_seq_hi);
+        migrate_registry_closures(&db).expect("TEXT projection must migrate");
+        let rows = gc_rows(&db, GC_SNAPSHOT_SCAN, view.upload_seq_hi);
+        assert_eq!(
+            rows, text_rows,
+            "BLOB migration changed the SQL snapshot projection"
+        );
         let protected = rows
             .iter()
             .filter(|row| row.gc_protected)
@@ -8214,21 +8591,31 @@ mod gc_scan_plan_tests {
         let pure = gateway
             .gc_preview(None, previous_page_digest, 256, 4_000)
             .unwrap();
-        let mut digest = GcSnapshotDigestBuilder::new(
-            view.sweep.sweep_epoch,
-            view.upload_seq_hi,
-            view.pin_generation,
-            view.gc_protection_generation,
-            view.session_protection_generation,
-            &view.heads,
-            rows.len() as u64,
+        let snapshot_digest = |snapshot_rows: &[GcSnapshotRow]| {
+            let mut digest = GcSnapshotDigestBuilder::new(
+                view.sweep.sweep_epoch,
+                view.upload_seq_hi,
+                view.pin_generation,
+                view.gc_protection_generation,
+                view.session_protection_generation,
+                &view.heads,
+                snapshot_rows.len() as u64,
+            );
+            for row in snapshot_rows {
+                digest.append(row);
+            }
+            digest.finish()
+        };
+        let text_digest = snapshot_digest(&text_rows);
+        let blob_digest = snapshot_digest(&rows);
+        assert_eq!(
+            blob_digest.as_slice(),
+            text_digest.as_slice(),
+            "the snapshot digest moved during the TEXT-to-BLOB migration"
         );
-        for row in &rows {
-            digest.append(row);
-        }
         assert_eq!(rows, pure.rows, "SQL and pure protected sets diverged");
         assert_eq!(
-            digest.finish().as_slice(),
+            blob_digest.as_slice(),
             pure.snapshot_digest.as_slice(),
             "SQL and pure snapshot digests diverged as bytes"
         );

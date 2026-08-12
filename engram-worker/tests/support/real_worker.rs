@@ -1624,7 +1624,7 @@ fn seed_registry_projection(
         connection
             .execute(
                 "INSERT OR REPLACE INTO generation_registry_closures(device_pseudonym,rank,object_id) VALUES(?1,?2,?3)",
-                params![device.to_vec(), rank.clone(), hex(&object_id).to_uppercase()],
+                params![device.to_vec(), rank.clone(), object_id.to_vec()],
             )
             .map_err(|error| {
                 format!("seed registry closure index in {}: {error}", file.display())
