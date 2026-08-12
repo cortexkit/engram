@@ -1537,6 +1537,7 @@ impl EngramState {
             .and_then(|store| store.gc_preview_walk().ok().flatten())
             .map(|row| {
                 json!({
+                    "owner": row.owner,
                     "sweepEpoch": row.sweep_epoch,
                     "pagesFetched": row.pages_fetched,
                     "rowsFetched": row.rows_fetched,
@@ -6298,6 +6299,68 @@ const GC_PREVIEW_PAGE_CAP: u64 = 4_096;
 /// resumes every five-minute scheduler tick, independently of this completion cadence.
 const GC_PREVIEW_COMPLETED_WALK_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(30 * 60);
+/// A healthy scheduler refreshes the row every five minutes. Twenty-four hours is
+/// deliberately much longer than the observed multi-hour walk and capture deferrals,
+/// while still letting another entrypoint recover work abandoned by its owner.
+const GC_PREVIEW_WALK_STALE_AFTER: std::time::Duration =
+    std::time::Duration::from_secs(24 * 60 * 60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GcPreviewWalkOwner {
+    Scheduler,
+    GcRun,
+    GcUnquarantine,
+    RetentionMigration,
+}
+
+impl GcPreviewWalkOwner {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Scheduler => "scheduler",
+            Self::GcRun => "gc.run",
+            Self::GcUnquarantine => "gc.unquarantine",
+            Self::RetentionMigration => "retention migration",
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum GcPreviewWalkError {
+    #[error("GC inventory walk busy, held by {holder}")]
+    Busy { holder: String },
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl From<String> for GcPreviewWalkError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl From<&str> for GcPreviewWalkError {
+    fn from(message: &str) -> Self {
+        Self::Failed(message.into())
+    }
+}
+
+impl GcPreviewWalkError {
+    fn from_store(context: &str, error: engram_store::EngramStoreError) -> Self {
+        match error {
+            engram_store::EngramStoreError::GcPreviewWalkBusy { holder } => Self::Busy { holder },
+            error => Self::Failed(format!("{context}: {error}")),
+        }
+    }
+
+    fn into_route_error(self, fallback_code: &str) -> (String, String) {
+        let code = if matches!(self, Self::Busy { .. }) {
+            "busy"
+        } else {
+            fallback_code
+        };
+        (code.into(), self.to_string())
+    }
+}
 
 #[derive(Clone, Copy)]
 struct GcPreviewWalkLimits {
@@ -6327,10 +6390,12 @@ fn gc_preview_pages(
     store: &engram_store::EngramStore,
     target: &cloud::CloudTarget,
     account_id: [u8; 16],
-) -> Result<GcPreviewWalkOutcome, String> {
+    owner: GcPreviewWalkOwner,
+) -> Result<GcPreviewWalkOutcome, GcPreviewWalkError> {
     let started = std::time::Instant::now();
-    gc_preview_pages_with(
+    gc_preview_pages_with_observers(
         store,
+        owner,
         GcPreviewWalkLimits {
             slice_budget: GC_PREVIEW_SLICE_BUDGET,
             page_cap: GC_PREVIEW_PAGE_CAP,
@@ -6341,30 +6406,106 @@ fn gc_preview_pages(
                 .map_err(|error| format!("{error:?}"))
         },
         || started.elapsed(),
+        wall_now_ms,
+        |line| eprintln!("{line}"),
     )
 }
 
+#[cfg(test)]
 fn gc_preview_pages_with<F, N>(
     store: &engram_store::EngramStore,
+    owner: GcPreviewWalkOwner,
     limits: GcPreviewWalkLimits,
-    mut fetch: F,
-    mut slice_elapsed: N,
-) -> Result<GcPreviewWalkOutcome, String>
+    fetch: F,
+    slice_elapsed: N,
+) -> Result<GcPreviewWalkOutcome, GcPreviewWalkError>
 where
     F: FnMut(Option<[u8; 16]>, [u8; 32]) -> Result<cloud::GcSnapshotPage, String>,
     N: FnMut() -> std::time::Duration,
 {
+    gc_preview_pages_with_observers(
+        store,
+        owner,
+        limits,
+        fetch,
+        slice_elapsed,
+        wall_now_ms,
+        |line| eprintln!("{line}"),
+    )
+}
+
+fn discard_gc_preview_walk(
+    store: &engram_store::EngramStore,
+    requester: GcPreviewWalkOwner,
+    reason: &str,
+) -> Result<u64, GcPreviewWalkError> {
+    discard_gc_preview_walk_with(store, requester, wall_now_ms(), reason, &mut |line| {
+        eprintln!("{line}")
+    })
+}
+
+fn discard_gc_preview_walk_with<L>(
+    store: &engram_store::EngramStore,
+    requester: GcPreviewWalkOwner,
+    now_ms: u64,
+    reason: &str,
+    log: &mut L,
+) -> Result<u64, GcPreviewWalkError>
+where
+    L: FnMut(&str),
+{
+    let stale_after_ms = u64::try_from(GC_PREVIEW_WALK_STALE_AFTER.as_millis()).unwrap_or(u64::MAX);
+    let discarded_pages = store
+        .clear_gc_preview_walk(requester.label(), now_ms, stale_after_ms)
+        .map_err(|error| {
+            GcPreviewWalkError::from_store("GC preview state discard failed", error)
+        })?;
+    let line =
+        format!("engram GC inventory: discarded {discarded_pages} banked page(s) because {reason}");
+    log(&line);
+    Ok(discarded_pages)
+}
+
+fn gc_preview_pages_with_observers<F, N, W, L>(
+    store: &engram_store::EngramStore,
+    owner: GcPreviewWalkOwner,
+    limits: GcPreviewWalkLimits,
+    mut fetch: F,
+    mut slice_elapsed: N,
+    mut wall_now: W,
+    mut log: L,
+) -> Result<GcPreviewWalkOutcome, GcPreviewWalkError>
+where
+    F: FnMut(Option<[u8; 16]>, [u8; 32]) -> Result<cloud::GcSnapshotPage, String>,
+    N: FnMut() -> std::time::Duration,
+    W: FnMut() -> u64,
+    L: FnMut(&str),
+{
     if limits.page_cap == 0 {
         return Err("GC preview page cap must be positive".into());
     }
-    let persisted = store
+    let mut persisted = store
         .gc_preview_walk()
-        .map_err(|error| format!("GC preview state read failed: {error}"))?;
+        .map_err(|error| GcPreviewWalkError::from_store("GC preview state read failed", error))?;
     if let Some(state) = persisted
         .as_ref()
         .filter(|state| state.next_cursor.is_none())
     {
         return load_completed_gc_preview(store, state);
+    }
+    if let Some(state) = persisted
+        .as_ref()
+        .filter(|state| state.owner != owner.label())
+    {
+        let now_ms = wall_now();
+        let age_ms = now_ms.saturating_sub(state.updated_at_ms);
+        let reason = format!(
+            "{} took over a stale walk held by {} after {age_ms} ms",
+            owner.label(),
+            state.owner
+        );
+        discard_gc_preview_walk_with(store, owner, now_ms, &reason, &mut log)?;
+        persisted = None;
     }
 
     let mut cursor = persisted.as_ref().and_then(|state| state.next_cursor);
@@ -6399,14 +6540,19 @@ where
                 .as_ref()
                 .map(hex16)
                 .unwrap_or_else(|| "<start>".into());
-            store
-                .clear_gc_preview_walk()
-                .map_err(|error| format!("GC preview state clear failed: {error}"))?;
+            discard_gc_preview_walk_with(
+                store,
+                owner,
+                wall_now(),
+                "the page-cap guard refused the walk",
+                &mut log,
+            )?;
             return Err(format!(
                 "GC preview page cap hit: pages_fetched={pages_fetched} \
                  page_cap={} cursor={cursor_detail} elapsed_ms={elapsed_ms}",
                 limits.page_cap
-            ));
+            )
+            .into());
         }
         if pages_fetched != 0 && slice_elapsed() >= limits.slice_budget {
             return Ok(GcPreviewWalkOutcome::Sliced {
@@ -6430,7 +6576,8 @@ where
                     .as_ref()
                     .map(hex16)
                     .unwrap_or_else(|| "<start>".into())
-            ));
+            )
+            .into());
         }
         let page_snapshot_digest =
             hex_to_32(&page.snapshot_digest).ok_or("invalid GC preview snapshot digest")?;
@@ -6438,9 +6585,13 @@ where
         if identity.is_some_and(|stored| stored != page_identity) {
             // The resumed request itself is discarded: its cursor belonged to the
             // prior identity. Restart at page one before any new rows are admitted.
-            store
-                .clear_gc_preview_walk()
-                .map_err(|error| format!("GC preview stale-state clear failed: {error}"))?;
+            discard_gc_preview_walk_with(
+                store,
+                owner,
+                wall_now(),
+                "the cloud snapshot identity changed while resuming its cursor",
+                &mut log,
+            )?;
             cursor = None;
             previous = [0; 32];
             identity = None;
@@ -6463,14 +6614,19 @@ where
             .saturating_add(u64::try_from(slice_elapsed().as_millis()).unwrap_or(u64::MAX));
 
         if let (Some(repeated), true) = (cursor, next == cursor) {
-            store
-                .clear_gc_preview_walk()
-                .map_err(|error| format!("GC preview state clear failed: {error}"))?;
+            discard_gc_preview_walk_with(
+                store,
+                owner,
+                wall_now(),
+                "the cloud repeated a non-terminal cursor",
+                &mut log,
+            )?;
             return Err(format!(
                 "GC preview cursor did not advance: pages_fetched={next_pages_fetched} \
                  cursor={} elapsed_ms={elapsed_ms}",
                 hex16(&repeated)
-            ));
+            )
+            .into());
         }
         if page.terminal {
             if next.is_some() || next_rows_fetched != page.total_count {
@@ -6478,19 +6634,22 @@ where
                     "incomplete GC preview: pages_fetched={next_pages_fetched} \
                      rows_fetched={next_rows_fetched} total_count={} elapsed_ms={elapsed_ms}",
                     page.total_count
-                ));
+                )
+                .into());
             }
         } else if next.is_none() {
             return Err(format!(
                 "non-terminal GC preview omitted cursor: \
                  pages_fetched={next_pages_fetched} elapsed_ms={elapsed_ms}"
-            ));
+            )
+            .into());
         }
 
         let page_json = serde_json::to_vec(&page)
             .map_err(|error| format!("GC preview page encoding failed: {error}"))?;
         let (sweep_epoch, snapshot_digest) = identity.expect("page identity initialized");
         let state = engram_store::GcPreviewWalkRow {
+            owner: owner.label().into(),
             sweep_epoch,
             snapshot_digest,
             next_cursor: next,
@@ -6498,7 +6657,7 @@ where
             pages_fetched: next_pages_fetched,
             rows_fetched: next_rows_fetched,
             elapsed_ms,
-            updated_at_ms: wall_now_ms(),
+            updated_at_ms: wall_now(),
         };
         store
             .append_gc_preview_page(
@@ -6506,7 +6665,9 @@ where
                 &page_json,
                 page.terminal.then_some(state.updated_at_ms),
             )
-            .map_err(|error| format!("GC preview state write failed: {error}"))?;
+            .map_err(|error| {
+                GcPreviewWalkError::from_store("GC preview state write failed", error)
+            })?;
         if page.terminal {
             return load_completed_gc_preview(store, &state);
         }
@@ -6521,7 +6682,7 @@ where
 fn load_completed_gc_preview(
     store: &engram_store::EngramStore,
     state: &engram_store::GcPreviewWalkRow,
-) -> Result<GcPreviewWalkOutcome, String> {
+) -> Result<GcPreviewWalkOutcome, GcPreviewWalkError> {
     let blobs = store
         .gc_preview_page_blobs()
         .map_err(|error| format!("GC preview pages read failed: {error}"))?;
@@ -6530,7 +6691,8 @@ fn load_completed_gc_preview(
             "GC preview durable page count mismatch: state={} stored={}",
             state.pages_fetched,
             blobs.len()
-        ));
+        )
+        .into());
     }
     let mut rows = Vec::new();
     let mut first = None;
@@ -6554,7 +6716,8 @@ fn load_completed_gc_preview(
             "completed GC preview is inconsistent: pages_fetched={} rows_fetched={} \
              terminal={} total_count={}",
             state.pages_fetched, state.rows_fetched, terminal.terminal, terminal.total_count
-        ));
+        )
+        .into());
     }
     Ok(GcPreviewWalkOutcome::Complete(
         rows,
@@ -9040,16 +9203,21 @@ impl EngramState {
         // historical state; an id absent from the snapshot therefore omits its
         // generation rather than claiming protection for an object that was not
         // observed.
-        let inventory_outcome =
-            gc_preview_pages(store, target, ks.account_id).map_err(|error| {
-                (
-                    "retention_migration_failed".into(),
-                    format!("object inventory read failed: {error}"),
-                )
-            })?;
+        let inventory_outcome = gc_preview_pages(
+            store,
+            target,
+            ks.account_id,
+            GcPreviewWalkOwner::RetentionMigration,
+        )
+        .map_err(|error| error.into_route_error("retention_migration_failed"))?;
         let (inventory_rows, _) = match inventory_outcome {
             GcPreviewWalkOutcome::Complete(rows, page) => {
-                store.clear_gc_preview_walk().map_err(|error| {
+                discard_gc_preview_walk(
+                    store,
+                    GcPreviewWalkOwner::RetentionMigration,
+                    "the completed verdict was consumed by retention migration",
+                )
+                .map_err(|error| {
                     (
                         "retention_migration_failed".into(),
                         format!("completed object inventory cleanup failed: {error}"),
@@ -10982,7 +11150,13 @@ impl EngramState {
                 .keystore
                 .as_ref()
                 .ok_or(("no_storage".into(), "no keystore home".into()))?;
-            let rescued = self.gc_rescue_account_wide(&target, &keystore, kf, None)?;
+            let rescued = self.gc_rescue_account_wide(
+                &target,
+                &keystore,
+                kf,
+                None,
+                GcPreviewWalkOwner::GcUnquarantine,
+            )?;
             return Ok(json!({"rescued": rescued, "scope": "account"}));
         }
         let ids = params["objectIds"].as_array().ok_or((
@@ -11009,7 +11183,11 @@ impl EngramState {
         Ok(json!({"rescued": object_ids.len()}))
     }
 
-    fn gc_run(&self, params: &serde_json::Value) -> Result<serde_json::Value, (String, String)> {
+    fn gc_run(
+        &self,
+        params: &serde_json::Value,
+        preview_owner: GcPreviewWalkOwner,
+    ) -> Result<serde_json::Value, (String, String)> {
         let mut guard = RunGuard::acquire(self, RunKind::GarbageCollection)?;
         let kf = self
             .keystore
@@ -11037,16 +11215,16 @@ impl EngramState {
             }
         };
         let preflight = if phase == "d" || phase == "auto" || dry_run {
-            match gc_preview_pages(store, &target, ks.account_id)
-                .map_err(|error| ("gc_preview_failed".into(), error))?
+            match gc_preview_pages(store, &target, ks.account_id, preview_owner)
+                .map_err(|error| error.into_route_error("gc_preview_failed"))?
             {
                 GcPreviewWalkOutcome::Complete(rows, page) => {
-                    store.clear_gc_preview_walk().map_err(|error| {
-                        (
-                            "gc_preview_failed".into(),
-                            format!("completed walk cleanup: {error}"),
-                        )
-                    })?;
+                    discard_gc_preview_walk(
+                        store,
+                        preview_owner,
+                        "the completed verdict was consumed by gc.run",
+                    )
+                    .map_err(|error| error.into_route_error("gc_preview_failed"))?;
                     Some((rows, page))
                 }
                 GcPreviewWalkOutcome::Sliced {
@@ -11125,7 +11303,8 @@ impl EngramState {
             .map_err(|error| ("gc_status_failed".into(), format!("{error:?}")))?;
         if !alert.quarantines.is_empty() {
             guard.set_kind(RunKind::Rescue);
-            let rescued = self.gc_rescue_account_wide(&target, &ks, kf, preflight.as_ref())?;
+            let rescued =
+                self.gc_rescue_account_wide(&target, &ks, kf, preflight.as_ref(), preview_owner)?;
             guard.set_kind(RunKind::GarbageCollection);
             if rescued != 0 {
                 let _ = sync_chain(&target, &ks, kf)?;
@@ -11171,6 +11350,7 @@ impl EngramState {
         ks: &keystore::Keystore,
         kf: &keystore::KeystoreFile,
         inventory: Option<&(Vec<cloud::GcSnapshotRow>, cloud::GcSnapshotPage)>,
+        preview_owner: GcPreviewWalkOwner,
     ) -> Result<usize, (String, String)> {
         let owned_inventory;
         let (rows, page) = if let Some(inventory) = inventory {
@@ -11180,16 +11360,16 @@ impl EngramState {
                 .store
                 .as_ref()
                 .ok_or(("no_storage".into(), "no managed storage".into()))?;
-            owned_inventory = match gc_preview_pages(store, target, ks.account_id)
-                .map_err(|error| ("gc_rescue_failed".into(), error))?
+            owned_inventory = match gc_preview_pages(store, target, ks.account_id, preview_owner)
+                .map_err(|error| error.into_route_error("gc_rescue_failed"))?
             {
                 GcPreviewWalkOutcome::Complete(rows, page) => {
-                    store.clear_gc_preview_walk().map_err(|error| {
-                        (
-                            "gc_rescue_failed".into(),
-                            format!("completed walk cleanup: {error}"),
-                        )
-                    })?;
+                    discard_gc_preview_walk(
+                        store,
+                        preview_owner,
+                        "the completed verdict was consumed by account rescue",
+                    )
+                    .map_err(|error| error.into_route_error("gc_rescue_failed"))?;
                     (rows, page)
                 }
                 GcPreviewWalkOutcome::Sliced {
@@ -12235,7 +12415,9 @@ async fn capture_scheduler_tick<F>(
                         let state = Arc::clone(&state);
                         let _ = tokio::task::spawn_blocking({
                             let state = Arc::clone(&state);
-                            move || state.gc_run(&json!({"phase":"q"}))
+                            move || {
+                                state.gc_run(&json!({"phase":"q"}), GcPreviewWalkOwner::Scheduler)
+                            }
                         })
                         .await;
                         let _ = tokio::task::spawn_blocking({
@@ -12327,7 +12509,7 @@ async fn run_scheduler_gc_d_single_flight(
     if task.is_none() {
         let gc_state = Arc::clone(state);
         *task = Some(tokio::task::spawn_blocking(move || {
-            gc_state.gc_run(&json!({"phase":"d"}))
+            gc_state.gc_run(&json!({"phase":"d"}), GcPreviewWalkOwner::Scheduler)
         }));
     }
     let outcome = task
@@ -13180,7 +13362,7 @@ async fn handle_management_request(
                     if rescue {
                         state.gc_unquarantine(&params)
                     } else if gc {
-                        state.gc_run(&params)
+                        state.gc_run(&params, GcPreviewWalkOwner::GcRun)
                     } else if unit {
                         state.restore_unit(&params)
                     } else {
@@ -13569,6 +13751,7 @@ mod tests {
         let requests = std::cell::RefCell::new(Vec::new());
         let error = gc_preview_pages_with(
             &store,
+            GcPreviewWalkOwner::Scheduler,
             GcPreviewWalkLimits {
                 slice_budget: std::time::Duration::from_secs(60),
                 page_cap: 3,
@@ -13590,6 +13773,7 @@ mod tests {
         )
         .unwrap_err();
 
+        let error = error.to_string();
         assert!(error.contains("GC preview page cap hit"), "{error}");
         assert!(error.contains("pages_fetched=3"), "{error}");
         assert!(error.contains("page_cap=3"), "{error}");
@@ -13609,6 +13793,7 @@ mod tests {
         let calls = std::cell::Cell::new(0u8);
         let error = gc_preview_pages_with(
             &store,
+            GcPreviewWalkOwner::Scheduler,
             GcPreviewWalkLimits {
                 slice_budget: std::time::Duration::from_secs(60),
                 page_cap: 4,
@@ -13638,6 +13823,7 @@ mod tests {
         )
         .unwrap_err();
 
+        let error = error.to_string();
         assert!(error.contains("page cap hit"), "{error}");
         assert!(!error.contains("did not advance"), "{error}");
         assert_eq!(calls.get(), 4);
@@ -13653,6 +13839,7 @@ mod tests {
         let calls = std::cell::Cell::new(0u8);
         let error = gc_preview_pages_with(
             &store,
+            GcPreviewWalkOwner::Scheduler,
             GcPreviewWalkLimits {
                 slice_budget: std::time::Duration::from_secs(60),
                 page_cap: 4,
@@ -13678,6 +13865,7 @@ mod tests {
         )
         .unwrap_err();
 
+        let error = error.to_string();
         assert!(error.contains("cursor did not advance"), "{error}");
         assert!(error.contains("pages_fetched=2"), "{error}");
         assert!(!error.contains("page cap hit"), "{error}");
@@ -13706,6 +13894,7 @@ mod tests {
             let clock = std::cell::Cell::new(0u64);
             gc_preview_pages_with(
                 &store,
+                GcPreviewWalkOwner::Scheduler,
                 GcPreviewWalkLimits {
                     slice_budget: std::time::Duration::from_millis(10),
                     page_cap: 32,
@@ -13768,7 +13957,140 @@ mod tests {
     }
 
     #[test]
-    fn gc_preview_resumes_durable_cursor_and_fetches_each_page_once_across_two_slices() {
+    fn different_caller_cannot_discard_an_active_gc_preview_walk() {
+        let path = ceremony_test_dir();
+        let store =
+            engram_store::EngramStore::open(&ceremony_test_storage_descriptor(&path)).unwrap();
+        let scheduler_clock = std::cell::Cell::new(0u64);
+        let first = gc_preview_pages_with_observers(
+            &store,
+            GcPreviewWalkOwner::Scheduler,
+            GcPreviewWalkLimits {
+                slice_budget: std::time::Duration::from_millis(5),
+                page_cap: 8,
+            },
+            |cursor, previous| {
+                scheduler_clock.set(scheduler_clock.get().saturating_add(3));
+                Ok(linear_gc_preview_test_page(
+                    cursor, previous, 4, 4, [0xA4; 32],
+                ))
+            },
+            || std::time::Duration::from_millis(scheduler_clock.get()),
+            || 1_000,
+            |_| {},
+        )
+        .unwrap();
+        assert!(matches!(first, GcPreviewWalkOutcome::Sliced { .. }));
+        assert_eq!(store.gc_preview_page_blobs().unwrap().len(), 2);
+
+        let management_clock = std::cell::Cell::new(0u64);
+        let fetches = std::cell::Cell::new(0u64);
+        let refusal = gc_preview_pages_with_observers(
+            &store,
+            GcPreviewWalkOwner::GcRun,
+            GcPreviewWalkLimits {
+                slice_budget: std::time::Duration::from_millis(5),
+                page_cap: 8,
+            },
+            |cursor, previous| {
+                fetches.set(fetches.get().saturating_add(1));
+                management_clock.set(6);
+                Ok(linear_gc_preview_test_page(
+                    cursor, previous, 4, 5, [0xB5; 32],
+                ))
+            },
+            || std::time::Duration::from_millis(management_clock.get()),
+            || 1_001,
+            |_| {},
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            refusal,
+            GcPreviewWalkError::Busy { ref holder } if holder == "scheduler"
+        ));
+        assert_eq!(
+            refusal.to_string(),
+            "GC inventory walk busy, held by scheduler"
+        );
+        assert_eq!(fetches.get(), 0, "a refused caller must not fetch a page");
+        assert_eq!(
+            store.gc_preview_page_blobs().unwrap().len(),
+            2,
+            "the scheduler's banked pages must survive a different caller"
+        );
+        assert_eq!(store.gc_preview_walk().unwrap().unwrap().owner, "scheduler");
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn stale_gc_preview_walk_is_taken_over_and_logs_discarded_page_count() {
+        let path = ceremony_test_dir();
+        let store =
+            engram_store::EngramStore::open(&ceremony_test_storage_descriptor(&path)).unwrap();
+        let scheduler_clock = std::cell::Cell::new(0u64);
+        let first = gc_preview_pages_with_observers(
+            &store,
+            GcPreviewWalkOwner::Scheduler,
+            GcPreviewWalkLimits {
+                slice_budget: std::time::Duration::from_millis(5),
+                page_cap: 8,
+            },
+            |cursor, previous| {
+                scheduler_clock.set(scheduler_clock.get().saturating_add(3));
+                Ok(linear_gc_preview_test_page(
+                    cursor, previous, 4, 4, [0xA4; 32],
+                ))
+            },
+            || std::time::Duration::from_millis(scheduler_clock.get()),
+            || 1_000,
+            |_| {},
+        )
+        .unwrap();
+        assert!(matches!(first, GcPreviewWalkOutcome::Sliced { .. }));
+        assert_eq!(store.gc_preview_page_blobs().unwrap().len(), 2);
+
+        let stale_after_ms = u64::try_from(GC_PREVIEW_WALK_STALE_AFTER.as_millis()).unwrap();
+        let logs = std::cell::RefCell::new(Vec::new());
+        let takeover = gc_preview_pages_with_observers(
+            &store,
+            GcPreviewWalkOwner::GcRun,
+            GcPreviewWalkLimits {
+                slice_budget: std::time::Duration::from_secs(1),
+                page_cap: 8,
+            },
+            |cursor, previous| {
+                Ok(linear_gc_preview_test_page(
+                    cursor, previous, 1, 5, [0xB5; 32],
+                ))
+            },
+            || std::time::Duration::ZERO,
+            || 1_000 + stale_after_ms,
+            |line| logs.borrow_mut().push(line.to_string()),
+        )
+        .unwrap();
+
+        assert!(matches!(takeover, GcPreviewWalkOutcome::Complete(_, _)));
+        assert_eq!(store.gc_preview_page_blobs().unwrap().len(), 1);
+        assert_eq!(store.gc_preview_walk().unwrap().unwrap().owner, "gc.run");
+        assert_eq!(logs.borrow().len(), 1);
+        assert!(
+            logs.borrow()[0].contains("discarded 2 banked page(s)"),
+            "the destruction log must count the work it removed: {}",
+            logs.borrow()[0]
+        );
+        assert!(
+            logs.borrow()[0].contains("gc.run took over a stale walk held by scheduler"),
+            "the destruction log must identify why the pages were removed: {}",
+            logs.borrow()[0]
+        );
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn scheduler_gc_preview_resumes_durable_cursor_across_ticks() {
         let path = ceremony_test_dir();
         let descriptor = ceremony_test_storage_descriptor(&path);
         let store = engram_store::EngramStore::open(&descriptor).unwrap();
@@ -13776,6 +14098,7 @@ mod tests {
         let first_clock = std::cell::Cell::new(0u64);
         let first = gc_preview_pages_with(
             &store,
+            GcPreviewWalkOwner::Scheduler,
             GcPreviewWalkLimits {
                 slice_budget: std::time::Duration::from_millis(10),
                 page_cap: 8,
@@ -13819,6 +14142,7 @@ mod tests {
         let second_clock = std::cell::Cell::new(0u64);
         let second = gc_preview_pages_with(
             &store,
+            GcPreviewWalkOwner::Scheduler,
             GcPreviewWalkLimits {
                 slice_budget: std::time::Duration::from_millis(10),
                 page_cap: 8,
@@ -13845,7 +14169,12 @@ mod tests {
             vec![None, Some([1; 16]), Some([2; 16]), Some([3; 16])],
             "two slices must fetch exactly the same pages as one uninterrupted walk"
         );
-        store.clear_gc_preview_walk().unwrap();
+        discard_gc_preview_walk(
+            &store,
+            GcPreviewWalkOwner::Scheduler,
+            "the scheduler test consumed the completed verdict",
+        )
+        .unwrap();
         let completed = store.latest_gc_preview_completed_ms().unwrap().unwrap();
         assert!(!gc_preview_walk_due(&store, completed).unwrap());
         assert!(gc_preview_walk_due(
@@ -13901,6 +14230,7 @@ mod tests {
             let seed_clock = std::cell::Cell::new(0u64);
             let seed = gc_preview_pages_with(
                 &store,
+                GcPreviewWalkOwner::Scheduler,
                 GcPreviewWalkLimits {
                     slice_budget: std::time::Duration::from_millis(5),
                     page_cap: 8,
@@ -13920,6 +14250,7 @@ mod tests {
             let restart_clock = std::cell::Cell::new(0u64);
             let restarted = gc_preview_pages_with(
                 &store,
+                GcPreviewWalkOwner::Scheduler,
                 GcPreviewWalkLimits {
                     slice_budget: std::time::Duration::from_millis(5),
                     page_cap: 8,
@@ -15046,6 +15377,7 @@ mod tests {
             .expect("store")
             .append_gc_preview_page(
                 &engram_store::GcPreviewWalkRow {
+                    owner: GcPreviewWalkOwner::Scheduler.label().into(),
                     sweep_epoch: 14,
                     snapshot_digest: [0x11; 32],
                     next_cursor: Some([0xAB; 16]),
@@ -15067,6 +15399,7 @@ mod tests {
         let status = state.status(&params);
         let walk = &status["gc"]["previewWalk"];
         assert_eq!(walk["pagesFetched"], json!(1), "walk progress must surface");
+        assert_eq!(walk["owner"], json!("scheduler"));
         assert_eq!(walk["rowsFetched"], json!(256));
         assert_eq!(
             walk["sweepEpoch"],
