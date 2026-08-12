@@ -592,6 +592,29 @@ const MIGRATIONS: &[Migration] = &[
         ALTER TABLE capture_attempt_latch ADD COLUMN phase_at INTEGER;
         "#,
     },
+    Migration {
+        version: 27,
+        // A deleted generation can still be this device's live cloud head. Keep
+        // the identity needed to recognize that readback; otherwise deletion
+        // turns our own landed publication into indistinguishable equivocation.
+        // The observed-head columns are filled only after cloud readback proves
+        // the retired commit landed, and then become the durable CAS parent for
+        // freshly planned generations.
+        statements: r#"
+        CREATE TABLE generation_retirement_tombstones (
+            device_seq INTEGER PRIMARY KEY CHECK (device_seq > 0),
+            pub_id BLOB NOT NULL UNIQUE CHECK (length(pub_id) = 16),
+            commit_hash BLOB NOT NULL UNIQUE CHECK (length(commit_hash) = 32),
+            retired_at INTEGER NOT NULL CHECK (retired_at >= 0),
+            cause TEXT NOT NULL CHECK (length(cause) > 0),
+            landed_object_id BLOB CHECK (landed_object_id IS NULL OR length(landed_object_id) = 16),
+            landed_key_epoch INTEGER CHECK (landed_key_epoch IS NULL OR landed_key_epoch >= 0),
+            landed_encoding_id INTEGER CHECK (landed_encoding_id IS NULL OR landed_encoding_id BETWEEN 0 AND 255),
+            CHECK ((landed_object_id IS NULL) = (landed_key_epoch IS NULL)),
+            CHECK ((landed_object_id IS NULL) = (landed_encoding_id IS NULL))
+        ) STRICT;
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -808,6 +831,29 @@ pub struct GenerationRow {
     /// publication interval trends.
     pub created_at: u64,
     pub published: bool,
+}
+
+/// Durable identity of a generation whose ledger row was retired.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenerationRetirementTombstone {
+    pub device_seq: u64,
+    pub pub_id: [u8; 16],
+    pub commit_hash: [u8; 32],
+    pub retired_at: u64,
+    pub cause: String,
+    pub landed_head: Option<PublicationHead>,
+}
+
+/// A device manifest head usable as the parent and expected CAS value of a
+/// freshly planned generation, whether its full generation row still exists or
+/// only an observed-landed retirement tombstone remains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublicationHead {
+    pub device_seq: u64,
+    pub object_id: [u8; 16],
+    pub commit_hash: [u8; 32],
+    pub key_epoch: u32,
+    pub encoding_id: u8,
 }
 
 /// Counts used by status and health without loading generation payloads.
@@ -1194,7 +1240,12 @@ impl EngramStore {
             .with_conn_fenced(|conn| {
                 let parent_commit_hash = conn
                     .query_row(
-                        "SELECT commit_hash FROM generations ORDER BY device_seq DESC LIMIT 1",
+                        "SELECT commit_hash FROM (
+                             SELECT device_seq, commit_hash FROM generations
+                             UNION ALL
+                             SELECT device_seq, commit_hash FROM generation_retirement_tombstones
+                             WHERE landed_object_id IS NOT NULL
+                         ) ORDER BY device_seq DESC LIMIT 1",
                         [],
                         |row| {
                             fixed_bytes::<32>(
@@ -1435,6 +1486,48 @@ impl EngramStore {
         }
     }
 
+    /// The newest locally reconciled cloud head before a new generation. A
+    /// retired row becomes eligible only after an exact cloud readback records
+    /// its complete head cell.
+    pub fn publication_head_before(
+        &self,
+        device_seq: u64,
+    ) -> Result<Option<PublicationHead>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT device_seq, object_id, commit_hash, key_epoch, encoding_id FROM (
+                         SELECT device_seq, manifest_object_id AS object_id, commit_hash,
+                                key_epoch, 1 AS encoding_id
+                         FROM generations WHERE published = 1 AND device_seq < ?1
+                         UNION ALL
+                         SELECT device_seq, landed_object_id AS object_id, commit_hash,
+                                landed_key_epoch AS key_epoch, landed_encoding_id AS encoding_id
+                         FROM generation_retirement_tombstones
+                         WHERE landed_object_id IS NOT NULL AND device_seq < ?1
+                     ) ORDER BY device_seq DESC LIMIT 1",
+                    params![i64::try_from(device_seq).unwrap_or(i64::MAX)],
+                    |row| {
+                        Ok(PublicationHead {
+                            device_seq: row.get::<_, i64>(0)? as u64,
+                            object_id: fixed_bytes::<16>(
+                                row.get::<_, Vec<u8>>(1)?,
+                                "publication head object_id must be 16 bytes",
+                            )?,
+                            commit_hash: fixed_bytes::<32>(
+                                row.get::<_, Vec<u8>>(2)?,
+                                "publication head commit_hash must be 32 bytes",
+                            )?,
+                            key_epoch: row.get::<_, i64>(3)? as u32,
+                            encoding_id: row.get::<_, i64>(4)? as u8,
+                        })
+                    },
+                )
+                .optional()
+            })
+            .map_err(Into::into)
+    }
+
     pub fn generation_stats(&self) -> Result<GenerationStats, EngramStoreError> {
         self.inner
             .with_conn(|conn| {
@@ -1581,7 +1674,7 @@ impl EngramStore {
             .with_conn_fenced(|conn| {
                 let retired = {
                     let mut stmt = conn.prepare(
-                        "SELECT device_seq, pub_id FROM generations
+                        "SELECT device_seq, pub_id, commit_hash FROM generations
                          WHERE published = 0 AND device_seq > ?1
                          ORDER BY device_seq ASC",
                     )?;
@@ -1592,6 +1685,10 @@ impl EngramStore {
                                 fixed_bytes::<16>(
                                     row.get::<_, Vec<u8>>(1)?,
                                     "generation pub_id must be 16 bytes",
+                                )?,
+                                fixed_bytes::<32>(
+                                    row.get::<_, Vec<u8>>(2)?,
+                                    "generation commit_hash must be 32 bytes",
                                 )?,
                             ))
                         })?
@@ -1608,7 +1705,13 @@ impl EngramStore {
                     return Err(rusqlite::Error::QueryReturnedNoRows);
                 }
 
-                for (retired_seq, pub_id) in &retired {
+                for (retired_seq, pub_id, retired_commit_hash) in &retired {
+                    conn.execute(
+                        "INSERT INTO generation_retirement_tombstones
+                         (device_seq, pub_id, commit_hash, retired_at, cause)
+                         VALUES (?1, ?2, ?3, unixepoch(), 'head_adoption_reconciliation')",
+                        params![*retired_seq as i64, pub_id, retired_commit_hash],
+                    )?;
                     conn.execute(
                         "DELETE FROM staging_journal WHERE pub_id = ?1",
                         params![pub_id],
@@ -1625,9 +1728,140 @@ impl EngramStore {
                         return Err(rusqlite::Error::QueryReturnedNoRows);
                     }
                 }
-                Ok(retired)
+                Ok(retired
+                    .into_iter()
+                    .map(|(device_seq, pub_id, _)| (device_seq, pub_id))
+                    .collect())
             })
             .map_err(Into::into)
+    }
+
+    /// Every retired commit hash this device can recognize during cloud-head
+    /// readback. The full row remains in the store; the transport needs only the
+    /// classifier key.
+    pub fn retired_generation_commit_hashes(&self) -> Result<Vec<[u8; 32]>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                let mut statement = conn.prepare(
+                    "SELECT commit_hash FROM generation_retirement_tombstones ORDER BY device_seq",
+                )?;
+                let hashes = statement
+                    .query_map([], |row| {
+                        fixed_bytes::<32>(
+                            row.get::<_, Vec<u8>>(0)?,
+                            "retired generation commit_hash must be 32 bytes",
+                        )
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(hashes)
+            })
+            .map_err(Into::into)
+    }
+
+    pub fn generation_retirement_tombstone(
+        &self,
+        commit_hash: [u8; 32],
+    ) -> Result<Option<GenerationRetirementTombstone>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT device_seq, pub_id, commit_hash, retired_at, cause,
+                            landed_object_id, landed_key_epoch, landed_encoding_id
+                     FROM generation_retirement_tombstones WHERE commit_hash = ?1",
+                    params![commit_hash],
+                    |row| {
+                        let device_seq = row.get::<_, i64>(0)? as u64;
+                        let object_id = row.get::<_, Option<Vec<u8>>>(5)?;
+                        let key_epoch = row.get::<_, Option<i64>>(6)?;
+                        let encoding_id = row.get::<_, Option<i64>>(7)?;
+                        let landed_head = match (object_id, key_epoch, encoding_id) {
+                            (Some(object_id), Some(key_epoch), Some(encoding_id)) => {
+                                Some(PublicationHead {
+                                    device_seq,
+                                    object_id: fixed_bytes::<16>(
+                                        object_id,
+                                        "retired landed object_id must be 16 bytes",
+                                    )?,
+                                    commit_hash: fixed_bytes::<32>(
+                                        row.get::<_, Vec<u8>>(2)?,
+                                        "retired generation commit_hash must be 32 bytes",
+                                    )?,
+                                    key_epoch: key_epoch as u32,
+                                    encoding_id: encoding_id as u8,
+                                })
+                            }
+                            (None, None, None) => None,
+                            _ => return Err(rusqlite::Error::InvalidQuery),
+                        };
+                        Ok(GenerationRetirementTombstone {
+                            device_seq,
+                            pub_id: fixed_bytes::<16>(
+                                row.get::<_, Vec<u8>>(1)?,
+                                "retired generation pub_id must be 16 bytes",
+                            )?,
+                            commit_hash: fixed_bytes::<32>(
+                                row.get::<_, Vec<u8>>(2)?,
+                                "retired generation commit_hash must be 32 bytes",
+                            )?,
+                            retired_at: row.get::<_, i64>(3)? as u64,
+                            cause: row.get(4)?,
+                            landed_head,
+                        })
+                    },
+                )
+                .optional()
+            })
+            .map_err(Into::into)
+    }
+
+    /// Record independently attested history that predates the tombstone
+    /// schema. This does not update `generation_seq_watermark`: a retired
+    /// identity is evidence of prior allocation, never a new allocation.
+    pub fn backfill_generation_retirement(
+        &self,
+        device_seq: u64,
+        pub_id: [u8; 16],
+        commit_hash: [u8; 32],
+        cause: &str,
+    ) -> Result<(), EngramStoreError> {
+        if cause.is_empty() {
+            return Err(EngramStoreError::InvalidData(
+                "retirement cause must not be empty".into(),
+            ));
+        }
+        self.inner.with_conn_fenced(|conn| {
+            let reserved_through = conn.query_row(
+                "SELECT reserved_through FROM generation_seq_watermark WHERE id = 1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?;
+            if device_seq == 0 || device_seq > reserved_through as u64 {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            if conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM generations WHERE device_seq = ?1)",
+                params![device_seq as i64],
+                |row| row.get::<_, bool>(0),
+            )? {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let changed = conn.execute(
+                "INSERT INTO generation_retirement_tombstones
+                 (device_seq, pub_id, commit_hash, retired_at, cause)
+                 VALUES (?1, ?2, ?3, unixepoch(), ?4)
+                 ON CONFLICT(device_seq) DO UPDATE SET
+                   pub_id = excluded.pub_id,
+                   commit_hash = excluded.commit_hash,
+                   cause = excluded.cause
+                 WHERE pub_id = excluded.pub_id AND commit_hash = excluded.commit_hash",
+                params![device_seq as i64, pub_id, commit_hash, cause],
+            )?;
+            if changed != 1 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
+        })?;
+        Ok(())
     }
 
     /// Unix seconds of the most recent recorded generation (0 = never)
@@ -1855,6 +2089,90 @@ impl EngramStore {
         }
     }
 
+    /// The newest locally reconciled cloud head. Unlike
+    /// `newest_published_generation`, this retains an observed-landed head after
+    /// its generation row has been retired.
+    pub fn newest_publication_head(&self) -> Result<Option<PublicationHead>, EngramStoreError> {
+        self.publication_head_before(u64::MAX)
+    }
+
+    /// Mark a known-retired commit as this device's observed cloud head. The
+    /// exact hash match is the ownership proof; all remaining staged plans were
+    /// built against an older head and are retired in this same transaction.
+    pub fn reconcile_observed_retired_head(
+        &self,
+        commit_hash: [u8; 32],
+        object_id: [u8; 16],
+        key_epoch: u32,
+        encoding_id: u8,
+    ) -> Result<Vec<(u64, [u8; 16])>, EngramStoreError> {
+        self.inner
+            .with_conn_fenced(|conn| {
+                let retired_device_seq = conn.query_row(
+                    "SELECT device_seq FROM generation_retirement_tombstones
+                     WHERE commit_hash = ?1",
+                    params![commit_hash],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                let later = {
+                    let mut statement = conn.prepare(
+                        "SELECT device_seq, pub_id, commit_hash FROM generations
+                         WHERE published = 0 AND device_seq > ?1 ORDER BY device_seq",
+                    )?;
+                    let rows = statement
+                        .query_map(params![retired_device_seq], |row| {
+                            Ok((
+                                row.get::<_, i64>(0)? as u64,
+                                fixed_bytes::<16>(
+                                    row.get::<_, Vec<u8>>(1)?,
+                                    "generation pub_id must be 16 bytes",
+                                )?,
+                                fixed_bytes::<32>(
+                                    row.get::<_, Vec<u8>>(2)?,
+                                    "generation commit_hash must be 32 bytes",
+                                )?,
+                            ))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    rows
+                };
+                conn.execute(
+                    "UPDATE generation_retirement_tombstones
+                     SET landed_object_id = ?2, landed_key_epoch = ?3, landed_encoding_id = ?4
+                     WHERE commit_hash = ?1",
+                    params![commit_hash, object_id, key_epoch as i64, encoding_id as i64],
+                )?;
+                for (device_seq, pub_id, later_commit_hash) in &later {
+                    conn.execute(
+                        "INSERT INTO generation_retirement_tombstones
+                         (device_seq, pub_id, commit_hash, retired_at, cause)
+                         VALUES (?1, ?2, ?3, unixepoch(), 'retired_head_reconciliation')",
+                        params![*device_seq as i64, pub_id, later_commit_hash],
+                    )?;
+                    conn.execute(
+                        "DELETE FROM staging_journal WHERE pub_id = ?1",
+                        params![pub_id],
+                    )?;
+                    conn.execute(
+                        "DELETE FROM restore_unit_runs WHERE generation = ?1",
+                        params![*device_seq as i64],
+                    )?;
+                    let changed = conn.execute(
+                        "DELETE FROM generations WHERE device_seq = ?1 AND published = 0",
+                        params![*device_seq as i64],
+                    )?;
+                    if changed != 1 {
+                        return Err(rusqlite::Error::QueryReturnedNoRows);
+                    }
+                }
+                Ok(later
+                    .into_iter()
+                    .map(|(device_seq, pub_id, _)| (device_seq, pub_id))
+                    .collect())
+            })
+            .map_err(Into::into)
+    }
+
     /// Every published generation in ascending device_seq order. The
     /// retention migration uses this durable ledger as its local history
     /// source, then re-authenticates each manifest through the cloud.
@@ -2011,31 +2329,58 @@ impl EngramStore {
     /// The on-disk staging dir is removed by the caller (it holds ~1.1 GB
     /// of sealed chunks per generation). `generation_seq_watermark` remains
     /// above retired rows, so a future signed capture reserves a fresh sequence.
-    pub fn delete_generation(&self, device_seq: u64) -> Result<(), EngramStoreError> {
+    pub fn delete_generation(&self, device_seq: u64, cause: &str) -> Result<(), EngramStoreError> {
+        if cause.is_empty() {
+            return Err(EngramStoreError::InvalidData(
+                "retirement cause must not be empty".into(),
+            ));
+        }
         self.inner.with_conn_fenced(|conn| {
-            // Collect the pub_id for the staging_journal delete, then remove
-            // every dependent row keyed to this generation.
-            let pub_id: Option<Vec<u8>> = conn
+            let generation = conn
                 .query_row(
-                    "SELECT pub_id FROM generations WHERE device_seq = ?1",
+                    "SELECT pub_id, commit_hash FROM generations WHERE device_seq = ?1",
                     params![device_seq as i64],
-                    |r| r.get::<_, Vec<u8>>(0),
+                    |row| {
+                        Ok((
+                            fixed_bytes::<16>(
+                                row.get::<_, Vec<u8>>(0)?,
+                                "generation pub_id must be 16 bytes",
+                            )?,
+                            fixed_bytes::<32>(
+                                row.get::<_, Vec<u8>>(1)?,
+                                "generation commit_hash must be 32 bytes",
+                            )?,
+                        ))
+                    },
                 )
-                .ok();
-            if let Some(pub_id) = pub_id {
-                conn.execute(
-                    "DELETE FROM staging_journal WHERE pub_id = ?1",
-                    params![pub_id],
-                )?;
-            }
+                .optional()?;
+            let Some((pub_id, commit_hash)) = generation else {
+                return Ok(());
+            };
+            // The tombstone and DELETE share this fenced transaction. Any error
+            // after the insert rolls both back rather than leaving an identity
+            // gap that a cloud readback could misclassify as foreign.
+            conn.execute(
+                "INSERT INTO generation_retirement_tombstones
+                 (device_seq, pub_id, commit_hash, retired_at, cause)
+                 VALUES (?1, ?2, ?3, unixepoch(), ?4)",
+                params![device_seq as i64, pub_id, commit_hash, cause],
+            )?;
+            conn.execute(
+                "DELETE FROM staging_journal WHERE pub_id = ?1",
+                params![pub_id],
+            )?;
             conn.execute(
                 "DELETE FROM restore_unit_runs WHERE generation = ?1",
                 params![device_seq as i64],
             )?;
-            conn.execute(
+            let changed = conn.execute(
                 "DELETE FROM generations WHERE device_seq = ?1",
                 params![device_seq as i64],
             )?;
+            if changed != 1 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
             Ok(())
         })?;
         Ok(())
@@ -4157,6 +4502,15 @@ mod tests {
         (dir, s)
     }
 
+    fn hex_array<const N: usize>(value: &str) -> [u8; N] {
+        assert_eq!(value.len(), N * 2);
+        let mut bytes = [0u8; N];
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).unwrap();
+        }
+        bytes
+    }
+
     fn session_wal_rows(s: &EngramStore, session_ref: [u8; 16]) -> Vec<(u64, Vec<u8>)> {
         s.inner
             .with_conn(|conn| {
@@ -4567,6 +4921,154 @@ mod tests {
         assert_eq!(generation.uploaded_bytes, Some(700));
         assert_eq!(generation.uploaded_objects, Some(4));
         assert_eq!(s.journal_cursor().unwrap(), (12, [0xC3; 16]));
+    }
+
+    #[test]
+    fn retirement_tombstone_and_generation_delete_commit_or_roll_back_together() {
+        let (_dir, s) = store();
+        let pub_id = [0x61; 16];
+        let commit_hash = [0x62; 32];
+        let device_seq = s
+            .record_generation(
+                s.reserve_generation().unwrap(),
+                pub_id,
+                commit_hash,
+                [0x63; 16],
+                0,
+                ChunkPolicy::ContentDefined,
+                1,
+                1,
+            )
+            .unwrap();
+        s.inner
+            .with_conn_fenced(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER poison_generation_delete
+                     BEFORE DELETE ON generations
+                     BEGIN
+                       SELECT RAISE(ABORT, 'simulated crash after tombstone insert');
+                     END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(s.delete_generation(device_seq, "atomicity_test").is_err());
+        assert!(s.generation(Some(device_seq)).unwrap().is_some());
+        assert_eq!(
+            s.generation_retirement_tombstone(commit_hash).unwrap(),
+            None,
+            "the tombstone insert must roll back when the subsequent DELETE aborts"
+        );
+
+        s.inner
+            .with_conn_fenced(|conn| {
+                conn.execute_batch("DROP TRIGGER poison_generation_delete;")?;
+                Ok(())
+            })
+            .unwrap();
+        s.delete_generation(device_seq, "atomicity_test").unwrap();
+        assert!(s.generation(Some(device_seq)).unwrap().is_none());
+        let tombstone = s
+            .generation_retirement_tombstone(commit_hash)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tombstone.device_seq, device_seq);
+        assert_eq!(tombstone.pub_id, pub_id);
+        assert_eq!(tombstone.cause, "atomicity_test");
+    }
+
+    #[test]
+    fn explicit_backfill_records_attested_identity_without_changing_allocator() {
+        let (_dir, s) = store();
+        for sequence in 1..=147 {
+            let reservation = s.reserve_generation().unwrap();
+            assert_eq!(reservation.device_seq(), sequence);
+        }
+        let before = s
+            .inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT reserved_through FROM generation_seq_watermark WHERE id = 1",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+            })
+            .unwrap();
+        let pub_id = hex_array("9c01a49b14470b73815a80477d8a1695");
+        let commit_hash =
+            hex_array("fe1d68af80270490f4492cd54ae5610f93796f699d6fc3c0ecc92d87beabe102");
+        s.backfill_generation_retirement(
+            144,
+            pub_id,
+            commit_hash,
+            "operator_backfill: ledger gap, retirement log, live head_probe",
+        )
+        .unwrap();
+        let after = s
+            .inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT reserved_through FROM generation_seq_watermark WHERE id = 1",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+            })
+            .unwrap();
+
+        assert_eq!(before, 147);
+        assert_eq!(
+            after, before,
+            "backfill must not allocate or rewind a sequence"
+        );
+        let tombstone = s
+            .generation_retirement_tombstone(commit_hash)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tombstone.device_seq, 144);
+        assert_eq!(tombstone.pub_id, pub_id);
+        assert_eq!(tombstone.commit_hash, commit_hash);
+    }
+
+    #[test]
+    fn observed_retired_head_becomes_parent_and_retires_later_plans_atomically() {
+        let (_dir, s) = store();
+        let retired_commit = [0x71; 32];
+        s.reserve_generation().unwrap();
+        s.backfill_generation_retirement(
+            1,
+            [0x70; 16],
+            retired_commit,
+            "operator_backfill: test evidence",
+        )
+        .unwrap();
+        let later = s
+            .record_generation(
+                s.reserve_generation().unwrap(),
+                [0x72; 16],
+                [0x73; 32],
+                [0x74; 16],
+                0,
+                ChunkPolicy::ContentDefined,
+                1,
+                1,
+            )
+            .unwrap();
+
+        let retired = s
+            .reconcile_observed_retired_head(retired_commit, [0x75; 16], 3, 1)
+            .unwrap();
+        assert_eq!(retired, vec![(later, [0x72; 16])]);
+        assert!(s.generation(Some(later)).unwrap().is_none());
+        let head = s.newest_publication_head().unwrap().unwrap();
+        assert_eq!(head.device_seq, 1);
+        assert_eq!(head.object_id, [0x75; 16]);
+        assert_eq!(head.commit_hash, retired_commit);
+        assert_eq!(head.key_epoch, 3);
+        assert_eq!(
+            s.reserve_generation().unwrap().parent_commit_hash(),
+            Some(retired_commit)
+        );
     }
 
     #[test]

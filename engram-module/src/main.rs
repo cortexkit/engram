@@ -52,6 +52,7 @@ const DEFAULT_MODULE_ID: &str = "engram";
 const BACKUP_STATUS_OP: &str = "backup.status";
 const BACKUP_RUN_OP: &str = "backup.run";
 const BACKUP_PUBLISH_OP: &str = "backup.publish";
+const GENERATION_RETIREMENT_BACKFILL_OP: &str = "engram.generation_retirement_backfill";
 const RESTORE_RUN_OP: &str = "restore.run";
 const RESTORE_UNIT_OP: &str = "restore.unit";
 const GC_UNQUARANTINE_OP: &str = "gc.unquarantine";
@@ -4497,6 +4498,72 @@ impl EngramState {
         )
     }
 
+    /// Explicit operator repair for retirement evidence lost before the
+    /// tombstone schema existed. The confirmation phrase and evidence source are
+    /// persisted in the cause so this mutation remains attributable in the
+    /// module-owned store. It deliberately leaves the generation allocator
+    /// untouched.
+    fn generation_retirement_backfill(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        const CONFIRMATION: &str = "BACKFILL RETIRED GENERATION EVIDENCE";
+        let device_seq = params
+            .get("deviceSeq")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or(("invalid_request".into(), "deviceSeq is required".into()))?;
+        let pub_id = params
+            .get("pubId")
+            .and_then(serde_json::Value::as_str)
+            .and_then(hex_to_16)
+            .ok_or((
+                "invalid_request".into(),
+                "pubId must be 32 lowercase or uppercase hexadecimal characters".into(),
+            ))?;
+        let commit_hash = params
+            .get("commitHash")
+            .and_then(serde_json::Value::as_str)
+            .and_then(hex_to_32)
+            .ok_or((
+                "invalid_request".into(),
+                "commitHash must be 64 lowercase or uppercase hexadecimal characters".into(),
+            ))?;
+        let evidence = params
+            .get("evidence")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .ok_or((
+                "invalid_request".into(),
+                "evidence must identify the independent records supporting this backfill".into(),
+            ))?;
+        if params.get("confirm").and_then(serde_json::Value::as_str) != Some(CONFIRMATION) {
+            return Err((
+                "confirmation_required".into(),
+                format!("confirm must exactly equal '{CONFIRMATION}'"),
+            ));
+        }
+        let store = self.store.as_ref().ok_or((
+            "no_storage".into(),
+            "generation retirement backfill requires the module store".into(),
+        ))?;
+        let cause = format!("operator_backfill: {evidence}");
+        store
+            .backfill_generation_retirement(device_seq, pub_id, commit_hash, &cause)
+            .map_err(store_error)?;
+        eprintln!(
+            "engram: OPERATOR BACKFILL recorded retired generation {device_seq} (pub_id {}, commit {}) ({evidence}); generation_seq_watermark unchanged",
+            hex16(&pub_id),
+            hex32(&commit_hash)
+        );
+        Ok(json!({
+            "deviceSeq": device_seq,
+            "pubId": hex16(&pub_id),
+            "commitHash": hex32(&commit_hash),
+            "cause": cause,
+            "generationWatermarkChanged": false,
+        }))
+    }
+
     fn session_park_repair(
         &self,
         params: &serde_json::Value,
@@ -8301,13 +8368,13 @@ impl EngramState {
             expected_head,
         );
         let planned_expected_head = store
-            .published_generation_before(device_seq)
+            .publication_head_before(device_seq)
             .map_err(store_error)?
             .map(|previous| engram_core::staging::StagedCommitRef {
-                object_id: previous.manifest_object_id,
+                object_id: previous.object_id,
                 commit_hash: previous.commit_hash,
                 key_epoch: previous.key_epoch,
-                encoding_id: 1,
+                encoding_id: previous.encoding_id,
             });
         journal.publication = Some(engram_core::staging::PublicationPlan {
             upload_ids: split.upload_ids.clone(),
@@ -9117,13 +9184,13 @@ impl EngramState {
                 ids.sort();
                 ids.dedup();
                 let expected = store
-                    .published_generation_before(generation.device_seq)
+                    .publication_head_before(generation.device_seq)
                     .map_err(store_error)?
                     .map(|previous| cloud::WireRefOwned {
-                        object_id: previous.manifest_object_id,
+                        object_id: previous.object_id,
                         commit_hash: previous.commit_hash,
                         key_epoch: previous.key_epoch,
-                        encoding_id: 1,
+                        encoding_id: previous.encoding_id,
                     });
                 (ids, Vec::new(), expected)
             }
@@ -9283,6 +9350,9 @@ impl EngramState {
             .filter(|row| row.device_seq != generation.device_seq)
             .map(|row| row.commit_hash)
             .collect();
+        let retired_commit_hashes = store
+            .retired_generation_commit_hashes()
+            .map_err(store_error)?;
         let bmk = ks.bmk_for_epoch(generation.key_epoch).ok_or((
             "keystore_corrupt".into(),
             format!("generation {} BMK is unavailable", generation.device_seq),
@@ -9307,6 +9377,7 @@ impl EngramState {
                 pins: pin_ids,
                 expected_head,
                 staged_commit_hashes,
+                retired_commit_hashes,
                 new_head: cloud::WireRefOwned {
                     object_id: generation.manifest_object_id,
                     commit_hash: generation.commit_hash,
@@ -9388,6 +9459,42 @@ impl EngramState {
                     ),
                 ));
             }
+            Err(cloud::CloudError::ObservedRetiredHead {
+                commit_hash,
+                object_id,
+                key_epoch,
+                encoding_id,
+            }) => {
+                // The tombstone proves device ownership by exact hash; the
+                // readback supplies the remaining head fields no deleted row can
+                // retain retroactively. Persisting that complete cell makes it
+                // the expected CAS parent of the next fresh capture.
+                let retired = store
+                    .reconcile_observed_retired_head(commit_hash, object_id, key_epoch, encoding_id)
+                    .map_err(store_error)?;
+                let _ = store.clear_dedup_map();
+                eprintln!(
+                    "engram: RECONCILIATION recognized retired generation commit {} as the live device head; retired {} superseded plan(s)",
+                    hex32(&commit_hash),
+                    retired.len()
+                );
+                for (retired_seq, retired_pub_id) in &retired {
+                    finish_staged_plan_retirement(
+                        kf,
+                        *retired_seq,
+                        *retired_pub_id,
+                        "RECONCILIATION after recognizing a retired landed head; immutable expected_head is superseded and fresh capture will re-plan",
+                    );
+                }
+                return Err((
+                    "stale_dedup_plan".into(),
+                    format!(
+                        "RECONCILIATION recognized retired commit {} as this device's live cloud head and retired {} stale immutable publication plan(s). Re-run backup.run to capture against the reconciled head",
+                        hex32(&commit_hash),
+                        retired.len()
+                    ),
+                ));
+            }
             Err(cloud::CloudError::Equivocation(detail)) => {
                 return Err((
                     "cloud_equivocation_detected".into(),
@@ -9408,7 +9515,10 @@ impl EngramState {
                 // mint a fresh plan. Source data and already-live cloud objects
                 // remain intact; re-planning can only cause duplicate uploads.
                 let broken_seq = generation.device_seq;
-                if store.delete_generation(broken_seq).is_ok() {
+                if store
+                    .delete_generation(broken_seq, "stale_dedup_plan")
+                    .is_ok()
+                {
                     finish_staged_plan_retirement(
                         kf,
                         broken_seq,
@@ -9470,10 +9580,10 @@ impl EngramState {
 
     /// The staleness predicate (Bug 1). A staged UNPUBLISHED generation is
     /// STALE iff its sealed journal's planned `expected_head` does not match
-    /// the CURRENT local published head:
-    /// - `plan.expected_head = None`  matches "no published generation exists";
-    /// - `plan.expected_head = Some(ref)` matches "newest published
-    ///   generation's manifest_object_id == ref.object_id";
+    /// the CURRENT locally reconciled cloud head:
+    /// - `plan.expected_head = None` matches "no reconciled head exists";
+    /// - `plan.expected_head = Some(ref)` matches the newest published row or
+    ///   observed-landed tombstone's object id;
     /// - a legacy journal with NO plan (`publication: None`) is NEVER stale
     ///   by this predicate (its publish path recomputes expected_head fresh;
     ///   compat fallback, none exist in prod);
@@ -9486,7 +9596,7 @@ impl EngramState {
     /// Returns true when the generation should be swept.
     fn generation_is_stale(
         journal: Option<&engram_core::staging::Journal>,
-        newest_published: Option<&engram_store::GenerationRow>,
+        newest_published: Option<&engram_store::PublicationHead>,
     ) -> bool {
         match journal {
             None => {
@@ -9500,9 +9610,7 @@ impl EngramState {
                     (None, None) => false,   // planned against empty head, still empty → matches
                     (None, Some(_)) => true, // planned against empty head, now a head exists → stale
                     (Some(_), None) => true, // planned against a head, none exists now → stale
-                    (Some(planned), Some(pub_row)) => {
-                        planned.object_id != pub_row.manifest_object_id
-                    }
+                    (Some(planned), Some(pub_row)) => planned.object_id != pub_row.object_id,
                 },
             },
         }
@@ -9786,7 +9894,7 @@ impl EngramState {
         let Some(ks) = self.enrollment() else {
             return;
         };
-        let newest_published = match store.newest_published_generation() {
+        let newest_published = match store.newest_publication_head() {
             Ok(generation) => generation,
             Err(error) => {
                 eprintln!(
@@ -9839,7 +9947,10 @@ impl EngramState {
                 continue;
             }
             // Stale: retire the row, its store dependents, and the staging dir.
-            if store.delete_generation(generation.device_seq).is_ok() {
+            if store
+                .delete_generation(generation.device_seq, "stale_generation_sweep")
+                .is_ok()
+            {
                 let _ = std::fs::remove_dir_all(&staging_dir);
                 eprintln!(
                     "engram: swept stale staged generation {} (pub_id {})",
@@ -12745,10 +12856,9 @@ async fn handle_management_request(
                     .map_err(|error| ModuleError::Message(error.to_string()))?;
                     send(writer, response).await
                 }
-                Err((code, message)) => send_route_error(
-                    writer, ver, channel, epoch, corr, &code, &message,
-                )
-                .await,
+                Err((code, message)) => {
+                    send_route_error(writer, ver, channel, epoch, corr, &code, &message).await
+                }
             }
         }
         ENROLL_REQUEST_OP | ENROLL_CHALLENGE_OP | ENROLL_APPROVE_OP | ENROLL_COMPLETE_OP
@@ -12859,6 +12969,34 @@ async fn handle_management_request(
                 }
             }
         }
+        GENERATION_RETIREMENT_BACKFILL_OP => {
+            let state = Arc::clone(state);
+            let params = request.params.clone();
+            let result =
+                tokio::task::spawn_blocking(move || state.generation_retirement_backfill(&params))
+                    .await
+                    .map_err(|error| ModuleError::Message(error.to_string()))?;
+            match result {
+                Ok(result) => {
+                    let body = serde_json::to_vec(&json!({ "result": result }))
+                        .map_err(ModuleError::Json)?;
+                    let response = Frame::build_with_version(
+                        ver,
+                        FrameType::Response,
+                        Flags::new(false, Priority::Interactive, false),
+                        channel,
+                        epoch,
+                        corr,
+                        body,
+                    )
+                    .map_err(|error| ModuleError::Message(error.to_string()))?;
+                    send(writer, response).await
+                }
+                Err((code, message)) => {
+                    send_route_error(writer, ver, channel, epoch, corr, &code, &message).await
+                }
+            }
+        }
         BACKUP_RUN_OP | BACKUP_PUBLISH_OP => {
             let result = {
                 let state = Arc::clone(state);
@@ -12948,8 +13086,9 @@ async fn handle_management_request(
                 corr,
                 "unknown_method",
                 &format!(
-                     "unknown method '{other}', expected one of \
-                     '{BACKUP_STATUS_OP}', '{BACKUP_RUN_OP}', '{BACKUP_PUBLISH_OP}', '{RESTORE_RUN_OP}', \
+                    "unknown method '{other}', expected one of \
+                     '{BACKUP_STATUS_OP}', '{BACKUP_RUN_OP}', '{BACKUP_PUBLISH_OP}', \
+                     '{GENERATION_RETIREMENT_BACKFILL_OP}', '{RESTORE_RUN_OP}', \
                      '{RESTORE_UNIT_OP}', '{GC_UNQUARANTINE_OP}', '{GC_RUN_OP}', \
                      '{ENROLL_OP}', '{RECOVER_OP}', '{ENROLL_REQUEST_OP}', \
                      '{ENROLL_CHALLENGE_OP}', '{ENROLL_APPROVE_OP}', \
@@ -13023,6 +13162,10 @@ fn manifest(module_id: &str) -> ModuleManifest {
                 },
                 ManagementOperation {
                     name: BACKUP_PUBLISH_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: GENERATION_RETIREMENT_BACKFILL_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
@@ -18280,6 +18423,7 @@ mod tests {
             pins: Vec::new(),
             expected_head: None,
             staged_commit_hashes: Vec::new(),
+            retired_commit_hashes: Vec::new(),
             new_head: cloud::WireRefOwned {
                 object_id: manifest_object_id,
                 commit_hash,
@@ -18995,10 +19139,124 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
-    /// Detector control: a cloud head with no exact staged commit match remains
-    /// rollback/equivocation evidence and must not mutate the local ledger.
+    /// Production regression: a generation may land in the cloud and then be
+    /// retired locally before its CAS success is adopted. Its tombstone must
+    /// classify the live head as owned, retire plans built against the old head,
+    /// and make the observed complete head cell the next capture's parent.
     #[test]
-    fn an_observed_head_unknown_to_every_staged_generation_still_raises_equivocation() {
+    fn a_retired_but_landed_head_is_recognized_and_reconciled_not_equivocation() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        let capture = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "workerUrl": cloud.base_url,
+            "accountJwt": "sim-test-jwt",
+            "captureOnly": true,
+        });
+        state.backup_run(&capture).unwrap();
+        state.backup_run(&capture).unwrap();
+        let staged = state
+            .store
+            .as_ref()
+            .unwrap()
+            .list_unpublished_generations()
+            .unwrap();
+        assert_eq!(staged.len(), 2);
+        let landed_then_retired = staged[0].clone();
+        let stale_successor = staged[1].clone();
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .delete_generation(
+                landed_then_retired.device_seq,
+                "stale_dedup_plan_before_cas_reconciliation",
+            )
+            .unwrap();
+        cloud.set_head(ks.device_pseudonym, landed_then_retired.commit_hash);
+
+        let error = state.backup_publish(&cloud.params()).unwrap_err();
+        assert_eq!(error.0, "stale_dedup_plan", "{error:?}");
+        assert!(
+            error.1.contains("recognized retired commit"),
+            "the retired classifier arm must be observable: {error:?}"
+        );
+        assert!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .generation(Some(stale_successor.device_seq))
+                .unwrap()
+                .is_none(),
+            "the immutable successor plan must be retired after head reconciliation"
+        );
+        let tombstone = state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation_retirement_tombstone(landed_then_retired.commit_hash)
+            .unwrap()
+            .unwrap();
+        let reconciled_head = tombstone
+            .landed_head
+            .expect("exact retired readback must persist the complete cloud head");
+        assert_eq!(reconciled_head.commit_hash, landed_then_retired.commit_hash);
+        assert_eq!(reconciled_head.object_id, [0x50; 16]);
+        let next = state.store.as_ref().unwrap().reserve_generation().unwrap();
+        assert_eq!(
+            next.parent_commit_hash(),
+            Some(landed_then_retired.commit_hash),
+            "fresh captures must chain from the reconciled retired cloud head"
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn generation_144_operator_backfill_records_the_three_attested_values() {
+        let (path, state, _source, _descriptor) = backup_test_fixture();
+        let store = state.store.as_ref().unwrap();
+        for expected in 1..=147 {
+            assert_eq!(store.reserve_generation().unwrap().device_seq(), expected);
+        }
+        let result = state
+            .generation_retirement_backfill(&json!({
+                "deviceSeq": 144,
+                "pubId": "9c01a49b14470b73815a80477d8a1695",
+                "commitHash": "fe1d68af80270490f4492cd54ae5610f93796f699d6fc3c0ecc92d87beabe102",
+                "evidence": "ledger gap; retirement log pub_id; live head_probe commitHash",
+                "confirm": "BACKFILL RETIRED GENERATION EVIDENCE",
+            }))
+            .unwrap();
+        assert_eq!(result["deviceSeq"], 144);
+        assert_eq!(result["generationWatermarkChanged"], false);
+        let commit_hash =
+            hex_to_32("fe1d68af80270490f4492cd54ae5610f93796f699d6fc3c0ecc92d87beabe102").unwrap();
+        let tombstone = store
+            .generation_retirement_tombstone(commit_hash)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tombstone.device_seq, 144);
+        assert_eq!(hex16(&tombstone.pub_id), "9c01a49b14470b73815a80477d8a1695");
+        assert_eq!(
+            hex32(&tombstone.commit_hash),
+            "fe1d68af80270490f4492cd54ae5610f93796f699d6fc3c0ecc92d87beabe102"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// Detector control: a cloud head with no exact staged or retired commit
+    /// match remains rollback/equivocation evidence and must not mutate the
+    /// local ledger.
+    #[test]
+    fn an_observed_head_unknown_to_every_staged_or_retired_generation_still_raises_equivocation() {
         let (path, state, cloud, publish, generation, pseudonym) = staged_sim_publication();
         let mut unknown = [0xA5; 32];
         if unknown == generation.commit_hash {
@@ -19429,9 +19687,16 @@ mod tests {
             key_epoch: published.key_epoch,
             encoding_id: 1,
         });
+        let published_head = engram_store::PublicationHead {
+            device_seq: published.device_seq,
+            object_id: published.manifest_object_id,
+            commit_hash: published.commit_hash,
+            key_epoch: published.key_epoch,
+            encoding_id: 1,
+        };
         assert!(EngramState::generation_is_stale(
             Some(&journal),
-            Some(&published)
+            Some(&published_head)
         ));
         let mut mint = || {
             let mut id = [0u8; 16];
@@ -23189,7 +23454,16 @@ mod tests {
                 let heads = head
                     .lock()
                     .unwrap()
-                    .map(|(device, commit)| json!({ hex16(&device): { "commitHash": hex32(&commit) } }))
+                    .map(|(device, commit)| {
+                        json!({
+                            hex16(&device): {
+                                "objectId": hex16(&[0x50; 16]),
+                                "commitHash": hex32(&commit),
+                                "keyEpoch": 0,
+                                "encodingId": 1,
+                            }
+                        })
+                    })
                     .unwrap_or_else(|| json!({}));
                 let registry_entries = projection.lock().unwrap().len();
                 (
@@ -25043,6 +25317,7 @@ mod tests {
                 BACKUP_STATUS_OP,
                 BACKUP_RUN_OP,
                 BACKUP_PUBLISH_OP,
+                GENERATION_RETIREMENT_BACKFILL_OP,
                 RESTORE_RUN_OP,
                 RESTORE_UNIT_OP,
                 GC_UNQUARANTINE_OP,

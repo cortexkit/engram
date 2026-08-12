@@ -486,6 +486,10 @@ pub struct PublishArgs {
     /// The transport layer can classify an exact readback match but cannot
     /// reconcile it because generation state belongs to the local store.
     pub staged_commit_hashes: Vec<[u8; 32]>,
+    /// Commit hashes retained after local generation retirement. An exact match
+    /// proves the observed head is this device's work even though no generation
+    /// row remains to adopt.
+    pub retired_commit_hashes: Vec<[u8; 32]>,
     pub new_head: WireRefOwned,
     /// Durable upload-progress sidecar (staging dir). Confirmed PUTs are
     /// appended (fsync'd) so a publish killed mid-upload — supervisor
@@ -2187,9 +2191,18 @@ pub enum CloudError {
     /// its caller must atomically adopt that generation and retire plans made
     /// against the superseded head.
     ObservedStagedHead([u8; 32]),
+    /// Readback found an exact commit retained by a local retirement tombstone.
+    /// The caller records the complete observed head cell and retires every
+    /// staged plan made against the superseded predecessor.
+    ObservedRetiredHead {
+        commit_hash: [u8; 32],
+        object_id: [u8; 16],
+        key_epoch: u32,
+        encoding_id: u8,
+    },
     /// §2 rollback/equivocation EVIDENCE: the readback shows our device
     /// head at a value that is neither the commit we published, the head we
-    /// expected, nor another exact staged commit from this device. Surface it
+    /// expected, nor an exact staged or retired commit from this device. Surface it
     /// loudly and never silently continue. (§7 AMBIGUOUS case 3.)
     Equivocation(#[allow(dead_code)] String),
     /// A staged wire file could not be read at PUT time (deleted under
@@ -2624,9 +2637,8 @@ impl CloudTarget {
             // and the state read is only the instrument.
             Err(state_error) => return Err(cas_outcome.err().unwrap_or(state_error)),
         };
-        let observed = state["heads"][hex(&p.device_pseudonym)]["commitHash"]
-            .as_str()
-            .map(|s| s.to_string());
+        let observed_cell = &state["heads"][hex(&p.device_pseudonym)];
+        let observed = observed_cell["commitHash"].as_str().map(str::to_string);
         let ours = hex(&p.commit_hash);
         let expected = p.expected_head.as_ref().map(|w| hex(&w.commit_hash));
         // Absent cell == the all-zero "no head" the first publication's
@@ -2679,10 +2691,45 @@ impl CloudTarget {
             // Equivocation here would erase the distinction between our own
             // stranded publication and a genuinely foreign head.
             Err(CloudError::ObservedStagedHead(*staged_commit))
+        } else if let Some(retired_commit) = p
+            .retired_commit_hashes
+            .iter()
+            .find(|commit| hex(*commit) == observed_norm)
+        {
+            let object_id = observed_cell["objectId"]
+                .as_str()
+                .and_then(hex_to_array)
+                .ok_or_else(|| {
+                    CloudError::Equivocation(format!(
+                        "known-retired device head {observed_norm} has no valid objectId"
+                    ))
+                })?;
+            let key_epoch = observed_cell["keyEpoch"]
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or_else(|| {
+                    CloudError::Equivocation(format!(
+                        "known-retired device head {observed_norm} has no valid keyEpoch"
+                    ))
+                })?;
+            let encoding_id = observed_cell["encodingId"]
+                .as_u64()
+                .and_then(|value| u8::try_from(value).ok())
+                .ok_or_else(|| {
+                    CloudError::Equivocation(format!(
+                        "known-retired device head {observed_norm} has no valid encodingId"
+                    ))
+                })?;
+            Err(CloudError::ObservedRetiredHead {
+                commit_hash: *retired_commit,
+                object_id,
+                key_epoch,
+                encoding_id,
+            })
         } else {
             // Case 3 — no current publication, expected predecessor, or exact
-            // staged commit owned by this device matches. This remains loud
-            // rollback/equivocation evidence.
+            // staged/retired commit owned by this device matches. This remains
+            // loud rollback/equivocation evidence.
             Err(CloudError::Equivocation(format!(
                 "device head is {observed_norm}, expected our {ours} or prior {expected_norm}"
             )))
