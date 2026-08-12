@@ -8880,6 +8880,32 @@ impl EngramState {
         }))
     }
 
+    fn registry_covers_published_history(
+        current_head: [u8; 16],
+        published_manifests: impl IntoIterator<Item = [u8; 16]>,
+        registered_by_manifest: &std::collections::BTreeMap<[u8; 16], usize>,
+    ) -> bool {
+        if registered_by_manifest
+            .get(&current_head)
+            .copied()
+            .unwrap_or(0)
+            == 0
+        {
+            return false;
+        }
+        let mut uncovered = registered_by_manifest.clone();
+        published_manifests.into_iter().all(|manifest| {
+            uncovered.get_mut(&manifest).is_some_and(|count| {
+                if *count == 0 {
+                    false
+                } else {
+                    *count -= 1;
+                    true
+                }
+            })
+        })
+    }
+
     /// Register the local published history before the first post-upgrade
     /// publication. The walker attests only manifests and closures it can
     /// authenticate; a missing historical generation is omitted rather than
@@ -8893,10 +8919,14 @@ impl EngramState {
         let state = target
             .get_state(&initial_ks.account_id)
             .map_err(|error| ("retention_migration_failed".into(), format!("{error:?}")))?;
-        let migration_pending = state["retentionMigrationPending"]
-            .as_bool()
-            .unwrap_or(false);
-        let registry_entries = state["registryEntries"].as_u64().unwrap_or(0);
+        let device_pending = state["migrationPendingDevices"]
+            .as_array()
+            .is_some_and(|devices| {
+                let local_device = hex16(&initial_ks.device_pseudonym);
+                devices
+                    .iter()
+                    .any(|device| device.as_str() == Some(local_device.as_str()))
+            });
         let store = self
             .store
             .as_ref()
@@ -8907,7 +8937,7 @@ impl EngramState {
                 format!("published generation ledger: {error}"),
             )
         })?;
-        if !migration_pending && (registry_entries != 0 || generations.is_empty()) {
+        if generations.is_empty() && !device_pending {
             return Ok(json!({"migration": "not_pending", "registered": 0}));
         }
         if generations.is_empty() {
@@ -8959,19 +8989,54 @@ impl EngramState {
                 "retention_migration_failed".into(),
                 "cloud state has no current head for this device".into(),
             ))?;
+        if Self::registry_covers_published_history(
+            current_head,
+            generations
+                .iter()
+                .map(|generation| generation.manifest_object_id),
+            &registered_by_manifest,
+        ) {
+            if !device_pending {
+                return Ok(json!({
+                    "migration": "not_pending",
+                    "registered": 0,
+                    "alreadyRegistered": generations.len(),
+                }));
+            }
+            let result = signed_op_fresh(self, target, kf, |target, current| {
+                target.registration_complete(
+                    current.account_id,
+                    current.device_seed,
+                    current.control_head,
+                    current.device_pseudonym,
+                )
+            })
+            .map_err(|(code, message)| {
+                (
+                    "retention_migration_failed".into(),
+                    format!("{code}: {message}"),
+                )
+            })?;
+            return Ok(json!({
+                "migration": "completed",
+                "registered": 0,
+                "alreadyRegistered": generations.len(),
+                "omitted": 0,
+                "migrationComplete": result["migrationComplete"].as_bool().unwrap_or(false),
+            }));
+        }
         // One inventory read for the whole walk. Closure membership is
         // answered from this set instead of a full object GET per reference,
         // and re-reading it per generation would just move the cost rather
         // than remove it. The lease-free preview path is deliberate: the
         // migration holds no GC lease and must not take one.
         //
-        // A snapshot can only be stale in the safe direction here. The one
-        // path that deletes closure members is retirement, retirement is
-        // refused while `retention_migration_pending` is set, and the first
-        // RegisterHistorical of this walk sets that flag -- so a deletion
-        // cannot race a walk in progress. An id missing from the snapshot
-        // omits its generation, which leaves that history unregistered and
-        // still protected.
+        // Once ordinary migration has started, the account-wide freeze keeps
+        // retirement from deleting closure members during this walk. Repairing
+        // an account whose old migration freeze was cleared cannot rely on that
+        // historical state; an id absent from the snapshot therefore omits its
+        // generation rather than claiming protection for an object that was not
+        // observed.
         let inventory_outcome =
             gc_preview_pages(store, target, ks.account_id).map_err(|error| {
                 (
@@ -23459,9 +23524,18 @@ mod tests {
                     .lock()
                     .unwrap()
                     .map(|(device, commit)| {
+                        let projected_head = projection
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|entry| entry["device"].as_str() == Some(&hex16(&device)))
+                            .max_by_key(|entry| entry["rank"].as_u64().unwrap_or(0))
+                            .and_then(|entry| entry["manifestId"].as_str())
+                            .and_then(hex_to_16)
+                            .unwrap_or([0x50; 16]);
                         json!({
                             hex16(&device): {
-                                "objectId": hex16(&[0x50; 16]),
+                                "objectId": hex16(&projected_head),
                                 "commitHash": hex32(&commit),
                                 "keyEpoch": 0,
                                 "encodingId": 1,
@@ -25359,6 +25433,43 @@ mod tests {
         ));
         assert_eq!(identity_scope, &vec![IdentityScope::Project]);
         assert!(m.bindings.storage.owns_schema);
+    }
+
+    #[test]
+    fn retention_migration_coverage_is_scoped_to_the_local_device_projection() {
+        let current = [0x41; 16];
+        let previous = [0x42; 16];
+        let other_device_history = [0x99; 16];
+        let account_wide_entries = std::collections::BTreeMap::from([(other_device_history, 3)]);
+        assert!(
+            !EngramState::registry_covers_published_history(
+                current,
+                [previous, current],
+                &account_wide_entries,
+            ),
+            "another device's registry rows cannot cover this device"
+        );
+
+        let local_projection = std::collections::BTreeMap::from([(previous, 1), (current, 1)]);
+        assert!(EngramState::registry_covers_published_history(
+            current,
+            [previous, current],
+            &local_projection,
+        ));
+
+        let missing_rank = std::collections::BTreeMap::from([(current, 1)]);
+        assert!(!EngramState::registry_covers_published_history(
+            current,
+            [previous, current],
+            &missing_rank,
+        ));
+
+        let missing_head = std::collections::BTreeMap::from([(previous, 1)]);
+        assert!(!EngramState::registry_covers_published_history(
+            current,
+            [previous],
+            &missing_head,
+        ));
     }
 
     fn projected(

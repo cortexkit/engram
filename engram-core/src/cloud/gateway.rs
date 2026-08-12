@@ -7171,8 +7171,25 @@ impl Gateway {
             .map(|r| r + 1)
             .unwrap_or(0);
 
-        // Mark migration as pending on first registration (spec §8.2).
+        // The freeze is account-wide, but the obligation it protects is
+        // per-device. On the first ordinary migration, include every active
+        // roster device rather than only the caller. If an older deployment
+        // already cleared a partial migration, reopen only devices that have
+        // no registry rows; devices with registered history already completed
+        // their part of the ceremony.
         if !self.state.retention_migration_pending {
+            let registered_devices: BTreeSet<[u8; 16]> = self
+                .state
+                .generation_registry
+                .keys()
+                .map(|(registered_device, _)| *registered_device)
+                .collect();
+            self.state.migration_pending_devices = roster
+                .devices
+                .values()
+                .copied()
+                .filter(|roster_device| !registered_devices.contains(roster_device))
+                .collect();
             self.state.retention_migration_pending = true;
         }
         self.state.migration_pending_devices.insert(device);
@@ -10261,7 +10278,7 @@ mod tests {
         gateway.process(&wire, 100)
     }
 
-    fn add_second_roster_device(
+    pub(super) fn add_second_roster_device(
         gateway: &mut Gateway,
         owner: &SigningKey,
         second: &SigningKey,
@@ -14021,6 +14038,23 @@ mod gc_tests {
         (manifest_id, chunk_id)
     }
 
+    type HistoricalBodyEntry = ([u8; 16], [u8; 16], BTreeSet<[u8; 16]>);
+
+    fn historical_body(device: [u8; 16], entries: &[HistoricalBodyEntry]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&device);
+        body.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (manifest, parent, closure) in entries {
+            body.extend_from_slice(manifest);
+            body.extend_from_slice(parent);
+            body.extend_from_slice(&(closure.len() as u32).to_le_bytes());
+            for member in closure {
+                body.extend_from_slice(member);
+            }
+        }
+        body
+    }
+
     /// Build a ManifestRetire op body for a batch of candidates.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn retire_body(
@@ -14865,6 +14899,188 @@ mod gc_tests {
         );
     }
 
+    #[test]
+    fn ordinary_migration_seeds_every_roster_device_and_waits_for_both() {
+        let (mut gw, first, initial_head) = fresh_with_genesis();
+        let second = key(2);
+        let control_head = add_second_roster_device(&mut gw, &first, &second, initial_head, 101);
+        let first_device = [0x01; 16];
+        let second_device = [0x02; 16];
+        let first_manifest = [0x31; 16];
+        let second_manifest = [0x32; 16];
+        for manifest in [first_manifest, second_manifest] {
+            live_object(&mut gw, manifest, ObjectType::Manifest, 100);
+        }
+        gw.state
+            .heads
+            .insert(first_device, (first_manifest, [0x41; 32], 0, 1));
+        gw.state
+            .heads
+            .insert(second_device, (second_manifest, [0x42; 32], 0, 1));
+
+        let first_history = historical_body(
+            first_device,
+            &[(first_manifest, [0; 16], BTreeSet::from([first_manifest]))],
+        );
+        let request = signed(
+            &first,
+            Operation::RegisterHistorical,
+            [0; 32],
+            &first_history,
+            control_head,
+            102,
+        );
+        assert_eq!(
+            gw.process(&request, 100).unwrap(),
+            GatewayOk::RegisterHistorical { registered: 1 }
+        );
+        assert_eq!(
+            gw.state.migration_pending_devices,
+            BTreeSet::from([first_device, second_device]),
+            "the first ordinary registration must seed the complete active roster"
+        );
+
+        let complete = signed(
+            &first,
+            Operation::RegistrationComplete,
+            [0; 32],
+            &first_device,
+            control_head,
+            103,
+        );
+        assert_eq!(
+            gw.process(&complete, 100).unwrap(),
+            GatewayOk::RegistrationComplete {
+                device: first_device,
+                migration_complete: false,
+            }
+        );
+        assert!(gw.state.retention_migration_pending);
+
+        let second_history = historical_body(
+            second_device,
+            &[(second_manifest, [0; 16], BTreeSet::from([second_manifest]))],
+        );
+        let request = signed(
+            &second,
+            Operation::RegisterHistorical,
+            [0; 32],
+            &second_history,
+            control_head,
+            104,
+        );
+        gw.process(&request, 100).unwrap();
+        let complete = signed(
+            &second,
+            Operation::RegistrationComplete,
+            [0; 32],
+            &second_device,
+            control_head,
+            105,
+        );
+        assert_eq!(
+            gw.process(&complete, 100).unwrap(),
+            GatewayOk::RegistrationComplete {
+                device: second_device,
+                migration_complete: true,
+            }
+        );
+        assert!(!gw.state.retention_migration_pending);
+        assert!(gw.state.migration_pending_devices.is_empty());
+    }
+
+    #[test]
+    fn ordinary_migration_freeze_survives_first_completion_and_protects_second_history() {
+        let (mut gw, first, initial_head) = fresh_with_genesis();
+        let second = key(2);
+        let control_head = add_second_roster_device(&mut gw, &first, &second, initial_head, 106);
+        let first_device = [0x01; 16];
+        let second_device = [0x02; 16];
+        let first_manifest = [0x33; 16];
+        let second_head = [0x34; 16];
+        let second_previous = [0x35; 16];
+        let shared = [0xB5; 16];
+        for (id, kind) in [
+            (first_manifest, ObjectType::Manifest),
+            (second_head, ObjectType::Manifest),
+            (second_previous, ObjectType::Manifest),
+            (shared, ObjectType::Chunk),
+        ] {
+            live_object(&mut gw, id, kind, 100);
+        }
+        gw.state
+            .heads
+            .insert(first_device, (first_manifest, [0x43; 32], 0, 1));
+        gw.state
+            .heads
+            .insert(second_device, (second_head, [0x44; 32], 0, 1));
+        let first_history = historical_body(
+            first_device,
+            &[(
+                first_manifest,
+                [0; 16],
+                BTreeSet::from([first_manifest, shared]),
+            )],
+        );
+        let request = signed(
+            &first,
+            Operation::RegisterHistorical,
+            [0; 32],
+            &first_history,
+            control_head,
+            107,
+        );
+        gw.process(&request, 100).unwrap();
+        let complete = signed(
+            &first,
+            Operation::RegistrationComplete,
+            [0; 32],
+            &first_device,
+            control_head,
+            108,
+        );
+        assert!(matches!(
+            gw.process(&complete, 100).unwrap(),
+            GatewayOk::RegistrationComplete {
+                migration_complete: false,
+                ..
+            }
+        ));
+        assert!(!gw
+            .state
+            .generation_registry
+            .keys()
+            .any(|(device, _)| *device == second_device));
+
+        let candidate = [(
+            first_device,
+            0,
+            first_manifest,
+            0,
+            [0; 32],
+            gw.state.retention_registry_generation[&first_device],
+        )];
+        let retire = retire_body(
+            2, [0xA5; 32], [0xA6; 16], 0, 0, 0, [0; 32], [0; 32], &candidate,
+        );
+        let request = signed(
+            &first,
+            Operation::ManifestRetire,
+            [0xA5; 32],
+            &retire,
+            control_head,
+            109,
+        );
+        assert_eq!(
+            gw.process(&request, 100),
+            Err(GatewayError::Precondition(
+                "retire refused while migration is pending"
+            ))
+        );
+        assert!(matches!(gw.state.objects[&shared].state, ObjectState::Live));
+        assert!(!gw.state.pending_r2_delete.contains_key(&shared));
+    }
+
     /// Test 16 / 8.6: head_cas refuses mid-registration; the migration
     /// freeze blocks publication.
     #[test]
@@ -15158,6 +15374,71 @@ mod gc_tests {
         // Both entries root the same manifest. Neither is exclusive (shared root).
         assert!(!gw.root_is_exclusive(dev, 0, entry0_manifest));
         assert!(!gw.root_is_exclusive(dev, 1, entry0_manifest));
+    }
+
+    #[test]
+    fn ordinary_migration_second_device_exclusion_clears_freeze() {
+        let (mut gw, first, initial_head) = fresh_with_genesis();
+        let second = key(2);
+        let control_head = add_second_roster_device(&mut gw, &first, &second, initial_head, 165);
+        let first_device = [0x01; 16];
+        let second_device = [0x02; 16];
+        let first_manifest = [0x71; 16];
+        live_object(&mut gw, first_manifest, ObjectType::Manifest, 100);
+        gw.state
+            .heads
+            .insert(first_device, (first_manifest, [0x72; 32], 0, 1));
+        let history = historical_body(
+            first_device,
+            &[(first_manifest, [0; 16], BTreeSet::from([first_manifest]))],
+        );
+        let register = signed(
+            &first,
+            Operation::RegisterHistorical,
+            [0; 32],
+            &history,
+            control_head,
+            166,
+        );
+        gw.process(&register, 100).unwrap();
+        let complete = signed(
+            &first,
+            Operation::RegistrationComplete,
+            [0; 32],
+            &first_device,
+            control_head,
+            167,
+        );
+        assert!(matches!(
+            gw.process(&complete, 100).unwrap(),
+            GatewayOk::RegistrationComplete {
+                migration_complete: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            gw.state.migration_pending_devices,
+            BTreeSet::from([second_device])
+        );
+
+        let recovery = key(9);
+        let exclude = signed(
+            &recovery,
+            Operation::MigrationExclude,
+            [0; 32],
+            &second_device,
+            control_head,
+            168,
+        );
+        assert_eq!(
+            gw.process(&exclude, 100).unwrap(),
+            GatewayOk::MigrationExcluded {
+                device: second_device,
+                migration_complete: true,
+            }
+        );
+        assert!(!gw.state.retention_migration_pending);
+        assert!(gw.state.migration_pending_devices.is_empty());
     }
 
     #[test]
@@ -15850,6 +16131,163 @@ mod gc_tests {
         }
         assert!(gw.state.delete_attribution.is_empty());
         assert!(gw.state.pending_r2_delete.is_empty());
+    }
+
+    #[test]
+    fn partial_account_device_registration_repairs_d_phase_protection() {
+        let (mut gw, first, initial_head) = fresh_with_genesis();
+        let second = key(2);
+        let control_head = add_second_roster_device(&mut gw, &first, &second, initial_head, 71);
+        let first_device = [0x01; 16];
+        let second_device = [0x02; 16];
+        let retiring_manifest = [0xD1; 16];
+        let first_head = [0xD2; 16];
+        let second_previous = [0xD3; 16];
+        let second_head = [0xD4; 16];
+        let shared = [0xD5; 16];
+        let q_digest = [0xD6; 32];
+        let q_at = 100;
+        let now = q_at + GC_GRACE_MS + 100;
+        for (id, kind) in [
+            (retiring_manifest, ObjectType::Manifest),
+            (first_head, ObjectType::Manifest),
+            (second_previous, ObjectType::Manifest),
+            (second_head, ObjectType::Manifest),
+            (shared, ObjectType::Chunk),
+        ] {
+            live_object(&mut gw, id, kind, 100);
+        }
+        gw.state.objects.get_mut(&retiring_manifest).unwrap().state = ObjectState::Quarantined {
+            plan_digest: q_digest,
+            quarantined_at_ms: q_at,
+        };
+        gw.state
+            .heads
+            .insert(first_device, (first_head, [0x51; 32], 0, 1));
+        gw.state
+            .heads
+            .insert(second_device, (second_head, [0x52; 32], 0, 1));
+        gw.state.retention_n = 0;
+        gw.state.rank_hi.insert(first_device, 1);
+        gw.state
+            .retention_registry_generation
+            .insert(first_device, 1);
+        gw.state.generation_registry.insert(
+            (first_device, 0),
+            GenerationEntry {
+                device: first_device,
+                rank: 0,
+                manifest_id: retiring_manifest,
+                parent_manifest: [0; 16],
+                closure: BTreeSet::from([retiring_manifest, shared]),
+                closure_bytes: 200,
+                state: EntryState::Quarantined,
+                registered_at_ms: 1,
+                quarantined_at_ms: Some(q_at),
+                q_plan_digest: Some(q_digest),
+                delete_completion: None,
+            },
+        );
+        gw.state.generation_registry.insert(
+            (first_device, 1),
+            GenerationEntry {
+                device: first_device,
+                rank: 1,
+                manifest_id: first_head,
+                parent_manifest: retiring_manifest,
+                closure: BTreeSet::from([first_head]),
+                closure_bytes: 100,
+                state: EntryState::ActiveRetained,
+                registered_at_ms: 2,
+                quarantined_at_ms: None,
+                q_plan_digest: None,
+                delete_completion: None,
+            },
+        );
+        // This is the state left by the old bug: one device has a complete
+        // registry, the account freeze is clear, and the second device has no
+        // registry rows at all.
+        assert!(!gw.state.retention_migration_pending);
+        assert!(!gw
+            .state
+            .generation_registry
+            .keys()
+            .any(|(device, _)| *device == second_device));
+
+        let second_history = historical_body(
+            second_device,
+            &[
+                (
+                    second_previous,
+                    [0; 16],
+                    BTreeSet::from([second_previous, shared]),
+                ),
+                (second_head, second_previous, BTreeSet::from([second_head])),
+            ],
+        );
+        let request = signed(
+            &second,
+            Operation::RegisterHistorical,
+            [0; 32],
+            &second_history,
+            control_head,
+            72,
+        );
+        assert_eq!(
+            gw.process(&request, 100).unwrap(),
+            GatewayOk::RegisterHistorical { registered: 2 }
+        );
+        assert_eq!(
+            gw.state.migration_pending_devices,
+            BTreeSet::from([second_device]),
+            "repair must not make the already-registered device pending again"
+        );
+        let complete = signed(
+            &second,
+            Operation::RegistrationComplete,
+            [0; 32],
+            &second_device,
+            control_head,
+            73,
+        );
+        assert!(matches!(
+            gw.process(&complete, 100).unwrap(),
+            GatewayOk::RegistrationComplete {
+                migration_complete: true,
+                ..
+            }
+        ));
+
+        let lease_id = [0xD7; 16];
+        let (sweep_epoch, cutoff) = acquire(&mut gw, &first, control_head, lease_id, 74, now);
+        let candidate = crate::client_ops::RetireClaimCandidate {
+            device: first_device,
+            rank: 0,
+            manifest_id: retiring_manifest,
+            quarantined_at_ms: q_at,
+            q_plan_digest: q_digest,
+            registry_generation: 1,
+        };
+        let (_, result) = commit_manifest_retire_batch(
+            &mut gw,
+            &first,
+            control_head,
+            2,
+            lease_id,
+            sweep_epoch,
+            cutoff,
+            &[candidate],
+            75,
+            76,
+            now,
+        );
+        assert!(matches!(
+            result,
+            Ok(GatewayOk::RetireExecuted { phase: 2, .. })
+        ));
+        assert!(matches!(gw.state.objects[&shared].state, ObjectState::Live));
+        assert!(!gw.state.pending_r2_delete.contains_key(&shared));
+        assert!(!gw.state.delete_attribution.contains_key(&shared));
     }
 
     /// Defence in depth for torn persistence: a member queued under an
