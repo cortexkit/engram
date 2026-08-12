@@ -263,12 +263,8 @@ pub mod state {
         pub migration_pending_devices: BTreeSet<[u8; 16]>,
         pub retention_registry_generation: BTreeMap<[u8; 16], u64>,
         /// Last successful ManifestRetire execution per target device. This
-        /// durable timestamp gates publication while migration overage is
-        /// being drained.
+        /// durable timestamp gates publication while a registry is over cap.
         pub last_retire_executed_at_ms: BTreeMap<[u8; 16], u64>,
-        /// Devices whose registry was admitted above the steady-state cap by
-        /// REGISTER_HISTORICAL and therefore remain in migration overage.
-        pub migration_overage_devices: BTreeSet<[u8; 16]>,
         pub registry_incomplete: BTreeSet<[u8; 16]>,
         pub session_roots_attested: BTreeMap<[u8; 16], BTreeSet<[u8; 16]>>,
         pub session_roots_attest_info: BTreeMap<[u8; 16], SessionRootsAttestInfo>,
@@ -394,7 +390,6 @@ pub mod state {
                 migration_pending_devices: source.migration_pending_devices.clone(),
                 retention_registry_generation: source.retention_registry_generation.clone(),
                 last_retire_executed_at_ms: source.last_retire_executed_at_ms.clone(),
-                migration_overage_devices: source.migration_overage_devices.clone(),
                 registry_incomplete: source.registry_incomplete.clone(),
                 ..Default::default()
             };
@@ -595,10 +590,6 @@ pub mod state {
         for (device, timestamp) in &value.last_retire_executed_at_ms {
             out.extend_from_slice(device);
             put_u64(&mut out, *timestamp);
-        }
-        out.push(value.migration_overage_devices.len() as u8);
-        for device in &value.migration_overage_devices {
-            out.extend_from_slice(device);
         }
         out.push(value.registry_incomplete.len() as u8);
         for device in &value.registry_incomplete {
@@ -830,8 +821,8 @@ pub const MAX_CLOSURE_IDS: usize = 1_000_000;
 pub const GC_SNAPSHOT_PAGE_SIZE: usize = 256;
 
 // --- Retention registry constants (spec §3.5, §6.3, §8.5) ---
-/// Steady-state cap on registry entries per device (spec §3.5). The
-/// migration overage regime (§8.5) admits more during a draining retire.
+/// Steady-state cap on registry entries per device (spec §3.5). A device may
+/// publish over the cap only while it is actively retiring old entries.
 pub const MAX_REGISTRY_ENTRIES_PER_DEVICE: usize = 64;
 /// Maximum serialized closure bytes per device's registry (spec §3.5).
 pub const MAX_REGISTRY_BYTES_PER_DEVICE: u64 = 8 * 1024 * 1024;
@@ -848,8 +839,8 @@ pub const MANIFEST_RETIRE_PLAN_DOMAIN: &[u8] = b"engram/v1/manifest-retire-plan"
 const MANIFEST_RETIRE_PLAN_VERSION: u8 = 1;
 /// Retention window range (§7): 0 (head-only) through 8.
 pub const MAX_RETENTION_N: u8 = 8;
-/// Overage drain progress window: a publication is admitted while a retire
-/// batch executed within 2× the GC grace cycle (§8.5).
+/// Time after a successful ManifestRetire execution during which an over-cap
+/// publication is admitted; twice the garbage-collection grace period.
 pub const OVERAGE_PROGRESS_WINDOW_MS: u64 = 2 * GC_GRACE_MS;
 /// A row exposed by the lease-bound snapshot and the read-only preview.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2004,7 +1995,6 @@ pub struct HeadCasFenceInput {
     pub closure_members_collectible: bool,
     pub rank_hi: Option<u64>,
     pub registry_entry_count: u64,
-    pub migration_overage: bool,
     pub last_retire_executed_at_ms: Option<u64>,
     pub retention_registry_generation: u64,
     pub retention_n: u8,
@@ -2101,10 +2091,9 @@ pub fn verify_head_cas_fences(
         None => 0,
     };
     if input.registry_entry_count >= MAX_REGISTRY_ENTRIES_PER_DEVICE as u64 {
-        let drain_progressing = input.migration_overage
-            && input.last_retire_executed_at_ms.is_some_and(|last| {
-                last <= now_do_ms && now_do_ms - last <= OVERAGE_PROGRESS_WINDOW_MS
-            });
+        let drain_progressing = input.last_retire_executed_at_ms.is_some_and(|last| {
+            last <= now_do_ms && now_do_ms - last <= OVERAGE_PROGRESS_WINDOW_MS
+        });
         if !drain_progressing {
             return Err(GatewayError::Precondition(
                 "registry entry cap reached; retire before publishing",
@@ -7264,13 +7253,6 @@ impl Gateway {
             self.mark_generation_registry(device, rank);
             registered += 1;
         }
-        if existing_count + entry_count > MAX_REGISTRY_ENTRIES_PER_DEVICE {
-            // This marker is durable because a post-migration publication may
-            // only proceed while retirement keeps reducing the overage risk.
-            self.state.migration_overage_devices.insert(device);
-            self.mark_registers();
-        }
-
         // Update rank_hi to the last assigned rank.
         let last_rank = start_rank
             .checked_add((entry_count - 1) as u64)
@@ -8207,10 +8189,6 @@ impl Gateway {
                 .keys()
                 .filter(|(device, _)| *device == request.pseudonym)
                 .count() as u64,
-            migration_overage: self
-                .state
-                .migration_overage_devices
-                .contains(&request.pseudonym),
             last_retire_executed_at_ms: self
                 .state
                 .last_retire_executed_at_ms
@@ -14406,7 +14384,7 @@ mod gc_tests {
     }
 
     #[test]
-    fn overage_progress_window_admits_then_stalls() {
+    fn organic_overage_progress_window_admits_then_stalls() {
         let (mut gw, device, control_head) = fresh_with_genesis();
         let target = [0x01; 16];
         let mut expected = None;
@@ -14423,39 +14401,7 @@ mod gc_tests {
             expected = Some(pub_id);
         }
 
-        // Model the durable result of REGISTER_HISTORICAL admitting one
-        // migration overage entry: the current head and rank are now 64 while
-        // the registry contains 65 entries.
-        let migration_manifest = [0xC0; 16];
-        live_object(&mut gw, migration_manifest, ObjectType::Manifest, 500);
-        gw.state.generation_registry.insert(
-            (target, MAX_REGISTRY_ENTRIES_PER_DEVICE as u64),
-            GenerationEntry {
-                device: target,
-                rank: MAX_REGISTRY_ENTRIES_PER_DEVICE as u64,
-                manifest_id: migration_manifest,
-                parent_manifest: [0xBF; 16],
-                closure: BTreeSet::from([migration_manifest]),
-                closure_bytes: 500,
-                state: EntryState::ActiveRetained,
-                registered_at_ms: 100,
-                quarantined_at_ms: None,
-                q_plan_digest: None,
-                delete_completion: None,
-            },
-        );
-        gw.state
-            .rank_hi
-            .insert(target, MAX_REGISTRY_ENTRIES_PER_DEVICE as u64);
-        gw.state
-            .heads
-            .insert(target, (migration_manifest, [0xC0; 32], 0, 1));
-        gw.state.migration_overage_devices.insert(target);
-        // REGISTER_HISTORICAL also bumps the device generation for the
-        // overage entry, before the Q execution below binds its candidate.
-        gw.state
-            .retention_registry_generation
-            .insert(target, MAX_REGISTRY_ENTRIES_PER_DEVICE as u64 + 1);
+        let registry_generation = gw.state.retention_registry_generation[&target];
         let (q_epoch, q_cutoff) = acquire(&mut gw, &device, control_head, [0xC1; 16], 200, 100);
         let q_candidate = crate::client_ops::RetireClaimCandidate {
             device: target,
@@ -14463,7 +14409,7 @@ mod gc_tests {
             manifest_id: [0x80; 16],
             quarantined_at_ms: 0,
             q_plan_digest: [0; 32],
-            registry_generation: MAX_REGISTRY_ENTRIES_PER_DEVICE as u64 + 1,
+            registry_generation,
         };
         let (control_head, q_result) = commit_manifest_retire(
             &mut gw,
@@ -14484,12 +14430,13 @@ mod gc_tests {
         ));
         assert_eq!(gw.state.last_retire_executed_at_ms.get(&target), Some(&100));
 
-        // A recent ManifestRetire execution keeps the overage publication gate open.
-        publish_generation_at(&mut gw, &device, control_head, 0xD0, 203, Some(0xC0), 100);
+        // The registry reached the cap through ordinary publication alone. A
+        // recent successful retirement admits another publication while drain
+        // work is active.
+        publish_generation_at(&mut gw, &device, control_head, 0xD0, 203, expected, 100);
 
-        // Once OVERAGE_PROGRESS_WINDOW_MS elapses since the last
-        // ManifestRetire execution, this over-capacity registry is no longer
-        // exempt from the publication cap.
+        // Once the progress window elapses, the still-over-cap registry is no
+        // longer admitted without another successful retirement.
         let stale_now = 100 + OVERAGE_PROGRESS_WINDOW_MS + 1;
         let stale_pub =
             reserve_body_with_uploads(0xD1, 0, 0xD1, 1000, &[], &[[0xD1; 16], [0x51; 16]]);
@@ -14539,6 +14486,51 @@ mod gc_tests {
         );
         assert_eq!(
             gw.process(&stale_cas, stale_now),
+            Err(GatewayError::Precondition(
+                "registry entry cap reached; retire before publishing"
+            ))
+        );
+    }
+
+    #[test]
+    fn future_retire_timestamp_is_refused_without_panicking() {
+        let now = 100;
+        let request = HeadCasRequest {
+            pseudonym: [0x01; 16],
+            pub_id: [0x02; 16],
+            attempt: 0,
+            expected: None,
+            new_ref: ([0x03; 16], [0x04; 32], 0, 1),
+        };
+        let input = HeadCasFenceInput {
+            reservation: Some(PutReservationFence {
+                bytes: 1,
+                state: 0,
+                expires_do_ms: now + 1,
+            }),
+            new_head_is_upload: true,
+            publication_members_registered: true,
+            publication_member_bindings_match: true,
+            publication_members_live: true,
+            reuse_pins_held: true,
+            current_head: None,
+            pin_generation: 0,
+            gc_protection_generation: 0,
+            pin_count: 0,
+            closure_count: 1,
+            migration_pending: false,
+            new_head_object_type: Some(ObjectType::Manifest as u8),
+            closure_members_present: true,
+            closure_members_collectible: true,
+            rank_hi: Some(MAX_REGISTRY_ENTRIES_PER_DEVICE as u64 - 1),
+            registry_entry_count: MAX_REGISTRY_ENTRIES_PER_DEVICE as u64,
+            last_retire_executed_at_ms: Some(now + 1),
+            retention_registry_generation: 0,
+            retention_n: 1,
+        };
+
+        assert_eq!(
+            verify_head_cas_fences(&input, &request, now),
             Err(GatewayError::Precondition(
                 "registry entry cap reached; retire before publishing"
             ))
