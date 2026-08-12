@@ -17952,6 +17952,299 @@ mod tests {
         std::fs::write(module_dir.join("engram-catalog.json"), descriptor).unwrap();
     }
 
+    async fn backup_status_wire_reply(state: &Arc<EngramState>, corr: u64) -> serde_json::Value {
+        let request = Frame::build_with_version(
+            PROTOCOL_VERSION,
+            FrameType::Request,
+            Flags::new(false, Priority::Interactive, false),
+            3,
+            0,
+            corr,
+            serde_json::to_vec(&json!({
+                "method": BACKUP_STATUS_OP,
+                "params": {},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (tx, mut rx) = mpsc::channel::<Frame>(1);
+        handle_management_request(request, &tx, state)
+            .await
+            .unwrap();
+        let response = rx.try_recv().expect("backup.status response frame");
+        assert_eq!(
+            response.header.ty,
+            FrameType::Response,
+            "the wire contract test must inspect a successful backup.status response"
+        );
+        serde_json::from_slice(&response.body).expect("backup.status response body must be JSON")
+    }
+
+    fn fleet_module<'a>(
+        reply: &'a serde_json::Value,
+        module_id: &str,
+    ) -> Option<&'a serde_json::Value> {
+        reply
+            .pointer("/result/fleet")?
+            .as_array()?
+            .iter()
+            .find(|module| {
+                module.get("module").and_then(serde_json::Value::as_str) == Some(module_id)
+            })
+    }
+
+    fn planned_entry<'a>(
+        reply: &'a serde_json::Value,
+        module_id: &str,
+        entry_id: &str,
+    ) -> Option<&'a serde_json::Value> {
+        fleet_module(reply, module_id)?
+            .get("plannedEntries")?
+            .as_array()?
+            .iter()
+            .find(|entry| {
+                entry.get("entryId").and_then(serde_json::Value::as_str) == Some(entry_id)
+            })
+    }
+
+    fn wire_contract_failure(errors: &mut Vec<String>, path: &str, consequence: &str) {
+        errors.push(format!(
+            "backup.status wire field `{path}` changed: ALF's agent-registry activation ceremony {consequence}"
+        ));
+    }
+
+    #[tokio::test]
+    async fn backup_status_wire_pins_agent_registry_activation_fields() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        let module_dir = data_home.join("prefrontal-core");
+        std::fs::create_dir_all(&module_dir).unwrap();
+        let database = module_dir.join("store.db");
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE activation_state (id INTEGER PRIMARY KEY, ready INTEGER NOT NULL);\n                 INSERT INTO activation_state (ready) VALUES (1);",
+            )
+            .unwrap();
+        drop(connection);
+        write_fleet_descriptor(
+            &data_home,
+            "prefrontal-core",
+            r#"{"schema_version":1,"module_id":"prefrontal-core","entries":[
+                {"entry_id":"prefrontal-core/store","class":"portable","mechanism":"page-db","path":"store.db","writer_interaction":"read-transaction-live"}
+            ]}"#,
+        );
+
+        let store = state.store.as_ref().expect("fixture store");
+        let generation = store
+            .record_generation(
+                store.reserve_generation().unwrap(),
+                [0x11; 16],
+                [0x22; 32],
+                [0x33; 16],
+                0,
+                engram_store::ChunkPolicy::ContentDefined,
+                1,
+                0,
+            )
+            .unwrap();
+        store
+            .complete_publication(generation, 0, 0, 1, [0x44; 16])
+            .unwrap();
+        store
+            .record_capture_attempt(None, None)
+            .expect("record a successful capture attempt");
+
+        let state = Arc::new(state);
+        let healthy = backup_status_wire_reply(&state, 1).await;
+        let mut errors = Vec::new();
+        if !healthy
+            .pointer("/result/lastGeneration")
+            .is_some_and(serde_json::Value::is_object)
+        {
+            wire_contract_failure(
+                &mut errors,
+                "lastGeneration",
+                "cannot find the published generation it gates on",
+            );
+        }
+        let captured_unix = healthy
+            .pointer("/result/lastGeneration/capturedUnix")
+            .and_then(serde_json::Value::as_u64);
+        if captured_unix.is_none() {
+            wire_contract_failure(
+                &mut errors,
+                "lastGeneration.capturedUnix",
+                "cannot read the integer capture timestamp it multiplies by 1000",
+            );
+        }
+        if let Some(captured_unix) = captured_unix {
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            if captured_unix > now_unix.saturating_add(5)
+                || now_unix.saturating_sub(captured_unix) > 60
+            {
+                wire_contract_failure(
+                    &mut errors,
+                    "lastGeneration.capturedUnix (seconds)",
+                    "would multiply a millisecond value by 1000 and reject a recent backup as outside its max age",
+                );
+            }
+        }
+        if healthy
+            .pointer("/result/lastGeneration/published")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+        {
+            wire_contract_failure(
+                &mut errors,
+                "lastGeneration.published",
+                "cannot prove the generation reached durable publication",
+            );
+        }
+        if !healthy
+            .pointer("/result/captureAttempt")
+            .is_some_and(serde_json::Value::is_object)
+        {
+            wire_contract_failure(
+                &mut errors,
+                "captureAttempt",
+                "cannot inspect the latest capture outcome",
+            );
+        }
+        if healthy
+            .pointer("/result/captureAttempt/class")
+            .and_then(serde_json::Value::as_str)
+            != Some("ok")
+        {
+            wire_contract_failure(
+                &mut errors,
+                "captureAttempt.class",
+                "cannot recognize a successful capture attempt",
+            );
+        }
+        if healthy
+            .pointer("/result/captureAttempt/consecutiveFailures")
+            .and_then(serde_json::Value::as_u64)
+            != Some(0)
+        {
+            wire_contract_failure(
+                &mut errors,
+                "captureAttempt.consecutiveFailures",
+                "cannot distinguish a clean attempt from a failure streak",
+            );
+        }
+        if healthy.pointer("/result/captureRefusal") != Some(&serde_json::Value::Null) {
+            wire_contract_failure(
+                &mut errors,
+                "captureRefusal (null when healthy)",
+                "would block a healthy module as though capture had been refused",
+            );
+        }
+        if healthy
+            .pointer("/result/staleness")
+            .and_then(serde_json::Value::as_str)
+            != Some("fresh")
+        {
+            wire_contract_failure(
+                &mut errors,
+                "staleness",
+                "cannot recognize that the published generation is fresh",
+            );
+        }
+        if !healthy
+            .pointer("/result/fleet")
+            .is_some_and(serde_json::Value::is_array)
+        {
+            wire_contract_failure(
+                &mut errors,
+                "fleet",
+                "cannot find the enrolled module inventory",
+            );
+        }
+        if fleet_module(&healthy, "prefrontal-core")
+            .and_then(|module| module.get("entries"))
+            .and_then(serde_json::Value::as_u64)
+            != Some(1)
+        {
+            wire_contract_failure(
+                &mut errors,
+                "fleet[].entries (integer count)",
+                "cannot read the module's declared-entry count",
+            );
+        }
+        if fleet_module(&healthy, "prefrontal-core")
+            .and_then(|module| module.get("capturable"))
+            .and_then(serde_json::Value::as_u64)
+            != Some(1)
+        {
+            wire_contract_failure(
+                &mut errors,
+                "fleet[].capturable (integer count)",
+                "cannot read how many declared entries are capturable",
+            );
+        }
+        if !fleet_module(&healthy, "prefrontal-core")
+            .and_then(|module| module.get("plannedEntries"))
+            .is_some_and(serde_json::Value::is_array)
+        {
+            wire_contract_failure(
+                &mut errors,
+                "fleet[].plannedEntries",
+                "cannot find the entry-level capture plan",
+            );
+        }
+        if planned_entry(&healthy, "prefrontal-core", "prefrontal-core/store")
+            .and_then(|entry| entry.get("capturable"))
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+        {
+            wire_contract_failure(
+                &mut errors,
+                "fleet[].plannedEntries[].capturable (boolean)",
+                "would confuse the entry-level gate with the module's numeric capturable count",
+            );
+        }
+        if planned_entry(&healthy, "prefrontal-core", "prefrontal-core/store")
+            .and_then(|entry| entry.get("empty"))
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+        {
+            wire_contract_failure(
+                &mut errors,
+                "fleet[].plannedEntries[].empty (boolean)",
+                "cannot prove the capturable store contains data",
+            );
+        }
+
+        write_fleet_descriptor(&data_home, "refusing-module", "{");
+        let refusal = state
+            .backup_run(&json!({"captureOnly": true}))
+            .expect_err("an invalid live descriptor must refuse capture");
+        assert_eq!(refusal.0, "capture_failed");
+        let refused = backup_status_wire_reply(&state, 2).await;
+        if !refused
+            .pointer("/result/captureRefusal")
+            .is_some_and(serde_json::Value::is_object)
+        {
+            wire_contract_failure(
+                &mut errors,
+                "captureRefusal (object after refusal)",
+                "would treat a real capture refusal as healthy or unreadable",
+            );
+        }
+
+        assert!(
+            errors.is_empty(),
+            "external backup.status contract violations:\n{}",
+            errors.join("\n")
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
     #[test]
     fn backup_status_rolls_up_broca_log_stream_as_uncapturable_and_keeps_plan_detail() {
         let (data_home, state) = fleet_backup_test_fixture();
