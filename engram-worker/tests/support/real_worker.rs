@@ -248,6 +248,18 @@ impl WorkerHarness {
         result.and(restart)
     }
 
+    pub fn set_journal_object_state(
+        &mut self,
+        account_id: [u8; 16],
+        object_id: [u8; 16],
+        state: i64,
+    ) -> Result<(), String> {
+        self.stop_worker();
+        let result = update_object_field(&self.persist_dir, account_id, object_id, "state", state);
+        let restart = self.spawn_worker();
+        result.and(restart)
+    }
+
     pub fn set_head_cas_object_state(
         &mut self,
         account_id: [u8; 16],
@@ -328,6 +340,20 @@ impl WorkerHarness {
             pins,
             objects,
         );
+        let restart = self.spawn_worker();
+        match (result, restart) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        }
+    }
+
+    pub fn read_journal_intents(
+        &mut self,
+        account_id: [u8; 16],
+        device: [u8; 16],
+    ) -> Result<Vec<(u64, [u8; 16], u8)>, String> {
+        self.stop_worker();
+        let result = read_journal_intents(&self.persist_dir, account_id, device);
         let restart = self.spawn_worker();
         match (result, restart) {
             (Ok(value), Ok(())) => Ok(value),
@@ -1303,6 +1329,43 @@ fn read_object_reserve_persistence(
         object_states,
         pending_delete_rows,
     })
+}
+
+fn read_journal_intents(
+    persist_dir: &Path,
+    account_id: [u8; 16],
+    device: [u8; 16],
+) -> Result<Vec<(u64, [u8; 16], u8)>, String> {
+    let (connection, file) = open_account_do(persist_dir, account_id)?;
+    let mut statement = connection
+        .prepare(
+            "SELECT intent_seq,object_id,kind FROM journal_intents WHERE device_id=?1 ORDER BY intent_seq",
+        )
+        .map_err(|error| format!("prepare journal intent read in {}: {error}", file.display()))?;
+    let rows = statement
+        .query_map(params![device.to_vec()], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(|error| format!("read journal intents in {}: {error}", file.display()))?;
+    rows.map(|row| {
+        let (seq, object_id, kind) =
+            row.map_err(|error| format!("decode journal intent SQL row: {error}"))?;
+        let seq = seq
+            .try_into()
+            .map(u64::from_be_bytes)
+            .map_err(|_| "journal intent sequence has wrong width".to_string())?;
+        let object_id = object_id
+            .try_into()
+            .map_err(|_| "journal intent object id has wrong width".to_string())?;
+        let kind = u8::try_from(kind)
+            .map_err(|_| "journal intent kind is outside the wire range".to_string())?;
+        Ok((seq, object_id, kind))
+    })
+    .collect()
 }
 
 fn update_object_field(

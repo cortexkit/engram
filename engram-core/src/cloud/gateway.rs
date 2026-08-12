@@ -1392,10 +1392,7 @@ fn check_envelope_freshness(req: &SignedReq, now_do_ms: u64) -> Result<(), Gatew
     Ok(())
 }
 
-/// Enforce the state fences that `process_with_seed` applies before dispatch.
-/// Keeping this predicate public lets the Worker use a narrow SQL transaction
-/// without creating a second, weaker DeviceAuth policy.
-pub fn verify_device_auth_fences(
+fn verify_standard_write_envelope_fences(
     req: &SignedReq,
     now_do_ms: u64,
     current_generation: u32,
@@ -1403,14 +1400,10 @@ pub fn verify_device_auth_fences(
     purging: bool,
     reseed_frozen: bool,
 ) -> Result<(), GatewayError> {
-    // Envelope freshness: expiry is future and no farther than the server cap.
     check_envelope_freshness(req, now_do_ms)?;
-    // Reject a nonce already recorded durably before exposing any result from
-    // roster-derived authorization.
     if nonce_seen {
         return Err(GatewayError::NonceReplayed);
     }
-    // Account generation is exact equality, never a floor.
     if req.account_generation != current_generation {
         return Err(GatewayError::Req(ReqError::StaleGeneration));
     }
@@ -1423,6 +1416,27 @@ pub fn verify_device_auth_fences(
         ));
     }
     Ok(())
+}
+
+/// Enforce the state fences that `process_with_seed` applies before dispatch.
+/// Keeping this predicate public lets the Worker use a narrow SQL transaction
+/// without creating a second, weaker DeviceAuth policy.
+pub fn verify_device_auth_fences(
+    req: &SignedReq,
+    now_do_ms: u64,
+    current_generation: u32,
+    nonce_seen: bool,
+    purging: bool,
+    reseed_frozen: bool,
+) -> Result<(), GatewayError> {
+    verify_standard_write_envelope_fences(
+        req,
+        now_do_ms,
+        current_generation,
+        nonce_seen,
+        purging,
+        reseed_frozen,
+    )
 }
 
 /// Verify the roster-bound DeviceAuth envelope and mint its unchanged worker
@@ -1502,22 +1516,14 @@ pub fn verify_object_reserve_envelope_fences(
     purging: bool,
     reseed_frozen: bool,
 ) -> Result<(), GatewayError> {
-    check_envelope_freshness(req, now_do_ms)?;
-    if nonce_seen {
-        return Err(GatewayError::NonceReplayed);
-    }
-    if req.account_generation != current_generation {
-        return Err(GatewayError::Req(ReqError::StaleGeneration));
-    }
-    if purging {
-        return Err(GatewayError::Precondition("account is being purged"));
-    }
-    if reseed_frozen {
-        return Err(GatewayError::Precondition(
-            "account writes are frozen pending post-reseed head confirmation",
-        ));
-    }
-    Ok(())
+    verify_standard_write_envelope_fences(
+        req,
+        now_do_ms,
+        current_generation,
+        nonce_seen,
+        purging,
+        reseed_frozen,
+    )
 }
 
 /// Verify the roster-bound reservation envelope before the expiry sweep runs.
@@ -1767,22 +1773,133 @@ pub fn verify_head_cas_envelope_fences(
     purging: bool,
     reseed_frozen: bool,
 ) -> Result<(), GatewayError> {
-    check_envelope_freshness(req, now_do_ms)?;
-    if nonce_seen {
-        return Err(GatewayError::NonceReplayed);
+    verify_standard_write_envelope_fences(
+        req,
+        now_do_ms,
+        current_generation,
+        nonce_seen,
+        purging,
+        reseed_frozen,
+    )
+}
+
+/// Apply the envelope-level fences shared by the in-memory and indexed-SQL
+/// journal append paths.
+pub fn verify_journal_intent_envelope_fences(
+    req: &SignedReq,
+    now_do_ms: u64,
+    current_generation: u32,
+    nonce_seen: bool,
+    purging: bool,
+    reseed_frozen: bool,
+) -> Result<(), GatewayError> {
+    verify_standard_write_envelope_fences(
+        req,
+        now_do_ms,
+        current_generation,
+        nonce_seen,
+        purging,
+        reseed_frozen,
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JournalIntentAppendRequest {
+    pub pseudonym: [u8; 16],
+    pub intent_seq: u64,
+    pub object_id: [u8; 16],
+    pub kind: u8,
+    pub signer_pseudonym: Option<[u8; 16]>,
+}
+
+/// Verify and parse the signed journal body once for every storage backend.
+pub fn verify_journal_intent_request(
+    req: &SignedReq,
+    op_body: &[u8],
+    roster: Option<&RosterState>,
+    account_generation: u32,
+) -> Result<JournalIntentAppendRequest, GatewayError> {
+    let roster = roster.ok_or(GatewayError::Precondition("no account"))?;
+    verify_req(req, op_body, roster, account_generation).map_err(GatewayError::Req)?;
+    if op_body.len() != 16 + 8 + 16 + 1 {
+        return Err(GatewayError::Malformed);
     }
-    if req.account_generation != current_generation {
-        return Err(GatewayError::Req(ReqError::StaleGeneration));
+    let pseudonym = op_body
+        .get(0..16)
+        .ok_or(GatewayError::Malformed)?
+        .try_into()
+        .map_err(|_| GatewayError::Malformed)?;
+    let intent_seq = u64::from_le_bytes(
+        op_body
+            .get(16..24)
+            .ok_or(GatewayError::Malformed)?
+            .try_into()
+            .map_err(|_| GatewayError::Malformed)?,
+    );
+    let object_id = op_body
+        .get(24..40)
+        .ok_or(GatewayError::Malformed)?
+        .try_into()
+        .map_err(|_| GatewayError::Malformed)?;
+    let kind = *op_body.get(40).ok_or(GatewayError::Malformed)?;
+    if kind > 2 {
+        return Err(GatewayError::Malformed);
     }
-    if purging {
-        return Err(GatewayError::Precondition("account is being purged"));
-    }
-    if reseed_frozen {
+    Ok(JournalIntentAppendRequest {
+        pseudonym,
+        intent_seq,
+        object_id,
+        kind,
+        signer_pseudonym: roster.devices.get(&req.signer_pubkey).copied(),
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JournalIntentAppendFenceInput {
+    pub object_is_live_journal: bool,
+    pub tail_seq: Option<u64>,
+    pub existing: Option<([u8; 16], u8)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JournalIntentAppendTransition {
+    Append,
+    Existing,
+}
+
+/// Apply the object, ownership, and gapless-chain fences without materializing
+/// the object table or the complete per-device journal.
+pub fn verify_journal_intent_fences(
+    input: &JournalIntentAppendFenceInput,
+    request: &JournalIntentAppendRequest,
+) -> Result<JournalIntentAppendTransition, GatewayError> {
+    if !input.object_is_live_journal {
         return Err(GatewayError::Precondition(
-            "account writes are frozen pending post-reseed head confirmation",
+            "journal object must be Worker-registered and live",
         ));
     }
-    Ok(())
+    if request.signer_pseudonym != Some(request.pseudonym) {
+        return Err(GatewayError::Precondition(
+            "intent chain belongs to another device",
+        ));
+    }
+    match input.tail_seq {
+        None if request.intent_seq == 0 => Ok(JournalIntentAppendTransition::Append),
+        Some(tail) if tail.checked_add(1) == Some(request.intent_seq) => {
+            Ok(JournalIntentAppendTransition::Append)
+        }
+        Some(tail) if request.intent_seq <= tail => match input.existing {
+            Some((object_id, kind)) if object_id == request.object_id && kind == request.kind => {
+                Ok(JournalIntentAppendTransition::Existing)
+            }
+            _ => Err(GatewayError::Precondition(
+                "intent seq already bound differently",
+            )),
+        },
+        _ => Err(GatewayError::Precondition(
+            "intent seq gap (chain is gapless)",
+        )),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3900,6 +4017,15 @@ impl Gateway {
                 self.state.purging,
                 reseed_frozen,
             )?;
+        } else if req.operation == Operation::JournalIntentAppend {
+            verify_journal_intent_envelope_fences(
+                &req,
+                now_do_ms,
+                self.state.account_generation,
+                nonce_seen,
+                self.state.purging,
+                reseed_frozen,
+            )?;
         } else {
             check_envelope_freshness(&req, now_do_ms)?;
             if nonce_seen {
@@ -5922,71 +6048,47 @@ impl Gateway {
         req: &SignedReq,
         op_body: &[u8],
     ) -> Result<GatewayOk, GatewayError> {
-        let roster = self
-            .roster
-            .as_ref()
-            .ok_or(GatewayError::Precondition("no account"))?;
-        verify_req(req, op_body, roster, self.state.account_generation)
-            .map_err(GatewayError::Req)?;
-        if op_body.len() != 16 + 8 + 16 + 1 {
-            return Err(GatewayError::Malformed);
-        }
-        let pseudonym: [u8; 16] = op_body[0..16].try_into().unwrap();
-        let intent_seq = u64::from_le_bytes(op_body[16..24].try_into().unwrap());
-        let object_id: [u8; 16] = op_body[24..40].try_into().unwrap();
-        let kind = op_body[40];
-        if kind > 2 {
-            return Err(GatewayError::Malformed);
-        }
-        match self.state.objects.get(&object_id) {
-            Some(ObjectRow {
-                object_type,
-                state: ObjectState::Live,
-                ..
-            }) if *object_type == ObjectType::JournalIntent as u8 => {}
-            _ => {
-                return Err(GatewayError::Precondition(
-                    "journal object must be Worker-registered and live",
-                ))
-            }
-        }
-        // The signer registers under ITS OWN pseudonym only (per-device
-        // chains; §12.4's origin-signature rule).
-        let signer_pseudonym = roster
-            .devices
-            .get(&req.signer_pubkey)
-            .ok_or(GatewayError::Req(ReqError::UnauthorizedSigner))?;
-        if *signer_pseudonym != pseudonym {
-            return Err(GatewayError::Precondition(
-                "intent chain belongs to another device",
-            ));
-        }
-        let chain = self.state.journal_intents.entry(pseudonym).or_default();
-        let next = chain.last().map(|(s, _, _)| s + 1).unwrap_or(0);
-        match intent_seq.cmp(&next) {
-            std::cmp::Ordering::Equal => {
-                chain.push((intent_seq, object_id, kind));
-                let _ = chain;
-                self.state.dirty.intents.insert((pseudonym, intent_seq));
+        let request = verify_journal_intent_request(
+            req,
+            op_body,
+            self.roster.as_ref(),
+            self.state.account_generation,
+        )?;
+        let chain = self.state.journal_intents.get(&request.pseudonym);
+        let input = JournalIntentAppendFenceInput {
+            object_is_live_journal: matches!(
+                self.state.objects.get(&request.object_id),
+                Some(ObjectRow {
+                    object_type,
+                    state: ObjectState::Live,
+                    ..
+                }) if *object_type == ObjectType::JournalIntent as u8
+            ),
+            tail_seq: chain.and_then(|rows| rows.last().map(|(seq, _, _)| *seq)),
+            existing: chain.and_then(|rows| {
+                rows.iter()
+                    .find(|(seq, _, _)| *seq == request.intent_seq)
+                    .map(|(_, object_id, kind)| (*object_id, *kind))
+            }),
+        };
+        match verify_journal_intent_fences(&input, &request)? {
+            JournalIntentAppendTransition::Append => {
+                self.state
+                    .journal_intents
+                    .entry(request.pseudonym)
+                    .or_default()
+                    .push((request.intent_seq, request.object_id, request.kind));
+                self.state
+                    .dirty
+                    .intents
+                    .insert((request.pseudonym, request.intent_seq));
                 self.mark_registers();
-                Ok(GatewayOk::IntentRegistered { intent_seq })
             }
-            std::cmp::Ordering::Less => {
-                // Replay of an existing seq: idempotent iff identical.
-                let existing = chain.iter().find(|(s, _, _)| *s == intent_seq);
-                match existing {
-                    Some((_, oid, k)) if *oid == object_id && *k == kind => {
-                        Ok(GatewayOk::IntentRegistered { intent_seq })
-                    }
-                    _ => Err(GatewayError::Precondition(
-                        "intent seq already bound differently",
-                    )),
-                }
-            }
-            std::cmp::Ordering::Greater => Err(GatewayError::Precondition(
-                "intent seq gap (chain is gapless)",
-            )),
+            JournalIntentAppendTransition::Existing => {}
         }
+        Ok(GatewayOk::IntentRegistered {
+            intent_seq: request.intent_seq,
+        })
     }
 
     /// ACCOUNT_PURGE_REQUEST (design §13): an enrolled device requests
@@ -10785,6 +10887,340 @@ mod tests {
             Err(GatewayError::Precondition(
                 "intent chain belongs to another device"
             ))
+        );
+    }
+
+    fn journal_request_fixture() -> (SignedReq, Vec<u8>, RosterState) {
+        let (gateway, device, head) = fresh_with_genesis();
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x01; 16]);
+        body.extend_from_slice(&0u64.to_le_bytes());
+        body.extend_from_slice(&[0xA0; 16]);
+        body.push(0);
+        let request = sign_req(
+            &device,
+            [0xAA; 16],
+            Operation::JournalIntentAppend,
+            [0; 32],
+            &body,
+            [0xA0; 16],
+            [0xA0; 24],
+            120_100,
+            head,
+            0,
+        );
+        (request, body, gateway.roster.unwrap())
+    }
+
+    fn parsed_journal_request() -> JournalIntentAppendRequest {
+        let (request, body, roster) = journal_request_fixture();
+        verify_journal_intent_request(&request, &body, Some(&roster), 0).unwrap()
+    }
+
+    #[test]
+    fn journal_envelope_expiry_guard_refuses_expired_requests() {
+        let (request, _, _) = journal_request_fixture();
+        assert_eq!(
+            verify_journal_intent_envelope_fences(&request, 120_100, 0, false, false, false),
+            Err(GatewayError::Expired)
+        );
+    }
+
+    #[test]
+    fn journal_envelope_window_guard_refuses_far_future_expiry() {
+        let (mut request, _, _) = journal_request_fixture();
+        request.expiry_do_ms = 100 + MAX_ENVELOPE_WINDOW_MS + 1;
+        assert_eq!(
+            verify_journal_intent_envelope_fences(&request, 100, 0, false, false, false),
+            Err(GatewayError::Precondition(
+                "envelope expiry exceeds the freshness window"
+            ))
+        );
+    }
+
+    #[test]
+    fn journal_envelope_nonce_guard_refuses_replay() {
+        let (request, _, _) = journal_request_fixture();
+        assert_eq!(
+            verify_journal_intent_envelope_fences(&request, 100, 0, true, false, false),
+            Err(GatewayError::NonceReplayed)
+        );
+    }
+
+    #[test]
+    fn journal_envelope_generation_guard_refuses_stale_generation() {
+        let (request, _, _) = journal_request_fixture();
+        assert_eq!(
+            verify_journal_intent_envelope_fences(&request, 100, 1, false, false, false),
+            Err(GatewayError::Req(ReqError::StaleGeneration))
+        );
+    }
+
+    #[test]
+    fn journal_envelope_purge_guard_refuses_writes() {
+        let (request, _, _) = journal_request_fixture();
+        assert_eq!(
+            verify_journal_intent_envelope_fences(&request, 100, 0, false, true, false),
+            Err(GatewayError::Precondition("account is being purged"))
+        );
+    }
+
+    #[test]
+    fn journal_envelope_reseed_guard_refuses_frozen_writes() {
+        let (request, _, _) = journal_request_fixture();
+        assert_eq!(
+            verify_journal_intent_envelope_fences(&request, 100, 0, false, false, true),
+            Err(GatewayError::Precondition(
+                "account writes are frozen pending post-reseed head confirmation"
+            ))
+        );
+    }
+
+    #[test]
+    fn journal_request_account_guard_refuses_missing_account() {
+        let (request, body, _) = journal_request_fixture();
+        assert_eq!(
+            verify_journal_intent_request(&request, &body, None, 0),
+            Err(GatewayError::Precondition("no account"))
+        );
+    }
+
+    #[test]
+    fn journal_request_account_binding_guard_refuses_wrong_account() {
+        let (mut request, body, roster) = journal_request_fixture();
+        request.account_id = [0xAB; 16];
+        assert_eq!(
+            verify_journal_intent_request(&request, &body, Some(&roster), 0),
+            Err(GatewayError::Req(ReqError::WrongAccount))
+        );
+    }
+
+    #[test]
+    fn journal_request_body_binding_guard_refuses_changed_body() {
+        let (request, mut body, roster) = journal_request_fixture();
+        body[24] ^= 1;
+        assert_eq!(
+            verify_journal_intent_request(&request, &body, Some(&roster), 0),
+            Err(GatewayError::Req(ReqError::BodyMismatch))
+        );
+    }
+
+    #[test]
+    fn journal_request_signature_guard_refuses_bad_signature() {
+        let (mut request, body, roster) = journal_request_fixture();
+        request.sig[0] ^= 1;
+        assert_eq!(
+            verify_journal_intent_request(&request, &body, Some(&roster), 0),
+            Err(GatewayError::Req(ReqError::BadSignature))
+        );
+    }
+
+    #[test]
+    fn journal_request_head_guard_refuses_stale_control_head() {
+        let (_, body, roster) = journal_request_fixture();
+        let stranger = key(1);
+        let request = sign_req(
+            &stranger,
+            [0xAA; 16],
+            Operation::JournalIntentAppend,
+            [0; 32],
+            &body,
+            [0xA0; 16],
+            [0xA1; 24],
+            120_100,
+            [0xEF; 32],
+            0,
+        );
+        assert_eq!(
+            verify_journal_intent_request(&request, &body, Some(&roster), 0),
+            Err(GatewayError::Req(ReqError::StaleControlHead))
+        );
+    }
+
+    #[test]
+    fn journal_request_membership_guard_refuses_unknown_signer() {
+        let (_, body, roster) = journal_request_fixture();
+        let stranger = key(2);
+        let request = sign_req(
+            &stranger,
+            [0xAA; 16],
+            Operation::JournalIntentAppend,
+            [0; 32],
+            &body,
+            [0xA0; 16],
+            [0xA2; 24],
+            120_100,
+            roster.head,
+            0,
+        );
+        assert_eq!(
+            verify_journal_intent_request(&request, &body, Some(&roster), 0),
+            Err(GatewayError::Req(ReqError::UnauthorizedSigner))
+        );
+    }
+
+    #[test]
+    fn journal_request_generation_guard_refuses_stale_generation() {
+        let (request, body, roster) = journal_request_fixture();
+        assert_eq!(
+            verify_journal_intent_request(&request, &body, Some(&roster), 1),
+            Err(GatewayError::Req(ReqError::StaleGeneration))
+        );
+    }
+
+    #[test]
+    fn journal_request_length_guard_refuses_malformed_body() {
+        let (_, body, roster) = journal_request_fixture();
+        for (nonce, malformed) in [
+            (0xA3, body[..40].to_vec()),
+            (0xA4, {
+                let mut long = body.clone();
+                long.push(0);
+                long
+            }),
+        ] {
+            let request = sign_req(
+                &key(1),
+                [0xAA; 16],
+                Operation::JournalIntentAppend,
+                [0; 32],
+                &malformed,
+                [0xA0; 16],
+                [nonce; 24],
+                120_100,
+                roster.head,
+                0,
+            );
+            assert_eq!(
+                verify_journal_intent_request(&request, &malformed, Some(&roster), 0),
+                Err(GatewayError::Malformed)
+            );
+        }
+    }
+
+    #[test]
+    fn journal_request_kind_guard_refuses_unknown_kind() {
+        let (_, mut body, roster) = journal_request_fixture();
+        body[40] = 3;
+        let request = sign_req(
+            &key(1),
+            [0xAA; 16],
+            Operation::JournalIntentAppend,
+            [0; 32],
+            &body,
+            [0xA0; 16],
+            [0xA4; 24],
+            120_100,
+            roster.head,
+            0,
+        );
+        assert_eq!(
+            verify_journal_intent_request(&request, &body, Some(&roster), 0),
+            Err(GatewayError::Malformed)
+        );
+    }
+
+    #[test]
+    fn journal_object_guard_requires_registered_live_journal_type() {
+        let request = parsed_journal_request();
+        let input = JournalIntentAppendFenceInput {
+            object_is_live_journal: false,
+            tail_seq: None,
+            existing: None,
+        };
+        assert_eq!(
+            verify_journal_intent_fences(&input, &request),
+            Err(GatewayError::Precondition(
+                "journal object must be Worker-registered and live"
+            ))
+        );
+    }
+
+    #[test]
+    fn journal_owner_guard_requires_signers_own_chain() {
+        let mut request = parsed_journal_request();
+        request.pseudonym = [0x02; 16];
+        let input = JournalIntentAppendFenceInput {
+            object_is_live_journal: true,
+            tail_seq: None,
+            existing: None,
+        };
+        assert_eq!(
+            verify_journal_intent_fences(&input, &request),
+            Err(GatewayError::Precondition(
+                "intent chain belongs to another device"
+            ))
+        );
+    }
+
+    #[test]
+    fn journal_gap_guard_requires_the_next_sequence() {
+        let mut request = parsed_journal_request();
+        request.intent_seq = 2;
+        let input = JournalIntentAppendFenceInput {
+            object_is_live_journal: true,
+            tail_seq: Some(0),
+            existing: None,
+        };
+        assert_eq!(
+            verify_journal_intent_fences(&input, &request),
+            Err(GatewayError::Precondition(
+                "intent seq gap (chain is gapless)"
+            ))
+        );
+    }
+
+    #[test]
+    fn journal_existing_binding_guard_refuses_different_content() {
+        let request = parsed_journal_request();
+        let input = JournalIntentAppendFenceInput {
+            object_is_live_journal: true,
+            tail_seq: Some(0),
+            existing: Some(([0xA1; 16], request.kind)),
+        };
+        assert_eq!(
+            verify_journal_intent_fences(&input, &request),
+            Err(GatewayError::Precondition(
+                "intent seq already bound differently"
+            ))
+        );
+    }
+
+    #[test]
+    fn journal_transition_distinguishes_append_and_idempotent_replay() {
+        let request = parsed_journal_request();
+        let append = JournalIntentAppendFenceInput {
+            object_is_live_journal: true,
+            tail_seq: None,
+            existing: None,
+        };
+        assert_eq!(
+            verify_journal_intent_fences(&append, &request),
+            Ok(JournalIntentAppendTransition::Append)
+        );
+        let replay = JournalIntentAppendFenceInput {
+            object_is_live_journal: true,
+            tail_seq: Some(0),
+            existing: Some((request.object_id, request.kind)),
+        };
+        assert_eq!(
+            verify_journal_intent_fences(&replay, &request),
+            Ok(JournalIntentAppendTransition::Existing)
+        );
+    }
+
+    #[test]
+    fn journal_sequence_max_replay_returns_typed_result_without_panicking() {
+        let mut request = parsed_journal_request();
+        request.intent_seq = u64::MAX;
+        let input = JournalIntentAppendFenceInput {
+            object_is_live_journal: true,
+            tail_seq: Some(u64::MAX),
+            existing: Some((request.object_id, request.kind)),
+        };
+        assert_eq!(
+            verify_journal_intent_fences(&input, &request),
+            Ok(JournalIntentAppendTransition::Existing)
         );
     }
 

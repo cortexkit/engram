@@ -8,6 +8,7 @@ use engram_core::control::{
     bmk_commitment, record_from_bytes, record_hash, record_to_bytes, sign_record, RecordBody,
 };
 use engram_core::envelope::{self, Encoding, ObjectContext, ObjectType};
+use engram_core::journal_records::{KIND_INTENT, KIND_LANDED};
 use engram_core::signed_req::{req_to_bytes, sign_req, Operation};
 use libtest_mimic::{Arguments, Completion, Failed, Trial};
 use real_worker::{
@@ -158,6 +159,16 @@ fn main() -> ExitCode {
             "narrow_object_reserve_refuses_protection_generation_exhaustion",
             Arc::clone(&fixture),
             narrow_object_reserve_refuses_protection_generation_exhaustion,
+        ),
+        trial(
+            "narrow_journal_kinds_commit_without_object_hydration",
+            Arc::clone(&fixture),
+            narrow_journal_kinds_commit_without_object_hydration,
+        ),
+        trial(
+            "narrow_journal_refuses_state_and_chain_violations",
+            Arc::clone(&fixture),
+            narrow_journal_refuses_state_and_chain_violations,
         ),
         trial(
             "narrow_head_cas_moves_head_and_finalizes_reservation",
@@ -1416,6 +1427,177 @@ fn narrow_object_reserve_refuses_protection_generation_exhaustion(
     )
 }
 
+fn narrow_journal_kinds_commit_without_object_hydration(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x58)?;
+    let poisoned = [0x31; 16];
+    publish_seed_generation(&mut account, poisoned, [0x32; 16], [0x33; 16], 0x34)?;
+    let intent_object = [0x35; 16];
+    let landed_object = [0x36; 16];
+    for (object_id, marker) in [(intent_object, 0x37), (landed_object, 0x38)] {
+        let wire = object_wire_with_type(account.id, object_id, marker, ObjectType::JournalIntent);
+        let upload = account
+            .client
+            .put_object(&hex(&object_id), &wire, 0, None)?;
+        assert_status(&upload, 200, "journal object upload")?;
+    }
+
+    harness.poison_object_hydration(account.id, poisoned)?;
+    let wide_read = account.client.session_reseed_status(account.id)?;
+    if wide_read.status < 500 {
+        return Err(format!(
+            "poisoned wide read unexpectedly returned {}: {}",
+            wide_read.status,
+            wide_read.text()
+        ));
+    }
+
+    let intent_wire = account.journal_wire(0, intent_object, KIND_INTENT, account.pseudonym);
+    let intent = account
+        .client
+        .post_signed_operation(account.id, intent_wire.clone())?;
+    assert_status(&intent, 200, "cold narrow INTENT journal append")?;
+    assert_equal(
+        intent.json()?["intentSeq"].as_u64(),
+        Some(0),
+        "INTENT response sequence",
+    )?;
+    let nonce_replay = account
+        .client
+        .post_signed_operation(account.id, intent_wire)?;
+    assert_status(&nonce_replay, 409, "narrow journal nonce replay")?;
+    assert_contains(
+        &nonce_replay.text(),
+        "nonce replay",
+        "narrow journal nonce replay reason",
+    )?;
+    let landed = account.journal_response(1, landed_object, KIND_LANDED, account.pseudonym)?;
+    assert_status(&landed, 200, "cold narrow LANDED journal append")?;
+    assert_equal(
+        landed.json()?["intentSeq"].as_u64(),
+        Some(1),
+        "LANDED response sequence",
+    )?;
+    let replay = account.journal_response(1, landed_object, KIND_LANDED, account.pseudonym)?;
+    assert_status(&replay, 200, "idempotent narrow LANDED replay")?;
+
+    let persisted = harness.read_journal_intents(account.id, account.pseudonym)?;
+    assert_equal(
+        persisted,
+        vec![
+            (0, intent_object, KIND_INTENT),
+            (1, landed_object, KIND_LANDED),
+        ],
+        "atomic narrow journal persistence",
+    )
+}
+
+fn narrow_journal_refuses_state_and_chain_violations(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x59)?;
+    let chunk = [0x41; 16];
+    publish_seed_generation(&mut account, chunk, [0x42; 16], [0x43; 16], 0x44)?;
+    let first_object = [0x45; 16];
+    let conflicting_object = [0x46; 16];
+    for (object_id, marker) in [(first_object, 0x47), (conflicting_object, 0x48)] {
+        let wire = object_wire_with_type(account.id, object_id, marker, ObjectType::JournalIntent);
+        let upload = account
+            .client
+            .put_object(&hex(&object_id), &wire, 0, None)?;
+        assert_status(&upload, 200, "journal refusal fixture upload")?;
+    }
+
+    let missing = account.journal_response(0, [0x49; 16], KIND_INTENT, account.pseudonym)?;
+    assert_status(&missing, 409, "missing journal object refusal")?;
+    assert_contains(
+        &missing.text(),
+        "journal object must be Worker-registered and live",
+        "missing journal object reason",
+    )?;
+    let wrong_type = account.journal_response(0, chunk, KIND_INTENT, account.pseudonym)?;
+    assert_status(&wrong_type, 409, "wrong journal object type refusal")?;
+    assert_contains(
+        &wrong_type.text(),
+        "journal object must be Worker-registered and live",
+        "wrong journal type reason",
+    )?;
+
+    harness.set_journal_object_state(account.id, first_object, 0)?;
+    let non_live = account.journal_response(0, first_object, KIND_INTENT, account.pseudonym)?;
+    assert_status(&non_live, 409, "non-live journal object refusal")?;
+    assert_contains(
+        &non_live.text(),
+        "journal object must be Worker-registered and live",
+        "non-live journal reason",
+    )?;
+    harness.set_journal_object_state(account.id, first_object, 1)?;
+
+    let foreign = account.journal_response(0, first_object, KIND_INTENT, [0x4A; 16])?;
+    assert_status(&foreign, 409, "foreign journal chain refusal")?;
+    assert_contains(
+        &foreign.text(),
+        "intent chain belongs to another device",
+        "foreign journal chain reason",
+    )?;
+    let gap = account.journal_response(1, first_object, KIND_INTENT, account.pseudonym)?;
+    assert_status(&gap, 409, "journal sequence gap refusal")?;
+    assert_contains(
+        &gap.text(),
+        "intent seq gap (chain is gapless)",
+        "journal sequence gap reason",
+    )?;
+    let unknown_kind = account.journal_response(0, first_object, 3, account.pseudonym)?;
+    assert_status(&unknown_kind, 400, "unknown journal kind refusal")?;
+    assert_contains(
+        &unknown_kind.text(),
+        "malformed request",
+        "unknown journal kind reason",
+    )?;
+    let malformed_body = vec![0u8; 40];
+    let malformed_request = sign_req(
+        &account.device,
+        account.id,
+        Operation::JournalIntentAppend,
+        [0; 32],
+        &malformed_body,
+        [0; 16],
+        account.client.next_nonce(),
+        now_ms().saturating_add(120_000),
+        account.control_head,
+        0,
+    );
+    let malformed_request = req_to_bytes(&malformed_request);
+    let mut malformed_wire = (malformed_request.len() as u32).to_le_bytes().to_vec();
+    malformed_wire.extend_from_slice(&malformed_request);
+    malformed_wire.extend_from_slice(&malformed_body);
+    let malformed = account
+        .client
+        .post_signed_operation(account.id, malformed_wire)?;
+    assert_status(&malformed, 400, "malformed journal body refusal")?;
+    assert_contains(
+        &malformed.text(),
+        "malformed request",
+        "malformed journal body reason",
+    )?;
+
+    let first = account.journal_response(0, first_object, KIND_INTENT, account.pseudonym)?;
+    assert_status(&first, 200, "journal refusal fixture append")?;
+    let conflict =
+        account.journal_response(0, conflicting_object, KIND_INTENT, account.pseudonym)?;
+    assert_status(&conflict, 409, "journal binding conflict refusal")?;
+    assert_contains(
+        &conflict.text(),
+        "intent seq already bound differently",
+        "journal binding conflict reason",
+    )?;
+    let replay = account.journal_response(0, first_object, KIND_INTENT, account.pseudonym)?;
+    assert_status(&replay, 200, "journal exact replay control arm")
+}
+
 fn narrow_head_cas_moves_head_and_finalizes_reservation(
     harness: &Mutex<WorkerHarness>,
 ) -> Result<(), String> {
@@ -1928,6 +2110,42 @@ impl Account {
             upload_ids,
             nonce,
         );
+        self.client.post_signed_operation(self.id, request)
+    }
+
+    fn journal_wire(
+        &mut self,
+        intent_seq: u64,
+        object_id: [u8; 16],
+        kind: u8,
+        pseudonym: [u8; 16],
+    ) -> Vec<u8> {
+        let context = engram_core::client_ops::OpContext {
+            account_id: self.id,
+            control_head: self.control_head,
+            account_generation: 0,
+            expiry_do_ms: now_ms().saturating_add(120_000),
+        };
+        let nonce = self.client.next_nonce();
+        engram_core::client_ops::journal_intent_append(
+            &self.device,
+            &context,
+            pseudonym,
+            intent_seq,
+            object_id,
+            kind,
+            nonce,
+        )
+    }
+
+    fn journal_response(
+        &mut self,
+        intent_seq: u64,
+        object_id: [u8; 16],
+        kind: u8,
+        pseudonym: [u8; 16],
+    ) -> Result<real_worker::HttpResponse, String> {
+        let request = self.journal_wire(intent_seq, object_id, kind, pseudonym);
         self.client.post_signed_operation(self.id, request)
     }
 

@@ -5,11 +5,13 @@ use engram_core::cloud::gateway::{
     expired_reservation_delete_entry, expired_reservation_refund, gc_snapshot_page_digest,
     mint_device_auth, parse_object_reserve_request, verify_device_auth_fences,
     verify_head_cas_envelope_fences, verify_head_cas_fences, verify_head_cas_request,
-    verify_object_reserve_authorization, verify_object_reserve_envelope_fences,
-    verify_object_reserve_fences, verify_put_claim_fences, verify_put_finalize_fences,
-    ActiveGcPlan, AppliedPlan, DeleteQueueEntry, DeviceAuthMint, EntryState, Gateway, GatewayError,
-    GatewayHydration, GatewayState, GcLease, GcSnapshotDigestBuilder, GcSnapshotPage,
-    GcSnapshotRow, GenerationEntry, HeadCasFenceInput, HeadCasRequest, IssuedToken,
+    verify_journal_intent_envelope_fences, verify_journal_intent_fences,
+    verify_journal_intent_request, verify_object_reserve_authorization,
+    verify_object_reserve_envelope_fences, verify_object_reserve_fences, verify_put_claim_fences,
+    verify_put_finalize_fences, ActiveGcPlan, AppliedPlan, DeleteQueueEntry, DeviceAuthMint,
+    EntryState, Gateway, GatewayError, GatewayHydration, GatewayState, GcLease,
+    GcSnapshotDigestBuilder, GcSnapshotPage, GcSnapshotRow, GenerationEntry, HeadCasFenceInput,
+    HeadCasRequest, IssuedToken, JournalIntentAppendFenceInput, JournalIntentAppendTransition,
     ObjectReserveFenceInput, ObjectReservePinRefusal, ObjectReserveTransition,
     ObjectReserveUploadRefusal, ObjectRow, ObjectState, PutClaimFenceInput, PutClaimObjectAction,
     PutClaimOk, PutFinalizeFenceInput, PutReservationFence, QuarantineView, ReconstructionCursor,
@@ -522,6 +524,19 @@ struct ExistsSqlRow {
 }
 
 #[derive(Deserialize)]
+struct JournalIntentTailSqlRow {
+    #[serde(with = "serde_bytes")]
+    intent_seq: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+struct JournalIntentBindingSqlRow {
+    #[serde(with = "serde_bytes")]
+    object_id: Vec<u8>,
+    kind: i64,
+}
+
+#[derive(Deserialize)]
 struct ObjectReserveRefusalSqlRow {
     reason: i64,
 }
@@ -641,6 +656,12 @@ CREATE INDEX IF NOT EXISTS session_tail_by_session_claim ON session_tail_ledger(
 CREATE INDEX IF NOT EXISTS journal_intents_by_object ON journal_intents(object_id);
 CREATE INDEX IF NOT EXISTS objects_by_upload_seq ON objects(upload_seq);
 "#;
+
+const JOURNAL_OBJECT_IS_LIVE: &str = "SELECT EXISTS(SELECT 1 FROM objects WHERE object_id=?1 AND object_type=?2 AND state=?3 LIMIT 1) AS present";
+const JOURNAL_CHAIN_TAIL: &str =
+    "SELECT intent_seq FROM journal_intents WHERE device_id=?1 ORDER BY intent_seq DESC LIMIT 1";
+const JOURNAL_EXISTING_BINDING: &str =
+    "SELECT object_id,kind FROM journal_intents WHERE device_id=?1 AND intent_seq=?2";
 
 #[derive(Debug, Serialize, Deserialize)]
 struct RegisterState {
@@ -897,6 +918,11 @@ pub struct PutMutation {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommittedHeadCas;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommittedJournalIntentAppend {
+    pub intent_seq: u64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommittedObjectReserve {
@@ -3115,6 +3141,203 @@ pub async fn process_device_auth(
         .await?;
     let outcome = outcome.borrow_mut().take();
     outcome.ok_or_else(|| err("device-auth transaction produced no outcome"))
+}
+
+/// Append one journal record through exact indexed lookups. Envelope checks,
+/// roster authorization, chain-tail validation, the append, nonce consumption,
+/// and register updates commit in one Durable Object storage transaction.
+pub async fn process_journal_intent_append(
+    state: &State,
+    req: &SignedReq,
+    op_body: &[u8],
+    platform_now_ms: u64,
+    mut meter: MeterDelta,
+    meter_now_ms: i64,
+) -> Result<std::result::Result<CommittedJournalIntentAppend, GatewayError>> {
+    let storage = state.storage();
+    let sql = storage.sql();
+    let req = req.clone();
+    let op_body = op_body.to_vec();
+    let outcome = Rc::new(RefCell::new(None));
+    let transaction_outcome = Rc::clone(&outcome);
+    storage
+        .transaction(move |_txn| async move {
+            prepare_narrow_schema(&sql)?;
+            let Some(roster) = load_or_rebuild_roster(&sql)? else {
+                *transaction_outcome.borrow_mut() =
+                    Some(Err(GatewayError::Precondition("no account")));
+                return Ok(());
+            };
+            let mut register = read_register_state(&sql)?;
+            let mut mint_state = match read_mint_state(&sql)? {
+                Some(state) => Some(state),
+                None => backfill_mint_state(&sql)?,
+            };
+            if let Some(mint) = mint_state.as_ref() {
+                if mint.account_generation != register.account_generation
+                    || mint.purging != register.purging
+                    || mint.reseed_inventory_pending != register.reseed_inventory_pending
+                {
+                    return Err(err("journal append fence register disagrees with mint state"));
+                }
+                register.last_do_ms = register.last_do_ms.max(mint.last_do_ms);
+            }
+            let now_do_ms = register.last_do_ms.max(platform_now_ms);
+            let nonce_seen = row_exists(
+                &sql,
+                "SELECT EXISTS(SELECT 1 FROM nonces WHERE nonce=?1 LIMIT 1) AS present",
+                vec![req.nonce.to_vec().into()],
+            )?;
+            let reseed_unconfirmed = row_exists(
+                &sql,
+                "SELECT EXISTS(SELECT 1 FROM reseed_unconfirmed LIMIT 1) AS present",
+                vec![],
+            )?;
+            let session_reseed_unacked = row_exists(
+                &sql,
+                "SELECT EXISTS(SELECT 1 FROM session_reseed_unacked LIMIT 1) AS present",
+                vec![],
+            )?;
+            if let Err(error) = verify_journal_intent_envelope_fences(
+                &req,
+                now_do_ms,
+                register.account_generation,
+                nonce_seen,
+                register.purging,
+                register.reseed_inventory_pending
+                    || reseed_unconfirmed
+                    || session_reseed_unacked,
+            ) {
+                *transaction_outcome.borrow_mut() = Some(Err(error));
+                return Ok(());
+            }
+            let request = match verify_journal_intent_request(
+                &req,
+                &op_body,
+                Some(&roster),
+                register.account_generation,
+            ) {
+                Ok(request) => request,
+                Err(error) => {
+                    *transaction_outcome.borrow_mut() = Some(Err(error));
+                    return Ok(());
+                }
+            };
+            let object_is_live_journal = row_exists(
+                &sql,
+                JOURNAL_OBJECT_IS_LIVE,
+                vec![
+                    request.object_id.to_vec().into(),
+                    (engram_core::envelope::ObjectType::JournalIntent as u8 as i64).into(),
+                    1i64.into(),
+                ],
+            )?;
+            let tail_rows: Vec<JournalIntentTailSqlRow> = sql
+                .exec(
+                    JOURNAL_CHAIN_TAIL,
+                    vec![request.pseudonym.to_vec().into()],
+                )?
+                .to_array()?;
+            let tail_seq = tail_rows
+                .into_iter()
+                .next()
+                .map(|row| u64be(&row.intent_seq))
+                .transpose()?;
+            let binding_rows: Vec<JournalIntentBindingSqlRow> = sql
+                .exec(
+                    JOURNAL_EXISTING_BINDING,
+                    vec![
+                        request.pseudonym.to_vec().into(),
+                        be(request.intent_seq).into(),
+                    ],
+                )?
+                .to_array()?;
+            let existing = binding_rows
+                .into_iter()
+                .next()
+                .map(|row| {
+                    Ok::<_, Error>((
+                        id(row.object_id, "journal intent object")?,
+                        u8_sql(row.kind, "journal intent kind")?,
+                    ))
+                })
+                .transpose()?;
+            let input = JournalIntentAppendFenceInput {
+                object_is_live_journal,
+                tail_seq,
+                existing,
+            };
+            let transition = match verify_journal_intent_fences(&input, &request) {
+                Ok(transition) => transition,
+                Err(error) => {
+                    *transaction_outcome.borrow_mut() = Some(Err(error));
+                    return Ok(());
+                }
+            };
+            if transition == JournalIntentAppendTransition::Append {
+                exec(
+                    &sql,
+                    "INSERT INTO journal_intents(device_id,intent_seq,object_id,kind) VALUES(?1,?2,?3,?4)",
+                    vec![
+                        request.pseudonym.to_vec().into(),
+                        be(request.intent_seq).into(),
+                        request.object_id.to_vec().into(),
+                        (request.kind as i64).into(),
+                    ],
+                )?;
+            }
+
+            register.last_do_ms = now_do_ms;
+            if let Some(mint) = mint_state.as_mut() {
+                mint.last_do_ms = now_do_ms;
+                write_mint_state(&sql, mint)?;
+            }
+            exec(
+                &sql,
+                "INSERT INTO nonces(nonce,expires_at_ms) VALUES(?1,?2)",
+                vec![req.nonce.to_vec().into(), be(req.expiry_do_ms).into()],
+            )?;
+            exec(
+                &sql,
+                "DELETE FROM nonces WHERE expires_at_ms<=?1",
+                vec![be(now_do_ms).into()],
+            )?;
+            meter.do_sql_rows_written = meter.do_sql_rows_written.saturating_add(
+                3 + u64::from(mint_state.is_some())
+                    + u64::from(transition == JournalIntentAppendTransition::Append),
+            );
+            let mut facts = Vec::new();
+            for folded in metering::fold_storage(
+                &mut register.usage_fold,
+                register.used_bytes,
+                meter_now_ms,
+            ) {
+                facts.push(metering::fact_for(
+                    roster.account_id,
+                    UsageResource::R2StorageByteHours,
+                    folded.quantity,
+                    folded.period_start_ms,
+                    meter_now_ms,
+                    UsageFactKind::Emission,
+                    None,
+                    folded.reason,
+                ));
+            }
+            facts.extend(counted_facts(roster.account_id, meter, meter_now_ms));
+            exec(
+                &sql,
+                "INSERT OR REPLACE INTO registers(id,payload) VALUES(1,?1)",
+                vec![encode(&register)?.into()],
+            )?;
+            write_usage_facts_fail_open(&sql, &facts);
+            *transaction_outcome.borrow_mut() = Some(Ok(CommittedJournalIntentAppend {
+                intent_seq: request.intent_seq,
+            }));
+            Ok(())
+        })
+        .await?;
+    let outcome = outcome.borrow_mut().take();
+    outcome.ok_or_else(|| err("journal append transaction produced no outcome"))
 }
 
 type ObjectReserveOutcome = std::result::Result<CommittedObjectReserve, GatewayError>;
@@ -6363,6 +6586,40 @@ mod tests {
                 .to_ascii_uppercase()
                 .contains("SCAN OBJECTS"),
             "object-reserve plan guard must detect a full object-table scan"
+        );
+    }
+
+    #[test]
+    fn journal_append_predicates_use_primary_key_plans_without_temp_sorts() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE objects(object_id BLOB PRIMARY KEY, object_type INTEGER, state INTEGER);\
+                 CREATE TABLE journal_intents(device_id BLOB, intent_seq BLOB, object_id BLOB, kind INTEGER, PRIMARY KEY(device_id,intent_seq));",
+            )
+            .unwrap();
+        let predicates = [
+            ("live_journal_object", JOURNAL_OBJECT_IS_LIVE),
+            ("device_chain_tail", JOURNAL_CHAIN_TAIL),
+            ("existing_binding", JOURNAL_EXISTING_BINDING),
+        ];
+        for (name, query) in predicates {
+            let plan = explain_plan(&connection, query);
+            eprintln!("journal_append predicate {name}: {}", plan.join(" | "));
+            let normalized = plan.join(" ").to_ascii_uppercase();
+            assert!(!normalized.contains("SCAN OBJECTS"), "{name}: {plan:?}");
+            assert!(!normalized.contains("TEMP B-TREE"), "{name}: {plan:?}");
+            assert!(normalized.contains("SEARCH"), "{name}: {plan:?}");
+        }
+
+        let deliberately_unindexed =
+            explain_plan(&connection, "SELECT COUNT(*) FROM objects WHERE state=?1");
+        assert!(
+            deliberately_unindexed
+                .join(" ")
+                .to_ascii_uppercase()
+                .contains("SCAN OBJECTS"),
+            "journal plan guard must detect a full object-table scan"
         );
     }
 

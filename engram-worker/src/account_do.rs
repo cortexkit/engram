@@ -44,6 +44,7 @@ enum SignedOperationLoadPath {
     NarrowDeviceAuth,
     NarrowObjectReserve,
     NarrowHeadCas,
+    NarrowJournalIntentAppend,
     ExplicitWide,
 }
 
@@ -55,6 +56,7 @@ fn signed_operation_load_path(operation: Operation) -> SignedOperationLoadPath {
         Operation::DeviceAuth => SignedOperationLoadPath::NarrowDeviceAuth,
         Operation::ObjectReserve => SignedOperationLoadPath::NarrowObjectReserve,
         Operation::ManifestHeadCas => SignedOperationLoadPath::NarrowHeadCas,
+        Operation::JournalIntentAppend => SignedOperationLoadPath::NarrowJournalIntentAppend,
         Operation::GenesisCreate
         | Operation::ControlHeadCas
         | Operation::ObjectCommit
@@ -64,7 +66,6 @@ fn signed_operation_load_path(operation: Operation) -> SignedOperationLoadPath {
         | Operation::LeaseRenew
         | Operation::LeaseRelease
         | Operation::QuotaReserve
-        | Operation::JournalIntentAppend
         | Operation::DoReseed
         | Operation::AccountPurgeRequest
         | Operation::RestorePin
@@ -514,6 +515,8 @@ impl DurableObject for EngramAccountDo {
                         self.handle_narrow_object_reserve(&body).await
                     } else if load_path == SignedOperationLoadPath::NarrowHeadCas {
                         self.handle_narrow_head_cas(&body).await
+                    } else if load_path == SignedOperationLoadPath::NarrowJournalIntentAppend {
+                        self.handle_narrow_journal_intent_append(&body).await
                     } else {
                         self.handle_explicit_wide_op(&account, &body, bootstrap)
                             .await
@@ -2181,6 +2184,50 @@ impl EngramAccountDo {
                     message.push_str("; offending object ids: ");
                     message.push_str(&ids);
                 }
+                Response::error(message, status)
+            }
+        }
+    }
+
+    async fn handle_narrow_journal_intent_append(&self, body: &[u8]) -> Result<Response> {
+        if self.rebuilding() {
+            return self.rebuilding_response();
+        }
+        let (request, op_body) = match split_signed_wire(body) {
+            Ok(parsed) => parsed,
+            Err(_) => return Response::error("malformed request", 400),
+        };
+        let mut meter = self.take_request_meter();
+        meter.do_requests = meter.do_requests.saturating_add(1);
+        let outcome = match sql_state::process_journal_intent_append(
+            &self.state,
+            &request,
+            op_body,
+            Date::now().as_millis(),
+            meter,
+            Date::now().as_millis() as i64,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                console_error!("narrow journal append transaction failed: {error}");
+                return Response::error("journal append state transaction failed", 500);
+            }
+        };
+        match outcome {
+            Ok(committed) => {
+                // SQL is authoritative; discard snapshots that predate this
+                // device's journal tail and nonce/register updates.
+                self.cache.supersede_checkout();
+                self.drop_cache();
+                Response::from_json(&serde_json::json!({
+                    "ok":"intent_registered",
+                    "intentSeq":committed.intent_seq,
+                }))
+            }
+            Err(error) => {
+                let (message, status) = gateway_error(&error);
                 Response::error(message, status)
             }
         }
@@ -4604,15 +4651,18 @@ mod tests {
     }
 
     #[test]
-    fn object_reserve_is_the_only_new_narrow_operation() {
+    fn journal_append_joins_the_existing_narrow_operation_set() {
         assert_eq!(
-            signed_operation_load_path(Operation::ObjectReserve),
-            SignedOperationLoadPath::NarrowObjectReserve
+            signed_operation_load_path(Operation::JournalIntentAppend),
+            SignedOperationLoadPath::NarrowJournalIntentAppend
         );
         for operation in Operation::all() {
             if matches!(
                 operation,
-                Operation::DeviceAuth | Operation::ObjectReserve | Operation::ManifestHeadCas
+                Operation::DeviceAuth
+                    | Operation::ObjectReserve
+                    | Operation::ManifestHeadCas
+                    | Operation::JournalIntentAppend
             ) {
                 continue;
             }
