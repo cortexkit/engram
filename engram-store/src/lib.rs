@@ -615,6 +615,17 @@ const MIGRATIONS: &[Migration] = &[
         ) STRICT;
         "#,
     },
+    Migration {
+        version: 28,
+        // The walk spans scheduler ticks, process restarts, and management retries,
+        // so its owner is the stable entrypoint rather than one process or request.
+        // Legacy rows belong to the scheduler, the normal owner, so an upgrade does
+        // not park an active walk until the stale-takeover deadline.
+        statements: r#"
+        ALTER TABLE gc_preview_walk ADD COLUMN owner TEXT NOT NULL
+            DEFAULT 'scheduler' CHECK (length(owner) > 0);
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -625,6 +636,8 @@ pub enum EngramStoreError {
     Db(#[from] rusqlite::Error),
     #[error("invalid stored data: {0}")]
     InvalidData(String),
+    #[error("GC inventory walk busy, held by {holder}")]
+    GcPreviewWalkBusy { holder: String },
 }
 
 /// The ten §16.2 lease states as stored. Conversions are total in both
@@ -1125,6 +1138,8 @@ pub struct CaptureAttemptRow {
 /// Durable position and diagnostic counters for one lease-free GC inventory walk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GcPreviewWalkRow {
+    /// Stable entrypoint identity, so one entrypoint can resume across invocations.
+    pub owner: String,
     pub sweep_epoch: u64,
     pub snapshot_digest: [u8; 32],
     /// The boundary to request next. `None` means the terminal page is durable.
@@ -2596,7 +2611,7 @@ impl EngramStore {
         let raw = self.inner.with_conn(|conn| {
             conn.query_row(
                 "SELECT sweep_epoch,snapshot_digest,next_cursor,previous_page_digest,
-                            pages_fetched,rows_fetched,elapsed_ms,updated_at_ms
+                            pages_fetched,rows_fetched,elapsed_ms,updated_at_ms,owner
                      FROM gc_preview_walk WHERE id=1",
                 [],
                 |row| {
@@ -2609,6 +2624,7 @@ impl EngramStore {
                         row.get::<_, i64>(5)?,
                         row.get::<_, i64>(6)?,
                         row.get::<_, i64>(7)?,
+                        row.get::<_, String>(8)?,
                     ))
                 },
             )
@@ -2624,6 +2640,7 @@ impl EngramStore {
                 rows_fetched,
                 elapsed_ms,
                 updated_at_ms,
+                owner,
             )| {
                 let nonnegative = |value: i64, label: &str| {
                     u64::try_from(value).map_err(|_| {
@@ -2632,7 +2649,13 @@ impl EngramStore {
                         ))
                     })
                 };
+                if owner.is_empty() {
+                    return Err(EngramStoreError::InvalidData(
+                        "GC preview owner must not be empty".into(),
+                    ));
+                }
                 Ok(GcPreviewWalkRow {
+                    owner,
                     sweep_epoch: nonnegative(sweep_epoch, "sweep epoch")?,
                     snapshot_digest: snapshot_digest.try_into().map_err(|_| {
                         EngramStoreError::InvalidData(
@@ -2663,14 +2686,19 @@ impl EngramStore {
         .transpose()
     }
 
-    /// Append one verified page and its next boundary atomically. Page one replaces
-    /// any stale walk; later pages must advance the same snapshot identity by one.
+    /// Append one verified page and its next boundary atomically. Page one may only
+    /// create an empty walk; later pages must advance the same owned snapshot by one.
     pub fn append_gc_preview_page(
         &self,
         row: &GcPreviewWalkRow,
         page_json: &[u8],
         completed_at_ms: Option<u64>,
     ) -> Result<(), EngramStoreError> {
+        if row.owner.is_empty() {
+            return Err(EngramStoreError::InvalidData(
+                "GC preview owner must not be empty".into(),
+            ));
+        }
         if row.pages_fetched == 0 || page_json.is_empty() {
             return Err(EngramStoreError::InvalidData(
                 "GC preview append needs a numbered page payload".into(),
@@ -2696,14 +2724,22 @@ impl EngramStore {
         let completed_at_ms = completed_at_ms
             .map(|value| sqlite_u64(value, "completion time"))
             .transpose()?;
-        self.inner.with_conn_fenced(|conn| {
+        let busy_holder = self.inner.with_conn_fenced(|conn| {
             if pages_fetched == 1 {
-                conn.execute("DELETE FROM gc_preview_walk_pages", [])?;
-                conn.execute("DELETE FROM gc_preview_walk", [])?;
+                let holder = conn
+                    .query_row(
+                        "SELECT owner FROM gc_preview_walk WHERE id=1",
+                        [],
+                        |stored| stored.get::<_, String>(0),
+                    )
+                    .optional()?;
+                if holder.is_some() {
+                    return Ok(holder);
+                }
             } else {
                 let prior = conn
                     .query_row(
-                        "SELECT sweep_epoch,snapshot_digest,pages_fetched,next_cursor
+                        "SELECT sweep_epoch,snapshot_digest,pages_fetched,next_cursor,owner
                          FROM gc_preview_walk WHERE id=1",
                         [],
                         |stored| {
@@ -2712,13 +2748,19 @@ impl EngramStore {
                                 stored.get::<_, Vec<u8>>(1)?,
                                 stored.get::<_, i64>(2)?,
                                 stored.get::<_, Option<Vec<u8>>>(3)?,
+                                stored.get::<_, String>(4)?,
                             ))
                         },
                     )
                     .optional()?;
-                let Some((prior_epoch, prior_digest, prior_pages, prior_cursor)) = prior else {
+                let Some((prior_epoch, prior_digest, prior_pages, prior_cursor, prior_owner)) =
+                    prior
+                else {
                     return Err(rusqlite::Error::InvalidQuery);
                 };
+                if prior_owner != row.owner {
+                    return Ok(Some(prior_owner));
+                }
                 if prior_epoch != sweep_epoch
                     || prior_digest != row.snapshot_digest
                     || prior_pages.checked_add(1) != Some(pages_fetched)
@@ -2734,8 +2776,8 @@ impl EngramStore {
             conn.execute(
                 "INSERT INTO gc_preview_walk(
                     id,sweep_epoch,snapshot_digest,next_cursor,previous_page_digest,
-                    pages_fetched,rows_fetched,elapsed_ms,updated_at_ms
-                 ) VALUES(1,?1,?2,?3,?4,?5,?6,?7,?8)
+                    pages_fetched,rows_fetched,elapsed_ms,updated_at_ms,owner
+                 ) VALUES(1,?1,?2,?3,?4,?5,?6,?7,?8,?9)
                  ON CONFLICT(id) DO UPDATE SET
                     sweep_epoch=excluded.sweep_epoch,
                     snapshot_digest=excluded.snapshot_digest,
@@ -2744,7 +2786,8 @@ impl EngramStore {
                     pages_fetched=excluded.pages_fetched,
                     rows_fetched=excluded.rows_fetched,
                     elapsed_ms=excluded.elapsed_ms,
-                    updated_at_ms=excluded.updated_at_ms",
+                    updated_at_ms=excluded.updated_at_ms,
+                    owner=excluded.owner",
                 params![
                     sweep_epoch,
                     row.snapshot_digest,
@@ -2754,6 +2797,7 @@ impl EngramStore {
                     rows_fetched,
                     elapsed_ms,
                     updated_at_ms,
+                    row.owner,
                 ],
             )?;
             if let Some(completed_at_ms) = completed_at_ms {
@@ -2763,8 +2807,11 @@ impl EngramStore {
                     params![completed_at_ms],
                 )?;
             }
-            Ok(())
+            Ok(None)
         })?;
+        if let Some(holder) = busy_holder {
+            return Err(EngramStoreError::GcPreviewWalkBusy { holder });
+        }
         Ok(())
     }
 
@@ -2783,15 +2830,62 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
-    /// Delete the consumed or refused walk and its pages, while retaining the
-    /// separate completion timestamp so the next refresh waits for its normal interval.
-    pub fn clear_gc_preview_walk(&self) -> Result<(), EngramStoreError> {
-        self.inner.with_conn_fenced(|conn| {
+    /// Delete a walk and return its banked page count. The holder may always discard
+    /// its own state; another caller may discard only a terminal or stale walk.
+    pub fn clear_gc_preview_walk(
+        &self,
+        requester: &str,
+        now_ms: u64,
+        stale_after_ms: u64,
+    ) -> Result<u64, EngramStoreError> {
+        if requester.is_empty() {
+            return Err(EngramStoreError::InvalidData(
+                "GC preview discard requester must not be empty".into(),
+            ));
+        }
+        let sqlite_u64 = |value: u64, label: &str| {
+            i64::try_from(value).map_err(|_| {
+                EngramStoreError::InvalidData(format!(
+                    "GC preview {label} exceeds SQLite's integer range"
+                ))
+            })
+        };
+        let now_ms = sqlite_u64(now_ms, "discard time")?;
+        let stale_after_ms = sqlite_u64(stale_after_ms, "stale interval")?;
+        let (busy_holder, discarded_pages) = self.inner.with_conn_fenced(|conn| {
+            let prior = conn
+                .query_row(
+                    "SELECT owner,next_cursor,updated_at_ms FROM gc_preview_walk WHERE id=1",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<Vec<u8>>>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            if let Some((holder, next_cursor, updated_at_ms)) = prior {
+                let age_ms = now_ms.saturating_sub(updated_at_ms);
+                if holder != requester && next_cursor.is_some() && age_ms < stale_after_ms {
+                    return Ok((Some(holder), 0));
+                }
+            }
+            let discarded_pages =
+                conn.query_row("SELECT COUNT(*) FROM gc_preview_walk_pages", [], |row| {
+                    row.get::<_, i64>(0)
+                })?;
             conn.execute("DELETE FROM gc_preview_walk_pages", [])?;
             conn.execute("DELETE FROM gc_preview_walk", [])?;
-            Ok(())
+            Ok((None, discarded_pages))
         })?;
-        Ok(())
+        if let Some(holder) = busy_holder {
+            return Err(EngramStoreError::GcPreviewWalkBusy { holder });
+        }
+        u64::try_from(discarded_pages).map_err(|_| {
+            EngramStoreError::InvalidData("GC preview page count must be non-negative".into())
+        })
     }
 
     pub fn latest_gc_preview_completed_ms(&self) -> Result<Option<u64>, EngramStoreError> {
@@ -5301,6 +5395,7 @@ mod tests {
     fn gc_preview_walk_pages_resume_atomically_and_keep_completion_cadence() {
         let (_dir, s) = store();
         let first = GcPreviewWalkRow {
+            owner: "scheduler".into(),
             sweep_epoch: 7,
             snapshot_digest: [0xA7; 32],
             next_cursor: Some([1; 16]),
@@ -5332,17 +5427,18 @@ mod tests {
         );
         assert_eq!(s.latest_gc_preview_completed_ms().unwrap(), Some(1_100));
 
-        s.clear_gc_preview_walk().unwrap();
+        assert_eq!(s.clear_gc_preview_walk("gc.run", 1_100, 1_000).unwrap(), 2);
         assert_eq!(s.gc_preview_walk().unwrap(), None);
         assert!(s.gc_preview_page_blobs().unwrap().is_empty());
         assert_eq!(s.latest_gc_preview_completed_ms().unwrap(), Some(1_100));
     }
 
     #[test]
-    fn a_new_gc_preview_page_one_discards_stale_identity_and_pages() {
+    fn a_second_gc_preview_page_one_is_busy_and_preserves_banked_pages() {
         let (_dir, s) = store();
         s.append_gc_preview_page(
             &GcPreviewWalkRow {
+                owner: "scheduler".into(),
                 sweep_epoch: 1,
                 snapshot_digest: [1; 32],
                 next_cursor: Some([1; 16]),
@@ -5357,6 +5453,7 @@ mod tests {
         )
         .unwrap();
         let fresh = GcPreviewWalkRow {
+            owner: "gc.run".into(),
             sweep_epoch: 2,
             snapshot_digest: [3; 32],
             next_cursor: Some([4; 16]),
@@ -5364,12 +5461,56 @@ mod tests {
             pages_fetched: 1,
             rows_fetched: 2,
             elapsed_ms: 20,
-            updated_at_ms: 200,
+            updated_at_ms: 101,
         };
-        s.append_gc_preview_page(&fresh, b"fresh", None).unwrap();
+        let error = s
+            .append_gc_preview_page(&fresh, b"fresh", None)
+            .unwrap_err();
 
-        assert_eq!(s.gc_preview_walk().unwrap(), Some(fresh));
-        assert_eq!(s.gc_preview_page_blobs().unwrap(), vec![b"fresh".to_vec()]);
+        assert!(matches!(
+            error,
+            EngramStoreError::GcPreviewWalkBusy { ref holder } if holder == "scheduler"
+        ));
+        assert_eq!(s.gc_preview_walk().unwrap().unwrap().owner, "scheduler");
+        assert_eq!(s.gc_preview_page_blobs().unwrap(), vec![b"old".to_vec()]);
+    }
+
+    #[test]
+    fn a_different_owner_cannot_append_to_an_active_gc_preview_walk() {
+        let (_dir, s) = store();
+        let first = GcPreviewWalkRow {
+            owner: "scheduler".into(),
+            sweep_epoch: 7,
+            snapshot_digest: [0xA7; 32],
+            next_cursor: Some([1; 16]),
+            previous_page_digest: [0xB1; 32],
+            pages_fetched: 1,
+            rows_fetched: 1,
+            elapsed_ms: 10,
+            updated_at_ms: 100,
+        };
+        s.append_gc_preview_page(&first, b"first", None).unwrap();
+        let intruder = GcPreviewWalkRow {
+            owner: "gc.run".into(),
+            next_cursor: Some([2; 16]),
+            previous_page_digest: [0xB2; 32],
+            pages_fetched: 2,
+            rows_fetched: 2,
+            elapsed_ms: 20,
+            updated_at_ms: 200,
+            ..first
+        };
+
+        let error = s
+            .append_gc_preview_page(&intruder, b"intruder", None)
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            EngramStoreError::GcPreviewWalkBusy { ref holder } if holder == "scheduler"
+        ));
+        assert_eq!(s.gc_preview_page_blobs().unwrap(), vec![b"first".to_vec()]);
+        assert_eq!(s.gc_preview_walk().unwrap().unwrap().owner, "scheduler");
     }
 
     #[test]
