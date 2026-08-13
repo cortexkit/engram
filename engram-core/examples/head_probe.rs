@@ -16,7 +16,7 @@
 //! Mints its own worker token from the keystore exactly as the daemon
 //! does, so this reads what the daemon reads rather than a neighbouring
 //! fact. Reads only: /account/<id>/device-auth (mint) and
-//! /account/<id>/state.
+//! /account/<id>/state, and /account/<id>/registry-projection.
 
 use engram_core::{client_ops, client_ops::OpContext};
 
@@ -42,6 +42,70 @@ fn curl(args: &[&str]) -> (u16, Vec<u8>) {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Read only the manifest IDs needed to pair local published generations with
+/// the server projection. Opening SQLite in read-only URI mode prevents this
+/// diagnostic from creating a database or changing a live ledger.
+fn published_manifest_ids(dir: &str) -> Result<Vec<(u64, String)>, rusqlite::Error> {
+    let path = std::path::Path::new(dir).join("store.db");
+    let url = format!("file:{}?mode=ro", path.display());
+    let connection = rusqlite::Connection::open_with_flags(
+        url,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    let mut statement = connection.prepare(
+        "SELECT device_seq, manifest_object_id
+         FROM generations
+         WHERE published = 1
+         ORDER BY device_seq ASC",
+    )?;
+    let generations = statement
+        .query_map([], |row| {
+            let manifest_id: Vec<u8> = row.get(1)?;
+            Ok((row.get::<_, i64>(0)? as u64, hex(&manifest_id)))
+        })?
+        .collect();
+    generations
+}
+
+fn print_specimen(
+    label: &str,
+    local: Option<&(u64, String)>,
+    entries: &[serde_json::Value],
+    head_manifest_id: Option<&str>,
+) {
+    println!("{label} specimen:");
+    match local {
+        Some((generation, manifest_id)) => {
+            println!("  local generation       : {generation}");
+            println!("  local manifestId bytes : {manifest_id}");
+            let matching = entries.iter().find(|entry| {
+                entry["manifestId"]
+                    .as_str()
+                    .is_some_and(|value| value == manifest_id)
+            });
+            match matching {
+                Some(entry) => {
+                    println!(
+                        "  projection manifestId  : {}",
+                        entry["manifestId"]
+                            .as_str()
+                            .expect("matched manifestId is a string")
+                    );
+                    println!(
+                        "  projection entry       : {}",
+                        serde_json::to_string(entry).expect("projection entry serializes")
+                    );
+                }
+                None => println!("  projection entry       : MISSING for this local generation"),
+            }
+        }
+        None => println!("  local ledger           : MISSING published generation"),
+    }
+    if let Some(manifest_id) = head_manifest_id {
+        println!("  current head objectId  : {manifest_id}");
+    }
 }
 
 fn main() {
@@ -177,6 +241,10 @@ fn main() {
         &format!("{base}/account/{}/state", hex(&account_id)),
     ]);
     let text = String::from_utf8_lossy(&state_body).to_string();
+    if status == 0 {
+        println!("STATE TRANSPORT FAILED 0: {text}");
+        return;
+    }
     if status != 200 {
         println!("STATE REFUSED {status}: {text}");
         return;
@@ -190,19 +258,125 @@ fn main() {
     println!("quotaBytes : {}", state["quotaBytes"]);
     println!("our device : {}", hex(&pseudonym));
     println!("heads      :");
-    let observed = state["heads"][hex(&pseudonym)]["commitHash"]
+    let device_key = hex(&pseudonym);
+    let observed = state["heads"][&device_key]["commitHash"]
+        .as_str()
+        .map(str::to_string);
+    let head_manifest_id = state["heads"][&device_key]["objectId"]
         .as_str()
         .map(str::to_string);
     if let Some(map) = state["heads"].as_object() {
         for (p, head) in map {
-            let mine = if *p == hex(&pseudonym) {
-                " <- ours"
-            } else {
-                ""
-            };
+            let mine = if *p == device_key { " <- ours" } else { "" };
             println!("  {p}{mine}\n     {head}");
         }
     }
+
+    let local_generations = match published_manifest_ids(&dir) {
+        Ok(generations) => Some(generations),
+        Err(error) => {
+            println!("LOCAL LEDGER UNAVAILABLE: {error}");
+            None
+        }
+    };
+
+    let page_limit = engram_core::cloud::gateway::MAX_RETIRE_BATCH;
+    let mut after_rank = None;
+    let mut page_count = 0usize;
+    let mut projection_entries = Vec::new();
+    loop {
+        let mut url = format!(
+            "{base}/account/{}/registry-projection?device={device_key}&limit={page_limit}",
+            hex(&account_id),
+        );
+        if let Some(rank) = after_rank {
+            url.push_str(&format!("&after={rank}"));
+        }
+        let (projection_status, projection_body) =
+            curl(&["-H", &format!("authorization: Bearer {token}"), &url]);
+        let projection_text = String::from_utf8_lossy(&projection_body).to_string();
+        if projection_status == 0 {
+            println!("REGISTRY PROJECTION TRANSPORT FAILED 0: {projection_text}");
+            return;
+        }
+        if projection_status != 200 {
+            println!("REGISTRY PROJECTION REFUSED {projection_status}: {projection_text}");
+            return;
+        }
+        let page: serde_json::Value = match serde_json::from_str(&projection_text) {
+            Ok(page) => page,
+            Err(error) => {
+                println!("REGISTRY PROJECTION BAD JSON: {error}: {projection_text}");
+                return;
+            }
+        };
+        let Some(entries) = page["entries"].as_array() else {
+            println!("REGISTRY PROJECTION BAD JSON: missing entries: {projection_text}");
+            return;
+        };
+        projection_entries.extend(entries.iter().cloned());
+        page_count += 1;
+        match page["nextRank"].as_u64() {
+            Some(next_rank) if Some(next_rank) != after_rank => after_rank = Some(next_rank),
+            Some(_) => {
+                println!("REGISTRY PROJECTION BAD CURSOR: {projection_text}");
+                return;
+            }
+            None => break,
+        }
+    }
+
+    println!(
+        "registry projection: {} entries across {page_count} page(s)",
+        projection_entries.len()
+    );
+    match (projection_entries.first(), projection_entries.last()) {
+        (Some(first), Some(last)) => {
+            println!("registry rank range: {}..={}", first["rank"], last["rank"])
+        }
+        _ => println!("registry rank range: no entries"),
+    }
+    match head_manifest_id.as_deref() {
+        Some(manifest_id) => println!("current head manifest objectId: {manifest_id}"),
+        None => println!("current head manifest objectId: MISSING for this device"),
+    }
+
+    let boundary_count = projection_entries.len().min(3);
+    println!("first {boundary_count} projection entries (verbatim):");
+    for entry in &projection_entries[..boundary_count] {
+        println!(
+            "  {}",
+            serde_json::to_string(entry).expect("projection entry serializes")
+        );
+    }
+    let last_start = projection_entries
+        .len()
+        .saturating_sub(3)
+        .max(boundary_count);
+    println!(
+        "last {} projection entries (verbatim):",
+        projection_entries.len() - last_start
+    );
+    for entry in &projection_entries[last_start..] {
+        println!(
+            "  {}",
+            serde_json::to_string(entry).expect("projection entry serializes")
+        );
+    }
+
+    let (oldest, newest) = local_generations
+        .as_ref()
+        .map_or((None, None), |generations| {
+            (generations.first(), generations.last())
+        });
+    println!("paired local/projection specimens:");
+    print_specimen("oldest published", oldest, &projection_entries, None);
+    print_specimen(
+        "recent published",
+        newest,
+        &projection_entries,
+        head_manifest_id.as_deref(),
+    );
 
     if let Some(want) = expect_commit {
         let want = want.to_lowercase();
