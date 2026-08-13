@@ -7102,7 +7102,11 @@ impl Gateway {
         if existing_count + entry_count > MAX_MIGRATION_ENTRIES_PER_DEVICE {
             return Err(GatewayError::Precondition("migration entry cap exceeded"));
         }
-        // §8.2: the LAST entry's manifest_id must be the device's current head.
+        // The batch must reach the live branch: either it ends at the current
+        // head, or that head is already present in this device's registry. The
+        // latter is the normal upgrade shape because post-registry publications
+        // are registered atomically with their head move. Requiring the client to
+        // submit that head again would create a second row at a fresh dense rank.
         let current_head_id = self
             .state
             .heads
@@ -7111,9 +7115,16 @@ impl Gateway {
             .ok_or(GatewayError::Precondition(
                 "device has no current head to anchor migration",
             ))?;
-        if entries.last().unwrap().0 != current_head_id {
+        let current_head_registered =
+            self.state
+                .generation_registry
+                .iter()
+                .any(|((registered_device, _), entry)| {
+                    *registered_device == device && entry.manifest_id == current_head_id
+                });
+        if entries.last().unwrap().0 != current_head_id && !current_head_registered {
             return Err(GatewayError::Precondition(
-                "last historical entry must be the current head",
+                "historical registration must reach the current head",
             ));
         }
 
@@ -15548,6 +15559,179 @@ mod gc_tests {
             .state
             .retention_registry_generation
             .contains_key(&unreachable));
+    }
+
+    #[test]
+    fn mixed_registry_migration_uses_registered_head_anchor_without_duplicates() {
+        let (mut gw, device_key, control_head) = fresh_with_genesis();
+        let device = [0x01; 16];
+        let manifests = (1u8..=115).map(|seed| [seed; 16]).collect::<Vec<_>>();
+        for manifest in &manifests {
+            live_object(&mut gw, *manifest, ObjectType::Manifest, 100);
+        }
+        let current_head = manifests[114];
+        gw.state
+            .heads
+            .insert(device, (current_head, [0x73; 32], 0, 1));
+
+        // The 44 oldest generations were created before registry tracking
+        // existed. Each of the 71 newer head moves registered its generation,
+        // so the current head is already among the newer registry rows.
+        for (rank, manifest) in manifests[44..].iter().enumerate() {
+            let parent_manifest = if rank == 0 {
+                manifests[43]
+            } else {
+                manifests[44 + rank - 1]
+            };
+            gw.state.generation_registry.insert(
+                (device, rank as u64),
+                GenerationEntry {
+                    device,
+                    rank: rank as u64,
+                    manifest_id: *manifest,
+                    parent_manifest,
+                    closure: BTreeSet::from([*manifest]),
+                    closure_bytes: 100,
+                    state: EntryState::ActiveRetained,
+                    registered_at_ms: rank as u64,
+                    quarantined_at_ms: None,
+                    q_plan_digest: None,
+                    delete_completion: None,
+                },
+            );
+        }
+        gw.state.rank_hi.insert(device, 70);
+        // The steady-state registry cap permits an over-cap publication only
+        // while retirement has made recent progress. Set that timestamp so the
+        // post-migration publish reaches its head move instead of unrelated
+        // registry backpressure.
+        gw.state.last_retire_executed_at_ms.insert(device, 100);
+        assert_eq!(
+            gw.state
+                .generation_registry
+                .values()
+                .filter(|entry| entry.device == device)
+                .count(),
+            71
+        );
+        assert!(gw
+            .state
+            .generation_registry
+            .values()
+            .any(|entry| entry.device == device && entry.manifest_id == current_head));
+
+        let missing_history = manifests[..44]
+            .iter()
+            .enumerate()
+            .map(|(index, manifest)| {
+                (
+                    *manifest,
+                    index
+                        .checked_sub(1)
+                        .map(|parent| manifests[parent])
+                        .unwrap_or([0; 16]),
+                    BTreeSet::from([*manifest]),
+                )
+            })
+            .collect::<Vec<_>>();
+        let request = signed(
+            &device_key,
+            Operation::RegisterHistorical,
+            [0; 32],
+            &historical_body(device, &missing_history),
+            control_head,
+            201,
+        );
+        assert_eq!(
+            gw.process(&request, 100).unwrap(),
+            GatewayOk::RegisterHistorical { registered: 44 }
+        );
+        let rows = gw
+            .state
+            .generation_registry
+            .values()
+            .filter(|entry| entry.device == device)
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 115);
+        assert_eq!(
+            rows.iter()
+                .map(|entry| entry.manifest_id)
+                .collect::<BTreeSet<_>>()
+                .len(),
+            115,
+            "migration must not create a shadow row for the registered head"
+        );
+
+        let complete = signed(
+            &device_key,
+            Operation::RegistrationComplete,
+            [0; 32],
+            &device,
+            control_head,
+            202,
+        );
+        assert_eq!(
+            gw.process(&complete, 100).unwrap(),
+            GatewayOk::RegistrationComplete {
+                device,
+                migration_complete: true,
+            }
+        );
+        assert!(!gw.state.retention_migration_pending);
+
+        let (published_manifest, _) =
+            publish_generation(&mut gw, &device_key, control_head, 0x74, 203, Some(0x73));
+        assert_eq!(gw.state.heads[&device].0, published_manifest);
+        let manifests_after_publish = gw
+            .state
+            .generation_registry
+            .values()
+            .filter(|entry| entry.device == device)
+            .map(|entry| entry.manifest_id)
+            .collect::<Vec<_>>();
+        assert_eq!(manifests_after_publish.len(), 116);
+        assert_eq!(
+            manifests_after_publish
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>()
+                .len(),
+            116
+        );
+    }
+
+    #[test]
+    fn historical_registration_refuses_an_unanchored_branch() {
+        let (mut gw, device_key, control_head) = fresh_with_genesis();
+        let device = [0x01; 16];
+        let current_head = [0x61; 16];
+        let abandoned_head = [0x62; 16];
+        for manifest in [current_head, abandoned_head] {
+            live_object(&mut gw, manifest, ObjectType::Manifest, 100);
+        }
+        gw.state
+            .heads
+            .insert(device, (current_head, [0x63; 32], 0, 1));
+        let history = historical_body(
+            device,
+            &[(abandoned_head, [0; 16], BTreeSet::from([abandoned_head]))],
+        );
+        let request = signed(
+            &device_key,
+            Operation::RegisterHistorical,
+            [0; 32],
+            &history,
+            control_head,
+            205,
+        );
+
+        assert_eq!(
+            gw.process(&request, 100),
+            Err(GatewayError::Precondition(
+                "historical registration must reach the current head"
+            ))
+        );
+        assert!(gw.state.generation_registry.is_empty());
     }
 
     /// Test 17 (partial): gap-tolerant linearity — interior lost generation

@@ -9519,12 +9519,6 @@ impl EngramState {
                 "the current head could not be authenticated from local history; migration remains incomplete".into(),
             ));
         }
-        if already_registered != 0 && !historical.is_empty() {
-            return Err((
-                "retention_migration_failed".into(),
-                "migration has a partial server registration; resume requires the complete oldest-first batch".into(),
-            ));
-        }
         let mut registered = 0u64;
         if !historical.is_empty() {
             let batch = historical.clone();
@@ -20129,6 +20123,60 @@ mod tests {
             "nothing_to_publish"
         );
 
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn mixed_registered_history_migrates_before_the_next_publish() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let capture = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+        let store = state.store.as_ref().unwrap();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        cloud.follow_manifest_cas_head();
+
+        for _ in 0..2 {
+            store.clear_dedup_map().unwrap();
+            state.backup_run(&capture).unwrap();
+            let inventory = cloud.inventory_object_ids();
+            if inventory.len() >= 2 {
+                cloud.set_gc_preview_pages(two_page_gc_preview_inventory(&inventory));
+            }
+            state.backup_publish(&cloud.params()).unwrap();
+        }
+        let published = store.list_published_generations().unwrap();
+        assert_eq!(published.len(), 2);
+        let current_head = published.last().unwrap();
+        cloud.set_projection_eligible(ks.device_pseudonym, current_head.manifest_object_id);
+        assert_eq!(cloud.projection.lock().unwrap().len(), 1);
+        assert_eq!(
+            cloud.projection.lock().unwrap()[0]["manifestId"],
+            json!(hex16(&current_head.manifest_object_id)),
+            "the mixed-state fixture must register the current head"
+        );
+
+        store.clear_dedup_map().unwrap();
+        state.backup_run(&capture).unwrap();
+        assert_eq!(store.unpublished_count().unwrap(), 1);
+        let inventory = cloud.inventory_object_ids();
+        cloud.set_gc_preview_pages(two_page_gc_preview_inventory(&inventory));
+        let registrations_before = cloud.historical_registration_count();
+
+        let result = state.backup_publish(&cloud.params()).unwrap();
+
+        assert_eq!(result["published"], json!(true));
+        assert_eq!(store.unpublished_count().unwrap(), 0);
+        assert_eq!(
+            cloud.historical_registration_count() - registrations_before,
+            1,
+            "only the unregistered predecessor should be submitted"
+        );
         drop(cloud);
         drop(state);
         let _ = std::fs::remove_dir_all(path);
