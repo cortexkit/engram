@@ -482,6 +482,16 @@ impl<'a> RunGuard<'a> {
         // would strand the claim with no guard in existence to release it, and a
         // stranded claim refuses every later run for the life of the process.
         let guard = {
+            let priority = state
+                .run_priority
+                .lock()
+                .map_err(|_| ("busy".into(), "run priority is poisoned".into()))?;
+            if priority.is_some_and(|reserved| reserved != kind) {
+                return Err((
+                    "busy".into(),
+                    "a higher-priority scheduler run is waiting for the guard".into(),
+                ));
+            }
             let mut slot = state
                 .run_slot
                 .lock()
@@ -513,6 +523,50 @@ impl<'a> RunGuard<'a> {
         }
         self.active_run
             .store(kind.metric_code(), std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Keeps lower-priority acquisitions out of the handoff window between a
+/// resident GC slice releasing the run guard and a claimed publication taking
+/// it. The reservation does not interrupt the current holder; it only governs
+/// the next acquisition and is cleared when the scheduler finishes its attempt.
+///
+/// The scheduler could instead place the drain before all walk handling, but it
+/// must still await a resident slice and another task could acquire during that
+/// await. Reserving at the acquisition site closes that race for every re-arm,
+/// rather than relying on one caller's body order.
+struct RunPriorityReservation<'a> {
+    priority: &'a std::sync::Mutex<Option<RunKind>>,
+    kind: RunKind,
+}
+
+impl<'a> RunPriorityReservation<'a> {
+    fn reserve(state: &'a EngramState, kind: RunKind) -> Result<Self, (String, String)> {
+        let mut priority = state
+            .run_priority
+            .lock()
+            .map_err(|_| ("busy".into(), "run priority is poisoned".into()))?;
+        if priority.is_some_and(|reserved| reserved != kind) {
+            return Err((
+                "busy".into(),
+                "another scheduler run already owns guard priority".into(),
+            ));
+        }
+        *priority = Some(kind);
+        Ok(Self {
+            priority: &state.run_priority,
+            kind,
+        })
+    }
+}
+
+impl Drop for RunPriorityReservation<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut priority) = self.priority.lock() {
+            if *priority == Some(self.kind) {
+                *priority = None;
+            }
+        }
     }
 }
 
@@ -845,6 +899,8 @@ const MAX_CONSECUTIVE_STALE_DEDUP_SELF_HEALS: u32 = 3;
 
 type GcDTaskResult = Result<serde_json::Value, (String, String)>;
 type GcDTaskHandle = tokio::task::JoinHandle<GcDTaskResult>;
+type SchedulerGcSpawner =
+    std::sync::Arc<dyn Fn(Arc<EngramState>, serde_json::Value) -> GcDTaskHandle + Send + Sync>;
 
 #[derive(Default)]
 struct EngramState {
@@ -852,6 +908,10 @@ struct EngramState {
     keystore: Option<keystore::KeystoreFile>,
     connection_file_path: PathBuf,
     run_slot: std::sync::Mutex<Option<RunKind>>,
+    /// A scheduler claim reserves the next acquisition without disturbing the
+    /// current holder. `RunGuard::acquire` reads this under the same lock order
+    /// on every path, so a GC re-arm cannot race through the handoff window.
+    run_priority: std::sync::Mutex<Option<RunKind>>,
     active_run: std::sync::atomic::AtomicU8,
     #[cfg(test)]
     run_acquisitions: std::sync::Mutex<Vec<RunKind>>,
@@ -11977,6 +12037,7 @@ where
         keystore,
         connection_file_path: config.connection_file_path.clone(),
         run_slot: Default::default(),
+        run_priority: Default::default(),
         active_run: Default::default(),
         #[cfg(test)]
         run_acquisitions: Default::default(),
@@ -12549,25 +12610,53 @@ fn gc_walk_should_run(
         )
 }
 
+/// Bind the current tick to the scheduler's GC task, starting one only when
+/// arbitration leaves the walk eligible.
+///
+/// A resident task may already hold `RunGuard` because a prior waiter was
+/// cancelled while its blocking slice continued. A higher-priority claim must
+/// still await that task: the current page is allowed to finish and persist its
+/// cursor, then the handle is removed without re-arming another slice. Returning
+/// before the resident task releases the guard would only move arbitration ahead
+/// of the same `busy` refusal it was meant to prevent.
 async fn run_scheduler_gc_d_single_flight(
     state: &Arc<EngramState>,
-) -> Result<GcDTaskResult, tokio::task::JoinError> {
+    start_if_absent: bool,
+    gc_params: serde_json::Value,
+    spawn_gc: &SchedulerGcSpawner,
+) -> Option<Result<GcDTaskResult, tokio::task::JoinError>> {
     let mut task = state.gc_d_task.lock().await;
     if task.is_none() {
-        let gc_state = Arc::clone(state);
-        *task = Some(tokio::task::spawn_blocking(move || {
-            gc_state.gc_run(&json!({"phase":"d"}), GcPreviewWalkOwner::Scheduler)
-        }));
+        if !start_if_absent {
+            return None;
+        }
+        *task = Some(spawn_gc(Arc::clone(state), gc_params));
     }
     let outcome = task
         .as_mut()
         .expect("the GC task is installed before it is awaited")
         .await;
     task.take();
-    outcome
+    Some(outcome)
 }
 
 async fn scheduler_loop(state: Arc<EngramState>) {
+    let spawn_gc: SchedulerGcSpawner = Arc::new(|gc_state, gc_params| {
+        tokio::task::spawn_blocking(move || {
+            gc_state.gc_run(&gc_params, GcPreviewWalkOwner::Scheduler)
+        })
+    });
+    scheduler_loop_with_params(state, json!({}), spawn_gc).await;
+}
+
+/// The scheduler implementation accepts its cloud parameters so tests can spawn
+/// the same cadence loop against a local worker rather than stepping a duplicate
+/// tick harness. Production passes the ordinary config-backed empty object.
+async fn scheduler_loop_with_params(
+    state: Arc<EngramState>,
+    scheduler_params: serde_json::Value,
+    spawn_gc: SchedulerGcSpawner,
+) {
     const SAMPLE_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
     let mut upload_progress = StagedUploadProgress::default();
     let mut guard_priority = SchedulerGuardPriority::default();
@@ -12668,15 +12757,23 @@ async fn scheduler_loop(state: Arc<EngramState>) {
                 Some("the network is metered and metered uploads are not opted in".to_string()),
             )
         } else {
-            match cloud_target(&json!({})).zip(state.enrollment()) {
+            match cloud_target(&scheduler_params).zip(state.enrollment()) {
                 None => (false, Some("no cloud target is configured".to_string())),
-                Some((target, ks)) => match target.ensure_worker_token(&ks) {
-                    Ok(_) => (true, None),
-                    Err(error) => (
-                        false,
-                        Some(format!("no worker token could be minted: {error:?}")),
-                    ),
-                },
+                Some((target, ks)) => {
+                    // CloudTarget owns a blocking reqwest runtime, so both the
+                    // mint and its drop belong on the blocking pool. This await
+                    // precedes arbitration; once `claim` returns Publish, the
+                    // reservation below is installed without another await.
+                    match tokio::task::spawn_blocking(move || target.ensure_worker_token(&ks)).await
+                    {
+                        Ok(Ok(_)) => (true, None),
+                        Ok(Err(error)) => (
+                            false,
+                            Some(format!("no worker token could be minted: {error:?}")),
+                        ),
+                        Err(join) => (false, Some(format!("worker-token mint panicked: {join}"))),
+                    }
+                }
             }
         };
         let guard_claim = guard_priority.claim(&inputs, staged_backlog, can_publish);
@@ -12690,14 +12787,11 @@ async fn scheduler_loop(state: Arc<EngramState>) {
                 }
             );
         }
-        if gc_walk_should_run(
-            &inputs,
-            guard_claim,
-            cloud_target(&json!({"phase":"d"})).is_some(),
-        ) {
-            let task_present = state.gc_d_task.lock().await.is_some();
-            let walk_due = task_present
-                || state.store.as_ref().is_some_and(|store| {
+        let mut gc_params = scheduler_params.clone();
+        gc_params["phase"] = json!("d");
+        let start_gc_walk =
+            gc_walk_should_run(&inputs, guard_claim, cloud_target(&gc_params).is_some())
+                && state.store.as_ref().is_some_and(|store| {
                     gc_preview_walk_due(store, now_unix.saturating_mul(1000)).unwrap_or_else(
                         |error| {
                             eprintln!("engram scheduler: GC preview cadence read failed: {error}");
@@ -12705,39 +12799,52 @@ async fn scheduler_loop(state: Arc<EngramState>) {
                         },
                     )
                 });
-            if walk_due {
-                match run_scheduler_gc_d_single_flight(&state).await {
-                    Ok(Err((code, message)))
-                        if code != "gc_snapshot_failed"
-                            && code != "gc_resolver_failed"
-                            && code != "cloud_credential_failed" =>
-                    {
-                        eprintln!("engram scheduler: D pass failed [{code}]: {message}");
-                    }
-                    Err(join) => eprintln!("engram scheduler: D pass panicked: {join}"),
-                    // Log every tick that ran a walk, sliced or complete. Without
-                    // a line here the bounded path's success is unobservable --
-                    // only its refusals speak -- so a walk making steady progress
-                    // and a walk that never started produce identical output, and
-                    // "the halt cleared" cannot be attributed to the bound.
-                    //
-                    // Logging ONLY the sliced case would leave the same ambiguity
-                    // one step over: a fast completion and a walk that never ran
-                    // would again be indistinguishable.
-                    Ok(Ok(report)) => {
-                        if report["preview"] == "in_progress" {
-                            // pagesFetched and elapsedMs are CUMULATIVE across
-                            // resumed slices; the budget and cap are per-slice and
-                            // total respectively. The field NAMES carry the scope
-                            // because this line gets read on its own, far from any
-                            // comment: printing `total_pages` beside `slice_pages`
-                            // invited reading a slice-local 0 against a cumulative
-                            // 24 as a contradiction, and cost two wrong mechanisms
-                            // before the source settled it. Same trap on elapsed --
-                            // a cumulative elapsed next to a per-slice budget reads
-                            // as a 3x overrun. A comment protects the reader who is
-                            // already here; the name travels with every line.
-                            eprintln!(
+        // A publish claim reserves the next RunGuard acquisition before any
+        // await. The resident slice is not cancelled: it finishes and banks its
+        // current page. Once it releases the guard, every GC re-arm is refused
+        // until the drain has made its acquisition attempt, so ordering does not
+        // depend on which blocking task wins a free-window race.
+        let publish_reservation = if guard_claim == Some(SchedulerGuardClaim::Publish) {
+            match RunPriorityReservation::reserve(&state, RunKind::Publish) {
+                Ok(reservation) => Some(reservation),
+                Err((code, message)) => {
+                    eprintln!(
+                        "engram scheduler: staged publication could not reserve guard priority \
+                         [{code}]: {message}"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(gc_outcome) =
+            run_scheduler_gc_d_single_flight(&state, start_gc_walk, gc_params.clone(), &spawn_gc)
+                .await
+        {
+            match gc_outcome {
+                Ok(Err((code, message)))
+                    if code != "gc_snapshot_failed"
+                        && code != "gc_resolver_failed"
+                        && code != "cloud_credential_failed" =>
+                {
+                    eprintln!("engram scheduler: D pass failed [{code}]: {message}");
+                }
+                Err(join) => eprintln!("engram scheduler: D pass panicked: {join}"),
+                // Log every tick that actually ran a walk, whether the walk
+                // stopped at its per-slice bound or completed. Without this line,
+                // a walk that made progress and a walk that never started produce
+                // identical output. Logging only sliced walks would likewise make
+                // a completed walk indistinguishable from one that never ran.
+                Ok(Ok(report)) => {
+                    if report["preview"] == "in_progress" {
+                        // Keep each logged field's scope in its name because the
+                        // line is often read without this source context. Page and
+                        // elapsed totals are cumulative across resumed slices;
+                        // slice pages, slice elapsed, and the slice budget apply
+                        // only to this call, while the page cap applies to the
+                        // entire durable walk.
+                        eprintln!(
                                 "engram scheduler: GC preview sliced: slice_pages={} slice_elapsed_ms={} slice_budget_ms={} cumulative_pages={} cumulative_elapsed_ms={} page_cap={}",
                                 report["slicePages"],
                                 report["sliceElapsedMs"],
@@ -12746,17 +12853,17 @@ async fn scheduler_loop(state: Arc<EngramState>) {
                                 report["elapsedMs"],
                                 report["pageCap"],
                             );
-                        } else {
-                            eprintln!("engram scheduler: GC preview walk completed");
-                        }
+                    } else {
+                        eprintln!("engram scheduler: GC preview walk completed");
                     }
-                    _ => {}
                 }
+                _ => {}
             }
+        }
+        if start_gc_walk {
             let retire_state = Arc::clone(&state);
             let outcome =
-                tokio::task::spawn_blocking(move || retire_state.retire(&json!({"phase":"d"})))
-                    .await;
+                tokio::task::spawn_blocking(move || retire_state.retire(&gc_params)).await;
             if let Ok(Err((code, message))) = outcome {
                 if code != "registry_projection_failed" {
                     eprintln!("engram scheduler: retention D pass failed [{code}]: {message}");
@@ -12822,7 +12929,7 @@ async fn scheduler_loop(state: Arc<EngramState>) {
                 // so the drain continues past typed stale_dedup_plan failures
                 // after their existing self-heal removes the broken generation.
                 // A successful publish or any transient failure stops this tick.
-                drain_staged_backlog(Arc::clone(&state), json!({})).await;
+                drain_staged_backlog(Arc::clone(&state), scheduler_params.clone()).await;
             }
             // Re-check after draining: capture stays gated at >=3 (backpressure
             // against an unbounded staging pile). Below that, fall through to
@@ -12841,20 +12948,25 @@ async fn scheduler_loop(state: Arc<EngramState>) {
             }
         }
 
+        // Publication has either acquired and returned or this tick's attempt
+        // was refused. Release its reservation before capture, which may become
+        // admissible after a successful drain empties the backpressure queue.
+        drop(publish_reservation);
+        let capture_params = scheduler_params.clone();
         capture_scheduler_tick(
             Arc::clone(&state),
             &inputs,
             q_due,
             &mut upload_progress,
-            |upload| {
+            move |upload| {
                 // Fleet discovery params; the metered gate drops the cloud half
                 // by clearing the config-derived target (staging still runs —
                 // §14's stage-only rule).
-                if upload {
-                    serde_json::json!({})
-                } else {
-                    serde_json::json!({"stageOnly": true})
+                let mut params = capture_params.clone();
+                if !upload {
+                    params["stageOnly"] = json!(true);
                 }
+                params
             },
         )
         .await;
@@ -14251,9 +14363,13 @@ mod tests {
         });
         *state.gc_d_task.lock().await = Some(handle);
 
+        let unused_spawner: SchedulerGcSpawner =
+            Arc::new(|_, _| unreachable!("resident task must be reused"));
         let waiting_state = Arc::clone(&state);
-        let waiter =
-            tokio::spawn(async move { run_scheduler_gc_d_single_flight(&waiting_state).await });
+        let waiter_spawner = Arc::clone(&unused_spawner);
+        let waiter = tokio::spawn(async move {
+            run_scheduler_gc_d_single_flight(&waiting_state, true, json!({}), &waiter_spawner).await
+        });
         started_rx
             .recv_timeout(std::time::Duration::from_secs(1))
             .unwrap();
@@ -14262,8 +14378,9 @@ mod tests {
         assert!(state.gc_d_task.lock().await.is_some());
 
         release_tx.send(()).unwrap();
-        let outcome = run_scheduler_gc_d_single_flight(&state)
+        let outcome = run_scheduler_gc_d_single_flight(&state, true, json!({}), &unused_spawner)
             .await
+            .unwrap()
             .unwrap()
             .unwrap();
         assert_eq!(outcome, json!({"completed": true}));
@@ -15269,12 +15386,15 @@ mod tests {
         );
     }
 
-    /// A normal account stages and publishes roughly once per hour, while the
-    /// scheduler samples every five minutes. The publication tick yields one
-    /// inventory slice; after the drain empties the backlog, the next five-minute
-    /// tick must reacquire the guard and advance the durable walk counters.
-    #[tokio::test]
-    async fn hourly_publish_tick_yields_then_walk_reacquires_and_advances() {
+    /// Reproduce the production scheduler shape rather than stepping its decisions:
+    /// a prior waiter left a phase-D task resident, that slice is blocked inside
+    /// its current page, and the real five-minute loop observes three staged
+    /// generations. Publication reserves the next guard acquisition before it
+    /// awaits the slice, so the page is banked without aborting and no GC re-arm
+    /// can steal the handoff. Once publication empties the queue, the next real
+    /// cadence tick starts a fresh slice and advances the durable walk counters.
+    #[tokio::test(start_paused = true)]
+    async fn production_scheduler_resident_slice_hands_guard_to_publish_then_walk_advances() {
         let (path, state, source, descriptor) = backup_test_fixture();
         let ks = state.enrollment().unwrap();
         let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
@@ -15293,137 +15413,237 @@ mod tests {
             .unwrap()
             .list_unpublished_generations()
             .unwrap();
-        assert_eq!(
-            generations.len() as u64,
-            BACKPRESSURE_CAPTURE_LIMIT,
-            "fixture must reproduce the three-generation backpressure state"
-        );
+        assert_eq!(generations.len() as u64, BACKPRESSURE_CAPTURE_LIMIT);
         cloud.set_head(
             ks.device_pseudonym,
             generations[generations.len() - 2].commit_hash,
         );
-        // The newest plan cannot be reserved and is therefore skipped by the
-        // drain; the scheduler continues with the next viable generation,
-        // emptying this three-row fixture during the tick.
         cloud.queue_reservation_state(3);
 
-        let store = state.store.as_ref().unwrap();
-        let first_clock = std::cell::Cell::new(0u64);
-        let first_slice = gc_preview_pages_with(
-            store,
-            GcPreviewWalkOwner::Scheduler,
-            GcPreviewWalkLimits {
-                slice_budget: std::time::Duration::from_millis(10),
-                page_cap: 8,
-            },
-            |cursor, previous| {
-                first_clock.set(first_clock.get().saturating_add(6));
-                Ok(linear_gc_preview_test_page(
-                    cursor, previous, 5, 4, [0xD4; 32],
-                ))
-            },
-            || std::time::Duration::from_millis(first_clock.get()),
-        )
+        let state = Arc::new(state);
+        state.run_acquisitions.lock().unwrap().clear();
+        let (page_started_tx, page_started_rx) = std::sync::mpsc::channel();
+        let (finish_page_tx, finish_page_rx) = std::sync::mpsc::channel();
+        let resident_state = Arc::clone(&state);
+        let resident = tokio::task::spawn_blocking(move || {
+            let _guard = RunGuard::acquire(&resident_state, RunKind::GarbageCollection).unwrap();
+            let clock = std::cell::Cell::new(0u64);
+            let outcome = gc_preview_pages_with(
+                resident_state.store.as_ref().unwrap(),
+                GcPreviewWalkOwner::Scheduler,
+                GcPreviewWalkLimits {
+                    slice_budget: std::time::Duration::from_millis(10),
+                    page_cap: 8,
+                },
+                |cursor, previous| {
+                    page_started_tx.send(()).unwrap();
+                    finish_page_rx.recv().unwrap();
+                    clock.set(11);
+                    Ok(linear_gc_preview_test_page(
+                        cursor, previous, 5, 4, [0xD4; 32],
+                    ))
+                },
+                || std::time::Duration::from_millis(clock.get()),
+            )
+            .unwrap();
+            assert!(matches!(outcome, GcPreviewWalkOutcome::Sliced { .. }));
+            Ok(json!({"preview":"in_progress"}))
+        });
+        *state.gc_d_task.lock().await = Some(resident);
+        tokio::task::spawn_blocking(move || {
+            page_started_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap()
+        })
+        .await
         .unwrap();
-        assert!(matches!(first_slice, GcPreviewWalkOutcome::Sliced { .. }));
-        let before_publish = store
-            .gc_preview_walk()
-            .unwrap()
-            .expect("the inventory walk must have a durable cursor");
 
-        let now_ms = 10 * engram_core::scheduler::HOURLY_MS;
-        let idle_tick = engram_core::scheduler::SchedulerInputs {
-            now_ms,
-            on_ac: true,
-            network_metered: false,
-            metered_upload_optin: false,
-            last_full_capture_ms: now_ms - 60_000,
-            last_any_capture_ms: now_ms - 60_000,
-            event_trigger_pending: false,
-        };
-        let mut priority = SchedulerGuardPriority::default();
-        let publish_claim = priority.claim(&idle_tick, BACKPRESSURE_CAPTURE_LIMIT, true);
-        assert_eq!(publish_claim, Some(SchedulerGuardClaim::Publish));
-        assert!(
-            !gc_walk_should_run(&idle_tick, publish_claim, true),
-            "a staged publication must defer the resumable inventory slice"
+        let spawn_gc: SchedulerGcSpawner = Arc::new(|gc_state, _| {
+            tokio::task::spawn_blocking(move || {
+                let _guard = RunGuard::acquire(&gc_state, RunKind::GarbageCollection)?;
+                let clock = std::cell::Cell::new(0u64);
+                let outcome = gc_preview_pages_with(
+                    gc_state.store.as_ref().unwrap(),
+                    GcPreviewWalkOwner::Scheduler,
+                    GcPreviewWalkLimits {
+                        slice_budget: std::time::Duration::from_millis(10),
+                        page_cap: 8,
+                    },
+                    |cursor, previous| {
+                        clock.set(clock.get().saturating_add(6));
+                        Ok(linear_gc_preview_test_page(
+                            cursor, previous, 5, 4, [0xD4; 32],
+                        ))
+                    },
+                    || std::time::Duration::from_millis(clock.get()),
+                )
+                .map_err(|error| ("gc_preview_failed".into(), error.to_string()))?;
+                assert!(matches!(outcome, GcPreviewWalkOutcome::Sliced { .. }));
+                Ok(json!({"preview":"in_progress"}))
+            })
+        });
+        let scheduler = tokio::spawn(scheduler_loop_with_params(
+            Arc::clone(&state),
+            cloud.params(),
+            spawn_gc,
+        ));
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_secs(5 * 60)).await;
+
+        for _ in 0..10_000 {
+            if *state.run_priority.lock().unwrap() == Some(RunKind::Publish) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            *state.run_priority.lock().unwrap(),
+            Some(RunKind::Publish),
+            "the spawned production loop must reserve publication before awaiting the resident slice"
         );
         assert_eq!(
-            store.gc_preview_walk().unwrap().unwrap(),
-            before_publish,
-            "deferral must leave the durable walk untouched"
+            state.store.as_ref().unwrap().gc_preview_walk().unwrap(),
+            None,
+            "the resident page is still mid-flight and must not be fabricated as durable progress"
         );
-
-        state.run_acquisitions.lock().unwrap().clear();
-        let state = Arc::new(state);
-        drain_staged_backlog(Arc::clone(&state), cloud.params()).await;
         assert!(
-            state
+            !state
                 .run_acquisitions
                 .lock()
                 .unwrap()
                 .contains(&RunKind::Publish),
-            "the backlog drain must actually acquire the publication guard"
-        );
-        assert_eq!(
-            state.store.as_ref().unwrap().unpublished_count().unwrap(),
-            0,
-            "the publish effect must drain the staged backlog"
+            "publication cannot acquire until the current page finishes"
         );
 
-        let next_tick = engram_core::scheduler::SchedulerInputs {
-            now_ms: now_ms + 5 * 60 * 1000,
-            ..idle_tick
-        };
-        let next_claim = priority.claim(&next_tick, 0, true);
-        assert!(
-            gc_walk_should_run(&next_tick, next_claim, true),
-            "the first tick after the drain must return the slice to the walk"
-        );
-        let walk_guard = RunGuard::acquire(&state, RunKind::GarbageCollection)
-            .expect("the recovered inventory walk must reacquire the guard");
-        assert_eq!(
-            state
-                .run_slot
+        finish_page_tx.send(()).unwrap();
+        for _ in 0..50_000 {
+            if state
+                .run_acquisitions
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .as_ref(),
-            Some(&RunKind::GarbageCollection),
-            "the reacquired slot must belong to the inventory walk"
+                .unwrap()
+                .contains(&RunKind::Publish)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let acquisitions = state.run_acquisitions.lock().unwrap().clone();
+        let publish_index = acquisitions
+            .iter()
+            .position(|kind| *kind == RunKind::Publish)
+            .expect(
+                "the production drain must acquire the publication guard within one slice boundary",
+            );
+        assert_eq!(
+            acquisitions[..publish_index],
+            [RunKind::GarbageCollection],
+            "no newly armed GC slice may steal the guard between the resident slice and publication"
         );
-        let second_clock = std::cell::Cell::new(0u64);
-        let second_slice = gc_preview_pages_with(
-            state.store.as_ref().unwrap(),
-            GcPreviewWalkOwner::Scheduler,
-            GcPreviewWalkLimits {
-                slice_budget: std::time::Duration::from_millis(10),
-                page_cap: 8,
-            },
-            |cursor, previous| {
-                second_clock.set(second_clock.get().saturating_add(6));
-                Ok(linear_gc_preview_test_page(
-                    cursor, previous, 5, 4, [0xD4; 32],
-                ))
-            },
-            || std::time::Duration::from_millis(second_clock.get()),
-        )
-        .unwrap();
-        assert!(matches!(second_slice, GcPreviewWalkOutcome::Sliced { .. }));
-        let after_recovery = state
+        let after_resident = state
             .store
             .as_ref()
             .unwrap()
             .gc_preview_walk()
             .unwrap()
-            .expect("the resumed walk remains durable");
-        assert!(
-            after_recovery.pages_fetched > before_publish.pages_fetched
-                && after_recovery.elapsed_ms > before_publish.elapsed_ms
-                && after_recovery.updated_at_ms >= before_publish.updated_at_ms,
-            "within one slice budget the recovered walk must advance its own counters"
+            .expect("the non-aborted resident page must persist its cursor");
+        assert_eq!(after_resident.pages_fetched, 1);
+        let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if state.store.as_ref().unwrap().unpublished_count().unwrap() == 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < drain_deadline,
+                "the claimed production drain must finish"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            state.store.as_ref().unwrap().unpublished_count().unwrap(),
+            0,
+            "the claimed publication must drain the three-generation backlog"
         );
-        drop(walk_guard);
+        let tick_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if state.run_priority.lock().unwrap().is_none() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < tick_deadline,
+                "the first production tick must finish"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            state.run_priority.lock().unwrap().is_none(),
+            "the first production tick must finish before advancing the cadence clock"
+        );
+        tokio::task::yield_now().await;
 
+        tokio::time::advance(std::time::Duration::from_secs(5 * 60)).await;
+        for _ in 0..10_000 {
+            let advanced = state
+                .store
+                .as_ref()
+                .unwrap()
+                .gc_preview_walk()
+                .unwrap()
+                .is_some_and(|walk| walk.pages_fetched > after_resident.pages_fetched);
+            if advanced {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let resumed = state
+            .store
+            .as_ref()
+            .unwrap()
+            .gc_preview_walk()
+            .unwrap()
+            .expect("the empty-backlog tick must leave the resumed walk durable");
+        assert!(
+            resumed.pages_fetched > after_resident.pages_fetched
+                && resumed.elapsed_ms > after_resident.elapsed_ms,
+            "the mirrored-starvation arm must reacquire and advance walk counters"
+        );
+        assert!(
+            state
+                .run_acquisitions
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|kind| **kind == RunKind::GarbageCollection)
+                .count()
+                >= 2,
+            "the next production tick must reacquire GC after publication clears the claim"
+        );
+        let idle_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let task_idle = state.gc_d_task.lock().await.is_none();
+            let run_idle = state.run_slot.lock().unwrap().is_none();
+            if task_idle && run_idle {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < idle_deadline,
+                "the next production tick must release its GC task and guard"
+            );
+            tokio::task::yield_now().await;
+        }
+        let _priority = RunPriorityReservation::reserve(&state, RunKind::Publish)
+            .expect("the isolated mutation arm must reserve publication");
+        let raced_gc = match RunGuard::acquire(&state, RunKind::GarbageCollection) {
+            Ok(_) => panic!("the publication reservation must refuse a GC re-arm"),
+            Err(error) => error,
+        };
+        assert!(
+            raced_gc.1.contains("higher-priority scheduler run"),
+            "the acquisition-site race fence must name why GC cannot re-arm: {raced_gc:?}"
+        );
+        drop(_priority);
+
+        scheduler.abort();
+        let _ = scheduler.await;
         drop(state);
         drop(cloud);
         let _ = std::fs::remove_dir_all(path);
@@ -23287,6 +23507,7 @@ mod tests {
                 keystore: Some(keystore),
                 connection_file_path,
                 run_slot: Default::default(),
+                run_priority: Default::default(),
                 active_run: Default::default(),
                 run_acquisitions: Default::default(),
                 health_cache: Default::default(),
