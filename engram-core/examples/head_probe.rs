@@ -66,8 +66,62 @@ fn main() {
     let seed: [u8; 32] = arr("device_seed").try_into().expect("device_seed 32");
     let generation = ks["account_generation"].as_u64().unwrap_or(0) as u32;
 
-    let base = std::env::var("ENGRAM_WORKER_URL")
-        .unwrap_or_else(|_| "https://engram-worker.ufukaltinok.workers.dev".to_string());
+    // Read the deployed worker URL from the module's own config rather than
+    // carrying a constant. A hardcoded hostname that drifts from the deployment
+    // does not fail loudly: the request dies at transport with status 0, which
+    // reads as a mint refusal and sends the reader hunting a credential or
+    // connectivity defect. That cost two separate investigations, months apart,
+    // because the first repair went into the invocation and expired with the
+    // shell that ran it. ENGRAM_WORKER_URL still overrides for dev targets;
+    // absent both, refuse rather than guess a host.
+    let base = std::env::var("ENGRAM_WORKER_URL").unwrap_or_else(|_| {
+        let config = std::path::Path::new(&dir)
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|p| p.join("../../.config/cortexkit/engram.jsonc"))
+            .and_then(|p| std::fs::canonicalize(p).ok())
+            .unwrap_or_else(|| {
+                let home = std::env::var("HOME").expect("HOME set");
+                std::path::PathBuf::from(home).join(".config/cortexkit/engram.jsonc")
+            });
+        let raw = std::fs::read_to_string(&config).unwrap_or_else(|error| {
+            panic!(
+                "set ENGRAM_WORKER_URL, or make {} readable: {error}",
+                config.display()
+            )
+        });
+        // Strip only comments that start outside a string. Cutting at the first
+        // `//` on a line also cuts inside "https://...", which produces a torn
+        // string and a parse error blaming a control character.
+        let stripped: String = raw
+            .lines()
+            .map(|line| {
+                let bytes = line.as_bytes();
+                let mut in_string = false;
+                let mut escaped = false;
+                let mut cut = line.len();
+                for i in 0..bytes.len() {
+                    match bytes[i] {
+                        b'\\' if in_string => escaped = !escaped,
+                        b'"' if !escaped => in_string = !in_string,
+                        b'/' if !in_string && i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                            cut = i;
+                            break;
+                        }
+                        _ => escaped = false,
+                    }
+                }
+                &line[..cut]
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed: serde_json::Value = serde_json::from_str(&stripped)
+            .expect("engram.jsonc parses once comments are stripped");
+        parsed["workerUrl"]
+            .as_str()
+            .expect("engram.jsonc carries a workerUrl")
+            .to_string()
+    });
 
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -97,6 +151,16 @@ fn main() {
     ]);
     let _ = std::fs::remove_file(&body_path);
     let mint_text = String::from_utf8_lossy(&mint_body).to_string();
+    if mint_status == 0 {
+        // curl never got an HTTP response. That is a transport failure -- a
+        // hostname that resolves nowhere, a dead network, a TLS refusal -- and
+        // NOT the account being refused. Printing it as a mint refusal sent two
+        // separate investigations hunting a credential defect that did not
+        // exist, so name the host and the transport here.
+        println!("TRANSPORT FAILED to {base} (no HTTP response; check the host resolves)");
+        println!("  curl said: {}", mint_text.trim());
+        return;
+    }
     if mint_status != 200 {
         println!("MINT REFUSED {mint_status}: {mint_text}");
         return;
