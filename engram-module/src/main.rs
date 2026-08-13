@@ -9173,30 +9173,33 @@ impl EngramState {
         }))
     }
 
-    fn registry_covers_published_history(
+    /// Return the number of published ledger rows older than the active cloud
+    /// head when every one has a matching registry row.
+    ///
+    /// The current head is the publication pipeline frontier, not historical
+    /// migration debt. Ignore exactly one matching ledger row so a repeated
+    /// manifest id still needs one registry row for every older occurrence.
+    fn covered_pre_pipeline_history_len(
         current_head: [u8; 16],
         published_manifests: impl IntoIterator<Item = [u8; 16]>,
         registered_by_manifest: &std::collections::BTreeMap<[u8; 16], usize>,
-    ) -> bool {
-        if registered_by_manifest
-            .get(&current_head)
-            .copied()
-            .unwrap_or(0)
-            == 0
-        {
-            return false;
-        }
+    ) -> Option<usize> {
+        let published_manifests = published_manifests.into_iter().collect::<Vec<_>>();
+        let active_head = published_manifests
+            .iter()
+            .rposition(|manifest| *manifest == current_head);
         let mut uncovered = registered_by_manifest.clone();
-        published_manifests.into_iter().all(|manifest| {
-            uncovered.get_mut(&manifest).is_some_and(|count| {
-                if *count == 0 {
-                    false
-                } else {
-                    *count -= 1;
-                    true
-                }
-            })
-        })
+        for (index, manifest) in published_manifests.iter().enumerate() {
+            if active_head == Some(index) {
+                continue;
+            }
+            let count = uncovered.get_mut(manifest)?;
+            if *count == 0 {
+                return None;
+            }
+            *count -= 1;
+        }
+        Some(published_manifests.len() - usize::from(active_head.is_some()))
     }
 
     /// Register the local published history before the first post-upgrade
@@ -9282,7 +9285,7 @@ impl EngramState {
                 "retention_migration_failed".into(),
                 "cloud state has no current head for this device".into(),
             ))?;
-        if Self::registry_covers_published_history(
+        if let Some(already_registered) = Self::covered_pre_pipeline_history_len(
             current_head,
             generations
                 .iter()
@@ -9293,7 +9296,7 @@ impl EngramState {
                 return Ok(json!({
                     "migration": "not_pending",
                     "registered": 0,
-                    "alreadyRegistered": generations.len(),
+                    "alreadyRegistered": already_registered,
                 }));
             }
             let result = signed_op_fresh(self, target, kf, |target, current| {
@@ -9313,7 +9316,7 @@ impl EngramState {
             return Ok(json!({
                 "migration": "completed",
                 "registered": 0,
-                "alreadyRegistered": generations.len(),
+                "alreadyRegistered": already_registered,
                 "omitted": 0,
                 "migrationComplete": result["migrationComplete"].as_bool().unwrap_or(false),
             }));
@@ -13979,6 +13982,30 @@ mod tests {
             snapshot_digest,
             previous,
         )
+    }
+
+    fn seed_scheduler_gc_preview_walk(
+        store: &engram_store::EngramStore,
+    ) -> engram_store::GcPreviewWalkRow {
+        let clock = std::cell::Cell::new(0u64);
+        let outcome = gc_preview_pages_with(
+            store,
+            GcPreviewWalkOwner::Scheduler,
+            GcPreviewWalkLimits {
+                slice_budget: std::time::Duration::from_millis(5),
+                page_cap: 8,
+            },
+            |cursor, previous| {
+                clock.set(clock.get().saturating_add(6));
+                Ok(linear_gc_preview_test_page(
+                    cursor, previous, 4, 0xA7, [0xA7; 32],
+                ))
+            },
+            || std::time::Duration::from_millis(clock.get()),
+        )
+        .unwrap();
+        assert!(matches!(outcome, GcPreviewWalkOutcome::Sliced { .. }));
+        store.gc_preview_walk().unwrap().unwrap()
     }
 
     #[test]
@@ -19767,6 +19794,138 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
+    #[test]
+    fn unregistered_active_head_with_three_staged_generations_does_not_touch_scheduler_walk() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let capture = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+        state.backup_run(&capture).unwrap();
+        let store = state.store.as_ref().unwrap();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        cloud.follow_manifest_cas_head();
+        state.backup_publish(&cloud.params()).unwrap();
+        let current_head = store.list_published_generations().unwrap().pop().unwrap();
+        cloud.set_unregistered_head(
+            ks.device_pseudonym,
+            current_head.manifest_object_id,
+            current_head.commit_hash,
+        );
+        assert_eq!(
+            *cloud.head.lock().unwrap(),
+            Some((
+                ks.device_pseudonym,
+                current_head.manifest_object_id,
+                current_head.commit_hash,
+            )),
+            "the successful publish must be the unregistered cloud head"
+        );
+        for _ in 0..BACKPRESSURE_CAPTURE_LIMIT {
+            store.clear_dedup_map().unwrap();
+            state.backup_run(&capture).unwrap();
+        }
+        assert_eq!(
+            store.unpublished_count().unwrap(),
+            BACKPRESSURE_CAPTURE_LIMIT,
+            "the production backlog shape must exist before publication"
+        );
+        assert!(
+            cloud.projection.lock().unwrap().is_empty(),
+            "the current head must remain outside the registry projection"
+        );
+        let walk_before = seed_scheduler_gc_preview_walk(store);
+        assert_eq!(walk_before.owner, GcPreviewWalkOwner::Scheduler.label());
+        let page_blobs_before = store.gc_preview_page_blobs().unwrap();
+
+        let published = state.backup_publish(&cloud.params()).unwrap();
+
+        assert_eq!(published["published"], json!(true));
+        assert_eq!(
+            store.gc_preview_walk().unwrap(),
+            Some(walk_before),
+            "publication must not update or replace the scheduler's durable walk row"
+        );
+        assert_eq!(
+            store.gc_preview_page_blobs().unwrap(),
+            page_blobs_before,
+            "publication must not consume or rewrite the scheduler's banked pages"
+        );
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn unregistered_pre_pipeline_history_runs_migration_before_publish() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let capture = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+        let store = state.store.as_ref().unwrap();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        cloud.follow_manifest_cas_head();
+        for _ in 0..2 {
+            store.clear_dedup_map().unwrap();
+            state.backup_run(&capture).unwrap();
+            state.backup_publish(&cloud.params()).unwrap();
+        }
+        let published = store.list_published_generations().unwrap();
+        assert_eq!(published.len(), 2);
+        assert!(
+            cloud.projection.lock().unwrap().is_empty(),
+            "both successful publishes must remain unregistered"
+        );
+        assert_eq!(
+            *cloud.head.lock().unwrap(),
+            Some((
+                ks.device_pseudonym,
+                published[1].manifest_object_id,
+                published[1].commit_hash,
+            )),
+            "the second publish must move the active pipeline boundary"
+        );
+        store.clear_dedup_map().unwrap();
+        state.backup_run(&capture).unwrap();
+        assert_eq!(store.unpublished_count().unwrap(), 1);
+        let walk_before = seed_scheduler_gc_preview_walk(store);
+        let reservation_requests_before = cloud.reservation_request_count();
+
+        let error = state.backup_publish(&cloud.params()).unwrap_err();
+
+        assert_eq!(error.0, "publish_busy");
+        assert!(
+            error
+                .1
+                .contains("GC inventory walk busy, held by scheduler"),
+            "migration must reach the durable walk owner: {}",
+            error.1
+        );
+        assert_eq!(
+            store.gc_preview_walk().unwrap(),
+            Some(walk_before),
+            "the refused migration must preserve the scheduler's walk"
+        );
+        assert_eq!(
+            cloud.reservation_request_count(),
+            reservation_requests_before,
+            "migration debt must be handled before cloud publication begins"
+        );
+        assert_eq!(
+            store.unpublished_count().unwrap(),
+            1,
+            "a migration refusal must leave the staged generation retryable"
+        );
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
     fn staged_sim_publication() -> (
         std::path::PathBuf,
         EngramState,
@@ -24110,7 +24269,8 @@ mod tests {
         );
     }
 
-    type SimPublishedHead = std::sync::Arc<std::sync::Mutex<Option<([u8; 16], [u8; 32])>>>;
+    type SimPublishedHead =
+        std::sync::Arc<std::sync::Mutex<Option<([u8; 16], [u8; 16], [u8; 32])>>>;
     type SimReject = std::sync::Arc<std::sync::Mutex<Option<(u16, String)>>>;
     type SimGeneration = std::sync::Arc<std::sync::atomic::AtomicU32>;
 
@@ -24533,7 +24693,21 @@ mod tests {
         }
 
         fn set_head(&self, device: [u8; 16], commit: [u8; 32]) {
-            *self.head.lock().unwrap() = Some((device, commit));
+            let object_id = self
+                .projection
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|entry| entry["device"].as_str() == Some(&hex16(&device)))
+                .max_by_key(|entry| entry["rank"].as_u64().unwrap_or(0))
+                .and_then(|entry| entry["manifestId"].as_str())
+                .and_then(hex_to_16)
+                .unwrap_or([0x50; 16]);
+            *self.head.lock().unwrap() = Some((device, object_id, commit));
+        }
+
+        fn set_unregistered_head(&self, device: [u8; 16], object_id: [u8; 16], commit: [u8; 32]) {
+            *self.head.lock().unwrap() = Some((device, object_id, commit));
         }
 
         /// Make the next `/op` POST return `(status, body)` instead of 200.
@@ -24919,19 +25093,10 @@ mod tests {
                 let heads = head
                     .lock()
                     .unwrap()
-                    .map(|(device, commit)| {
-                        let projected_head = projection
-                            .lock()
-                            .unwrap()
-                            .iter()
-                            .filter(|entry| entry["device"].as_str() == Some(&hex16(&device)))
-                            .max_by_key(|entry| entry["rank"].as_u64().unwrap_or(0))
-                            .and_then(|entry| entry["manifestId"].as_str())
-                            .and_then(hex_to_16)
-                            .unwrap_or([0x50; 16]);
+                    .map(|(device, object_id, commit)| {
                         json!({
                             hex16(&device): {
-                                "objectId": hex16(&projected_head),
+                                "objectId": hex16(&object_id),
                                 "commitHash": hex32(&commit),
                                 "keyEpoch": 0,
                                 "encodingId": 1,
@@ -25307,11 +25472,16 @@ mod tests {
                             expected_ref_len.map(|length| 37usize.saturating_add(length))
                         {
                             let device = op.get(..16).and_then(|value| value.try_into().ok());
+                            let object_id = op
+                                .get(new_ref_start..new_ref_start + 16)
+                                .and_then(|value| value.try_into().ok());
                             let commit = op
                                 .get(new_ref_start + 16..new_ref_start + 48)
                                 .and_then(|value| value.try_into().ok());
-                            if let (Some(device), Some(commit)) = (device, commit) {
-                                *head.lock().unwrap() = Some((device, commit));
+                            if let (Some(device), Some(object_id), Some(commit)) =
+                                (device, object_id, commit)
+                            {
+                                *head.lock().unwrap() = Some((device, object_id, commit));
                             }
                         }
                     }
@@ -26832,40 +27002,63 @@ mod tests {
     }
 
     #[test]
-    fn retention_migration_coverage_is_scoped_to_the_local_device_projection() {
+    fn retention_migration_coverage_excludes_one_active_head_but_no_older_history() {
         let current = [0x41; 16];
         let previous = [0x42; 16];
         let other_device_history = [0x99; 16];
         let account_wide_entries = std::collections::BTreeMap::from([(other_device_history, 3)]);
-        assert!(
-            !EngramState::registry_covers_published_history(
+        assert_eq!(
+            EngramState::covered_pre_pipeline_history_len(
                 current,
                 [previous, current],
                 &account_wide_entries,
             ),
+            None,
             "another device's registry rows cannot cover this device"
         );
 
-        let local_projection = std::collections::BTreeMap::from([(previous, 1), (current, 1)]);
-        assert!(EngramState::registry_covers_published_history(
-            current,
-            [previous, current],
-            &local_projection,
-        ));
+        let registered_history = std::collections::BTreeMap::from([(previous, 1)]);
+        assert_eq!(
+            EngramState::covered_pre_pipeline_history_len(
+                current,
+                [previous, current],
+                &registered_history,
+            ),
+            Some(1),
+            "the active head itself is not historical migration debt"
+        );
 
-        let missing_rank = std::collections::BTreeMap::from([(current, 1)]);
-        assert!(!EngramState::registry_covers_published_history(
-            current,
-            [previous, current],
-            &missing_rank,
-        ));
+        let registered_head_only = std::collections::BTreeMap::from([(current, 1)]);
+        assert_eq!(
+            EngramState::covered_pre_pipeline_history_len(
+                current,
+                [previous, current],
+                &registered_head_only,
+            ),
+            None,
+            "an unregistered predecessor must still open migration"
+        );
 
-        let missing_head = std::collections::BTreeMap::from([(previous, 1)]);
-        assert!(!EngramState::registry_covers_published_history(
-            current,
-            [previous],
-            &missing_head,
-        ));
+        assert_eq!(
+            EngramState::covered_pre_pipeline_history_len(
+                current,
+                [current, current],
+                &registered_head_only,
+            ),
+            Some(1),
+            "only one occurrence is the active pipeline head"
+        );
+
+        let one_previous_registration = std::collections::BTreeMap::from([(previous, 1)]);
+        assert_eq!(
+            EngramState::covered_pre_pipeline_history_len(
+                current,
+                [previous, previous, current],
+                &one_previous_registration,
+            ),
+            None,
+            "historical coverage is a multiset, not set membership"
+        );
     }
 
     fn projected(
