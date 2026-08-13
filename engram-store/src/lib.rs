@@ -626,6 +626,17 @@ const MIGRATIONS: &[Migration] = &[
             DEFAULT 'scheduler' CHECK (length(owner) > 0);
         "#,
     },
+    Migration {
+        version: 29,
+        // A waiting consumer reserves the completed verdict, not a second cursor.
+        // This marker survives process restarts and is cleared atomically with the
+        // shared walk after that consumer has taken the durable pages.
+        statements: r#"
+        CREATE TABLE gc_preview_walk_consumers (
+            consumer TEXT PRIMARY KEY CHECK (length(consumer) > 0)
+        ) STRICT;
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -2878,6 +2889,7 @@ impl EngramStore {
                 })?;
             conn.execute("DELETE FROM gc_preview_walk_pages", [])?;
             conn.execute("DELETE FROM gc_preview_walk", [])?;
+            conn.execute("DELETE FROM gc_preview_walk_consumers", [])?;
             Ok((None, discarded_pages))
         })?;
         if let Some(holder) = busy_holder {
@@ -2886,6 +2898,55 @@ impl EngramStore {
         u64::try_from(discarded_pages).map_err(|_| {
             EngramStoreError::InvalidData("GC preview page count must be non-negative".into())
         })
+    }
+
+    pub fn add_gc_preview_walk_consumer(&self, consumer: &str) -> Result<(), EngramStoreError> {
+        if consumer.is_empty() {
+            return Err(EngramStoreError::InvalidData(
+                "GC preview consumer must not be empty".into(),
+            ));
+        }
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO gc_preview_walk_consumers(consumer) VALUES(?1)",
+                params![consumer],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn remove_gc_preview_walk_consumer(&self, consumer: &str) -> Result<(), EngramStoreError> {
+        if consumer.is_empty() {
+            return Err(EngramStoreError::InvalidData(
+                "GC preview consumer must not be empty".into(),
+            ));
+        }
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "DELETE FROM gc_preview_walk_consumers WHERE consumer=?1",
+                params![consumer],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn has_gc_preview_walk_consumer(&self, consumer: &str) -> Result<bool, EngramStoreError> {
+        if consumer.is_empty() {
+            return Err(EngramStoreError::InvalidData(
+                "GC preview consumer must not be empty".into(),
+            ));
+        }
+        self.inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM gc_preview_walk_consumers WHERE consumer=?1)",
+                    params![consumer],
+                    |row| row.get(0),
+                )
+            })
+            .map_err(Into::into)
     }
 
     pub fn latest_gc_preview_completed_ms(&self) -> Result<Option<u64>, EngramStoreError> {
@@ -5407,6 +5468,18 @@ mod tests {
         };
         s.append_gc_preview_page(&first, br#"[{"page":1}]"#, None)
             .unwrap();
+        s.add_gc_preview_walk_consumer("retention migration")
+            .unwrap();
+        assert!(s
+            .has_gc_preview_walk_consumer("retention migration")
+            .unwrap());
+        s.remove_gc_preview_walk_consumer("retention migration")
+            .unwrap();
+        assert!(!s
+            .has_gc_preview_walk_consumer("retention migration")
+            .unwrap());
+        s.add_gc_preview_walk_consumer("retention migration")
+            .unwrap();
         assert_eq!(s.gc_preview_walk().unwrap(), Some(first.clone()));
 
         let terminal = GcPreviewWalkRow {
@@ -5430,6 +5503,9 @@ mod tests {
         assert_eq!(s.clear_gc_preview_walk("gc.run", 1_100, 1_000).unwrap(), 2);
         assert_eq!(s.gc_preview_walk().unwrap(), None);
         assert!(s.gc_preview_page_blobs().unwrap().is_empty());
+        assert!(!s
+            .has_gc_preview_walk_consumer("retention migration")
+            .unwrap());
         assert_eq!(s.latest_gc_preview_completed_ms().unwrap(), Some(1_100));
     }
 

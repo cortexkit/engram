@@ -6442,6 +6442,29 @@ impl GcPreviewWalkOwner {
             Self::RetentionMigration => "retention migration",
         }
     }
+
+    fn from_label(label: &str) -> Option<Self> {
+        Some(match label {
+            "scheduler" => Self::Scheduler,
+            "gc.run" => Self::GcRun,
+            "gc.unquarantine" => Self::GcUnquarantine,
+            "retention migration" => Self::RetentionMigration,
+            _ => return None,
+        })
+    }
+
+    /// Scheduler GC and retention migration fetch the same unfiltered preview
+    /// pages. The walker verifies page digests, one snapshot identity, and terminal
+    /// total_count before either caller applies its downstream row predicates, so
+    /// the completed raw verdict is equivalent even though GC later filters by
+    /// lifecycle state and migration later builds an object-id membership set.
+    fn shares_inventory_with(self, holder: Self) -> bool {
+        matches!(
+            (self, holder),
+            (Self::Scheduler, Self::RetentionMigration)
+                | (Self::RetentionMigration, Self::Scheduler)
+        )
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -6504,6 +6527,14 @@ enum GcPreviewWalkOutcome {
         slice_pages: u64,
         slice_elapsed_ms: u64,
     },
+}
+
+fn gc_preview_completion_reserved(
+    store: &engram_store::EngramStore,
+    owner: GcPreviewWalkOwner,
+) -> Result<bool, engram_store::EngramStoreError> {
+    Ok(owner == GcPreviewWalkOwner::Scheduler
+        && store.has_gc_preview_walk_consumer(GcPreviewWalkOwner::RetentionMigration.label())?)
 }
 
 fn gc_preview_pages(
@@ -6607,15 +6638,51 @@ where
     let mut persisted = store
         .gc_preview_walk()
         .map_err(|error| GcPreviewWalkError::from_store("GC preview state read failed", error))?;
+    let mut write_owner = persisted
+        .as_ref()
+        .and_then(|state| GcPreviewWalkOwner::from_label(&state.owner))
+        .filter(|holder| owner.shares_inventory_with(*holder))
+        .unwrap_or(owner);
+    let mut prefetched = None;
     if let Some(state) = persisted
         .as_ref()
         .filter(|state| state.next_cursor.is_none())
     {
-        return load_completed_gc_preview(store, state);
+        if state.owner == owner.label() {
+            return load_completed_gc_preview(store, state);
+        }
+        if owner.shares_inventory_with(write_owner) {
+            // A terminal cursor cannot reveal later inventory mutations by itself.
+            // Re-read page one and compare the full-snapshot identity before a
+            // different entrypoint consumes the banked verdict. An unchanged
+            // identity proves the durable page chain still names the current
+            // snapshot; a changed identity supplies page one of the restart.
+            let page = fetch(None, [0; 32])?;
+            if !cloud::verify_gc_page_digest([0; 32], &page) {
+                return Err("GC preview revalidation page digest mismatch".into());
+            }
+            let page_identity = (
+                page.sweep_epoch,
+                hex_to_32(&page.snapshot_digest)
+                    .ok_or("invalid GC preview snapshot digest during revalidation")?,
+            );
+            if page_identity == (state.sweep_epoch, state.snapshot_digest) {
+                return load_completed_gc_preview(store, state);
+            }
+            let reason = format!(
+                "{} rejected a stale completed walk held by {} after snapshot revalidation",
+                owner.label(),
+                state.owner
+            );
+            discard_gc_preview_walk_with(store, write_owner, wall_now(), &reason, &mut log)?;
+            persisted = None;
+            write_owner = owner;
+            prefetched = Some(page);
+        }
     }
     if let Some(state) = persisted
         .as_ref()
-        .filter(|state| state.owner != owner.label())
+        .filter(|state| state.owner != owner.label() && !owner.shares_inventory_with(write_owner))
     {
         let now_ms = wall_now();
         let age_ms = now_ms.saturating_sub(state.updated_at_ms);
@@ -6626,6 +6693,7 @@ where
         );
         discard_gc_preview_walk_with(store, owner, now_ms, &reason, &mut log)?;
         persisted = None;
+        write_owner = owner;
     }
 
     let mut cursor = persisted.as_ref().and_then(|state| state.next_cursor);
@@ -6662,7 +6730,7 @@ where
                 .unwrap_or_else(|| "<start>".into());
             discard_gc_preview_walk_with(
                 store,
-                owner,
+                write_owner,
                 wall_now(),
                 "the page-cap guard refused the walk",
                 &mut log,
@@ -6687,7 +6755,10 @@ where
             });
         }
 
-        let page = fetch(cursor, previous)?;
+        let page = match prefetched.take() {
+            Some(page) => page,
+            None => fetch(cursor, previous)?,
+        };
         if !cloud::verify_gc_page_digest(previous, &page) {
             return Err(format!(
                 "GC preview page digest mismatch: pages_fetched={pages_fetched} \
@@ -6707,7 +6778,7 @@ where
             // prior identity. Restart at page one before any new rows are admitted.
             discard_gc_preview_walk_with(
                 store,
-                owner,
+                write_owner,
                 wall_now(),
                 "the cloud snapshot identity changed while resuming its cursor",
                 &mut log,
@@ -6715,6 +6786,7 @@ where
             cursor = None;
             previous = [0; 32];
             identity = None;
+            write_owner = owner;
             pages_fetched = 0;
             rows_fetched = 0;
             elapsed_before_slice = 0;
@@ -6736,7 +6808,7 @@ where
         if let (Some(repeated), true) = (cursor, next == cursor) {
             discard_gc_preview_walk_with(
                 store,
-                owner,
+                write_owner,
                 wall_now(),
                 "the cloud repeated a non-terminal cursor",
                 &mut log,
@@ -6769,7 +6841,7 @@ where
             .map_err(|error| format!("GC preview page encoding failed: {error}"))?;
         let (sweep_epoch, snapshot_digest) = identity.expect("page identity initialized");
         let state = engram_store::GcPreviewWalkRow {
-            owner: owner.label().into(),
+            owner: write_owner.label().into(),
             sweep_epoch,
             snapshot_digest,
             next_cursor: next,
@@ -9233,10 +9305,22 @@ impl EngramState {
                 format!("published generation ledger: {error}"),
             )
         })?;
+        let release_inventory_reservation = || {
+            store
+                .remove_gc_preview_walk_consumer(GcPreviewWalkOwner::RetentionMigration.label())
+                .map_err(|error| {
+                    (
+                        "retention_migration_failed".into(),
+                        format!("inventory consumer release failed: {error}"),
+                    )
+                })
+        };
         if generations.is_empty() && !device_pending {
+            release_inventory_reservation()?;
             return Ok(json!({"migration": "not_pending", "registered": 0}));
         }
         if generations.is_empty() {
+            release_inventory_reservation()?;
             return Err((
                 "retention_migration_failed".into(),
                 "the cloud requests migration but no local published history is available".into(),
@@ -9292,6 +9376,7 @@ impl EngramState {
                 .map(|generation| generation.manifest_object_id),
             &registered_by_manifest,
         ) {
+            release_inventory_reservation()?;
             if !device_pending {
                 return Ok(json!({
                     "migration": "not_pending",
@@ -9333,6 +9418,18 @@ impl EngramState {
         // historical state; an id absent from the snapshot therefore omits its
         // generation rather than claiming protection for an object that was not
         // observed.
+        // Scheduler GC and retention registration consume the identical account
+        // snapshot: neither owner reaches the HTTP request and neither filters
+        // rows while banking. Reserve that one verdict for migration so scheduler
+        // ticks can finish the same pass without consuming it first.
+        store
+            .add_gc_preview_walk_consumer(GcPreviewWalkOwner::RetentionMigration.label())
+            .map_err(|error| {
+                (
+                    "retention_migration_failed".into(),
+                    format!("inventory consumer reservation failed: {error}"),
+                )
+            })?;
         let inventory_outcome = gc_preview_pages(
             store,
             target,
@@ -11349,6 +11446,25 @@ impl EngramState {
                 .map_err(|error| error.into_route_error("gc_preview_failed"))?
             {
                 GcPreviewWalkOutcome::Complete(rows, page) => {
+                    if gc_preview_completion_reserved(store, preview_owner).map_err(|error| {
+                        (
+                            "gc_preview_failed".into(),
+                            format!("GC preview consumer read failed: {error}"),
+                        )
+                    })? {
+                        return Ok(json!({
+                            "phase": phase,
+                            "preview": "complete_reserved_for_retention",
+                            "pagesFetched": store
+                                .gc_preview_walk()
+                                .map_err(|error| (
+                                    "gc_preview_failed".into(),
+                                    format!("GC preview state read failed: {error}"),
+                                ))?
+                                .map(|walk| walk.pages_fetched)
+                                .unwrap_or(0),
+                        }));
+                    }
                     discard_gc_preview_walk(
                         store,
                         preview_owner,
@@ -13963,6 +14079,75 @@ mod tests {
         }
     }
 
+    fn gc_preview_test_page_with_rows(
+        row_ids: &[[u8; 16]],
+        next_cursor: Option<[u8; 16]>,
+        terminal: bool,
+        total_count: u64,
+        previous_page_digest: [u8; 32],
+    ) -> cloud::GcSnapshotPage {
+        let rows = row_ids
+            .iter()
+            .enumerate()
+            .map(|(index, object_id)| cloud::GcSnapshotRow {
+                object_id: hex16(object_id),
+                object_type: engram_core::envelope::ObjectType::Chunk as u8,
+                state: "live".into(),
+                wire_bytes: 1,
+                upload_seq: index as u64 + 1,
+                gc_protected: false,
+                q_plan_digest: None,
+                quarantined_at_ms: None,
+                delete_not_before_ms: None,
+            })
+            .collect::<Vec<_>>();
+        let mut material = Vec::new();
+        material.extend_from_slice(b"engram/gc-snapshot-page");
+        material.extend_from_slice(&previous_page_digest);
+        for row in &rows {
+            material.extend_from_slice(&hex_to_16(&row.object_id).unwrap());
+            material.push(row.object_type);
+            material.extend_from_slice(&row.wire_bytes.to_le_bytes());
+            material.extend_from_slice(&row.upload_seq.to_le_bytes());
+            material.push(u8::from(row.gc_protected));
+        }
+        cloud::GcSnapshotPage {
+            pin_generation: 1,
+            gc_protection_generation: 1,
+            session_protection_generation: 1,
+            sweep_epoch: 0xC7,
+            inventory_cutoff: total_count,
+            server_now_ms: 10_000,
+            heads: std::collections::BTreeMap::new(),
+            rows,
+            next_cursor: next_cursor.map(|cursor| hex16(&cursor)),
+            terminal,
+            total_count,
+            page_digest: hex32(blake3::hash(&material).as_bytes()),
+            snapshot_digest: hex32(&[0xC7; 32]),
+        }
+    }
+
+    fn two_page_gc_preview_inventory(row_ids: &[[u8; 16]]) -> Vec<cloud::GcSnapshotPage> {
+        assert!(row_ids.len() >= 2);
+        let split = row_ids.len() / 2;
+        let first = gc_preview_test_page_with_rows(
+            &row_ids[..split],
+            Some([1; 16]),
+            false,
+            row_ids.len() as u64,
+            [0; 32],
+        );
+        let terminal = gc_preview_test_page_with_rows(
+            &row_ids[split..],
+            None,
+            true,
+            row_ids.len() as u64,
+            hex_to_32(&first.page_digest).unwrap(),
+        );
+        vec![first, terminal]
+    }
+
     fn linear_gc_preview_test_page(
         cursor: Option<[u8; 16]>,
         previous: [u8; 32],
@@ -14285,6 +14470,155 @@ mod tests {
             "the scheduler's banked pages must survive a different caller"
         );
         assert_eq!(store.gc_preview_walk().unwrap().unwrap().owner, "scheduler");
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn retention_resumes_scheduler_inventory_without_changing_owner_or_banked_prefix() {
+        let path = ceremony_test_dir();
+        let store =
+            engram_store::EngramStore::open(&ceremony_test_storage_descriptor(&path)).unwrap();
+        let scheduler_clock = std::cell::Cell::new(0u64);
+        let first = gc_preview_pages_with(
+            &store,
+            GcPreviewWalkOwner::Scheduler,
+            GcPreviewWalkLimits {
+                slice_budget: std::time::Duration::from_millis(5),
+                page_cap: 8,
+            },
+            |cursor, previous| {
+                scheduler_clock.set(scheduler_clock.get().saturating_add(3));
+                Ok(linear_gc_preview_test_page(
+                    cursor, previous, 4, 4, [0xA4; 32],
+                ))
+            },
+            || std::time::Duration::from_millis(scheduler_clock.get()),
+        )
+        .unwrap();
+        assert!(matches!(first, GcPreviewWalkOutcome::Sliced { .. }));
+        let banked = store.gc_preview_page_blobs().unwrap();
+        let scheduler = store.gc_preview_walk().unwrap().unwrap();
+
+        let retention = gc_preview_pages_with(
+            &store,
+            GcPreviewWalkOwner::RetentionMigration,
+            GcPreviewWalkLimits {
+                slice_budget: std::time::Duration::from_secs(1),
+                page_cap: 8,
+            },
+            |cursor, previous| {
+                Ok(linear_gc_preview_test_page(
+                    cursor, previous, 4, 4, [0xA4; 32],
+                ))
+            },
+            || std::time::Duration::ZERO,
+        )
+        .unwrap();
+
+        assert!(matches!(retention, GcPreviewWalkOutcome::Complete(_, _)));
+        let completed = store.gc_preview_walk().unwrap().unwrap();
+        assert_eq!(completed.owner, GcPreviewWalkOwner::Scheduler.label());
+        assert!(completed.pages_fetched > scheduler.pages_fetched);
+        assert_eq!(
+            &store.gc_preview_page_blobs().unwrap()[..banked.len()],
+            banked.as_slice(),
+            "the shared consumer must append to, never replace, scheduler pages"
+        );
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn retention_revalidates_a_completed_scheduler_verdict_before_consuming_it() {
+        let path = ceremony_test_dir();
+        let store =
+            engram_store::EngramStore::open(&ceremony_test_storage_descriptor(&path)).unwrap();
+        let completed = gc_preview_pages_with(
+            &store,
+            GcPreviewWalkOwner::Scheduler,
+            GcPreviewWalkLimits {
+                slice_budget: std::time::Duration::from_secs(1),
+                page_cap: 8,
+            },
+            |cursor, previous| {
+                Ok(linear_gc_preview_test_page(
+                    cursor, previous, 1, 4, [0xA4; 32],
+                ))
+            },
+            || std::time::Duration::ZERO,
+        )
+        .unwrap();
+        assert!(matches!(completed, GcPreviewWalkOutcome::Complete(_, _)));
+
+        let logs = std::cell::RefCell::new(Vec::new());
+        let refreshed = gc_preview_pages_with_observers(
+            &store,
+            GcPreviewWalkOwner::RetentionMigration,
+            GcPreviewWalkLimits {
+                slice_budget: std::time::Duration::from_secs(1),
+                page_cap: 8,
+            },
+            |cursor, previous| {
+                assert_eq!(cursor, None, "revalidation starts at page one");
+                Ok(linear_gc_preview_test_page(
+                    cursor, previous, 1, 5, [0xB5; 32],
+                ))
+            },
+            || std::time::Duration::ZERO,
+            || 2_000,
+            |line| logs.borrow_mut().push(line.to_string()),
+        )
+        .unwrap();
+
+        let GcPreviewWalkOutcome::Complete(rows, _) = refreshed else {
+            panic!("the fresh one-page snapshot must complete")
+        };
+        assert_eq!(rows[0].object_id, hex16(&[1; 16]));
+        let stored = store.gc_preview_walk().unwrap().unwrap();
+        assert_eq!(stored.owner, GcPreviewWalkOwner::RetentionMigration.label());
+        assert_eq!(stored.sweep_epoch, 5);
+        assert!(logs.borrow()[0].contains("rejected a stale completed walk"));
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn scheduler_leaves_a_completed_verdict_reserved_for_retention() {
+        let path = ceremony_test_dir();
+        let store =
+            engram_store::EngramStore::open(&ceremony_test_storage_descriptor(&path)).unwrap();
+        let complete = gc_preview_pages_with(
+            &store,
+            GcPreviewWalkOwner::Scheduler,
+            GcPreviewWalkLimits {
+                slice_budget: std::time::Duration::from_secs(1),
+                page_cap: 8,
+            },
+            |cursor, previous| {
+                Ok(linear_gc_preview_test_page(
+                    cursor, previous, 1, 4, [0xA4; 32],
+                ))
+            },
+            || std::time::Duration::ZERO,
+        )
+        .unwrap();
+        assert!(matches!(complete, GcPreviewWalkOutcome::Complete(_, _)));
+        let row = store.gc_preview_walk().unwrap().unwrap();
+        let pages = store.gc_preview_page_blobs().unwrap();
+        store
+            .add_gc_preview_walk_consumer(GcPreviewWalkOwner::RetentionMigration.label())
+            .unwrap();
+        assert!(
+            gc_preview_completion_reserved(&store, GcPreviewWalkOwner::Scheduler).unwrap(),
+            "scheduler consumption must yield to the migration that joined the pass"
+        );
+        assert_eq!(store.gc_preview_walk().unwrap(), Some(row));
+        assert_eq!(store.gc_preview_page_blobs().unwrap(), pages);
+        assert!(
+            !gc_preview_completion_reserved(&store, GcPreviewWalkOwner::GcRun).unwrap(),
+            "the reservation is narrow: an unauthorized management caller gains no access"
+        );
         drop(store);
         std::fs::remove_dir_all(path).unwrap();
     }
@@ -15771,11 +16105,12 @@ mod tests {
 
     /// The scheduler ticks every five minutes while healthy accounts normally
     /// publish on the hourly full-capture cadence. A persistent staged row gets
-    /// an immediate publication claim and an hourly retry, leaving eleven walk
-    /// slices between claims instead of turning durable backlog into permanent
-    /// walk starvation.
+    /// an immediate migration/publication claim and an hourly retry, while the
+    /// same durable inventory receives eleven scheduler slices between claims.
+    /// Both callers therefore advance the shared pass under production cadence;
+    /// neither waits behind a separately scheduled cursor.
     #[test]
-    fn hourly_publish_cadence_leaves_walk_slices_between_claims() {
+    fn production_cadence_advances_shared_inventory_between_migration_retries() {
         let hour_ms = engram_core::scheduler::HOURLY_MS;
         let mut priority = SchedulerGuardPriority::default();
         let base = engram_core::scheduler::SchedulerInputs {
@@ -15788,6 +16123,11 @@ mod tests {
             event_trigger_pending: false,
         };
 
+        assert!(
+            GcPreviewWalkOwner::RetentionMigration
+                .shares_inventory_with(GcPreviewWalkOwner::Scheduler),
+            "migration and scheduler must account progress to the same pass"
+        );
         assert_eq!(
             priority.claim(&base, 1, true),
             Some(SchedulerGuardClaim::Publish),
@@ -19858,71 +20198,125 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
-    #[test]
-    fn unregistered_pre_pipeline_history_runs_migration_before_publish() {
-        let (path, state, source, descriptor) = backup_test_fixture();
-        let capture = json!({
-            "descriptorPath": descriptor,
-            "sourceRoot": source,
-            "captureOnly": true,
-        });
-        let store = state.store.as_ref().unwrap();
-        let ks = state.enrollment().unwrap();
-        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
-        cloud.follow_manifest_cas_head();
-        for _ in 0..2 {
-            store.clear_dedup_map().unwrap();
-            state.backup_run(&capture).unwrap();
-            state.backup_publish(&cloud.params()).unwrap();
+    #[tokio::test(start_paused = true)]
+    async fn production_scheduler_publish_consumes_shared_scheduler_inventory() {
+        let (path, state, cloud, published_len, walk_before, banked_before) =
+            tokio::task::spawn_blocking(|| {
+                let (path, state, source, descriptor) = backup_test_fixture();
+                let capture = json!({
+                    "descriptorPath": descriptor,
+                    "sourceRoot": source,
+                    "captureOnly": true,
+                });
+                let store = state.store.as_ref().unwrap();
+                let ks = state.enrollment().unwrap();
+                let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+                cloud.follow_manifest_cas_head();
+                for _ in 0..2 {
+                    store.clear_dedup_map().unwrap();
+                    state.backup_run(&capture).unwrap();
+                    state.backup_publish(&cloud.params()).unwrap();
+                }
+                let published = store.list_published_generations().unwrap();
+                assert_eq!(published.len(), 2);
+                assert!(
+                    cloud.projection.lock().unwrap().is_empty(),
+                    "both successful publishes must remain unregistered"
+                );
+                assert_eq!(
+                    *cloud.head.lock().unwrap(),
+                    Some((
+                        ks.device_pseudonym,
+                        published[1].manifest_object_id,
+                        published[1].commit_hash,
+                    )),
+                    "the second publish must move the active pipeline boundary"
+                );
+                store.clear_dedup_map().unwrap();
+                state.backup_run(&capture).unwrap();
+                assert_eq!(store.unpublished_count().unwrap(), 1);
+                let pages = two_page_gc_preview_inventory(&cloud.inventory_object_ids());
+                cloud.set_gc_preview_pages(pages.clone());
+                let clock = std::cell::Cell::new(0u64);
+                let seed = gc_preview_pages_with(
+                    store,
+                    GcPreviewWalkOwner::Scheduler,
+                    GcPreviewWalkLimits {
+                        slice_budget: std::time::Duration::from_millis(5),
+                        page_cap: 8,
+                    },
+                    |cursor, previous| {
+                        assert_eq!(cursor, None);
+                        assert_eq!(previous, [0; 32]);
+                        clock.set(6);
+                        Ok(pages[0].clone())
+                    },
+                    || std::time::Duration::from_millis(clock.get()),
+                )
+                .unwrap();
+                assert!(matches!(seed, GcPreviewWalkOutcome::Sliced { .. }));
+                let walk = store.gc_preview_walk().unwrap().unwrap();
+                let banked = store.gc_preview_page_blobs().unwrap();
+                assert_eq!(walk.owner, GcPreviewWalkOwner::Scheduler.label());
+                (path, state, cloud, published.len(), walk, banked)
+            })
+            .await
+            .unwrap();
+
+        let state = Arc::new(state);
+        let spawn_gc: SchedulerGcSpawner =
+            Arc::new(|_, _| tokio::task::spawn_blocking(|| Ok(json!({"preview":"not_rearmed"}))));
+        let scheduler = tokio::spawn(scheduler_loop_with_params(
+            Arc::clone(&state),
+            cloud.params(),
+            spawn_gc,
+        ));
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_secs(5 * 60)).await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if state.store.as_ref().unwrap().unpublished_count().unwrap() == 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the spawned production scheduler must finish migration and publication"
+            );
+            tokio::task::yield_now().await;
         }
-        let published = store.list_published_generations().unwrap();
-        assert_eq!(published.len(), 2);
-        assert!(
-            cloud.projection.lock().unwrap().is_empty(),
-            "both successful publishes must remain unregistered"
-        );
-        assert_eq!(
-            *cloud.head.lock().unwrap(),
-            Some((
-                ks.device_pseudonym,
-                published[1].manifest_object_id,
-                published[1].commit_hash,
-            )),
-            "the second publish must move the active pipeline boundary"
-        );
-        store.clear_dedup_map().unwrap();
-        state.backup_run(&capture).unwrap();
-        assert_eq!(store.unpublished_count().unwrap(), 1);
-        let walk_before = seed_scheduler_gc_preview_walk(store);
-        let reservation_requests_before = cloud.reservation_request_count();
+        scheduler.abort();
+        let _ = scheduler.await;
 
-        let error = state.backup_publish(&cloud.params()).unwrap_err();
-
-        assert_eq!(error.0, "publish_busy");
-        assert!(
-            error
-                .1
-                .contains("GC inventory walk busy, held by scheduler"),
-            "migration must reach the durable walk owner: {}",
-            error.1
-        );
         assert_eq!(
-            store.gc_preview_walk().unwrap(),
-            Some(walk_before),
-            "the refused migration must preserve the scheduler's walk"
-        );
-        assert_eq!(
-            cloud.reservation_request_count(),
-            reservation_requests_before,
-            "migration debt must be handled before cloud publication begins"
-        );
-        assert_eq!(
-            store.unpublished_count().unwrap(),
+            cloud.gc_preview_request_count(),
             1,
-            "a migration refusal must leave the staged generation retryable"
+            "migration must request only the successor of the scheduler's banked page"
         );
-        drop(cloud);
+        assert_eq!(
+            cloud.historical_registration_count(),
+            published_len,
+            "the shared complete verdict must authenticate both historical generations"
+        );
+        assert_eq!(
+            state.store.as_ref().unwrap().gc_preview_walk().unwrap(),
+            None,
+            "only successful migration consumption may discard the shared walk"
+        );
+        assert_eq!(
+            walk_before.pages_fetched, 1,
+            "the live contention fixture starts from real durable scheduler progress"
+        );
+        assert_eq!(
+            banked_before.len(),
+            1,
+            "the migration resumes a real banked page rather than an empty cursor"
+        );
+        assert_eq!(
+            state.store.as_ref().unwrap().unpublished_count().unwrap(),
+            0
+        );
         drop(state);
+        drop(cloud);
         let _ = std::fs::remove_dir_all(path);
     }
 
@@ -24304,6 +24698,14 @@ mod tests {
 
     type SimJournalFaults = std::sync::Arc<std::sync::Mutex<SimJournalFaultState>>;
     type SimProjection = std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
+
+    #[derive(Default)]
+    struct SimGcPreviewState {
+        pages: Vec<cloud::GcSnapshotPage>,
+        requests: usize,
+    }
+
+    type SimGcPreview = std::sync::Arc<std::sync::Mutex<SimGcPreviewState>>;
     type SimLeaseGenerations = std::sync::Arc<std::sync::Mutex<Vec<u32>>>;
     type SimSessionStatuses =
         std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<(u16, serde_json::Value)>>>;
@@ -24377,6 +24779,8 @@ mod tests {
         journal_faults: SimJournalFaults,
         /// Rows the authenticated registry projection serves.
         projection: SimProjection,
+        gc_preview: SimGcPreview,
+        historical_registrations: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
@@ -24436,6 +24840,10 @@ mod tests {
             let journal_faults: SimJournalFaults =
                 std::sync::Arc::new(std::sync::Mutex::new(SimJournalFaultState::default()));
             let projection: SimProjection = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let gc_preview: SimGcPreview =
+                std::sync::Arc::new(std::sync::Mutex::new(SimGcPreviewState::default()));
+            let historical_registrations =
+                std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let stop = std::sync::Arc::new(AtomicBool::new(false));
             let thread_chain = std::sync::Arc::clone(&chain);
             let thread_requests = std::sync::Arc::clone(&requests);
@@ -24469,6 +24877,8 @@ mod tests {
             let thread_drop_next_chain_response = std::sync::Arc::clone(&drop_next_chain_response);
             let thread_purge = std::sync::Arc::clone(&purge);
             let thread_projection = std::sync::Arc::clone(&projection);
+            let thread_gc_preview = std::sync::Arc::clone(&gc_preview);
+            let thread_historical_registrations = std::sync::Arc::clone(&historical_registrations);
             let thread_intents = std::sync::Arc::clone(&intents);
             let thread_journal_faults = std::sync::Arc::clone(&journal_faults);
             let thread_stop = std::sync::Arc::clone(&stop);
@@ -24501,6 +24911,8 @@ mod tests {
                             &thread_drop_next_chain_response,
                             &thread_purge,
                             &thread_projection,
+                            &thread_gc_preview,
+                            &thread_historical_registrations,
                             &thread_delete,
                             &thread_jwt_expired,
                             &thread_objects,
@@ -24549,6 +24961,8 @@ mod tests {
                 intents,
                 journal_faults,
                 projection,
+                gc_preview,
+                historical_registrations,
                 stop,
                 thread: Some(thread),
             }
@@ -24556,6 +24970,34 @@ mod tests {
 
         fn params(&self) -> serde_json::Value {
             json!({"workerUrl": self.base_url, "accountJwt": "sim-test-jwt"})
+        }
+
+        fn set_gc_preview_pages(&self, pages: Vec<cloud::GcSnapshotPage>) {
+            let mut preview = self.gc_preview.lock().unwrap();
+            preview.pages = pages;
+            preview.requests = 0;
+        }
+
+        fn gc_preview_request_count(&self) -> usize {
+            self.gc_preview.lock().unwrap().requests
+        }
+
+        fn historical_registration_count(&self) -> usize {
+            self.historical_registrations
+                .load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        fn inventory_object_ids(&self) -> Vec<[u8; 16]> {
+            let mut ids = self
+                .objects
+                .lock()
+                .unwrap()
+                .keys()
+                .filter_map(|key| hex_to_16(key))
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
         }
 
         fn chain(&self) -> Vec<Vec<u8>> {
@@ -24831,6 +25273,8 @@ mod tests {
         drop_next_chain_response: &std::sync::Arc<std::sync::atomic::AtomicBool>,
         purge: &SimPurge,
         projection: &SimProjection,
+        gc_preview: &SimGcPreview,
+        historical_registrations: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
         delete_on_first_op: &SimDeleteOnOp,
         jwt_expired: &std::sync::Arc<std::sync::atomic::AtomicBool>,
         objects: &SimObjects,
@@ -25069,6 +25513,25 @@ mod tests {
                     200,
                     serde_json::to_vec(&json!({"entries": entries, "nextRank": null})).unwrap(),
                 )
+            }
+        } else if path.contains("/gc-preview") {
+            let requested_cursor = path
+                .split("cursor=")
+                .nth(1)
+                .and_then(|value| value.split('&').next())
+                .and_then(hex_to_16);
+            let mut preview = gc_preview.lock().unwrap();
+            preview.requests += 1;
+            let index = match requested_cursor {
+                None => Some(0),
+                Some(cursor) => preview.pages.iter().enumerate().find_map(|(index, page)| {
+                    (page.next_cursor.as_deref().and_then(hex_to_16) == Some(cursor))
+                        .then_some(index + 1)
+                }),
+            };
+            match index.and_then(|index| preview.pages.get(index)) {
+                Some(page) => (200, serde_json::to_vec(page).unwrap()),
+                None => (409, br#"{"code":"invalid_gc_cursor"}"#.to_vec()),
             }
         } else if path.contains("/session-reseed-status") {
             session_reseed_status_requests.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -25318,6 +25781,34 @@ mod tests {
             }
             let mut drop_journal_response_after_commit = false;
             let response = match operation {
+                Some(operation)
+                    if operation
+                        == engram_core::signed_req::Operation::RegisterHistorical as u8 =>
+                {
+                    let signed_len = body
+                        .get(..4)
+                        .and_then(|prefix| prefix.try_into().ok())
+                        .map(u32::from_le_bytes)
+                        .map(|length| length as usize)
+                        .unwrap_or(0);
+                    let registered = body
+                        .get(4 + signed_len + 16..4 + signed_len + 20)
+                        .and_then(|count| count.try_into().ok())
+                        .map(u32::from_le_bytes)
+                        .unwrap_or(0) as usize;
+                    historical_registrations
+                        .fetch_add(registered, std::sync::atomic::Ordering::AcqRel);
+                    (
+                        200,
+                        serde_json::to_vec(&json!({"registered": registered})).unwrap(),
+                    )
+                }
+                Some(operation)
+                    if operation
+                        == engram_core::signed_req::Operation::RegistrationComplete as u8 =>
+                {
+                    (200, br#"{"migrationComplete":true}"#.to_vec())
+                }
                 // ObjectReserve: first admission is open, while an idempotent
                 // retry reports the recorded state in the Worker's exact JSON
                 // shape. Tests may force a terminal state for one new key to
