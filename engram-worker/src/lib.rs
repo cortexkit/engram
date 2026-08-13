@@ -150,9 +150,10 @@ mod guard_tests {
             24,
             "RetentionPolicySet: sets the bound ManifestRetire destroys to",
         ),
-        (25, "RegisterHistorical: one-time migration ceremony"),
-        (26, "RegistrationComplete: one-time migration ceremony"),
-        (27, "MigrationExclude: one-time migration ceremony"),
+        (
+            27,
+            "MigrationExclude: recovery-authority escape hatch for unreachable devices",
+        ),
     ];
 
     /// Operations a worker token MUST be able to carry. Asserting these
@@ -168,7 +169,37 @@ mod guard_tests {
         (20, "DeviceAuth: the mint itself"),
         (22, "ManifestRetire: the scheduler calls it every tick"),
         (23, "ManifestRescue: un-quarantine only, safe direction"),
+        (
+            25,
+            "RegisterHistorical: every publish adds protection to pre-upgrade history",
+        ),
+        (
+            26,
+            "RegistrationComplete: every publish finishes the local device's migration",
+        ),
     ];
+
+    #[test]
+    fn worker_token_denials_catch_fail_open_policy_mutations() {
+        for (operation, reason) in DENIED_TO_WORKER_TOKENS {
+            assert_eq!(
+                operation_credential_denial(CredentialProfile::WorkerToken, *operation),
+                Some("worker_token_forbidden"),
+                "fail-open policy mutation admitted operation {operation} ({reason})"
+            );
+        }
+    }
+
+    #[test]
+    fn worker_token_admissions_catch_fail_closed_policy_mutations() {
+        for (operation, reason) in ADMITTED_TO_WORKER_TOKENS {
+            assert_eq!(
+                operation_credential_denial(CredentialProfile::WorkerToken, *operation),
+                None,
+                "fail-closed policy mutation denied operation {operation} ({reason})"
+            );
+        }
+    }
 
     #[test]
     fn every_operation_has_the_exact_worker_token_capability_split() {
@@ -517,15 +548,16 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
 ///   return. These two decide when writes reopen and on whose word.
 /// - `QuotaAdjust` (21): fleet management, deliberately human-gated.
 /// - `RetentionPolicySet` (24): sets the retention window that
-///   `ManifestRetire` destroys against. Neither op is destructive alone and
-///   THE PAIR IS — admitting both would let one credential choose its own
+///   `ManifestRetire` destroys against. Neither op is destructive alone, but
+///   the pair is: admitting both would let one credential choose its own
 ///   destruction bound and then sweep to it, so retirement's signed plan,
 ///   lease, grace window and gateway revalidation would all be evaluating a
 ///   bound the same credential just picked. It has no scheduler caller; its
 ///   only production path is the operator wire dispatch.
-/// - `RegisterHistorical` (25), `RegistrationComplete` (26),
-///   `MigrationExclude` (27): the one-time migration ceremony, run in a
-///   user-gated window.
+/// - `MigrationExclude` (27): an operator escape hatch signed by the recovery
+///   authority, not an ordinary roster device. Excluding an unreachable device
+///   deliberately leaves its superseded generations without new protection,
+///   and no scheduler path calls it.
 ///
 /// Admitted despite arriving in the same slice as the denials above:
 /// - `ManifestRetire` (22): the scheduler calls it every tick. Its safety is
@@ -533,12 +565,17 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
 ///   revalidation at execution time — never the bearer type.
 /// - `ManifestRescue` (23): can only UN-quarantine, so it cannot be composed
 ///   into destruction in either direction.
+/// - `RegisterHistorical` (25), `RegistrationComplete` (26): every publish
+///   invokes retention migration from the unattended scheduler. Registration
+///   only adds immediate protection to authenticated historical closures, and
+///   completion revalidates those closures before lifting the migration freeze;
+///   neither operation can choose or widen a destruction bound.
 pub(crate) fn operation_credential_denial(
     profile: auth::CredentialProfile,
     operation: u8,
 ) -> Option<&'static str> {
     (profile == auth::CredentialProfile::WorkerToken
-        && matches!(operation, 0 | 12 | 13 | 16 | 17 | 21 | 24..=27))
+        && matches!(operation, 0 | 12 | 13 | 16 | 17 | 21 | 24 | 27))
     .then_some("worker_token_forbidden")
 }
 

@@ -7745,20 +7745,59 @@ fn sync_and_mint(
     Ok(current)
 }
 
+#[derive(Debug)]
+enum SignedOperationError {
+    Preparation { code: String, message: String },
+    Cloud(cloud::CloudError),
+    Stale,
+}
+
+impl SignedOperationError {
+    fn into_route_error(self) -> (String, String) {
+        match self {
+            Self::Preparation { code, message } => (code, message),
+            Self::Cloud(error) => ("signed_operation_failed".into(), format!("{error:?}")),
+            Self::Stale => (
+                "signed_operation_stale".into(),
+                "operation remained stale after one fresh-head retry".into(),
+            ),
+        }
+    }
+
+    /// These are the gateway preconditions that contradict the completed
+    /// inventory: an object the snapshot described as usable is now absent,
+    /// non-live, or differently typed. Credential, transport, stale-head, and
+    /// other policy failures say nothing about the inventory and must not erase it.
+    fn invalidates_retention_inventory(&self) -> bool {
+        let Self::Cloud(cloud::CloudError::Rejected(409, detail)) = self else {
+            return false;
+        };
+        matches!(
+            detail.trim(),
+            "historical manifest object missing"
+                | "historical manifest is not manifest-typed"
+                | "historical closure member is not live"
+                | "historical closure member is not Chunk or Slab typed"
+                | "migration completion revalidation failed: closure member not live"
+        )
+    }
+}
+
 /// Build and submit a normal signed operation from a verified current chain
-/// and generation. Only a HeadStale response is retried, and only once;
-/// chain-position-bound GC-plan records intentionally do not use this helper.
-fn signed_op_fresh<T, F>(
+/// and generation while retaining the concrete cloud refusal for callers that
+/// must distinguish policy failures from state-integrity failures.
+fn signed_op_fresh_detailed<T, F>(
     state: &EngramState,
     target: &cloud::CloudTarget,
     kf: &keystore::KeystoreFile,
     mut build: F,
-) -> Result<T, (String, String)>
+) -> Result<T, SignedOperationError>
 where
     F: FnMut(&cloud::CloudTarget, &keystore::Keystore) -> Result<T, cloud::CloudError>,
 {
     for attempt in 0..=1 {
-        let current = sync_and_mint(state, target, kf)?;
+        let current = sync_and_mint(state, target, kf)
+            .map_err(|(code, message)| SignedOperationError::Preparation { code, message })?;
         match build(target, &current) {
             Ok(value) => return Ok(value),
             Err(cloud::CloudError::Rejected(status, detail))
@@ -7766,13 +7805,78 @@ where
                     && status == 409
                     && (detail.to_ascii_lowercase().contains("head")
                         || detail.to_ascii_lowercase().contains("stale")) => {}
-            Err(error) => return Err(("signed_operation_failed".into(), format!("{error:?}"))),
+            Err(error) => return Err(SignedOperationError::Cloud(error)),
         }
     }
-    Err((
-        "signed_operation_stale".into(),
-        "operation remained stale after one fresh-head retry".into(),
-    ))
+    Err(SignedOperationError::Stale)
+}
+
+/// Build and submit a normal signed operation from a verified current chain
+/// and generation. Only a HeadStale response is retried, and only once;
+/// chain-position-bound GC-plan records intentionally do not use this helper.
+fn signed_op_fresh<T, F>(
+    state: &EngramState,
+    target: &cloud::CloudTarget,
+    kf: &keystore::KeystoreFile,
+    build: F,
+) -> Result<T, (String, String)>
+where
+    F: FnMut(&cloud::CloudTarget, &keystore::Keystore) -> Result<T, cloud::CloudError>,
+{
+    signed_op_fresh_detailed(state, target, kf, build)
+        .map_err(SignedOperationError::into_route_error)
+}
+
+fn discard_completed_retention_inventory(
+    store: &engram_store::EngramStore,
+    reason: &str,
+) -> Result<(), (String, String)> {
+    let completed = store
+        .gc_preview_walk()
+        .map_err(|error| {
+            (
+                "retention_migration_failed".into(),
+                format!("completed object inventory state read failed: {error}"),
+            )
+        })?
+        .is_some_and(|walk| walk.next_cursor.is_none());
+    if completed {
+        discard_gc_preview_walk(store, GcPreviewWalkOwner::RetentionMigration, reason).map_err(
+            |error| {
+                (
+                    "retention_migration_failed".into(),
+                    format!("completed object inventory cleanup failed: {error}"),
+                )
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn retention_migration_submission_error(
+    store: &engram_store::EngramStore,
+    error: SignedOperationError,
+) -> (String, String) {
+    let invalidates_inventory = error.invalidates_retention_inventory();
+    let (code, message) = error.into_route_error();
+    if invalidates_inventory {
+        if let Err(cleanup) = discard_gc_preview_walk(
+            store,
+            GcPreviewWalkOwner::RetentionMigration,
+            "the gateway rejected objects vouched for by the completed inventory",
+        ) {
+            return (
+                "retention_migration_failed".into(),
+                format!(
+                    "completed object inventory cleanup failed after {code}: {message}: {cleanup}"
+                ),
+            );
+        }
+    }
+    (
+        "retention_migration_failed".into(),
+        format!("{code}: {message}"),
+    )
 }
 
 /// The §7 COMPLETE-intent digest (V18) over the real wire publication:
@@ -9378,6 +9482,10 @@ impl EngramState {
         ) {
             release_inventory_reservation()?;
             if !device_pending {
+                discard_completed_retention_inventory(
+                    store,
+                    "retention migration no longer needs the completed verdict",
+                )?;
                 return Ok(json!({
                     "migration": "not_pending",
                     "registered": 0,
@@ -9398,6 +9506,10 @@ impl EngramState {
                     format!("{code}: {message}"),
                 )
             })?;
+            discard_completed_retention_inventory(
+                store,
+                "retention migration completed from previously registered history",
+            )?;
             return Ok(json!({
                 "migration": "completed",
                 "registered": 0,
@@ -9438,20 +9550,7 @@ impl EngramState {
         )
         .map_err(|error| error.into_route_error("retention_migration_failed"))?;
         let (inventory_rows, _) = match inventory_outcome {
-            GcPreviewWalkOutcome::Complete(rows, page) => {
-                discard_gc_preview_walk(
-                    store,
-                    GcPreviewWalkOwner::RetentionMigration,
-                    "the completed verdict was consumed by retention migration",
-                )
-                .map_err(|error| {
-                    (
-                        "retention_migration_failed".into(),
-                        format!("completed object inventory cleanup failed: {error}"),
-                    )
-                })?;
-                (rows, page)
-            }
+            GcPreviewWalkOutcome::Complete(rows, page) => (rows, page),
             GcPreviewWalkOutcome::Sliced {
                 pages_fetched,
                 cursor,
@@ -9522,7 +9621,7 @@ impl EngramState {
         let mut registered = 0u64;
         if !historical.is_empty() {
             let batch = historical.clone();
-            let result = signed_op_fresh(self, target, kf, |target, current| {
+            let result = signed_op_fresh_detailed(self, target, kf, |target, current| {
                 target.register_historical(
                     current.account_id,
                     current.device_seed,
@@ -9531,17 +9630,12 @@ impl EngramState {
                     &batch,
                 )
             })
-            .map_err(|(code, message)| {
-                (
-                    "retention_migration_failed".into(),
-                    format!("{code}: {message}"),
-                )
-            })?;
+            .map_err(|error| retention_migration_submission_error(store, error))?;
             registered = result["registered"]
                 .as_u64()
                 .unwrap_or(historical.len() as u64);
         }
-        let result = signed_op_fresh(self, target, kf, |target, current| {
+        let result = signed_op_fresh_detailed(self, target, kf, |target, current| {
             target.registration_complete(
                 current.account_id,
                 current.device_seed,
@@ -9549,12 +9643,11 @@ impl EngramState {
                 current.device_pseudonym,
             )
         })
-        .map_err(|(code, message)| {
-            (
-                "retention_migration_failed".into(),
-                format!("{code}: {message}"),
-            )
-        })?;
+        .map_err(|error| retention_migration_submission_error(store, error))?;
+        discard_completed_retention_inventory(
+            store,
+            "retention migration registered and revalidated the completed verdict",
+        )?;
         Ok(json!({
             "migration": "completed",
             "registered": registered,
@@ -20123,6 +20216,110 @@ mod tests {
             "nothing_to_publish"
         );
 
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    fn retention_submission_test_fixture() -> (std::path::PathBuf, EngramState, SimCloud) {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let capture = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+        let store = state.store.as_ref().unwrap();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        cloud.follow_manifest_cas_head();
+
+        for _ in 0..2 {
+            store.clear_dedup_map().unwrap();
+            state.backup_run(&capture).unwrap();
+            state.backup_publish(&cloud.params()).unwrap();
+        }
+        assert_eq!(store.list_published_generations().unwrap().len(), 2);
+
+        store.clear_dedup_map().unwrap();
+        state.backup_run(&capture).unwrap();
+        let inventory = cloud.inventory_object_ids();
+        cloud.set_gc_preview_pages(two_page_gc_preview_inventory(&inventory));
+        (path, state, cloud)
+    }
+
+    #[test]
+    fn authorization_refusal_preserves_completed_migration_inventory() {
+        let (path, state, cloud) = retention_submission_test_fixture();
+        cloud.reject_operation(
+            engram_core::signed_req::Operation::RegisterHistorical as u8,
+            403,
+            r#"{"code":"worker_token_forbidden"}"#,
+        );
+
+        let error = state.backup_publish(&cloud.params()).unwrap_err();
+
+        assert_eq!(error.0, "publish_retention_migration_failed");
+        assert!(error.1.contains("Rejected(403"), "{}", error.1);
+        let persisted = state
+            .store
+            .as_ref()
+            .unwrap()
+            .gc_preview_walk()
+            .unwrap()
+            .expect("authorization says nothing about the completed inventory");
+        assert_eq!(
+            persisted.pages_fetched, 2,
+            "the persisted row must retain both banked pages for resubmission"
+        );
+        let requests_after_refusal = cloud.gc_preview_request_count();
+        cloud.clear_reject_operation();
+
+        let retried = state.backup_publish(&cloud.params()).unwrap();
+
+        assert_eq!(retried["published"], json!(true));
+        assert_eq!(
+            cloud.gc_preview_request_count(),
+            requests_after_refusal,
+            "the retaining migration owner should resubmit without another inventory request"
+        );
+        assert_eq!(
+            state.store.as_ref().unwrap().gc_preview_walk().unwrap(),
+            None,
+            "successful resubmission consumes the banked verdict"
+        );
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn inventory_integrity_refusal_discards_completed_migration_inventory() {
+        let (path, state, cloud) = retention_submission_test_fixture();
+        cloud.reject_operation(
+            engram_core::signed_req::Operation::RegisterHistorical as u8,
+            409,
+            "historical closure member is not live",
+        );
+
+        let error = state.backup_publish(&cloud.params()).unwrap_err();
+
+        assert_eq!(error.0, "publish_retention_migration_failed");
+        assert!(
+            error.1.contains("historical closure member is not live"),
+            "{}",
+            error.1
+        );
+        let store = state.store.as_ref().unwrap();
+        assert_eq!(
+            store.gc_preview_walk().unwrap(),
+            None,
+            "a gateway contradiction of the snapshot must invalidate the walk row"
+        );
+        assert_eq!(
+            store.gc_preview_page_blobs().unwrap().len(),
+            0,
+            "an invalidated verdict must discard its banked pages"
+        );
         drop(cloud);
         drop(state);
         let _ = std::fs::remove_dir_all(path);
