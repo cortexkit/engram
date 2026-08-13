@@ -500,6 +500,10 @@ impl<'a> RunGuard<'a> {
         state
             .active_run
             .store(kind.metric_code(), std::sync::atomic::Ordering::Release);
+        #[cfg(test)]
+        if let Ok(mut acquisitions) = state.run_acquisitions.lock() {
+            acquisitions.push(kind);
+        }
         Ok(guard)
     }
 
@@ -849,6 +853,8 @@ struct EngramState {
     connection_file_path: PathBuf,
     run_slot: std::sync::Mutex<Option<RunKind>>,
     active_run: std::sync::atomic::AtomicU8,
+    #[cfg(test)]
+    run_acquisitions: std::sync::Mutex<Vec<RunKind>>,
     health_cache: std::sync::RwLock<HealthSnapshot>,
     /// Consecutive stale-dedup-plan self-heal recaptures taken without an
     /// intervening successful publish, bounded by
@@ -11972,6 +11978,8 @@ where
         connection_file_path: config.connection_file_path.clone(),
         run_slot: Default::default(),
         active_run: Default::default(),
+        #[cfg(test)]
+        run_acquisitions: Default::default(),
         health_cache: Default::default(),
         in_flight_ops: Default::default(),
         consecutive_stale_dedup_self_heals: Default::default(),
@@ -12453,28 +12461,9 @@ fn gc_preview_walk_due(
         }))
 }
 
-/// Whether this tick should spend its slice on the GC inventory walk.
-///
-/// CAPTURE WINS THE TICK IT IS DUE ON. The walk holds the RunGuard for up to a
-/// full slice budget and the scheduler awaits it, so on a tick where both want
-/// to run the walk parks the capture the daemon exists to perform. This is an
-/// ORDERING problem, not a concurrency one: `RunGuard::acquire` refuses rather
-/// than blocks, and the scheduler treats a `busy` refusal as an ordinary
-/// manual-run collision, so the capture would be dropped SILENTLY rather than
-/// delayed -- roughly one tick in five at a 60s slice on a 300s tick.
-///
-/// Extracted as a predicate so the priority can be asserted directly. Inline in
-/// the loop body it was reachable only by running a daemon, which is how the
-/// inversion survived being diagnosed twice.
-/// Does the scheduler's decision for this tick actually run a capture?
-///
-/// `decide` has THREE arms and only `RunFull` performs work: the tick handler
-/// matches `RunIncrements` together with `Idle` and does nothing, because
-/// increment capture is unimplemented until log-stream capture ships. So a
-/// predicate spelled `!= Idle` claims a capture is coming on battery ticks
-/// where nothing will run -- and anything that yields to that claim yields to
-/// no one. Deferring to a decision, rather than to the work it causes, is the
-/// error this function exists to keep out of its callers.
+/// Whether this tick's scheduler decision actually executes a capture.
+/// `RunIncrements` currently shares the idle handler arm and therefore cannot
+/// claim a guard slice until increment capture is implemented.
 fn capture_will_run(inputs: &engram_core::scheduler::SchedulerInputs) -> bool {
     matches!(
         engram_core::scheduler::decide(inputs),
@@ -12482,16 +12471,78 @@ fn capture_will_run(inputs: &engram_core::scheduler::SchedulerInputs) -> bool {
     )
 }
 
+/// Work that has the next claim on the module run guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SchedulerGuardClaim {
+    Capture,
+    Publish,
+}
+
+/// Arbitration state for work that can be delayed safely behind the resumable
+/// GC inventory walk.
+#[derive(Debug, Default)]
+struct SchedulerGuardPriority {
+    observed_staged_backlog: u64,
+    last_publish_claim_ms: Option<u64>,
+}
+
+impl SchedulerGuardPriority {
+    /// Return the real scheduler work that should claim the guard before the walk.
+    ///
+    /// A capture claims only when `RunFull` will execute and backpressure admits
+    /// it. Publication claims only when the scheduler has staged work and has
+    /// already established that this tick can attempt the drain. Keeping both in
+    /// one predicate prevents a new guard user from being ordered after the walk
+    /// merely because the walk gate did not know about it.
+    ///
+    /// The first publishable backlog observation, and every change in its count,
+    /// claims immediately. A backlog that does not change claims again only once
+    /// per hourly full-capture cadence. The five-minute scheduler therefore gives
+    /// a persistent publication eleven intervening walk opportunities instead of
+    /// yielding forever merely because an unpublished row remains durable.
+    fn claim(
+        &mut self,
+        inputs: &engram_core::scheduler::SchedulerInputs,
+        staged_backlog: u64,
+        can_publish: bool,
+    ) -> Option<SchedulerGuardClaim> {
+        let backlog_changed = staged_backlog != self.observed_staged_backlog;
+        self.observed_staged_backlog = staged_backlog;
+        if staged_backlog == 0 {
+            self.last_publish_claim_ms = None;
+        }
+
+        let publish_claim_due = staged_backlog > 0
+            && can_publish
+            && (backlog_changed
+                || self.last_publish_claim_ms.is_none_or(|last_claim_ms| {
+                    inputs.now_ms.saturating_sub(last_claim_ms) >= engram_core::scheduler::HOURLY_MS
+                }));
+        if publish_claim_due {
+            self.last_publish_claim_ms = Some(inputs.now_ms);
+            return Some(SchedulerGuardClaim::Publish);
+        }
+
+        let capture_admissible = staged_backlog < BACKPRESSURE_CAPTURE_LIMIT;
+        if capture_will_run(inputs) && capture_admissible {
+            return Some(SchedulerGuardClaim::Capture);
+        }
+        None
+    }
+}
+
+/// Whether this tick should spend its guard slice on the GC inventory walk.
+///
+/// Guard-owning scheduler work is chosen first because the walk can resume from
+/// its durable cursor. The upload gate and cloud target still independently
+/// decide whether a walk is possible when no higher-priority claimant exists.
 fn gc_walk_should_run(
     inputs: &engram_core::scheduler::SchedulerInputs,
-    capture_admissible: bool,
+    guard_claim: Option<SchedulerGuardClaim>,
     cloud_configured: bool,
 ) -> bool {
-    if capture_will_run(inputs) && capture_admissible {
-        return false;
-    }
-    // No capture runs on this tick: the walk owns it.
-    cloud_configured
+    guard_claim.is_none()
+        && cloud_configured
         && matches!(
             engram_core::scheduler::upload_gate(inputs),
             engram_core::scheduler::UploadGate::Upload
@@ -12519,6 +12570,7 @@ async fn run_scheduler_gc_d_single_flight(
 async fn scheduler_loop(state: Arc<EngramState>) {
     const SAMPLE_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
     let mut upload_progress = StagedUploadProgress::default();
+    let mut guard_priority = SchedulerGuardPriority::default();
     loop {
         tokio::time::sleep(SAMPLE_EVERY).await;
         // Enrolled + store present, else nothing to schedule.
@@ -12572,28 +12624,28 @@ async fn scheduler_loop(state: Arc<EngramState>) {
         // GC_PREVIEW_COMPLETED_WALK_INTERVAL. The per-tick work limit is the
         // separate GC_PREVIEW_SLICE_BUDGET.
         //
-        // CAPTURE WINS THE TICK IT RUNS ON. The walk holds the RunGuard for up
-        // to a full slice budget, and it is awaited here -- so on a tick where
-        // both want to run, the walk parks the capture the daemon exists to
-        // perform. Ordering, not concurrency: `RunGuard::acquire` refuses rather
-        // than blocks, and the scheduler swallows a `busy` refusal as an ordinary
-        // manual-run collision, so the capture would be dropped silently rather
-        // than delayed. Deferring the walk costs one slice on an hourly boundary;
-        // the walk resumes from its durable cursor on the very next tick.
+        // REAL GUARD WORK WINS ITS PRIORITY TICK. Both capture and publication
+        // need the same RunGuard held by an inventory slice. Capture claims only
+        // when `RunFull` will execute and backpressure admits it. Publication
+        // claims when staged work is publishable and its fairness cadence is due.
+        // The walk then yields before taking the guard, rather than making the
+        // higher-priority operation depend on winning a contention race later in
+        // the tick.
         //
-        // The predicate is `capture_will_run`, not "the scheduler has an
-        // opinion": yielding to a decision that performs no work is pure loss.
-        // Sweep stale staged generations, then read the backlog, then decide who
-        // owns this tick. THE INVARIANT IS THE ORDER, NOT THE POSITION: the sweep
-        // DELETES generations, so a count taken before it is systematically too
-        // high, and the gate below would then surrender the tick to a capture the
-        // sweep was about to unblock -- the same inversion this fix removes, with
-        // the sign flipped, visible only on ticks where a sweep removes something.
-        // Whoever moves either of these must move BOTH, in this order.
+        // Publication cannot claim every tick merely because one staged row
+        // remains: a cloud outage would then prevent the inventory from ever
+        // completing and no GC sweep could be proposed. A new or changed backlog
+        // claims immediately; an unchanged backlog receives another guaranteed
+        // pre-walk attempt once per hourly capture cadence. On the intervening
+        // eleven five-minute ticks the durable walk may advance, while the drain
+        // still gets its ordinary post-walk attempt. This trades immediate
+        // pre-walk retries during a persistent publish failure for bounded walk
+        // progress, without weakening the three-generation capture backpressure.
         //
-        // Sweeping here rather than after the gate is safe: same function, same
-        // tick, `state` already in scope, and the call is synchronous SQLite
-        // either way -- position changes, blocking character does not.
+        // Sweep stale staged generations, then read the backlog, then arbitrate.
+        // The sweep deletes generations, so a count taken before it can claim for
+        // work that no longer exists. Keep the sweep and count together in this
+        // order.
         if let (Some(store), Some(kf)) = (state.store.as_ref(), state.keystore.as_ref()) {
             state.sweep_stale_generations(store, kf);
         }
@@ -12602,27 +12654,45 @@ async fn scheduler_loop(state: Arc<EngramState>) {
             .as_ref()
             .and_then(|s| s.unpublished_count().ok())
             .unwrap_or(0);
-        let capture_admissible = staged_backlog < BACKPRESSURE_CAPTURE_LIMIT;
-        // A capture DUE is not a capture that RUNS. `decide` says the cadence
-        // wants one; the backpressure gate says whether one can happen. During a
-        // publish outage the backlog pins at the limit, so a capture is due on
-        // every tick and admissible on none -- and a gate that reads only the
-        // decision hands the tick to a capture that cannot execute, forever. That
-        // cost 18 consecutive deferrals and 90 minutes of walk starvation on
-        // 2026-08-11, on an account whose full walk takes ~2.6 hours: not a delay,
-        // a permanent block for as long as the outage lasts.
-        if capture_will_run(&inputs) && capture_admissible {
-            // Named rather than silent: a walk that stops progressing for an hour
-            // is otherwise indistinguishable from one that wedged, which is the
-            // ambiguity that cost a process sample to resolve today.
+        // Establish publication eligibility before choosing a guard owner. The
+        // same result drives the later drain; computing a second version after
+        // the walk would let arbitration and execution disagree about whether
+        // publication was real work on this tick.
+        let metered = !matches!(
+            engram_core::scheduler::upload_gate(&inputs),
+            engram_core::scheduler::UploadGate::Upload
+        );
+        let (can_publish, publish_blocker) = if metered {
+            (
+                false,
+                Some("the network is metered and metered uploads are not opted in".to_string()),
+            )
+        } else {
+            match cloud_target(&json!({})).zip(state.enrollment()) {
+                None => (false, Some("no cloud target is configured".to_string())),
+                Some((target, ks)) => match target.ensure_worker_token(&ks) {
+                    Ok(_) => (true, None),
+                    Err(error) => (
+                        false,
+                        Some(format!("no worker token could be minted: {error:?}")),
+                    ),
+                },
+            }
+        };
+        let guard_claim = guard_priority.claim(&inputs, staged_backlog, can_publish);
+        if let Some(claim) = guard_claim {
             eprintln!(
-                "engram scheduler: GC inventory slice deferred -- a capture is due \
-                 on this tick and holds priority; the walk resumes next tick"
+                "engram scheduler: GC inventory slice deferred -- {} holds guard priority; \
+                 the durable walk resumes on a later tick",
+                match claim {
+                    SchedulerGuardClaim::Capture => "a capture that will run",
+                    SchedulerGuardClaim::Publish => "a staged publication attempt",
+                }
             );
         }
         if gc_walk_should_run(
             &inputs,
-            capture_admissible,
+            guard_claim,
             cloud_target(&json!({"phase":"d"})).is_some(),
         ) {
             let task_present = state.gc_d_task.lock().await.is_some();
@@ -12723,14 +12793,6 @@ async fn scheduler_loop(state: Arc<EngramState>) {
             // once the backlog reaches the cap, capture stops too and even
             // the "captures are still running" liveness signal disappears.
             // A publish path that halts must name its reason somewhere.
-            let metered = !matches!(
-                engram_core::scheduler::upload_gate(&inputs),
-                engram_core::scheduler::UploadGate::Upload
-            );
-            let credential = cloud_target(&json!({}))
-                .zip(state.enrollment())
-                .map(|(target, ks)| target.ensure_worker_token(&ks));
-            let can_publish = !metered && matches!(credential, Some(Ok(_)));
             if !can_publish {
                 // Rate-limited to once per hour: this fires every tick while
                 // the condition holds, and an unthrottled line would bury the
@@ -12743,17 +12805,9 @@ async fn scheduler_loop(state: Arc<EngramState>) {
                     state
                         .last_drain_skip_log
                         .store(now_ms, std::sync::atomic::Ordering::Release);
-                    let why = if metered {
-                        "the network is metered and metered uploads are not opted in".to_string()
-                    } else {
-                        match &credential {
-                            None => "no cloud target is configured".to_string(),
-                            Some(Err(error)) => {
-                                format!("no worker token could be minted: {error:?}")
-                            }
-                            Some(Ok(_)) => unreachable!("can_publish would be true"),
-                        }
-                    };
+                    let why = publish_blocker
+                        .as_deref()
+                        .unwrap_or("publication eligibility changed unexpectedly");
                     eprintln!(
                         "engram scheduler: {staged_backlog} staged generation(s) cannot \
                          publish — {why}"
@@ -15131,6 +15185,9 @@ mod tests {
             last_any_capture_ms: last_capture_ms,
             event_trigger_pending: false,
         };
+        let claim = |inputs: &engram_core::scheduler::SchedulerInputs, staged_backlog| {
+            SchedulerGuardPriority::default().claim(inputs, staged_backlog, false)
+        };
 
         // ARM 1 -- Idle. CONTROL: no capture due, the walk runs. Without this
         // arm a predicate that always returns false would pass.
@@ -15143,7 +15200,7 @@ mod tests {
             "fixture precondition: this tick must decide Idle"
         );
         assert!(
-            gc_walk_should_run(&idle_tick, true, true),
+            gc_walk_should_run(&idle_tick, claim(&idle_tick, 0), true),
             "CONTROL: with no capture due the walk owns the tick"
         );
 
@@ -15158,7 +15215,7 @@ mod tests {
             "fixture precondition: this tick must decide RunFull"
         );
         assert!(
-            !gc_walk_should_run(&full_tick, true, true),
+            !gc_walk_should_run(&full_tick, claim(&full_tick, 0), true),
             "THE PRIORITY: a running capture takes the tick, because the walk \
              would hold the guard and the capture's refusal is swallowed as routine"
         );
@@ -15177,7 +15234,7 @@ mod tests {
             "fixture precondition: this tick must decide RunIncrements"
         );
         assert!(
-            gc_walk_should_run(&increment_tick, true, true),
+            gc_walk_should_run(&increment_tick, claim(&increment_tick, 0), true),
             "an increment decision performs no capture, so the walk keeps the \
              tick: deferring to work that does not happen is pure loss"
         );
@@ -15195,7 +15252,11 @@ mod tests {
         // arm that fails when the gate forgets to ask whether the capture can
         // actually happen.
         assert!(
-            gc_walk_should_run(&full_tick, false, true),
+            gc_walk_should_run(
+                &full_tick,
+                claim(&full_tick, BACKPRESSURE_CAPTURE_LIMIT),
+                true,
+            ),
             "DUE BUT BLOCKED: a capture the backpressure gate refuses cannot \
              claim the tick, or an outage starves the walk indefinitely"
         );
@@ -15203,8 +15264,214 @@ mod tests {
         // And the cloud gate still governs when no capture competes: a walk
         // needs a cloud target regardless of priority.
         assert!(
-            !gc_walk_should_run(&idle_tick, true, false),
+            !gc_walk_should_run(&idle_tick, claim(&idle_tick, 0), false),
             "no cloud target means no walk, priority or not"
+        );
+    }
+
+    /// A normal account stages and publishes roughly once per hour, while the
+    /// scheduler samples every five minutes. The publication tick yields one
+    /// inventory slice; after the drain empties the backlog, the next five-minute
+    /// tick must reacquire the guard and advance the durable walk counters.
+    #[tokio::test]
+    async fn hourly_publish_tick_yields_then_walk_reacquires_and_advances() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        let capture = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+        for _ in 0..BACKPRESSURE_CAPTURE_LIMIT {
+            state.backup_run(&capture).unwrap();
+            state.store.as_ref().unwrap().clear_dedup_map().unwrap();
+        }
+        let generations = state
+            .store
+            .as_ref()
+            .unwrap()
+            .list_unpublished_generations()
+            .unwrap();
+        assert_eq!(
+            generations.len() as u64,
+            BACKPRESSURE_CAPTURE_LIMIT,
+            "fixture must reproduce the three-generation backpressure state"
+        );
+        cloud.set_head(
+            ks.device_pseudonym,
+            generations[generations.len() - 2].commit_hash,
+        );
+        // The newest plan cannot be reserved and is therefore skipped by the
+        // drain; the scheduler continues with the next viable generation,
+        // emptying this three-row fixture during the tick.
+        cloud.queue_reservation_state(3);
+
+        let store = state.store.as_ref().unwrap();
+        let first_clock = std::cell::Cell::new(0u64);
+        let first_slice = gc_preview_pages_with(
+            store,
+            GcPreviewWalkOwner::Scheduler,
+            GcPreviewWalkLimits {
+                slice_budget: std::time::Duration::from_millis(10),
+                page_cap: 8,
+            },
+            |cursor, previous| {
+                first_clock.set(first_clock.get().saturating_add(6));
+                Ok(linear_gc_preview_test_page(
+                    cursor, previous, 5, 4, [0xD4; 32],
+                ))
+            },
+            || std::time::Duration::from_millis(first_clock.get()),
+        )
+        .unwrap();
+        assert!(matches!(first_slice, GcPreviewWalkOutcome::Sliced { .. }));
+        let before_publish = store
+            .gc_preview_walk()
+            .unwrap()
+            .expect("the inventory walk must have a durable cursor");
+
+        let now_ms = 10 * engram_core::scheduler::HOURLY_MS;
+        let idle_tick = engram_core::scheduler::SchedulerInputs {
+            now_ms,
+            on_ac: true,
+            network_metered: false,
+            metered_upload_optin: false,
+            last_full_capture_ms: now_ms - 60_000,
+            last_any_capture_ms: now_ms - 60_000,
+            event_trigger_pending: false,
+        };
+        let mut priority = SchedulerGuardPriority::default();
+        let publish_claim = priority.claim(&idle_tick, BACKPRESSURE_CAPTURE_LIMIT, true);
+        assert_eq!(publish_claim, Some(SchedulerGuardClaim::Publish));
+        assert!(
+            !gc_walk_should_run(&idle_tick, publish_claim, true),
+            "a staged publication must defer the resumable inventory slice"
+        );
+        assert_eq!(
+            store.gc_preview_walk().unwrap().unwrap(),
+            before_publish,
+            "deferral must leave the durable walk untouched"
+        );
+
+        state.run_acquisitions.lock().unwrap().clear();
+        let state = Arc::new(state);
+        drain_staged_backlog(Arc::clone(&state), cloud.params()).await;
+        assert!(
+            state
+                .run_acquisitions
+                .lock()
+                .unwrap()
+                .contains(&RunKind::Publish),
+            "the backlog drain must actually acquire the publication guard"
+        );
+        assert_eq!(
+            state.store.as_ref().unwrap().unpublished_count().unwrap(),
+            0,
+            "the publish effect must drain the staged backlog"
+        );
+
+        let next_tick = engram_core::scheduler::SchedulerInputs {
+            now_ms: now_ms + 5 * 60 * 1000,
+            ..idle_tick
+        };
+        let next_claim = priority.claim(&next_tick, 0, true);
+        assert!(
+            gc_walk_should_run(&next_tick, next_claim, true),
+            "the first tick after the drain must return the slice to the walk"
+        );
+        let walk_guard = RunGuard::acquire(&state, RunKind::GarbageCollection)
+            .expect("the recovered inventory walk must reacquire the guard");
+        assert_eq!(
+            state
+                .run_slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref(),
+            Some(&RunKind::GarbageCollection),
+            "the reacquired slot must belong to the inventory walk"
+        );
+        let second_clock = std::cell::Cell::new(0u64);
+        let second_slice = gc_preview_pages_with(
+            state.store.as_ref().unwrap(),
+            GcPreviewWalkOwner::Scheduler,
+            GcPreviewWalkLimits {
+                slice_budget: std::time::Duration::from_millis(10),
+                page_cap: 8,
+            },
+            |cursor, previous| {
+                second_clock.set(second_clock.get().saturating_add(6));
+                Ok(linear_gc_preview_test_page(
+                    cursor, previous, 5, 4, [0xD4; 32],
+                ))
+            },
+            || std::time::Duration::from_millis(second_clock.get()),
+        )
+        .unwrap();
+        assert!(matches!(second_slice, GcPreviewWalkOutcome::Sliced { .. }));
+        let after_recovery = state
+            .store
+            .as_ref()
+            .unwrap()
+            .gc_preview_walk()
+            .unwrap()
+            .expect("the resumed walk remains durable");
+        assert!(
+            after_recovery.pages_fetched > before_publish.pages_fetched
+                && after_recovery.elapsed_ms > before_publish.elapsed_ms
+                && after_recovery.updated_at_ms >= before_publish.updated_at_ms,
+            "within one slice budget the recovered walk must advance its own counters"
+        );
+        drop(walk_guard);
+
+        drop(state);
+        drop(cloud);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// The scheduler ticks every five minutes while healthy accounts normally
+    /// publish on the hourly full-capture cadence. A persistent staged row gets
+    /// an immediate publication claim and an hourly retry, leaving eleven walk
+    /// slices between claims instead of turning durable backlog into permanent
+    /// walk starvation.
+    #[test]
+    fn hourly_publish_cadence_leaves_walk_slices_between_claims() {
+        let hour_ms = engram_core::scheduler::HOURLY_MS;
+        let mut priority = SchedulerGuardPriority::default();
+        let base = engram_core::scheduler::SchedulerInputs {
+            now_ms: 10 * hour_ms,
+            on_ac: true,
+            network_metered: false,
+            metered_upload_optin: false,
+            last_full_capture_ms: 10 * hour_ms - 60_000,
+            last_any_capture_ms: 10 * hour_ms - 60_000,
+            event_trigger_pending: false,
+        };
+
+        assert_eq!(
+            priority.claim(&base, 1, true),
+            Some(SchedulerGuardClaim::Publish),
+            "new staged work must get an immediate publication attempt"
+        );
+        for tick in 1..12 {
+            let inputs = engram_core::scheduler::SchedulerInputs {
+                now_ms: base.now_ms + tick * 5 * 60 * 1000,
+                ..base
+            };
+            let claim = priority.claim(&inputs, 1, true);
+            assert!(
+                gc_walk_should_run(&inputs, claim, true),
+                "unchanged backlog must leave five-minute walk slice {tick} available"
+            );
+        }
+        let hourly_retry = engram_core::scheduler::SchedulerInputs {
+            now_ms: base.now_ms + hour_ms,
+            ..base
+        };
+        assert_eq!(
+            priority.claim(&hourly_retry, 1, true),
+            Some(SchedulerGuardClaim::Publish),
+            "persistent staged work must retry at the realistic hourly publish cadence"
         );
     }
 
@@ -23021,6 +23288,7 @@ mod tests {
                 connection_file_path,
                 run_slot: Default::default(),
                 active_run: Default::default(),
+                run_acquisitions: Default::default(),
                 health_cache: Default::default(),
                 in_flight_ops: Default::default(),
                 consecutive_stale_dedup_self_heals: Default::default(),
