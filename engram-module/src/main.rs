@@ -475,6 +475,24 @@ struct RunGuard<'a> {
 
 impl<'a> RunGuard<'a> {
     fn acquire(state: &'a EngramState, kind: RunKind) -> Result<Self, (String, String)> {
+        Self::acquire_inner(state, kind, None)
+    }
+
+    /// Acquire the run slot with the grant issued for this scheduler publication.
+    /// Matching the run kind alone is insufficient: a manual `backup.publish` also
+    /// has kind `Publish`, but must not use the scheduler's reserved acquisition.
+    fn acquire_reserved(
+        state: &'a EngramState,
+        grant: &RunPriorityGrant,
+    ) -> Result<Self, (String, String)> {
+        Self::acquire_inner(state, grant.kind, Some(grant))
+    }
+
+    fn acquire_inner(
+        state: &'a EngramState,
+        kind: RunKind,
+        grant: Option<&RunPriorityGrant>,
+    ) -> Result<Self, (String, String)> {
         // The claim and the guard that releases it are constructed together, so
         // no code can run between writing the slot and owning the Drop that
         // clears it. Nothing fallible sits there today; this removes the
@@ -486,11 +504,21 @@ impl<'a> RunGuard<'a> {
                 .run_priority
                 .lock()
                 .map_err(|_| ("busy".into(), "run priority is poisoned".into()))?;
-            if priority.is_some_and(|reserved| reserved != kind) {
-                return Err((
-                    "busy".into(),
-                    "a higher-priority scheduler run is waiting for the guard".into(),
-                ));
+            match (priority.as_ref(), grant) {
+                (None, None) => {}
+                (Some(reserved), Some(presented)) if reserved.matches(presented) => {}
+                (Some(_), None) => {
+                    return Err((
+                        "busy".into(),
+                        "a higher-priority scheduler run is waiting for the guard".into(),
+                    ));
+                }
+                _ => {
+                    return Err((
+                        "busy".into(),
+                        "the scheduler run no longer owns guard priority".into(),
+                    ));
+                }
             }
             let mut slot = state
                 .run_slot
@@ -526,6 +554,21 @@ impl<'a> RunGuard<'a> {
     }
 }
 
+/// Identity-bearing token for a scheduler's reserved run-guard acquisition.
+/// Matching the run kind and identity ensures that only the scheduler that
+/// created the reservation can use it.
+#[derive(Clone)]
+struct RunPriorityGrant {
+    kind: RunKind,
+    identity: std::sync::Arc<()>,
+}
+
+impl RunPriorityGrant {
+    fn matches(&self, presented: &Self) -> bool {
+        self.kind == presented.kind && std::sync::Arc::ptr_eq(&self.identity, &presented.identity)
+    }
+}
+
 /// Keeps lower-priority acquisitions out of the handoff window between a
 /// resident GC slice releasing the run guard and a claimed publication taking
 /// it. The reservation does not interrupt the current holder; it only governs
@@ -536,8 +579,8 @@ impl<'a> RunGuard<'a> {
 /// await. Reserving at the acquisition site closes that race for every re-arm,
 /// rather than relying on one caller's body order.
 struct RunPriorityReservation<'a> {
-    priority: &'a std::sync::Mutex<Option<RunKind>>,
-    kind: RunKind,
+    priority: &'a std::sync::Mutex<Option<RunPriorityGrant>>,
+    grant: RunPriorityGrant,
 }
 
 impl<'a> RunPriorityReservation<'a> {
@@ -546,24 +589,35 @@ impl<'a> RunPriorityReservation<'a> {
             .run_priority
             .lock()
             .map_err(|_| ("busy".into(), "run priority is poisoned".into()))?;
-        if priority.is_some_and(|reserved| reserved != kind) {
+        if priority.is_some() {
             return Err((
                 "busy".into(),
                 "another scheduler run already owns guard priority".into(),
             ));
         }
-        *priority = Some(kind);
+        let grant = RunPriorityGrant {
+            kind,
+            identity: std::sync::Arc::new(()),
+        };
+        *priority = Some(grant.clone());
         Ok(Self {
             priority: &state.run_priority,
-            kind,
+            grant,
         })
+    }
+
+    fn grant(&self) -> RunPriorityGrant {
+        self.grant.clone()
     }
 }
 
 impl Drop for RunPriorityReservation<'_> {
     fn drop(&mut self) {
         if let Ok(mut priority) = self.priority.lock() {
-            if *priority == Some(self.kind) {
+            if priority
+                .as_ref()
+                .is_some_and(|reserved| reserved.matches(&self.grant))
+            {
                 *priority = None;
             }
         }
@@ -911,7 +965,7 @@ struct EngramState {
     /// A scheduler claim reserves the next acquisition without disturbing the
     /// current holder. `RunGuard::acquire` reads this under the same lock order
     /// on every path, so a GC re-arm cannot race through the handoff window.
-    run_priority: std::sync::Mutex<Option<RunKind>>,
+    run_priority: std::sync::Mutex<Option<RunPriorityGrant>>,
     active_run: std::sync::atomic::AtomicU8,
     #[cfg(test)]
     run_acquisitions: std::sync::Mutex<Vec<RunKind>>,
@@ -8169,7 +8223,18 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
-        let _guard = RunGuard::acquire(self, RunKind::Publish)?;
+        self.backup_publish_with_grant(params, None)
+    }
+
+    fn backup_publish_with_grant(
+        &self,
+        params: &serde_json::Value,
+        grant: Option<&RunPriorityGrant>,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let _guard = match grant {
+            Some(grant) => RunGuard::acquire_reserved(self, grant)?,
+            None => RunGuard::acquire(self, RunKind::Publish)?,
+        };
         let result = self.backup_publish_inner(params);
         self.refresh_health_cache();
         result
@@ -12386,7 +12451,11 @@ impl StagedUploadProgress {
 /// snapshot while continuing past plans that delete themselves as unpublishable.
 /// Keeping the walk here makes the queue progress rule directly testable without
 /// waiting for the five-minute ticker.
-async fn drain_staged_backlog(state: Arc<EngramState>, publish_params: serde_json::Value) {
+async fn drain_staged_backlog(
+    state: Arc<EngramState>,
+    publish_params: serde_json::Value,
+    grant: Option<RunPriorityGrant>,
+) {
     let unpublished = state
         .store
         .as_ref()
@@ -12401,8 +12470,11 @@ async fn drain_staged_backlog(state: Arc<EngramState>, publish_params: serde_jso
         let seq = row.device_seq;
         let mut params = publish_params.clone();
         params["generation"] = json!(seq);
-        let outcome =
-            tokio::task::spawn_blocking(move || drain_state.backup_publish(&params)).await;
+        let publish_grant = grant.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            drain_state.backup_publish_with_grant(&params, publish_grant.as_ref())
+        })
+        .await;
         match outcome {
             Ok(Ok(response)) => {
                 eprintln!(
@@ -12929,7 +13001,11 @@ async fn scheduler_loop_with_params(
                 // so the drain continues past typed stale_dedup_plan failures
                 // after their existing self-heal removes the broken generation.
                 // A successful publish or any transient failure stops this tick.
-                drain_staged_backlog(Arc::clone(&state), scheduler_params.clone()).await;
+                let publish_grant = publish_reservation
+                    .as_ref()
+                    .map(RunPriorityReservation::grant);
+                drain_staged_backlog(Arc::clone(&state), scheduler_params.clone(), publish_grant)
+                    .await;
             }
             // Re-check after draining: capture stays gated at >=3 (backpressure
             // against an unbounded staging pile). Below that, fall through to
@@ -15491,14 +15567,24 @@ mod tests {
         tokio::time::advance(std::time::Duration::from_secs(5 * 60)).await;
 
         for _ in 0..10_000 {
-            if *state.run_priority.lock().unwrap() == Some(RunKind::Publish) {
+            if state
+                .run_priority
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|grant| grant.kind == RunKind::Publish)
+            {
                 break;
             }
             tokio::task::yield_now().await;
         }
-        assert_eq!(
-            *state.run_priority.lock().unwrap(),
-            Some(RunKind::Publish),
+        assert!(
+            state
+                .run_priority
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|grant| grant.kind == RunKind::Publish),
             "the spawned production loop must reserve publication before awaiting the resident slice"
         );
         assert_eq!(
@@ -15513,6 +15599,25 @@ mod tests {
                 .unwrap()
                 .contains(&RunKind::Publish),
             "publication cannot acquire until the current page finishes"
+        );
+
+        let manual_params = cloud.params();
+        let reservation_requests_before = cloud.reservation_request_count();
+        let _ = state.backup_publish(&manual_params);
+        assert_eq!(
+            state.run_acquisitions.lock().unwrap().as_slice(),
+            [RunKind::GarbageCollection],
+            "a non-scheduler backup.publish must not acquire while the resident GC guard is held"
+        );
+        assert_eq!(
+            state.store.as_ref().unwrap().unpublished_count().unwrap(),
+            BACKPRESSURE_CAPTURE_LIMIT,
+            "the refused non-scheduler caller must leave all staged generations unpublished"
+        );
+        assert_eq!(
+            cloud.reservation_request_count(),
+            reservation_requests_before,
+            "the refused non-scheduler caller must not reach cloud publication"
         );
 
         finish_page_tx.send(()).unwrap();
@@ -15630,18 +15735,6 @@ mod tests {
             );
             tokio::task::yield_now().await;
         }
-        let _priority = RunPriorityReservation::reserve(&state, RunKind::Publish)
-            .expect("the isolated mutation arm must reserve publication");
-        let raced_gc = match RunGuard::acquire(&state, RunKind::GarbageCollection) {
-            Ok(_) => panic!("the publication reservation must refuse a GC re-arm"),
-            Err(error) => error,
-        };
-        assert!(
-            raced_gc.1.contains("higher-priority scheduler run"),
-            "the acquisition-site race fence must name why GC cannot re-arm: {raced_gc:?}"
-        );
-        drop(_priority);
-
         scheduler.abort();
         let _ = scheduler.await;
         drop(state);
@@ -22391,7 +22484,7 @@ mod tests {
         cloud.queue_reservation_state(3);
         cloud.set_head(ks.device_pseudonym, generations[1].commit_hash);
         let state = Arc::new(state);
-        drain_staged_backlog(Arc::clone(&state), cloud.params()).await;
+        drain_staged_backlog(Arc::clone(&state), cloud.params(), None).await;
 
         let reservations = cloud.reservations.lock().unwrap();
         assert_eq!(
@@ -22748,7 +22841,7 @@ mod tests {
 
         cloud.follow_manifest_cas_head();
         let state = Arc::new(state);
-        drain_staged_backlog(Arc::clone(&state), cloud.params()).await;
+        drain_staged_backlog(Arc::clone(&state), cloud.params(), None).await;
 
         let store = state.store.as_ref().unwrap();
         let published = store
@@ -22862,6 +22955,55 @@ mod tests {
 
         assert_eq!(attempts, 3);
         assert_eq!(live, std::collections::BTreeSet::from([[0xCC; 16]]));
+    }
+
+    #[test]
+    fn scheduler_publish_grant_is_scoped_to_the_scheduler_caller() {
+        let state = EngramState::default();
+        let reservation = RunPriorityReservation::reserve(&state, RunKind::Publish)
+            .expect("scheduler publication reserves the next acquisition");
+
+        let _ = state.backup_publish(&json!({}));
+        assert!(
+            state.run_acquisitions.lock().unwrap().is_empty(),
+            "a plain backup.publish must not consume a scheduler-only grant"
+        );
+        assert_eq!(
+            state.active_run.load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "the refused plain caller must not install a publish guard"
+        );
+
+        let scheduler_grant = reservation.grant();
+        let scheduler_guard = match RunGuard::acquire_reserved(&state, &scheduler_grant) {
+            Ok(guard) => guard,
+            Err(error) => {
+                panic!("the scheduler caller presenting the exact grant acquires: {error:?}")
+            }
+        };
+        assert_eq!(
+            state.active_run.load(std::sync::atomic::Ordering::Acquire),
+            RunKind::Publish.metric_code(),
+            "the granted acquisition must install the observable publish guard"
+        );
+        drop(scheduler_guard);
+        drop(reservation);
+    }
+
+    #[test]
+    fn publish_reservation_refuses_a_gc_rearm() {
+        let state = EngramState::default();
+        let _reservation = RunPriorityReservation::reserve(&state, RunKind::Publish)
+            .expect("scheduler publication reserves the next acquisition");
+
+        let raced_gc = match RunGuard::acquire(&state, RunKind::GarbageCollection) {
+            Ok(_) => panic!("the publication reservation must refuse a GC re-arm"),
+            Err(error) => error,
+        };
+        assert!(
+            raced_gc.1.contains("higher-priority scheduler run"),
+            "the acquisition-site race fence must name why GC cannot re-arm: {raced_gc:?}"
+        );
     }
 
     #[test]
