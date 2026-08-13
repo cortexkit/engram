@@ -8049,40 +8049,36 @@ impl EngramState {
         &self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, (String, String)> {
-        // The guard refusal is latched too, and this is the reason `?` is not
-        // used here: `RunGuard::acquire(...)?` would return BEFORE the latch
-        // below, so a capture refused for `busy` would leave no record. That is
-        // not hypothetical -- the GC inventory slice holds this guard for ~60s
-        // of every 300s tick, so a scheduled capture colliding with a walk is a
-        // routine event that would vanish.
+        // Keep acquisition and execution converged on the terminal funnel below.
+        // Only the guard holder has a capture outcome to report: a `busy` caller
+        // did no pipeline work, so recording its refusal would overwrite the live
+        // phase and previous outcome of the run that actually owns the device.
+        // The guard result remains bound through the funnel so recording cannot
+        // drift back into individual `_inner` branches as new early returns appear.
         //
-        // The wider point, and the reason the previous alarm failed: a latch the
-        // control flow can leave without passing is a CONVENTION. Only a latch
-        // every exit must cross is a mechanism, and `?` is exactly how an exit
-        // gets added without anyone noticing it skipped one.
-        // Bind the guard for the whole body rather than only the inner call:
-        // the latch write and the health refresh below must both happen under
-        // it, exactly as they did when this function used `?`. A match arm would
-        // drop the guard at its own end and leave both unguarded.
+        // Bind the guard for the whole body rather than only the inner call: the
+        // latch write and health refresh must happen before a successful claim is
+        // released. A match arm would drop the guard at its own end and leave both
+        // unguarded.
         let guard = RunGuard::acquire(self, RunKind::Backup);
         let result = match &guard {
             Ok(_) => self.backup_run_inner(params),
             Err(refusal) => Err(refusal.clone()),
         };
-        // EVERY capture attempt is latched HERE, at the one line all of them
-        // return through, rather than at the sites that happen to be about
-        // failure. The predecessor alarm had a single writer (invalid
-        // descriptors) and a name covering the whole category, so a dedup
-        // refusal that halted this box for eleven hours returned straight past
-        // it while backup.status reported captureRefusal: null. Latching at the
-        // funnel makes a future early return in `_inner` structurally unable to
-        // skip the record.
+        // Every capture that acquired the guard is latched HERE, at the one line
+        // all `_inner` exits return through, rather than at the sites that happen
+        // to be about failure. The predecessor alarm had a single writer (invalid
+        // descriptors) and a name covering the whole category, so a dedup refusal
+        // that halted this box for eleven hours returned straight past it while
+        // backup.status reported captureRefusal: null. Latching at the funnel
+        // makes a future early return in `_inner` structurally unable to skip the
+        // record without letting a caller that never ran clobber the owner.
         //
         // Successes are latched too. The diagnostic hole was never "which
         // failure" -- it was that a stale generation count could not separate
         // IDLE from HALTED from LOOP-DEAD. A recorded attempt is the positive
         // signal that the loop RAN, so silence becomes the loudest state.
-        if let Some(store) = self.store.as_ref() {
+        if let (Ok(_), Some(store)) = (&guard, self.store.as_ref()) {
             let (code, detail) = match &result {
                 Ok(_) => (None, None),
                 Err((code, message)) => (Some(code.as_str()), Some(message.as_str())),
@@ -8094,8 +8090,8 @@ impl EngramState {
                 eprintln!("engram: capture attempt latch write failed: {error}");
             }
         }
-        // Health serves from a cache (never a store read on the probe
-        // lane); fold this run's outcome in while we still hold the guard.
+        // Health serves from a cache (never a store read on the probe lane);
+        // fold the observable latch state in before releasing a successful claim.
         self.refresh_health_cache();
         drop(guard);
         result
@@ -14845,55 +14841,57 @@ mod tests {
     /// sat unread in a log for eleven hours; and an unknown code must fail
     /// TOWARD alarm, because an unknown code reading as routine is that same
     /// failure reborn.
-    /// A capture refused because another run holds the guard must still be
-    /// recorded. This is the arm that `?` silently skipped: the guard refusal
-    /// returned before the latch, so a capture colliding with a GC inventory
-    /// slice -- which holds the guard ~60s of every 300s tick -- left no trace.
-    ///
-    /// The control arm is what makes it meaningful: the SAME fixture must latch
-    /// a normal attempt, or this test would pass against a build that latched
-    /// nothing at all and simply never reached the assertion.
+    /// A caller refused by the run guard did not execute the capture pipeline and
+    /// therefore cannot replace the state of the capture that owns the guard.
     #[test]
-    fn a_capture_refused_for_busy_is_still_latched() {
+    fn busy_refusal_preserves_running_capture_latch() {
         let (path, state) = ceremony_test_state();
         state.enroll(&json!({"localOnly": true})).unwrap();
+        let store = state.store.as_ref().expect("fixture store");
 
-        // Control: an ordinary attempt latches.
-        let _ = state.backup_run(&json!({"captureOnly": true}));
-        let control = state
-            .store
-            .as_ref()
-            .unwrap()
+        store
+            .record_capture_attempt(Some("dedup_map_unreadable"), Some("slabs unresolvable"))
+            .expect("seed the previous capture outcome");
+        let held =
+            RunGuard::acquire(&state, RunKind::Backup).expect("actor A must own the capture guard");
+        store
+            .record_capture_phase("capturing")
+            .expect("record actor A's live phase");
+        let while_running = store.capture_attempt().unwrap().expect("running latch row");
+
+        let _refused = state.backup_run(&json!({"captureOnly": true}));
+
+        let after_refusal = store
             .capture_attempt()
             .unwrap()
-            .expect("control: an ordinary attempt must latch");
-        let control_at = control.attempted_at;
-
-        // Hold the guard, exactly as a GC slice does, and attempt a capture.
-        let held = RunGuard::acquire(&state, RunKind::GarbageCollection)
-            .expect("the fixture must be able to take the guard");
-        let refusal = state.backup_run(&json!({"captureOnly": true}));
-        drop(held);
-
-        let (code, _) = refusal.expect_err("a held guard must refuse the capture");
-        assert_eq!(code, "busy", "the refusal must be the guard's");
-        let row = state
-            .store
-            .as_ref()
-            .unwrap()
-            .capture_attempt()
-            .unwrap()
-            .expect("a row must exist");
+            .expect("surviving latch row");
         assert_eq!(
-            row.outcome_code.as_deref(),
-            Some("busy"),
-            "the guard refusal must be latched, not skipped by an early return"
+            after_refusal.outcome_code, while_running.outcome_code,
+            "a caller that captured nothing must not replace the owner's outcome"
         );
-        assert!(
-            row.attempted_at >= control_at,
-            "the busy attempt must supersede the control rather than leaving it in place"
+        assert_eq!(
+            after_refusal.detail, while_running.detail,
+            "the surviving outcome must keep its diagnosis"
+        );
+        assert_eq!(
+            after_refusal.consecutive_failures, while_running.consecutive_failures,
+            "guard contention is not a capture-pipeline failure"
+        );
+        assert_eq!(
+            after_refusal.phase.as_deref(),
+            Some("capturing"),
+            "the running owner's phase must survive a concurrent refusal"
+        );
+        assert_eq!(
+            after_refusal.phase_at, while_running.phase_at,
+            "the refusal must not make the running phase appear newer"
+        );
+        assert_eq!(
+            after_refusal.attempted_at, while_running.attempted_at,
+            "the refused caller must not claim a capture-attempt timestamp"
         );
 
+        drop(held);
         drop(state);
         let _ = std::fs::remove_dir_all(path);
     }
@@ -16302,6 +16300,79 @@ mod tests {
         )
         .unwrap();
         (path, state, source, descriptor)
+    }
+
+    #[test]
+    fn capture_failure_after_guard_acquisition_is_latched() {
+        let (path, state, source, _) = backup_test_fixture();
+        let store = state.store.as_ref().expect("fixture store");
+        store
+            .record_capture_attempt(Some("nothing_to_capture"), Some("seeded failure"))
+            .expect("seed the failure streak");
+        let before = store.capture_attempt().unwrap().expect("seeded latch row");
+        let missing_descriptor = path.join("missing-capture-catalog.json");
+
+        let failure = state
+            .backup_run(&json!({
+                "descriptorPath": missing_descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
+            .expect_err("an unreadable descriptor must fail inside backup_run_inner");
+        assert_eq!(failure.0, "capture_failed");
+
+        let latched = store.capture_attempt().unwrap().expect("failure latch row");
+        assert_eq!(latched.outcome_code.as_deref(), Some("capture_failed"));
+        assert!(
+            latched
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("reading descriptor")),
+            "the latch must preserve the inner failure's diagnosis"
+        );
+        assert_eq!(
+            latched.consecutive_failures,
+            before.consecutive_failures + 1,
+            "a capture failure after guard acquisition must advance the streak"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn successful_capture_clears_phase_and_resets_failure_streak() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let store = state.store.as_ref().expect("fixture store");
+        store
+            .record_capture_attempt(Some("dedup_map_unreadable"), Some("slabs unresolvable"))
+            .expect("seed the failure streak");
+        store
+            .record_capture_phase("capturing")
+            .expect("seed a live capture phase");
+
+        state
+            .backup_run(&json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
+            .expect("the fixture capture must succeed");
+
+        let latched = store.capture_attempt().unwrap().expect("success latch row");
+        assert!(
+            latched.outcome_code.is_none(),
+            "success records no error code"
+        );
+        assert!(latched.detail.is_none(), "success records no error detail");
+        assert_eq!(latched.consecutive_failures, 0, "success resets the streak");
+        assert!(
+            latched.phase.is_none() && latched.phase_at.is_none(),
+            "a terminal success must clear the running phase"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
     }
 
     fn backup_verification_fixture() -> (std::path::PathBuf, EngramState, u64, u64) {
