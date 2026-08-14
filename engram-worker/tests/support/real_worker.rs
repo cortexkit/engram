@@ -229,6 +229,19 @@ impl WorkerHarness {
         result.and(restart)
     }
 
+    /// Reset persisted retention state to simulate an account that predates the
+    /// registry while preserving its existing live objects and device head.
+    pub fn clear_retention_registry_for_migration(
+        &mut self,
+        account_id: [u8; 16],
+        device: [u8; 16],
+    ) -> Result<(), String> {
+        self.stop_worker();
+        let result = clear_retention_registry_for_migration(&self.persist_dir, account_id, device);
+        let restart = self.spawn_worker();
+        result.and(restart)
+    }
+
     /// Set the specified rows to `Quarantined` and `DeletePending`, then corrupt
     /// the quarantined row's `wire_b3` so full hydration fails.
     pub fn poison_object_hydration_and_set_quarantine_states(
@@ -1640,6 +1653,64 @@ fn seed_registry_projection(
             "expected exactly one local Durable Object registry to seed in account {account_name}, matched {seeded}"
         ))
     }
+}
+
+fn clear_retention_registry_for_migration(
+    persist_dir: &Path,
+    account_id: [u8; 16],
+    device: [u8; 16],
+) -> Result<(), String> {
+    let (connection, file) = open_account_do(persist_dir, account_id)?;
+    let payload: Vec<u8> = connection
+        .query_row("SELECT payload FROM registers WHERE id=1", [], |row| {
+            row.get(0)
+        })
+        .map_err(|error| format!("read migration registers in {}: {error}", file.display()))?;
+    let mut register: Value = serde_json::from_slice(&payload)
+        .map_err(|error| format!("decode migration registers in {}: {error}", file.display()))?;
+    register["retention_migration_pending"] = Value::Bool(false);
+    register["migration_pending_devices"] = serde_json::json!([]);
+    register["migration_registration_frontiers"] = serde_json::json!([]);
+    register["retention_registry_generation"] = serde_json::json!([]);
+    register["registry_incomplete"] = serde_json::json!([]);
+    let payload = serde_json::to_vec(&register)
+        .map_err(|error| format!("encode migration registers in {}: {error}", file.display()))?;
+    connection
+        .execute(
+            "DELETE FROM generation_registry_closures WHERE device_pseudonym=?1",
+            params![device.to_vec()],
+        )
+        .map_err(|error| {
+            format!(
+                "clear migration closure index in {}: {error}",
+                file.display()
+            )
+        })?;
+    let deleted = connection
+        .execute(
+            "DELETE FROM generation_registry WHERE device_pseudonym=?1",
+            params![device.to_vec()],
+        )
+        .map_err(|error| format!("clear migration registry in {}: {error}", file.display()))?;
+    connection
+        .execute(
+            "DELETE FROM rank_hi WHERE device_pseudonym=?1",
+            params![device.to_vec()],
+        )
+        .map_err(|error| format!("clear migration rank in {}: {error}", file.display()))?;
+    connection
+        .execute(
+            "UPDATE registers SET payload=?1 WHERE id=1",
+            params![payload],
+        )
+        .map_err(|error| format!("write migration registers in {}: {error}", file.display()))?;
+    if deleted == 0 {
+        return Err(format!(
+            "pre-registry migration fixture removed no rows in {}",
+            file.display()
+        ));
+    }
+    Ok(())
 }
 
 fn poison_object_hydration_and_set_quarantine_states(

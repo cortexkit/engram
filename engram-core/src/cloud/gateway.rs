@@ -261,6 +261,10 @@ pub mod state {
         pub retention_n: u8,
         pub retention_migration_pending: bool,
         pub migration_pending_devices: BTreeSet<[u8; 16]>,
+        /// Completeness frontier for each device whose retention migration is
+        /// in progress. It starts at the last historical submission and advances
+        /// to the current head only across persisted parent links.
+        pub migration_registration_frontiers: BTreeMap<[u8; 16], [u8; 16]>,
         pub retention_registry_generation: BTreeMap<[u8; 16], u64>,
         /// Last successful ManifestRetire execution per target device. This
         /// durable timestamp gates publication while a registry is over cap.
@@ -388,6 +392,7 @@ pub mod state {
                 retention_n: source.retention_n,
                 retention_migration_pending: source.retention_migration_pending,
                 migration_pending_devices: source.migration_pending_devices.clone(),
+                migration_registration_frontiers: source.migration_registration_frontiers.clone(),
                 retention_registry_generation: source.retention_registry_generation.clone(),
                 last_retire_executed_at_ms: source.last_retire_executed_at_ms.clone(),
                 registry_incomplete: source.registry_incomplete.clone(),
@@ -580,6 +585,11 @@ pub mod state {
         out.push(value.migration_pending_devices.len() as u8);
         for device in &value.migration_pending_devices {
             out.extend_from_slice(device);
+        }
+        out.push(value.migration_registration_frontiers.len() as u8);
+        for (device, manifest) in &value.migration_registration_frontiers {
+            out.extend_from_slice(device);
+            out.extend_from_slice(manifest);
         }
         out.push(value.retention_registry_generation.len() as u8);
         for (device, generation) in &value.retention_registry_generation {
@@ -3030,6 +3040,21 @@ impl Gateway {
                 .session_recovery_records
                 .iter()
                 .any(|row| state.session_index.get(&row.session_ref) != Some(row))
+        {
+            return Err(GatewayError::CorruptState);
+        }
+        if state
+            .migration_registration_frontiers
+            .iter()
+            .any(|(device, frontier)| {
+                !state.migration_pending_devices.contains(device)
+                    || !state
+                        .generation_registry
+                        .iter()
+                        .any(|((registered_device, _), entry)| {
+                            registered_device == device && entry.manifest_id == *frontier
+                        })
+            })
         {
             return Err(GatewayError::CorruptState);
         }
@@ -6999,6 +7024,43 @@ impl Gateway {
         Ok(GatewayOk::RetentionPolicySet { retention_n: new_n })
     }
 
+    fn registered_manifest_reachable(
+        &self,
+        device: [u8; 16],
+        from_manifest: [u8; 16],
+        target_manifest: [u8; 16],
+    ) -> bool {
+        if from_manifest == target_manifest {
+            return true;
+        }
+        let mut children = BTreeMap::<[u8; 16], Vec<[u8; 16]>>::new();
+        for entry in self
+            .state
+            .generation_registry
+            .values()
+            .filter(|entry| entry.device == device)
+        {
+            children
+                .entry(entry.parent_manifest)
+                .or_default()
+                .push(entry.manifest_id);
+        }
+        let mut visited = BTreeSet::new();
+        let mut pending = vec![from_manifest];
+        while let Some(parent) = pending.pop() {
+            if !visited.insert(parent) {
+                continue;
+            }
+            for child in children.get(&parent).into_iter().flatten() {
+                if *child == target_manifest {
+                    return true;
+                }
+                pending.push(*child);
+            }
+        }
+        false
+    }
+
     /// REGISTER_HISTORICAL (Operation 25): register historical generations
     /// during the migration ceremony (spec §8.2). Oldest-first, gap-tolerant
     /// linearity, immediate protection, type restriction.
@@ -7102,30 +7164,23 @@ impl Gateway {
         if existing_count + entry_count > MAX_MIGRATION_ENTRIES_PER_DEVICE {
             return Err(GatewayError::Precondition("migration entry cap exceeded"));
         }
-        // The batch must reach the live branch: either it ends at the current
-        // head, or that head is already present in this device's registry. The
-        // latter is the normal upgrade shape because post-registry publications
-        // are registered atomically with their head move. Requiring the client to
-        // submit that head again would create a second row at a fresh dense rank.
-        let current_head_id = self
-            .state
-            .heads
-            .get(&device)
-            .map(|head_ref| head_ref.0)
-            .ok_or(GatewayError::Precondition(
-                "device has no current head to anchor migration",
-            ))?;
-        let current_head_registered =
+        // A head must exist throughout the ceremony, but an intermediate batch
+        // need not reach it. Later batches must start exactly where the last
+        // accepted batch stopped so retries cannot fork the submitted history.
+        let current_head_id =
             self.state
-                .generation_registry
-                .iter()
-                .any(|((registered_device, _), entry)| {
-                    *registered_device == device && entry.manifest_id == current_head_id
-                });
-        if entries.last().unwrap().0 != current_head_id && !current_head_registered {
-            return Err(GatewayError::Precondition(
-                "historical registration must reach the current head",
-            ));
+                .heads
+                .get(&device)
+                .map(|head| head.0)
+                .ok_or(GatewayError::Precondition(
+                    "device has no current head to anchor migration",
+                ))?;
+        if let Some(frontier) = self.state.migration_registration_frontiers.get(&device) {
+            if entries.first().unwrap().1 != *frontier {
+                return Err(GatewayError::Precondition(
+                    "historical registration does not continue the accepted migration tail",
+                ));
+            }
         }
 
         // §8.2 gap-tolerant linearity: each entry's declared parent_manifest
@@ -7270,6 +7325,16 @@ impl Gateway {
             .ok_or(GatewayError::Precondition("rank_hi overflow"))?;
         self.state.rank_hi.insert(device, last_rank);
         self.mark_rank_hi(device);
+        let accepted_tail = entries.last().unwrap().0;
+        let frontier = if self.registered_manifest_reachable(device, accepted_tail, current_head_id)
+        {
+            current_head_id
+        } else {
+            accepted_tail
+        };
+        self.state
+            .migration_registration_frontiers
+            .insert(device, frontier);
         // §5.4 device generation bump (migration registration).
         self.bump_registry_generation(device)?;
         self.mark_registers();
@@ -7338,6 +7403,21 @@ impl Gateway {
                 "device was not in migration pending set",
             ));
         }
+        let current_head =
+            self.state
+                .heads
+                .get(&device)
+                .map(|head| head.0)
+                .ok_or(GatewayError::Precondition(
+                    "device has no current head to complete migration",
+                ))?;
+        // Historical registration advances this frontier to the head only when
+        // persisted parent links provide an unbroken path from the submitted tail.
+        if self.state.migration_registration_frontiers.get(&device) != Some(&current_head) {
+            return Err(GatewayError::Precondition(
+                "historical registration has not reached the current head",
+            ));
+        }
         self.state
             .retention_registry_generation
             .get(&device)
@@ -7351,6 +7431,7 @@ impl Gateway {
         }
 
         self.state.migration_pending_devices.remove(&device);
+        self.state.migration_registration_frontiers.remove(&device);
         // §5.4 device generation bump (migration completion).
         self.bump_registry_generation(device)?;
         self.state.registry_incomplete.remove(&device);
@@ -7415,6 +7496,7 @@ impl Gateway {
         }
 
         self.state.migration_pending_devices.remove(&device);
+        self.state.migration_registration_frontiers.remove(&device);
         // §5.4 device generation bump (migration exclusion).
         self.bump_registry_generation(device)?;
         self.state.registry_incomplete.remove(&device);
@@ -15453,6 +15535,24 @@ mod gc_tests {
         gw.state.migration_pending_devices = BTreeSet::from([survivor, unreachable]);
         gw.state.registry_incomplete = BTreeSet::from([survivor, unreachable]);
         gw.state.retention_migration_pending = true;
+        let survivor_head = [0x81; 16];
+        live_object(&mut gw, survivor_head, ObjectType::Manifest, 100);
+        gw.state
+            .heads
+            .insert(survivor, (survivor_head, [0x82; 32], 0, 1));
+        let history = historical_body(
+            survivor,
+            &[(survivor_head, [0; 16], BTreeSet::from([survivor_head]))],
+        );
+        let register = signed(
+            &device,
+            Operation::RegisterHistorical,
+            [0; 32],
+            &history,
+            control_head,
+            169,
+        );
+        gw.process(&register, 100).unwrap();
 
         let complete = signed(
             &device,
@@ -15562,7 +15662,7 @@ mod gc_tests {
     }
 
     #[test]
-    fn mixed_registry_migration_uses_registered_head_anchor_without_duplicates() {
+    fn mixed_registry_migration_advances_frontier_across_parent_links() {
         let (mut gw, device_key, control_head) = fresh_with_genesis();
         let device = [0x01; 16];
         let manifests = (1u8..=115).map(|seed| [seed; 16]).collect::<Vec<_>>();
@@ -15662,6 +15762,17 @@ mod gc_tests {
             "migration must not create a shadow row for the registered head"
         );
 
+        assert_eq!(
+            gw.state.migration_registration_frontiers[&device], current_head,
+            "the frontier may advance through the existing parent-linked suffix"
+        );
+        gw.state.upload_seq_hi = 1;
+        let reloaded = Gateway::load(GatewayState::from_hydration(gw.snapshot())).unwrap();
+        assert_eq!(
+            reloaded.snapshot().migration_registration_frontiers[&device],
+            current_head,
+            "the advanced frontier must survive durable-state hydration"
+        );
         let complete = signed(
             &device_key,
             Operation::RegistrationComplete,
@@ -15678,60 +15789,258 @@ mod gc_tests {
             }
         );
         assert!(!gw.state.retention_migration_pending);
-
-        let (published_manifest, _) =
-            publish_generation(&mut gw, &device_key, control_head, 0x74, 203, Some(0x73));
-        assert_eq!(gw.state.heads[&device].0, published_manifest);
-        let manifests_after_publish = gw
+        assert!(gw.state.migration_pending_devices.is_empty());
+        assert!(!gw
             .state
-            .generation_registry
-            .values()
-            .filter(|entry| entry.device == device)
-            .map(|entry| entry.manifest_id)
-            .collect::<Vec<_>>();
-        assert_eq!(manifests_after_publish.len(), 116);
-        assert_eq!(
-            manifests_after_publish
-                .iter()
-                .copied()
-                .collect::<BTreeSet<_>>()
-                .len(),
-            116
-        );
+            .migration_registration_frontiers
+            .contains_key(&device));
+        assert_eq!(gw.state.generation_registry.len(), 115);
     }
 
     #[test]
-    fn historical_registration_refuses_an_unanchored_branch() {
+    fn registration_complete_refuses_registered_head_separated_by_parent_gap() {
         let (mut gw, device_key, control_head) = fresh_with_genesis();
         let device = [0x01; 16];
-        let current_head = [0x61; 16];
-        let abandoned_head = [0x62; 16];
-        for manifest in [current_head, abandoned_head] {
+        let accepted_tail = [0x51; 16];
+        let current_head = [0x52; 16];
+        for manifest in [accepted_tail, current_head] {
+            live_object(&mut gw, manifest, ObjectType::Manifest, 100);
+        }
+        gw.state
+            .heads
+            .insert(device, (current_head, [0x53; 32], 0, 1));
+        gw.state.generation_registry.insert(
+            (device, 0),
+            GenerationEntry {
+                device,
+                rank: 0,
+                manifest_id: current_head,
+                parent_manifest: [0x99; 16],
+                closure: BTreeSet::from([current_head]),
+                closure_bytes: 100,
+                state: EntryState::ActiveRetained,
+                registered_at_ms: 1,
+                quarantined_at_ms: None,
+                q_plan_digest: None,
+                delete_completion: None,
+            },
+        );
+        gw.state.rank_hi.insert(device, 0);
+        let batch = historical_body(
+            device,
+            &[(accepted_tail, [0; 16], BTreeSet::from([accepted_tail]))],
+        );
+        let register = signed(
+            &device_key,
+            Operation::RegisterHistorical,
+            [0; 32],
+            &batch,
+            control_head,
+            203,
+        );
+        assert_eq!(
+            gw.process(&register, 100).unwrap(),
+            GatewayOk::RegisterHistorical { registered: 1 }
+        );
+        assert!(gw
+            .state
+            .generation_registry
+            .values()
+            .any(|entry| entry.device == device && entry.manifest_id == current_head));
+        assert_eq!(
+            gw.state.migration_registration_frontiers[&device], accepted_tail,
+            "head membership alone must not advance the completeness frontier"
+        );
+
+        let complete = signed(
+            &device_key,
+            Operation::RegistrationComplete,
+            [0; 32],
+            &device,
+            control_head,
+            204,
+        );
+        assert_eq!(
+            gw.process(&complete, 100),
+            Err(GatewayError::Precondition(
+                "historical registration has not reached the current head"
+            ))
+        );
+        assert!(gw.state.retention_migration_pending);
+        assert!(gw.state.migration_pending_devices.contains(&device));
+    }
+
+    #[test]
+    fn nonfinal_historical_batch_commits_and_partial_completion_refuses() {
+        let (mut gw, device_key, control_head) = fresh_with_genesis();
+        let device = [0x01; 16];
+        let first_manifest = [0x61; 16];
+        let current_head = [0x62; 16];
+        for manifest in [first_manifest, current_head] {
             live_object(&mut gw, manifest, ObjectType::Manifest, 100);
         }
         gw.state
             .heads
             .insert(device, (current_head, [0x63; 32], 0, 1));
-        let history = historical_body(
+        let first_batch = historical_body(
             device,
-            &[(abandoned_head, [0; 16], BTreeSet::from([abandoned_head]))],
+            &[(first_manifest, [0; 16], BTreeSet::from([first_manifest]))],
         );
-        let request = signed(
+        let register = signed(
             &device_key,
             Operation::RegisterHistorical,
             [0; 32],
-            &history,
+            &first_batch,
             control_head,
             205,
         );
 
         assert_eq!(
-            gw.process(&request, 100),
+            gw.process(&register, 100).unwrap(),
+            GatewayOk::RegisterHistorical { registered: 1 }
+        );
+        assert_eq!(gw.state.rank_hi[&device], 0);
+        assert_eq!(
+            gw.state.generation_registry[&(device, 0)].manifest_id,
+            first_manifest
+        );
+        assert_eq!(
+            gw.state.migration_registration_frontiers[&device],
+            first_manifest
+        );
+        assert!(gw.state.retention_migration_pending);
+        assert!(gw.state.migration_pending_devices.contains(&device));
+
+        let complete = signed(
+            &device_key,
+            Operation::RegistrationComplete,
+            [0; 32],
+            &device,
+            control_head,
+            206,
+        );
+        assert_eq!(
+            gw.process(&complete, 100),
             Err(GatewayError::Precondition(
-                "historical registration must reach the current head"
+                "historical registration has not reached the current head"
             ))
         );
-        assert!(gw.state.generation_registry.is_empty());
+        assert!(gw.state.retention_migration_pending);
+        assert!(gw.state.migration_pending_devices.contains(&device));
+        assert_eq!(
+            gw.state.migration_registration_frontiers[&device],
+            first_manifest
+        );
+    }
+
+    #[test]
+    fn historical_batches_require_tail_continuation_and_complete_at_head() {
+        let (mut gw, device_key, control_head) = fresh_with_genesis();
+        let device = [0x01; 16];
+        let first_manifest = [0x71; 16];
+        let current_head = [0x72; 16];
+        let discontinuous_manifest = [0x73; 16];
+        for manifest in [first_manifest, current_head, discontinuous_manifest] {
+            live_object(&mut gw, manifest, ObjectType::Manifest, 100);
+        }
+        gw.state
+            .heads
+            .insert(device, (current_head, [0x74; 32], 0, 1));
+
+        let first_batch = historical_body(
+            device,
+            &[(first_manifest, [0; 16], BTreeSet::from([first_manifest]))],
+        );
+        let register = signed(
+            &device_key,
+            Operation::RegisterHistorical,
+            [0; 32],
+            &first_batch,
+            control_head,
+            207,
+        );
+        gw.process(&register, 100).unwrap();
+
+        let discontinuous_batch = historical_body(
+            device,
+            &[(
+                discontinuous_manifest,
+                [0; 16],
+                BTreeSet::from([discontinuous_manifest]),
+            )],
+        );
+        let register = signed(
+            &device_key,
+            Operation::RegisterHistorical,
+            [0; 32],
+            &discontinuous_batch,
+            control_head,
+            208,
+        );
+        assert_eq!(
+            gw.process(&register, 100),
+            Err(GatewayError::Precondition(
+                "historical registration does not continue the accepted migration tail"
+            ))
+        );
+        assert_eq!(gw.state.generation_registry.len(), 1);
+        assert_eq!(gw.state.rank_hi[&device], 0);
+        assert_eq!(
+            gw.state.migration_registration_frontiers[&device],
+            first_manifest
+        );
+
+        let final_batch = historical_body(
+            device,
+            &[(current_head, first_manifest, BTreeSet::from([current_head]))],
+        );
+        let register = signed(
+            &device_key,
+            Operation::RegisterHistorical,
+            [0; 32],
+            &final_batch,
+            control_head,
+            209,
+        );
+        assert_eq!(
+            gw.process(&register, 100).unwrap(),
+            GatewayOk::RegisterHistorical { registered: 1 }
+        );
+        assert_eq!(gw.state.rank_hi[&device], 1);
+        assert_eq!(
+            gw.state
+                .generation_registry
+                .iter()
+                .map(|((_, rank), entry)| (*rank, entry.manifest_id))
+                .collect::<Vec<_>>(),
+            vec![(0, first_manifest), (1, current_head)]
+        );
+        assert_eq!(
+            gw.state.migration_registration_frontiers[&device],
+            current_head
+        );
+
+        let complete = signed(
+            &device_key,
+            Operation::RegistrationComplete,
+            [0; 32],
+            &device,
+            control_head,
+            210,
+        );
+        assert_eq!(
+            gw.process(&complete, 100).unwrap(),
+            GatewayOk::RegistrationComplete {
+                device,
+                migration_complete: true,
+            }
+        );
+        assert!(!gw.state.retention_migration_pending);
+        assert!(gw.state.migration_pending_devices.is_empty());
+        assert!(!gw
+            .state
+            .migration_registration_frontiers
+            .contains_key(&device));
     }
 
     /// Test 17 (partial): gap-tolerant linearity — interior lost generation

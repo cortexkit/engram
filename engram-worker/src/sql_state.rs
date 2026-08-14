@@ -717,6 +717,8 @@ struct RegisterState {
     #[serde(default)]
     migration_pending_devices: Vec<Vec<u8>>,
     #[serde(default)]
+    migration_registration_frontiers: Vec<(Vec<u8>, Vec<u8>)>,
+    #[serde(default)]
     retention_registry_generation: Vec<(Vec<u8>, u64)>,
     #[serde(default)]
     last_retire_executed_at_ms: Vec<(Vec<u8>, u64)>,
@@ -4808,6 +4810,16 @@ pub async fn load(state: &State) -> Result<GatewayState> {
             .into_iter()
             .map(|device| id(device, "pending migration device"))
             .collect::<Result<_>>()?,
+        migration_registration_frontiers: register
+            .migration_registration_frontiers
+            .into_iter()
+            .map(|(device, manifest)| {
+                Ok((
+                    id(device, "migration tail device")?,
+                    id(manifest, "migration tail manifest")?,
+                ))
+            })
+            .collect::<Result<_>>()?,
         retention_registry_generation: register
             .retention_registry_generation
             .into_iter()
@@ -5635,6 +5647,11 @@ fn register_state(
             .migration_pending_devices
             .iter()
             .map(|device| device.to_vec())
+            .collect(),
+        migration_registration_frontiers: view
+            .migration_registration_frontiers
+            .iter()
+            .map(|(device, manifest)| (device.to_vec(), manifest.to_vec()))
             .collect(),
         retention_registry_generation: view
             .retention_registry_generation
@@ -6982,6 +6999,8 @@ mod tests {
                         self.view.retention_migration_pending = source.retention_migration_pending;
                         self.view.migration_pending_devices =
                             source.migration_pending_devices.clone();
+                        self.view.migration_registration_frontiers =
+                            source.migration_registration_frontiers.clone();
                         self.view.retention_registry_generation =
                             source.retention_registry_generation.clone();
                         self.view.registry_incomplete = source.registry_incomplete.clone();
@@ -7894,7 +7913,7 @@ mod tests {
     }
 
     #[test]
-    fn migrated_register_json_defaults_new_usage_state() {
+    fn migrated_register_json_defaults_new_usage_and_migration_tail_state() {
         let mut old = serde_json::to_value(register_state(
             &GatewayHydration::default(),
             StorageFoldState::default(),
@@ -7905,9 +7924,13 @@ mod tests {
             .unwrap()
             .remove("usage_emitted_watermark");
         old.as_object_mut().unwrap().remove("usage_fold");
+        old.as_object_mut()
+            .unwrap()
+            .remove("migration_registration_frontiers");
         let register: RegisterState = decode(&serde_json::to_vec(&old).unwrap()).unwrap();
         assert_eq!(register.usage_emitted_watermark, 0);
         assert_eq!(register.usage_fold, StorageFoldState::default());
+        assert!(register.migration_registration_frontiers.is_empty());
     }
 
     #[test]
@@ -7993,6 +8016,9 @@ mod tests {
         target.retention_n = 1;
         target.retention_migration_pending = true;
         target.migration_pending_devices.insert(device);
+        target
+            .migration_registration_frontiers
+            .insert(device, manifest);
         target.retention_registry_generation.insert(device, 3);
         target.registry_incomplete.insert(device);
 
@@ -8022,6 +8048,10 @@ mod tests {
         assert_eq!(sim.hydrate().retire_receipts[&[8; 32]].phase, 2);
         assert_eq!(sim.hydrate().rank_hi[&device], key.1);
         assert!(sim.hydrate().retention_migration_pending);
+        assert_eq!(
+            sim.hydrate().migration_registration_frontiers[&device],
+            manifest
+        );
         assert!(sim.hydrate().registry_incomplete.contains(&device));
     }
 

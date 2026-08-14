@@ -181,6 +181,11 @@ fn main() -> ExitCode {
             narrow_head_cas_commits_without_object_hydration_and_decrements_pins,
         ),
         trial(
+            "historical_registration_accepts_multiple_persisted_batches_before_completion",
+            Arc::clone(&fixture),
+            historical_registration_accepts_multiple_persisted_batches_before_completion,
+        ),
+        trial(
             "narrow_head_cas_names_a_lost_reuse_pin",
             Arc::clone(&fixture),
             narrow_head_cas_names_a_lost_reuse_pin,
@@ -1680,6 +1685,164 @@ fn publish_seed_generation(
     Ok(head)
 }
 
+fn historical_registration_accepts_multiple_persisted_batches_before_completion(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x69)?;
+    let manifests = [[0xB1; 16], [0xB2; 16], [0xB3; 16]];
+    let mut expected_head: Option<WireRef> = None;
+    for (index, manifest_id) in manifests.iter().copied().enumerate() {
+        let pub_id = [0xC1 + index as u8; 16];
+        let wire = object_wire_with_type(
+            account.id,
+            manifest_id,
+            0xD1 + index as u8,
+            ObjectType::Manifest,
+        );
+        account.reserve(pub_id, 0, &[manifest_id], wire.len() as u64)?;
+        let upload = account
+            .client
+            .put_object(&hex(&manifest_id), &wire, 0, Some((pub_id, 0)))?;
+        assert_status(&upload, 200, "migration fixture manifest upload")?;
+        let next_head = WireRef {
+            object_id: manifest_id,
+            commit_hash: [0xE1 + index as u8; 32],
+            key_epoch: 0,
+            encoding_id: Encoding::Raw as u8,
+        };
+        let response = account.publish(pub_id, 0, expected_head.as_ref(), &next_head)?;
+        assert_status(&response, 200, "migration fixture head publication")?;
+        expected_head = Some(next_head);
+    }
+    harness.clear_retention_registry_for_migration(account.id, account.pseudonym)?;
+
+    let first_batch = [engram_core::client_ops::HistoricalEntry {
+        manifest_id: manifests[0],
+        parent_manifest: [0; 16],
+        closure: vec![manifests[0]],
+    }];
+    let nonce = account.client.next_nonce();
+    let request = engram_core::client_ops::register_historical(
+        &account.device,
+        &account.op_context(),
+        account.pseudonym,
+        &first_batch,
+        nonce,
+    );
+    let response = account.client.post_signed_operation(account.id, request)?;
+    assert_status(&response, 200, "first historical registration batch")?;
+    assert_equal(
+        response.json()?["registered"].as_u64(),
+        Some(1),
+        "first historical registration count",
+    )?;
+
+    harness.restart()?;
+    let nonce = account.client.next_nonce();
+    let incomplete = engram_core::client_ops::registration_complete(
+        &account.device,
+        &account.op_context(),
+        account.pseudonym,
+        nonce,
+    );
+    let response = account
+        .client
+        .post_signed_operation(account.id, incomplete)?;
+    assert_status(&response, 409, "partial historical completion")?;
+    assert_contains(
+        &response.text(),
+        "historical registration has not reached the current head",
+        "partial historical completion refusal",
+    )?;
+    let state = account.client.state(account.id)?;
+    assert_status(&state, 200, "interrupted migration state")?;
+    let state = state.json()?;
+    assert_equal(
+        state["retentionMigrationPending"].as_bool(),
+        Some(true),
+        "interrupted migration freeze",
+    )?;
+    assert_equal(
+        state["migrationPendingDevices"].as_array().map(Vec::len),
+        Some(1),
+        "interrupted migration pending device",
+    )?;
+
+    let final_batch = [
+        engram_core::client_ops::HistoricalEntry {
+            manifest_id: manifests[1],
+            parent_manifest: manifests[0],
+            closure: vec![manifests[1]],
+        },
+        engram_core::client_ops::HistoricalEntry {
+            manifest_id: manifests[2],
+            parent_manifest: manifests[1],
+            closure: vec![manifests[2]],
+        },
+    ];
+    let nonce = account.client.next_nonce();
+    let request = engram_core::client_ops::register_historical(
+        &account.device,
+        &account.op_context(),
+        account.pseudonym,
+        &final_batch,
+        nonce,
+    );
+    let response = account.client.post_signed_operation(account.id, request)?;
+    assert_status(&response, 200, "final historical registration batch")?;
+    assert_equal(
+        response.json()?["registered"].as_u64(),
+        Some(2),
+        "final historical registration count",
+    )?;
+
+    let projection = account
+        .client
+        .registry_projection(account.id, account.pseudonym)?;
+    assert_status(&projection, 200, "multi-batch registry projection")?;
+    let projection = projection.json()?;
+    let rows = projection["entries"]
+        .as_array()
+        .ok_or_else(|| "registry projection omitted entries".to_string())?;
+    assert_equal(rows.len(), 3, "multi-batch registry row count")?;
+    for (rank, (row, manifest)) in rows.iter().zip(manifests).enumerate() {
+        assert_equal(
+            row["rank"].as_u64(),
+            Some(rank as u64),
+            "multi-batch dense rank",
+        )?;
+        assert_equal(
+            row["manifestId"].as_str(),
+            Some(hex(&manifest).as_str()),
+            "multi-batch manifest order",
+        )?;
+    }
+
+    let nonce = account.client.next_nonce();
+    let complete = engram_core::client_ops::registration_complete(
+        &account.device,
+        &account.op_context(),
+        account.pseudonym,
+        nonce,
+    );
+    let response = account.client.post_signed_operation(account.id, complete)?;
+    assert_status(&response, 200, "complete multi-batch migration")?;
+    let state = account.client.state(account.id)?;
+    assert_status(&state, 200, "completed migration state")?;
+    let state = state.json()?;
+    assert_equal(
+        state["retentionMigrationPending"].as_bool(),
+        Some(false),
+        "completed migration freeze",
+    )?;
+    assert_equal(
+        state["migrationPendingDevices"].as_array().map(Vec::len),
+        Some(0),
+        "completed migration pending devices",
+    )
+}
+
 fn narrow_head_cas_commits_without_object_hydration_and_decrements_pins(
     harness: &Mutex<WorkerHarness>,
 ) -> Result<(), String> {
@@ -1983,6 +2146,15 @@ struct Account {
 }
 
 impl Account {
+    fn op_context(&self) -> engram_core::client_ops::OpContext {
+        engram_core::client_ops::OpContext {
+            account_id: self.id,
+            control_head: self.control_head,
+            account_generation: 0,
+            expiry_do_ms: now_ms().saturating_add(120_000),
+        }
+    }
+
     fn create(harness: &WorkerHarness, marker: u8) -> Result<Self, String> {
         let id = [marker.wrapping_add(0x60); 16];
         let device = SigningKey::from_bytes(&[marker; 32]);

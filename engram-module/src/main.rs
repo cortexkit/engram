@@ -7060,6 +7060,113 @@ fn retire_plan_digest(
     Ok(request.resource_id)
 }
 
+const MAX_PUT_BYTES: usize = 16 * 1024 * 1024 + 64;
+const SIGNED_OP_ENVELOPE_BYTES: usize = 266;
+const HISTORICAL_REGISTRATION_BODY_BUDGET: usize = MAX_PUT_BYTES - SIGNED_OP_ENVELOPE_BYTES;
+const HISTORICAL_REGISTRATION_PREFIX_BYTES: usize = 20;
+const HISTORICAL_REGISTRATION_ENTRY_FIXED_BYTES: usize = 36;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HistoricalRegistrationEntryTooLarge {
+    manifest_id: [u8; 16],
+    closure_size: usize,
+    serialized_body_bytes: usize,
+    body_budget: usize,
+}
+
+impl fmt::Display for HistoricalRegistrationEntryTooLarge {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "generation {} has a closure of {} objects and needs {} serialized op-25 body bytes, exceeding the {}-byte budget",
+            hex16(&self.manifest_id),
+            self.closure_size,
+            self.serialized_body_bytes,
+            self.body_budget
+        )
+    }
+}
+
+fn consume_registered_manifest(
+    registered_by_manifest: &mut std::collections::BTreeMap<[u8; 16], usize>,
+    manifest_id: [u8; 16],
+) -> bool {
+    registered_by_manifest
+        .get_mut(&manifest_id)
+        .is_some_and(|count| {
+            if *count == 0 {
+                false
+            } else {
+                *count -= 1;
+                true
+            }
+        })
+}
+
+fn historical_registration_batch_ranges(
+    entries: &[engram_core::client_ops::HistoricalEntry],
+    body_budget: usize,
+) -> Result<Vec<std::ops::Range<usize>>, HistoricalRegistrationEntryTooLarge> {
+    let mut batches = Vec::new();
+    let mut batch_start = 0;
+    let mut batch_bytes = HISTORICAL_REGISTRATION_PREFIX_BYTES;
+    for (index, entry) in entries.iter().enumerate() {
+        let entry_bytes = entry
+            .closure
+            .len()
+            .checked_mul(16)
+            .and_then(|bytes| bytes.checked_add(HISTORICAL_REGISTRATION_ENTRY_FIXED_BYTES))
+            .unwrap_or(usize::MAX);
+        let single_body_bytes = HISTORICAL_REGISTRATION_PREFIX_BYTES.saturating_add(entry_bytes);
+        if single_body_bytes > body_budget {
+            return Err(HistoricalRegistrationEntryTooLarge {
+                manifest_id: entry.manifest_id,
+                closure_size: entry.closure.len(),
+                serialized_body_bytes: single_body_bytes,
+                body_budget,
+            });
+        }
+        if batch_bytes
+            .checked_add(entry_bytes)
+            .is_none_or(|bytes| bytes > body_budget)
+        {
+            batches.push(batch_start..index);
+            batch_start = index;
+            batch_bytes = HISTORICAL_REGISTRATION_PREFIX_BYTES;
+        }
+        batch_bytes += entry_bytes;
+    }
+    if batch_start < entries.len() {
+        batches.push(batch_start..entries.len());
+    }
+    Ok(batches)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HistoricalRegistrationSubmissionError<E> {
+    EntryTooLarge(HistoricalRegistrationEntryTooLarge),
+    Submit(E),
+    Complete(E),
+}
+
+fn run_historical_registration_sequence<E, C>(
+    entries: &[engram_core::client_ops::HistoricalEntry],
+    body_budget: usize,
+    mut submit: impl FnMut(&[engram_core::client_ops::HistoricalEntry]) -> Result<u64, E>,
+    complete: impl FnOnce() -> Result<C, E>,
+) -> Result<(u64, C), HistoricalRegistrationSubmissionError<E>> {
+    let batches = historical_registration_batch_ranges(entries, body_budget)
+        .map_err(HistoricalRegistrationSubmissionError::EntryTooLarge)?;
+    let mut registered = 0u64;
+    for range in batches {
+        registered = registered.saturating_add(
+            submit(&entries[range]).map_err(HistoricalRegistrationSubmissionError::Submit)?,
+        );
+    }
+    let completion = complete().map_err(HistoricalRegistrationSubmissionError::Complete)?;
+    Ok((registered, completion))
+}
+
 /// Build one retention-registry entry for a published generation, or `None`
 /// when the generation's closure is not fully present in the cloud (honest
 /// pre-spec exposure: an incomplete generation is omitted, never registered
@@ -9582,13 +9689,10 @@ impl EngramState {
         let mut already_registered = 0u64;
         for generation in &generations {
             let manifest_id = generation.manifest_object_id;
-            if let Some(count) = registered_by_manifest.get_mut(&manifest_id) {
-                if *count > 0 {
-                    *count -= 1;
-                    parent_manifest = manifest_id;
-                    already_registered = already_registered.saturating_add(1);
-                    continue;
-                }
+            if consume_registered_manifest(&mut registered_by_manifest, manifest_id) {
+                parent_manifest = manifest_id;
+                already_registered = already_registered.saturating_add(1);
+                continue;
             }
             match historical_entry(target, &ks, &chain, generation, parent_manifest, &inventory) {
                 Ok(Some(entry)) => {
@@ -9618,32 +9722,42 @@ impl EngramState {
                 "the current head could not be authenticated from local history; migration remains incomplete".into(),
             ));
         }
-        let mut registered = 0u64;
-        if !historical.is_empty() {
-            let batch = historical.clone();
-            let result = signed_op_fresh_detailed(self, target, kf, |target, current| {
-                target.register_historical(
-                    current.account_id,
-                    current.device_seed,
-                    current.control_head,
-                    current.device_pseudonym,
-                    &batch,
-                )
-            })
-            .map_err(|error| retention_migration_submission_error(store, error))?;
-            registered = result["registered"]
-                .as_u64()
-                .unwrap_or(historical.len() as u64);
-        }
-        let result = signed_op_fresh_detailed(self, target, kf, |target, current| {
-            target.registration_complete(
-                current.account_id,
-                current.device_seed,
-                current.control_head,
-                current.device_pseudonym,
-            )
-        })
-        .map_err(|error| retention_migration_submission_error(store, error))?;
+        let (registered, result) = run_historical_registration_sequence(
+            &historical,
+            HISTORICAL_REGISTRATION_BODY_BUDGET,
+            |batch| {
+                let result = signed_op_fresh_detailed(self, target, kf, |target, current| {
+                    target.register_historical(
+                        current.account_id,
+                        current.device_seed,
+                        current.control_head,
+                        current.device_pseudonym,
+                        batch,
+                    )
+                })?;
+                Ok(result["registered"].as_u64().unwrap_or(batch.len() as u64))
+            },
+            || {
+                signed_op_fresh_detailed(self, target, kf, |target, current| {
+                    target.registration_complete(
+                        current.account_id,
+                        current.device_seed,
+                        current.control_head,
+                        current.device_pseudonym,
+                    )
+                })
+            },
+        )
+        .map_err(|error| match error {
+            HistoricalRegistrationSubmissionError::EntryTooLarge(error) => (
+                "retention_migration_entry_too_large".into(),
+                error.to_string(),
+            ),
+            HistoricalRegistrationSubmissionError::Submit(error)
+            | HistoricalRegistrationSubmissionError::Complete(error) => {
+                retention_migration_submission_error(store, error)
+            }
+        })?;
         discard_completed_retention_inventory(
             store,
             "retention migration registered and revalidated the completed verdict",
@@ -20219,6 +20333,200 @@ mod tests {
         drop(cloud);
         drop(state);
         let _ = std::fs::remove_dir_all(path);
+    }
+
+    fn historical_test_entry(
+        manifest_seed: u8,
+        parent_seed: Option<u8>,
+        closure_size: usize,
+    ) -> engram_core::client_ops::HistoricalEntry {
+        engram_core::client_ops::HistoricalEntry {
+            manifest_id: [manifest_seed; 16],
+            parent_manifest: parent_seed.map(|seed| [seed; 16]).unwrap_or([0; 16]),
+            closure: vec![[manifest_seed ^ 0x80; 16]; closure_size],
+        }
+    }
+
+    #[test]
+    fn historical_registration_batches_by_serialized_body_bytes_not_entry_count() {
+        let body_budget = 220;
+        let entries = vec![
+            historical_test_entry(1, None, 2),
+            historical_test_entry(2, Some(1), 5),
+            historical_test_entry(3, Some(2), 2),
+        ];
+        let mut submitted_batches = Vec::new();
+        let mut ranked = Vec::new();
+        let mut completions = 0;
+
+        let (registered, ()) = run_historical_registration_sequence(
+            &entries,
+            body_budget,
+            |batch| -> Result<u64, ()> {
+                submitted_batches.push(batch.len());
+                ranked.extend(batch.iter().map(|entry| entry.manifest_id));
+                Ok(batch.len() as u64)
+            },
+            || {
+                completions += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(submitted_batches, vec![2, 1]);
+        assert_eq!(registered, 3);
+        assert_eq!(completions, 1);
+        assert_eq!(
+            ranked,
+            entries
+                .iter()
+                .map(|entry| entry.manifest_id)
+                .collect::<Vec<_>>()
+        );
+        let same_count_smaller_entries = vec![
+            historical_test_entry(4, None, 1),
+            historical_test_entry(5, Some(4), 1),
+            historical_test_entry(6, Some(5), 1),
+        ];
+        assert_eq!(
+            historical_registration_batch_ranges(&same_count_smaller_entries, body_budget),
+            Ok(std::iter::once(0..3).collect()),
+            "equal entry counts with different closure bytes must pack differently"
+        );
+    }
+
+    #[test]
+    fn production_historical_budget_forces_multiple_batches() {
+        let entries = vec![
+            historical_test_entry(1, None, 600_000),
+            historical_test_entry(2, Some(1), 600_000),
+            historical_test_entry(3, Some(2), 1),
+        ];
+        assert_eq!(
+            historical_registration_batch_ranges(&entries, HISTORICAL_REGISTRATION_BODY_BUDGET),
+            Ok(vec![0..1, 1..3])
+        );
+    }
+
+    #[test]
+    fn oversized_historical_entry_is_typed_and_submits_nothing() {
+        let body_budget = 220;
+        let closure_size = (body_budget
+            - HISTORICAL_REGISTRATION_PREFIX_BYTES
+            - HISTORICAL_REGISTRATION_ENTRY_FIXED_BYTES)
+            / 16
+            + 1;
+        let entries = vec![historical_test_entry(0x31, None, closure_size)];
+        let mut submissions = 0;
+        let mut completions = 0;
+
+        let error = run_historical_registration_sequence(
+            &entries,
+            body_budget,
+            |_batch| -> Result<u64, ()> {
+                submissions += 1;
+                Ok(1)
+            },
+            || {
+                completions += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        let HistoricalRegistrationSubmissionError::EntryTooLarge(error) = error else {
+            panic!("oversized entry must fail before submission")
+        };
+        assert_eq!(submissions, 0);
+        assert_eq!(completions, 0);
+        assert_eq!(error.manifest_id, [0x31; 16]);
+        assert_eq!(error.closure_size, closure_size);
+        assert!(error.serialized_body_bytes > body_budget);
+        let detail = error.to_string();
+        assert!(detail.contains(&hex16(&[0x31; 16])), "{detail}");
+        assert!(
+            detail.contains(&format!("{closure_size} objects")),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn refused_middle_historical_batch_resumes_without_duplicate_ranks() {
+        let body_budget = 220;
+        let entries = vec![
+            historical_test_entry(1, None, 2),
+            historical_test_entry(2, Some(1), 5),
+            historical_test_entry(3, Some(2), 2),
+        ];
+        let mut projection = Vec::<([u8; 16], u64)>::new();
+        let mut calls = 0;
+        let mut completions = 0;
+        let first = run_historical_registration_sequence(
+            &entries,
+            body_budget,
+            |batch| -> Result<u64, &'static str> {
+                calls += 1;
+                if calls == 2 {
+                    return Err("middle batch refused");
+                }
+                for entry in batch {
+                    projection.push((entry.manifest_id, projection.len() as u64));
+                }
+                Ok(batch.len() as u64)
+            },
+            || {
+                completions += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(
+            first,
+            Err(HistoricalRegistrationSubmissionError::Submit(
+                "middle batch refused"
+            ))
+        );
+        assert_eq!(projection, vec![([1; 16], 0), ([2; 16], 1)]);
+        assert_eq!(completions, 0);
+
+        let mut registered_by_manifest = std::collections::BTreeMap::new();
+        for (manifest, _) in &projection {
+            *registered_by_manifest.entry(*manifest).or_default() += 1;
+        }
+        let remaining = entries
+            .iter()
+            .filter(|entry| {
+                !consume_registered_manifest(&mut registered_by_manifest, entry.manifest_id)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let (resumed, ()) = run_historical_registration_sequence(
+            &remaining,
+            body_budget,
+            |batch| -> Result<u64, &'static str> {
+                for entry in batch {
+                    projection.push((entry.manifest_id, projection.len() as u64));
+                }
+                Ok(batch.len() as u64)
+            },
+            || {
+                completions += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(resumed, 1);
+        assert_eq!(completions, 1);
+        assert_eq!(projection, vec![([1; 16], 0), ([2; 16], 1), ([3; 16], 2)]);
+        assert_eq!(
+            projection
+                .iter()
+                .map(|(manifest, _)| *manifest)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            entries.len()
+        );
     }
 
     fn retention_submission_test_fixture() -> (std::path::PathBuf, EngramState, SimCloud) {

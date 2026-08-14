@@ -57,16 +57,19 @@ pub(crate) fn wire_cap_for_type(object_type: u8) -> Option<u64> {
 /// its type — so a declared Content-Length above it is rejected BEFORE
 /// buffering a single byte (unmetered-write DoS guard, audit #2).
 pub(crate) const MAX_PUT_BYTES: u64 = 16 * 1024 * 1024 + 64;
+/// Signed operations must fit within the same 16 MiB-plus-64-byte request
+/// limit as the largest object PUT. Migration payloads reserve 266 bytes of
+/// that limit for signed-request framing.
+const MAX_SIGNED_OP_BYTES: u64 = MAX_PUT_BYTES;
 
 /// Device identity authenticated at the edge. Forward it only from the Worker
 /// to an internal Durable Object, never to an external recipient.
 pub(crate) const DEVICE_PSEUDONYM_HEADER: &str = "x-engram-device-pseudonym";
 
-/// Reject a PUT whose declared Content-Length exceeds `limit` before
+/// Reject a request whose declared Content-Length exceeds `limit` before
 /// the body is read. Returns Some(error response) to short-circuit, or
-/// None to proceed to buffering. A missing/unparseable Content-Length
-/// is allowed through (the post-buffer cap still bounds it); the guard
-/// exists to refuse the ADVERTISED-huge upload cheaply.
+/// None to proceed to buffering. A missing or malformed Content-Length
+/// proceeds to the route's mandatory post-buffer size check.
 pub(crate) fn precheck_content_length(req: &Request, limit: u64) -> Option<Result<Response>> {
     let declared = req
         .headers()
@@ -75,7 +78,7 @@ pub(crate) fn precheck_content_length(req: &Request, limit: u64) -> Option<Resul
         .flatten()
         .and_then(|v| v.parse::<u64>().ok());
     if content_length_exceeds(declared, limit) {
-        Some(Response::error("body exceeds maximum object size", 413))
+        Some(Response::error("body exceeds maximum request size", 413))
     } else {
         None
     }
@@ -88,11 +91,16 @@ pub(crate) fn content_length_exceeds(declared: Option<u64>, limit: u64) -> bool 
     matches!(declared, Some(n) if n > limit)
 }
 
+fn account_route_content_length_limit(route: &str) -> Option<u64> {
+    (route == "op").then_some(MAX_SIGNED_OP_BYTES)
+}
+
 #[cfg(test)]
 mod guard_tests {
     use super::{
-        account_do_url, account_route_credential_denial, classify_edge_route,
-        content_length_exceeds, operation_credential_denial, EdgeRoute, MAX_PUT_BYTES,
+        account_do_url, account_route_content_length_limit, account_route_credential_denial,
+        classify_edge_route, content_length_exceeds, operation_credential_denial, EdgeRoute,
+        MAX_PUT_BYTES, MAX_SIGNED_OP_BYTES,
     };
     use crate::auth::CredentialProfile;
     use worker::Method;
@@ -114,6 +122,26 @@ mod guard_tests {
         assert!(!content_length_exceeds(None, MAX_PUT_BYTES));
         // Wrapper's tighter limit.
         assert!(content_length_exceeds(Some(1024 * 1024 + 1), 1024 * 1024));
+    }
+
+    #[test]
+    fn signed_op_declared_length_is_capped_above_the_migration_body_budget() {
+        const SIGNED_OP_ENVELOPE_BYTES: u64 = 266;
+        let migration_body_budget = MAX_PUT_BYTES - SIGNED_OP_ENVELOPE_BYTES;
+        assert_eq!(
+            account_route_content_length_limit("op"),
+            Some(MAX_SIGNED_OP_BYTES)
+        );
+        assert!(MAX_SIGNED_OP_BYTES > migration_body_budget);
+        assert!(!content_length_exceeds(
+            Some(migration_body_budget + SIGNED_OP_ENVELOPE_BYTES),
+            MAX_SIGNED_OP_BYTES
+        ));
+        assert!(content_length_exceeds(
+            Some(MAX_SIGNED_OP_BYTES + 1),
+            MAX_SIGNED_OP_BYTES
+        ));
+        assert_eq!(account_route_content_length_limit("state"), None);
     }
 
     #[test]
@@ -660,8 +688,16 @@ async fn forward_to_account_do(
         }))?
         .with_status(403));
     }
+    if let Some(limit) = account_route_content_length_limit(route) {
+        if let Some(response) = precheck_content_length(&req, limit) {
+            return response;
+        }
+    }
     if claims.is_worker_token() && route == "op" {
         let body = req.bytes().await?;
+        if body.len() as u64 > MAX_SIGNED_OP_BYTES {
+            return Response::error("body exceeds maximum request size", 413);
+        }
         let forbidden = body
             .get(0..4)
             .and_then(|prefix| prefix.try_into().ok())
@@ -702,6 +738,9 @@ async fn forward_to_account_do(
     init.with_method(req.method());
     if !matches!(req.method(), Method::Get | Method::Head) {
         let body = req.bytes().await?;
+        if route == "op" && body.len() as u64 > MAX_SIGNED_OP_BYTES {
+            return Response::error("body exceeds maximum request size", 413);
+        }
         init.with_body(Some(body.into()));
     }
     let mut forwarded = Request::new_with_init(
