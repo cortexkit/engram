@@ -1815,6 +1815,282 @@ pub fn verify_journal_intent_envelope_fences(
     )
 }
 
+/// Apply the request checks shared by both historical-registration backends:
+/// freshness, nonce replay, account generation, purge, and post-reseed freeze.
+pub fn verify_register_historical_envelope_fences(
+    req: &SignedReq,
+    now_do_ms: u64,
+    current_generation: u32,
+    nonce_seen: bool,
+    purging: bool,
+    reseed_frozen: bool,
+) -> Result<(), GatewayError> {
+    verify_standard_write_envelope_fences(
+        req,
+        now_do_ms,
+        current_generation,
+        nonce_seen,
+        purging,
+        reseed_frozen,
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisterHistoricalEntry {
+    pub manifest_id: [u8; 16],
+    pub parent_manifest: [u8; 16],
+    pub closure: BTreeSet<[u8; 16]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisterHistoricalRequest {
+    pub device: [u8; 16],
+    pub entries: Vec<RegisterHistoricalEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegisterHistoricalObject {
+    pub live: bool,
+    pub object_type: u8,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisterHistoricalFenceInput {
+    pub existing_entry_count: usize,
+    pub current_head_id: Option<[u8; 16]>,
+    pub migration_frontier: Option<[u8; 16]>,
+    pub rank_hi: Option<u64>,
+    pub retention_registry_generation: u64,
+    pub registered_parent_links: Vec<([u8; 16], [u8; 16])>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisterHistoricalTransition {
+    pub start_rank: u64,
+    pub last_rank: u64,
+    pub closure_bytes: Vec<u64>,
+    pub frontier: [u8; 16],
+    pub next_retention_registry_generation: u64,
+}
+
+/// Verify and parse one historical-registration batch once for every storage
+/// backend. This is the sole signer ownership and body-shape check.
+pub fn verify_register_historical_request(
+    req: &SignedReq,
+    op_body: &[u8],
+    roster: &RosterState,
+    account_generation: u32,
+) -> Result<RegisterHistoricalRequest, GatewayError> {
+    verify_req(req, op_body, roster, account_generation).map_err(GatewayError::Req)?;
+    let mut at = 0;
+    let device = op_body
+        .get(at..at + 16)
+        .ok_or(GatewayError::Malformed)?
+        .try_into()
+        .map_err(|_| GatewayError::Malformed)?;
+    at += 16;
+    let signer_pseudonym = roster
+        .devices
+        .get(&req.signer_pubkey)
+        .ok_or(GatewayError::Req(ReqError::UnauthorizedSigner))?;
+    if *signer_pseudonym != device {
+        return Err(GatewayError::Precondition(
+            "historical registration is for another device",
+        ));
+    }
+    let entry_count = u32::from_le_bytes(
+        op_body
+            .get(at..at + 4)
+            .ok_or(GatewayError::Malformed)?
+            .try_into()
+            .map_err(|_| GatewayError::Malformed)?,
+    ) as usize;
+    at += 4;
+    if entry_count == 0 || entry_count > MAX_MIGRATION_ENTRIES_PER_DEVICE {
+        return Err(GatewayError::Malformed);
+    }
+
+    let mut entries = Vec::with_capacity(entry_count);
+    for _ in 0..entry_count {
+        let manifest_id = op_body
+            .get(at..at + 16)
+            .ok_or(GatewayError::Malformed)?
+            .try_into()
+            .map_err(|_| GatewayError::Malformed)?;
+        at += 16;
+        let parent_manifest = op_body
+            .get(at..at + 16)
+            .ok_or(GatewayError::Malformed)?
+            .try_into()
+            .map_err(|_| GatewayError::Malformed)?;
+        at += 16;
+        let closure_count = u32::from_le_bytes(
+            op_body
+                .get(at..at + 4)
+                .ok_or(GatewayError::Malformed)?
+                .try_into()
+                .map_err(|_| GatewayError::Malformed)?,
+        ) as usize;
+        at += 4;
+        if closure_count > MAX_CLOSURE_IDS {
+            return Err(GatewayError::Malformed);
+        }
+        let mut closure = BTreeSet::new();
+        for _ in 0..closure_count {
+            let object_id = op_body
+                .get(at..at + 16)
+                .ok_or(GatewayError::Malformed)?
+                .try_into()
+                .map_err(|_| GatewayError::Malformed)?;
+            at += 16;
+            if !closure.insert(object_id) {
+                return Err(GatewayError::Malformed);
+            }
+        }
+        entries.push(RegisterHistoricalEntry {
+            manifest_id,
+            parent_manifest,
+            closure,
+        });
+    }
+    if at != op_body.len() {
+        return Err(GatewayError::Malformed);
+    }
+
+    Ok(RegisterHistoricalRequest { device, entries })
+}
+
+fn historical_manifest_reachable(
+    links: impl IntoIterator<Item = ([u8; 16], [u8; 16])>,
+    from_manifest: [u8; 16],
+    target_manifest: [u8; 16],
+) -> bool {
+    if from_manifest == target_manifest {
+        return true;
+    }
+    let mut children = BTreeMap::<[u8; 16], Vec<[u8; 16]>>::new();
+    for (manifest, parent) in links {
+        children.entry(parent).or_default().push(manifest);
+    }
+    let mut visited = BTreeSet::new();
+    let mut pending = vec![from_manifest];
+    while let Some(parent) = pending.pop() {
+        if !visited.insert(parent) {
+            continue;
+        }
+        for child in children.get(&parent).into_iter().flatten() {
+            if *child == target_manifest {
+                return true;
+            }
+            pending.push(*child);
+        }
+    }
+    false
+}
+
+/// Validate entry limits, head/frontier continuity, rank arithmetic, and exact
+/// object lifecycle, type, and byte facts. One lookup supplies all checks for
+/// each object, so they cannot observe different rows.
+pub fn verify_register_historical_fences(
+    input: &RegisterHistoricalFenceInput,
+    request: &RegisterHistoricalRequest,
+    mut object: impl FnMut(&[u8; 16]) -> Option<RegisterHistoricalObject>,
+) -> Result<RegisterHistoricalTransition, GatewayError> {
+    if input.existing_entry_count + request.entries.len() > MAX_MIGRATION_ENTRIES_PER_DEVICE {
+        return Err(GatewayError::Precondition("migration entry cap exceeded"));
+    }
+    let current_head_id = input.current_head_id.ok_or(GatewayError::Precondition(
+        "device has no current head to anchor migration",
+    ))?;
+    if input.migration_frontier.is_some_and(|frontier| {
+        request.entries.first().map(|entry| entry.parent_manifest) != Some(frontier)
+    }) {
+        return Err(GatewayError::Precondition(
+            "historical registration does not continue the accepted migration tail",
+        ));
+    }
+    for (index, entry) in request.entries.iter().enumerate().skip(1) {
+        let prior = request.entries[index - 1].manifest_id;
+        if entry.parent_manifest != prior && entry.parent_manifest == [0; 16] {
+            return Err(GatewayError::Precondition(
+                "historical linearity violation: parent is genesis after first entry",
+            ));
+        }
+    }
+    let start_rank = input
+        .rank_hi
+        .map(|rank| {
+            rank.checked_add(1)
+                .ok_or(GatewayError::Precondition("rank overflow"))
+        })
+        .transpose()?
+        .unwrap_or(0);
+
+    let mut closure_bytes = Vec::with_capacity(request.entries.len());
+    for entry in &request.entries {
+        let manifest = object(&entry.manifest_id).ok_or(GatewayError::Precondition(
+            "historical manifest object missing",
+        ))?;
+        if manifest.object_type != ObjectType::Manifest as u8 {
+            return Err(GatewayError::Precondition(
+                "historical manifest is not manifest-typed",
+            ));
+        }
+        let mut entry_bytes = 0u64;
+        for member in &entry.closure {
+            let row = if member == &entry.manifest_id {
+                manifest
+            } else {
+                let row = object(member).ok_or(GatewayError::Precondition(
+                    "historical closure member is not live",
+                ))?;
+                if !row.live {
+                    return Err(GatewayError::Precondition(
+                        "historical closure member is not live",
+                    ));
+                }
+                if !ObjectType::is_gc_collectible_u8(row.object_type) {
+                    return Err(GatewayError::Precondition(
+                        "historical closure member is not Chunk or Slab typed",
+                    ));
+                }
+                row
+            };
+            entry_bytes += row.bytes;
+        }
+        closure_bytes.push(entry_bytes);
+    }
+
+    let last_rank = start_rank
+        .checked_add((request.entries.len() - 1) as u64)
+        .ok_or(GatewayError::Precondition("rank_hi overflow"))?;
+    let accepted_tail = request.entries.last().unwrap().manifest_id;
+    let links = input.registered_parent_links.iter().copied().chain(
+        request
+            .entries
+            .iter()
+            .map(|entry| (entry.manifest_id, entry.parent_manifest)),
+    );
+    let frontier = if historical_manifest_reachable(links, accepted_tail, current_head_id) {
+        current_head_id
+    } else {
+        accepted_tail
+    };
+    let next_retention_registry_generation = input
+        .retention_registry_generation
+        .checked_add(1)
+        .ok_or(GatewayError::Precondition("registry generation exhausted"))?;
+
+    Ok(RegisterHistoricalTransition {
+        start_rank,
+        last_rank,
+        closure_bytes,
+        frontier,
+        next_retention_registry_generation,
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JournalIntentAppendRequest {
     pub pseudonym: [u8; 16],
@@ -4044,6 +4320,15 @@ impl Gateway {
             )?;
         } else if req.operation == Operation::JournalIntentAppend {
             verify_journal_intent_envelope_fences(
+                &req,
+                now_do_ms,
+                self.state.account_generation,
+                nonce_seen,
+                self.state.purging,
+                reseed_frozen,
+            )?;
+        } else if req.operation == Operation::RegisterHistorical {
+            verify_register_historical_envelope_fences(
                 &req,
                 now_do_ms,
                 self.state.account_generation,
@@ -7024,43 +7309,6 @@ impl Gateway {
         Ok(GatewayOk::RetentionPolicySet { retention_n: new_n })
     }
 
-    fn registered_manifest_reachable(
-        &self,
-        device: [u8; 16],
-        from_manifest: [u8; 16],
-        target_manifest: [u8; 16],
-    ) -> bool {
-        if from_manifest == target_manifest {
-            return true;
-        }
-        let mut children = BTreeMap::<[u8; 16], Vec<[u8; 16]>>::new();
-        for entry in self
-            .state
-            .generation_registry
-            .values()
-            .filter(|entry| entry.device == device)
-        {
-            children
-                .entry(entry.parent_manifest)
-                .or_default()
-                .push(entry.manifest_id);
-        }
-        let mut visited = BTreeSet::new();
-        let mut pending = vec![from_manifest];
-        while let Some(parent) = pending.pop() {
-            if !visited.insert(parent) {
-                continue;
-            }
-            for child in children.get(&parent).into_iter().flatten() {
-                if *child == target_manifest {
-                    return true;
-                }
-                pending.push(*child);
-            }
-        }
-        false
-    }
-
     /// REGISTER_HISTORICAL (Operation 25): register historical generations
     /// during the migration ceremony (spec §8.2). Oldest-first, gap-tolerant
     /// linearity, immediate protection, type restriction.
@@ -7078,153 +7326,47 @@ impl Gateway {
             .roster
             .as_ref()
             .ok_or(GatewayError::Precondition("no account"))?;
-        verify_req(req, op_body, roster, self.state.account_generation)
-            .map_err(GatewayError::Req)?;
-
-        let mut at = 0;
-        let device: [u8; 16] = op_body
-            .get(at..at + 16)
-            .ok_or(GatewayError::Malformed)?
-            .try_into()
-            .unwrap();
-        at += 16;
-        // The signer must be the device's roster key.
-        let signer_pseudonym = roster
-            .devices
-            .get(&req.signer_pubkey)
-            .ok_or(GatewayError::Req(ReqError::UnauthorizedSigner))?;
-        if *signer_pseudonym != device {
-            return Err(GatewayError::Precondition(
-                "historical registration is for another device",
-            ));
-        }
-        let entry_count = u32::from_le_bytes(
-            op_body
-                .get(at..at + 4)
-                .ok_or(GatewayError::Malformed)?
-                .try_into()
-                .unwrap(),
-        ) as usize;
-        at += 4;
-        if entry_count == 0 || entry_count > MAX_MIGRATION_ENTRIES_PER_DEVICE {
-            return Err(GatewayError::Malformed);
-        }
-
-        // Parse all entries first (fail-closed on malformed body).
-        let mut entries = Vec::with_capacity(entry_count);
-        for _ in 0..entry_count {
-            let manifest_id: [u8; 16] = op_body
-                .get(at..at + 16)
-                .ok_or(GatewayError::Malformed)?
-                .try_into()
-                .unwrap();
-            at += 16;
-            let parent_manifest: [u8; 16] = op_body
-                .get(at..at + 16)
-                .ok_or(GatewayError::Malformed)?
-                .try_into()
-                .unwrap();
-            at += 16;
-            let closure_count = u32::from_le_bytes(
-                op_body
-                    .get(at..at + 4)
-                    .ok_or(GatewayError::Malformed)?
-                    .try_into()
-                    .unwrap(),
-            ) as usize;
-            at += 4;
-            if closure_count > MAX_CLOSURE_IDS {
-                return Err(GatewayError::Malformed);
-            }
-            let mut closure = BTreeSet::new();
-            for _ in 0..closure_count {
-                let id: [u8; 16] = op_body
-                    .get(at..at + 16)
-                    .ok_or(GatewayError::Malformed)?
-                    .try_into()
-                    .unwrap();
-                at += 16;
-                if !closure.insert(id) {
-                    return Err(GatewayError::Malformed);
-                }
-            }
-            entries.push((manifest_id, parent_manifest, closure));
-        }
-        if at != op_body.len() {
-            return Err(GatewayError::Malformed);
-        }
-
-        // §8.5: cap total entries per device at MAX_MIGRATION_ENTRIES.
-        let existing_count = self
+        let request = verify_register_historical_request(
+            req,
+            op_body,
+            roster,
+            self.state.account_generation,
+        )?;
+        let device = request.device;
+        let registered_parent_links = self
             .state
             .generation_registry
-            .iter()
-            .filter(|((dev, _), _)| *dev == device)
-            .count();
-        if existing_count + entry_count > MAX_MIGRATION_ENTRIES_PER_DEVICE {
-            return Err(GatewayError::Precondition("migration entry cap exceeded"));
-        }
-        // A head must exist throughout the ceremony, but an intermediate batch
-        // need not reach it. Later batches must start exactly where the last
-        // accepted batch stopped so retries cannot fork the submitted history.
-        let current_head_id =
-            self.state
-                .heads
+            .values()
+            .filter(|entry| entry.device == device)
+            .map(|entry| (entry.manifest_id, entry.parent_manifest))
+            .collect::<Vec<_>>();
+        let input = RegisterHistoricalFenceInput {
+            existing_entry_count: registered_parent_links.len(),
+            current_head_id: self.state.heads.get(&device).map(|head| head.0),
+            migration_frontier: self
+                .state
+                .migration_registration_frontiers
                 .get(&device)
-                .map(|head| head.0)
-                .ok_or(GatewayError::Precondition(
-                    "device has no current head to anchor migration",
-                ))?;
-        if let Some(frontier) = self.state.migration_registration_frontiers.get(&device) {
-            if entries.first().unwrap().1 != *frontier {
-                return Err(GatewayError::Precondition(
-                    "historical registration does not continue the accepted migration tail",
-                ));
-            }
-        }
-
-        // §8.2 gap-tolerant linearity: each entry's declared parent_manifest
-        // must be either the previously-submitted entry's manifest_id OR an
-        // ancestor the device attests was dropped. The FIRST entry's parent
-        // is genesis [0;16] or a declared dropped ancestor.
-        // We validate the chain structure: parent_manifest is either the
-        // prior entry's manifest_id, or [0;16] (genesis) for the first, or
-        // a non-zero value (declared dropped — gap-tolerant).
-        let mut prev_manifest: Option<[u8; 16]> = None;
-        for (i, (manifest_id, parent_manifest, _)) in entries.iter().enumerate() {
-            if i == 0 {
-                // First entry: parent is genesis [0;16] or a declared dropped ancestor.
-                // (Any non-zero is accepted as a declared dropped ancestor.)
-            } else {
-                // Subsequent: parent must be the prior entry's manifest_id
-                // OR a declared dropped ancestor (non-zero, not the prior).
-                let prior = prev_manifest.unwrap();
-                if *parent_manifest != prior && *parent_manifest == [0u8; 16] {
-                    return Err(GatewayError::Precondition(
-                        "historical linearity violation: parent is genesis after first entry",
-                    ));
-                }
-                // If parent != prior, it's a declared dropped ancestor (gap).
-                // Strict-linearity violation: parent is neither prior nor a
-                // declared dropped ancestor — but we cannot distinguish
-                // "dropped" from "wrong" without more context. The spec
-                // says the device attests dropped ancestors; we accept any
-                // non-zero non-prior parent as a declared gap.
-            }
-            prev_manifest = Some(*manifest_id);
-        }
-
-        // §8.2: server assigns DENSE ranks in submission order. The first
-        // entry gets rank 0 (or continues from rank_hi if the device already
-        // has entries — but migration is for pre-spec accounts, so rank_hi
-        // starts empty). Ranks are dense: 0, 1, 2, ...
-        let start_rank = self
-            .state
-            .rank_hi
-            .get(&device)
-            .copied()
-            .map(|r| r + 1)
-            .unwrap_or(0);
+                .copied(),
+            rank_hi: self.state.rank_hi.get(&device).copied(),
+            retention_registry_generation: self
+                .state
+                .retention_registry_generation
+                .get(&device)
+                .copied()
+                .unwrap_or(0),
+            registered_parent_links,
+        };
+        let transition = verify_register_historical_fences(&input, &request, |object_id| {
+            self.state
+                .objects
+                .get(object_id)
+                .map(|row| RegisterHistoricalObject {
+                    live: row.state == ObjectState::Live,
+                    object_type: row.object_type,
+                    bytes: row.bytes,
+                })
+        })?;
 
         // The freeze is account-wide, but the obligation it protects is
         // per-device. On the first ordinary migration, include every active
@@ -7248,67 +7390,23 @@ impl Gateway {
             self.state.retention_migration_pending = true;
         }
         self.state.migration_pending_devices.insert(device);
-        self.mark_registers();
 
-        let mut registered: u32 = 0;
-        for (i, (manifest_id, parent_manifest, closure)) in entries.iter().enumerate() {
-            let rank = start_rank
-                .checked_add(i as u64)
-                .ok_or(GatewayError::Precondition("rank overflow"))?;
-
-            // §8.2: manifest object exists + manifest-typed.
-            let manifest_row =
-                self.state
-                    .objects
-                    .get(manifest_id)
-                    .ok_or(GatewayError::Precondition(
-                        "historical manifest object missing",
-                    ))?;
-            if manifest_row.object_type != ObjectType::Manifest as u8 {
-                return Err(GatewayError::Precondition(
-                    "historical manifest is not manifest-typed",
-                ));
-            }
-            // §8.2: every closure member EXISTS AND IS LIVE.
-            for member in closure {
-                if member == manifest_id {
-                    continue;
-                }
-                match self.state.objects.get(member) {
-                    Some(ObjectRow {
-                        state: ObjectState::Live,
-                        ..
-                    }) => {}
-                    _ => {
-                        return Err(GatewayError::Precondition(
-                            "historical closure member is not live",
-                        ));
-                    }
-                }
-                // §3.3 type restriction: every non-head member must be Chunk/Slab.
-                let row = self.state.objects.get(member).unwrap();
-                if !ObjectType::is_gc_collectible_u8(row.object_type) {
-                    return Err(GatewayError::Precondition(
-                        "historical closure member is not Chunk or Slab typed",
-                    ));
-                }
-            }
-
-            let closure_bytes: u64 = closure
-                .iter()
-                .filter_map(|id| self.state.objects.get(id).map(|row| row.bytes))
-                .sum();
-
-            // §8.2: validated entries are PROTECTIVE IMMEDIATELY.
+        for (index, (entry, closure_bytes)) in request
+            .entries
+            .iter()
+            .zip(&transition.closure_bytes)
+            .enumerate()
+        {
+            let rank = transition.start_rank + index as u64;
             self.state.generation_registry.insert(
                 (device, rank),
                 GenerationEntry {
                     device,
                     rank,
-                    manifest_id: *manifest_id,
-                    parent_manifest: *parent_manifest,
-                    closure: closure.clone(),
-                    closure_bytes,
+                    manifest_id: entry.manifest_id,
+                    parent_manifest: entry.parent_manifest,
+                    closure: entry.closure.clone(),
+                    closure_bytes: *closure_bytes,
                     state: EntryState::ActiveRetained,
                     registered_at_ms: now_do_ms,
                     quarantined_at_ms: None,
@@ -7317,28 +7415,19 @@ impl Gateway {
                 },
             );
             self.mark_generation_registry(device, rank);
-            registered += 1;
         }
-        // Update rank_hi to the last assigned rank.
-        let last_rank = start_rank
-            .checked_add((entry_count - 1) as u64)
-            .ok_or(GatewayError::Precondition("rank_hi overflow"))?;
-        self.state.rank_hi.insert(device, last_rank);
+        self.state.rank_hi.insert(device, transition.last_rank);
         self.mark_rank_hi(device);
-        let accepted_tail = entries.last().unwrap().0;
-        let frontier = if self.registered_manifest_reachable(device, accepted_tail, current_head_id)
-        {
-            current_head_id
-        } else {
-            accepted_tail
-        };
         self.state
             .migration_registration_frontiers
-            .insert(device, frontier);
-        // §5.4 device generation bump (migration registration).
-        self.bump_registry_generation(device)?;
+            .insert(device, transition.frontier);
+        self.state
+            .retention_registry_generation
+            .insert(device, transition.next_retention_registry_generation);
         self.mark_registers();
-        Ok(GatewayOk::RegisterHistorical { registered })
+        Ok(GatewayOk::RegisterHistorical {
+            registered: request.entries.len() as u32,
+        })
     }
 
     /// Revalidate the retained closures before the migration freeze lifts.
