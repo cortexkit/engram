@@ -202,6 +202,21 @@ fn main() -> ExitCode {
             narrow_register_historical_preserves_closure_validation,
         ),
         trial(
+            "narrow_registration_complete_commits_without_object_hydration",
+            Arc::clone(&fixture),
+            narrow_registration_complete_commits_without_object_hydration,
+        ),
+        trial(
+            "narrow_registration_complete_refuses_registered_head_separated_by_parent_gap",
+            Arc::clone(&fixture),
+            narrow_registration_complete_refuses_registered_head_separated_by_parent_gap,
+        ),
+        trial(
+            "narrow_registration_complete_revalidates_nonfirst_object_chunk",
+            Arc::clone(&fixture),
+            narrow_registration_complete_revalidates_nonfirst_object_chunk,
+        ),
+        trial(
             "narrow_head_cas_names_a_lost_reuse_pin",
             Arc::clone(&fixture),
             narrow_head_cas_names_a_lost_reuse_pin,
@@ -2052,6 +2067,162 @@ fn narrow_register_historical_preserves_closure_validation(
         &response.text(),
         "historical closure member is not Chunk or Slab typed",
         "wrongly typed historical closure refusal",
+    )
+}
+
+fn narrow_registration_complete_commits_without_object_hydration(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x6D)?;
+    let chunk_id = [0xA1; 16];
+    let manifest_id = [0xA2; 16];
+    publish_seed_generation(&mut account, chunk_id, manifest_id, [0xA3; 16], 0xA4)?;
+    harness.clear_retention_registry_for_migration(account.id, account.pseudonym)?;
+    let entries = [engram_core::client_ops::HistoricalEntry {
+        manifest_id,
+        parent_manifest: [0; 16],
+        closure: vec![manifest_id, chunk_id],
+    }];
+    let nonce = account.client.next_nonce();
+    let request = engram_core::client_ops::register_historical(
+        &account.device,
+        &account.op_context(),
+        account.pseudonym,
+        &entries,
+        nonce,
+    );
+    let response = account.client.post_signed_operation(account.id, request)?;
+    assert_status(&response, 200, "historical registration before completion")?;
+
+    harness.poison_object_hydration(account.id, chunk_id)?;
+    let wide_read = account.client.session_reseed_status(account.id)?;
+    if wide_read.status < 500 {
+        return Err(format!(
+            "poisoned wide read unexpectedly returned {}: {}",
+            wide_read.status,
+            wide_read.text()
+        ));
+    }
+
+    let nonce = account.client.next_nonce();
+    let complete = engram_core::client_ops::registration_complete(
+        &account.device,
+        &account.op_context(),
+        account.pseudonym,
+        nonce,
+    );
+    let response = account.client.post_signed_operation(account.id, complete)?;
+    assert_status(&response, 200, "cold narrow registration completion")?;
+    let payload = response.json()?;
+    assert_equal(
+        payload["migrationComplete"].as_bool(),
+        Some(true),
+        "narrow completion final-device result",
+    )?;
+    assert_equal(
+        payload["device"].as_str(),
+        Some(hex(&account.pseudonym).as_str()),
+        "narrow completion device",
+    )
+}
+
+fn narrow_registration_complete_refuses_registered_head_separated_by_parent_gap(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x6E)?;
+    let current_head = [0xB2; 16];
+    publish_seed_generation(&mut account, [0xB1; 16], current_head, [0xB3; 16], 0xB4)?;
+    let accepted_tail = [0xB5; 16];
+    harness.seed_live_historical_objects(
+        account.id,
+        &[accepted_tail],
+        ObjectType::Manifest as i64,
+    )?;
+    harness.clear_retention_registry_for_migration(account.id, account.pseudonym)?;
+    let entries = [engram_core::client_ops::HistoricalEntry {
+        manifest_id: accepted_tail,
+        parent_manifest: [0; 16],
+        closure: vec![accepted_tail],
+    }];
+    let nonce = account.client.next_nonce();
+    let request = engram_core::client_ops::register_historical(
+        &account.device,
+        &account.op_context(),
+        account.pseudonym,
+        &entries,
+        nonce,
+    );
+    let response = account.client.post_signed_operation(account.id, request)?;
+    assert_status(&response, 200, "parent-gap historical registration")?;
+    harness.seed_registered_parent_gap(account.id, account.pseudonym, current_head, [0x99; 16])?;
+
+    let nonce = account.client.next_nonce();
+    let complete = engram_core::client_ops::registration_complete(
+        &account.device,
+        &account.op_context(),
+        account.pseudonym,
+        nonce,
+    );
+    let response = account.client.post_signed_operation(account.id, complete)?;
+    assert_status(&response, 409, "parent-gap registration completion")?;
+    assert_contains(
+        &response.text(),
+        "historical registration has not reached the current head",
+        "parent-gap completeness anchor",
+    )
+}
+
+fn narrow_registration_complete_revalidates_nonfirst_object_chunk(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x6F)?;
+    let manifest_id = [0xF4; 16];
+    let fixture = seed_large_historical_closure(
+        &mut harness,
+        &mut account,
+        0x44,
+        manifest_id,
+        [0xE4; 16],
+        0xD4,
+    )?;
+    let entries = [engram_core::client_ops::HistoricalEntry {
+        manifest_id,
+        parent_manifest: [0; 16],
+        closure: fixture.closure,
+    }];
+    let nonce = account.client.next_nonce();
+    let request = engram_core::client_ops::register_historical(
+        &account.device,
+        &account.op_context(),
+        account.pseudonym,
+        &entries,
+        nonce,
+    );
+    let response = account.client.post_signed_operation(account.id, request)?;
+    assert_status(&response, 200, "three-chunk historical registration")?;
+
+    let invalid_member = fixture.chunk_ids[150];
+    harness.set_object_reserve_object_field(account.id, invalid_member, "state", 3)?;
+    let nonce = account.client.next_nonce();
+    let complete = engram_core::client_ops::registration_complete(
+        &account.device,
+        &account.op_context(),
+        account.pseudonym,
+        nonce,
+    );
+    let response = account.client.post_signed_operation(account.id, complete)?;
+    assert_status(
+        &response,
+        409,
+        "non-first-chunk retained closure revalidation",
+    )?;
+    assert_contains(
+        &response.text(),
+        "migration completion revalidation failed: closure member not live",
+        "non-first-chunk retained closure refusal",
     )
 }
 

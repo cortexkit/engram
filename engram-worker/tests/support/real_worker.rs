@@ -257,6 +257,27 @@ impl WorkerHarness {
         result.and(restart)
     }
 
+    /// Insert a registered current-head row whose parent does not connect to
+    /// the accepted migration frontier.
+    pub fn seed_registered_parent_gap(
+        &mut self,
+        account_id: [u8; 16],
+        device: [u8; 16],
+        manifest_id: [u8; 16],
+        parent_manifest: [u8; 16],
+    ) -> Result<(), String> {
+        self.stop_worker();
+        let result = seed_registered_parent_gap(
+            &self.persist_dir,
+            account_id,
+            device,
+            manifest_id,
+            parent_manifest,
+        );
+        let restart = self.spawn_worker();
+        result.and(restart)
+    }
+
     /// Set the specified rows to `Quarantined` and `DeletePending`, then corrupt
     /// the quarantined row's `wire_b3` so full hydration fails.
     pub fn poison_object_hydration_and_set_quarantine_states(
@@ -1717,6 +1738,54 @@ fn seed_live_historical_objects(
             file.display()
         )
     })
+}
+
+fn seed_registered_parent_gap(
+    persist_dir: &Path,
+    account_id: [u8; 16],
+    device: [u8; 16],
+    manifest_id: [u8; 16],
+    parent_manifest: [u8; 16],
+) -> Result<(), String> {
+    let account_name = hex(&account_id);
+    let (connection, file) = open_account_do(persist_dir, account_id)?;
+    let owns_manifest = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM objects WHERE object_id=?1)",
+            params![manifest_id.to_vec()],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        != 0;
+    if !owns_manifest {
+        return Err(format!(
+            "current-head manifest is absent from account {account_name}"
+        ));
+    }
+    let rank = 1u64.to_be_bytes().to_vec();
+    let closure = serde_json::to_vec(&vec![manifest_id])
+        .map_err(|error| format!("encode parent-gap closure in {}: {error}", file.display()))?;
+    connection
+        .execute(
+            "INSERT OR REPLACE INTO generation_registry(device_pseudonym,rank,manifest_id,parent_manifest,closure,closure_bytes,state,registered_at_ms,quarantined_at_ms,q_plan_digest,delete_completion) VALUES(?1,?2,?3,?4,?5,?6,0,?7,NULL,NULL,NULL)",
+            params![
+                device.to_vec(),
+                rank.clone(),
+                manifest_id.to_vec(),
+                parent_manifest.to_vec(),
+                closure,
+                1u64.to_be_bytes().to_vec(),
+                1_234u64.to_be_bytes().to_vec(),
+            ],
+        )
+        .map_err(|error| format!("seed parent-gap registry row in {}: {error}", file.display()))?;
+    connection
+        .execute(
+            "INSERT OR REPLACE INTO generation_registry_closures(device_pseudonym,rank,object_id) VALUES(?1,?2,?3)",
+            params![device.to_vec(), rank, manifest_id.to_vec()],
+        )
+        .map_err(|error| format!("seed parent-gap closure in {}: {error}", file.display()))?;
+    Ok(())
 }
 
 fn clear_retention_registry_for_migration(

@@ -46,6 +46,7 @@ enum SignedOperationLoadPath {
     NarrowHeadCas,
     NarrowJournalIntentAppend,
     NarrowRegisterHistorical,
+    NarrowRegistrationComplete,
     ExplicitWide,
 }
 
@@ -59,6 +60,7 @@ fn signed_operation_load_path(operation: Operation) -> SignedOperationLoadPath {
         Operation::ManifestHeadCas => SignedOperationLoadPath::NarrowHeadCas,
         Operation::JournalIntentAppend => SignedOperationLoadPath::NarrowJournalIntentAppend,
         Operation::RegisterHistorical => SignedOperationLoadPath::NarrowRegisterHistorical,
+        Operation::RegistrationComplete => SignedOperationLoadPath::NarrowRegistrationComplete,
         Operation::GenesisCreate
         | Operation::ControlHeadCas
         | Operation::ObjectCommit
@@ -80,7 +82,6 @@ fn signed_operation_load_path(operation: Operation) -> SignedOperationLoadPath {
         | Operation::ManifestRetire
         | Operation::ManifestRescue
         | Operation::RetentionPolicySet
-        | Operation::RegistrationComplete
         | Operation::MigrationExclude => SignedOperationLoadPath::ExplicitWide,
     }
 }
@@ -520,6 +521,8 @@ impl DurableObject for EngramAccountDo {
                         self.handle_narrow_journal_intent_append(&body).await
                     } else if load_path == SignedOperationLoadPath::NarrowRegisterHistorical {
                         self.handle_narrow_register_historical(&body).await
+                    } else if load_path == SignedOperationLoadPath::NarrowRegistrationComplete {
+                        self.handle_narrow_registration_complete(&body).await
                     } else {
                         self.handle_explicit_wide_op(&account, &body, bootstrap)
                             .await
@@ -2271,6 +2274,51 @@ impl EngramAccountDo {
                 Response::from_json(&serde_json::json!({
                     "ok":"register_historical",
                     "registered":committed.registered,
+                }))
+            }
+            Err(error) => {
+                let (message, status) = gateway_error(&error);
+                Response::error(message, status)
+            }
+        }
+    }
+
+    async fn handle_narrow_registration_complete(&self, body: &[u8]) -> Result<Response> {
+        if self.rebuilding() {
+            return self.rebuilding_response();
+        }
+        let (request, op_body) = match split_signed_wire(body) {
+            Ok(parsed) => parsed,
+            Err(_) => return Response::error("malformed request", 400),
+        };
+        let mut meter = self.take_request_meter();
+        meter.do_requests = meter.do_requests.saturating_add(1);
+        let outcome = match sql_state::process_registration_complete(
+            &self.state,
+            &request,
+            op_body,
+            Date::now().as_millis(),
+            meter,
+            Date::now().as_millis() as i64,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                console_error!("narrow registration completion transaction failed: {error}");
+                return Response::error("registration completion state transaction failed", 500);
+            }
+        };
+        match outcome {
+            Ok(committed) => {
+                // SQL is authoritative; discard snapshots that predate the
+                // migration registers, nonce, and metering updates.
+                self.cache.supersede_checkout();
+                self.drop_cache();
+                Response::from_json(&serde_json::json!({
+                    "ok":"registration_complete",
+                    "device":hex(&committed.device),
+                    "migrationComplete":committed.migration_complete,
                 }))
             }
             Err(error) => {
@@ -4698,10 +4746,14 @@ mod tests {
     }
 
     #[test]
-    fn historical_registration_joins_the_existing_narrow_operation_set() {
+    fn historical_registration_ceremony_uses_narrow_paths() {
         assert_eq!(
             signed_operation_load_path(Operation::RegisterHistorical),
             SignedOperationLoadPath::NarrowRegisterHistorical
+        );
+        assert_eq!(
+            signed_operation_load_path(Operation::RegistrationComplete),
+            SignedOperationLoadPath::NarrowRegistrationComplete
         );
         for operation in Operation::all() {
             if matches!(
@@ -4711,6 +4763,7 @@ mod tests {
                     | Operation::ManifestHeadCas
                     | Operation::JournalIntentAppend
                     | Operation::RegisterHistorical
+                    | Operation::RegistrationComplete
             ) {
                 continue;
             }

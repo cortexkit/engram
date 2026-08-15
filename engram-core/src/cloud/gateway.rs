@@ -1874,6 +1874,105 @@ pub struct RegisterHistoricalTransition {
     pub next_retention_registry_generation: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegistrationCompleteFenceInput {
+    pub migration_pending: bool,
+    pub current_head_id: Option<[u8; 16]>,
+    pub migration_frontier: Option<[u8; 16]>,
+    pub retention_registry_generation: u64,
+    pub migration_pending_device_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegistrationCompleteTransition {
+    pub migration_complete: bool,
+    pub next_retention_registry_generation: u64,
+}
+
+/// Apply the same freshness, nonce, generation, purge, and reseed checks to
+/// both migration-completion storage paths.
+pub fn verify_registration_complete_envelope_fences(
+    req: &SignedReq,
+    now_do_ms: u64,
+    current_generation: u32,
+    nonce_seen: bool,
+    purging: bool,
+    reseed_frozen: bool,
+) -> Result<(), GatewayError> {
+    verify_standard_write_envelope_fences(
+        req,
+        now_do_ms,
+        current_generation,
+        nonce_seen,
+        purging,
+        reseed_frozen,
+    )
+}
+
+/// Verify the signed completion body and return the device it names.
+pub fn verify_registration_complete_request(
+    req: &SignedReq,
+    op_body: &[u8],
+    roster: &RosterState,
+    account_generation: u32,
+) -> Result<[u8; 16], GatewayError> {
+    verify_req(req, op_body, roster, account_generation).map_err(GatewayError::Req)?;
+    let device: [u8; 16] = op_body.try_into().map_err(|_| GatewayError::Malformed)?;
+    let signer_pseudonym = roster
+        .devices
+        .get(&req.signer_pubkey)
+        .ok_or(GatewayError::Req(ReqError::UnauthorizedSigner))?;
+    if *signer_pseudonym != device {
+        return Err(GatewayError::Precondition(
+            "registration complete is for another device",
+        ));
+    }
+    Ok(device)
+}
+
+/// Preserve the completion anchor established by historical registration: the
+/// accepted frontier advances to the current head only after the persisted
+/// parent links prove an unbroken path to that head.
+pub fn verify_registration_complete_fences(
+    input: &RegistrationCompleteFenceInput,
+) -> Result<RegistrationCompleteTransition, GatewayError> {
+    if !input.migration_pending {
+        return Err(GatewayError::Precondition(
+            "device was not in migration pending set",
+        ));
+    }
+    let current_head_id = input.current_head_id.ok_or(GatewayError::Precondition(
+        "device has no current head to complete migration",
+    ))?;
+    if input.migration_frontier != Some(current_head_id) {
+        return Err(GatewayError::Precondition(
+            "historical registration has not reached the current head",
+        ));
+    }
+    let next_retention_registry_generation = input
+        .retention_registry_generation
+        .checked_add(1)
+        .ok_or(GatewayError::Precondition("registry generation exhausted"))?;
+    Ok(RegistrationCompleteTransition {
+        migration_complete: input.migration_pending_device_count == 1,
+        next_retention_registry_generation,
+    })
+}
+
+/// Refuse to lift the migration freeze if any retained closure member is
+/// missing or no longer live.
+pub fn verify_retained_closure_revalidation(
+    retained_closure_members_live: bool,
+) -> Result<(), GatewayError> {
+    if retained_closure_members_live {
+        Ok(())
+    } else {
+        Err(GatewayError::Precondition(
+            "migration completion revalidation failed: closure member not live",
+        ))
+    }
+}
+
 /// Verify and parse one historical-registration batch once for every storage
 /// backend. This is the sole signer ownership and body-shape check.
 pub fn verify_register_historical_request(
@@ -4329,6 +4428,15 @@ impl Gateway {
             )?;
         } else if req.operation == Operation::RegisterHistorical {
             verify_register_historical_envelope_fences(
+                &req,
+                now_do_ms,
+                self.state.account_generation,
+                nonce_seen,
+                self.state.purging,
+                reseed_frozen,
+            )?;
+        } else if req.operation == Operation::RegistrationComplete {
+            verify_registration_complete_envelope_fences(
                 &req,
                 now_do_ms,
                 self.state.account_generation,
@@ -7444,16 +7552,12 @@ impl Gateway {
                             state: ObjectState::Live,
                             ..
                         }) => {}
-                        _ => {
-                            return Err(GatewayError::Precondition(
-                                "migration completion revalidation failed: closure member not live",
-                            ));
-                        }
+                        _ => return verify_retained_closure_revalidation(false),
                     }
                 }
             }
         }
-        Ok(())
+        verify_retained_closure_revalidation(true)
     }
 
     /// REGISTRATION_COMPLETE (Operation 26): complete one device's
@@ -7471,66 +7575,47 @@ impl Gateway {
             .roster
             .as_ref()
             .ok_or(GatewayError::Precondition("no account"))?;
-        verify_req(req, op_body, roster, self.state.account_generation)
-            .map_err(GatewayError::Req)?;
-        if op_body.len() != 16 {
-            return Err(GatewayError::Malformed);
-        }
-        let device: [u8; 16] = op_body.get(0..16).unwrap().try_into().unwrap();
-        let signer_pseudonym = roster
-            .devices
-            .get(&req.signer_pubkey)
-            .ok_or(GatewayError::Req(ReqError::UnauthorizedSigner))?;
-        if *signer_pseudonym != device {
-            return Err(GatewayError::Precondition(
-                "registration complete is for another device",
-            ));
-        }
-        // The device must have been in the migration-pending set.
-        if !self.state.migration_pending_devices.contains(&device) {
-            return Err(GatewayError::Precondition(
-                "device was not in migration pending set",
-            ));
-        }
-        let current_head =
-            self.state
-                .heads
+        let device = verify_registration_complete_request(
+            req,
+            op_body,
+            roster,
+            self.state.account_generation,
+        )?;
+        let input = RegistrationCompleteFenceInput {
+            migration_pending: self.state.migration_pending_devices.contains(&device),
+            current_head_id: self.state.heads.get(&device).map(|head| head.0),
+            migration_frontier: self
+                .state
+                .migration_registration_frontiers
                 .get(&device)
-                .map(|head| head.0)
-                .ok_or(GatewayError::Precondition(
-                    "device has no current head to complete migration",
-                ))?;
-        // Historical registration advances this frontier to the head only when
-        // persisted parent links provide an unbroken path from the submitted tail.
-        if self.state.migration_registration_frontiers.get(&device) != Some(&current_head) {
-            return Err(GatewayError::Precondition(
-                "historical registration has not reached the current head",
-            ));
-        }
-        self.state
-            .retention_registry_generation
-            .get(&device)
-            .copied()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or(GatewayError::Precondition("registry generation exhausted"))?;
-        let migration_complete = self.state.migration_pending_devices.len() == 1;
-        if migration_complete {
+                .copied(),
+            retention_registry_generation: self
+                .state
+                .retention_registry_generation
+                .get(&device)
+                .copied()
+                .unwrap_or(0),
+            migration_pending_device_count: self.state.migration_pending_devices.len(),
+        };
+        let transition = verify_registration_complete_fences(&input)?;
+        if transition.migration_complete {
             self.revalidate_retained_closures()?;
         }
 
         self.state.migration_pending_devices.remove(&device);
         self.state.migration_registration_frontiers.remove(&device);
         // §5.4 device generation bump (migration completion).
-        self.bump_registry_generation(device)?;
+        self.state
+            .retention_registry_generation
+            .insert(device, transition.next_retention_registry_generation);
         self.state.registry_incomplete.remove(&device);
-        if migration_complete {
+        if transition.migration_complete {
             self.state.retention_migration_pending = false;
         }
         self.mark_registers();
         Ok(GatewayOk::RegistrationComplete {
             device,
-            migration_complete,
+            migration_complete: transition.migration_complete,
         })
     }
 

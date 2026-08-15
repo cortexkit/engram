@@ -9,7 +9,9 @@ use engram_core::cloud::gateway::{
     verify_journal_intent_request, verify_object_reserve_authorization,
     verify_object_reserve_envelope_fences, verify_object_reserve_fences, verify_put_claim_fences,
     verify_put_finalize_fences, verify_register_historical_envelope_fences,
-    verify_register_historical_fences, verify_register_historical_request, ActiveGcPlan,
+    verify_register_historical_fences, verify_register_historical_request,
+    verify_registration_complete_envelope_fences, verify_registration_complete_fences,
+    verify_registration_complete_request, verify_retained_closure_revalidation, ActiveGcPlan,
     AppliedPlan, DeleteQueueEntry, DeviceAuthMint, EntryState, Gateway, GatewayError,
     GatewayHydration, GatewayState, GcLease, GcSnapshotDigestBuilder, GcSnapshotPage,
     GcSnapshotRow, GenerationEntry, HeadCasFenceInput, HeadCasRequest, IssuedToken,
@@ -17,11 +19,11 @@ use engram_core::cloud::gateway::{
     ObjectReservePinRefusal, ObjectReserveTransition, ObjectReserveUploadRefusal, ObjectRow,
     ObjectState, PutClaimFenceInput, PutClaimObjectAction, PutClaimOk, PutFinalizeFenceInput,
     PutReservationFence, QuarantineView, ReconstructionCursor, RegisterHistoricalFenceInput,
-    RegisterHistoricalObject, RegistryProjectionEntry, ReservationRow, RestorePinRow,
-    RetireReceipt, SessionIndexRow, SessionRootsAttestInfo, SessionTailLedgerRow, SweepState,
-    UploadBinding, GC_GRACE_MS, GC_SNAPSHOT_PAGE_SIZE, MAX_RETIRE_BATCH,
-    SESSION_PROTECTION_PROVISIONAL, SESSION_PROTECTION_RELEASED, SESSION_UPLOAD_CLAIMED,
-    SESSION_UPLOAD_FINALIZED,
+    RegisterHistoricalObject, RegistrationCompleteFenceInput, RegistryProjectionEntry,
+    ReservationRow, RestorePinRow, RetireReceipt, SessionIndexRow, SessionRootsAttestInfo,
+    SessionTailLedgerRow, SweepState, UploadBinding, GC_GRACE_MS, GC_SNAPSHOT_PAGE_SIZE,
+    MAX_RETIRE_BATCH, SESSION_PROTECTION_PROVISIONAL, SESSION_PROTECTION_RELEASED,
+    SESSION_UPLOAD_CLAIMED, SESSION_UPLOAD_FINALIZED,
 };
 use engram_core::control::{
     record_from_bytes, record_hash, verify_chain, ControlRecord, RosterFold, RosterState,
@@ -47,13 +49,13 @@ pub const MIGRATIONS_HEAD: i64 = 7;
 /// 100 bound parameters. Variable-length keyed statements reserve their other
 /// fixed bindings before spending the remaining slots on keys.
 const DURABLE_OBJECT_SQLITE_BOUND_PARAMETER_LIMIT: usize = 100;
-const HISTORICAL_OBJECT_LOOKUP_FIXED_BINDINGS: usize = 0;
-const HISTORICAL_OBJECT_LOOKUP_KEY_CAPACITY: usize =
-    DURABLE_OBJECT_SQLITE_BOUND_PARAMETER_LIMIT - HISTORICAL_OBJECT_LOOKUP_FIXED_BINDINGS;
+const KEYED_OBJECT_LOOKUP_FIXED_BINDINGS: usize = 0;
+const KEYED_OBJECT_LOOKUP_KEY_CAPACITY: usize =
+    DURABLE_OBJECT_SQLITE_BOUND_PARAMETER_LIMIT - KEYED_OBJECT_LOOKUP_FIXED_BINDINGS;
 const _: () = {
     assert!(MIGRATIONS[0] == CURRENT_MIGRATIONS_HEAD + 1);
     assert!(MIGRATIONS[MIGRATIONS.len() - 1] == MIGRATIONS_HEAD);
-    assert!(HISTORICAL_OBJECT_LOOKUP_FIXED_BINDINGS < DURABLE_OBJECT_SQLITE_BOUND_PARAMETER_LIMIT);
+    assert!(KEYED_OBJECT_LOOKUP_FIXED_BINDINGS < DURABLE_OBJECT_SQLITE_BOUND_PARAMETER_LIMIT);
 };
 type StoredReservations =
     std::collections::BTreeMap<String, (Vec<u8>, u64, Vec<String>, u8, u64, Vec<String>)>;
@@ -558,6 +560,19 @@ struct HistoricalObjectSqlRow {
 }
 
 #[derive(Deserialize)]
+struct RetainedClosureObjectSqlRow {
+    #[serde(with = "serde_bytes")]
+    object_id: Vec<u8>,
+    state: i64,
+}
+
+#[derive(Deserialize)]
+struct RetainedClosureSqlRow {
+    #[serde(with = "serde_bytes")]
+    closure: Vec<u8>,
+}
+
+#[derive(Deserialize)]
 struct HistoricalParentLinkSqlRow {
     #[serde(with = "serde_bytes")]
     manifest_id: Vec<u8>,
@@ -971,6 +986,11 @@ pub struct CommittedJournalIntentAppend {
 
 pub struct CommittedRegisterHistorical {
     pub registered: u32,
+}
+
+pub struct CommittedRegistrationComplete {
+    pub device: [u8; 16],
+    pub migration_complete: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1500,8 +1520,8 @@ fn read_historical_objects(
 ) -> Result<BTreeMap<[u8; 16], RegisterHistoricalObject>> {
     let mut objects = BTreeMap::new();
     let ids = object_ids.iter().copied().collect::<Vec<_>>();
-    for batch in ids.chunks(HISTORICAL_OBJECT_LOOKUP_KEY_CAPACITY) {
-        let first_key_binding = HISTORICAL_OBJECT_LOOKUP_FIXED_BINDINGS + 1;
+    for batch in ids.chunks(KEYED_OBJECT_LOOKUP_KEY_CAPACITY) {
+        let first_key_binding = KEYED_OBJECT_LOOKUP_FIXED_BINDINGS + 1;
         let placeholders = (first_key_binding..first_key_binding + batch.len())
             .map(|position| format!("?{position}"))
             .collect::<Vec<_>>()
@@ -1532,6 +1552,40 @@ fn read_historical_objects(
         }
     }
     Ok(objects)
+}
+
+fn read_retained_closure_members_live(
+    sql: &SqlStorage,
+    object_ids: &BTreeSet<[u8; 16]>,
+) -> Result<bool> {
+    let ids = object_ids.iter().copied().collect::<Vec<_>>();
+    let mut all_live = true;
+    for batch in ids.chunks(KEYED_OBJECT_LOOKUP_KEY_CAPACITY) {
+        let first_key_binding = KEYED_OBJECT_LOOKUP_FIXED_BINDINGS + 1;
+        let placeholders = (first_key_binding..first_key_binding + batch.len())
+            .map(|position| format!("?{position}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let query =
+            format!("SELECT object_id,state FROM objects WHERE object_id IN ({placeholders})");
+        let args = batch
+            .iter()
+            .map(|object_id| object_id.to_vec().into())
+            .collect::<Vec<SqlStorageValue>>();
+        let rows: Vec<RetainedClosureObjectSqlRow> = sql.exec(&query, args)?.to_array()?;
+        if rows.len() != batch.len() {
+            all_live = false;
+        }
+        for row in rows {
+            id::<16>(row.object_id, "retained closure object id")?;
+            match row.state {
+                1 => {}
+                0 | 2 | 3 => all_live = false,
+                _ => return Err(err("unknown retained closure object lifecycle")),
+            }
+        }
+    }
+    Ok(all_live)
 }
 
 fn query_offenders(
@@ -5111,6 +5165,231 @@ pub async fn process_register_historical(
         .await?;
     let outcome = outcome.borrow_mut().take();
     outcome.ok_or_else(|| err("historical registration transaction produced no outcome"))
+}
+
+/// Complete one device's historical registration without materializing the
+/// object table. The persisted frontier remains the completeness anchor, and a
+/// final completion reads every retained closure member in bounded keyed
+/// batches before changing any migration register.
+pub async fn process_registration_complete(
+    state: &State,
+    req: &SignedReq,
+    op_body: &[u8],
+    platform_now_ms: u64,
+    mut meter: MeterDelta,
+    meter_now_ms: i64,
+) -> Result<std::result::Result<CommittedRegistrationComplete, GatewayError>> {
+    let storage = state.storage();
+    let sql = storage.sql();
+    let req = req.clone();
+    let op_body = op_body.to_vec();
+    let outcome = Rc::new(RefCell::new(None));
+    let transaction_outcome = Rc::clone(&outcome);
+    storage
+        .transaction(move |_txn| async move {
+            prepare_narrow_schema(&sql)?;
+            let Some(roster) = load_or_rebuild_roster(&sql)? else {
+                *transaction_outcome.borrow_mut() =
+                    Some(Err(GatewayError::Precondition("no account")));
+                return Ok(());
+            };
+            let mut register = read_register_state(&sql)?;
+            let mut mint_state = match read_mint_state(&sql)? {
+                Some(state) => Some(state),
+                None => backfill_mint_state(&sql)?,
+            };
+            if let Some(mint) = mint_state.as_ref() {
+                if mint.account_generation != register.account_generation
+                    || mint.purging != register.purging
+                    || mint.reseed_inventory_pending != register.reseed_inventory_pending
+                {
+                    return Err(err(
+                        "registration completion fence register disagrees with mint state",
+                    ));
+                }
+                register.last_do_ms = register.last_do_ms.max(mint.last_do_ms);
+            }
+            let now_do_ms = register.last_do_ms.max(platform_now_ms);
+            let nonce_seen = row_exists(
+                &sql,
+                "SELECT EXISTS(SELECT 1 FROM nonces WHERE nonce=?1 LIMIT 1) AS present",
+                vec![req.nonce.to_vec().into()],
+            )?;
+            let reseed_unconfirmed = row_exists(
+                &sql,
+                "SELECT EXISTS(SELECT 1 FROM reseed_unconfirmed LIMIT 1) AS present",
+                vec![],
+            )?;
+            let session_reseed_unacked = row_exists(
+                &sql,
+                "SELECT EXISTS(SELECT 1 FROM session_reseed_unacked LIMIT 1) AS present",
+                vec![],
+            )?;
+            if let Err(error) = verify_registration_complete_envelope_fences(
+                &req,
+                now_do_ms,
+                register.account_generation,
+                nonce_seen,
+                register.purging,
+                register.reseed_inventory_pending || reseed_unconfirmed || session_reseed_unacked,
+            ) {
+                *transaction_outcome.borrow_mut() = Some(Err(error));
+                return Ok(());
+            }
+            let device = match verify_registration_complete_request(
+                &req,
+                &op_body,
+                &roster,
+                register.account_generation,
+            ) {
+                Ok(device) => device,
+                Err(error) => {
+                    *transaction_outcome.borrow_mut() = Some(Err(error));
+                    return Ok(());
+                }
+            };
+            let mut pending_devices = register
+                .migration_pending_devices
+                .iter()
+                .map(|device| id(device.clone(), "migration pending device"))
+                .collect::<Result<BTreeSet<_>>>()?;
+            let head_rows: Vec<IdSqlRow> = sql
+                .exec(
+                    "SELECT object_id FROM heads WHERE device_pseudonym=?1",
+                    vec![device.to_vec().into()],
+                )?
+                .to_array()?;
+            let current_head_id = head_rows
+                .into_iter()
+                .next()
+                .map(|row| id(row.object_id, "registration completion current head"))
+                .transpose()?;
+            let migration_frontier = register
+                .migration_registration_frontiers
+                .iter()
+                .find_map(|(registered_device, frontier)| {
+                    (registered_device.as_slice() == device)
+                        .then(|| id(frontier.clone(), "registration completion frontier"))
+                })
+                .transpose()?;
+            let retention_registry_generation = register
+                .retention_registry_generation
+                .iter()
+                .find_map(|(registered_device, generation)| {
+                    (registered_device.as_slice() == device).then_some(*generation)
+                })
+                .unwrap_or(0);
+            let input = RegistrationCompleteFenceInput {
+                migration_pending: pending_devices.contains(&device),
+                current_head_id,
+                migration_frontier,
+                retention_registry_generation,
+                migration_pending_device_count: pending_devices.len(),
+            };
+            let transition = match verify_registration_complete_fences(&input) {
+                Ok(transition) => transition,
+                Err(error) => {
+                    *transaction_outcome.borrow_mut() = Some(Err(error));
+                    return Ok(());
+                }
+            };
+
+            if transition.migration_complete {
+                let closure_rows: Vec<RetainedClosureSqlRow> = sql
+                    .exec(
+                        "SELECT closure FROM generation_registry WHERE state IN (0,1)",
+                        None,
+                    )?
+                    .to_array()?;
+                let mut retained_object_ids = BTreeSet::new();
+                for row in closure_rows {
+                    retained_object_ids.extend(decode::<BTreeSet<[u8; 16]>>(&row.closure)?);
+                }
+                let retained_closure_members_live =
+                    read_retained_closure_members_live(&sql, &retained_object_ids)?;
+                if let Err(error) =
+                    verify_retained_closure_revalidation(retained_closure_members_live)
+                {
+                    *transaction_outcome.borrow_mut() = Some(Err(error));
+                    return Ok(());
+                }
+            }
+
+            pending_devices.remove(&device);
+            register.migration_pending_devices = pending_devices
+                .into_iter()
+                .map(|pending_device| pending_device.to_vec())
+                .collect();
+            register
+                .migration_registration_frontiers
+                .retain(|(registered_device, _)| registered_device.as_slice() != device);
+            if let Some((_, generation)) = register
+                .retention_registry_generation
+                .iter_mut()
+                .find(|(registered_device, _)| registered_device.as_slice() == device)
+            {
+                *generation = transition.next_retention_registry_generation;
+            } else {
+                register.retention_registry_generation.push((
+                    device.to_vec(),
+                    transition.next_retention_registry_generation,
+                ));
+            }
+            register
+                .registry_incomplete
+                .retain(|registered_device| registered_device.as_slice() != device);
+            if transition.migration_complete {
+                register.retention_migration_pending = false;
+            }
+            register.last_do_ms = now_do_ms;
+            if let Some(mint) = mint_state.as_mut() {
+                mint.last_do_ms = now_do_ms;
+                write_mint_state(&sql, mint)?;
+            }
+            exec(
+                &sql,
+                "INSERT INTO nonces(nonce,expires_at_ms) VALUES(?1,?2)",
+                vec![req.nonce.to_vec().into(), be(req.expiry_do_ms).into()],
+            )?;
+            exec(
+                &sql,
+                "DELETE FROM nonces WHERE expires_at_ms<=?1",
+                vec![be(now_do_ms).into()],
+            )?;
+            meter.do_sql_rows_written = meter
+                .do_sql_rows_written
+                .saturating_add(3 + u64::from(mint_state.is_some()));
+            let mut facts = Vec::new();
+            for folded in
+                metering::fold_storage(&mut register.usage_fold, register.used_bytes, meter_now_ms)
+            {
+                facts.push(metering::fact_for(
+                    roster.account_id,
+                    UsageResource::R2StorageByteHours,
+                    folded.quantity,
+                    folded.period_start_ms,
+                    meter_now_ms,
+                    UsageFactKind::Emission,
+                    None,
+                    folded.reason,
+                ));
+            }
+            facts.extend(counted_facts(roster.account_id, meter, meter_now_ms));
+            exec(
+                &sql,
+                "INSERT OR REPLACE INTO registers(id,payload) VALUES(1,?1)",
+                vec![encode(&register)?.into()],
+            )?;
+            write_usage_facts_fail_open(&sql, &facts);
+            *transaction_outcome.borrow_mut() = Some(Ok(CommittedRegistrationComplete {
+                device,
+                migration_complete: transition.migration_complete,
+            }));
+            Ok(())
+        })
+        .await?;
+    let outcome = outcome.borrow_mut().take();
+    outcome.ok_or_else(|| err("registration completion transaction produced no outcome"))
 }
 
 pub async fn load(state: &State) -> Result<GatewayState> {
