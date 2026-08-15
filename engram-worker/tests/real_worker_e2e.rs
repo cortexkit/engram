@@ -23,6 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const RETIREMENT_ACCOUNT: [u8; 16] = [0x73; 16];
 const RETIREMENT_OBJECT: [u8; 16] = [0xD3; 16];
 const RETIREMENT_PUB: [u8; 16] = [0xE3; 16];
+const HISTORICAL_CHUNK_MEMBER_COUNT: usize = 251;
 
 type Scenario = fn(&Mutex<WorkerHarness>) -> Result<(), String>;
 
@@ -189,6 +190,11 @@ fn main() -> ExitCode {
             "narrow_register_historical_commits_without_object_hydration",
             Arc::clone(&fixture),
             narrow_register_historical_commits_without_object_hydration,
+        ),
+        trial(
+            "narrow_register_historical_chunks_over_parameter_cap",
+            Arc::clone(&fixture),
+            narrow_register_historical_chunks_over_parameter_cap,
         ),
         trial(
             "narrow_register_historical_preserves_closure_validation",
@@ -1695,6 +1701,39 @@ fn publish_seed_generation(
     Ok(head)
 }
 
+fn historical_chunk_ids(namespace: u8) -> Vec<[u8; 16]> {
+    (0..HISTORICAL_CHUNK_MEMBER_COUNT)
+        .map(|ordinal| {
+            let mut object_id = [namespace; 16];
+            object_id[12..].copy_from_slice(&(ordinal as u32).to_be_bytes());
+            object_id
+        })
+        .collect()
+}
+
+struct LargeHistoricalClosure {
+    chunk_ids: Vec<[u8; 16]>,
+    closure: Vec<[u8; 16]>,
+}
+
+fn seed_large_historical_closure(
+    harness: &mut WorkerHarness,
+    account: &mut Account,
+    namespace: u8,
+    manifest_id: [u8; 16],
+    pub_id: [u8; 16],
+    marker: u8,
+) -> Result<LargeHistoricalClosure, String> {
+    let chunk_ids = historical_chunk_ids(namespace);
+    publish_seed_generation(account, chunk_ids[0], manifest_id, pub_id, marker)?;
+    harness.seed_live_historical_objects(account.id, &chunk_ids[1..], ObjectType::Chunk as i64)?;
+    harness.clear_retention_registry_for_migration(account.id, account.pseudonym)?;
+    let mut closure = Vec::with_capacity(chunk_ids.len() + 1);
+    closure.push(manifest_id);
+    closure.extend(chunk_ids.iter().copied());
+    Ok(LargeHistoricalClosure { chunk_ids, closure })
+}
+
 fn historical_registration_accepts_multiple_persisted_batches_before_completion(
     harness: &Mutex<WorkerHarness>,
 ) -> Result<(), String> {
@@ -1909,22 +1948,73 @@ fn narrow_register_historical_commits_without_object_hydration(
     )
 }
 
+fn narrow_register_historical_chunks_over_parameter_cap(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x6C)?;
+    let manifest_id = [0xF1; 16];
+    let fixture = seed_large_historical_closure(
+        &mut harness,
+        &mut account,
+        0x41,
+        manifest_id,
+        [0xE1; 16],
+        0xD1,
+    )?;
+    let entries = [engram_core::client_ops::HistoricalEntry {
+        manifest_id,
+        parent_manifest: [0; 16],
+        closure: fixture.closure,
+    }];
+    let nonce = account.client.next_nonce();
+    let request = engram_core::client_ops::register_historical(
+        &account.device,
+        &account.op_context(),
+        account.pseudonym,
+        &entries,
+        nonce,
+    );
+    let response = account.client.post_signed_operation(account.id, request)?;
+    assert_status(&response, 200, "three-chunk historical registration")?;
+    assert_equal(
+        response.json()?["registered"].as_u64(),
+        Some(1),
+        "three-chunk historical registration count",
+    )?;
+    let projection = account
+        .client
+        .registry_projection(account.id, account.pseudonym)?;
+    assert_status(&projection, 200, "three-chunk registry projection")?;
+    assert_equal(
+        projection.json()?["entries"].as_array().map(Vec::len),
+        Some(1),
+        "three-chunk persisted registry row count",
+    )
+}
+
 fn narrow_register_historical_preserves_closure_validation(
     harness: &Mutex<WorkerHarness>,
 ) -> Result<(), String> {
     let mut harness = lock_harness(harness)?;
     let mut account = Account::create(&harness, 0x6B)?;
-    let chunk_id = [0xA1; 16];
-    let manifest_id = [0xA2; 16];
-    publish_seed_generation(&mut account, chunk_id, manifest_id, [0xA3; 16], 0xA4)?;
-    harness.clear_retention_registry_for_migration(account.id, account.pseudonym)?;
+    let manifest_id = [0xF2; 16];
+    let fixture = seed_large_historical_closure(
+        &mut harness,
+        &mut account,
+        0x42,
+        manifest_id,
+        [0xE2; 16],
+        0xD2,
+    )?;
+    let invalid_member = fixture.chunk_ids[150];
     let entries = [engram_core::client_ops::HistoricalEntry {
         manifest_id,
         parent_manifest: [0; 16],
-        closure: vec![manifest_id, chunk_id],
+        closure: fixture.closure,
     }];
 
-    harness.set_object_reserve_object_field(account.id, chunk_id, "state", 3)?;
+    harness.set_object_reserve_object_field(account.id, invalid_member, "state", 3)?;
     let nonce = account.client.next_nonce();
     let request = engram_core::client_ops::register_historical(
         &account.device,
@@ -1941,10 +2031,10 @@ fn narrow_register_historical_preserves_closure_validation(
         "non-live historical closure refusal",
     )?;
 
-    harness.set_object_reserve_object_field(account.id, chunk_id, "state", 1)?;
+    harness.set_object_reserve_object_field(account.id, invalid_member, "state", 1)?;
     harness.set_object_reserve_object_field(
         account.id,
-        chunk_id,
+        invalid_member,
         "object_type",
         ObjectType::HeaderArchive as i64,
     )?;

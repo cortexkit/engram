@@ -43,9 +43,17 @@ pub const CURRENT_MIGRATIONS_HEAD: i64 = V4_SCHEMA;
 /// rather than allocating a higher version.
 pub const MIGRATIONS: &[i64] = &[5, 6, 7];
 pub const MIGRATIONS_HEAD: i64 = 7;
+/// Cloudflare Durable Object SQLite rejects prepared statements with more than
+/// 100 bound parameters. Variable-length keyed statements reserve their other
+/// fixed bindings before spending the remaining slots on keys.
+const DURABLE_OBJECT_SQLITE_BOUND_PARAMETER_LIMIT: usize = 100;
+const HISTORICAL_OBJECT_LOOKUP_FIXED_BINDINGS: usize = 0;
+const HISTORICAL_OBJECT_LOOKUP_KEY_CAPACITY: usize =
+    DURABLE_OBJECT_SQLITE_BOUND_PARAMETER_LIMIT - HISTORICAL_OBJECT_LOOKUP_FIXED_BINDINGS;
 const _: () = {
     assert!(MIGRATIONS[0] == CURRENT_MIGRATIONS_HEAD + 1);
     assert!(MIGRATIONS[MIGRATIONS.len() - 1] == MIGRATIONS_HEAD);
+    assert!(HISTORICAL_OBJECT_LOOKUP_FIXED_BINDINGS < DURABLE_OBJECT_SQLITE_BOUND_PARAMETER_LIMIT);
 };
 type StoredReservations =
     std::collections::BTreeMap<String, (Vec<u8>, u64, Vec<String>, u8, u64, Vec<String>)>;
@@ -1492,8 +1500,9 @@ fn read_historical_objects(
 ) -> Result<BTreeMap<[u8; 16], RegisterHistoricalObject>> {
     let mut objects = BTreeMap::new();
     let ids = object_ids.iter().copied().collect::<Vec<_>>();
-    for batch in ids.chunks(256) {
-        let placeholders = (1..=batch.len())
+    for batch in ids.chunks(HISTORICAL_OBJECT_LOOKUP_KEY_CAPACITY) {
+        let first_key_binding = HISTORICAL_OBJECT_LOOKUP_FIXED_BINDINGS + 1;
+        let placeholders = (first_key_binding..first_key_binding + batch.len())
             .map(|position| format!("?{position}"))
             .collect::<Vec<_>>()
             .join(",");
@@ -4781,9 +4790,9 @@ pub async fn process_put_mutation(
 
 /// Register historical generations by selecting only the roster, scalar
 /// registers, one device's head and registry links, and object facts named by
-/// the submitted batch. Validation and mutation remain in one storage
-/// transaction, so an object row cannot change between its check and the
-/// registry insertion.
+/// the submitted batch. All keyed object chunks are read before any registry
+/// row is written. Validation and mutation remain in one storage transaction,
+/// so an object row cannot change between its check and the registry insertion.
 pub async fn process_register_historical(
     state: &State,
     req: &SignedReq,

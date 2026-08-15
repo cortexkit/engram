@@ -242,6 +242,21 @@ impl WorkerHarness {
         result.and(restart)
     }
 
+    /// Seed enough valid object facts to exercise a keyed lookup against the
+    /// real Durable Object runtime without issuing hundreds of HTTP uploads.
+    pub fn seed_live_historical_objects(
+        &mut self,
+        account_id: [u8; 16],
+        object_ids: &[[u8; 16]],
+        object_type: i64,
+    ) -> Result<(), String> {
+        self.stop_worker();
+        let result =
+            seed_live_historical_objects(&self.persist_dir, account_id, object_ids, object_type);
+        let restart = self.spawn_worker();
+        result.and(restart)
+    }
+
     /// Set the specified rows to `Quarantined` and `DeletePending`, then corrupt
     /// the quarantined row's `wire_b3` so full hydration fails.
     pub fn poison_object_hydration_and_set_quarantine_states(
@@ -1653,6 +1668,55 @@ fn seed_registry_projection(
             "expected exactly one local Durable Object registry to seed in account {account_name}, matched {seeded}"
         ))
     }
+}
+
+fn seed_live_historical_objects(
+    persist_dir: &Path,
+    account_id: [u8; 16],
+    object_ids: &[[u8; 16]],
+    object_type: i64,
+) -> Result<(), String> {
+    let (mut connection, file) = open_account_do(persist_dir, account_id)?;
+    let transaction = connection.transaction().map_err(|error| {
+        format!(
+            "begin historical object seed in {}: {error}",
+            file.display()
+        )
+    })?;
+    {
+        let mut insert = transaction
+            .prepare(
+                "INSERT INTO objects(object_id,object_type,state,wire_bytes,wire_b3,upload_seq,pin_count,quarantined_at_ms,q_plan_digest,binding) VALUES(?1,?2,1,?3,?4,?5,0,NULL,NULL,NULL)",
+            )
+            .map_err(|error| {
+                format!(
+                    "prepare historical object seed in {}: {error}",
+                    file.display()
+                )
+            })?;
+        for (ordinal, object_id) in object_ids.iter().enumerate() {
+            let upload_seq = u64::try_from(ordinal)
+                .map_err(|_| "historical object seed ordinal overflow".to_string())?
+                .saturating_add(1_000_000);
+            insert
+                .execute(params![
+                    object_id.to_vec(),
+                    object_type,
+                    1u64.to_be_bytes().to_vec(),
+                    vec![0u8; 32],
+                    upload_seq.to_be_bytes().to_vec(),
+                ])
+                .map_err(|error| {
+                    format!("seed historical object in {}: {error}", file.display())
+                })?;
+        }
+    }
+    transaction.commit().map_err(|error| {
+        format!(
+            "commit historical object seed in {}: {error}",
+            file.display()
+        )
+    })
 }
 
 fn clear_retention_registry_for_migration(
