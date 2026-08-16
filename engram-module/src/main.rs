@@ -32,8 +32,9 @@ use serde::Deserialize;
 use serde_json::json;
 use subc_protocol::{
     manifest::{
-        Bindings, IdentityBinding, IdentityScope, ManagementOperation, ManagementOperationKind,
-        ModuleManifest, ProviderRole, StorageBinding, StorageKind, StorageScope, TrustTier,
+        Bindings, Concurrency, IdentityBinding, IdentityScope, ManagementOperation,
+        ManagementOperationKind, ModuleManifest, ProviderRole, StorageBinding, StorageKind,
+        StorageScope, TrustTier,
     },
     session::{
         HealthStatus, ModuleControlRequest, ModuleControlResponse, MODULE_CONTROL_OP_HEALTH_CHECK,
@@ -13984,11 +13985,7 @@ async fn send_route_error(
     code: &str,
     message: &str,
 ) -> Result<(), ModuleError> {
-    let body = serde_json::to_vec(&ErrorBody {
-        code: code.to_string(),
-        message: message.to_string(),
-    })
-    .map_err(ModuleError::Json)?;
+    let body = serde_json::to_vec(&ErrorBody::new(code, message)).map_err(ModuleError::Json)?;
     let frame = Frame::build_with_version(
         ver,
         FrameType::Error,
@@ -14025,6 +14022,14 @@ fn manifest(module_id: &str) -> ModuleManifest {
         protocol_ver: PROTOCOL_VERSION,
         trust_tier: TrustTier::FirstParty,
         provides: vec![ProviderRole::ManagementSurface {
+            // Concurrent delivery is load-bearing, not merely tolerated: a
+            // wire-driven publish runs for minutes, and serial delivery would
+            // park channel-0 health probes behind it until the supervisor tore
+            // the module down mid-run. The frame loop therefore spawns each
+            // management request, and RunGuard — not the transport — serializes
+            // the runs themselves. That is exactly the ModuleManaged contract:
+            // subc keeps FIFO submission per channel, the module schedules.
+            concurrency: Concurrency::ModuleManaged,
             operations: vec![
                 ManagementOperation {
                     name: BACKUP_STATUS_OP.to_string(),
