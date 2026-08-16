@@ -257,6 +257,11 @@ fn main() -> ExitCode {
             device_auth_cold_backfill_does_not_hydrate_populated_objects,
         ),
         trial(
+            "purge_request_and_execution_skip_poisoned_object_hydration",
+            Arc::clone(&fixture),
+            purge_request_and_execution_skip_poisoned_object_hydration,
+        ),
+        trial(
             "stale_roster_projection_rebuilds_before_rekeyed_device_auth",
             Arc::clone(&fixture),
             stale_roster_projection_rebuilds_before_rekeyed_device_auth,
@@ -649,6 +654,68 @@ fn device_auth_cold_backfill_does_not_hydrate_populated_objects(
     let replayed = account.client.post_device_auth(account.id, request)?;
     assert_status(&replayed, 409, "durable DeviceAuth nonce replay")?;
     assert_contains(&replayed.text(), "nonce replayed", "nonce replay refusal")?;
+    Ok(())
+}
+
+fn purge_request_and_execution_skip_poisoned_object_hydration(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0xF0)?;
+    let object_id = [0xF1; 16];
+    let pub_id = [0xF2; 16];
+    let wire = object_wire(account.id, object_id, 0xF3);
+    account.reserve(pub_id, 0, &[object_id], wire.len() as u64)?;
+    let stored = account
+        .client
+        .put_object(&hex(&object_id), &wire, 0, Some((pub_id, 0)))?;
+    assert_status(&stored, 200, "populated purge object fixture")?;
+
+    harness.poison_object_hydration(account.id, object_id)?;
+    let wide_read = account.client.session_reseed_status(account.id)?;
+    if wide_read.status < 500 {
+        return Err(format!(
+            "poisoned wide read unexpectedly returned {}: {}",
+            wide_read.status,
+            wide_read.text()
+        ));
+    }
+
+    let unmarked = account.client.purge_execute(account.id)?;
+    assert_status(&unmarked, 412, "unmarked narrow purge execution")?;
+    assert_contains(
+        &unmarked.text(),
+        "account is not marked for purge",
+        "unmarked purge refusal",
+    )?;
+
+    let nonce = account.client.next_nonce();
+    let request = engram_core::client_ops::account_purge_request(
+        &account.device,
+        &account.op_context(),
+        nonce,
+    );
+    let requested = account
+        .client
+        .post_account_signed_operation(account.id, request)?;
+    assert_status(&requested, 200, "cold narrow account purge request")?;
+    assert_equal(
+        requested.json()?["ok"].as_str(),
+        Some("purge_accepted"),
+        "narrow purge request response",
+    )?;
+
+    let executed = account.client.purge_execute(account.id)?;
+    assert_status(&executed, 200, "cold narrow purge execution")?;
+    let executed = executed.json()?;
+    assert_equal(
+        executed["ok"].as_str(),
+        Some("purged"),
+        "purge execution response",
+    )?;
+    if executed["objectsDeleted"].as_u64().unwrap_or(0) == 0 {
+        return Err("purge execution deleted no R2 objects".into());
+    }
     Ok(())
 }
 

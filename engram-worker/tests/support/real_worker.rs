@@ -841,6 +841,32 @@ impl WorkerClient {
         )
     }
 
+    pub fn post_account_signed_operation(
+        &self,
+        account_id: [u8; 16],
+        body: Vec<u8>,
+    ) -> Result<HttpResponse, String> {
+        self.send(
+            self.authorized(
+                self.http
+                    .post(format!("{}/account/{}/op", self.base_url, hex(&account_id))),
+                true,
+            )
+            .body(body),
+        )
+    }
+
+    pub fn purge_execute(&self, account_id: [u8; 16]) -> Result<HttpResponse, String> {
+        self.send(self.authorized(
+            self.http.delete(format!(
+                "{}/account/{}/purge",
+                self.base_url,
+                hex(&account_id)
+            )),
+            true,
+        ))
+    }
+
     pub fn state(&self, account_id: [u8; 16]) -> Result<HttpResponse, String> {
         self.send(self.authorized(
             self.http.get(format!(

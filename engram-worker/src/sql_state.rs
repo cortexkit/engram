@@ -3,27 +3,27 @@ use crate::metering::{
 };
 use engram_core::cloud::gateway::{
     expired_reservation_delete_entry, expired_reservation_refund, gc_snapshot_page_digest,
-    mint_device_auth, parse_object_reserve_request, verify_device_auth_fences,
-    verify_head_cas_envelope_fences, verify_head_cas_fences, verify_head_cas_request,
-    verify_journal_intent_envelope_fences, verify_journal_intent_fences,
-    verify_journal_intent_request, verify_object_reserve_authorization,
-    verify_object_reserve_envelope_fences, verify_object_reserve_fences, verify_put_claim_fences,
-    verify_put_finalize_fences, verify_register_historical_envelope_fences,
-    verify_register_historical_fences, verify_register_historical_request,
-    verify_registration_complete_envelope_fences, verify_registration_complete_fences,
-    verify_registration_complete_request, verify_retained_closure_revalidation, ActiveGcPlan,
-    AppliedPlan, DeleteQueueEntry, DeviceAuthMint, EntryState, Gateway, GatewayError,
-    GatewayHydration, GatewayState, GcLease, GcSnapshotDigestBuilder, GcSnapshotPage,
-    GcSnapshotRow, GenerationEntry, HeadCasFenceInput, HeadCasRequest, IssuedToken,
-    JournalIntentAppendFenceInput, JournalIntentAppendTransition, ObjectReserveFenceInput,
-    ObjectReservePinRefusal, ObjectReserveTransition, ObjectReserveUploadRefusal, ObjectRow,
-    ObjectState, PutClaimFenceInput, PutClaimObjectAction, PutClaimOk, PutFinalizeFenceInput,
-    PutReservationFence, QuarantineView, ReconstructionCursor, RegisterHistoricalFenceInput,
-    RegisterHistoricalObject, RegistrationCompleteFenceInput, RegistryProjectionEntry,
-    ReservationRow, RestorePinRow, RetireReceipt, SessionIndexRow, SessionRootsAttestInfo,
-    SessionTailLedgerRow, SweepState, UploadBinding, GC_GRACE_MS, GC_SNAPSHOT_PAGE_SIZE,
-    MAX_RETIRE_BATCH, SESSION_PROTECTION_PROVISIONAL, SESSION_PROTECTION_RELEASED,
-    SESSION_UPLOAD_CLAIMED, SESSION_UPLOAD_FINALIZED,
+    mint_device_auth, parse_object_reserve_request, verify_account_purge_envelope_fences,
+    verify_account_purge_request, verify_device_auth_fences, verify_head_cas_envelope_fences,
+    verify_head_cas_fences, verify_head_cas_request, verify_journal_intent_envelope_fences,
+    verify_journal_intent_fences, verify_journal_intent_request,
+    verify_object_reserve_authorization, verify_object_reserve_envelope_fences,
+    verify_object_reserve_fences, verify_put_claim_fences, verify_put_finalize_fences,
+    verify_register_historical_envelope_fences, verify_register_historical_fences,
+    verify_register_historical_request, verify_registration_complete_envelope_fences,
+    verify_registration_complete_fences, verify_registration_complete_request,
+    verify_retained_closure_revalidation, ActiveGcPlan, AppliedPlan, DeleteQueueEntry,
+    DeviceAuthMint, EntryState, Gateway, GatewayError, GatewayHydration, GatewayState, GcLease,
+    GcSnapshotDigestBuilder, GcSnapshotPage, GcSnapshotRow, GenerationEntry, HeadCasFenceInput,
+    HeadCasRequest, IssuedToken, JournalIntentAppendFenceInput, JournalIntentAppendTransition,
+    ObjectReserveFenceInput, ObjectReservePinRefusal, ObjectReserveTransition,
+    ObjectReserveUploadRefusal, ObjectRow, ObjectState, PutClaimFenceInput, PutClaimObjectAction,
+    PutClaimOk, PutFinalizeFenceInput, PutReservationFence, QuarantineView, ReconstructionCursor,
+    RegisterHistoricalFenceInput, RegisterHistoricalObject, RegistrationCompleteFenceInput,
+    RegistryProjectionEntry, ReservationRow, RestorePinRow, RetireReceipt, SessionIndexRow,
+    SessionRootsAttestInfo, SessionTailLedgerRow, SweepState, UploadBinding, GC_GRACE_MS,
+    GC_SNAPSHOT_PAGE_SIZE, MAX_RETIRE_BATCH, SESSION_PROTECTION_PROVISIONAL,
+    SESSION_PROTECTION_RELEASED, SESSION_UPLOAD_CLAIMED, SESSION_UPLOAD_FINALIZED,
 };
 use engram_core::control::{
     record_from_bytes, record_hash, verify_chain, ControlRecord, RosterFold, RosterState,
@@ -408,6 +408,11 @@ struct LegacyMintStateSqlRow {
     purging: i64,
     reseed_inventory_pending: i64,
     issued_tokens: String,
+}
+
+#[derive(Deserialize)]
+struct PurgeStateSqlRow {
+    purging: i64,
 }
 
 #[derive(Deserialize)]
@@ -1012,6 +1017,9 @@ pub struct CommittedDeviceAuth {
     pub receipt: IssuedToken,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommittedAccountPurgeRequest;
+
 const MAX_CONTROL_RECORD_BYTES: usize = 1024 * 1024;
 const GC_SNAPSHOT_SCAN_BATCH_SIZE: usize = GC_SNAPSHOT_PAGE_SIZE;
 
@@ -1306,6 +1314,33 @@ fn backfill_mint_state(sql: &SqlStorage) -> Result<Option<MintState>> {
     };
     write_mint_state(sql, &state)?;
     Ok(Some(state))
+}
+
+fn read_purge_requested(sql: &SqlStorage) -> Result<bool> {
+    let rows: Vec<PurgeStateSqlRow> = sql
+        .exec(
+            "SELECT CAST(json_extract(payload,'$.purging') AS INTEGER) AS purging FROM registers WHERE id=1",
+            None,
+        )?
+        .to_array()?;
+    rows.into_iter()
+        .next()
+        .map(|row| bool_sql(row.purging, "purge flag"))
+        .unwrap_or(Ok(false))
+}
+
+fn write_purge_register(sql: &SqlStorage, now_do_ms: u64) -> Result<()> {
+    exec(
+        sql,
+        "UPDATE registers SET payload=CAST(json_set(CAST(payload AS TEXT),'$.purging',json('true'),'$.last_do_ms',json(?1)) AS BLOB) WHERE id=1",
+        vec![now_do_ms.to_string().into()],
+    )
+}
+
+pub fn purge_requested(state: &State) -> Result<bool> {
+    let sql = state.storage().sql();
+    prepare_narrow_schema(&sql)?;
+    read_purge_requested(&sql)
 }
 
 fn roster_digest(roster: &RosterState) -> [u8; 32] {
@@ -3539,6 +3574,95 @@ pub async fn process_device_auth(
         .await?;
     let outcome = outcome.borrow_mut().take();
     outcome.ok_or_else(|| err("device-auth transaction produced no outcome"))
+}
+
+/// Mark an account for purge from scalar register fields and the shared roster
+/// projection, without materializing any object or registry rows.
+pub async fn process_account_purge_request(
+    state: &State,
+    req: &SignedReq,
+    op_body: &[u8],
+    platform_now_ms: u64,
+) -> Result<std::result::Result<CommittedAccountPurgeRequest, GatewayError>> {
+    let storage = state.storage();
+    let sql = storage.sql();
+    let req = req.clone();
+    let op_body = op_body.to_vec();
+    let outcome = Rc::new(RefCell::new(None));
+    let transaction_outcome = Rc::clone(&outcome);
+    storage
+        .transaction(move |_txn| async move {
+            prepare_narrow_schema(&sql)?;
+            let mut mint_state = match read_mint_state(&sql)? {
+                Some(state) => state,
+                None => match backfill_mint_state(&sql)? {
+                    Some(state) => state,
+                    None => {
+                        *transaction_outcome.borrow_mut() =
+                            Some(Err(GatewayError::Precondition("no account")));
+                        return Ok(());
+                    }
+                },
+            };
+            let now_do_ms = mint_state.last_do_ms.max(platform_now_ms);
+            let nonce_seen = row_exists(
+                &sql,
+                "SELECT EXISTS(SELECT 1 FROM nonces WHERE nonce=?1 LIMIT 1) AS present",
+                vec![req.nonce.to_vec().into()],
+            )?;
+            let reseed_unconfirmed = row_exists(
+                &sql,
+                "SELECT EXISTS(SELECT 1 FROM reseed_unconfirmed LIMIT 1) AS present",
+                vec![],
+            )?;
+            let session_reseed_unacked = row_exists(
+                &sql,
+                "SELECT EXISTS(SELECT 1 FROM session_reseed_unacked LIMIT 1) AS present",
+                vec![],
+            )?;
+            if let Err(error) = verify_account_purge_envelope_fences(
+                &req,
+                now_do_ms,
+                mint_state.account_generation,
+                nonce_seen,
+                mint_state.purging,
+                mint_state.reseed_inventory_pending || reseed_unconfirmed || session_reseed_unacked,
+            ) {
+                *transaction_outcome.borrow_mut() = Some(Err(error));
+                return Ok(());
+            }
+            let Some(roster) = load_or_rebuild_roster(&sql)? else {
+                *transaction_outcome.borrow_mut() =
+                    Some(Err(GatewayError::Precondition("no account")));
+                return Ok(());
+            };
+            if let Err(error) =
+                verify_account_purge_request(&req, &op_body, &roster, mint_state.account_generation)
+            {
+                *transaction_outcome.borrow_mut() = Some(Err(error));
+                return Ok(());
+            }
+
+            mint_state.last_do_ms = now_do_ms;
+            mint_state.purging = true;
+            write_mint_state(&sql, &mint_state)?;
+            write_purge_register(&sql, now_do_ms)?;
+            exec(
+                &sql,
+                "INSERT INTO nonces(nonce,expires_at_ms) VALUES(?1,?2)",
+                vec![req.nonce.to_vec().into(), be(req.expiry_do_ms).into()],
+            )?;
+            exec(
+                &sql,
+                "DELETE FROM nonces WHERE expires_at_ms<=?1",
+                vec![be(now_do_ms).into()],
+            )?;
+            *transaction_outcome.borrow_mut() = Some(Ok(CommittedAccountPurgeRequest));
+            Ok(())
+        })
+        .await?;
+    let outcome = outcome.borrow_mut().take();
+    outcome.ok_or_else(|| err("account-purge transaction produced no outcome"))
 }
 
 /// Append one journal record through exact indexed lookups. Envelope checks,
