@@ -1404,13 +1404,14 @@ fn check_envelope_freshness(req: &SignedReq, now_do_ms: u64) -> Result<(), Gatew
     Ok(())
 }
 
-fn verify_standard_write_envelope_fences(
+fn verify_write_envelope_fences(
     req: &SignedReq,
     now_do_ms: u64,
     current_generation: u32,
     nonce_seen: bool,
     purging: bool,
     reseed_frozen: bool,
+    allow_when_purging: bool,
 ) -> Result<(), GatewayError> {
     check_envelope_freshness(req, now_do_ms)?;
     if nonce_seen {
@@ -1419,7 +1420,7 @@ fn verify_standard_write_envelope_fences(
     if req.account_generation != current_generation {
         return Err(GatewayError::Req(ReqError::StaleGeneration));
     }
-    if purging {
+    if purging && !allow_when_purging {
         return Err(GatewayError::Precondition("account is being purged"));
     }
     if reseed_frozen {
@@ -1428,6 +1429,25 @@ fn verify_standard_write_envelope_fences(
         ));
     }
     Ok(())
+}
+
+fn verify_standard_write_envelope_fences(
+    req: &SignedReq,
+    now_do_ms: u64,
+    current_generation: u32,
+    nonce_seen: bool,
+    purging: bool,
+    reseed_frozen: bool,
+) -> Result<(), GatewayError> {
+    verify_write_envelope_fences(
+        req,
+        now_do_ms,
+        current_generation,
+        nonce_seen,
+        purging,
+        reseed_frozen,
+        false,
+    )
 }
 
 /// Enforce the state fences that `process_with_seed` applies before dispatch.
@@ -1449,6 +1469,43 @@ pub fn verify_device_auth_fences(
         purging,
         reseed_frozen,
     )
+}
+
+/// Apply the same time, account-generation, nonce, and post-reseed checks in
+/// both purge-request storage paths. A fresh request remains admissible after
+/// the purge flag is set so callers can safely retry and resume deletion.
+pub fn verify_account_purge_envelope_fences(
+    req: &SignedReq,
+    now_do_ms: u64,
+    current_generation: u32,
+    nonce_seen: bool,
+    purging: bool,
+    reseed_frozen: bool,
+) -> Result<(), GatewayError> {
+    verify_write_envelope_fences(
+        req,
+        now_do_ms,
+        current_generation,
+        nonce_seen,
+        purging,
+        reseed_frozen,
+        true,
+    )
+}
+
+/// Verify the roster-bound purge request and its fixed confirmation body once
+/// for both storage paths.
+pub fn verify_account_purge_request(
+    req: &SignedReq,
+    op_body: &[u8],
+    roster: &RosterState,
+    account_generation: u32,
+) -> Result<(), GatewayError> {
+    verify_req(req, op_body, roster, account_generation).map_err(GatewayError::Req)?;
+    if op_body != b"purge-this-account-permanently" {
+        return Err(GatewayError::Malformed);
+    }
+    Ok(())
 }
 
 /// Verify the roster-bound DeviceAuth envelope and mint its unchanged worker
@@ -4444,6 +4501,15 @@ impl Gateway {
                 self.state.purging,
                 reseed_frozen,
             )?;
+        } else if req.operation == Operation::AccountPurgeRequest {
+            verify_account_purge_envelope_fences(
+                &req,
+                now_do_ms,
+                self.state.account_generation,
+                nonce_seen,
+                self.state.purging,
+                reseed_frozen,
+            )?;
         } else {
             check_envelope_freshness(&req, now_do_ms)?;
             if nonce_seen {
@@ -4454,7 +4520,7 @@ impl Gateway {
             {
                 return Err(GatewayError::Req(ReqError::StaleGeneration));
             }
-            if self.state.purging && req.operation != Operation::AccountPurgeRequest {
+            if self.state.purging {
                 return Err(GatewayError::Precondition("account is being purged"));
             }
             let reseed_exempt = matches!(
@@ -6526,11 +6592,7 @@ impl Gateway {
             .roster
             .as_ref()
             .ok_or(GatewayError::Precondition("no account"))?;
-        verify_req(req, op_body, roster, self.state.account_generation)
-            .map_err(GatewayError::Req)?;
-        if op_body != b"purge-this-account-permanently" {
-            return Err(GatewayError::Malformed);
-        }
+        verify_account_purge_request(req, op_body, roster, self.state.account_generation)?;
         self.state.purging = true;
         self.mark_registers();
         Ok(GatewayOk::PurgeAccepted)
@@ -11840,6 +11902,156 @@ mod tests {
         );
         let body = wire_body(&req, &op_r);
         assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::Reserved);
+    }
+
+    fn account_purge_request_fixture() -> (SignedReq, Vec<u8>, RosterState, SigningKey) {
+        let (gateway, device, control_head) = fresh_with_genesis();
+        let body = b"purge-this-account-permanently".to_vec();
+        let request = sign_req(
+            &device,
+            [0xAA; 16],
+            Operation::AccountPurgeRequest,
+            [0; 32],
+            &body,
+            [0x70; 16],
+            [0x70; 24],
+            120_100,
+            control_head,
+            0,
+        );
+        (request, body, gateway.roster.unwrap(), device)
+    }
+
+    #[test]
+    fn account_purge_shared_envelope_fences_cover_every_wide_guard() {
+        let (request, _, _, _) = account_purge_request_fixture();
+        assert_eq!(
+            verify_account_purge_envelope_fences(&request, 100, 0, false, false, false),
+            Ok(())
+        );
+        assert_eq!(
+            verify_account_purge_envelope_fences(&request, 100, 0, false, true, false),
+            Ok(()),
+            "a fresh re-request remains admissible after the purge flag is set"
+        );
+        assert_eq!(
+            verify_account_purge_envelope_fences(&request, 120_100, 0, false, false, false),
+            Err(GatewayError::Expired)
+        );
+        let mut far_future = request.clone();
+        far_future.expiry_do_ms = 100 + MAX_ENVELOPE_WINDOW_MS + 1;
+        assert_eq!(
+            verify_account_purge_envelope_fences(&far_future, 100, 0, false, false, false),
+            Err(GatewayError::Precondition(
+                "envelope expiry exceeds the freshness window"
+            ))
+        );
+        assert_eq!(
+            verify_account_purge_envelope_fences(&request, 100, 0, true, false, false),
+            Err(GatewayError::NonceReplayed)
+        );
+        assert_eq!(
+            verify_account_purge_envelope_fences(&request, 100, 1, false, false, false),
+            Err(GatewayError::Req(ReqError::StaleGeneration))
+        );
+        assert_eq!(
+            verify_account_purge_envelope_fences(&request, 100, 0, false, false, true),
+            Err(GatewayError::Precondition(
+                "account writes are frozen pending post-reseed head confirmation"
+            ))
+        );
+    }
+
+    #[test]
+    fn account_purge_shared_request_validation_covers_every_authority_guard() {
+        let (request, body, roster, device) = account_purge_request_fixture();
+        assert_eq!(
+            verify_account_purge_request(&request, &body, &roster, 0),
+            Ok(())
+        );
+
+        assert_eq!(
+            verify_account_purge_request(&request, b"different body", &roster, 0),
+            Err(GatewayError::Req(ReqError::BodyMismatch))
+        );
+        let mut bad_signature = request.clone();
+        bad_signature.sig[0] ^= 1;
+        assert_eq!(
+            verify_account_purge_request(&bad_signature, &body, &roster, 0),
+            Err(GatewayError::Req(ReqError::BadSignature))
+        );
+        let mut wrong_account = request.clone();
+        wrong_account.account_id = [0xAB; 16];
+        assert_eq!(
+            verify_account_purge_request(&wrong_account, &body, &roster, 0),
+            Err(GatewayError::Req(ReqError::WrongAccount))
+        );
+        let stale_head = sign_req(
+            &device,
+            roster.account_id,
+            Operation::AccountPurgeRequest,
+            [0; 32],
+            &body,
+            [0x71; 16],
+            [0x71; 24],
+            120_100,
+            [0xEE; 32],
+            0,
+        );
+        assert_eq!(
+            verify_account_purge_request(&stale_head, &body, &roster, 0),
+            Err(GatewayError::Req(ReqError::StaleControlHead))
+        );
+        let stranger = key(8);
+        let unauthorized = sign_req(
+            &stranger,
+            roster.account_id,
+            Operation::AccountPurgeRequest,
+            [0; 32],
+            &body,
+            [0x72; 16],
+            [0x72; 24],
+            120_100,
+            roster.head,
+            0,
+        );
+        assert_eq!(
+            verify_account_purge_request(&unauthorized, &body, &roster, 0),
+            Err(GatewayError::Req(ReqError::UnauthorizedSigner))
+        );
+        let stale_generation = sign_req(
+            &device,
+            roster.account_id,
+            Operation::AccountPurgeRequest,
+            [0; 32],
+            &body,
+            [0x73; 16],
+            [0x73; 24],
+            120_100,
+            roster.head,
+            1,
+        );
+        assert_eq!(
+            verify_account_purge_request(&stale_generation, &body, &roster, 0),
+            Err(GatewayError::Req(ReqError::StaleGeneration))
+        );
+        let malformed_body = b"yes";
+        let malformed = sign_req(
+            &device,
+            roster.account_id,
+            Operation::AccountPurgeRequest,
+            [0; 32],
+            malformed_body,
+            [0x74; 16],
+            [0x74; 24],
+            120_100,
+            roster.head,
+            0,
+        );
+        assert_eq!(
+            verify_account_purge_request(&malformed, malformed_body, &roster, 0),
+            Err(GatewayError::Malformed)
+        );
     }
 
     /// §13 purge: typed confirmation body, terminal fence on every

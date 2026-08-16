@@ -47,6 +47,7 @@ enum SignedOperationLoadPath {
     NarrowJournalIntentAppend,
     NarrowRegisterHistorical,
     NarrowRegistrationComplete,
+    NarrowAccountPurgeRequest,
     ExplicitWide,
 }
 
@@ -61,6 +62,7 @@ fn signed_operation_load_path(operation: Operation) -> SignedOperationLoadPath {
         Operation::JournalIntentAppend => SignedOperationLoadPath::NarrowJournalIntentAppend,
         Operation::RegisterHistorical => SignedOperationLoadPath::NarrowRegisterHistorical,
         Operation::RegistrationComplete => SignedOperationLoadPath::NarrowRegistrationComplete,
+        Operation::AccountPurgeRequest => SignedOperationLoadPath::NarrowAccountPurgeRequest,
         Operation::GenesisCreate
         | Operation::ControlHeadCas
         | Operation::ObjectCommit
@@ -71,7 +73,6 @@ fn signed_operation_load_path(operation: Operation) -> SignedOperationLoadPath {
         | Operation::LeaseRelease
         | Operation::QuotaReserve
         | Operation::DoReseed
-        | Operation::AccountPurgeRequest
         | Operation::RestorePin
         | Operation::TokenHeadCas
         | Operation::ReseedConfirm
@@ -523,6 +524,8 @@ impl DurableObject for EngramAccountDo {
                         self.handle_narrow_register_historical(&body).await
                     } else if load_path == SignedOperationLoadPath::NarrowRegistrationComplete {
                         self.handle_narrow_registration_complete(&body).await
+                    } else if load_path == SignedOperationLoadPath::NarrowAccountPurgeRequest {
+                        self.handle_narrow_account_purge_request(&body).await
                     } else {
                         self.handle_explicit_wide_op(&account, &body, bootstrap)
                             .await
@@ -2328,6 +2331,44 @@ impl EngramAccountDo {
         }
     }
 
+    async fn handle_narrow_account_purge_request(&self, body: &[u8]) -> Result<Response> {
+        if self.rebuilding() {
+            return self.rebuilding_response();
+        }
+        let (request, op_body) = match split_signed_wire(body) {
+            Ok(parsed) => parsed,
+            Err(_) => return Response::error("malformed request", 400),
+        };
+        let outcome = match sql_state::process_account_purge_request(
+            &self.state,
+            &request,
+            op_body,
+            Date::now().as_millis(),
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                console_error!("narrow account purge request transaction failed: {error}");
+                return Response::error("account purge request state transaction failed", 500);
+            }
+        };
+        match outcome {
+            Ok(_) => {
+                self.cache.supersede_checkout();
+                self.drop_cache();
+                Response::from_json(&serde_json::json!({
+                    "ok":"purge_accepted",
+                    "status":"run DELETE /account/<account-id>/purge to execute; state is queryable until deletion completes",
+                }))
+            }
+            Err(error) => {
+                let (message, status) = gateway_error(&error);
+                Response::error(message, status)
+            }
+        }
+    }
+
     async fn handle_explicit_wide_op(
         &self,
         account: &str,
@@ -3309,7 +3350,7 @@ impl EngramAccountDo {
         }
         self.drop_cache();
         let storage = self.state.storage();
-        if !self.load_wide_state().await?.purging {
+        if !sql_state::purge_requested(&self.state)? {
             return Response::error("account is not marked for purge", 412);
         }
         if account.len() != 32 || !account.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -4746,6 +4787,14 @@ mod tests {
     }
 
     #[test]
+    fn account_purge_request_uses_narrow_load_path() {
+        assert_eq!(
+            signed_operation_load_path(Operation::AccountPurgeRequest),
+            SignedOperationLoadPath::NarrowAccountPurgeRequest
+        );
+    }
+
+    #[test]
     fn historical_registration_ceremony_uses_narrow_paths() {
         assert_eq!(
             signed_operation_load_path(Operation::RegisterHistorical),
@@ -4764,6 +4813,7 @@ mod tests {
                     | Operation::JournalIntentAppend
                     | Operation::RegisterHistorical
                     | Operation::RegistrationComplete
+                    | Operation::AccountPurgeRequest
             ) {
                 continue;
             }
