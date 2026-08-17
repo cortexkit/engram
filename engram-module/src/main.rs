@@ -3721,6 +3721,16 @@ impl EngramState {
             "cloud_required".into(),
             "purge requires the cloud control plane".into(),
         ))?;
+        // The sweep runs on self-minted device credentials. Deleting this
+        // account's objects takes ~250 slices of 1000 keys, far longer than an
+        // account JWT's 900s lifetime, so a JWT-only drive would demand a human
+        // login every 15 minutes for hours. The edge admits worker tokens on
+        // DELETE /purge precisely because that route carries no authority of its
+        // own: only the signed ACCOUNT_PURGE_REQUEST sets the flag it obeys.
+        // Minting is best-effort here — the request half still needs the account
+        // JWT, and a device that cannot mint must still reach that refusal
+        // rather than failing earlier with a different reason.
+        let _ = target.ensure_worker_token(&ks);
 
         let pending = store.pending_purge().map_err(store_error)?;
         if let Some(pending) = pending {
@@ -3759,7 +3769,12 @@ impl EngramState {
                 .map_err(store_error)?;
         }
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        // Drive slices until the sweep reports terminal. Each call deletes at
+        // most one page, so a bounded budget here is what turns ~250 round trips
+        // into one operator action; the wall-clock cap only bounds a single
+        // management request, and the returned resume hint stays accurate
+        // because the sweep is idempotent and R2 listing is ground truth.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
         loop {
             let result = match target.purge_execute(ks.account_id) {
                 Ok(result) => result,
@@ -27085,6 +27100,29 @@ mod tests {
         let mut params = cloud.params();
         params["confirmPhrase"] = json!("delete my cloud backups permanently");
         params
+    }
+
+    #[test]
+    fn purge_drives_the_sweep_on_self_minted_device_credentials() {
+        // The sweep needs ~250 slices on a real account, which outlives an
+        // account JWT many times over. If purge drove on the on-disk JWT alone
+        // it would demand a human login every 15 minutes for hours, so the
+        // discriminator is that a mint happens at all on this path.
+        let fixture = ceremony_fixture();
+        let before = fixture.cloud.mint_count();
+
+        fixture
+            .approver
+            .purge(&purge_params(&fixture.cloud))
+            .unwrap();
+
+        let minted = fixture.cloud.mint_count() - before;
+        assert!(
+            minted >= 1,
+            "purge must mint a worker token so the sweep can resume without a human; minted {minted}"
+        );
+
+        fixture.cleanup();
     }
 
     #[test]
