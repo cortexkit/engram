@@ -856,15 +856,20 @@ impl WorkerClient {
         )
     }
 
-    pub fn purge_execute(&self, account_id: [u8; 16]) -> Result<HttpResponse, String> {
-        self.send(self.authorized(
-            self.http.delete(format!(
-                "{}/account/{}/purge",
-                self.base_url,
-                hex(&account_id)
-            )),
-            true,
-        ))
+    pub fn purge_execute_with_worker_token(
+        &self,
+        account_id: [u8; 16],
+        cursor: Option<&str>,
+    ) -> Result<HttpResponse, String> {
+        let mut request = self.http.delete(format!(
+            "{}/account/{}/purge",
+            self.base_url,
+            hex(&account_id)
+        ));
+        if let Some(cursor) = cursor {
+            request = request.query(&[("cursor", cursor)]);
+        }
+        self.send(self.authorized(request, false))
     }
 
     pub fn state(&self, account_id: [u8; 16]) -> Result<HttpResponse, String> {

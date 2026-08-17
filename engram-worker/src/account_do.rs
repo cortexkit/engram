@@ -31,6 +31,104 @@ const GC_PLAN_PREIMAGE_CAP: usize = 64;
 const GC_PLAN_PREIMAGE_SWEEP_AGE_MS: u64 = 90 * 24 * 60 * 60 * 1000;
 const GENERATION_MARKER_SUFFIX: &str = "generation";
 const INCONSISTENT_GENERATION_ALARM_DELAY_MS: i64 = 60 * 60 * 1000;
+// R2 accepts at most 1,000 keys in one bulk delete. Matching the list page to
+// that cap keeps each invocation to one delete subrequest and one page in memory.
+const PURGE_DELETE_BATCH_SIZE: u32 = 1_000;
+const PURGE_COMPLETION_PROBE_LIMIT: u32 = 1;
+
+#[derive(Debug, PartialEq, Eq)]
+struct PurgePage {
+    keys: Vec<String>,
+    truncated: bool,
+    cursor: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PurgeProgress {
+    objects_deleted: u64,
+    complete: bool,
+    cursor: Option<String>,
+}
+
+trait PurgeBackend {
+    async fn list_purge_page(
+        &self,
+        prefix: &str,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<PurgePage>;
+    async fn delete_purge_keys(&self, keys: Vec<String>) -> Result<()>;
+    async fn delete_all_state(&self) -> Result<()>;
+}
+
+async fn execute_purge_slice<B: PurgeBackend>(
+    backend: &B,
+    prefix: &str,
+    cursor: Option<&str>,
+) -> Result<PurgeProgress> {
+    let normalized_cursor = cursor.filter(|value| !value.is_empty());
+    let mut page = backend
+        .list_purge_page(prefix, normalized_cursor, PURGE_DELETE_BATCH_SIZE)
+        .await?;
+
+    // A caller can retry with an old cursor after earlier keys were removed.
+    // Never treat an empty suffix as proof that the whole prefix is empty.
+    if page.keys.is_empty() && normalized_cursor.is_some() {
+        page = backend
+            .list_purge_page(prefix, None, PURGE_DELETE_BATCH_SIZE)
+            .await?;
+    }
+    if page.keys.is_empty() {
+        backend.delete_all_state().await?;
+        return Ok(PurgeProgress {
+            objects_deleted: 0,
+            complete: true,
+            cursor: None,
+        });
+    }
+    if page.keys.len() > PURGE_DELETE_BATCH_SIZE as usize {
+        return Err(Error::RustError(
+            "R2 purge listing exceeded the requested page limit".into(),
+        ));
+    }
+
+    let objects_deleted = page.keys.len() as u64;
+    let truncated = page.truncated;
+    let resume_cursor = page.cursor;
+    backend.delete_purge_keys(page.keys).await?;
+
+    if truncated {
+        let cursor = resume_cursor.ok_or_else(|| {
+            Error::RustError("truncated R2 purge listing did not return a cursor".into())
+        })?;
+        return Ok(PurgeProgress {
+            objects_deleted,
+            complete: false,
+            cursor: Some(cursor),
+        });
+    }
+
+    // R2 said this was the final page. Re-list from the prefix root so DO state
+    // is deleted only by an invocation that directly observes an empty listing.
+    let completion_probe = backend
+        .list_purge_page(prefix, None, PURGE_COMPLETION_PROBE_LIMIT)
+        .await?;
+    if completion_probe.keys.is_empty() {
+        backend.delete_all_state().await?;
+        Ok(PurgeProgress {
+            objects_deleted,
+            complete: true,
+            cursor: None,
+        })
+    } else {
+        // An empty cursor is the explicit resume marker for the prefix root.
+        Ok(PurgeProgress {
+            objects_deleted,
+            complete: false,
+            cursor: Some(String::new()),
+        })
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Admission {
@@ -437,11 +535,46 @@ impl GatewayCache {
 #[durable_object]
 pub struct EngramAccountDo {
     state: State,
-    #[allow(dead_code)] // env carried for bindings future ops need
     env: Env,
     cache: GatewayCache,
     reconstruction_account: RefCell<Option<String>>,
     request_meter: RefCell<MeterDelta>,
+}
+
+impl PurgeBackend for EngramAccountDo {
+    async fn list_purge_page(
+        &self,
+        prefix: &str,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<PurgePage> {
+        let bucket = self.env.bucket("ENGRAM_OBJECTS")?;
+        let mut listing = bucket.list().prefix(prefix.to_string()).limit(limit);
+        if let Some(cursor) = cursor {
+            listing = listing.cursor(cursor.to_string());
+        }
+        let listed = listing.execute().await?;
+        Ok(PurgePage {
+            keys: listed
+                .objects()
+                .into_iter()
+                .map(|object| object.key().to_string())
+                .collect(),
+            truncated: listed.truncated(),
+            cursor: listed.cursor(),
+        })
+    }
+
+    async fn delete_purge_keys(&self, keys: Vec<String>) -> Result<()> {
+        self.env
+            .bucket("ENGRAM_OBJECTS")?
+            .delete_multiple(keys)
+            .await
+    }
+
+    async fn delete_all_state(&self) -> Result<()> {
+        self.state.storage().delete_all().await
+    }
 }
 
 impl DurableObject for EngramAccountDo {
@@ -606,7 +739,12 @@ impl DurableObject for EngramAccountDo {
                     .nth(1)
                     .unwrap_or_default()
                     .to_string();
-                self.execute_purge(&account).await
+                let cursor = req
+                    .url()?
+                    .query_pairs()
+                    .find(|(key, _)| key == "cursor")
+                    .map(|(_, value)| value.into_owned());
+                self.execute_purge(&account, cursor.as_deref()).await
             }
             (Method::Get, p) if p.contains("/chain") => {
                 let account = p.trim_matches('/').split('/').nth(1).unwrap_or_default();
@@ -3338,50 +3476,40 @@ impl EngramAccountDo {
         Ok(response)
     }
 
-    /// §13 purge execution: DELETE every R2 object under the account
-    /// prefix, then wipe DO storage. Retryable — a partial failure
-    /// leaves `purging=true`, mutations stay fenced, and the next call
-    /// resumes (R2 list is the ground truth, deletion is idempotent).
+    /// Purge execution deletes one bounded R2 page under the account
+    /// prefix, then wipe DO storage only after an empty root listing. Retryable —
+    /// a partial failure leaves `purging=true`, mutations stay fenced, and the
+    /// next call resumes (R2 list is the ground truth, deletion is idempotent).
     /// Authorized by the purge flag itself: only ACCOUNT_PURGE_REQUEST
     /// (a signed op) sets it, so this route holds no extra authority.
-    async fn execute_purge(&self, account: &str) -> Result<Response> {
+    async fn execute_purge(&self, account: &str, cursor: Option<&str>) -> Result<Response> {
         if self.rebuilding() {
             return self.rebuilding_response();
         }
         self.drop_cache();
-        let storage = self.state.storage();
         if !sql_state::purge_requested(&self.state)? {
             return Response::error("account is not marked for purge", 412);
         }
         if account.len() != 32 || !account.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Response::error("malformed account id", 400);
         }
-        let bucket = self.env.bucket("ENGRAM_OBJECTS")?;
-        let mut deleted = 0u64;
-        loop {
-            let listed = bucket
-                .list()
-                .prefix(format!("{account}/"))
-                .execute()
-                .await?;
-            let objects = listed.objects();
-            if objects.is_empty() {
-                break;
-            }
-            for obj in &objects {
-                bucket.delete(obj.key()).await?;
-                deleted += 1;
-            }
+
+        let progress = execute_purge_slice(self, &format!("{account}/"), cursor).await?;
+        if progress.complete {
+            Response::from_json(&serde_json::json!({
+                "ok": "purged",
+                "complete": true,
+                "objectsDeleted": progress.objects_deleted,
+            }))
+        } else {
+            Ok(Response::from_json(&serde_json::json!({
+                "status": "in_progress",
+                "complete": false,
+                "objectsDeleted": progress.objects_deleted,
+                "cursor": progress.cursor,
+            }))?
+            .with_status(202))
         }
-        // Deletion completed: the flag is gone with the rest of the
-        // state; a fresh GENESIS_CREATE can then re-create the account.
-        // The account prefix includes the generation marker as well as
-        // encrypted objects, GC plans, and retired-object markers.
-        storage.delete_all().await?;
-        Response::from_json(&serde_json::json!({
-            "ok": "purged",
-            "objectsDeleted": deleted,
-        }))
     }
 
     async fn read_inventory(&self, lease_hex: &str) -> Result<Response> {
@@ -3723,15 +3851,16 @@ fn hex_to_array<const N: usize>(s: &str) -> Option<[u8; N]> {
 mod tests {
     use super::{
         account_state_payload, checkout_ownership_error, execute_meter_request,
-        execute_put_mutation, execute_read_view, execute_session_registration,
+        execute_purge_slice, execute_put_mutation, execute_read_view, execute_session_registration,
         execute_session_reseed_status, gateway_error, gc_snapshot_json,
         generation_marker_alarm_decision, hex, preimage_admission, registry_projection_json,
         required_hex, session_reseed_status_payload, signed_operation_load_path, Admission,
         CacheState, CheckoutEpoch, CheckoutOwnershipError, GatewayCache,
         GenerationMarkerAlarmDecision, GenerationMarkerAlarmState, MeterBackend, MeterDelta,
-        MeterRefusal, PreparedPutMutation, PutMutationBackend, PutMutationFailure, ReadViewGateway,
-        SessionRegistrationBackend, SessionRegistrationExpected, SignedOperationLoadPath,
-        StateViewBackend, INCONSISTENT_GENERATION_ALARM_DELAY_MS,
+        MeterRefusal, PreparedPutMutation, PurgeBackend, PurgePage, PutMutationBackend,
+        PutMutationFailure, ReadViewGateway, SessionRegistrationBackend,
+        SessionRegistrationExpected, SignedOperationLoadPath, StateViewBackend,
+        INCONSISTENT_GENERATION_ALARM_DELAY_MS, PURGE_DELETE_BATCH_SIZE,
     };
     use crate::sql_state;
     use ed25519_dalek::SigningKey;
@@ -3748,6 +3877,72 @@ mod tests {
     use std::future::Future;
     use std::pin::Pin;
     use std::task::{Context, Poll, Waker};
+
+    struct TestPurgeBackend {
+        prefix: String,
+        keys: RefCell<BTreeSet<String>>,
+        delete_batch_sizes: RefCell<Vec<usize>>,
+        delete_all_calls: Cell<u64>,
+    }
+
+    impl TestPurgeBackend {
+        fn with_objects(prefix: &str, count: usize) -> Self {
+            Self {
+                prefix: prefix.to_string(),
+                keys: RefCell::new(
+                    (0..count)
+                        .map(|index| format!("{prefix}{index:08}"))
+                        .collect(),
+                ),
+                delete_batch_sizes: RefCell::new(Vec::new()),
+                delete_all_calls: Cell::new(0),
+            }
+        }
+    }
+
+    impl PurgeBackend for TestPurgeBackend {
+        async fn list_purge_page(
+            &self,
+            prefix: &str,
+            cursor: Option<&str>,
+            limit: u32,
+        ) -> worker::Result<PurgePage> {
+            assert_eq!(prefix, self.prefix);
+            let mut keys: Vec<String> = self
+                .keys
+                .borrow()
+                .iter()
+                .filter(|key| cursor.is_none_or(|cursor| key.as_str() > cursor))
+                .take(limit as usize + 1)
+                .cloned()
+                .collect();
+            let truncated = keys.len() > limit as usize;
+            if truncated {
+                keys.truncate(limit as usize);
+            }
+            let cursor = truncated.then(|| keys.last().unwrap().clone());
+            Ok(PurgePage {
+                keys,
+                truncated,
+                cursor,
+            })
+        }
+
+        async fn delete_purge_keys(&self, keys: Vec<String>) -> worker::Result<()> {
+            self.delete_batch_sizes.borrow_mut().push(keys.len());
+            let mut stored = self.keys.borrow_mut();
+            for key in keys {
+                stored.remove(&key);
+            }
+            Ok(())
+        }
+
+        async fn delete_all_state(&self) -> worker::Result<()> {
+            self.delete_all_calls
+                .set(self.delete_all_calls.get().saturating_add(1));
+            Ok(())
+        }
+    }
 
     struct TestMeterBackend {
         object_name: String,
@@ -4791,6 +4986,42 @@ mod tests {
         assert_eq!(
             signed_operation_load_path(Operation::AccountPurgeRequest),
             SignedOperationLoadPath::NarrowAccountPurgeRequest
+        );
+    }
+
+    #[test]
+    fn purge_slice_resumes_without_deleting_state_before_r2_is_empty() {
+        let prefix = "0123456789abcdef0123456789abcdef/";
+        let backend = TestPurgeBackend::with_objects(prefix, PURGE_DELETE_BATCH_SIZE as usize + 1);
+
+        let first =
+            futures_executor::block_on(execute_purge_slice(&backend, prefix, None)).unwrap();
+        assert!(!first.complete);
+        assert_eq!(first.objects_deleted, u64::from(PURGE_DELETE_BATCH_SIZE));
+        assert!(
+            first.cursor.is_some(),
+            "an incomplete page must be resumable"
+        );
+        assert_eq!(backend.keys.borrow().len(), 1);
+        assert_eq!(
+            backend.delete_all_calls.get(),
+            0,
+            "an incomplete R2 slice must preserve the purge flag and all DO state"
+        );
+
+        let second = futures_executor::block_on(execute_purge_slice(
+            &backend,
+            prefix,
+            first.cursor.as_deref(),
+        ))
+        .unwrap();
+        assert!(second.complete);
+        assert_eq!(second.objects_deleted, 1);
+        assert!(backend.keys.borrow().is_empty());
+        assert_eq!(backend.delete_all_calls.get(), 1);
+        assert_eq!(
+            backend.delete_batch_sizes.borrow().as_slice(),
+            &[PURGE_DELETE_BATCH_SIZE as usize, 1]
         );
     }
 
