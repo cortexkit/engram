@@ -1453,6 +1453,18 @@ fn verify_standard_write_envelope_fences(
 /// Enforce the state fences that `process_with_seed` applies before dispatch.
 /// Keeping this predicate public lets the Worker use a narrow SQL transaction
 /// without creating a second, weaker DeviceAuth policy.
+/// A device-auth mint is fenced by every ordinary write check EXCEPT the purge
+/// flag. Minting confers no authority to mutate the account: the token it issues
+/// is refused on account lifecycle operations, and every mutating op re-checks
+/// the purge fence on its own path, so a token minted mid-purge can still only
+/// reach purge-safe routes.
+///
+/// Exempting it is load-bearing rather than convenient. Deleting a large
+/// account's objects takes hundreds of bounded R2 slices, far more than an
+/// account JWT's 900s lifetime spans, so a sweep that cannot self-credential
+/// requires a human login every fifteen minutes until it finishes. Fencing the
+/// mint made the purge fence self-blocking: it denied the credential that the
+/// only remaining legal operation needs.
 pub fn verify_device_auth_fences(
     req: &SignedReq,
     now_do_ms: u64,
@@ -1461,13 +1473,14 @@ pub fn verify_device_auth_fences(
     purging: bool,
     reseed_frozen: bool,
 ) -> Result<(), GatewayError> {
-    verify_standard_write_envelope_fences(
+    verify_write_envelope_fences(
         req,
         now_do_ms,
         current_generation,
         nonce_seen,
         purging,
         reseed_frozen,
+        true,
     )
 }
 
@@ -11284,6 +11297,33 @@ mod tests {
         assert_eq!(
             verify_journal_intent_envelope_fences(&request, 100, 1, false, false, false),
             Err(GatewayError::Req(ReqError::StaleGeneration))
+        );
+    }
+
+    #[test]
+    fn device_auth_mint_survives_the_purge_fence_while_ordinary_writes_do_not() {
+        // The sweep is the only legal operation on a purging account and it needs
+        // a device credential to run unattended. The control arm is what makes this
+        // non-vacuous: the SAME fence helper must still refuse an ordinary write,
+        // so this proves an exemption rather than a disabled fence.
+        let (request, _, _) = journal_request_fixture();
+        assert_eq!(
+            verify_device_auth_fences(&request, 100, 0, false, true, false),
+            Ok(()),
+            "a mint must remain admissible while the account is purging"
+        );
+        assert_eq!(
+            verify_journal_intent_envelope_fences(&request, 100, 0, false, true, false),
+            Err(GatewayError::Precondition("account is being purged")),
+            "the purge fence must still refuse ordinary writes"
+        );
+        // And the exemption is scoped to purge only: a reseed freeze still bites.
+        assert_eq!(
+            verify_device_auth_fences(&request, 100, 0, false, false, true),
+            Err(GatewayError::Precondition(
+                "account writes are frozen pending post-reseed head confirmation"
+            )),
+            "the purge exemption must not weaken the reseed freeze"
         );
     }
 
