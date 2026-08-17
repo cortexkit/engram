@@ -354,6 +354,20 @@ impl KeystoreFile {
         self.write_existing(&ks)
     }
 
+    /// Delete the enrollment after its account-bound store and staging state
+    /// have already been removed. Syncing the parent makes the absence durable
+    /// before the destructive management operation reports success.
+    pub fn remove(&self) -> Result<(), KeystoreError> {
+        let _guard = mutation_guard();
+        fs::remove_file(&self.path)?;
+        let parent = self
+            .path
+            .parent()
+            .expect("keystore path has a parent directory");
+        fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    }
+
     /// Persist typed confirmation before the SQLite pending row is removed.
     /// Reapplying confirmation is idempotent so a failed row cleanup can retry.
     pub fn confirm_genesis_recovery(&self, account_id: [u8; 16]) -> Result<(), KeystoreError> {
