@@ -5026,6 +5026,49 @@ mod tests {
     }
 
     #[test]
+    fn purge_completion_probe_preserves_state_when_earlier_keys_survive() {
+        let prefix = "0123456789abcdef0123456789abcdef/";
+        let backend = TestPurgeBackend::with_objects(prefix, 0);
+        let earlier_key = format!("{prefix}00000000");
+        let cursor = format!("{prefix}50000000");
+        let later_key = format!("{prefix}99999999");
+        backend
+            .keys
+            .borrow_mut()
+            .extend([earlier_key.clone(), later_key]);
+
+        let progress =
+            futures_executor::block_on(execute_purge_slice(&backend, prefix, Some(&cursor)))
+                .unwrap();
+
+        assert_eq!(
+            backend.delete_all_calls.get(),
+            0,
+            "a nonempty root completion probe must preserve all DO state"
+        );
+        assert!(!progress.complete);
+        assert_eq!(progress.objects_deleted, 1);
+        assert_eq!(progress.cursor.as_deref(), Some(""));
+        assert_eq!(backend.keys.borrow().len(), 1);
+        assert!(backend.keys.borrow().contains(&earlier_key));
+    }
+
+    #[test]
+    fn purge_empty_initial_listing_deletes_state() {
+        let prefix = "0123456789abcdef0123456789abcdef/";
+        let backend = TestPurgeBackend::with_objects(prefix, 0);
+
+        let progress =
+            futures_executor::block_on(execute_purge_slice(&backend, prefix, None)).unwrap();
+
+        assert!(progress.complete);
+        assert_eq!(progress.objects_deleted, 0);
+        assert_eq!(progress.cursor, None);
+        assert_eq!(backend.delete_all_calls.get(), 1);
+        assert!(backend.delete_batch_sizes.borrow().is_empty());
+    }
+
+    #[test]
     fn historical_registration_ceremony_uses_narrow_paths() {
         assert_eq!(
             signed_operation_load_path(Operation::RegisterHistorical),
