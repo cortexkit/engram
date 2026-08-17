@@ -9,7 +9,7 @@ use engram_core::control::{
 };
 use engram_core::envelope::{self, Encoding, ObjectContext, ObjectType};
 use engram_core::journal_records::{KIND_INTENT, KIND_LANDED};
-use engram_core::signed_req::{req_to_bytes, sign_req, Operation};
+use engram_core::signed_req::{req_from_bytes, req_to_bytes, sign_req, Operation};
 use libtest_mimic::{Arguments, Completion, Failed, Trial};
 use real_worker::{
     hex, runtime_availability, HeadCasPersistence, ObjectReservePersistence, R2Fixture,
@@ -681,12 +681,40 @@ fn purge_request_and_execution_skip_poisoned_object_hydration(
         ));
     }
 
-    let unmarked = account.client.purge_execute(account.id)?;
-    assert_status(&unmarked, 412, "unmarked narrow purge execution")?;
+    let unmarked = account
+        .client
+        .purge_execute_with_worker_token(account.id, None)?;
+    assert_status(
+        &unmarked,
+        412,
+        "worker-token purge execution reached the purge flag fence",
+    )?;
     assert_contains(
         &unmarked.text(),
         "account is not marked for purge",
         "unmarked purge refusal",
+    )?;
+
+    assert_equal(
+        Operation::DoReseed as u8,
+        12,
+        "credential mutation probe operation byte",
+    )?;
+    let denied_nonce = account.client.next_nonce();
+    let mut denied_request = engram_core::client_ops::account_purge_request(
+        &account.device,
+        &account.op_context(),
+        denied_nonce,
+    );
+    rewrite_signed_wire_operation(&mut denied_request, Operation::DoReseed)?;
+    let denied = account
+        .client
+        .post_signed_operation(account.id, denied_request)?;
+    assert_status(&denied, 403, "worker-token op 12 refusal")?;
+    assert_contains(
+        &denied.text(),
+        "worker_token_forbidden",
+        "worker-token op 12 refusal code",
     )?;
 
     let nonce = account.client.next_nonce();
@@ -705,7 +733,9 @@ fn purge_request_and_execution_skip_poisoned_object_hydration(
         "narrow purge request response",
     )?;
 
-    let executed = account.client.purge_execute(account.id)?;
+    let executed = account
+        .client
+        .purge_execute_with_worker_token(account.id, None)?;
     assert_status(&executed, 200, "cold narrow purge execution")?;
     let executed = executed.json()?;
     assert_equal(
@@ -2854,6 +2884,26 @@ fn gc_plan_wire(plan_digest: [u8; 32]) -> Result<Vec<u8>, String> {
     }
     .to_body()
     .map_err(|error| format!("build GC plan fixture: {error:?}"))
+}
+
+fn rewrite_signed_wire_operation(wire: &mut [u8], operation: Operation) -> Result<(), String> {
+    let envelope_len = u32::from_le_bytes(
+        wire.get(..4)
+            .ok_or("signed wire is missing its envelope length")?
+            .try_into()
+            .map_err(|_| "signed wire envelope length is malformed")?,
+    ) as usize;
+    let envelope = wire
+        .get(4..4 + envelope_len)
+        .ok_or("signed wire envelope is truncated")?;
+    let mut request = req_from_bytes(envelope).ok_or("signed wire envelope is malformed")?;
+    request.operation = operation;
+    let rewritten = req_to_bytes(&request);
+    if rewritten.len() != envelope_len {
+        return Err("rewritten signed wire changed envelope length".into());
+    }
+    wire[4..4 + envelope_len].copy_from_slice(&rewritten);
+    Ok(())
 }
 
 fn object_wire(account_id: [u8; 16], object_id: [u8; 16], marker: u8) -> Vec<u8> {

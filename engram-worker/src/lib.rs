@@ -272,10 +272,7 @@ mod guard_tests {
     }
 
     #[test]
-    fn destruction_routes_deny_worker_tokens_and_alias_routes_admit_them() {
-        // DELETE purge is classified as an AccountDo forwarding route, where
-        // the route-level credential table can reject worker tokens before
-        // the purge trigger reaches the DO.
+    fn purge_execution_accepts_worker_tokens_while_lifecycle_authority_stays_denied() {
         let segments = ["account", "0123456789abcdef0123456789abcdef", "purge"];
         assert_eq!(
             classify_edge_route(&Method::Delete, &segments),
@@ -285,19 +282,30 @@ mod guard_tests {
                 trailing_segment: None,
             }
         );
-        // ...where the deny table refuses worker tokens on the destruction
-        // class and admits them on the typed alias routes.
-        for route in ["purge", "gc-delete"] {
-            assert_eq!(
-                account_route_credential_denial(CredentialProfile::WorkerToken, route),
-                Some("worker_token_forbidden"),
-                "worker token must be denied on {route}"
-            );
-            assert_eq!(
-                account_route_credential_denial(CredentialProfile::AccountJwt, route),
-                None
-            );
-        }
+        assert_eq!(
+            account_route_credential_denial(CredentialProfile::WorkerToken, "purge"),
+            None,
+            "the unattended daemon must be able to continue an authorized purge"
+        );
+        assert_eq!(
+            operation_credential_denial(CredentialProfile::WorkerToken, 12),
+            Some("worker_token_forbidden"),
+            "DoReseed lifecycle authority must remain worker-token-refused"
+        );
+        assert_eq!(
+            operation_credential_denial(CredentialProfile::WorkerToken, 13),
+            Some("worker_token_forbidden"),
+            "AccountPurgeRequest remains the denied authority that sets the purge flag"
+        );
+        assert_eq!(
+            account_route_credential_denial(CredentialProfile::WorkerToken, "gc-delete"),
+            Some("worker_token_forbidden")
+        );
+        assert_eq!(
+            account_route_credential_denial(CredentialProfile::AccountJwt, "gc-delete"),
+            None
+        );
+
         let segments = [
             "account",
             "0123456789abcdef0123456789abcdef",
@@ -323,6 +331,7 @@ mod guard_tests {
             "session-reseed-status",
             "chain",
             "registry-projection",
+            "purge",
         ] {
             assert_eq!(
                 account_route_credential_denial(CredentialProfile::WorkerToken, route),
@@ -607,20 +616,26 @@ pub(crate) fn operation_credential_denial(
     .then_some("worker_token_forbidden")
 }
 
-/// Route-level deny table for the account-DO forwarding path. Worker
-/// tokens are refused on the destruction class: gc-delete performs
-/// irreversible R2 deletion, and DELETE purge triggers the purge sweep
-/// whose only authorization is the purging flag itself (set by a signed
-/// op the worker token cannot carry) — so the edge credential check is
-/// the only profile gate on that trigger. Alias routes (session ops,
-/// put-abort, gc-plan-preimage) stay admitted: each calls a TYPED
-/// gateway method, never the generic op dispatcher, so a forbidden op
-/// byte smuggled onto them cannot reach its executor.
+/// Route-level deny table for the account-DO forwarding path. Worker tokens
+/// remain refused on gc-delete because it exercises independent irreversible
+/// deletion authority. DELETE purge is admitted because it can only continue a
+/// decision already recorded by `AccountPurgeRequest`; the execution route
+/// cannot set or bypass that flag.
+///
+/// This follows the same discriminator as the signed-operation table: admit
+/// what an unattended daemon must call on a tick, and deny what sets the bounds
+/// it operates within. The composition check is also closed: no worker-token-
+/// admitted operation sets `purging`; `AccountPurgeRequest`, `GenesisCreate`,
+/// and `DoReseed` remain denied, while gc-delete remains denied at this table.
+/// Therefore combining DELETE purge with any admitted operation cannot create
+/// account-destruction authority that the credential did not already hold.
+/// Typed alias routes also stay admitted because a forbidden operation byte on
+/// them cannot reach the generic signed-operation dispatcher.
 pub(crate) fn account_route_credential_denial(
     profile: auth::CredentialProfile,
     route: &str,
 ) -> Option<&'static str> {
-    (profile == auth::CredentialProfile::WorkerToken && matches!(route, "gc-delete" | "purge"))
+    (profile == auth::CredentialProfile::WorkerToken && route == "gc-delete")
         .then_some("worker_token_forbidden")
 }
 
