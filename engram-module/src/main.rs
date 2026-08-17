@@ -3729,8 +3729,22 @@ impl EngramState {
         // own: only the signed ACCOUNT_PURGE_REQUEST sets the flag it obeys.
         // Minting is best-effort here — the request half still needs the account
         // JWT, and a device that cannot mint must still reach that refusal
-        // rather than failing earlier with a different reason.
-        let _ = target.ensure_worker_token(&ks);
+        // rather than failing earlier with a different reason. The outcome is
+        // logged rather than discarded: without it, a mint refusal is invisible
+        // and the caller sees only bearer()'s fallback error, which names the
+        // expired account JWT instead of the refusal that actually decided the
+        // request.
+        let mint_outcome = match target.ensure_worker_token(&ks) {
+            Ok(_) => "ok".to_string(),
+            Err(error) => {
+                let detail = format!("{error:?}");
+                eprintln!(
+                    "engram purge: worker token mint failed [{detail}] \
+                     — the sweep will fall back to the account JWT"
+                );
+                detail
+            }
+        };
 
         let pending = store.pending_purge().map_err(store_error)?;
         if let Some(pending) = pending {
@@ -3795,7 +3809,17 @@ impl EngramState {
                             json!({"ok":"purged","reconciled":true}),
                         );
                     }
-                    Ok(false) | Err(_) => return Err(cloud_route_error(error)),
+                    // Name the mint outcome alongside the sweep error. A bare
+                    // fallback error reports the expired account JWT and hides
+                    // whichever refusal actually stopped the sweep.
+                    Ok(false) | Err(_) => {
+                        return Err((
+                            "cloud_unreachable".into(),
+                            format!(
+                                "purge sweep failed ({error:?}); worker token mint: {mint_outcome}"
+                            ),
+                        ))
+                    }
                 },
             };
             let terminal = result["ok"].as_str() == Some("purged")
