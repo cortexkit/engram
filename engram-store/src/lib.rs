@@ -4310,6 +4310,67 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
+    /// Remove every row whose meaning is bound to the enrolled account.
+    ///
+    /// A fresh genesis must not inherit sequence numbers, ciphertext caches,
+    /// ceremony witnesses, session state, or GC progress from the purged account.
+    /// The fenced transaction keeps the old account state intact unless every
+    /// table is cleared and the generation allocator is reset together.
+    pub fn clear_for_unenroll(&self) -> Result<(), EngramStoreError> {
+        const ACCOUNT_STATE_TABLES: &[&str] = &[
+            "staging_journal",
+            "generations",
+            "generation_retirement_tombstones",
+            "dedup_map",
+            "dedup_map_chunks",
+            "dedup_map_meta",
+            "restore_journal",
+            "restore_unit_runs",
+            "lease_state",
+            "journal_chain",
+            "gc_plan_wal",
+            "gc_sweeps",
+            "gc_preview_walk_consumers",
+            "gc_preview_walk_pages",
+            "gc_preview_walk",
+            "gc_preview_cadence",
+            "session_roots",
+            "fork_nonces",
+            "root_store",
+            "session_watermarks",
+            "retired_roots",
+            "writer_claim_watermarks",
+            "session_wal_records",
+            "writer_upload_watermarks",
+            "writer_fold_state",
+            "pending_enrollment",
+            "pending_recovery_confirm",
+            "enrollment_challenges",
+            "enrollment_intents",
+            "pending_control_appends",
+            "rotation_wal",
+            "pending_purge",
+            "cloud_state",
+            "capture_refusal_modules",
+            "capture_refusal_latch",
+            "capture_attempt_latch",
+        ];
+
+        self.inner.with_conn_fenced(|conn| {
+            for table in ACCOUNT_STATE_TABLES {
+                conn.execute(&format!("DELETE FROM {table}"), [])?;
+            }
+            conn.execute(
+                "INSERT INTO generation_seq_watermark(id,reserved_through) VALUES(1,0)
+                 ON CONFLICT(id) DO UPDATE SET reserved_through=0",
+                [],
+            )?;
+            conn.execute("DELETE FROM sqlite_sequence WHERE name='generations'", [])?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     pub fn put_pending_purge(&self, row: PendingPurge) -> Result<(), EngramStoreError> {
         self.inner.with_conn_fenced(|conn| {
             conn.execute(

@@ -71,6 +71,7 @@ const ENROLL_COMPLETE_OP: &str = "engram.enroll_complete";
 const REVOKE_OP: &str = "engram.revoke";
 const RECOVERY_CONFIRM_OP: &str = "engram.recovery_confirm";
 const PURGE_OP: &str = "engram.purge";
+const UNENROLL_OP: &str = "engram.unenroll";
 const QUOTA_SET_OP: &str = "engram.quota_set";
 const SESSION_ADMIT_OP: &str = "session.admit";
 const SESSION_STOP_EVAL_OP: &str = "session.stop_eval";
@@ -3840,6 +3841,62 @@ impl EngramState {
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
+    }
+
+    /// `engram.unenroll` removes only this device's local enrollment after a
+    /// completed cloud purge has made every account-bound artifact unusable.
+    fn unenroll(&self, params: &serde_json::Value) -> Result<serde_json::Value, (String, String)> {
+        const REQUIRED: &str = "delete my local engram enrollment";
+        if params["confirmPhrase"].as_str() != Some(REQUIRED) {
+            return Err((
+                "confirmation_required".into(),
+                format!("confirmPhrase must exactly equal {REQUIRED:?}"),
+            ));
+        }
+
+        let _run_guard = RunGuard::acquire(self, RunKind::Backup)?;
+        let _ceremony_guard = GENESIS_CEREMONY_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        let kf = self
+            .keystore
+            .as_ref()
+            .ok_or(("no_storage".into(), "no keystore home".into()))?;
+        let ks = kf
+            .load()
+            .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?
+            .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+        if !ks.cloud_purged {
+            return Err((
+                "account_still_live".into(),
+                "local enrollment can only be deleted after a completed cloud purge".into(),
+            ));
+        }
+
+        let account_id = ks.account_id;
+        store.clear_for_unenroll().map_err(store_error)?;
+        let staging_root = kf.data_dir().join("staging");
+        if staging_root.exists() {
+            std::fs::remove_dir_all(&staging_root).map_err(|error| {
+                (
+                    "local_cleanup_failed".into(),
+                    format!("removing staged backup data: {error}"),
+                )
+            })?;
+        }
+        kf.remove()
+            .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
+
+        Ok(json!({
+            "unenrolled": true,
+            "account": hex16(&account_id),
+            "stagedDataRemoved": true,
+            "detail": "deleted the purged account's local enrollment, staged backup data, and account-bound Engram state",
+        }))
     }
 
     /// `engram.quota_set` — set the account's data quota (arm-(a) bridge
@@ -13776,7 +13833,7 @@ async fn handle_management_request(
             }
         }
         ENROLL_REQUEST_OP | ENROLL_CHALLENGE_OP | ENROLL_APPROVE_OP | ENROLL_COMPLETE_OP
-        | REVOKE_OP | RECOVERY_CONFIRM_OP | PURGE_OP | QUOTA_SET_OP => {
+        | REVOKE_OP | RECOVERY_CONFIRM_OP | PURGE_OP | UNENROLL_OP | QUOTA_SET_OP => {
             let state = Arc::clone(state);
             let params = request.params.clone();
             let method = request.method.clone();
@@ -13788,6 +13845,7 @@ async fn handle_management_request(
                 REVOKE_OP => state.revoke(&params),
                 RECOVERY_CONFIRM_OP => state.recovery_confirm(&params),
                 PURGE_OP => state.purge(&params),
+                UNENROLL_OP => state.unenroll(&params),
                 QUOTA_SET_OP => state.quota_set(&params),
                 _ => unreachable!("lifecycle method matched above"),
             })
@@ -14007,7 +14065,7 @@ async fn handle_management_request(
                      '{ENROLL_OP}', '{RECOVER_OP}', '{ENROLL_REQUEST_OP}', \
                      '{ENROLL_CHALLENGE_OP}', '{ENROLL_APPROVE_OP}', \
                      '{ENROLL_COMPLETE_OP}', '{REVOKE_OP}', \
-                     '{RECOVERY_CONFIRM_OP}', '{PURGE_OP}', '{VERIFY_OP}'"
+                      '{RECOVERY_CONFIRM_OP}', '{PURGE_OP}', '{UNENROLL_OP}', '{VERIFY_OP}'"
                 ),
             )
             .await
@@ -14148,6 +14206,10 @@ fn manifest(module_id: &str) -> ModuleManifest {
                 },
                 ManagementOperation {
                     name: PURGE_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: UNENROLL_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
@@ -27129,6 +27191,246 @@ mod tests {
         assert!(message.ends_with(detail));
     }
 
+    const UNENROLL_EMPTY_TABLES: &[&str] = &[
+        "staging_journal",
+        "generations",
+        "generation_retirement_tombstones",
+        "dedup_map",
+        "dedup_map_chunks",
+        "dedup_map_meta",
+        "restore_journal",
+        "restore_unit_runs",
+        "lease_state",
+        "journal_chain",
+        "gc_plan_wal",
+        "gc_sweeps",
+        "gc_preview_walk_consumers",
+        "gc_preview_walk_pages",
+        "gc_preview_walk",
+        "gc_preview_cadence",
+        "session_roots",
+        "fork_nonces",
+        "root_store",
+        "session_watermarks",
+        "retired_roots",
+        "writer_claim_watermarks",
+        "session_wal_records",
+        "writer_upload_watermarks",
+        "writer_fold_state",
+        "pending_enrollment",
+        "pending_recovery_confirm",
+        "enrollment_challenges",
+        "enrollment_intents",
+        "pending_control_appends",
+        "rotation_wal",
+        "pending_purge",
+        "cloud_state",
+        "capture_refusal_modules",
+        "capture_refusal_latch",
+        "capture_attempt_latch",
+    ];
+
+    fn seed_unenroll_account_state(path: &std::path::Path, account_id: [u8; 16]) {
+        let connection = rusqlite::Connection::open(path.join("store.db")).unwrap();
+        for table in UNENROLL_EMPTY_TABLES {
+            connection
+                .execute(&format!("DELETE FROM {table}"), [])
+                .unwrap();
+        }
+        connection
+            .execute_batch(&format!(
+                r#"
+                INSERT INTO generations(device_seq,pub_id,commit_hash,manifest_object_id,entry_count,staged_bytes,published,created_at)
+                    VALUES(41,zeroblob(16),zeroblob(32),zeroblob(16),1,1,0,1);
+                INSERT INTO staging_journal(pub_id,object_id,journal_blob,updated_at)
+                    VALUES(zeroblob(16),zeroblob(16),X'01',1);
+                INSERT INTO dedup_map(id,object_id,map_blob,updated_at)
+                    VALUES(1,zeroblob(16),X'01',1);
+                INSERT INTO restore_journal(restore_id,entry_id,state,detail_blob,updated_at)
+                    VALUES(zeroblob(16),'entry','prepared',X'01',1);
+                INSERT INTO lease_state(session_ref,state,classification_blob,last_token_hash,acquire_id,updated_at)
+                    VALUES(zeroblob(16),'inactive',NULL,NULL,NULL,1);
+                INSERT INTO journal_chain(id,next_seq,prev_object_id)
+                    VALUES(1,2,zeroblob(16));
+                INSERT INTO gc_plan_wal(plan_digest,phase,plan_body,control_record,state,updated_at)
+                    VALUES(zeroblob(32),1,X'01',X'02','PREPARED',1);
+                INSERT INTO gc_sweeps(id,phase,plan_digest,wal_digest,completed_at)
+                    VALUES(1,1,zeroblob(32),zeroblob(32),1);
+                INSERT INTO session_roots(session_ref,last_verified_token_hash,token_seq)
+                    VALUES(zeroblob(16),zeroblob(32),1);
+                INSERT INTO fork_nonces(session_ref,base_token_hash,nonce)
+                    VALUES(zeroblob(16),zeroblob(32),zeroblob(16));
+                INSERT INTO root_store(id,roots_blob,updated_at) VALUES(1,X'01',1);
+                INSERT INTO session_watermarks(session_ref,durable_watermark,updated_at)
+                    VALUES(zeroblob(16),1,1);
+                INSERT INTO retired_roots(session_ref,terminal_token_hash,terminal_token_seq)
+                    VALUES(zeroblob(16),zeroblob(32),1);
+                INSERT INTO writer_claim_watermarks(session_ref,claim_seq)
+                    VALUES(zeroblob(16),1);
+                INSERT INTO session_wal_records(session_ref,seq,bytes)
+                    VALUES(zeroblob(16),1,X'01');
+                INSERT INTO writer_upload_watermarks(session_ref,uploaded_through)
+                    VALUES(zeroblob(16),1);
+                INSERT INTO pending_enrollment(id,account_id,request_digest,request_blob,ephemeral_secret,device_seed,created_at)
+                    VALUES(1,X'{account}',zeroblob(32),X'01',zeroblob(32),zeroblob(32),1);
+                INSERT INTO cloud_state(id,purged) VALUES(1,1);
+                INSERT INTO pending_recovery_confirm(id,account_id,code_hash,key_epoch,created_at,derivation_seed)
+                    VALUES(1,X'{account}',zeroblob(32),0,1,zeroblob(32));
+                INSERT INTO restore_unit_runs(run_id,kind,unit_id,generation,command_id,state,owner_outcomes_json,created_at)
+                    VALUES(zeroblob(16),'unit','unit',41,zeroblob(16),'persisted',X'01',1);
+                INSERT INTO enrollment_challenges(challenge_id,account_id,request_digest,request_blob,challenge_blob,responder_ephemeral_secret,transcript_hash,responder_signing_public,created_at,expires_at)
+                    VALUES(zeroblob(32),X'{account}',zeroblob(32),X'01',X'02',zeroblob(32),zeroblob(32),zeroblob(32),1,9999999999);
+                INSERT INTO enrollment_intents(challenge_id,account_id,request_digest,request_blob,challenge_blob,responder_ephemeral_secret,transcript_hash,responder_signing_public,initiator_signing_public,initiator_ephemeral_public,expected_head,expected_seq,new_pseudonym,record_wire,created_at,expires_at)
+                    VALUES(zeroblob(32),X'{account}',zeroblob(32),X'01',X'02',zeroblob(32),zeroblob(32),zeroblob(32),zeroblob(32),zeroblob(32),zeroblob(32),1,zeroblob(16),X'03',1,9999999999);
+                INSERT INTO writer_fold_state(session_ref) VALUES(zeroblob(16));
+                INSERT INTO pending_control_appends(seq,control_record,created_at)
+                    VALUES(1,X'01',1);
+                INSERT INTO rotation_wal(id,derivation_seed,new_epoch,control_record,state,updated_at)
+                    VALUES(1,zeroblob(32),1,X'01','PREPARED',1);
+                INSERT INTO pending_purge(id,account_id,state,updated_at)
+                    VALUES(1,X'{account}','DISPATCHED',1);
+                INSERT INTO capture_refusal_latch(id,refusal_count,last_refused_at,generation_before_refusal)
+                    VALUES(1,1,1,41);
+                INSERT INTO capture_refusal_modules(module_id,reason) VALUES('module','reason');
+                INSERT INTO gc_preview_walk(id,sweep_epoch,snapshot_digest,next_cursor,previous_page_digest,pages_fetched,rows_fetched,elapsed_ms,updated_at_ms,owner)
+                    VALUES(1,1,zeroblob(32),NULL,zeroblob(32),1,1,1,1,'test');
+                INSERT INTO gc_preview_walk_pages(page_number,page_json) VALUES(1,X'01');
+                INSERT INTO gc_preview_cadence(id,completed_at_ms) VALUES(1,1);
+                INSERT INTO dedup_map_chunks(seq,chunk_blob) VALUES(0,X'01');
+                INSERT INTO dedup_map_meta(id,object_id,chunk_count,body_digest,updated_at)
+                    VALUES(1,zeroblob(16),1,zeroblob(32),1);
+                INSERT INTO generation_retirement_tombstones(device_seq,pub_id,commit_hash,retired_at,cause)
+                    VALUES(40,zeroblob(16),zeroblob(32),1,'test');
+                INSERT INTO gc_preview_walk_consumers(consumer) VALUES('test');
+                INSERT INTO capture_attempt_latch(id,outcome_code,detail,attempted_at,consecutive_failures)
+                    VALUES(1,'test','test',1,1);
+                INSERT INTO generation_seq_watermark(id,reserved_through) VALUES(1,41)
+                    ON CONFLICT(id) DO UPDATE SET reserved_through=41;
+                "#,
+                account = hex16(&account_id),
+            ))
+            .unwrap();
+
+        for table in UNENROLL_EMPTY_TABLES {
+            let rows: i64 = connection
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert!(rows > 0, "test setup did not seed {table}");
+        }
+    }
+
+    fn assert_unenroll_account_state_cleared(path: &std::path::Path) {
+        let connection = rusqlite::Connection::open(path.join("store.db")).unwrap();
+        for table in UNENROLL_EMPTY_TABLES {
+            let rows: i64 = connection
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(rows, 0, "unenroll retained stale rows in {table}");
+        }
+        let watermark: i64 = connection
+            .query_row(
+                "SELECT reserved_through FROM generation_seq_watermark WHERE id=1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(watermark, 0);
+        let generation_sequence: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_sequence WHERE name='generations'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(generation_sequence, 0);
+    }
+
+    #[test]
+    fn unenroll_wrong_phrase_names_the_required_confirmation() {
+        let error = EngramState::default()
+            .unenroll(&json!({ "confirmPhrase": "no" }))
+            .unwrap_err();
+        assert_eq!(error.0, "confirmation_required");
+        assert!(error.1.contains("delete my local engram enrollment"));
+    }
+
+    #[test]
+    fn live_enrollment_refuses_unenroll_and_keeps_the_keystore_readable() {
+        let (path, state) = ceremony_test_state();
+        let enrolled = state.enroll(&json!({"localOnly": true})).unwrap();
+        state
+            .recovery_confirm(&json!({"recoveryCode": enrolled["recoveryCode"]}))
+            .unwrap();
+        let account_id = state.enrollment().unwrap().account_id;
+
+        let error = state
+            .unenroll(&json!({
+                "confirmPhrase": "delete my local engram enrollment",
+            }))
+            .unwrap_err();
+
+        assert_eq!(error.0, "account_still_live");
+        let retained = state
+            .keystore
+            .as_ref()
+            .unwrap()
+            .load()
+            .unwrap()
+            .expect("refused unenroll must retain a readable keystore");
+        assert_eq!(retained.account_id, account_id);
+        assert!(retained.genesis_recovery_confirmed);
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn purged_device_unenrolls_cleanly_and_reenrolls_with_a_new_account() {
+        let fixture = ceremony_fixture();
+        let old_account = fixture.approver.enrollment().unwrap().account_id;
+        fixture
+            .approver
+            .purge(&purge_params(&fixture.cloud))
+            .unwrap();
+        assert!(fixture.approver.enrollment().unwrap().cloud_purged);
+
+        seed_unenroll_account_state(&fixture.approver_path, old_account);
+        let staging_root = fixture.approver_path.join("staging");
+        std::fs::create_dir_all(staging_root.join("dead-generation")).unwrap();
+        std::fs::write(
+            staging_root.join("dead-generation").join("sealed-object"),
+            b"unreadable without the old keystore",
+        )
+        .unwrap();
+        let requests_before = fixture.cloud.request_count();
+
+        let result = fixture
+            .approver
+            .unenroll(&json!({
+                "confirmPhrase": "delete my local engram enrollment",
+            }))
+            .unwrap();
+
+        assert_eq!(result["unenrolled"], json!(true));
+        assert_eq!(result["stagedDataRemoved"], json!(true));
+        assert_eq!(fixture.cloud.request_count(), requests_before);
+        assert!(fixture.approver.enrollment().is_none());
+        assert!(!staging_root.exists());
+        assert_unenroll_account_state_cleared(&fixture.approver_path);
+
+        let reenrolled = fixture
+            .approver
+            .enroll(&json!({"localOnly": true}))
+            .unwrap();
+        let new_account = hex_to_16(reenrolled["account"].as_str().unwrap()).unwrap();
+        assert_ne!(new_account, old_account);
+
+        fixture.cleanup();
+    }
+
     #[test]
     fn purge_wrong_phrase_names_the_required_confirmation() {
         let error = EngramState::default()
@@ -28137,6 +28439,7 @@ mod tests {
                 REVOKE_OP,
                 RECOVERY_CONFIRM_OP,
                 PURGE_OP,
+                UNENROLL_OP,
                 VERIFY_OP,
                 SESSION_ADMIT_OP,
                 SESSION_STOP_EVAL_OP,
