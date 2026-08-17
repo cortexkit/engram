@@ -1608,12 +1608,18 @@ impl CloudTarget {
     /// Start or resume the Worker-side deletion job.  The current Worker
     /// endpoint performs an idempotent drain and returns `purged`; deployments
     /// that split it into a job return 202 and are polled by `purge_status`.
+    ///
+    /// Sends `bearer()` rather than the account JWT directly. The sweep needs
+    /// hundreds of invocations on a large account, far outliving a 900s account
+    /// JWT, so it must be able to present a self-minted device token; the edge
+    /// admits worker tokens here because the route carries no authority of its
+    /// own. `bearer()` still falls back to the JWT when no token is available.
     pub fn purge_execute(&self, account_id: [u8; 16]) -> Result<serde_json::Value, CloudError> {
         let url = format!("{}/account/{}/purge", self.base_url, hex(&account_id));
         let response = self
             .client()
             .delete(url)
-            .bearer_auth(&self.jwt)
+            .bearer_auth(self.bearer())
             .send()
             .map_err(|e| CloudError::Http(e.to_string()))?;
         let status = response.status().as_u16();
@@ -1625,6 +1631,8 @@ impl CloudTarget {
             .map_err(|e| CloudError::Http(format!("bad purge response: {e}")))
     }
 
+    /// Poll the deletion job. Uses `bearer()` for the same reason as
+    /// `purge_execute`: polling spans the whole sweep, which outlives a JWT.
     pub fn purge_status(&self, account_id: [u8; 16]) -> Result<serde_json::Value, CloudError> {
         let url = format!(
             "{}/account/{}/purge/status",
@@ -1634,7 +1642,7 @@ impl CloudTarget {
         let response = self
             .client()
             .get(url)
-            .bearer_auth(&self.jwt)
+            .bearer_auth(self.bearer())
             .send()
             .map_err(|e| CloudError::Http(e.to_string()))?;
         let status = response.status().as_u16();

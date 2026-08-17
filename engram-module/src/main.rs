@@ -25336,6 +25336,7 @@ mod tests {
         /// Worker-token mints served, incremented on every `/device-auth` hit.
         mints: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         bearers: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        route_bearers: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
         head: SimPublishedHead,
         generation: SimGeneration,
         /// When set, the next `/op` POST (the reserve call) returns this
@@ -25404,6 +25405,7 @@ mod tests {
                 std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let mints = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let bearers = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let route_bearers = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let head = std::sync::Arc::new(std::sync::Mutex::new(None));
             let generation = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
             let op_reject = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -25455,6 +25457,7 @@ mod tests {
             let thread_session_status_requests = std::sync::Arc::clone(&session_status_requests);
             let thread_mints = std::sync::Arc::clone(&mints);
             let thread_bearers = std::sync::Arc::clone(&bearers);
+            let thread_route_bearers = std::sync::Arc::clone(&route_bearers);
             let thread_head = std::sync::Arc::clone(&head);
             let thread_generation = std::sync::Arc::clone(&generation);
             let thread_reject = std::sync::Arc::clone(&op_reject);
@@ -25495,6 +25498,7 @@ mod tests {
                             &thread_session_status_requests,
                             &thread_mints,
                             &thread_bearers,
+                            &thread_route_bearers,
                             &thread_head,
                             &thread_generation,
                             &thread_reject,
@@ -25540,6 +25544,7 @@ mod tests {
                 session_status_requests,
                 mints,
                 bearers,
+                route_bearers,
                 head,
                 generation,
                 op_reject,
@@ -25730,6 +25735,12 @@ mod tests {
             self.bearers.lock().unwrap().clone()
         }
 
+        /// Credentials paired with the request line that carried them, so a
+        /// test can attribute a token to the route that presented it.
+        fn route_bearers(&self) -> Vec<(String, String)> {
+            self.route_bearers.lock().unwrap().clone()
+        }
+
         fn set_head(&self, device: [u8; 16], commit: [u8; 32]) {
             let object_id = self
                 .projection
@@ -25857,6 +25868,7 @@ mod tests {
         session_status_requests: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
         mints: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
         bearers: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        route_bearers: &std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
         head: &SimPublishedHead,
         generation: &SimGeneration,
         op_reject: &SimReject,
@@ -25924,7 +25936,13 @@ mod tests {
                 .then(|| value.trim().strip_prefix("Bearer ").map(str::to_string))
                 .flatten()
         }) {
-            bearers.lock().unwrap().push(bearer);
+            // Record the request line alongside the credential. An aggregate
+            // bearer list cannot attribute a token to a route, so a test asking
+            // "did THIS route present a worker token" would pass on any other
+            // call in the flow having done so.
+            let request_line = header.lines().next().unwrap_or("").to_string();
+            bearers.lock().unwrap().push(bearer.clone());
+            route_bearers.lock().unwrap().push((request_line, bearer));
         }
         let path = header
             .lines()
@@ -27144,6 +27162,37 @@ mod tests {
         assert!(
             minted >= 1,
             "purge must mint a worker token so the sweep can resume without a human; minted {minted}"
+        );
+
+        // Minting is necessary and not sufficient: the sweep must PRESENT the
+        // token. Attribution is per-route on purpose. An aggregate bearer list
+        // shows three worker tokens in this flow (the mint, and two chain reads)
+        // while the sweep itself sends the account JWT, so a test filtering the
+        // whole list passes on the defect it exists to catch.
+        let sweep_credentials: Vec<String> = fixture
+            .cloud
+            .route_bearers()
+            .into_iter()
+            .filter(|(request_line, _)| request_line.contains("/purge"))
+            .map(|(_, bearer)| bearer)
+            .collect();
+        assert!(
+            !sweep_credentials.is_empty(),
+            "expected the purge route to be called at all"
+        );
+        let worker_typ = |bearer: &String| {
+            bearer
+                .split('.')
+                .next()
+                .and_then(engram_core::jwt::b64url_decode)
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|header| header["typ"].as_str().map(str::to_string))
+                .as_deref()
+                == Some(engram_core::worker_token::WORKER_TOKEN_TYP)
+        };
+        assert!(
+            sweep_credentials.iter().all(worker_typ),
+            "every purge-route call must present the minted worker token, not the account JWT"
         );
 
         fixture.cleanup();
