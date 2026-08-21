@@ -3888,6 +3888,23 @@ impl EngramState {
                 )
             })?;
         }
+        // The journal-intent sidecar is named by device pseudonym, and genesis
+        // mints a fresh one, so a stale file is unreachable rather than
+        // dangerous. It is still removed: leaving a file named after a deleted
+        // identity in a directory an operator inspects invites the reading that
+        // the identity survives, and it is the last account-bound artifact here.
+        let intent_binding = kf.data_dir().join(format!(
+            "intent-binding-{}.txt",
+            hex16(&ks.device_pseudonym)
+        ));
+        if intent_binding.exists() {
+            std::fs::remove_file(&intent_binding).map_err(|error| {
+                (
+                    "local_cleanup_failed".into(),
+                    format!("removing the journal intent bindings: {error}"),
+                )
+            })?;
+        }
         kf.remove()
             .map_err(|error| ("keystore_failed".into(), format!("{error:?}")))?;
 
@@ -3895,7 +3912,7 @@ impl EngramState {
             "unenrolled": true,
             "account": hex16(&account_id),
             "stagedDataRemoved": true,
-            "detail": "deleted the purged account's local enrollment, staged backup data, and account-bound Engram state",
+            "detail": "deleted the purged account's local enrollment, staged backup data, journal intent bindings, and account-bound Engram state",
         }))
     }
 
@@ -27405,6 +27422,15 @@ mod tests {
             b"unreadable without the old keystore",
         )
         .unwrap();
+        // The journal-intent bindings live in the data dir rather than under
+        // staging, so removing the staging tree does not reach them. Seeded at
+        // the real pseudonym so the assertion below tests the production path
+        // rather than a filename the test invented.
+        let pseudonym = fixture.approver.enrollment().unwrap().device_pseudonym;
+        let intent_binding = fixture
+            .approver_path
+            .join(format!("intent-binding-{}.txt", hex16(&pseudonym)));
+        std::fs::write(&intent_binding, b"150 abcd\n").unwrap();
         let requests_before = fixture.cloud.request_count();
 
         let result = fixture
@@ -27419,6 +27445,10 @@ mod tests {
         assert_eq!(fixture.cloud.request_count(), requests_before);
         assert!(fixture.approver.enrollment().is_none());
         assert!(!staging_root.exists());
+        assert!(
+            !intent_binding.exists(),
+            "the journal intent bindings name the deleted device and must not outlive it"
+        );
         assert_unenroll_account_state_cleared(&fixture.approver_path);
 
         let reenrolled = fixture
