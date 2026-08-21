@@ -3893,10 +3893,7 @@ impl EngramState {
         // dangerous. It is still removed: leaving a file named after a deleted
         // identity in a directory an operator inspects invites the reading that
         // the identity survives, and it is the last account-bound artifact here.
-        let intent_binding = kf.data_dir().join(format!(
-            "intent-binding-{}.txt",
-            hex16(&ks.device_pseudonym)
-        ));
+        let intent_binding = journal_binding_path(&kf.data_dir(), &ks.device_pseudonym);
         if intent_binding.exists() {
             std::fs::remove_file(&intent_binding).map_err(|error| {
                 (
@@ -10166,10 +10163,7 @@ impl EngramState {
                 // Survives the staging dir, unlike the upload sidecar: the
                 // binding is what a LATER attempt needs, and an attempt can
                 // begin after the directory has been swept.
-                intent_binding_path: kf.data_dir().join(format!(
-                    "intent-binding-{}.txt",
-                    hex16(&ks.device_pseudonym)
-                )),
+                intent_binding_path: journal_binding_path(&kf.data_dir(), &ks.device_pseudonym),
             },
         );
 
@@ -12757,6 +12751,10 @@ fn upload_progress_path(
         .join("staging")
         .join(&pub_id)
         .join(format!("uploaded-{pub_id}-{attempt}.hex"))
+}
+
+fn journal_binding_path(data_dir: &std::path::Path, pseudonym: &[u8; 16]) -> PathBuf {
+    data_dir.join(format!("intent-binding-{}.txt", hex16(pseudonym)))
 }
 
 /// Maximum consecutive five-minute ticks without upload progress before a due
@@ -21029,10 +21027,6 @@ mod tests {
         (path, state, cloud, publish, generation, ks.device_pseudonym)
     }
 
-    fn journal_binding_path(path: &std::path::Path, pseudonym: &[u8; 16]) -> std::path::PathBuf {
-        path.join(format!("intent-binding-{}.txt", hex16(pseudonym)))
-    }
-
     fn journal_binding_text(path: &std::path::Path, pseudonym: &[u8; 16]) -> String {
         std::fs::read_to_string(journal_binding_path(path, pseudonym)).unwrap()
     }
@@ -21682,10 +21676,7 @@ mod tests {
 
         // Erase the local memory of what was bound, leaving exactly the
         // unrecoverable state the live account is in.
-        let binding_path = path.join(format!(
-            "intent-binding-{}.txt",
-            hex16(&ks.device_pseudonym)
-        ));
+        let binding_path = journal_binding_path(&path, &ks.device_pseudonym);
         std::fs::remove_file(&binding_path).expect("the binding sidecar must exist to be removed");
 
         cloud.clear_reject_operation();
@@ -27426,10 +27417,16 @@ mod tests {
         // staging, so removing the staging tree does not reach them. Seeded at
         // the real pseudonym so the assertion below tests the production path
         // rather than a filename the test invented.
+        let known_pseudonym = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f,
+        ];
+        assert!(
+            journal_binding_path(std::path::Path::new("/var/lib/engram"), &known_pseudonym,)
+                .ends_with("intent-binding-000102030405060708090a0b0c0d0e0f.txt")
+        );
         let pseudonym = fixture.approver.enrollment().unwrap().device_pseudonym;
-        let intent_binding = fixture
-            .approver_path
-            .join(format!("intent-binding-{}.txt", hex16(&pseudonym)));
+        let intent_binding = journal_binding_path(&fixture.approver_path, &pseudonym);
         std::fs::write(&intent_binding, b"150 abcd\n").unwrap();
         let requests_before = fixture.cloud.request_count();
 
