@@ -2308,6 +2308,12 @@ impl CloudTarget {
                     // the connect/pool-checkout phase, so bound it explicitly.
                     .connect_timeout(std::time::Duration::from_secs(20))
                     .timeout(std::time::Duration::from_secs(120))
+                    // Pooling is also what keeps a dead socket from outliving
+                    // the request that discovered it. A connection killed
+                    // without FIN/RST (host sleep/wake) reports nothing, so a
+                    // timeout is the only symptom; reqwest returns a connection
+                    // to the pool solely on a completed response and drops it
+                    // otherwise, so the corpse cannot be handed to the retry.
                     .pool_max_idle_per_host(4)
                     .build()
                     .expect("TLS backend init")

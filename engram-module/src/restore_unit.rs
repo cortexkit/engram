@@ -405,6 +405,16 @@ async fn read_terminal(stream: &mut TcpStream, corr: u64) -> Result<Frame, Owner
     }
 }
 
+/// Opens its own connection per call, and must keep doing so.
+///
+/// A socket killed without FIN/RST — host sleep/wake is the common cause —
+/// reports nothing: writes vanish and the reader blocks, so the only symptom is
+/// a request timeout. Caching this stream across calls would therefore let one
+/// dead socket silently swallow every later owner call. Connect-use-drop makes
+/// that unrepresentable rather than merely unlikely: the cloud legs get the
+/// same property from reqwest's pool, which discards a connection on timeout
+/// instead of returning it, and this is the one outbound path engram frames by
+/// hand.
 async fn call_owner_wire(
     connection_file_path: &Path,
     module: &str,
