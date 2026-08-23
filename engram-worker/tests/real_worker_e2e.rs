@@ -291,6 +291,11 @@ fn main() -> ExitCode {
             Arc::clone(&fixture),
             gc_plan_preimage_round_trips_stored_bytes_through_parameterized_edge_route,
         ),
+        trial(
+            "edge_forwards_the_enable_attestation_header_to_the_account_do",
+            Arc::clone(&fixture),
+            edge_forwards_the_enable_attestation_header_to_the_account_do,
+        ),
     ];
 
     let conclusion = libtest_mimic::run(&arguments, trials);
@@ -604,6 +609,93 @@ fn gc_plan_preimage_round_trips_stored_bytes_through_parameterized_edge_route(
         after_refusals.body,
         body,
         "refused paths must not change the stored preimage",
+    )?;
+    Ok(())
+}
+
+fn edge_forwards_the_enable_attestation_header_to_the_account_do(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = lock_harness(harness)?;
+
+    // The edge builds a FRESH internal request when forwarding to the account
+    // DO, because Workers requests are immutable. Any header not explicitly
+    // copied is dropped silently -- the DO sees absence rather than a
+    // mismatch. The attestation is the load-bearing case: it gates genesis and
+    // the wrapper PUT and is verified inside the DO, so dropping it made
+    // account creation unreachable while every component read as correct.
+    //
+    // THE DISCRIMINATOR WORKS WITH ENFORCEMENT OFF, which is what makes this
+    // testable here at all: the DO verifies a PRESENT attestation
+    // unconditionally and only consults the result when enforcement is on. So
+    // a malformed header is refused whatever the posture, and "was the header
+    // delivered" is observable without a signed fixture.
+    //
+    // Header dropped  -> DO sees None      -> genesis proceeds -> 200
+    // Header forwarded -> DO verification fails                -> 401
+    let marker = 0x22u8;
+    let id = [marker.wrapping_add(0x60); 16];
+    let device = SigningKey::from_bytes(&[marker; 32]);
+    let genesis = sign_record(
+        [0; 32],
+        0,
+        &device,
+        RecordBody::Genesis {
+            account_id: id,
+            keyset_id: [marker.wrapping_add(1); 16],
+            device_pseudonym: [marker.wrapping_add(2); 16],
+            recovery_authority_pubkey: SigningKey::from_bytes(&[marker.wrapping_add(3); 32])
+                .verifying_key()
+                .to_bytes(),
+            bmk_commitment: bmk_commitment(
+                &[marker.wrapping_add(1); 16],
+                0,
+                &[marker.wrapping_add(4); 32],
+            ),
+            wrapper_locator: [marker.wrapping_add(5); 32],
+            ts: 1,
+        },
+    );
+    let mut client = harness.client_for_account(id)?;
+    let genesis_wire = record_to_bytes(&genesis);
+    let context = engram_core::client_ops::OpContext {
+        account_id: id,
+        control_head: [0; 32],
+        account_generation: 0,
+        expiry_do_ms: now_ms().saturating_add(120_000),
+    };
+
+    let nonce = client.next_nonce();
+    let attested =
+        engram_core::client_ops::genesis_create(&device, &context, genesis_wire.clone(), nonce);
+    let refused = client.post_account_signed_operation_with_attestation(
+        id,
+        attested,
+        "not.a.valid.attestation",
+    )?;
+    assert_status(
+        &refused,
+        401,
+        "a malformed enable attestation must reach the Durable Object and be refused there",
+    )?;
+
+    // CONTROL: the same operation without the header must succeed. Without
+    // this arm the refusal above is equally satisfied by a fixture that could
+    // never have created an account -- a wrong signer, a stale nonce, an
+    // already-populated id -- and the test would pass while proving nothing
+    // about the header.
+    let nonce = client.next_nonce();
+    let plain = engram_core::client_ops::genesis_create(&device, &context, genesis_wire, nonce);
+    let created = client.post_account_signed_operation(id, plain)?;
+    assert_status(
+        &created,
+        200,
+        "the same genesis without an attestation header must succeed",
+    )?;
+    assert_equal(
+        created.json()?["ok"].as_str(),
+        Some("genesis_created"),
+        "control arm must actually create the account",
     )?;
     Ok(())
 }

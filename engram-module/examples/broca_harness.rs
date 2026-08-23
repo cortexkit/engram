@@ -500,9 +500,17 @@ impl ModuleProcess {
         Ok(())
     }
 
+    /// Bounce the module through the supervisor and wait for it to come back.
+    ///
+    /// `None` takes the supervisor's configured drain timeout rather than
+    /// naming one here. The harness restarts an IDLE module between scenario
+    /// steps, and drain short-circuits on quiescence, so the budget is never
+    /// actually spent -- passing `Some(0)` would read as a deliberate wedge
+    /// bounce and would cut a genuine in-flight request if a future step ever
+    /// restarts under load.
     async fn restart(&self) -> HarnessResult<()> {
         self.module
-            .restart()
+            .restart(None)
             .await
             .map_err(|error| format!("supervisor restart {}: {error}", self.module.module_id()))
     }

@@ -324,7 +324,7 @@ fn parse_hex<const N: usize>(value: &str) -> Result<[u8; N]> {
         return Err(Error::RustError("hex value has the wrong length".into()));
     }
     let mut out = [0u8; N];
-    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+    for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let high = (pair[0] as char)
             .to_digit(16)
             .ok_or_else(|| Error::RustError("hex value is malformed".into()))?;

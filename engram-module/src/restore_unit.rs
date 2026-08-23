@@ -197,7 +197,7 @@ fn id_from_param(value: Option<&str>) -> Result<[u8; 16], (String, String)> {
     };
     if value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         let mut id = [0u8; 16];
-        for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+        for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
             id[index] = (hex_value(pair[0]) << 4) | hex_value(pair[1]);
         }
         Ok(id)

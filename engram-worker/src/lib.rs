@@ -66,6 +66,37 @@ const MAX_SIGNED_OP_BYTES: u64 = MAX_PUT_BYTES;
 /// to an internal Durable Object, never to an external recipient.
 pub(crate) const DEVICE_PSEUDONYM_HEADER: &str = "x-engram-device-pseudonym";
 
+/// Client headers that carry AUTHORIZATION the Durable Object re-verifies for
+/// itself, and must therefore survive the edge's request rebuild.
+///
+/// The edge cannot forward the inbound request object (Workers requests are
+/// immutable), so it constructs a fresh one and copies what the DO needs. That
+/// rebuild is a SILENT DROP for anything not listed here: the header simply is
+/// not present, the DO's check sees absence rather than a mismatch, and a
+/// bootstrap that requires it refuses with a reason that names the missing
+/// credential rather than the lost plumbing.
+///
+/// The attestation is the load-bearing case. It gates genesis and the wrapper
+/// PUT, is minted per ceremony against one specific wrapper, and is verified
+/// INSIDE the DO — so dropping it here makes account creation unreachable
+/// while every individual component reads as correct.
+pub(crate) const FORWARDED_AUTHZ_HEADERS: &[&str] = &[auth::ATTESTATION_HEADER];
+
+/// Copy the authorization headers a rebuilt internal request must preserve.
+///
+/// One helper rather than a copy at each rebuild site: the account-JWT path and
+/// the worker-token path build their forwarded request separately, so a header
+/// added to one is silently absent from the other, and any rebuild site added
+/// later inherits the omission by default.
+fn forward_authz_headers(source: &Request, forwarded: &mut Request) -> Result<()> {
+    for name in FORWARDED_AUTHZ_HEADERS {
+        if let Ok(Some(value)) = source.headers().get(name) {
+            forwarded.headers_mut()?.set(name, &value)?;
+        }
+    }
+    Ok(())
+}
+
 /// Reject a request whose declared Content-Length exceeds `limit` before
 /// the body is read. Returns Some(error response) to short-circuit, or
 /// None to proceed to buffering. A missing or malformed Content-Length
@@ -736,6 +767,7 @@ async fn forward_to_account_do(
             &init,
         )?;
         forwarded.headers_mut()?.set("x-engram-edge-request", "1")?;
+        forward_authz_headers(&req, &mut forwarded)?;
         let ns = env.durable_object("ENGRAM_ACCOUNT")?;
         let stub = ns.id_from_name(account_id)?.get_stub()?;
         return stub.fetch_with_request(forwarded).await;
@@ -763,6 +795,7 @@ async fn forward_to_account_do(
         &init,
     )?;
     forwarded.headers_mut()?.set("x-engram-edge-request", "1")?;
+    forward_authz_headers(&req, &mut forwarded)?;
     if let Some(worker) = claims.worker.as_ref() {
         let pseudonym = worker
             .device_pseudonym

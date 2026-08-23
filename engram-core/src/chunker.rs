@@ -55,8 +55,8 @@ impl Gear {
         hk.expand(b"engram/v1/cdc-gear", &mut okm)
             .expect("2048 bytes is within HKDF-SHA256 output limit");
         let mut table = [0u64; 256];
-        for (i, chunk) in okm.chunks_exact(8).enumerate() {
-            table[i] = u64::from_le_bytes(chunk.try_into().unwrap());
+        for (i, chunk) in okm.as_chunks::<8>().0.iter().enumerate() {
+            table[i] = u64::from_le_bytes(*chunk);
         }
         Self { table }
     }

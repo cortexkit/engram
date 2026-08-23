@@ -856,6 +856,30 @@ impl WorkerClient {
         )
     }
 
+    /// Post a signed operation carrying an engram-enable attestation header.
+    ///
+    /// The edge cannot forward the inbound request object, so it rebuilds one
+    /// and copies selected headers. Anything omitted from that copy vanishes
+    /// silently: the Durable Object sees absence, not a mismatch. This is the
+    /// only client surface that can observe whether the header survived the
+    /// rebuild, because the DO verifies the attestation on its own side.
+    pub fn post_account_signed_operation_with_attestation(
+        &self,
+        account_id: [u8; 16],
+        body: Vec<u8>,
+        attestation: &str,
+    ) -> Result<HttpResponse, String> {
+        self.send(
+            self.authorized(
+                self.http
+                    .post(format!("{}/account/{}/op", self.base_url, hex(&account_id))),
+                true,
+            )
+            .header("x-engram-enable-attestation", attestation)
+            .body(body),
+        )
+    }
+
     pub fn purge_execute_with_worker_token(
         &self,
         account_id: [u8; 16],
