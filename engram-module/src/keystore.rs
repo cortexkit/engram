@@ -93,6 +93,27 @@ pub struct Keystore {
     /// unconfirmed instead of pretending their unjournalled code is recoverable.
     #[serde(default)]
     pub genesis_recovery_confirmed: bool,
+    /// Fields written by a NEWER build than this one, preserved verbatim.
+    ///
+    /// Every mutation here is a read-modify-REWRITE: the whole struct is
+    /// serialized and renamed over the file. Without this catch-all, serde's
+    /// default of ignoring unknown fields means a build that predates a field
+    /// DELETES it on the next ordinary write -- and the ordinary writes are the
+    /// control-root advances that happen on every publish, so the loss is
+    /// immediate rather than rare.
+    ///
+    /// That matters because the fields carry secrets. `pending_device_seed`
+    /// holds the operational key between a ROSTER_REKEY being sent and its
+    /// readback promoting it; stripping it strands the device holding a key the
+    /// roster no longer names, with no copy anywhere -- permanent loss of that
+    /// device's authority rather than a stall.
+    ///
+    /// SCOPE, stated because it is easy to over-read: this protects downgrades
+    /// to any build carrying the catch-all. It cannot protect a downgrade to a
+    /// build that predates it, since that binary has no code to preserve
+    /// anything. It closes the class from here forward, not retroactively.
+    #[serde(flatten)]
+    pub unknown: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl Drop for Keystore {
@@ -190,6 +211,7 @@ impl KeystoreFile {
             return Err(KeystoreError::AlreadyEnrolled);
         }
         let ks = Keystore {
+            unknown: Default::default(),
             account_id,
             keyset_id,
             device_pseudonym,
@@ -658,5 +680,62 @@ mod tests {
             .unwrap();
         fs::set_permissions(dir.join("keystore.json"), fs::Permissions::from_mode(0o644)).unwrap();
         assert!(matches!(kf.load(), Err(KeystoreError::BadMode(_))));
+    }
+
+    /// A newer build's field must survive an older build's ordinary write.
+    ///
+    /// The write path is what makes this severe: every mutation is a
+    /// read-modify-REWRITE of the whole struct, and the mutations happen on
+    /// every publish (control-root advances). So without the catch-all the
+    /// field is not merely unread -- it is deleted within minutes of a
+    /// downgrade, and `pending_device_seed` has no second copy anywhere.
+    #[test]
+    fn an_unknown_field_written_by_a_newer_build_survives_a_mutation_here() {
+        let dir = tempdir();
+        let file = KeystoreFile::new(&dir);
+        file.store_genesis(&genesis(), [0xAA; 16], [0xBB; 16], [0x01; 16], [0xC1; 32])
+            .unwrap();
+
+        // Simulate the newer build: add a field this build has never heard of,
+        // written through the real file path rather than by hand.
+        let mut body: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("keystore.json")).unwrap()).unwrap();
+        body.as_object_mut().unwrap().insert(
+            "a_field_from_a_newer_build".to_string(),
+            serde_json::json!({"seed": "load-bearing", "epoch": 7}),
+        );
+        std::fs::write(
+            dir.join("keystore.json"),
+            serde_json::to_vec_pretty(&body).unwrap(),
+        )
+        .unwrap();
+
+        // PRECONDITION: the field must remain unknown to this build. The
+        // assertion below verifies it round-trips through the catch-all;
+        // without that check the test still passes once someone adds the field
+        // to the struct for real, at which point it proves nothing about
+        // unknown-field preservation.
+        let loaded = file.load().unwrap().unwrap();
+        assert!(
+            serde_json::to_value(&loaded)
+                .unwrap()
+                .get("a_field_from_a_newer_build")
+                .is_some(),
+            "precondition: the unknown field must round-trip through the struct"
+        );
+
+        // An ORDINARY mutation -- the one that runs on every publish.
+        file.advance_control_root([0xD2; 32], 9).unwrap();
+
+        let after: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("keystore.json")).unwrap()).unwrap();
+        assert_eq!(
+            after.get("a_field_from_a_newer_build"),
+            Some(&serde_json::json!({"seed": "load-bearing", "epoch": 7})),
+            "an older build must not delete a newer build's field on an ordinary write"
+        );
+        // CONTROL: the mutation actually happened, so the assertion above is
+        // not satisfied by a write that never occurred.
+        assert_eq!(after["control_seq"], serde_json::json!(9));
     }
 }

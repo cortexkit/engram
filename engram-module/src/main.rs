@@ -2766,6 +2766,7 @@ impl EngramState {
             )
         })?;
         let ks = keystore::Keystore {
+            unknown: Default::default(),
             account_id: transfer.account_id,
             keyset_id: transfer.keyset_id,
             device_pseudonym,
@@ -8507,6 +8508,7 @@ impl EngramState {
             .map_err(store_error)?;
 
         let ks = keystore::Keystore {
+            unknown: Default::default(),
             account_id,
             keyset_id: recovered.roster_after.keyset_id,
             device_pseudonym: recovered.device_pseudonym,
@@ -14146,134 +14148,167 @@ fn manifest(module_id: &str) -> ModuleManifest {
                 ManagementOperation {
                     name: BACKUP_STATUS_OP.to_string(),
                     kind: ManagementOperationKind::Query,
+                    description: Some("Report capture, publish, retention and GC state for this device.".to_string()),
                 },
                 ManagementOperation {
                     name: BACKUP_RUN_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
+                    description: Some("Capture a new generation from the fleet catalog and publish it.".to_string()),
                 },
                 ManagementOperation {
                     name: BACKUP_PUBLISH_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
+                    description: Some("Publish an already-captured generation without recapturing.".to_string()),
                 },
                 ManagementOperation {
                     name: GENERATION_RETIREMENT_BACKFILL_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
+                    description: Some("Record a tombstone for a generation whose local row was swept after it landed.".to_string()),
                 },
                 ManagementOperation {
                     name: RESTORE_RUN_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
+                    description: Some("Restore a generation, or selected paths from it, to a target tree.".to_string()),
                 },
                 ManagementOperation {
                     name: RESTORE_UNIT_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
+                    description: Some("Restore one module's unit and hand it to that module's owner for import.".to_string()),
                 },
                 ManagementOperation {
                     name: GC_UNQUARANTINE_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
+                    description: Some("Return quarantined objects to the live set, cancelling their pending deletion.".to_string()),
                 },
                 ManagementOperation {
                     name: GC_RUN_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
+                    description: Some("Run a garbage collection phase: quarantine unreferenced objects, or delete grace-expired ones.".to_string()),
                 },
                 ManagementOperation {
                     name: RETENTION_SET_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
+                    description: Some("Set how many published generations this account retains.".to_string()),
                 },
                 ManagementOperation {
                     name: RETIRE_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
+                    description: Some("Retire generations past the retention window, in quarantine or delete phase.".to_string()),
                 },
                 ManagementOperation {
                     name: RESCUE_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
+                    description: Some("Return a retired generation to the retained set before its objects are deleted.".to_string()),
                 },
                 ManagementOperation {
                     name: ENROLL_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
+                    description: Some("Enroll this device, creating the account if it does not exist.".to_string()),
                 },
                 ManagementOperation {
                     name: RECOVER_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
+                    description: Some("Recover account access on a new device using the recovery code.".to_string()),
                 },
                 ManagementOperation {
                     name: ENROLL_REQUEST_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
+                    description: Some("Begin enrolling a second device and return its enrollment request.".to_string()),
                 },
                 ManagementOperation {
                     name: ENROLL_CHALLENGE_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
+                    description: Some("Answer an enrollment request with the challenge the new device must confirm.".to_string()),
                 },
                 ManagementOperation {
                     name: ENROLL_APPROVE_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
+                    description: Some("Approve an enrolling device once its verification code has been compared.".to_string()),
                 },
                 ManagementOperation {
                     name: ENROLL_COMPLETE_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
+                    description: Some("Finish enrollment on the new device after approval.".to_string()),
                 },
                 ManagementOperation {
                     name: REVOKE_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
+                    description: Some("Revoke a device and rotate the account keyset away from it.".to_string()),
                 },
                 ManagementOperation {
                     name: RECOVERY_CONFIRM_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
+                    description: Some("Confirm the recovery code was recorded, completing enrollment.".to_string()),
                 },
                 ManagementOperation {
                     name: PURGE_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
+                    description: Some("Permanently delete this account and every object it holds in the cloud.".to_string()),
                 },
                 ManagementOperation {
                     name: UNENROLL_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
+                    description: Some("Clear local enrollment state after the account has been purged.".to_string()),
                 },
                 ManagementOperation {
                     name: VERIFY_OP.to_string(),
                     kind: ManagementOperationKind::Query,
+                    description: Some("Check that a published generation is fully restorable from the cloud.".to_string()),
                 },
                 ManagementOperation {
                     name: SESSION_ADMIT_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
+                    description: Some("Admit a session for durable streaming under this device's lease.".to_string()),
                 },
                 ManagementOperation {
                     name: SESSION_STOP_EVAL_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
+                    description: Some("Evaluate whether a session may stop and release its lease.".to_string()),
                 },
                 ManagementOperation {
                     name: SESSION_SEED_FENCE_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
+                    description: Some("Seed the fence a session's writer must satisfy before it may write.".to_string()),
                 },
                 ManagementOperation {
                     name: SESSION_STATUS_OP.to_string(),
                     kind: ManagementOperationKind::Query,
+                    description: Some("Report lease, writer and token state for admitted sessions.".to_string()),
                 },
                 ManagementOperation {
                     name: SESSION_REGISTER_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
+                    description: Some("Register a session with the cloud session gateway.".to_string()),
                 },
                 ManagementOperation {
                     name: SESSION_HANDOFF_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
+                    description: Some("Hand a session's lease to another device.".to_string()),
                 },
                 ManagementOperation {
                     name: SESSION_FORCE_TAKE_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
+                    description: Some("Take a session's lease from a device that did not release it.".to_string()),
                 },
                 ManagementOperation {
                     name: SESSION_PARK_REPAIR_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
+                    description: Some("Repair a session parked in an uncertain lease state.".to_string()),
                 },
                 ManagementOperation {
                     name: SESSION_FORK_PUBLISH_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
+                    description: Some("Publish a forked session under a new session identity.".to_string()),
                 },
                 ManagementOperation {
                     name: SESSION_RETIRE_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
+                    description: Some("Retire a session and release the resources it holds.".to_string()),
                 },
                 ManagementOperation {
                     name: ROOTS_OP.to_string(),
                     kind: ManagementOperationKind::Query,
+                    description: Some("Report the storage roots this module reads and writes.".to_string()),
                 },
             ],
             config_schema: json!({ "type": "object" }),
@@ -24118,6 +24153,7 @@ mod tests {
 
     fn sweeper_test_keystore() -> keystore::Keystore {
         keystore::Keystore {
+            unknown: Default::default(),
             account_id: [1; 16],
             keyset_id: [2; 16],
             device_pseudonym: [3; 16],
@@ -24460,6 +24496,7 @@ mod tests {
         let old_bmk = [0x10; 32];
         let new_bmk = [0x20; 32];
         let ks = keystore::Keystore {
+            unknown: Default::default(),
             account_id: [1; 16],
             keyset_id: [2; 16],
             device_pseudonym: [3; 16],
@@ -24656,6 +24693,7 @@ mod tests {
                 .unwrap();
         std::fs::write(path.join(hex16(&object_id)), wire).unwrap();
         let keystore = keystore::Keystore {
+            unknown: Default::default(),
             account_id: object_context.account_id,
             keyset_id: object_context.keyset_id,
             device_pseudonym: [3; 16],
