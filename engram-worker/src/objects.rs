@@ -28,6 +28,20 @@ fn canonical_object_path(account: &str, value: &str) -> Option<ObjectPath> {
     })
 }
 
+/// Forward a mutation to the account Durable Object.
+///
+/// This is a THIRD request-rebuild site alongside the two in `lib.rs`, and it
+/// deliberately does NOT copy headers. The object routes carry their own
+/// authorization: the caller's JWT is verified at the edge before any of this
+/// runs, and the DO re-derives account identity from the request path. Nothing
+/// on this path is gated on a client header, so there is no authorization for a
+/// rebuild to lose.
+///
+/// Metering is likewise not header-borne here. The two `lib.rs` sites set
+/// `x-engram-edge-request` so the DO can count the hop, but these mutations
+/// carry their counts IN THE BODY (`workerRequests`, `r2ClassBOps`) because the
+/// edge does R2 work whose cost the DO cannot observe. Adding the header would
+/// double-count the same hop.
 async fn do_mutation(
     env: &Env,
     account: &str,

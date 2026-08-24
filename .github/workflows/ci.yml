@@ -74,6 +74,21 @@ jobs:
           rustup component add rustfmt
           cargo fmt --all -- --check
 
+      # The workspace path-deps two sibling repos, so an upstream version bump
+      # invalidates this lock WITHOUT A BYTE CHANGING HERE and without any
+      # event this repo can observe. A developer whose working tree holds a
+      # refreshed-but-uncommitted lock sees every local build pass while origin
+      # is unbuildable for everyone else -- the mask strengthens the longer it
+      # sits, because more local builds mean more confidence in a file nobody
+      # else has.
+      #
+      # This job is the only place in the fleet that checks out fresh siblings,
+      # so it is the only instrument that can see the class. Verified to
+      # discriminate: reverting one sibling version in the lock fails this step
+      # with exit 101, and the refreshed lock passes.
+      - name: Lock file is current against sibling path dependencies
+        run: cargo metadata --locked --format-version 1 > /dev/null
+
       - name: Build
         run: cargo build --workspace --all-targets
 

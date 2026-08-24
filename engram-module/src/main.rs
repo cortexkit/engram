@@ -14281,6 +14281,18 @@ fn manifest(module_id: &str) -> ModuleManifest {
             identity_scope: vec![IdentityScope::Project],
         }],
         consumes: Vec::new(),
+        // No capability-grammar claims. Omitting the block is the documented way
+        // to keep the pre-capability manifest contract, and engram has nothing
+        // to declare under it: it provides no capability another module
+        // consumes, and it requires none -- its cloud plane is reached over
+        // HTTPS rather than through the mesh, and its inputs are descriptor
+        // files it reads from disk.
+        //
+        // Left as None rather than an empty CapabilityDeclarations because the
+        // two are not the same claim. An empty block asserts "I have declared my
+        // capabilities, and there are none"; None asserts nothing, which is the
+        // honest state until a capability actually exists to name.
+        capabilities: None,
         bindings: Bindings {
             storage: StorageBinding {
                 kind: StorageKind::Sqlite,
