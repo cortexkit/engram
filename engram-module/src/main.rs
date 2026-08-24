@@ -1345,6 +1345,14 @@ impl EngramState {
             .store
             .as_ref()
             .and_then(|store| store.generation(None).ok().flatten());
+        // Whether this device has EVER published, which is what the `stage`
+        // field reports. Distinct from `latest` above: the newest generation is
+        // unpublished for the whole of every capture and upload.
+        let ever_published = self
+            .store
+            .as_ref()
+            .and_then(|store| store.newest_published_generation().ok().flatten())
+            .is_some();
         let page_db_fragmentation = match (
             latest_row.as_ref(),
             self.keystore.as_ref(),
@@ -1888,10 +1896,17 @@ impl EngramState {
                 "backup": if cloud_purged {
                     "purged_local_only"
                 } else {
-                    match (&enrollment, &latest) {
+                    // Asks whether this device has EVER reached the cloud, which is
+                    // not the same as whether its newest generation has. Reading
+                    // `latest` here reported `enrolled_local_only` on an account
+                    // with published generations for the whole duration of every
+                    // capture -- on an hourly cadence with multi-hour uploads that
+                    // is most of the time, so a cloud-backed account spent most of
+                    // its life claiming it had never backed up.
+                    match (&enrollment, &ever_published) {
                         (None, _) => "not_enrolled",
-                        (Some(_), Some((_, _, true))) => "cloud_backed",
-                        (Some(_), _) => "enrolled_local_only",
+                        (Some(_), true) => "cloud_backed",
+                        (Some(_), false) => "enrolled_local_only",
                     }
                 },
                 "resume": if generation_stats.staged_unpublished > 0 {
@@ -19797,6 +19812,65 @@ mod tests {
                 .get("captureRefusal")
                 .expect("captureRefusal must remain present when it is null"),
             &serde_json::Value::Null
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[test]
+    fn stage_stays_cloud_backed_while_a_fresh_capture_is_unpublished() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
+
+        // Case 1: a device with no published generation is not cloud backed.
+        state
+            .backup_run(&json!({"captureOnly": true}))
+            .expect("first capture");
+        assert_eq!(
+            state.status(&json!({}))["stage"]["backup"],
+            json!("enrolled_local_only"),
+            "a device that has never published is not cloud backed"
+        );
+
+        // Mark the captured generation published, simulating a landed publish.
+        let store = state.store.as_ref().expect("store");
+        let first = store
+            .generation(None)
+            .expect("read generation")
+            .expect("a captured generation");
+        store
+            .complete_publication(first.device_seq, 0, 0, 1, [0u8; 16])
+            .expect("mark published");
+        assert_eq!(
+            state.status(&json!({}))["stage"]["backup"],
+            json!("cloud_backed"),
+            "a published generation makes the device cloud backed"
+        );
+
+        // Regression case: a newer capture stays unpublished for the whole of its
+        // upload, which on an hourly cadence with multi-hour uploads is most of
+        // the time. Reading the NEWEST generation here reported a cloud-backed
+        // account as never having reached the cloud.
+        state
+            .backup_run(&json!({"captureOnly": true}))
+            .expect("second capture");
+        let newest = store
+            .generation(None)
+            .expect("read generation")
+            .expect("a captured generation");
+        assert!(
+            newest.device_seq > first.device_seq && !newest.published,
+            "the fixture must produce a NEWER UNPUBLISHED generation, or this arm \
+             tests nothing; saw seq {} published {}",
+            newest.device_seq,
+            newest.published
+        );
+        assert_eq!(
+            state.status(&json!({}))["stage"]["backup"],
+            json!("cloud_backed"),
+            "an in-flight capture must not make a cloud-backed device report as \
+             local-only"
         );
 
         drop(state);
