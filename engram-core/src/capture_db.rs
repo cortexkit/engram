@@ -468,42 +468,75 @@ impl Staging<'_> {
             integrity_check(&image_path)?;
 
             // Plan every page location before sealing anything. This makes the
-            // fragmentation budget a capture-time decision: crossing it falls
-            // back to WholeDb without paying to encrypt a doomed slab set.
-            let mut planned = Vec::with_capacity(sweep.page_digests.len());
-            let mut slab_index = 0usize;
-            let mut slab_len = 0usize;
-            for page_digest in &sweep.page_digests {
-                if let Some((slab, offset, len, wire_len)) =
-                    dedup.and_then(|map| map.to_slice(page_digest))
-                {
-                    if len == sweep.page_size as u64 {
-                        planned.push(PlannedPage::Existing {
-                            slab,
-                            offset,
-                            len,
-                            wire_len,
-                        });
-                        continue;
+            // fragmentation budget a capture-time decision: crossing it repacks
+            // without paying to encrypt a doomed slab set.
+            //
+            // Two passes at most. The first reuses published slabs wherever a
+            // page digest hits, which is what makes ordinary captures cheap. If
+            // that plan is too fragmented to encode, the second pass discards
+            // reuse entirely and packs sequentially -- every page New, adjacent
+            // pages in the same slab at adjacent offsets, so the run count comes
+            // back to roughly one per slab.
+            //
+            // WHY REPACK RATHER THAN FALL BACK TO WHOLE-FILE CAPTURE: a repack
+            // still emits SLICES, so the published manifest can warm the dedup
+            // map and the NEXT capture is incremental again. A whole-file
+            // fallback publishes no slices, leaves the map cold for this entry,
+            // and forces the following capture to re-slab everything -- which
+            // never recovers, because each cold capture re-fragments as soon as
+            // it is used. That is the difference between a bounded sawtooth and
+            // an unbounded loop.
+            let plan_pages = |reuse: Option<&DedupMap>| {
+                let mut planned = Vec::with_capacity(sweep.page_digests.len());
+                let mut slab_index = 0usize;
+                let mut slab_len = 0usize;
+                for page_digest in &sweep.page_digests {
+                    if let Some((slab, offset, len, wire_len)) =
+                        reuse.and_then(|map| map.to_slice(page_digest))
+                    {
+                        if len == sweep.page_size as u64 {
+                            planned.push(PlannedPage::Existing {
+                                slab,
+                                offset,
+                                len,
+                                wire_len,
+                            });
+                            continue;
+                        }
                     }
-                }
 
-                if slab_len != 0 && slab_len.saturating_add(sweep.page_size) > PAGE_SLAB_TARGET {
-                    slab_index += 1;
-                    slab_len = 0;
+                    if slab_len != 0 && slab_len.saturating_add(sweep.page_size) > PAGE_SLAB_TARGET
+                    {
+                        slab_index += 1;
+                        slab_len = 0;
+                    }
+                    planned.push(PlannedPage::New {
+                        slab_index,
+                        offset: slab_len as u64,
+                    });
+                    slab_len += sweep.page_size;
                 }
-                planned.push(PlannedPage::New {
-                    slab_index,
-                    offset: slab_len as u64,
-                });
-                slab_len += sweep.page_size;
+                planned
+            };
+
+            let mut planned = plan_pages(dedup);
+            let mut repacked = false;
+            let mut run_count = planned_run_count(&planned, sweep.page_size);
+            if check_page_db_run_budget(run_count, run_budget).is_err() {
+                planned = plan_pages(None);
+                repacked = true;
+                run_count = planned_run_count(&planned, sweep.page_size);
             }
-            let run_count = planned_run_count(&planned, sweep.page_size);
             if let Err(DbCaptureError::PageFragmentation {
                 run_count,
                 run_budget,
             }) = check_page_db_run_budget(run_count, run_budget)
             {
+                // A sequential repack still does not fit. That means the image
+                // alone needs more references than an Item can hold, which no
+                // packing choice can fix -- only a larger region granularity or
+                // a different mechanism. Whole-file capture is the honest
+                // remaining option.
                 return Ok(PageDbAttempt::Fragmented {
                     sweep,
                     run_count,
@@ -590,6 +623,7 @@ impl Staging<'_> {
                     run_count: run_count as u32,
                     run_budget: run_budget as u32,
                     fallback_to_whole_db: false,
+                    repacked_sequentially: repacked,
                 },
                 read_transaction_hold: sweep.read_transaction_hold,
                 page_digests: sweep.page_digests,
@@ -614,6 +648,9 @@ impl Staging<'_> {
                         run_count: u32::try_from(run_count).unwrap_or(u32::MAX),
                         run_budget: u32::try_from(run_budget).unwrap_or(u32::MAX),
                         fallback_to_whole_db: true,
+                        // A sequential repack was attempted and still did not
+                        // fit, which is why this arm ran at all.
+                        repacked_sequentially: true,
                     },
                     read_transaction_hold: sweep.read_transaction_hold,
                     page_digests: sweep.page_digests,
@@ -1654,6 +1691,106 @@ mod tests {
                 "wrong {label} must be a range-validation failure, got {error:?}"
             );
         }
+    }
+
+    /// The containment behaviour: when a warm map's plan is too fragmented to
+    /// encode, capture repacks sequentially instead of abandoning PageDb.
+    ///
+    /// This is what bounds the ratchet. The repack does not PREVENT
+    /// fragmentation -- run count still climbs between repacks -- but it
+    /// converts an unbounded loop into a sawtooth: the repack emits slices, so
+    /// the published manifest can warm the dedup map and the next capture is
+    /// incremental again. A whole-file fallback publishes no slices, leaves the
+    /// map cold, and forces the following capture to re-slab everything, which
+    /// never recovers.
+    #[test]
+    fn page_db_repacks_sequentially_instead_of_abandoning_slices() {
+        let tmp = tempdir("pagedb-repack");
+        let database = tmp.join("live.db");
+        let writer = make_page_db(&database, 8_000);
+        let bmk = [0x77; 32];
+        let mut mint = seq_ids();
+
+        // A cold capture packs sequentially: contiguous pages, few runs.
+        let first_dir = tmp.join("stage-cold");
+        let first_stage = staging(&bmk, &first_dir);
+        let cold = first_stage
+            .capture_page_db("mod/db", &database, &mut mint, None)
+            .unwrap();
+        assert!(
+            !cold.status.repacked_sequentially,
+            "a cold capture is already sequential and must not report a repack"
+        );
+
+        let entries = entries_for("mod/db", cold.items[0].clone());
+        let source = staged_source(&first_stage, &cold.items);
+        let mut warm = DedupMap::default();
+        warm.warm_from_entries(&entries);
+        warm.warm_page_db_slices(&entries, |slab| source.fetch(slab, ObjectType::Slab).ok())
+            .unwrap();
+
+        // Scatter writes so the warm plan interleaves reused and new pages.
+        let transaction = writer.unchecked_transaction().unwrap();
+        for step in 0..40u32 {
+            transaction
+                .execute(
+                    "UPDATE t SET v = ?1 WHERE id = ?2",
+                    (vec![0x5Au8; 960], 31 + step * 191),
+                )
+                .unwrap();
+        }
+        transaction.commit().unwrap();
+        writer
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+
+        // PRECONDITION: with a generous budget the warm plan is MORE fragmented
+        // than the cold one. Without this the repack arm below could be firing
+        // on a plan that was never fragmented in the first place.
+        let probe_stage = staging(&bmk, &tmp.join("stage-probe"));
+        let fragmented = probe_stage
+            .capture_page_db_with_budget(
+                "mod/db",
+                &database,
+                &mut mint,
+                Some(&warm),
+                PAGE_DB_RUN_BUDGET,
+            )
+            .unwrap();
+        assert!(
+            fragmented.status.run_count > cold.status.run_count,
+            "warm capture must fragment ({} runs) beyond the cold one ({} runs)",
+            fragmented.status.run_count,
+            cold.status.run_count
+        );
+        assert!(!fragmented.status.repacked_sequentially);
+
+        // Now the same capture under a budget the fragmented plan cannot meet.
+        let tight = u32::midpoint(cold.status.run_count, fragmented.status.run_count) as usize;
+        let repack_stage = staging(&bmk, &tmp.join("stage-repack"));
+        let repacked = repack_stage
+            .capture_page_db_with_budget("mod/db", &database, &mut mint, Some(&warm), tight)
+            .unwrap();
+
+        assert!(
+            repacked.status.repacked_sequentially,
+            "a plan over budget must repack rather than silently proceed"
+        );
+        assert!(
+            !repacked.status.fallback_to_whole_db,
+            "the repack must keep PageDb rather than abandoning slices"
+        );
+        assert!(
+            repacked.items[0].is_db && repacked.items[0].chunks.iter().all(|c| c.slice.is_some()),
+            "a repack must still emit slab slices, or the next capture cannot warm"
+        );
+        assert!(
+            repacked.status.run_count <= cold.status.run_count,
+            "repacking discards reuse, so run count must return to the cold level: \
+             {} vs cold {}",
+            repacked.status.run_count,
+            cold.status.run_count
+        );
     }
 
     /// Fragmentation must not grow without bound across repeated captures.

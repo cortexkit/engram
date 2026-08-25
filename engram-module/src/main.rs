@@ -1375,6 +1375,7 @@ impl EngramState {
                                 "runCount": status.run_count,
                                 "runBudget": status.run_budget,
                                 "fallbackToWholeDb": status.fallback_to_whole_db,
+                                "repackedSequentially": status.repacked_sequentially,
                             })).collect::<Vec<_>>(),
                         }),
                         Err(error) => json!({
@@ -9298,6 +9299,7 @@ impl EngramState {
                     "runCount": status.run_count,
                     "runBudget": status.run_budget,
                     "fallbackToWholeDb": status.fallback_to_whole_db,
+                                "repackedSequentially": status.repacked_sequentially,
                 })
             })
             .collect::<Vec<_>>();

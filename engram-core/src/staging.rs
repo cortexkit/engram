@@ -100,6 +100,18 @@ pub struct PageDbStatus {
     pub run_count: u32,
     pub run_budget: u32,
     pub fallback_to_whole_db: bool,
+    /// True when the first plan exceeded the run budget and capture repacked
+    /// sequentially, discarding page reuse for this generation.
+    ///
+    /// Reported because a repack is expensive but would otherwise be invisible:
+    /// it uploads the whole database while the entry still reports PageDb with
+    /// no fallback. Without this field, repeated full uploads caused by
+    /// run-budget exhaustion look like ordinary captures. An entry that repacks
+    /// on every capture cannot hold enough reuse within the budget, so its
+    /// workload or geometry wants investigating rather than treating the repack
+    /// as routine.
+    #[serde(default)]
+    pub repacked_sequentially: bool,
 }
 
 /// The staging journal: the would-be commit body plus enough state to
