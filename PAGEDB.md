@@ -223,6 +223,75 @@ The first region capture must therefore **ignore the live page map entirely**
 rather than trying to interpret it, which is the same conclusion the migration
 section reaches from the other direction.
 
+## Map schema
+
+The map is the part the reviews found underspecified, and "region index →
+region digest" was the unsafe shorthand. Concretely, a row is keyed by
+
+```
+(entry_id, geometry_version, region_pages, region_index)
+```
+
+and carries
+
+```
+region_digest : [u8; 32]   blake3 over the region's plaintext bytes
+object        : ObjRef     object_id, digest, encoding_id, key_epoch, raw_len
+slice         : Option<(offset, len)>   Some when the region lives inside a
+                                        larger object, None when the object IS
+                                        the region
+wire_len      : Option<u64>             sealed length, when known locally
+```
+
+Each field earns its place:
+
+- **`entry_id` in the key** because a bare region index collides across
+  databases. Two entries both have a region 0.
+- **`geometry_version` and `region_pages` in the key** because a geometry change
+  remaps every region. Rows written under one geometry must not be readable as
+  another, and including them makes a mismatch a miss rather than a wrong hit.
+- **The full `ObjRef`, not just a digest**, because reuse has to reconstruct a
+  publishable `DataRef`. A digest alone cannot name the object, its encoding, or
+  its key epoch, and publication needs all three.
+- **`slice` optional** because the zero-upload migration path republishes an
+  existing 1 MiB slab as eight region slices into that same object. After a
+  region capture the object usually is the region, and the field is `None`.
+- **`wire_len`** for the saturation denominator, which is a local measurement
+  the manifest does not carry.
+
+### The poison filter survives as an authorization check
+
+`carry_forward_head_slabs` and `rebuild_dedup_map_from_published` do two jobs,
+and only one of them is page geometry. The other is that **only objects named by
+the published head may be pinned** — which is why the rebuild replaces the map
+rather than merging into it, so a slab minted by a capture that never published
+cannot be referenced by the next one.
+
+Under region addressing that check becomes cheaper rather than absent: a row is
+admitted only if its `ObjRef.object_id` appears in the published head's manifest.
+The head is already decoded during rebuild, so this is a set membership test
+against data in hand, with no fetch and no re-hash.
+
+What is *not* acceptable is admitting a row because its digest matches the live
+file. That authenticates the bytes and says nothing about whether the object
+exists in the cloud, which is exactly the poisoning the current filter prevents.
+
+### What a rebuild does
+
+1. Decode the published head's manifest.
+2. For each `ItemKind::Db` entry, walk its ordered `DataRef`s. Reference *i* is
+   region *i* by construction, because a region-addressed capture emits exactly
+   one ordered reference per region.
+3. Write a row per region carrying the reference's `ObjRef` and slice geometry.
+4. Record the geometry the generation used, so the next capture knows whether
+   its own geometry matches.
+
+No object is fetched, nothing is decrypted, and no page is hashed. The
+fetch-and-re-hash phase disappears because the manifest already contains the
+mapping the map exists to hold — which is the real reason the current design
+needs it: page digests are not in the manifest, so they can only be recovered by
+reading the slabs back.
+
 ## Open questions for review
 
 1. **Is position addressing actually invariant?** SQLite files grow — page count
