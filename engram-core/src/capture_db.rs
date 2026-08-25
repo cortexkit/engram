@@ -1656,6 +1656,142 @@ mod tests {
         }
     }
 
+    /// Fragmentation must not grow without bound across repeated captures.
+    ///
+    /// THE COVERAGE GAP THIS CLOSES: every other PageDb test captures at most
+    /// twice, and two samples cannot exhibit monotonic growth -- the first
+    /// increment of a ratchet is indistinguishable from healthy incremental
+    /// behaviour. The defect it missed cost a live account a full re-upload of a
+    /// 4.7 GB database on every generation for its entire history, because slab
+    /// splits are permanent: coalescing requires adjacent pages in the SAME slab
+    /// at adjacent offsets, so once a changed page moves to a new slab it can
+    /// never rejoin its neighbours.
+    ///
+    /// The assertion is deliberately about the SHAPE of the growth curve rather
+    /// than an absolute count. An absolute bound would need tuning against
+    /// fixture size and would pass trivially on a small fixture; growth per
+    /// generation is what distinguishes a ratchet from ordinary churn at any
+    /// scale.
+    /// IGNORED UNTIL THE FIX LANDS. This test currently FAILS, which is correct:
+    /// it reproduces the defect at fixture scale (run counts 8, 26, 44, 62, 80 --
+    /// linear, +18 every generation, forever). Running it red in CI would train
+    /// everyone to ignore a red suite; deleting it would lose the reproduction.
+    /// Remove the ignore once capture addresses slabs by POSITION rather than by
+    /// contents -- page P belonging to region P/region_pages, so a changed page
+    /// is re-sealed in the region it already occupies instead of moving to a new
+    /// slab and orphaning its neighbours -- and verify this test passes.
+    #[ignore = "reproduces the PageDb fragmentation ratchet; passes once region addressing lands"]
+    #[test]
+    fn page_db_run_count_does_not_ratchet_across_repeated_captures() {
+        let tmp = tempdir("pagedb-ratchet");
+        let database = tmp.join("live.db");
+        let writer = make_page_db(&database, 8_000);
+        let bmk = [0x75; 32];
+
+        let mut published_map = DedupMap::default();
+        let mut run_counts = Vec::new();
+        // Slabs published by EARLIER generations are not in the current
+        // generation's staging directory, and warming needs their bytes to
+        // re-hash pages. Production resolves these from the cloud; the test
+        // keeps every staging directory alive and searches them in turn.
+        let mut stage_dirs: Vec<(std::path::PathBuf, Vec<StagedItem>)> = Vec::new();
+        // ONE minter across all generations. Production mints random object ids,
+        // so ids are globally unique; a per-generation minter restarts at 1 and
+        // makes different slabs share a name across staging directories, which
+        // then fails authentication when an older directory is searched.
+        let mut mint = seq_ids();
+
+        for generation in 0..5u32 {
+            let dir = tmp.join(format!("stage-{generation}"));
+            let stage = staging(&bmk, &dir);
+            let map = (generation > 0).then_some(&published_map);
+            let capture = stage
+                .capture_page_db("mod/db", &database, &mut mint, map)
+                .unwrap();
+            run_counts.push(capture.status.run_count);
+            assert!(
+                !capture.status.fallback_to_whole_db,
+                "generation {generation} fell back to WholeDb, which is the ratchet's \
+                 terminal state rather than a healthy capture"
+            );
+
+            let entries = entries_for("mod/db", capture.items[0].clone());
+            stage_dirs.push((dir.clone(), capture.items.clone()));
+            let mut next = DedupMap::default();
+            next.warm_from_entries(&entries);
+            // Reused slabs are NOT re-staged (staged_locally: false), so a slab
+            // named by this manifest may live in any earlier generation's
+            // directory. Production resolves those from the cloud. Each
+            // candidate is read through the staging reader that sealed it and
+            // the AEAD open authenticates the result, so searching a wrong
+            // directory yields a miss rather than a wrong hit.
+            next.warm_page_db_slices(&entries, |slab| {
+                stage_dirs.iter().rev().find_map(|(dir, items)| {
+                    let stage = staging(&bmk, dir);
+                    staged_source(&stage, items)
+                        .fetch(slab, ObjectType::Slab)
+                        .ok()
+                })
+            })
+            .unwrap();
+            published_map = next;
+
+            // Scatter writes across a DIFFERENT set of rows each generation.
+            // Rewriting the same rows would split their runs once and then
+            // change nothing, because those pages are already isolated -- the
+            // ratchet needs each capture to split runs that were previously
+            // intact, which is what production churn does.
+            let transaction = writer.unchecked_transaction().unwrap();
+            for step in 0..9u32 {
+                let id = 37 + generation * 173 + step * 811;
+                let value = vec![0x40u8.wrapping_add(generation as u8); 960];
+                transaction
+                    .execute("UPDATE t SET v = ?1 WHERE id = ?2", (value, id))
+                    .unwrap();
+            }
+            transaction.commit().unwrap();
+            writer
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+
+        // The growth curve itself, printed so a failure shows the shape rather
+        // than only the verdict.
+        eprintln!("run counts per generation: {run_counts:?}");
+
+        // PRECONDITION: the fixture must actually churn, or every generation
+        // captures an identical image and the run count is flat for a reason
+        // that has nothing to do with fragmentation.
+        assert!(
+            run_counts.iter().any(|count| *count != run_counts[0]),
+            "fixture produced identical captures ({run_counts:?}); the churn arm is \
+             not exercising the planner"
+        );
+
+        // THE PREDICATE IS ABOUT UNBOUNDED GROWTH, NOT ACCELERATION. My first
+        // version compared the last delta against the first and passed happily
+        // on 8 -> 26 -> 44 -> 62 -> 80: perfectly linear, +18 every generation,
+        // forever. Linear growth IS the defect -- it crosses the run budget on a
+        // long-lived database and forces a whole-file fallback. A steady rate is
+        // not evidence of health, it is the ratchet running at constant speed.
+        //
+        // What a healthy layout looks like instead: run count is a function of
+        // the database's SIZE and its CURRENT churn, so it fluctuates around a
+        // level rather than climbing. The bound below allows generous headroom
+        // over the first incremental capture while still refusing a sequence
+        // that only ever goes up.
+        let baseline = i64::from(run_counts[1]).max(1);
+        let final_count = i64::from(run_counts[run_counts.len() - 1]);
+        assert!(
+            final_count <= baseline * 2,
+            "run count is ratcheting: {run_counts:?}. Each capture permanently \
+             splits runs that can never re-coalesce, so the count climbs until it \
+             crosses PAGE_DB_RUN_BUDGET and capture falls back to whole-file CDC -- \
+             which publishes no slices, leaves the dedup map cold, and re-uploads \
+             the entire database on the next capture, forever"
+        );
+    }
+
     #[test]
     fn page_db_second_capture_keeps_page_dedup_and_packs_churn_into_slabs() {
         let tmp = tempdir("pagedb-churn");
