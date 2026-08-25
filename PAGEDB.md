@@ -95,9 +95,44 @@ Region size should be **selected per database** rather than fixed: take
 `ceil(projected_max_pages / B)`, where `B` sits conservatively below both the
 65,536 decoder ceiling and any retained run budget. At `B` near 60,000 that rule
 yields 32 pages — 128 KiB — for the measured database, which is how the constant
-arose. The selected geometry must be **persisted or deterministically
-recoverable**, and changed only with hysteresis: recomputing it as the file grows
-would periodically remap every region and force a full re-upload.
+arose.
+
+The rule scales without a cliff, because geometry grows with the file:
+
+| database | pages | region | refs |
+|---|---|---|---|
+| claustrum (1 MB) | 256 | 4 KiB | 256 |
+| prefrontal-routing | 123,065 | 16 KiB | 30,767 |
+| prefrontal-core | 374,285 | 32 KiB | 46,786 |
+| context.db | 1,170,792 | 128 KiB | 36,588 |
+| hypothetical 8 GB | 2,097,152 | 256 KiB | 32,768 |
+| hypothetical 32 GB | 8,388,608 | 1 MiB | 32,768 |
+
+### Geometry changes are full re-uploads, so they need hysteresis
+
+A geometry doubles when page count crosses `B * region_pages`, and every region
+is remapped when it does — a full re-upload of the entry. For context.db the
+boundary is 1,920,000 pages (7.9 GB) against a current 1,170,792, so roughly
+3.1 GB of growth away. Distant, and it will arrive.
+
+So the selection cannot be recomputed from current page count on each capture,
+or a database oscillating across a boundary re-uploads itself repeatedly. Three
+rules, all cheap:
+
+1. **The geometry is a property of the published head**, recovered by rebuild,
+   not recomputed from the live file.
+2. **Grow only.** A capture adopts a larger geometry when the current one can no
+   longer fit the file under `B`. It never adopts a smaller one because the file
+   shrank — a `VACUUM` that halves a database must not trigger a full re-upload
+   to claim finer granularity.
+3. **Overshoot on change.** When a geometry must grow, select against
+   `projected_max_pages` rather than current pages, so the next boundary is far
+   away. Doubling twice at a cost already being paid is cheaper than paying it
+   again soon.
+
+The cost is bounded and visible: one full re-upload per geometry change, at
+growth boundaries that are years apart at ordinary rates, and reported so it is
+never a silent expense.
 
 Smaller regions amplify less and would be preferable if the cap allowed them.
 The cap is per *Item* (`data_count > 1 << 16` refuses at decode), and PageDb
