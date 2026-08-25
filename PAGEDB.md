@@ -53,10 +53,16 @@ every read, and restore authenticates the same way — so nothing about sealing,
 authentication or the wire format changes. What changes is which bytes go into
 which object, and how the dedup map is keyed.
 
-Ref count becomes `ceil(pages / region_pages)` — a function of database size
-alone, invariant under churn and history. Fragmentation is not bounded, it is
-**structurally impossible**: there is no operation that can split a region,
-because a region's identity is its index.
+Ref count becomes `ceil(pages / region_pages)` — a function of the file's current
+size and geometry, invariant under churn and history. Fragmentation becomes
+impossible **provided every path preserves exactly one ordered reference per
+logical region**: capture, migration, growth, truncation, VACUUM and any geometry
+change. That is a property to be verified per path, not a consequence of the
+idea.
+
+It is not invariant under **size**. Growth adds regions, and at 128 KiB the
+65,536 decoder ceiling arrives near 8 GiB — a second cliff, further away and real.
+A smaller page size reaches it at a smaller byte size.
 
 The cost moves into write amplification: a single changed page re-seals its whole
 region. That is a real cost and it is the thing to tune, but it is bounded and
@@ -75,8 +81,23 @@ runs) on the 4.7 GB database. Baseline for comparison is what it does today:
 | **128 KiB** | **36,588** | **1,943** | **255 MB** | **18x better** | ok |
 | 256 KiB | 18,294 | 1,652 | 433 MB | 11x better | ok |
 
-**128 KiB** is the choice: the smallest region that fits the per-item ref cap,
-with the ref count fixed forever rather than climbing.
+**128 KiB** is the choice for *this* database: the smallest region that fits the
+per-item ref cap, with the ref count a function of file size rather than of
+history.
+
+**It is a point estimate from one 20-minute trace, not a universal constant**,
+and the re-upload column is raw region bytes rather than measured sealed or
+transferred bytes, so it overstates the absolute cost by roughly the compression
+ratio. The comparison between rows is what it supports.
+
+Region size should be **selected per database** rather than fixed: take
+`region_pages` as the next power of two at or above
+`ceil(projected_max_pages / B)`, where `B` sits conservatively below both the
+65,536 decoder ceiling and any retained run budget. At `B` near 60,000 that rule
+yields 32 pages — 128 KiB — for the measured database, which is how the constant
+arose. The selected geometry must be **persisted or deterministically
+recoverable**, and changed only with hysteresis: recomputing it as the file grows
+would periodically remap every region and force a full re-upload.
 
 Smaller regions amplify less and would be preferable if the cap allowed them.
 The cap is per *Item* (`data_count > 1 << 16` refuses at decode), and PageDb
@@ -92,25 +113,43 @@ overflows the budget once, falls back to whole-file CDC, and the following
 capture starts clean with a low run count. Expensive periodically rather than
 always.
 
-The measurements refute it. Generations 4, 5 and 6 all captured under CDC, and
-each was **100% new refs** against its predecessor — no cheap generation between
-the expensive ones. CDC does not deduplicate this file at all, because a SQLite
-page write shifts every content-defined chunk boundary after it, so the whole
-remainder re-chunks differently.
+The measurement disagrees. Generations 4, 5 and 6 all captured under CDC, and
+each carried **100% new refs** against its predecessor — no cheap generation
+between the expensive ones.
 
-So both arms are fully expensive: PageDb re-slabs everything when cold, CDC
-re-chunks everything every time. There is no cheap generation anywhere in the
-cycle, which is why the account has uploaded a full copy of this database
-hourly since genesis.
+**The cause of that is not established.** An earlier draft asserted that a SQLite
+page write shifts every content-defined chunk boundary after it. That is an
+insertion model applied to an overwrite workload and it is wrong: an in-place
+page overwrite changes the chunk containing it, and content-defined chunking
+resynchronises shortly after. A separate measurement on a 142 MB database agrees
+— a 200 KB edit left 95.5% of chunks shared. So the observation and its
+explanation must be separated: the reference counts are decoded from signed
+manifests and stand on their own, and why CDC failed to reuse anything on this
+file is **open**. Candidates worth measuring before believing any of them:
+widespread scattered writes genuinely invalidating most chunks, or the dedup map
+not holding those chunks at capture time.
 
-This also prices the cheaper alternative honestly. Making the over-budget arm a
-*sequential PageDb repack* instead of CDC would publish slices, warm the map,
-and give a genuine sawtooth — no format change, no carry-forward rewrite, no
-migration. Measured reset interval is 3 to 4 generations, so it averages roughly
-1,200 to 1,600 MB per generation against region addressing's steady 255 MB. Five
-times worse and spiky, but a fraction of the work. If region addressing turns out
-to carry a correctness risk this design has not found, the repack is the fallback
-position.
+What the measurement does establish is that the fallback arm is not observably
+cheaper in practice, so the cycle has no cheap generation in it. That is the
+fact the cost argument rests on, and it does not depend on the mechanism.
+
+### The containment fix, and why it ships first
+
+Making the over-budget arm a **sequential PageDb repack** instead of CDC is
+planner-local: it preserves the manifest format and restore behaviour, publishes
+slices so the map warms, and converts an unbounded full-upload loop into a
+bounded sawtooth. No format change, no carry-forward rewrite, no migration.
+
+Amortised against a measured 3 to 4 generation reset interval, that is roughly
+1,200 to 1,600 MB per generation against region addressing's steady 255 MB —
+about five times worse and spiky. **Those figures are amortisation arithmetic
+over a measured reset interval, not a measured cost; treat them as a lower
+bound.**
+
+It is nonetheless the right thing to ship first. Region addressing still has open
+work on map schema, the poison filter, first-capture migration, VACUUM and
+truncation paths, and the 8 GiB reference cliff. The repack stabilises a live
+unbounded loop today and does not foreclose anything.
 
 ## What this does to the dedup map
 
@@ -126,21 +165,40 @@ minutes per capture, paid again every hour for bytes that cannot have changed.
 Under region addressing the question is "has region R changed since the last
 capture?" — answered by hashing region R of the live file and comparing against
 a recorded digest. **That comparison needs no knowledge of slab contents at
-all.** So the map becomes region index → region digest, and:
+all**, which is what removes the fetch-and-re-hash phase.
 
-- It shrinks by the region factor. For the 4.7 GB database, 1,165,593 page rows
-  become 36,588 region rows: 32x smaller.
-- The slab refetch phase disappears. Nothing needs fetching or decrypting to
-  decide what changed, because the authority is the live file plus a digest list.
-- `carry_forward_head_slabs` and its geometry vouching lose their purpose. They
-  authenticate carried page rows against the published head's slab digests; a
-  region row is validated by recomputing its digest from the live file, which is
-  stronger and needs no published state.
+But the map value is **not** merely a digest, and describing it that way would
+ship an unsafe map. Reuse must reconstruct a publishable reference, so a row
+carries the full authenticated `ObjRef` — object id, plaintext digest, encoding,
+key epoch, raw length — plus slice geometry when a region lives inside a larger
+older object, plus wire length where known. The **key** must be scoped by entry
+identity and region geometry as well as region index: a bare account-wide index
+collides across databases.
 
-This is a larger simplification than the fragmentation fix itself, and that is
-worth being suspicious of. A change that deletes three mechanisms either
-misunderstands what they were for, or reveals they were compensating for the
-design being replaced.
+And the poison filter must survive. `carry_forward_head_slabs` and
+`rebuild_dedup_map_from_published` are not only page-geometry machinery; they
+also enforce that **only objects named by the published head may be pinned**,
+which is why the rebuild replaces the map rather than merging into it. Region
+addressing can delete the page re-hashing and the slab byte refetch. It cannot
+delete that authorization check — it must be re-expressed as a manifest-only
+equivalent.
+
+With those two corrections, what actually goes away is:
+
+- **Page re-hashing.** Rows are keyed by region, so nothing walks pages.
+- **The slab refetch.** Deciding what changed needs the live file and a digest
+  list, not the contents of published objects.
+- **Page-geometry vouching.** Its invariant (`slice.len == page_size`) is
+  replaced by a region invariant, not removed.
+
+The map also shrinks by the region factor: 1,165,593 page rows become 36,588
+region rows for the 4.7 GB database.
+
+This is still a large simplification, and it is worth being suspicious of that.
+A change that deletes mechanisms either misunderstands what they were for, or
+reveals they were compensating for the design being replaced. Here the answer is
+mixed — the fetch-and-re-hash cluster is genuinely compensating for content
+addressing, and the poison filter is genuinely load-bearing.
 
 ## Carry-forward is the hard breakage
 
@@ -178,13 +236,26 @@ section reaches from the other direction.
    different offsets no longer land it in a shareable object. Believed near-zero
    already; unmeasured.
 3. **Restore.** Refs remain slices of sealed objects with explicit offsets and
-   lengths, so restore should be unchanged and old manifests should restore
-   untouched. Region size is a capture-side parameter that never appears in the
-   format — worth confirming rather than assuming.
+   lengths, so restore is unchanged and old manifests restore untouched. Region
+   size does not appear in the wire format — but the region **geometry** still
+   has to be versioned or recoverable, because map reconstruction depends on
+   knowing which geometry a published generation used.
 4. **Migration.** Existing accounts hold content-addressed slabs that a
-   region-addressed capture cannot reuse, so the first capture re-uploads every
-   PageDb entry once. Against a full re-upload every hour forever, that seems
-   acceptable, but a cheaper transition may exist.
+   region-addressed capture cannot reuse through the current page-keyed map, so
+   the first capture re-uploads every PageDb entry once. Against a full
+   re-upload every hour forever, that is acceptable.
+
+   There is a **zero-upload fast path for unfragmented history** that the design
+   should offer: a generation-1 style 1 MiB slab is position-contiguous, so its
+   eight 128 KiB regions can be published as `Slice` offsets into the *existing*
+   object with no new bytes uploaded. The slab must still be fetched once and
+   authenticated to compute per-region digests, and the objects must be named by
+   the published head so the poison filter still authorizes them. Accounts whose
+   history has already shattered cannot use it and pay the one-time cost.
+
+   Do not mix leftover page slices and new region objects inside one Item: that
+   recreates a heterogeneous run list and can climb refs during the migration
+   itself.
 5. **The amplification floor.** A single changed page costs a whole region. On a
    workload with uniformly scattered single-page writes, is there a crossover
    where content addressing genuinely wins?
