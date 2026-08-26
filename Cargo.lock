@@ -1877,7 +1877,7 @@ version = "0.0.0"
 
 [[package]]
 name = "subc-protocol"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "serde",
  "serde_json",
