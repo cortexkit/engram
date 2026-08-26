@@ -13942,6 +13942,12 @@ fn manifest(module_id: &str) -> ModuleManifest {
         module_version: env!("CARGO_PKG_VERSION").to_string(),
         protocol_ver: PROTOCOL_VERSION,
         trust_tier: TrustTier::FirstParty,
+        // Wire-optional but construct-required, and honestly absent: this build
+        // carries no CK_BUILD_* facts, so the daemon serves declared_absent
+        // rather than a rev someone could mistake for provenance. A fabricated
+        // value here would be worse than none, because the whole point of the
+        // field is to be trusted.
+        provenance: None,
         provides: vec![ProviderRole::ManagementSurface {
             // Concurrent delivery is load-bearing, not merely tolerated: a
             // wire-driven publish runs for minutes, and serial delivery would
