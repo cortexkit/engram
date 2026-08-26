@@ -31,8 +31,9 @@ pub struct DedupSplit {
     pub pin_ids: Vec<[u8; 16]>,
 }
 
-/// Convert whole-chunk items and PageDb slab runs into manifest entries while
-/// deriving the distinct upload and pin inventories.
+/// Convert whole-chunk items and ordered PageDb regions into manifest entries
+/// while deriving the distinct upload and pin inventories. Legacy staged PageDb
+/// slices remain publishable for crash-resume compatibility.
 pub fn journal_to_entries(
     journal: &Journal,
     dedup: &DedupMap,
@@ -60,24 +61,25 @@ pub fn journal_to_entries(
                         .iter()
                         .map(|reference| {
                             if staged.is_db {
-                                let slice = reference
-                                    .slice
-                                    .expect("PageDb staging refs always carry a slab range");
                                 if reference.staged_locally {
                                     upload_ids.push(reference.object_id);
                                 } else {
                                     pin_ids.push(reference.object_id);
                                 }
-                                DataRef::Slice {
-                                    slab: ObjRef {
-                                        object_id: reference.object_id,
-                                        digest: reference.digest,
-                                        encoding_id: reference.encoding_id,
-                                        key_epoch: reference.key_epoch,
-                                        raw_len: reference.raw_len,
+                                let object = ObjRef {
+                                    object_id: reference.object_id,
+                                    digest: reference.digest,
+                                    encoding_id: reference.encoding_id,
+                                    key_epoch: reference.key_epoch,
+                                    raw_len: reference.raw_len,
+                                };
+                                match reference.slice {
+                                    Some(slice) => DataRef::Slice {
+                                        slab: object,
+                                        offset: slice.offset,
+                                        len: slice.len,
                                     },
-                                    offset: slice.offset,
-                                    len: slice.len,
+                                    None => DataRef::Whole { obj: object },
                                 }
                             } else if let Some(remote) = dedup.to_objref(&reference.digest) {
                                 pin_ids.push(remote.object_id);
