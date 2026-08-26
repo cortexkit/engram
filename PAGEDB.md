@@ -92,10 +92,23 @@ ratio. The comparison between rows is what it supports.
 
 Region size should be **selected per database** rather than fixed: take
 `region_pages` as the next power of two at or above
-`ceil(projected_max_pages / B)`, where `B` sits conservatively below both the
-65,536 decoder ceiling and any retained run budget. At `B` near 60,000 that rule
-yields 32 pages — 128 KiB — for the measured database, which is how the constant
-arose.
+`ceil(pages / B)`, with **`B = 60_000` exactly** — below the 65,536 decoder
+ceiling with headroom, and equal to the existing `PAGE_DB_RUN_BUDGET`, so there
+is one number rather than two that can drift apart.
+
+Which `pages` depends on why the selection is happening:
+
+- **Cold or migration selection uses the CURRENT page count.** For context.db at
+  1,170,792 pages that yields 32-page regions — 128 KiB — matching the size the
+  measurement chose independently.
+- **Growth from an established geometry uses `2 * current`.** See below.
+
+The distinction is not cosmetic. Selecting against double the current size on a
+first capture would give context.db 256 KiB regions, which halves the reference
+count and **doubles write amplification on every capture, forever**, to defer a
+one-time re-upload that may never arrive. Roughly 766 MB per capture against
+383 MB, measured against the same churn trace. Paying an hourly cost to avoid a
+contingent one is the exact trade this design exists to undo.
 
 The rule scales without a cliff, because geometry grows with the file:
 
@@ -125,10 +138,18 @@ rules, all cheap:
    longer fit the file under `B`. It never adopts a smaller one because the file
    shrank — a `VACUUM` that halves a database must not trigger a full re-upload
    to claim finer granularity.
-3. **Overshoot on change.** When a geometry must grow, select against
-   `projected_max_pages` rather than current pages, so the next boundary is far
-   away. Doubling twice at a cost already being paid is cheaper than paying it
-   again soon.
+3. **Overshoot only when changing.** A growth reselects against
+   `2 * current_page_count`, so the next boundary is a doubling away rather than
+   adjacent. This is free precisely here and nowhere else: the full re-upload is
+   already being paid, so choosing a size that lasts costs nothing extra. The
+   same choice made at first capture would buy that distance with permanently
+   doubled amplification.
+
+A cold entry — absent, incomplete, or non-conforming region metadata — is a full
+re-upload, and it must be **reported** rather than performed silently, in the
+same way a sequential repack is. A full re-upload that looks like an ordinary
+capture is the exact invisibility that hid the original defect for the whole
+history of this account.
 
 The cost is bounded and visible: one full re-upload per geometry change, at
 growth boundaries that are years apart at ordinary rates, and reported so it is
@@ -264,17 +285,15 @@ The map is the part the reviews found underspecified, and "region index →
 region digest" was the unsafe shorthand. Concretely, a row is keyed by
 
 ```
-(entry_id, geometry_version, region_pages, region_index)
+(entry_id, geometry_version, region_bytes, region_index)
 ```
 
 and carries
 
 ```
-region_digest : [u8; 32]   blake3 over the region's plaintext bytes
+region_digest : [u8; 32]   blake3 over the region's plaintext bytes,
+                           which is identically the object's own digest
 object        : ObjRef     object_id, digest, encoding_id, key_epoch, raw_len
-slice         : Option<(offset, len)>   Some when the region lives inside a
-                                        larger object, None when the object IS
-                                        the region
 wire_len      : Option<u64>             sealed length, when known locally
 ```
 
@@ -282,17 +301,30 @@ Each field earns its place:
 
 - **`entry_id` in the key** because a bare region index collides across
   databases. Two entries both have a region 0.
-- **`geometry_version` and `region_pages` in the key** because a geometry change
+- **`geometry_version` and `region_bytes` in the key** because a geometry change
   remaps every region. Rows written under one geometry must not be readable as
   another, and including them makes a mismatch a miss rather than a wrong hit.
+  Region BYTE size rather than page count, because page size is not needed to
+  key anything — it matters only for hashing the live file, and is read from the
+  live file at capture time.
 - **The full `ObjRef`, not just a digest**, because reuse has to reconstruct a
   publishable `DataRef`. A digest alone cannot name the object, its encoding, or
   its key epoch, and publication needs all three.
-- **`slice` optional** because the zero-upload migration path republishes an
-  existing 1 MiB slab as eight region slices into that same object. After a
-  region capture the object usually is the region, and the field is `None`.
 - **`wire_len`** for the saturation denominator, which is a local measurement
   the manifest does not carry.
+
+There is no slice geometry in the value: one region is one whole object, so a
+region is never a range inside something larger.
+
+### Geometry is derived, not carried
+
+The manifest has no field for region size and does not need one. A region
+capture emits exactly one ordered ref per region, so ref 0 covers pages
+`[0, region_pages)` and its `raw_len` **is** the region byte size.
+
+The derivation is self-checking: every ref except the last must share that
+length, and the last must be shorter or equal. An entry failing that invariant
+was not region-captured, and is treated as cold rather than guessed at.
 
 ### The poison filter survives as an authorization check
 
@@ -347,17 +379,23 @@ reading the slabs back.
 4. **Migration.** Existing accounts hold content-addressed slabs that a
    region-addressed capture cannot reuse through the current page-keyed map, so
    the first capture re-uploads every PageDb entry once. Against a full
-   re-upload every hour forever, that is acceptable.
+   re-upload every hour forever, that is acceptable, and it is the cost this
+   design deliberately pays.
 
-   There is a **zero-upload fast path for unfragmented history** that the design
-   should offer: a generation-1 style 1 MiB slab is position-contiguous, so its
-   eight 128 KiB regions can be published as `Slice` offsets into the *existing*
-   object with no new bytes uploaded. The slab must still be fetched once and
-   authenticated to compute per-region digests, and the objects must be named by
-   the published head so the poison filter still authorizes them. Accounts whose
-   history has already shattered cannot use it and pay the one-time cost.
+   **There is no zero-upload fast path, and an earlier draft was wrong to offer
+   one.** The idea was to republish a position-contiguous 1 MiB slab as eight
+   128 KiB region slices into the existing object, uploading nothing. It cannot
+   work alongside a no-fetch rebuild: such a `Slice` carries the SLAB digest,
+   while the region digest is `blake3` over a 128 KiB subrange that appears
+   nowhere in the manifest — so recovering it requires fetching and hashing the
+   slab, which is exactly the phase this design exists to delete. The two
+   sections contradicted each other and the fast path is the one that goes.
 
-   Do not mix leftover page slices and new region objects inside one Item: that
+   Its deletion is also what makes the rest simple: **one region is always one
+   whole object**, never a slice into a larger one, so `ObjRef.digest` IS the
+   region digest and is recoverable from the manifest by construction.
+
+   Do not mix leftover page slices and region objects inside one Item: that
    recreates a heterogeneous run list and can climb refs during the migration
    itself.
 5. **The amplification floor.** A single changed page costs a whole region. On a
