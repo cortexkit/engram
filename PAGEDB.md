@@ -226,10 +226,10 @@ all**, which is what removes the fetch-and-re-hash phase.
 But the map value is **not** merely a digest, and describing it that way would
 ship an unsafe map. Reuse must reconstruct a publishable reference, so a row
 carries the full authenticated `ObjRef` — object id, plaintext digest, encoding,
-key epoch, raw length — plus slice geometry when a region lives inside a larger
-older object, plus wire length where known. The **key** must be scoped by entry
-identity and region geometry as well as region index: a bare account-wide index
-collides across databases.
+key epoch, raw length — plus wire length where known. One region is always one
+whole object, so `ObjRef.digest` is also the region digest. The **key** must be
+scoped by entry identity and region geometry as well as region index: a bare
+account-wide index collides across databases.
 
 And the poison filter must survive. `carry_forward_head_slabs` and
 `rebuild_dedup_map_from_published` are not only page-geometry machinery; they
@@ -269,11 +269,12 @@ region rows coexist, `carried_page_sizes.len()` is 2, the inferred size collapse
 to 0, and the geometry check disables itself. `warm_page_db_slices` then walks
 `chunks_exact(page_size)` and inserts page digests.
 
-None of that is a tweak. Region rows need their own row type and their own
-carry-forward rule, authenticating a prior row against an `ObjRef` named by the
-published head and checking region-format version, entry identity, region index,
-byte range, and the object's plaintext digest. Mixing the two under one
-`MapSlice` makes the current first-writer-wins and geometry assumptions unsafe.
+None of that is a tweak. Region rows need their own row type. Rebuild constructs
+them only from whole-region `ObjRef`s named by the published head and checks the
+region-format version, entry identity, region index, ordered lengths, and object
+plaintext digest. It replaces rather than merges the region table. Mixing page
+and region rows under one `MapSlice` makes the current first-writer-wins and
+geometry assumptions unsafe.
 
 The first region capture must therefore **ignore the live page map entirely**
 rather than trying to interpret it, which is the same conclusion the migration
@@ -306,10 +307,15 @@ Each field earns its place:
   another, and including them makes a mismatch a miss rather than a wrong hit.
   Region BYTE size rather than page count, because page size is not needed to
   key anything — it matters only for hashing the live file, and is read from the
-  live file at capture time.
+  live file at capture time. The byte size itself is recoverable from reference
+  0 without knowing SQLite's page size at all.
 - **The full `ObjRef`, not just a digest**, because reuse has to reconstruct a
   publishable `DataRef`. A digest alone cannot name the object, its encoding, or
   its key epoch, and publication needs all three.
+- **One whole object per region**, which makes `object.digest == region_digest`
+  and lets a rebuild recover the digest without fetching payload bytes. A
+  subrange of an older slab does not carry its own digest in the manifest, and
+  is therefore deliberately unsupported.
 - **`wire_len`** for the saturation denominator, which is a local measurement
   the manifest does not carry.
 
@@ -349,9 +355,12 @@ exists in the cloud, which is exactly the poisoning the current filter prevents.
 2. For each `ItemKind::Db` entry, walk its ordered `DataRef`s. Reference *i* is
    region *i* by construction, because a region-addressed capture emits exactly
    one ordered reference per region.
-3. Write a row per region carrying the reference's `ObjRef` and slice geometry.
-4. Record the geometry the generation used, so the next capture knows whether
-   its own geometry matches.
+3. Derive `region_bytes` from reference 0's `ObjRef.raw_len`. Require every
+   reference except the last to have that exact raw length, require the last to
+   be non-empty and no larger, and require their sum to equal the Item length.
+   A non-conforming entry is cold and its full re-upload is reported.
+4. Write a row per region carrying the whole reference's `ObjRef`; its digest is
+   the region digest. Record the derived geometry for the next capture.
 
 No object is fetched, nothing is decrypted, and no page is hashed. The
 fetch-and-re-hash phase disappears because the manifest already contains the
@@ -371,32 +380,31 @@ reading the slabs back.
    region rather than by packing order, so two databases sharing a page at
    different offsets no longer land it in a shareable object. Believed near-zero
    already; unmeasured.
-3. **Restore.** Refs remain slices of sealed objects with explicit offsets and
-   lengths, so restore is unchanged and old manifests restore untouched. Region
-   size does not appear in the wire format — but the region **geometry** still
-   has to be versioned or recoverable, because map reconstruction depends on
-   knowing which geometry a published generation used.
+3. **Restore.** New regions use existing whole-object refs, so restore is
+   unchanged and old slice manifests restore untouched. Region size does not
+   need a new wire field: reference 0's raw length supplies it, with the ordered
+   length invariant above making the derivation self-checking.
 4. **Migration.** Existing accounts hold content-addressed slabs that a
    region-addressed capture cannot reuse through the current page-keyed map, so
-   the first capture re-uploads every PageDb entry once. Against a full
-   re-upload every hour forever, that is acceptable, and it is the cost this
-   design deliberately pays.
+   the first capture re-uploads every PageDb entry once and reports `migration`
+   as the reason. Against a full re-upload every hour forever, that is
+   acceptable, and it is the cost this design deliberately pays.
 
    **There is no zero-upload fast path, and an earlier draft was wrong to offer
    one.** The idea was to republish a position-contiguous 1 MiB slab as eight
    128 KiB region slices into the existing object, uploading nothing. It cannot
-   work alongside a no-fetch rebuild: such a `Slice` carries the SLAB digest,
-   while the region digest is `blake3` over a 128 KiB subrange that appears
-   nowhere in the manifest — so recovering it requires fetching and hashing the
-   slab, which is exactly the phase this design exists to delete. The two
-   sections contradicted each other and the fast path is the one that goes.
+   work alongside a no-fetch rebuild: a slab `ObjRef` authenticates the complete
+   slab, while the digest of a 128 KiB subrange appears nowhere in the manifest
+   — so recovering it requires fetching and hashing the slab, which is exactly
+   the phase this design exists to delete. The two sections contradicted each
+   other and the fast path is the one that goes.
 
    Its deletion is also what makes the rest simple: **one region is always one
    whole object**, never a slice into a larger one, so `ObjRef.digest` IS the
    region digest and is recoverable from the manifest by construction.
 
-   Do not mix leftover page slices and region objects inside one Item: that
-   recreates a heterogeneous run list and can climb refs during the migration
+   A mixed slice/whole Item is non-conforming and migrates cold, rather than
+   creating a heterogeneous run list that could climb refs during the migration
    itself.
 5. **The amplification floor.** A single changed page costs a whole region. On a
    workload with uniformly scattered single-page writes, is there a crossover

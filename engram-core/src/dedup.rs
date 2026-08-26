@@ -18,18 +18,137 @@
 //! digests, which must not sit readable on disk.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+use std::str::FromStr;
 
 use crate::commit::{DataRef, Entry, ItemKind, ObjRef};
 use crate::envelope::{open, seal, Encoding, ObjectContext, ObjectType};
 use crate::staging::StageError;
 
-/// Serialized map rows. Key = hex of plaintext digest.
+pub const PAGE_DB_GEOMETRY_VERSION: u32 = 1;
+
+/// Content rows and PageDb region rows remain separate because their keys and
+/// geometry attestations have different meanings.
 #[derive(Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DedupMap {
+    /// Whole-object and legacy page-to-slab rows, keyed by plaintext digest.
     pub rows: BTreeMap<String, MapRow>,
+    /// Position-addressed PageDb rows. Only a published manifest may populate
+    /// this table; rebuilding replaces it instead of merging prior rows.
+    #[serde(default)]
+    pub region_rows: BTreeMap<RegionMapKey, RegionMapRow>,
+    /// Published PageDb entries that are not region-shaped must migrate with a
+    /// reported full upload. Keeping this separate prevents legacy page rows
+    /// from being interpreted as region rows.
+    #[serde(default)]
+    pub cold_page_db_entries: BTreeMap<String, RegionColdReason>,
+}
+
+/// The durable identity of a PageDb region. Region byte size is recoverable
+/// from a region manifest without fetching SQLite bytes; page size is not.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RegionMapKey {
+    pub entry_id: String,
+    pub geometry_version: u32,
+    pub region_bytes: u64,
+    pub region_index: u64,
+}
+
+impl fmt::Display for RegionMapKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{}:{}:{}:{}",
+            self.geometry_version, self.region_bytes, self.region_index, self.entry_id
+        )
+    }
+}
+
+impl FromStr for RegionMapKey {
+    type Err = String;
+
+    fn from_str(encoded: &str) -> Result<Self, Self::Err> {
+        let mut fields = encoded.splitn(4, ':');
+        let geometry_version = fields
+            .next()
+            .ok_or_else(|| "missing geometry version".to_string())?
+            .parse()
+            .map_err(|_| "invalid geometry version".to_string())?;
+        let region_bytes = fields
+            .next()
+            .ok_or_else(|| "missing region size".to_string())?
+            .parse()
+            .map_err(|_| "invalid region size".to_string())?;
+        let region_index = fields
+            .next()
+            .ok_or_else(|| "missing region index".to_string())?
+            .parse()
+            .map_err(|_| "invalid region index".to_string())?;
+        let entry_id = fields
+            .next()
+            .filter(|entry| !entry.is_empty())
+            .ok_or_else(|| "missing entry id".to_string())?
+            .to_string();
+        Ok(Self {
+            entry_id,
+            geometry_version,
+            region_bytes,
+            region_index,
+        })
+    }
+}
+
+impl serde::Serialize for RegionMapKey {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for RegionMapKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let encoded = <String as serde::Deserialize>::deserialize(deserializer)?;
+        encoded.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RegionMapRow {
+    /// BLAKE3 over exactly this region's plaintext bytes. For region objects it
+    /// must equal `object.digest`; position never enters either digest.
+    pub region_digest: [u8; 32],
+    pub object: ObjRef,
+    #[serde(default)]
+    pub wire_len: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegionColdReason {
+    Migration,
+    NonConforming,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegionGeometry {
+    pub geometry_version: u32,
+    pub region_bytes: u64,
+    pub region_count: u64,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RegionWarmReport {
+    pub region_entries: usize,
+    pub migration_entries: usize,
+    pub non_conforming_entries: usize,
 }
 
 /// Why rows were not carried forward, reported so a filter that kept nothing
@@ -165,6 +284,165 @@ impl DedupMap {
         self.rows.insert(hexd(&digest), row);
     }
 
+    /// Return one entry's established geometry only when its rows are complete,
+    /// contiguous, and internally authenticate the whole region objects.
+    pub fn region_geometry(
+        &self,
+        entry_id: &str,
+    ) -> Result<Option<RegionGeometry>, RegionColdReason> {
+        if let Some(reason) = self.cold_page_db_entries.get(entry_id) {
+            return Err(*reason);
+        }
+
+        let mut matching = self
+            .region_rows
+            .iter()
+            .filter(|(key, _)| key.entry_id == entry_id)
+            .peekable();
+        let Some((first_key, _)) = matching.peek().copied() else {
+            return Ok(None);
+        };
+        if first_key.geometry_version != PAGE_DB_GEOMETRY_VERSION || first_key.region_bytes == 0 {
+            return Err(RegionColdReason::NonConforming);
+        }
+        let geometry_version = first_key.geometry_version;
+        let region_bytes = first_key.region_bytes;
+        let mut expected_index = 0u64;
+        let mut previous: Option<&RegionMapRow> = None;
+        for (key, row) in matching {
+            if key.geometry_version != geometry_version
+                || key.region_bytes != region_bytes
+                || key.region_index != expected_index
+                || row.region_digest != row.object.digest
+                || row.object.raw_len == 0
+                || row.object.raw_len > region_bytes
+            {
+                return Err(RegionColdReason::NonConforming);
+            }
+            if previous.is_some_and(|prior| prior.object.raw_len != region_bytes) {
+                return Err(RegionColdReason::NonConforming);
+            }
+            previous = Some(row);
+            expected_index = expected_index
+                .checked_add(1)
+                .ok_or(RegionColdReason::NonConforming)?;
+        }
+        Ok(Some(RegionGeometry {
+            geometry_version,
+            region_bytes,
+            region_count: expected_index,
+        }))
+    }
+
+    pub fn region_row(
+        &self,
+        entry_id: &str,
+        geometry_version: u32,
+        region_bytes: u64,
+        region_index: u64,
+    ) -> Option<&RegionMapRow> {
+        self.region_rows.get(&RegionMapKey {
+            entry_id: entry_id.to_string(),
+            geometry_version,
+            region_bytes,
+            region_index,
+        })
+    }
+
+    /// Rebuild PageDb region rows from exactly one decoded published manifest.
+    /// Whole region objects carry their region digest directly in `ObjRef`, so
+    /// this path performs no object fetch, decryption, or page hashing.
+    pub fn warm_page_db_regions(&mut self, entries: &[Entry]) -> RegionWarmReport {
+        self.region_rows.clear();
+        self.cold_page_db_entries.clear();
+        let mut report = RegionWarmReport::default();
+
+        for entry in entries {
+            let db_items = entry
+                .items
+                .iter()
+                .filter(|item| item.kind == ItemKind::Db)
+                .collect::<Vec<_>>();
+            if db_items.is_empty() {
+                continue;
+            }
+            if db_items.len() != 1 {
+                self.cold_page_db_entries
+                    .insert(entry.entry_id.clone(), RegionColdReason::NonConforming);
+                report.non_conforming_entries += 1;
+                continue;
+            }
+            let item = db_items[0];
+            let has_slices = item
+                .data
+                .iter()
+                .any(|data| matches!(data, DataRef::Slice { .. }));
+            let objects = item
+                .data
+                .iter()
+                .map(|data| match data {
+                    DataRef::Whole { obj } => Some(obj),
+                    DataRef::Slice { .. } => None,
+                })
+                .collect::<Option<Vec<_>>>();
+            let Some(objects) = objects else {
+                self.cold_page_db_entries.insert(
+                    entry.entry_id.clone(),
+                    if has_slices {
+                        RegionColdReason::Migration
+                    } else {
+                        RegionColdReason::NonConforming
+                    },
+                );
+                report.migration_entries += usize::from(has_slices);
+                report.non_conforming_entries += usize::from(!has_slices);
+                continue;
+            };
+            let Some(first) = objects.first() else {
+                self.cold_page_db_entries
+                    .insert(entry.entry_id.clone(), RegionColdReason::NonConforming);
+                report.non_conforming_entries += 1;
+                continue;
+            };
+            let region_bytes = first.raw_len;
+            let shape_is_valid = region_bytes > 0
+                && objects.iter().enumerate().all(|(index, object)| {
+                    object.raw_len > 0
+                        && object.raw_len <= region_bytes
+                        && (index + 1 == objects.len() || object.raw_len == region_bytes)
+                })
+                && objects
+                    .iter()
+                    .try_fold(0u64, |sum, object| sum.checked_add(object.raw_len))
+                    == Some(item.raw_len)
+                && item.raw_len.div_ceil(region_bytes) == objects.len() as u64;
+            if !shape_is_valid {
+                self.cold_page_db_entries
+                    .insert(entry.entry_id.clone(), RegionColdReason::NonConforming);
+                report.non_conforming_entries += 1;
+                continue;
+            }
+
+            for (region_index, object) in objects.into_iter().enumerate() {
+                self.region_rows.insert(
+                    RegionMapKey {
+                        entry_id: entry.entry_id.clone(),
+                        geometry_version: PAGE_DB_GEOMETRY_VERSION,
+                        region_bytes,
+                        region_index: region_index as u64,
+                    },
+                    RegionMapRow {
+                        region_digest: object.digest,
+                        object: object.clone(),
+                        wire_len: None,
+                    },
+                );
+            }
+            report.region_entries += 1;
+        }
+        report
+    }
+
     /// Warm the map from decrypted manifest entries (§5.3: rebuildable
     /// by walking the DAG). Later epochs never overwrite earlier rows —
     /// any live object is equally reusable and stability wins.
@@ -202,6 +480,23 @@ impl DedupMap {
                 row.wire_len = Some(*length);
             }
         }
+        for row in self.region_rows.values_mut() {
+            if let Some(length) = lengths.get(&row.object.object_id) {
+                row.wire_len = Some(*length);
+            }
+        }
+    }
+
+    pub fn known_wire_lengths(&self) -> std::collections::HashMap<[u8; 16], u64> {
+        self.rows
+            .values()
+            .filter_map(|row| row.wire_len.map(|length| (row.object_id, length)))
+            .chain(
+                self.region_rows
+                    .values()
+                    .filter_map(|row| row.wire_len.map(|length| (row.object.object_id, length))),
+            )
+            .collect()
     }
 
     pub fn to_objref(&self, digest: &[u8; 32]) -> Option<ObjRef> {
@@ -840,6 +1135,7 @@ mod tests {
         // observable.
         let mut drifted_prior = DedupMap {
             rows: prior.rows.clone(),
+            ..DedupMap::default()
         };
         for row in drifted_prior.rows.values_mut() {
             if let Some(slice) = row.slice.as_mut() {
@@ -887,6 +1183,113 @@ mod tests {
             repaired,
             Some(4096),
             "and the re-hash must record the true geometry, not the drifted one"
+        );
+    }
+
+    fn region_entry(entry_id: &str, objects: Vec<ObjRef>, raw_len: u64) -> Entry {
+        Entry {
+            entry_id: entry_id.into(),
+            adapter_version: 1,
+            class: 2,
+            capture_stamp: 1,
+            cursor_authority: 0,
+            items: vec![Item {
+                path: "db".into(),
+                kind: ItemKind::Db,
+                mode: 0o644,
+                raw_len,
+                digest: [0xAA; 32],
+                data: objects
+                    .into_iter()
+                    .map(|obj| DataRef::Whole { obj })
+                    .collect(),
+                symlink_target: String::new(),
+            }],
+        }
+    }
+
+    #[test]
+    fn region_rebuild_uses_manifest_only_and_replaces_poisoned_rows() {
+        let object = |id: u8, digest: u8, raw_len: u64| ObjRef {
+            object_id: [id; 16],
+            digest: [digest; 32],
+            encoding_id: 1,
+            key_epoch: 4,
+            raw_len,
+        };
+        let poisoned = region_entry(
+            "poison/db",
+            vec![object(99, 7, 4096), object(98, 8, 2048)],
+            6144,
+        );
+        let published = region_entry("mod/db", vec![object(1, 7, 4096), object(2, 8, 2048)], 6144);
+        let mut map = DedupMap::default();
+        map.warm_page_db_regions(&[poisoned]);
+        assert!(map
+            .region_rows
+            .values()
+            .any(|row| row.object.object_id == [99; 16]));
+        assert!(map.region_geometry("poison/db").unwrap().is_some());
+
+        // Rebuild accepts only ObjRefs named by the published head. The poison
+        // uses an authentic matching region digest, so digest equality alone
+        // would incorrectly keep it.
+        let report = map.warm_page_db_regions(&[published]);
+        assert_eq!(report.region_entries, 1);
+        assert!(map
+            .region_rows
+            .values()
+            .all(|row| row.object.object_id != [99; 16]));
+        assert_eq!(
+            map.region_row("mod/db", PAGE_DB_GEOMETRY_VERSION, 4096, 0)
+                .unwrap()
+                .object
+                .object_id,
+            [1; 16]
+        );
+        assert_eq!(
+            map.region_geometry("mod/db").unwrap().unwrap(),
+            RegionGeometry {
+                geometry_version: PAGE_DB_GEOMETRY_VERSION,
+                region_bytes: 4096,
+                region_count: 2,
+            }
+        );
+
+        let encoded = serde_json::to_vec(&map).unwrap();
+        let decoded: DedupMap = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, map, "tuple-keyed region rows must persist exactly");
+    }
+
+    #[test]
+    fn malformed_region_manifest_is_cold_instead_of_partially_reused() {
+        let malformed = region_entry(
+            "mod/db",
+            vec![
+                ObjRef {
+                    object_id: [1; 16],
+                    digest: [1; 32],
+                    encoding_id: 1,
+                    key_epoch: 0,
+                    raw_len: 4096,
+                },
+                ObjRef {
+                    object_id: [2; 16],
+                    digest: [2; 32],
+                    encoding_id: 1,
+                    key_epoch: 0,
+                    raw_len: 4097,
+                },
+            ],
+            8193,
+        );
+        let mut map = DedupMap::default();
+        let report = map.warm_page_db_regions(&[malformed]);
+        assert_eq!(report.non_conforming_entries, 1);
+        assert!(map.region_rows.is_empty());
+        assert_eq!(
+            map.region_geometry("mod/db"),
+            Err(RegionColdReason::NonConforming)
         );
     }
 

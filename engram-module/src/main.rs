@@ -648,18 +648,8 @@ struct ProvisionalDirectory {
 #[derive(Debug)]
 enum DedupRebuildOutcome {
     Resolved(engram_core::dedup::DedupMap),
-    /// Carries WHICH check failed. Four sites returned a bare `Unreadable` and
-    /// the caller printed one message for all of them -- "manifest could not be
-    /// read from cloud or staging" -- which named a cause it had not tested. On
-    /// this account the manifest was fine (it decoded independently, 5 entries)
-    /// and PageDb slab warming was failing two hundred lines later. That message
-    /// cost an hour of chasing the manifest, the keystore, file permissions and
-    /// the daemon's open file handles, while the true error sat in the log from
-    /// a site the enum could not distinguish.
-    ///
-    /// A refusal that halts every capture on the box indefinitely has to say
-    /// which of its preconditions failed, or it is not diagnosable from the
-    /// outside.
+    /// Capture stops when the published manifest cannot rebuild the dedup map;
+    /// this outcome records the specific reason it is unreadable.
     Unreadable(DedupRebuildFailure),
 }
 
@@ -671,11 +661,6 @@ enum DedupRebuildFailure {
     ManifestUnavailable,
     /// The manifest bytes were read but did not decode.
     ManifestUndecodable,
-    /// The manifest decoded and PageDb slice references could not be resolved to
-    /// their slabs. Structurally the likeliest on a steady-state box: the
-    /// predecessor sweep retains only the published head's staging, so slabs
-    /// published by earlier generations are reachable ONLY from the cloud.
-    SlabWarmFailed,
 }
 
 impl DedupRebuildFailure {
@@ -691,11 +676,6 @@ impl DedupRebuildFailure {
             }
             Self::ManifestUndecodable => {
                 "its manifest object was read but did not decode (wrong key epoch, or a corrupt or truncated object)"
-            }
-            Self::SlabWarmFailed => {
-                "its PageDb slice references could not be resolved to slabs; slabs published by earlier \
-                 generations live only in the cloud once the predecessor sweep has run, so this usually \
-                 means the cloud read failed rather than that anything is missing"
             }
         }
     }
@@ -1376,6 +1356,9 @@ impl EngramState {
                                 "runBudget": status.run_budget,
                                 "fallbackToWholeDb": status.fallback_to_whole_db,
                                 "repackedSequentially": status.repacked_sequentially,
+                                "geometryVersion": status.geometry_version,
+                                "regionBytes": status.region_bytes,
+                                "fullReuploadReason": status.full_reupload_reason.map(|reason| reason.as_str()),
                             })).collect::<Vec<_>>(),
                         }),
                         Err(error) => json!({
@@ -9175,6 +9158,7 @@ impl EngramState {
         // back (best-effort: a failed save costs future duplicate
         // uploads, never this publication).
         dedup.warm_from_entries(&split.entries);
+        dedup.warm_page_db_regions(&split.entries);
         let map_body = serde_json::to_vec(&dedup).expect("map serializes");
         let mut map_object_id = [0u8; 16];
         getrandom::getrandom(&mut map_object_id).expect("OS CSPRNG");
@@ -9300,6 +9284,9 @@ impl EngramState {
                     "runBudget": status.run_budget,
                     "fallbackToWholeDb": status.fallback_to_whole_db,
                                 "repackedSequentially": status.repacked_sequentially,
+                    "geometryVersion": status.geometry_version,
+                    "regionBytes": status.region_bytes,
+                    "fullReuploadReason": status.full_reupload_reason.map(|reason| reason.as_str()),
                 })
             })
             .collect::<Vec<_>>();
@@ -10755,13 +10742,9 @@ impl EngramState {
         }
     }
 
-    /// Rebuild the dedup map from EXACTLY the just-published generation's
-    /// manifest entries (Bug 2a). Manifests are full snapshots, so the newest
-    /// published generation's entries are the complete cloud-live reusable
-    /// set. This REPLACES (not merges) the previous map. The returned outcome
-    /// preserves whether the manifest resolved even when the authoritative map
-    /// has zero rows. Saving remains best-effort: a failed save costs future
-    /// duplicate uploads, never this publication (the map is a cache, §5.3).
+    /// Rebuild reusable rows from exactly the just-published manifest. PageDb
+    /// regions are whole objects, so their `ObjRef` supplies identity, digest,
+    /// encoding, epoch, and raw length without fetching payload bytes.
     fn rebuild_dedup_map_from_published(
         &self,
         store: &engram_store::EngramStore,
@@ -10781,22 +10764,18 @@ impl EngramState {
             key_epoch: generation.key_epoch,
             encoding: engram_core::envelope::Encoding::Zstd,
         };
-        // Resolve the published manifest to its decoded entries. CLOUD (R2) is
-        // the canonical source whenever a target is available; the local
-        // staging copy is a fallback used only when cloud is unreachable OR
-        // returns something that does not decode (a transient R2 error or a
-        // mock that answers 200 with a non-manifest body). Validating the
-        // cloud body by actually decoding it — before trusting it — is what
-        // keeps cloud-as-truth sound: a garbage/error body falls through to
-        // staging instead of poisoning the map or leaving it empty. The
-        // published head's staging is always retained (warm cache), so the
-        // fallback is complete, not partial.
         let decode = |wire: &Vec<u8>| -> Option<Vec<engram_core::commit::Entry>> {
             let plaintext = engram_core::envelope::open(&bmk, &manifest_ctx, wire).ok()?;
-            engram_core::commit::decode_manifest_plaintext(&plaintext).map(|(_c, e)| e)
+            engram_core::commit::decode_manifest_plaintext(&plaintext)
+                .map(|(_commit, entries)| entries)
         };
         let cloud_entries = target
-            .and_then(|t| t.get_object(&generation.manifest_object_id).ok().flatten())
+            .and_then(|cloud| {
+                cloud
+                    .get_object(&generation.manifest_object_id)
+                    .ok()
+                    .flatten()
+            })
             .and_then(|wire| decode(&wire));
         let entries = match cloud_entries {
             Some(entries) => entries,
@@ -10805,16 +10784,9 @@ impl EngramState {
                     .data_dir()
                     .join("staging")
                     .join(hex16(&generation.pub_id));
-                let manifest_name: String = generation
-                    .manifest_object_id
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect();
-                let wire = match std::fs::read(staging_dir.join(&manifest_name)) {
-                    Ok(w) => w,
-                    // Neither the cloud response nor the local staging copy
-                    // yielded a readable manifest, so leave the existing map
-                    // unchanged rather than replacing it with incomplete data.
+                let manifest_name = hex16(&generation.manifest_object_id);
+                let wire = match std::fs::read(staging_dir.join(manifest_name)) {
+                    Ok(wire) => wire,
                     Err(_) => {
                         return DedupRebuildOutcome::Unreadable(
                             DedupRebuildFailure::ManifestUnavailable,
@@ -10831,22 +10803,12 @@ impl EngramState {
                 }
             }
         };
-        // Fresh map from EXACTLY this generation's entries (replaces, not merges).
-        // Preserve wire lengths learned for references that were published by
-        // an earlier generation; those objects no longer have a local staging
-        // file after the predecessor sweep.
-        // Same loader as the capture path. Two spellings of one read is how the
-        // quarantine view drifted, and a second reader here would silently keep
-        // using the unchunked table after this one moved.
-        let prior_map = load_dedup_map(store, ks);
-        let prior_wire_lengths = prior_map
-            .as_ref()
-            .map(|map| {
-                map.rows
-                    .values()
-                    .filter_map(|row| row.wire_len.map(|length| (row.object_id, length)))
-                    .collect::<std::collections::HashMap<_, _>>()
-            })
+
+        // Build a fresh map from the published head. Constructing region rows
+        // directly from its ObjRefs is the poison filter: no prior row survives
+        // unless that exact object is named by this manifest.
+        let prior_wire_lengths = load_dedup_map(store, ks)
+            .map(|map| map.known_wire_lengths())
             .unwrap_or_default();
         let staging_dir = kf
             .data_dir()
@@ -10854,160 +10816,20 @@ impl EngramState {
             .join(hex16(&generation.pub_id));
         let mut dedup = engram_core::dedup::DedupMap::default();
         dedup.warm_from_entries(&entries);
-        // Carry forward page rows whose slab the head still names, BEFORE the
-        // resolver runs: every slab covered here is one the fetch below skips.
-        // At steady state on this account that is all of them -- 1,883 of
-        // 1,883 measured -- which is the whole 26-31 minute fetch phase.
-        let head_slabs: Vec<[u8; 32]> = entries
-            .iter()
-            .flat_map(|entry| entry.items.iter())
-            .flat_map(|item| item.data.iter())
-            .filter_map(|data| match data {
-                engram_core::commit::DataRef::Slice { slab, .. } => Some(slab.digest),
-                engram_core::commit::DataRef::Whole { .. } => None,
-            })
-            .collect();
-        // The page size the carried rows must agree with. Read from the prior
-        // map's own rows rather than assumed: SQLite guarantees one page size
-        // per database, so a mixed set means corruption and 0 disables the
-        // check (every row is then admitted on the head-membership test alone,
-        // which is today's behaviour).
-        let carried_page_sizes: std::collections::BTreeSet<u64> = prior_map
-            .as_ref()
-            .map(|prior| {
-                prior
-                    .rows
-                    .values()
-                    .filter_map(|row| row.slice.as_ref().map(|slice| slice.len))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let page_size = if carried_page_sizes.len() == 1 {
-            carried_page_sizes.iter().next().copied().unwrap_or(0)
-        } else {
-            0
-        };
-        let carried = prior_map
-            .as_ref()
-            .map(|prior| dedup.carry_forward_head_slabs(prior, &head_slabs, page_size))
-            .unwrap_or_default();
-        if carried.discarded() != 0 {
-            // Reported rather than silent: a filter that kept nothing and one
-            // that kept everything both look like success from outside. The
-            // reasons are separate because only one of them is a defect signal
-            // -- head churn is routine, a geometry mismatch is corruption.
+        let region_report = dedup.warm_page_db_regions(&entries);
+        if region_report.migration_entries != 0 || region_report.non_conforming_entries != 0 {
             eprintln!(
-                "engram: dedup carry-forward discarded {} rows ({} not named by the \
-                 published head, {} with geometry contradicting their own digest, \
-                 {} not slice rows)",
-                carried.discarded(),
-                carried.not_in_head,
-                carried.geometry_mismatch,
-                carried.not_slice
+                "engram: published PageDb entries require a reported cold region capture ({} legacy slice entries, {} non-conforming entries)",
+                region_report.migration_entries,
+                region_report.non_conforming_entries
             );
         }
-        let staging_root = kf.data_dir().join("staging");
-        // Records WHY a slab could not be produced. The resolver closure must
-        // return Option to satisfy `warm_page_db_slices`, so without this the
-        // three distinct causes -- unknown encoding, missing key epoch, and a
-        // cloud read that returned nothing -- all arrive as one
-        // "slab is unavailable" string. Two of those are local data faults and
-        // one is a cloud fact wanting an entirely different remedy.
-        let mut slab_failure: Option<String> = None;
-        let mut resolve_slab = |slab: &engram_core::commit::ObjRef| -> Option<Vec<u8>> {
-            let name = hex16(&slab.object_id);
-            let local_wire = read_staged_object(&staging_dir, &staging_root, &name);
-            let mut cloud_status = None;
-            let cloud_wire = if local_wire.is_some() {
-                None
-            } else {
-                match target {
-                    // The status is kept rather than discarded: a 404 says the
-                    // object was never uploaded (no credential will ever fix
-                    // it) and a 401/403 says it exists and the read was
-                    // refused. Opposite remedies.
-                    Some(cloud) => match cloud.get_object(&slab.object_id) {
-                        Ok(Some(wire)) => Some(wire),
-                        Ok(None) => {
-                            cloud_status = Some("absent from the cloud (404)".to_string());
-                            None
-                        }
-                        Err(error) => {
-                            cloud_status = Some(format!("cloud read failed: {error:?}"));
-                            None
-                        }
-                    },
-                    None => {
-                        cloud_status = Some("no cloud target on this capture".to_string());
-                        None
-                    }
-                }
-            };
-            let Some(encoding) = engram_core::envelope::Encoding::from_u8(slab.encoding_id) else {
-                slab_failure = Some(format!(
-                    "{name}: unknown encoding byte {}",
-                    slab.encoding_id
-                ));
-                return None;
-            };
-            let Some(slab_bmk) = ks.bmk_for_epoch(slab.key_epoch) else {
-                slab_failure = Some(format!(
-                    "{name}: no key material for epoch {}",
-                    slab.key_epoch
-                ));
-                return None;
-            };
-            let context = engram_core::envelope::ObjectContext {
-                account_id: ks.account_id,
-                keyset_id: ks.keyset_id,
-                object_id: slab.object_id,
-                object_type: engram_core::envelope::ObjectType::Slab,
-                key_epoch: slab.key_epoch,
-                encoding,
-            };
-            // The AEAD open authenticates whichever wire won: the object key binds
-            // account, keyset, object id and type, so a wrong-but-present sibling
-            // file cannot be mistaken for the slab being resolved.
-            let opened = local_wire
-                .into_iter()
-                .chain(cloud_wire)
-                .find_map(|wire| engram_core::envelope::open(&slab_bmk, &context, &wire).ok());
-            if opened.is_none() && slab_failure.is_none() {
-                // The cloud arm's reason is what a reader needs here: a 404 says
-                // the object was never uploaded and no credential will ever fix
-                // it, while a 401/403 says it exists and the read was refused.
-                // Opposite remedies, and recording the reason without consuming
-                // it would collapse them back into one message -- which is the
-                // defect this whole block was written to fix.
-                slab_failure = Some(match cloud_status {
-                    Some(reason) => format!("{name}: {reason}"),
-                    None => format!("{name}: slab wire present but would not open"),
-                });
-            }
-            opened
-        };
-        if let Err(error) = dedup.warm_page_db_slices(&entries, &mut resolve_slab) {
-            // The cause, when the resolver recorded one, is what a reader needs:
-            // the aggregate message names the symptom and the cause names the
-            // remedy. Reporting only the aggregate is what cost this account a
-            // night of investigation.
-            match slab_failure {
-                Some(cause) => eprintln!(
-                    "engram: published PageDb references could not warm the dedup map: {error}; \
-                     first unresolved slab: {cause}"
-                ),
-                None => eprintln!(
-                    "engram: published PageDb references could not warm the dedup map: {error}"
-                ),
-            }
-            return DedupRebuildOutcome::Unreadable(DedupRebuildFailure::SlabWarmFailed);
-        }
         dedup.set_wire_lengths(&prior_wire_lengths);
-        // The manifest carries raw lengths but not sealed wire lengths. The
-        // retained staging directory is the independent source for objects
-        // uploaded by this generation; preserving those lengths prevents a
-        // later dedup hit from becoming a false zero-byte denominator.
-        let mut wire_lengths = std::collections::HashMap::new();
+
+        // The manifest does not record object wire lengths. Preserve previously
+        // measured lengths and replace them when this generation still has a
+        // local staged copy.
+        let mut local_wire_lengths = std::collections::HashMap::new();
         for entry in &entries {
             for item in &entry.items {
                 for data in &item.data {
@@ -11018,12 +10840,13 @@ impl EngramState {
                     if let Ok(length) = std::fs::metadata(staging_dir.join(hex16(&object_id)))
                         .map(|metadata| metadata.len())
                     {
-                        wire_lengths.insert(object_id, length);
+                        local_wire_lengths.insert(object_id, length);
                     }
                 }
             }
         }
-        dedup.set_wire_lengths(&wire_lengths);
+        dedup.set_wire_lengths(&local_wire_lengths);
+
         let map_body = serde_json::to_vec(&dedup).ok();
         let mut map_object_id = [0u8; 16];
         getrandom::getrandom(&mut map_object_id).expect("OS CSPRNG");
@@ -11037,9 +10860,6 @@ impl EngramState {
         };
         let mut map_nonce = [0u8; 24];
         getrandom::getrandom(&mut map_nonce).expect("OS CSPRNG");
-        // The map is sealed under epoch-0 (map_ctx.key_epoch = 0) — open and
-        // seal must agree, so use epoch-0's BMK on both sides.
-        // Same reporting as the capture-path write; see persist_dedup_map.
         persist_dedup_map(store, ks, map_object_id, &map_ctx, &map_nonce, map_body);
         DedupRebuildOutcome::Resolved(dedup)
     }
@@ -12727,36 +12547,6 @@ const GC_QUARANTINE_INTERVAL_SECS: u64 = 7 * 24 * 60 * 60;
 
 fn gc_quarantine_due(now_unix: u64, completed_at_unix: i64) -> bool {
     now_unix.saturating_sub(completed_at_unix as u64) >= GC_QUARANTINE_INTERVAL_SECS
-}
-
-/// Finds a staged object by name, searching this generation's staging directory
-/// first and then its siblings.
-///
-/// A PageDb item is a set of slices INTO slabs, and a deduped slice names a slab
-/// that an EARLIER generation published. That slab is staged under the pub_id of
-/// the generation that uploaded it, not under the one being rebuilt, so a search
-/// confined to one directory finds nothing the moment dedup starts hitting. A
-/// first PageDb capture has nothing to dedup against and so can never show this;
-/// the second one always will.
-///
-/// Same own-dir-then-siblings order as `StagingSource::find`. Callers try this
-/// before any cloud GET because a local read needs no credential: a slab that is
-/// on disk must not become unreachable because a token expired. Whatever is
-/// returned is still authenticated by the AEAD open at the call site, so a
-/// same-named file from an unrelated generation cannot be mistaken for the slab.
-fn read_staged_object(
-    staging_dir: &std::path::Path,
-    staging_root: &std::path::Path,
-    name: &str,
-) -> Option<Vec<u8>> {
-    if let Ok(wire) = std::fs::read(staging_dir.join(name)) {
-        return Some(wire);
-    }
-    std::fs::read_dir(staging_root).ok().and_then(|siblings| {
-        siblings
-            .flatten()
-            .find_map(|dir| std::fs::read(dir.path().join(name)).ok())
-    })
 }
 
 fn upload_progress_path(
@@ -15514,54 +15304,6 @@ mod tests {
             metrics["snapshotAgeMs"].is_u64(),
             "health metrics must carry the snapshot age: {metrics}"
         );
-    }
-
-    /// A module held by the backpressure gate is responsive and has stopped
-    /// backing anything up. Health must distinguish that from healthy: it
-    /// read `ok` for 6.6 hours on 2026-07-26 while captures were halted, and
-    /// the raw count cannot carry the distinction — a reader has to already
-    /// know the cap to tell that 3 means stopped while 2 means fine.
-    ///
-    /// Both arms run against one fixture so the backlog depth is the only
-    /// variable. Without the below-cap arm, the halted assertion could pass
-    /// on a module that was degraded for some unrelated reason.
-    /// The case that stopped production captures for four hours: a PageDb slice
-    /// deduped against an earlier generation names a slab staged under THAT
-    /// generation's pub_id. Searching only the current generation's directory
-    /// cannot find it, the dedup rebuild reports the slab unavailable, and the
-    /// capture guard then refuses every capture.
-    ///
-    /// The three arms share one directory layout so the only variable is WHERE
-    /// the bytes sit. The absent arm is the control: without it, a helper that
-    /// returned some fixed value would satisfy both positive arms.
-    #[test]
-    fn staged_object_lookup_reaches_a_sibling_generation_directory() {
-        let root = ceremony_test_dir();
-        let staging_root = root.join("staging");
-        let own = staging_root.join("aa".repeat(16));
-        let sibling = staging_root.join("bb".repeat(16));
-        std::fs::create_dir_all(&own).unwrap();
-        std::fs::create_dir_all(&sibling).unwrap();
-
-        std::fs::write(own.join("1111"), b"own-generation-slab").unwrap();
-        std::fs::write(sibling.join("2222"), b"earlier-generation-slab").unwrap();
-
-        assert_eq!(
-            read_staged_object(&own, &staging_root, "1111").as_deref(),
-            Some(b"own-generation-slab".as_slice()),
-            "an object in this generation's own directory must resolve"
-        );
-        assert_eq!(
-            read_staged_object(&own, &staging_root, "2222").as_deref(),
-            Some(b"earlier-generation-slab".as_slice()),
-            "a slab published by an earlier generation must resolve from its sibling directory"
-        );
-        assert!(
-            read_staged_object(&own, &staging_root, "3333").is_none(),
-            "an object staged nowhere must stay absent rather than resolving to something"
-        );
-
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -19735,6 +19477,9 @@ mod tests {
             json!(engram_core::capture_db::PAGE_DB_RUN_BUDGET)
         );
         assert_eq!(run["pageDb"][0]["fallbackToWholeDb"], json!(false));
+        assert_eq!(run["pageDb"][0]["geometryVersion"], json!(1));
+        assert!(run["pageDb"][0]["regionBytes"].as_u64().unwrap() > 0);
+        assert_eq!(run["pageDb"][0]["fullReuploadReason"], json!("cold"));
 
         let status = state.status(&json!({}));
         assert_eq!(status["pageDbFragmentation"]["state"], json!("observed"));
@@ -19742,6 +19487,15 @@ mod tests {
         assert_eq!(observed["entryId"], json!("page-test/db"));
         assert_eq!(observed["runCount"], run["pageDb"][0]["runCount"]);
         assert_eq!(observed["runBudget"], run["pageDb"][0]["runBudget"]);
+        assert_eq!(
+            observed["geometryVersion"],
+            run["pageDb"][0]["geometryVersion"]
+        );
+        assert_eq!(observed["regionBytes"], run["pageDb"][0]["regionBytes"]);
+        assert_eq!(
+            observed["fullReuploadReason"],
+            run["pageDb"][0]["fullReuploadReason"]
+        );
 
         drop(connection);
         drop(state);

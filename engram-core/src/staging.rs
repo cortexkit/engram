@@ -72,7 +72,8 @@ pub struct StagedItem {
     /// PageDb items publish as `ItemKind::Db`; absent means the legacy File kind.
     #[serde(default)]
     pub is_db: bool,
-    /// Whole chunks for File/WholeDb, or run-compressed slab slices for PageDb.
+    /// Whole chunks for File/WholeDb, or ordered whole-region refs for PageDb.
+    /// Legacy journals may still contain PageDb slab slices.
     pub chunks: Vec<ChunkRef>,
 }
 
@@ -93,13 +94,41 @@ pub struct PublicationPlan {
     pub expected_head: Option<StagedCommitRef>,
 }
 
-/// Observable PageDb fragmentation for one catalog entry. A fallback record
-/// means this generation used WholeDb after PageDb exceeded its run budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PageDbReuploadReason {
+    Cold,
+    Migration,
+    InvalidRegionMetadata,
+    GeometryChange,
+}
+
+impl PageDbReuploadReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cold => "cold",
+            Self::Migration => "migration",
+            Self::InvalidRegionMetadata => "invalid_region_metadata",
+            Self::GeometryChange => "geometry_change",
+        }
+    }
+}
+
+/// Observable PageDb region geometry and any expensive fallback for one entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PageDbStatus {
     pub run_count: u32,
     pub run_budget: u32,
     pub fallback_to_whole_db: bool,
+    #[serde(default)]
+    pub geometry_version: u32,
+    #[serde(default)]
+    pub region_bytes: u64,
+    /// Present whenever capture intentionally uploaded every region. This makes
+    /// migration, cache loss, and geometry changes visible rather than looking
+    /// like ordinary incremental captures.
+    #[serde(default)]
+    pub full_reupload_reason: Option<PageDbReuploadReason>,
     /// True when the first plan exceeded the run budget and capture repacked
     /// sequentially, discarding page reuse for this generation.
     ///
@@ -498,10 +527,11 @@ impl Staging<'_> {
         })
     }
 
-    /// Seal one PageDb slab. Page-level dedup has already selected the pages in
-    /// this buffer, so slab sealing never performs a second, incompatible lookup.
+    /// Seal one position-addressed PageDb region as a whole object. Region
+    /// digests remain BLAKE3 over plaintext and the ordinary whole-object role
+    /// keeps existing `DataRef::Whole` restore semantics unchanged.
     #[cfg(feature = "capture-db")]
-    pub(crate) fn seal_slab(
+    pub(crate) fn seal_region(
         &self,
         plaintext: &[u8],
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
@@ -510,7 +540,7 @@ impl Staging<'_> {
         let digest = *blake3::hash(plaintext).as_bytes();
         let wire = seal(
             self.bmk,
-            &self.ctx(object_id, ObjectType::Slab),
+            &self.ctx(object_id, ObjectType::Chunk),
             &fresh_nonce(),
             plaintext,
         )?;
