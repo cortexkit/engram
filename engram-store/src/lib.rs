@@ -637,6 +637,37 @@ const MIGRATIONS: &[Migration] = &[
         ) STRICT;
         "#,
     },
+    Migration {
+        version: 30,
+        // A last outcome is a point in time. These columns retain the failure
+        // streak's accumulated cost and cadence so the loop keeps reporting its
+        // standing burn between attempts. Nullable byte totals preserve the
+        // distinction between never measured and measured as zero.
+        //
+        // The environment witness lets a tripped scheduler circuit close only
+        // when its capture contract, source identity/availability, or executable
+        // changes. A timer would merely replay a permanent expensive failure more
+        // slowly; an event witness lets transient recovery proceed without making
+        // the ceiling require a human reset.
+        statements: r#"
+        ALTER TABLE capture_attempt_latch ADD COLUMN streak_started_at INTEGER;
+        ALTER TABLE capture_attempt_latch ADD COLUMN measured_attempts INTEGER NOT NULL DEFAULT 0
+            CHECK (measured_attempts >= 0);
+        ALTER TABLE capture_attempt_latch ADD COLUMN streak_bytes_read INTEGER
+            CHECK (streak_bytes_read IS NULL OR streak_bytes_read >= 0);
+        ALTER TABLE capture_attempt_latch ADD COLUMN streak_bytes_written INTEGER
+            CHECK (streak_bytes_written IS NULL OR streak_bytes_written >= 0);
+        ALTER TABLE capture_attempt_latch ADD COLUMN last_bytes_read INTEGER
+            CHECK (last_bytes_read IS NULL OR last_bytes_read >= 0);
+        ALTER TABLE capture_attempt_latch ADD COLUMN last_bytes_written INTEGER
+            CHECK (last_bytes_written IS NULL OR last_bytes_written >= 0);
+        ALTER TABLE capture_attempt_latch ADD COLUMN attempt_environment BLOB
+            CHECK (attempt_environment IS NULL OR length(attempt_environment) = 32);
+        ALTER TABLE capture_attempt_latch ADD COLUMN failure_phase TEXT;
+        ALTER TABLE capture_attempt_latch ADD COLUMN recovered_at INTEGER;
+        ALTER TABLE capture_attempt_latch ADD COLUMN recovery_reason TEXT;
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1130,6 +1161,13 @@ pub struct GcSweepRow {
     pub completed_at: i64,
 }
 
+/// Logical capture I/O measured without adding reads to the capture path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureAttemptCost {
+    pub bytes_read: u64,
+    pub bytes_written: u64,
+}
+
 /// The most recent capture attempt: what it returned and when.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptureAttemptRow {
@@ -1138,6 +1176,21 @@ pub struct CaptureAttemptRow {
     pub detail: Option<String>,
     pub attempted_at: u64,
     pub consecutive_failures: u64,
+    pub streak_started_at: Option<u64>,
+    pub measured_attempts: u64,
+    pub streak_bytes_read: Option<u64>,
+    pub streak_bytes_written: Option<u64>,
+    pub last_bytes_read: Option<u64>,
+    pub last_bytes_written: Option<u64>,
+    /// Scheduler retry witness for the environment in which the last failure
+    /// occurred. A changed witness admits one automatic recovery probe.
+    pub attempt_environment: Option<[u8; 32]>,
+    /// Last live phase copied before a failed terminal write clears `phase`.
+    pub failure_phase: Option<String>,
+    /// A staged publication can resolve a capture attempt that failed only in its
+    /// cloud half. This records that recovery without calling publish a capture.
+    pub recovered_at: Option<u64>,
+    pub recovery_reason: Option<String>,
     /// The phase a run is in RIGHT NOW, or `None` when nothing is running.
     ///
     /// Load-bearing for reading the fields above: while this is `Some`, they
@@ -1677,6 +1730,24 @@ impl EngramStore {
                        prev_object_id = excluded.prev_object_id",
                     params![next_journal_seq as i64, previous_journal_object_id],
                 )?;
+                // Publication completes the cloud half of an already-staged
+                // capture. Clear its failure circuit in this same transaction so
+                // a recovered backlog cannot remain published yet capture-gated.
+                // Preserve the prior attempt outcome and timestamp: publication
+                // is recovery, not a capture attempt.
+                conn.execute(
+                    "UPDATE capture_attempt_latch SET
+                         consecutive_failures = 0,
+                         streak_started_at = NULL,
+                         measured_attempts = 0,
+                         streak_bytes_read = NULL,
+                         streak_bytes_written = NULL,
+                         attempt_environment = NULL,
+                         recovered_at = unixepoch(),
+                         recovery_reason = 'staged_generation_published'
+                       WHERE id = 1 AND consecutive_failures > 0",
+                    [],
+                )?;
                 Ok(())
             })
             .map_err(Into::into)
@@ -1905,57 +1976,156 @@ impl EngramStore {
         Ok(v)
     }
 
-    /// Latch one refused fleet-capture attempt and replace its module-level
-    /// diagnosis. The generation position, refusal count, and reasons are
-    /// updated atomically, so status cannot pair a new count with stale reasons.
-    /// Record a capture ATTEMPT at the single funnel every capture returns
-    /// through. `outcome_code` is `None` for success.
-    ///
-    /// The streak resets on success rather than accumulating, so it measures a
-    /// run of failures rather than a lifetime total; a lifetime counter is a
-    /// deadline wearing a threshold's name.
-    /// Record a capture attempt's OUTCOME, resetting the failure streak on
-    /// success.
-    ///
-    /// Terminal only. A run that is still executing has not reached this call,
-    /// so between phases the latch necessarily reports the PREVIOUS attempt --
-    /// correct, and indistinguishable from "still refusing" for the whole
-    /// duration of a capture and its upload. `record_capture_phase` is what
-    /// makes that interval readable; the two write the same row so a reader
-    /// never has to consult two surfaces and reconcile them.
+    /// Record a capture attempt at the single terminal funnel. The compatibility
+    /// entry point records no cost or scheduler environment, so callers that did
+    /// not measure I/O cannot accidentally turn absence into zero.
     pub fn record_capture_attempt(
         &self,
         outcome_code: Option<&str>,
         detail: Option<&str>,
     ) -> Result<(), EngramStoreError> {
+        self.record_capture_attempt_with_cost(outcome_code, detail, None, None)
+    }
+
+    /// Record one terminal capture outcome and its already-observed logical I/O.
+    ///
+    /// Failure totals and cadence are streak-scoped. Success clears them because
+    /// a lifetime accumulator would be a deadline rather than a bound on repeated
+    /// work. `attempt_environment` is written only for failures; it is the event
+    /// witness the automatic scheduler uses to admit a recovery probe after the
+    /// ceiling without falling back to timer-based retries forever.
+    pub fn record_capture_attempt_with_cost(
+        &self,
+        outcome_code: Option<&str>,
+        detail: Option<&str>,
+        cost: Option<CaptureAttemptCost>,
+        attempt_environment: Option<[u8; 32]>,
+    ) -> Result<(), EngramStoreError> {
+        let now = unix_now().max(0);
+        let as_sql = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
         self.inner.with_conn_fenced(|conn| {
-            let streak: i64 = if outcome_code.is_some() {
-                conn.query_row(
-                    "SELECT COALESCE(consecutive_failures, 0) FROM capture_attempt_latch WHERE id = 1",
+            let previous = conn
+                .query_row(
+                    "SELECT consecutive_failures, attempted_at, streak_started_at,
+                            measured_attempts, streak_bytes_read, streak_bytes_written, phase
+                       FROM capture_attempt_latch WHERE id = 1",
                     [],
-                    |row| row.get::<_, i64>(0),
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, Option<i64>>(2)?,
+                            row.get::<_, i64>(3)?,
+                            row.get::<_, Option<i64>>(4)?,
+                            row.get::<_, Option<i64>>(5)?,
+                            row.get::<_, Option<String>>(6)?,
+                        ))
+                    },
                 )
-                .optional()?
-                .unwrap_or(0)
-                .saturating_add(1)
+                .optional()?;
+            let (
+                previous_streak,
+                previous_attempted_at,
+                previous_started_at,
+                previous_measured,
+                previous_bytes_read,
+                previous_bytes_written,
+                previous_phase,
+            ) = previous.unwrap_or((0, now, None, 0, None, None, None));
+
+            let failed = outcome_code.is_some();
+            let streak = if failed {
+                previous_streak.max(0).saturating_add(1)
             } else {
                 0
             };
+            let streak_started_at = failed.then(|| {
+                if previous_streak > 0 {
+                    previous_started_at.unwrap_or(previous_attempted_at.max(0))
+                } else {
+                    now
+                }
+            });
+            let measured_attempts = if failed {
+                previous_measured
+                    .max(0)
+                    .saturating_add(i64::from(cost.is_some()))
+            } else {
+                0
+            };
+            let streak_bytes_read = if failed {
+                match cost {
+                    Some(cost) => Some(
+                        previous_bytes_read
+                            .unwrap_or(0)
+                            .max(0)
+                            .saturating_add(as_sql(cost.bytes_read)),
+                    ),
+                    None => previous_bytes_read,
+                }
+            } else {
+                None
+            };
+            let streak_bytes_written = if failed {
+                match cost {
+                    Some(cost) => Some(
+                        previous_bytes_written
+                            .unwrap_or(0)
+                            .max(0)
+                            .saturating_add(as_sql(cost.bytes_written)),
+                    ),
+                    None => previous_bytes_written,
+                }
+            } else {
+                None
+            };
+            let last_bytes_read = cost.map(|cost| as_sql(cost.bytes_read));
+            let last_bytes_written = cost.map(|cost| as_sql(cost.bytes_written));
+            let environment = failed
+                .then_some(attempt_environment)
+                .flatten()
+                .map(|digest| digest.to_vec());
+            let failure_phase = failed.then_some(previous_phase).flatten();
+
             conn.execute(
                 "INSERT INTO capture_attempt_latch
-                     (id, outcome_code, detail, attempted_at, consecutive_failures, phase, phase_at)
-                 VALUES (1, ?1, ?2, unixepoch(), ?3, NULL, NULL)
+                     (id, outcome_code, detail, attempted_at, consecutive_failures, phase, phase_at,
+                      streak_started_at, measured_attempts, streak_bytes_read,
+                      streak_bytes_written, last_bytes_read, last_bytes_written,
+                      attempt_environment, failure_phase, recovered_at, recovery_reason)
+                 VALUES (1, ?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6, ?7, ?8, ?9, ?10,
+                         ?11, ?12, NULL, NULL)
                  ON CONFLICT(id) DO UPDATE SET
                      outcome_code = excluded.outcome_code,
                      detail = excluded.detail,
                      attempted_at = excluded.attempted_at,
                      consecutive_failures = excluded.consecutive_failures,
-                     -- The phase is cleared by the terminal write: a finished
-                     -- run is in no phase, and leaving the last one set would
-                     -- report a completed capture as perpetually publishing.
                      phase = NULL,
-                     phase_at = NULL",
-                params![outcome_code, detail, streak],
+                     phase_at = NULL,
+                     streak_started_at = excluded.streak_started_at,
+                     measured_attempts = excluded.measured_attempts,
+                     streak_bytes_read = excluded.streak_bytes_read,
+                     streak_bytes_written = excluded.streak_bytes_written,
+                     last_bytes_read = excluded.last_bytes_read,
+                     last_bytes_written = excluded.last_bytes_written,
+                     attempt_environment = excluded.attempt_environment,
+                     failure_phase = excluded.failure_phase,
+                     recovered_at = NULL,
+                     recovery_reason = NULL",
+                params![
+                    outcome_code,
+                    detail,
+                    now,
+                    streak,
+                    streak_started_at,
+                    measured_attempts,
+                    streak_bytes_read,
+                    streak_bytes_written,
+                    last_bytes_read,
+                    last_bytes_written,
+                    environment,
+                    failure_phase,
+                ],
             )?;
             Ok(())
         })?;
@@ -1991,17 +2161,43 @@ impl EngramStore {
     pub fn capture_attempt(&self) -> Result<Option<CaptureAttemptRow>, EngramStoreError> {
         let row = self.inner.with_conn(|conn| {
             conn.query_row(
-                "SELECT outcome_code, detail, attempted_at, consecutive_failures, phase, phase_at
-                     FROM capture_attempt_latch WHERE id = 1",
+                "SELECT outcome_code, detail, attempted_at, consecutive_failures,
+                        streak_started_at, measured_attempts, streak_bytes_read,
+                        streak_bytes_written, last_bytes_read, last_bytes_written,
+                        attempt_environment, failure_phase, recovered_at, recovery_reason,
+                        phase, phase_at
+                   FROM capture_attempt_latch WHERE id = 1",
                 [],
                 |row| {
+                    let environment = row
+                        .get::<_, Option<Vec<u8>>>(10)?
+                        .map(|bytes| fixed_bytes::<32>(bytes, "capture attempt environment"))
+                        .transpose()?;
                     Ok(CaptureAttemptRow {
                         outcome_code: row.get::<_, Option<String>>(0)?,
                         detail: row.get::<_, Option<String>>(1)?,
                         attempted_at: row.get::<_, i64>(2)?.max(0) as u64,
                         consecutive_failures: row.get::<_, i64>(3)?.max(0) as u64,
-                        phase: row.get::<_, Option<String>>(4)?,
-                        phase_at: row.get::<_, Option<i64>>(5)?.map(|at| at.max(0) as u64),
+                        streak_started_at: row.get::<_, Option<i64>>(4)?.map(|at| at.max(0) as u64),
+                        measured_attempts: row.get::<_, i64>(5)?.max(0) as u64,
+                        streak_bytes_read: row
+                            .get::<_, Option<i64>>(6)?
+                            .map(|bytes| bytes.max(0) as u64),
+                        streak_bytes_written: row
+                            .get::<_, Option<i64>>(7)?
+                            .map(|bytes| bytes.max(0) as u64),
+                        last_bytes_read: row
+                            .get::<_, Option<i64>>(8)?
+                            .map(|bytes| bytes.max(0) as u64),
+                        last_bytes_written: row
+                            .get::<_, Option<i64>>(9)?
+                            .map(|bytes| bytes.max(0) as u64),
+                        attempt_environment: environment,
+                        failure_phase: row.get::<_, Option<String>>(11)?,
+                        recovered_at: row.get::<_, Option<i64>>(12)?.map(|at| at.max(0) as u64),
+                        recovery_reason: row.get::<_, Option<String>>(13)?,
+                        phase: row.get::<_, Option<String>>(14)?,
+                        phase_at: row.get::<_, Option<i64>>(15)?.map(|at| at.max(0) as u64),
                     })
                 },
             )
@@ -4969,6 +5165,66 @@ mod tests {
                 1,
             )
             .is_err());
+    }
+
+    #[test]
+    fn capture_attempt_cost_distinguishes_absence_zero_and_publication_recovery() {
+        let (_dir, store) = store();
+        assert!(store.capture_attempt().unwrap().is_none());
+
+        store
+            .record_capture_attempt(Some("capture_failed"), Some("unmeasured"))
+            .unwrap();
+        let unmeasured = store.capture_attempt().unwrap().unwrap();
+        assert_eq!(unmeasured.measured_attempts, 0);
+        assert_eq!(unmeasured.streak_bytes_read, None);
+        assert_eq!(unmeasured.streak_bytes_written, None);
+
+        let environment = [0x31; 32];
+        store
+            .record_capture_attempt_with_cost(
+                Some("capture_failed"),
+                Some("measured zero"),
+                Some(CaptureAttemptCost {
+                    bytes_read: 0,
+                    bytes_written: 0,
+                }),
+                Some(environment),
+            )
+            .unwrap();
+        let measured_zero = store.capture_attempt().unwrap().unwrap();
+        assert_eq!(measured_zero.measured_attempts, 1);
+        assert_eq!(measured_zero.streak_bytes_read, Some(0));
+        assert_eq!(measured_zero.streak_bytes_written, Some(0));
+        assert_eq!(measured_zero.attempt_environment, Some(environment));
+
+        let generation = store
+            .record_generation(
+                store.reserve_generation().unwrap(),
+                [0x41; 16],
+                [0x42; 32],
+                [0x43; 16],
+                0,
+                ChunkPolicy::ContentDefined,
+                1,
+                1,
+            )
+            .unwrap();
+        store
+            .complete_publication(generation, 1, 1, 1, [0x44; 16])
+            .unwrap();
+        let recovered = store.capture_attempt().unwrap().unwrap();
+        assert_eq!(recovered.consecutive_failures, 0);
+        assert!(recovered.recovered_at.is_some());
+        assert_eq!(
+            recovered.recovery_reason.as_deref(),
+            Some("staged_generation_published")
+        );
+        assert_eq!(
+            recovered.outcome_code.as_deref(),
+            Some("capture_failed"),
+            "publication recovery must not be relabelled as a capture success"
+        );
     }
 
     #[test]

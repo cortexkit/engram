@@ -19,7 +19,7 @@ use crate::chunker::MAX_CHUNK;
 use crate::commit::MANIFEST_REFERENCE_BUDGET;
 use crate::dedup::{DedupMap, RegionColdReason, PAGE_DB_GEOMETRY_VERSION};
 use crate::staging::{
-    ChunkRef, PageDbReuploadReason, PageDbStatus, StageError, StagedItem, Staging,
+    CaptureCost, ChunkRef, PageDbReuploadReason, PageDbStatus, StageError, StagedItem, Staging,
 };
 /// Compatibility budget for callers capturing one PageDb outside a fleet plan.
 /// Production fleet capture apportions the same 60,000-reference manifest budget
@@ -147,6 +147,7 @@ fn remove_plaintext_snapshot_dir(snapshot_dir: &Path) -> Result<(), DbCaptureErr
 pub struct PageDbCapture {
     pub items: Vec<StagedItem>,
     pub status: PageDbStatus,
+    pub capture_cost: CaptureCost,
     /// Wall time from BEGIN through COMMIT. Packing, sealing, integrity check,
     /// and plaintext cleanup all occur after this interval.
     pub read_transaction_hold: Duration,
@@ -778,14 +779,16 @@ impl Staging<'_> {
                 ));
             }
 
+            let items = vec![StagedItem {
+                path: "db".into(),
+                raw_len: sweep.raw_len,
+                digest: sweep.image_digest,
+                is_db: true,
+                chunks: regions,
+            }];
+            let capture_cost = CaptureCost::from_staged_items(&items, sweep.raw_len);
             Ok(PageDbAttempt::Captured(PageDbCapture {
-                items: vec![StagedItem {
-                    path: "db".into(),
-                    raw_len: sweep.raw_len,
-                    digest: sweep.image_digest,
-                    is_db: true,
-                    chunks: regions,
-                }],
+                items,
                 status: PageDbStatus {
                     run_count: u32::try_from(run_count).unwrap_or(u32::MAX),
                     run_budget: u32::try_from(run_budget).unwrap_or(u32::MAX),
@@ -795,6 +798,7 @@ impl Staging<'_> {
                     full_reupload_reason: geometry.full_reupload_reason,
                     repacked_sequentially: geometry.repacked_sequentially,
                 },
+                capture_cost,
                 read_transaction_hold: sweep.read_transaction_hold,
                 page_digests: sweep.page_digests,
             }))
@@ -820,7 +824,15 @@ impl Staging<'_> {
                 // Standalone PageDb callers retain the legacy WholeDb fallback.
                 // Fleet capture disables it because CDC cannot prove that a
                 // fallback stays inside this entry's manifest share.
+                let mut capture_cost = CaptureCost {
+                    source_bytes_read: sweep.raw_len,
+                    local_bytes_written: sweep.raw_len,
+                };
                 let items = self.capture_whole_db(entry_id, source_db, mint_object_id, dedup)?;
+                let snapshot_bytes = items
+                    .iter()
+                    .fold(0u64, |total, item| total.saturating_add(item.raw_len));
+                capture_cost.merge(CaptureCost::from_staged_items(&items, snapshot_bytes));
                 Ok(PageDbCapture {
                     items,
                     status: PageDbStatus {
@@ -832,6 +844,7 @@ impl Staging<'_> {
                         full_reupload_reason: Some(PageDbReuploadReason::InvalidRegionMetadata),
                         repacked_sequentially: true,
                     },
+                    capture_cost,
                     read_transaction_hold: sweep.read_transaction_hold,
                     page_digests: sweep.page_digests,
                 })
