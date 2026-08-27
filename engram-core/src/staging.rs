@@ -12,6 +12,10 @@ use std::path::{Path, PathBuf};
 
 use crate::catalog::{CaptureMechanism, CapturePlan, EntryRoot};
 use crate::chunker::Gear;
+#[cfg(feature = "capture-db")]
+use crate::chunker::MIN_CHUNK;
+#[cfg(feature = "capture-db")]
+use crate::commit::MANIFEST_REFERENCE_BUDGET;
 use crate::dedup::DedupMap;
 use crate::envelope::{open, seal, Encoding, EnvelopeError, ObjectContext, ObjectType};
 
@@ -170,6 +174,16 @@ pub struct Journal {
     pub complete: bool,
 }
 
+/// Count the references that `journal_to_entries` is projected to encode.
+pub fn journal_reference_count(journal: &Journal) -> usize {
+    journal
+        .entries
+        .values()
+        .flatten()
+        .map(|item| item.chunks.len())
+        .sum()
+}
+
 pub struct Staging<'a> {
     pub bmk: &'a [u8; 32],
     pub account_id: [u8; 16],
@@ -183,6 +197,48 @@ pub struct Staging<'a> {
 pub struct CaptureRoots<'a> {
     data: &'a Path,
     config_home: Option<&'a Path>,
+}
+
+/// Cheap fleet projection completed before any source bytes are staged.
+#[cfg(feature = "capture-db")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestReferencePlan {
+    pub reference_budget: usize,
+    pub projected_reference_count: usize,
+    pub projected_non_page_db_references: usize,
+    page_db: BTreeMap<String, crate::capture_db::PlannedPageDbGeometry>,
+}
+
+#[cfg(feature = "capture-db")]
+impl ManifestReferencePlan {
+    pub fn projected_page_db_references(&self) -> usize {
+        self.page_db
+            .values()
+            .map(|entry| entry.projected_run_count)
+            .sum()
+    }
+
+    pub fn page_db_run_budget(&self, entry_id: &str) -> Option<usize> {
+        self.page_db.get(entry_id).map(|entry| entry.run_budget)
+    }
+
+    pub fn page_db_region_bytes(&self, entry_id: &str) -> Option<u64> {
+        self.page_db.get(entry_id).map(|entry| entry.region_bytes)
+    }
+}
+
+#[cfg(feature = "capture-db")]
+#[derive(Debug)]
+pub enum ManifestReferencePlanError {
+    Source {
+        entry_id: String,
+        detail: String,
+    },
+    Budget {
+        projected: usize,
+        budget: usize,
+        detail: String,
+    },
 }
 
 impl<'a> CaptureRoots<'a> {
@@ -202,6 +258,186 @@ impl<'a> CaptureRoots<'a> {
             EntryRoot::ConfigHome => self.config_home.ok_or(StageError::RootUnavailable(root)),
         }
     }
+}
+
+#[cfg(feature = "capture-db")]
+fn projected_refs_for_bytes(raw_len: u64) -> Result<usize, String> {
+    usize::try_from(raw_len.div_ceil(MIN_CHUNK as u64))
+        .map_err(|_| "projected reference count overflows usize".to_string())
+}
+
+/// Walk source metadata and SQLite pager shapes before staging any payload.
+/// Filetree and WholeDb counts are conservative upper bounds because every CDC
+/// chunk except the final one is at least `MIN_CHUNK`; PageDb counts are exact
+/// for the observed page counts and selected region geometries.
+#[cfg(feature = "capture-db")]
+pub fn plan_manifest_references(
+    plans: &[(&CapturePlan, CaptureRoots<'_>)],
+    dedup: Option<&DedupMap>,
+) -> Result<ManifestReferencePlan, ManifestReferencePlanError> {
+    let mut non_page_db_references = 0usize;
+    let mut page_db_sources = BTreeMap::new();
+
+    for (plan, roots) in plans {
+        for entry in &plan.include {
+            if !entry.mechanism.is_implemented() {
+                continue;
+            }
+            let base =
+                roots
+                    .resolve(entry.root)
+                    .map_err(|error| ManifestReferencePlanError::Source {
+                        entry_id: entry.entry_id.clone(),
+                        detail: format!("{error:?}"),
+                    })?;
+            let source = refuse_symlink_root(base, &entry.rel_path).map_err(|error| {
+                ManifestReferencePlanError::Source {
+                    entry_id: entry.entry_id.clone(),
+                    detail: format!("{error:?}"),
+                }
+            })?;
+            match entry.mechanism {
+                CaptureMechanism::PageDb => {
+                    let geometry =
+                        crate::capture_db::inspect_page_db_geometry(&source).map_err(|error| {
+                            ManifestReferencePlanError::Source {
+                                entry_id: entry.entry_id.clone(),
+                                detail: format!("{error:?}"),
+                            }
+                        })?;
+                    if page_db_sources
+                        .insert(entry.entry_id.clone(), geometry)
+                        .is_some()
+                    {
+                        return Err(ManifestReferencePlanError::Source {
+                            entry_id: entry.entry_id.clone(),
+                            detail: "duplicate PageDb entry in manifest reference plan".into(),
+                        });
+                    }
+                }
+                CaptureMechanism::Filetree => {
+                    let walked = walk_files(&source).map_err(|error| {
+                        ManifestReferencePlanError::Source {
+                            entry_id: entry.entry_id.clone(),
+                            detail: format!("walking source metadata: {error}"),
+                        }
+                    })?;
+                    for file in walked.regular {
+                        let raw_len = fs::metadata(&file)
+                            .map_err(|error| ManifestReferencePlanError::Source {
+                                entry_id: entry.entry_id.clone(),
+                                detail: format!("reading {} metadata: {error}", file.display()),
+                            })?
+                            .len();
+                        let projected = projected_refs_for_bytes(raw_len).map_err(|detail| {
+                            ManifestReferencePlanError::Source {
+                                entry_id: entry.entry_id.clone(),
+                                detail,
+                            }
+                        })?;
+                        non_page_db_references = non_page_db_references
+                            .checked_add(projected)
+                            .ok_or_else(|| ManifestReferencePlanError::Budget {
+                                projected: usize::MAX,
+                                budget: MANIFEST_REFERENCE_BUDGET,
+                                detail: "non-PageDb reference projection overflow".into(),
+                            })?;
+                    }
+                }
+                CaptureMechanism::WholeDb => {
+                    let mut source_bytes = fs::metadata(&source)
+                        .map_err(|error| ManifestReferencePlanError::Source {
+                            entry_id: entry.entry_id.clone(),
+                            detail: format!("reading {} metadata: {error}", source.display()),
+                        })?
+                        .len();
+                    let mut wal_name = source.as_os_str().to_os_string();
+                    wal_name.push("-wal");
+                    if let Ok(metadata) = fs::metadata(Path::new(&wal_name)) {
+                        source_bytes =
+                            source_bytes.checked_add(metadata.len()).ok_or_else(|| {
+                                ManifestReferencePlanError::Source {
+                                    entry_id: entry.entry_id.clone(),
+                                    detail: "WholeDb source length overflow".into(),
+                                }
+                            })?;
+                    }
+                    let projected = projected_refs_for_bytes(source_bytes).map_err(|detail| {
+                        ManifestReferencePlanError::Source {
+                            entry_id: entry.entry_id.clone(),
+                            detail,
+                        }
+                    })?;
+                    non_page_db_references = non_page_db_references
+                        .checked_add(projected)
+                        .ok_or_else(|| ManifestReferencePlanError::Budget {
+                            projected: usize::MAX,
+                            budget: MANIFEST_REFERENCE_BUDGET,
+                            detail: "non-PageDb reference projection overflow".into(),
+                        })?;
+                }
+                CaptureMechanism::OwnerExport | CaptureMechanism::LogStream => {}
+            }
+        }
+    }
+
+    if non_page_db_references > MANIFEST_REFERENCE_BUDGET {
+        return Err(ManifestReferencePlanError::Budget {
+            projected: non_page_db_references,
+            budget: MANIFEST_REFERENCE_BUDGET,
+            detail: "non-PageDb entries consume the fleet-wide manifest reference budget".into(),
+        });
+    }
+    let page_db_budget = MANIFEST_REFERENCE_BUDGET - non_page_db_references;
+    let page_db =
+        crate::capture_db::plan_page_db_geometries(&page_db_sources, page_db_budget, dedup)
+            .map_err(|error| match error {
+                crate::capture_db::DbCaptureError::ManifestReferenceBudget {
+                    projected,
+                    budget: _,
+                } => ManifestReferencePlanError::Budget {
+                    projected: non_page_db_references.saturating_add(projected),
+                    budget: MANIFEST_REFERENCE_BUDGET,
+                    detail: format!("{error:?}"),
+                },
+                crate::capture_db::DbCaptureError::PageDbCannotFitManifestBudget {
+                    minimum_run_count,
+                    ..
+                } => ManifestReferencePlanError::Budget {
+                    projected: non_page_db_references.saturating_add(minimum_run_count),
+                    budget: MANIFEST_REFERENCE_BUDGET,
+                    detail: format!("{error:?}"),
+                },
+                _ => ManifestReferencePlanError::Source {
+                    entry_id: "fleet".into(),
+                    detail: format!("planning PageDb geometry: {error:?}"),
+                },
+            })?;
+    let projected_page_db_references = page_db
+        .values()
+        .map(|entry| entry.projected_run_count)
+        .sum::<usize>();
+    let projected_reference_count = non_page_db_references
+        .checked_add(projected_page_db_references)
+        .ok_or_else(|| ManifestReferencePlanError::Budget {
+            projected: usize::MAX,
+            budget: MANIFEST_REFERENCE_BUDGET,
+            detail: "fleet manifest reference projection overflow".into(),
+        })?;
+    if projected_reference_count > MANIFEST_REFERENCE_BUDGET {
+        return Err(ManifestReferencePlanError::Budget {
+            projected: projected_reference_count,
+            budget: MANIFEST_REFERENCE_BUDGET,
+            detail: "fleet manifest reference projection exceeds its budget".into(),
+        });
+    }
+
+    Ok(ManifestReferencePlan {
+        reference_budget: MANIFEST_REFERENCE_BUDGET,
+        projected_reference_count,
+        projected_non_page_db_references: non_page_db_references,
+        page_db,
+    })
 }
 
 #[derive(Debug)]
@@ -256,6 +492,38 @@ impl Staging<'_> {
         roots: CaptureRoots<'_>,
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         dedup: Option<&DedupMap>,
+    ) -> Result<Journal, StageError> {
+        self.capture_filetrees_uncommitted_inner(plan, roots, mint_object_id, dedup, None)
+    }
+
+    /// Capture one catalog using the fleet-apportioned PageDb budgets selected
+    /// by [`plan_manifest_references`].
+    #[cfg(feature = "capture-db")]
+    pub fn capture_filetrees_uncommitted_with_reference_plan(
+        &self,
+        plan: &CapturePlan,
+        roots: CaptureRoots<'_>,
+        mint_object_id: &mut dyn FnMut() -> [u8; 16],
+        dedup: Option<&DedupMap>,
+        reference_plan: &ManifestReferencePlan,
+    ) -> Result<Journal, StageError> {
+        self.capture_filetrees_uncommitted_inner(
+            plan,
+            roots,
+            mint_object_id,
+            dedup,
+            Some(reference_plan),
+        )
+    }
+
+    fn capture_filetrees_uncommitted_inner(
+        &self,
+        plan: &CapturePlan,
+        roots: CaptureRoots<'_>,
+        mint_object_id: &mut dyn FnMut() -> [u8; 16],
+        dedup: Option<&DedupMap>,
+        #[cfg(feature = "capture-db")] reference_plan: Option<&ManifestReferencePlan>,
+        #[cfg(not(feature = "capture-db"))] _reference_plan: Option<&()>,
     ) -> Result<Journal, StageError> {
         fs::create_dir_all(&self.dir)?;
         let gear = Gear::derive(self.bmk);
@@ -348,9 +616,32 @@ impl Staging<'_> {
                 #[cfg(feature = "capture-db")]
                 CaptureMechanism::PageDb => {
                     let db_path = refuse_symlink_root(roots.resolve(entry.root)?, &entry.rel_path)?;
-                    let capture = self
-                        .capture_page_db(&entry.entry_id, &db_path, mint_object_id, dedup)
-                        .map_err(|e| {
+                    let capture = match reference_plan {
+                        Some(reference_plan) => {
+                            let run_budget = reference_plan
+                                .page_db_run_budget(&entry.entry_id)
+                                .ok_or_else(|| {
+                                    StageError::Io(std::io::Error::other(format!(
+                                        "{}: PageDb entry is absent from the fleet manifest reference plan",
+                                        entry.entry_id
+                                    )))
+                                })?;
+                            self.capture_page_db_with_manifest_budget(
+                                &entry.entry_id,
+                                &db_path,
+                                mint_object_id,
+                                dedup,
+                                run_budget,
+                            )
+                        }
+                        None => self.capture_page_db(
+                            &entry.entry_id,
+                            &db_path,
+                            mint_object_id,
+                            dedup,
+                        ),
+                    }
+                    .map_err(|e| {
                             StageError::Io(std::io::Error::other(format!(
                                 "{}: page-db capture: {e:?}",
                                 entry.entry_id

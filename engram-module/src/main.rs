@@ -1027,7 +1027,11 @@ fn capture_outcome_class(code: &str) -> &'static str {
         // operator acts, and it will not start on its own.
         "not_enrolled" | "no_storage" => "unconfigured",
         // Real halts: captures stop and stay stopped without intervention.
-        "capture_failed" | "dedup_map_unreadable" | "stale_dedup_plan_degraded" => "halted",
+        "capture_failed"
+        | "dedup_map_unreadable"
+        | "manifest_reference_budget"
+        | "manifest_reference_projection_drift"
+        | "stale_dedup_plan_degraded" => "halted",
         _ => "halted",
     }
 }
@@ -8815,38 +8819,10 @@ impl EngramState {
                 .map(move |entry| (entry.entry_id.as_str(), module_id.as_str()))
         }))?;
 
-        // Staging under the keystore's data dir (module-owned space).
         // This legacy generation column records the stream-chunk boundary policy:
         // Filetree and WholeDb remain CDC, while PageDb's page/slab layout is
         // explicit in its manifest refs and fragmentation status.
         let chunk_policy = engram_store::ChunkPolicy::ContentDefined;
-        let mut pub_id = [0u8; 16];
-        getrandom::getrandom(&mut pub_id).expect("OS CSPRNG");
-        let staging_dir = kf.data_dir().join("staging").join(hex16(&pub_id));
-        std::fs::create_dir_all(&staging_dir).map_err(|error| {
-            (
-                "capture_failed".to_string(),
-                format!("creating staging directory: {error}"),
-            )
-        })?;
-        let mut staging_cleanup = ProvisionalDirectory::new(staging_dir.clone());
-        // Seal under the MATCHED (epoch, BMK) pair — never bmk[0]-key
-        // with bmk.last()-stamp (audit #10).
-        let (write_epoch, write_bmk) = ks
-            .write_key()
-            .ok_or(("keystore_corrupt".to_string(), "no BMK".to_string()))?;
-        let staging = engram_core::staging::Staging {
-            bmk: &write_bmk,
-            account_id: ks.account_id,
-            keyset_id: ks.keyset_id,
-            key_epoch: write_epoch,
-            dir: staging_dir.clone(),
-        };
-        let mut mint = || {
-            let mut id = [0u8; 16];
-            getrandom::getrandom(&mut id).expect("OS CSPRNG");
-            id
-        };
 
         // Dedup map from the store blob (fail-open to empty — §5.3:
         // a missing/corrupt cache costs duplicate uploads, never
@@ -8924,6 +8900,76 @@ impl EngramState {
             }
         }
 
+        // Page counts and filesystem lengths are cheap to inspect now that fleet
+        // discovery has assembled the complete generation. Apportion one global
+        // reference budget before creating staging so a structurally impossible
+        // manifest cannot trigger a page sweep, hashing, compression, encryption,
+        // or multi-gigabyte staging write on every scheduler tick.
+        let _ = store.record_capture_phase("planning_manifest");
+        let config_home = config::config_home();
+        let reference_inputs = capture_set
+            .iter()
+            .map(|(_, plan, source_root)| {
+                (
+                    plan,
+                    engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref()),
+                )
+            })
+            .collect::<Vec<_>>();
+        let reference_plan =
+            engram_core::staging::plan_manifest_references(&reference_inputs, Some(&dedup))
+                .map_err(|error| match error {
+                    engram_core::staging::ManifestReferencePlanError::Budget {
+                        projected,
+                        budget,
+                        detail,
+                    } => (
+                        "manifest_reference_budget".to_string(),
+                        format!(
+                            "fleet capture refused before payload capture or staging: projected \
+                     {projected} manifest references exceed the {budget}-reference budget; \
+                     {detail}"
+                        ),
+                    ),
+                    engram_core::staging::ManifestReferencePlanError::Source {
+                        entry_id,
+                        detail,
+                    } => (
+                        "capture_failed".to_string(),
+                        format!("planning manifest references for {entry_id}: {detail}"),
+                    ),
+                })?;
+
+        // Staging under the keystore's data dir (module-owned space) begins only
+        // after the fleet-wide projection has proved this generation feasible.
+        let mut pub_id = [0u8; 16];
+        getrandom::getrandom(&mut pub_id).expect("OS CSPRNG");
+        let staging_dir = kf.data_dir().join("staging").join(hex16(&pub_id));
+        std::fs::create_dir_all(&staging_dir).map_err(|error| {
+            (
+                "capture_failed".to_string(),
+                format!("creating staging directory: {error}"),
+            )
+        })?;
+        let mut staging_cleanup = ProvisionalDirectory::new(staging_dir.clone());
+        // Seal under the MATCHED (epoch, BMK) pair — never bmk[0]-key
+        // with bmk.last()-stamp (audit #10).
+        let (write_epoch, write_bmk) = ks
+            .write_key()
+            .ok_or(("keystore_corrupt".to_string(), "no BMK".to_string()))?;
+        let staging = engram_core::staging::Staging {
+            bmk: &write_bmk,
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            key_epoch: write_epoch,
+            dir: staging_dir.clone(),
+        };
+        let mut mint = || {
+            let mut id = [0u8; 16];
+            getrandom::getrandom(&mut id).expect("OS CSPRNG");
+            id
+        };
+
         // Capture every module in the set into ONE journal (one
         // generation covers the fleet; entry_ids are already
         // module-prefixed by the descriptor convention). The combined
@@ -8932,14 +8978,19 @@ impl EngramState {
             module_id: "fleet".to_string(),
             ..Default::default()
         };
-        let config_home = config::config_home();
         // The rebuild preamble is behind us; what follows is the capture walk.
         let _ = store.record_capture_phase("capturing");
         for (module_id, plan, source_root) in &capture_set {
             let roots =
                 engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref());
             let one = staging
-                .capture_filetrees_uncommitted(plan, roots, &mut mint, Some(&dedup))
+                .capture_filetrees_uncommitted_with_reference_plan(
+                    plan,
+                    roots,
+                    &mut mint,
+                    Some(&dedup),
+                    &reference_plan,
+                )
                 .map_err(|e| {
                     (
                         "capture_failed".to_string(),
@@ -8957,6 +9008,18 @@ impl EngramState {
             for (entry_id, reason) in one.skipped {
                 journal.skipped.insert(entry_id, reason);
             }
+        }
+        let projected_manifest_references = engram_core::staging::journal_reference_count(&journal);
+        if projected_manifest_references > reference_plan.reference_budget {
+            return Err((
+                "manifest_reference_budget".to_string(),
+                format!(
+                    "capture produced {projected_manifest_references} manifest references after \
+                     planning {} against the {}-reference fleet budget; source growth or a \
+                     projection drifted, so the manifest was refused before sealing",
+                    reference_plan.projected_reference_count, reference_plan.reference_budget,
+                ),
+            ));
         }
         // Wire lengths for every distinct payload object, including dedup hits.
         // PageDb can publish many logical runs into one slab; object accounting
@@ -9055,6 +9118,17 @@ impl EngramState {
             ts,
             expected_head,
         );
+        engram_core::commit::validate_manifest_reference_projection(
+            projected_manifest_references,
+            &split.entries,
+            reference_plan.reference_budget,
+        )
+        .map_err(|error| {
+            (
+                "manifest_reference_projection_drift".to_string(),
+                format!("manifest reference projection failed before sealing: {error:?}"),
+            )
+        })?;
         let planned_expected_head = store
             .publication_head_before(device_seq)
             .map_err(store_error)?
@@ -19509,6 +19583,85 @@ mod tests {
     }
 
     #[test]
+    fn manifest_reference_budget_refuses_sparse_growth_before_staging_and_latches_status() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        let module_dir = data_home.join("oversized");
+        let tree = module_dir.join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        let sparse = tree.join("large.bin");
+        let file = std::fs::File::create(&sparse).unwrap();
+        let boundary_bytes = (engram_core::commit::MANIFEST_REFERENCE_BUDGET as u64)
+            * (engram_core::chunker::MIN_CHUNK as u64);
+        file.set_len(boundary_bytes).unwrap();
+        write_fleet_descriptor(
+            &data_home,
+            "oversized",
+            r#"{"schema_version":1,"module_id":"oversized","entries":[
+                {"entry_id":"oversized/tree","class":"portable","mechanism":"filetree","path":"tree"}
+            ]}"#,
+        );
+
+        let discovery = fleet::discover(&data_home);
+        let (plan, source_root) = discovery
+            .modules
+            .iter()
+            .find_map(|module| match module {
+                fleet::ModuleCatalog::Enrolled {
+                    module_id,
+                    data_dir,
+                    plan,
+                } if module_id == "oversized" => Some((plan, data_dir)),
+                _ => None,
+            })
+            .expect("the sparse-file module must be discovered");
+        let inputs = [(plan, engram_core::staging::CaptureRoots::data(source_root))];
+        let boundary = engram_core::staging::plan_manifest_references(&inputs, None)
+            .expect("the exact fleet reference boundary must be accepted");
+        assert_eq!(
+            boundary.projected_reference_count,
+            engram_core::commit::MANIFEST_REFERENCE_BUDGET
+        );
+
+        file.set_len(boundary_bytes + 1).unwrap();
+        let refusal = state
+            .backup_run(&json!({"captureOnly": true}))
+            .expect_err("one additional projected reference must refuse before capture");
+        assert_eq!(refusal.0, "manifest_reference_budget");
+        assert!(refusal.1.contains("60001"), "{}", refusal.1);
+        assert!(refusal.1.contains("60000-reference"), "{}", refusal.1);
+
+        let status = state.status(&json!({}));
+        assert_eq!(
+            status["captureAttempt"]["code"],
+            json!("manifest_reference_budget")
+        );
+        assert_eq!(status["captureAttempt"]["class"], json!("halted"));
+        assert!(status["captureAttempt"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("refused before payload capture or staging"));
+        let staging_root = state.keystore.as_ref().unwrap().data_dir().join("staging");
+        assert_eq!(
+            std::fs::read_dir(&staging_root)
+                .map(|entries| entries.count())
+                .unwrap_or(0),
+            0,
+            "planning refusal must happen before a generation staging directory exists"
+        );
+        assert!(state
+            .store
+            .as_ref()
+            .unwrap()
+            .list_unpublished_generations()
+            .unwrap()
+            .is_empty());
+
+        drop(file);
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[test]
     fn backup_status_rolls_up_rejected_descriptor_module_id_mismatches() {
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_descriptor(
@@ -19891,7 +20044,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_second_fleet_module_removes_provisional_staging() {
+    fn missing_second_fleet_source_refuses_in_preflight_without_staging() {
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_module(&data_home, "alpha", "alpha/state", 0x11);
         write_fleet_module(&data_home, "beta", "beta/state", 0x22);
@@ -19899,14 +20052,16 @@ mod tests {
 
         let error = state.backup_run(&json!({"captureOnly": true})).unwrap_err();
         assert_eq!(error.0, "capture_failed");
-        assert!(error.1.contains("capture beta"));
+        assert!(error
+            .1
+            .contains("planning manifest references for beta/state"));
         let staging_root = state.keystore.as_ref().unwrap().data_dir().join("staging");
         assert_eq!(
             std::fs::read_dir(&staging_root)
                 .map(|entries| entries.count())
                 .unwrap_or(0),
             0,
-            "a fleet error after the first module commits its journal must remove the provisional generation"
+            "fleet source preflight must fail before the first module creates provisional staging"
         );
         assert!(state
             .store
