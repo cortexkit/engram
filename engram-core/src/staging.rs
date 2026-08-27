@@ -67,6 +67,55 @@ fn default_staged_locally() -> bool {
     true
 }
 
+/// Logical local I/O performed while capturing one generation.
+///
+/// The counters are advanced from bytes the capture path already holds: source
+/// item lengths, temporary database images, and sealed object lengths. Accounting
+/// therefore adds no filesystem walk or metadata read to capture. They describe
+/// bytes submitted to local reads and writes, not filesystem-specific physical
+/// amplification such as copy-on-write or journal traffic.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CaptureCost {
+    pub source_bytes_read: u64,
+    pub local_bytes_written: u64,
+}
+
+impl CaptureCost {
+    pub(crate) fn from_staged_items(items: &[StagedItem], temporary_bytes_written: u64) -> Self {
+        let source_bytes_read = items
+            .iter()
+            .fold(0u64, |total, item| total.saturating_add(item.raw_len));
+        let mut local_objects = std::collections::BTreeMap::new();
+        for item in items {
+            for reference in &item.chunks {
+                if reference.staged_locally {
+                    local_objects
+                        .entry(reference.object_id)
+                        .or_insert(reference.wire_len.unwrap_or(0));
+                }
+            }
+        }
+        let local_bytes_written = local_objects
+            .values()
+            .fold(temporary_bytes_written, |total, length| {
+                total.saturating_add(*length)
+            });
+        Self {
+            source_bytes_read,
+            local_bytes_written,
+        }
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        self.source_bytes_read = self
+            .source_bytes_read
+            .saturating_add(other.source_bytes_read);
+        self.local_bytes_written = self
+            .local_bytes_written
+            .saturating_add(other.local_bytes_written);
+    }
+}
+
 /// One captured file or database item awaiting manifest publication.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StagedItem {
@@ -168,6 +217,11 @@ pub struct Journal {
     /// an explicit record when fragmentation forced a WholeDb fallback.
     #[serde(default)]
     pub page_db: BTreeMap<String, PageDbStatus>,
+    /// Capture I/O derived without additional reads. Legacy journals predate the
+    /// gauge and default to zero, but only a live capture copies this value into
+    /// the attempt latch, so an old journal is never presented as a measurement.
+    #[serde(default)]
+    pub capture_cost: CaptureCost,
     /// Set only when every object is sealed and fsynced — the STAGED
     /// barrier. An unset flag on resume means CAPTURING crashed:
     /// discard and restart (§7 crash table).
@@ -596,6 +650,9 @@ impl Staging<'_> {
                         &gear,
                         dedup,
                     )?;
+                    journal
+                        .capture_cost
+                        .merge(CaptureCost::from_staged_items(&items, 0));
                     journal.entries.insert(entry.entry_id.clone(), items);
                 }
                 #[cfg(feature = "capture-db")]
@@ -611,6 +668,12 @@ impl Staging<'_> {
                                 entry.entry_id
                             )))
                         })?;
+                    let snapshot_bytes = items
+                        .iter()
+                        .fold(0u64, |total, item| total.saturating_add(item.raw_len));
+                    journal
+                        .capture_cost
+                        .merge(CaptureCost::from_staged_items(&items, snapshot_bytes));
                     journal.entries.insert(entry.entry_id.clone(), items);
                 }
                 #[cfg(feature = "capture-db")]
@@ -647,6 +710,7 @@ impl Staging<'_> {
                                 entry.entry_id
                             )))
                         })?;
+                    journal.capture_cost.merge(capture.capture_cost);
                     journal
                         .page_db
                         .insert(entry.entry_id.clone(), capture.status);
@@ -1024,7 +1088,7 @@ impl Staging<'_> {
         journal: &Journal,
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         additional_object_ids: &[[u8; 16]],
-    ) -> Result<(), StageError> {
+    ) -> Result<u64, StageError> {
         self.sync_staged_objects(journal, additional_object_ids)?;
         let body = serde_json::to_vec(journal).expect("journal serializes");
         let object_id = mint_object_id();
@@ -1044,7 +1108,7 @@ impl Staging<'_> {
         fh.write_all(&object_id)?;
         fh.sync_all()?;
         self.sync_staging_directory()?;
-        Ok(())
+        Ok((wire.len() as u64).saturating_add(object_id.len() as u64))
     }
 
     /// Resume: decrypt + validate the journal. A definitely missing or partial
@@ -2608,6 +2672,28 @@ mod dedup_skip_tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|name| name != "journal.bin" && name != "journal.id")
             .count()
+    }
+
+    #[test]
+    fn capture_cost_counts_existing_source_and_staged_lengths() {
+        let bmk = [0x41u8; 32];
+        let (src, plan) = write_source("capture-cost");
+        let journal = staging(&bmk, tempdir("capture-cost-stage"))
+            .capture_filetrees_uncommitted(&plan, CaptureRoots::data(&src), &mut seq_minter(), None)
+            .unwrap();
+        let staged_wire = all_chunks(&journal).into_iter().fold(0u64, |total, chunk| {
+            total.saturating_add(chunk.wire_len.expect("local wire length"))
+        });
+
+        assert_eq!(
+            journal.capture_cost.source_bytes_read, 1_500_000,
+            "the meter must count the bytes the stream actually consumed"
+        );
+        assert_eq!(
+            journal.capture_cost.local_bytes_written, staged_wire,
+            "the meter must reuse sealed lengths rather than walking staging"
+        );
+        assert!(staged_wire > 0, "the write-side assertion needs local work");
     }
 
     /// The central correctness claim: skipping changes nothing about the

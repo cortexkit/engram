@@ -705,8 +705,8 @@ fn commit_generation_after_staging_barrier(
     mint_object_id: &mut dyn FnMut() -> [u8; 16],
     additional_object_ids: &[[u8; 16]],
     record_generation: impl FnOnce() -> Result<u64, engram_store::EngramStoreError>,
-) -> Result<u64, (String, String)> {
-    staging
+) -> Result<(u64, u64), (String, String)> {
+    let journal_bytes = staging
         .write_journal(journal, mint_object_id, additional_object_ids)
         .map_err(|error| {
             (
@@ -714,7 +714,9 @@ fn commit_generation_after_staging_barrier(
                 format!("staging barrier: {error:?}"),
             )
         })?;
-    record_generation().map_err(|error| ("store_failed".to_string(), format!("{error}")))
+    let sequence =
+        record_generation().map_err(|error| ("store_failed".to_string(), format!("{error}")))?;
+    Ok((sequence, journal_bytes))
 }
 
 /// Releases an unconsumed GC lease on every aborted path. Once the plan is
@@ -760,13 +762,13 @@ struct HealthSnapshot {
     staged_unpublished: u64,
     last_published: Option<u64>,
     cloud_configured: bool,
-    /// Whether the backpressure gate is holding captures. Derived at
+    /// Whether staged-generation backpressure is holding captures. Derived at
     /// refresh time so the probe can report it without a store read.
-    /// This is the difference between "behind but progressing" and
-    /// "stopped until someone intervenes", and the raw count cannot
-    /// carry it: a reader has to already know the cap to tell that 3
-    /// means halted while 2 means healthy.
     capture_halted: bool,
+    /// A separate circuit breaker for repeated capture failures. Publication is
+    /// not governed by this field and remains able to drain staged work.
+    capture_failure_halted: bool,
+    capture_failure_count: u64,
     /// When this snapshot was computed. Because the cache refreshes only
     /// when a run RETURNS, every field above is frozen for the whole
     /// duration of a long publish — a multi-hour upload leaves
@@ -781,6 +783,16 @@ struct HealthSnapshot {
 /// are waiting for publication. Status reports that existing gate separately
 /// from a saturated publish loop; it must not alter that scheduler decision.
 const BACKPRESSURE_CAPTURE_LIMIT: u64 = 3;
+
+/// Three terminal failures are enough evidence that a scheduler retry loop is
+/// not making progress. Use one ceiling for cheap and expensive outcomes because
+/// the next attempt can become expensive after a cheap preflight succeeds; a
+/// higher "cheap" allowance would trust the previous attempt's cost to bound the
+/// next one. Three still spans fifteen minutes at the five-minute sampler, while
+/// an environment change or a successful staged publication admits recovery
+/// without a timer that would replay a permanent fault forever.
+const CAPTURE_FAILURE_CEILING: u64 = 3;
+const SCHEDULER_CAPTURE_ENVIRONMENT_PARAM: &str = "__schedulerCaptureEnvironment";
 
 fn manifest_object_count(
     row: &engram_store::GenerationRow,
@@ -979,43 +991,59 @@ struct EngramState {
     in_flight_ops: std::sync::Mutex<std::collections::HashMap<u64, (String, std::time::Instant)>>,
 }
 
-/// Whether a declared database entry names a file with no content.
+/// Render the failure loop's durable cost and cadence.
 ///
-/// A module can be enrolled, its descriptor valid, its capture successful and
-/// its manifest entry legitimate, while the file it names holds nothing --
-/// engram's own integrity gate certifies an empty database, because
-/// `PRAGMA integrity_check` answers "is this corrupt" and an empty file is not
-/// corrupt. That is a true answer to a question nobody asked, and it leaves
-/// "never populated" and "populated and captured" indistinguishable on the
-/// status surface. A 0-byte store superseded by a rename sat enrolled and
-/// unnoticed until an owner audited it by hand.
-///
-/// Reported, never refused. An absent or unreadable PORTABLE path is fatal to
-/// the whole fleet capture by design, so a refusal here would take every
-/// module's backup down for the seconds-to-minutes a freshly initialised store
-/// is legitimately empty -- a fleet-wide outage on a routine event, to prevent
-/// a false belief about one store.
-///
-/// Size only, and deliberately: opening a WAL database read-only CREATES its
-/// `-wal` companion, so an open from this read path would manufacture the very
-/// file the capture-time companion guard looks for. A status read must not
-/// change what a later capture decides. The cost is that this sees a 0-byte
-/// husk but not a database holding a header and no tables; the husk is the
-/// case that occurs, and a check that cannot fire is worse than a narrow one.
-///
-/// `None` when the entry names no single file (a filetree) or the size cannot
-/// be read, so unmeasured stays distinguishable from measured-and-empty.
+/// Averages use only attempts whose cost was measured; `measuredAttempts` makes
+/// partial coverage explicit. Cadence spans every failure in the streak because
+/// it is a property of the scheduler loop. With fewer than two failures, cadence
+/// and hourly rates remain absent rather than inventing a configured interval.
+fn capture_standing_cost(row: &engram_store::CaptureAttemptRow) -> serde_json::Value {
+    let cadence_seconds = row.streak_started_at.and_then(|started_at| {
+        let intervals = row.consecutive_failures.checked_sub(1)?;
+        (intervals > 0).then(|| row.attempted_at.saturating_sub(started_at) / intervals)
+    });
+    let average = |total: Option<u64>| {
+        total.and_then(|total| (row.measured_attempts > 0).then(|| total / row.measured_attempts))
+    };
+    let bytes_read_per_attempt = average(row.streak_bytes_read);
+    let bytes_written_per_attempt = average(row.streak_bytes_written);
+    let hourly_rate = |bytes: Option<u64>| {
+        bytes.zip(cadence_seconds).and_then(|(bytes, cadence)| {
+            (cadence > 0).then(|| {
+                let per_hour = (u128::from(bytes) * 60 * 60) / u128::from(cadence);
+                u64::try_from(per_hour).unwrap_or(u64::MAX)
+            })
+        })
+    };
+    json!({
+        "state": if row.consecutive_failures >= CAPTURE_FAILURE_CEILING {
+            "halted"
+        } else if row.consecutive_failures > 0 {
+            "retrying"
+        } else if row.recovered_at.is_some() {
+            "recovered"
+        } else {
+            "idle"
+        },
+        "failureCeiling": CAPTURE_FAILURE_CEILING,
+        "attemptsSinceSuccess": row.consecutive_failures,
+        "firstFailureAt": row.streak_started_at,
+        "cadenceSeconds": cadence_seconds,
+        "measuredAttempts": row.measured_attempts,
+        "bytesReadPerAttempt": bytes_read_per_attempt,
+        "bytesWrittenPerAttempt": bytes_written_per_attempt,
+        "bytesReadPerHour": hourly_rate(bytes_read_per_attempt),
+        "bytesWrittenPerHour": hourly_rate(bytes_written_per_attempt),
+        "lastAttemptBytesRead": row.last_bytes_read,
+        "lastAttemptBytesWritten": row.last_bytes_written,
+    })
+}
+
 /// How a capture outcome should read on the status surface.
 ///
-/// Exhaustive over the codes `backup_run_inner` can return, so adding an eighth
-/// refuses to compile until someone decides its class. A hand-maintained list of
-/// "codes that mean halted" is the same category-alarm-wired-to-a-subset defect
-/// that let a dedup refusal report `captureRefusal: null` for eleven hours.
-///
-/// The default arm FAILS TOWARD ALARM. An unclassified code renders as halted,
-/// never as routine: an unknown code reading as routine is precisely the
-/// eleven-hour failure reborn, while one reading as alarming gets triaged once
-/// and classified forever.
+/// The default arm fails toward alarm. An unclassified code renders as halted,
+/// never as routine: an unknown code reading as routine is precisely the silent
+/// failure this classification exists to prevent.
 fn capture_outcome_class(code: &str) -> &'static str {
     match code {
         // The loop ran and had nothing to do. Not a refusal; its TIMESTAMP is
@@ -1026,7 +1054,8 @@ fn capture_outcome_class(code: &str) -> &'static str {
         // Configuration, not failure: the module cannot capture until an
         // operator acts, and it will not start on its own.
         "not_enrolled" | "no_storage" => "unconfigured",
-        // Real halts: captures stop and stay stopped without intervention.
+        // Real failures: repeated scheduler attempts are bounded and reported as
+        // halted until a successful capture or recovery witness clears the circuit.
         "capture_failed"
         | "dedup_map_unreadable"
         | "manifest_reference_budget"
@@ -1101,20 +1130,20 @@ fn persist_dedup_map(
     map_ctx: &engram_core::envelope::ObjectContext,
     map_nonce: &[u8; 24],
     map_body: Option<Vec<u8>>,
-) {
+) -> Option<u64> {
     let Some(map_body) = map_body else {
         eprintln!(
             "engram: dedup map not persisted: it could not be serialized; the next \
              capture must rebuild it from the published manifest"
         );
-        return;
+        return None;
     };
     let Some(map_bmk) = ks.bmk_for_epoch(0) else {
         eprintln!(
             "engram: dedup map not persisted: the keystore holds no epoch-0 base key; \
              the next capture must rebuild it from the published manifest"
         );
-        return;
+        return None;
     };
     let body_len = map_body.len();
     // CHUNKED, because the map is one row BY SCHEMA and that is a ceiling rather
@@ -1154,9 +1183,22 @@ fn persist_dedup_map(
              the published manifest, which for PageDb entries requires reading slabs that may \
              exist only in the cloud"
         );
+        None
+    } else {
+        Some(
+            sealed
+                .iter()
+                .fold(0u64, |total, wire| total.saturating_add(wire.len() as u64)),
+        )
     }
 }
 
+/// Whether a declared database entry names a file with no content.
+///
+/// Reported, never refused. Size is used deliberately: opening a WAL database
+/// read-only can create its `-wal` companion, so this status path must not open
+/// the database and change what capture later observes. `None` means the entry
+/// has no single database file or its size cannot be measured.
 fn declared_store_is_empty(
     data_dir: &std::path::Path,
     entry: &engram_core::catalog::PlannedEntry,
@@ -1215,18 +1257,31 @@ impl EngramState {
             .unwrap_or_else(|| "none".into());
         // Degraded rather than Failing: the module is healthy and the work is
         // stopped, which is the supervisor's "report, do not restart" case.
-        // Restarting would not clear the backlog and would abandon a capture.
-        let (status, halt_detail) = if snap.capture_halted {
+        // Do not restart the module: staged-generation backpressure and the
+        // repeated-failure circuit are durable, while a restart can interrupt
+        // publication or another operation already in progress.
+        let mut halt_reasons = Vec::new();
+        if snap.capture_halted {
+            halt_reasons.push(format!(
+                "{} staged generations await publish; backpressure cap \
+                 {BACKPRESSURE_CAPTURE_LIMIT}",
+                snap.staged_unpublished
+            ));
+        }
+        if snap.capture_failure_halted {
+            halt_reasons.push(format!(
+                "{} consecutive capture failures reached ceiling \
+                 {CAPTURE_FAILURE_CEILING}",
+                snap.capture_failure_count
+            ));
+        }
+        let (status, halt_detail) = if halt_reasons.is_empty() {
+            (HealthStatus::Ok, String::new())
+        } else {
             (
                 HealthStatus::Degraded,
-                format!(
-                    " capture=HALTED ({} staged generations await publish; \
-                     backpressure cap {BACKPRESSURE_CAPTURE_LIMIT})",
-                    snap.staged_unpublished
-                ),
+                format!(" capture=HALTED ({})", halt_reasons.join("; ")),
             )
-        } else {
-            (HealthStatus::Ok, String::new())
         };
         // A stale gauge under a bare `ok` is the silent form of this surface:
         // `ok` answers "is the process alive and answering", while the snapshot
@@ -1254,7 +1309,10 @@ impl EngramState {
             "enrolled": snap.enrolled,
             "capturesRunning": captures_running,
             "stagedUnpublished": snap.staged_unpublished,
-            "captureHalted": snap.capture_halted,
+            "captureHalted": snap.capture_halted || snap.capture_failure_halted,
+            "captureBackpressureHalted": snap.capture_halted,
+            "captureFailureCeilingReached": snap.capture_failure_halted,
+            "captureConsecutiveFailures": snap.capture_failure_count,
             // How stale the counters above are. A long publish holds them
             // at their pre-run values, so a large age means "ask
             // backup.status", not "nothing is happening".
@@ -1296,15 +1354,23 @@ impl EngramState {
             .as_ref()
             .and_then(|store| store.generation_stats().ok())
             .unwrap_or_default();
+        let capture_failure_count = self
+            .store
+            .as_ref()
+            .and_then(|store| store.capture_attempt().ok().flatten())
+            .map(|attempt| attempt.consecutive_failures)
+            .unwrap_or(0);
         let snapshot = HealthSnapshot {
             enrolled,
             staged: stats.staged,
             staged_unpublished: stats.staged_unpublished,
             last_published: stats.last_published,
             cloud_configured: cloud_configured(&json!({})),
-            // Same threshold the scheduler gates on, from the same constant,
-            // so the report cannot drift from the behaviour it describes.
+            // Both values are read here, off the health lane. The probe itself
+            // remains a cache/atomic-only operation under its five-second bound.
             capture_halted: stats.staged_unpublished >= BACKPRESSURE_CAPTURE_LIMIT,
+            capture_failure_halted: capture_failure_count >= CAPTURE_FAILURE_CEILING,
+            capture_failure_count,
             computed_at: Some(std::time::Instant::now()),
         };
         if let Ok(mut guard) = self.health_cache.write() {
@@ -1613,17 +1679,28 @@ impl EngramState {
             .as_ref()
             .and_then(|store| store.capture_attempt().ok().flatten())
             .map(|row| {
-                let class = row
-                    .outcome_code
-                    .as_deref()
-                    .map(capture_outcome_class)
-                    .unwrap_or("ok");
+                let class = if row.recovered_at.is_some() && row.consecutive_failures == 0 {
+                    "recovered"
+                } else {
+                    row.outcome_code
+                        .as_deref()
+                        .map(capture_outcome_class)
+                        .unwrap_or("ok")
+                };
+                let standing_cost = capture_standing_cost(&row);
                 json!({
                     "class": class,
                     "code": row.outcome_code,
                     "detail": row.detail,
                     "attemptedAt": row.attempted_at,
                     "consecutiveFailures": row.consecutive_failures,
+                    "failurePhase": row.failure_phase,
+                    "recoveredAt": row.recovered_at,
+                    "recoveryReason": row.recovery_reason,
+                    // Accumulated cost for the current consecutive-failure streak
+                    // remains between attempts. It is never replaced by a zero
+                    // that could make an ongoing expensive failure look harmless.
+                    "standingCost": standing_cost,
                     // NULL when no run is in flight. Present means a run is
                     // executing NOW and the outcome fields above describe the
                     // PREVIOUS attempt -- without this a reader cannot tell a
@@ -8580,8 +8657,9 @@ impl EngramState {
         // released. A match arm would drop the guard at its own end and leave both
         // unguarded.
         let guard = RunGuard::acquire(self, RunKind::Backup);
+        let mut capture_cost = None;
         let result = match &guard {
-            Ok(_) => self.backup_run_inner(params),
+            Ok(_) => self.backup_run_inner(params, &mut capture_cost),
             Err(refusal) => Err(refusal.clone()),
         };
         // Every capture that acquired the guard is latched HERE, at the one line
@@ -8602,7 +8680,18 @@ impl EngramState {
                 Ok(_) => (None, None),
                 Err((code, message)) => (Some(code.as_str()), Some(message.as_str())),
             };
-            if let Err(error) = store.record_capture_attempt(code, detail) {
+            let cost = capture_cost.map(|cost: engram_core::staging::CaptureCost| {
+                engram_store::CaptureAttemptCost {
+                    bytes_read: cost.source_bytes_read,
+                    bytes_written: cost.local_bytes_written,
+                }
+            });
+            let environment = params[SCHEDULER_CAPTURE_ENVIRONMENT_PARAM]
+                .as_str()
+                .and_then(hex_to_32);
+            if let Err(error) =
+                store.record_capture_attempt_with_cost(code, detail, cost, environment)
+            {
                 // The attempt outcome is the report; failing to RECORD it must
                 // not replace it, or a store blip turns a real refusal into a
                 // different error and the operator chases the wrong one.
@@ -8683,6 +8772,7 @@ impl EngramState {
     fn backup_run_inner(
         &self,
         params: &serde_json::Value,
+        capture_cost: &mut Option<engram_core::staging::CaptureCost>,
     ) -> Result<serde_json::Value, (String, String)> {
         if self.enrollment().is_none() {
             return Err(("not_enrolled".into(), "run engram.enroll first".into()));
@@ -9008,7 +9098,16 @@ impl EngramState {
             for (entry_id, reason) in one.skipped {
                 journal.skipped.insert(entry_id, reason);
             }
+            journal.capture_cost.merge(one.capture_cost);
         }
+        // Only a completed fleet walk is a measurement. A partial journal would
+        // understate an attempt that failed after writing an unreturned module.
+        if let Some(cost) = capture_cost.as_mut() {
+            cost.merge(journal.capture_cost);
+        } else {
+            *capture_cost = Some(journal.capture_cost);
+        }
+        let _ = store.record_capture_phase("sealing_manifest");
         let projected_manifest_references = engram_core::staging::journal_reference_count(&journal);
         if projected_manifest_references > reference_plan.reference_budget {
             return Err((
@@ -9195,6 +9294,11 @@ impl EngramState {
         // including it keeps the numerator and denominator on the same wire
         // byte basis when the publication is fully novel. An incomplete
         // reused-object inventory stays explicitly unknown.
+        if let Some(cost) = capture_cost.as_mut() {
+            cost.local_bytes_written = cost
+                .local_bytes_written
+                .saturating_add(manifest_wire.len() as u64);
+        }
         if staged_accounting_complete {
             staged_bytes = staged_bytes.saturating_add(manifest_wire.len() as u64);
         } else {
@@ -9208,7 +9312,7 @@ impl EngramState {
         // 4. only then may the SQLite row make this generation selectable.
         // Future staged artifacts must join the additional-object list below,
         // before the shared barrier, rather than adding another fsync sequence.
-        let seq = commit_generation_after_staging_barrier(
+        let (seq, journal_bytes) = commit_generation_after_staging_barrier(
             &staging,
             &journal,
             &mut mint,
@@ -9226,6 +9330,9 @@ impl EngramState {
                 )
             },
         )?;
+        if let Some(cost) = capture_cost.as_mut() {
+            cost.local_bytes_written = cost.local_bytes_written.saturating_add(journal_bytes);
+        }
         staging_cleanup.disarm();
 
         // Warm the dedup map with this generation's entries and seal it
@@ -9256,14 +9363,18 @@ impl EngramState {
         // needs slab BYTES, which after the predecessor sweep live only in the
         // cloud. That is the eleven-hour halt, and its only trace was an empty
         // table.
-        persist_dedup_map(
+        if let Some(map_bytes) = persist_dedup_map(
             store,
             &ks,
             map_object_id,
             &map_ctx,
             &map_nonce,
             Some(map_body),
-        );
+        ) {
+            if let Some(cost) = capture_cost.as_mut() {
+                cost.local_bytes_written = cost.local_bytes_written.saturating_add(map_bytes);
+            }
+        }
 
         // Upload set = staged chunks that missed the map + the sealed
         // manifest; pins = map hits (the cloud half consumes both).
@@ -9333,7 +9444,7 @@ impl EngramState {
                     "engram: stale dedup plan; recapturing (attempt {attempt}/{}): {message}",
                     MAX_CONSECUTIVE_STALE_DEDUP_SELF_HEALS
                 );
-                return self.backup_run_inner(&retry_params);
+                return self.backup_run_inner(&retry_params, capture_cost);
             }
             Err(error) => return Err(publish_phase_error(error)),
         };
@@ -10934,7 +11045,7 @@ impl EngramState {
         };
         let mut map_nonce = [0u8; 24];
         getrandom::getrandom(&mut map_nonce).expect("OS CSPRNG");
-        persist_dedup_map(store, ks, map_object_id, &map_ctx, &map_nonce, map_body);
+        let _ = persist_dedup_map(store, ks, map_object_id, &map_ctx, &map_nonce, map_body);
         DedupRebuildOutcome::Resolved(dedup)
     }
 
@@ -12817,6 +12928,162 @@ async fn drain_staged_backlog(
     }
 }
 
+fn hash_capture_path_identity(hasher: &mut blake3::Hasher, path: &std::path::Path) {
+    hasher.update(path.to_string_lossy().as_bytes());
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            let kind = if metadata.file_type().is_file() {
+                b"file".as_slice()
+            } else if metadata.file_type().is_dir() {
+                b"dir".as_slice()
+            } else if metadata.file_type().is_symlink() {
+                b"symlink".as_slice()
+            } else {
+                b"other".as_slice()
+            };
+            hasher.update(kind);
+            hasher.update(&[u8::from(metadata.permissions().readonly())]);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                hasher.update(&metadata.dev().to_le_bytes());
+                hasher.update(&metadata.ino().to_le_bytes());
+                hasher.update(&metadata.mode().to_le_bytes());
+            }
+        }
+        Err(error) => {
+            hasher.update(format!("missing:{:?}", error.kind()).as_bytes());
+        }
+    }
+}
+
+fn hash_capture_plan_environment(
+    hasher: &mut blake3::Hasher,
+    plan: &engram_core::catalog::CapturePlan,
+    data_root: &std::path::Path,
+) {
+    hasher.update(format!("{plan:?}").as_bytes());
+    for entry in &plan.include {
+        let root = match entry.root {
+            engram_core::catalog::EntryRoot::Data => Some(data_root.to_path_buf()),
+            engram_core::catalog::EntryRoot::ConfigHome => config::config_home(),
+        };
+        match root {
+            Some(root) => hash_capture_path_identity(hasher, &root.join(&entry.rel_path)),
+            None => {
+                hasher.update(b"config-home-unavailable");
+            }
+        }
+    }
+}
+
+/// Cheap event witness for a tripped scheduler circuit. It deliberately excludes
+/// length and mtime: a permanently broken growing database must not re-arm the
+/// loop merely because its contents keep changing. Descriptor bytes, executable
+/// identity, source existence/type/permissions, and atomic replacement identity
+/// do change when the conditions that can repair capture change.
+fn capture_environment_token(state: &EngramState, params: &serde_json::Value) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+    match std::env::current_exe() {
+        Ok(executable) => hash_capture_path_identity(&mut hasher, &executable),
+        Err(error) => {
+            hasher.update(format!("executable-unavailable:{error:?}").as_bytes());
+        }
+    }
+
+    match (
+        params["descriptorPath"].as_str(),
+        params["sourceRoot"].as_str(),
+    ) {
+        (Some(descriptor_path), Some(source_root)) => {
+            let descriptor_path = std::path::Path::new(descriptor_path);
+            hasher.update(descriptor_path.to_string_lossy().as_bytes());
+            match std::fs::read(descriptor_path) {
+                Ok(descriptor) => {
+                    hasher.update(&descriptor);
+                    if let Ok(text) = std::str::from_utf8(&descriptor) {
+                        if let Ok(plan) = engram_core::catalog::plan(text) {
+                            hash_capture_plan_environment(
+                                &mut hasher,
+                                &plan,
+                                std::path::Path::new(source_root),
+                            );
+                        }
+                    }
+                }
+                Err(error) => {
+                    hasher.update(format!("descriptor-unavailable:{:?}", error.kind()).as_bytes());
+                }
+            }
+        }
+        (None, None) => {
+            let data_home = state.keystore.as_ref().and_then(|keystore| {
+                keystore
+                    .data_dir()
+                    .parent()
+                    .map(std::path::Path::to_path_buf)
+            });
+            match data_home {
+                Some(data_home) => {
+                    let discovery = fleet::discover(&data_home);
+                    if let Some(error) = discovery.error {
+                        hasher.update(error.as_bytes());
+                    }
+                    for module in discovery.modules {
+                        match module {
+                            fleet::ModuleCatalog::Enrolled {
+                                module_id,
+                                data_dir,
+                                plan,
+                            } => {
+                                hasher.update(module_id.as_bytes());
+                                hash_capture_plan_environment(&mut hasher, &plan, &data_dir);
+                            }
+                            fleet::ModuleCatalog::NotEnrolled { module_id, stores } => {
+                                hasher.update(module_id.as_bytes());
+                                hasher.update(&(stores as u64).to_le_bytes());
+                            }
+                            fleet::ModuleCatalog::Invalid { module_id, error } => {
+                                hasher.update(module_id.as_bytes());
+                                hasher.update(error.as_bytes());
+                            }
+                        }
+                    }
+                }
+                None => {
+                    hasher.update(b"fleet-data-home-unavailable");
+                }
+            }
+        }
+        _ => {
+            hasher.update(b"invalid-explicit-capture-parameters");
+        }
+    }
+    *hasher.finalize().as_bytes()
+}
+
+fn capture_failure_ceiling_reached(state: &EngramState) -> bool {
+    state
+        .store
+        .as_ref()
+        .and_then(|store| store.capture_attempt().ok().flatten())
+        .is_some_and(|attempt| attempt.consecutive_failures >= CAPTURE_FAILURE_CEILING)
+}
+
+fn capture_failure_gate_holds(state: &EngramState, environment: [u8; 32]) -> bool {
+    state
+        .store
+        .as_ref()
+        .and_then(|store| store.capture_attempt().ok().flatten())
+        .is_some_and(|attempt| {
+            attempt.consecutive_failures >= CAPTURE_FAILURE_CEILING
+                && attempt
+                    .attempt_environment
+                    .is_some_and(|previous| previous == environment)
+        })
+}
+
 async fn capture_scheduler_tick<F>(
     state: Arc<EngramState>,
     inputs: &engram_core::scheduler::SchedulerInputs,
@@ -12843,16 +13110,33 @@ async fn capture_scheduler_tick<F>(
                 engram_core::scheduler::upload_gate(inputs),
                 engram_core::scheduler::UploadGate::Upload
             );
+            // Build the filesystem-only environment witness before minting a
+            // worker token. A tripped capture circuit must stop the whole attempt,
+            // not exchange one expensive loop for a five-minute network preflight.
+            let mut params = capture_params(network_upload);
+            let environment = capture_environment_token(&state, &params);
+            params[SCHEDULER_CAPTURE_ENVIRONMENT_PARAM] = json!(hex32(&environment));
+            if capture_failure_gate_holds(&state, environment) {
+                eprintln!(
+                    "engram scheduler: capture=HALTED after {} consecutive failures; \
+                     no capture work will run until the executable, capture contract, or \
+                     source identity/availability changes, or staged publication recovers",
+                    CAPTURE_FAILURE_CEILING
+                );
+                state.refresh_health_cache();
+                return;
+            }
             let upload = network_upload
                 && cloud_target(&json!({}))
                     .zip(state.enrollment())
                     .is_some_and(|(target, ks)| target.ensure_worker_token(&ks).is_ok());
+            if !upload {
+                params["stageOnly"] = json!(true);
+            }
             let run_state = Arc::clone(&state);
             // backup_run performs blocking filesystem and network work, so run
             // it on Tokio's blocking pool rather than the async runtime.
-            let outcome =
-                tokio::task::spawn_blocking(move || run_state.backup_run(&capture_params(upload)))
-                    .await;
+            let outcome = tokio::task::spawn_blocking(move || run_state.backup_run(&params)).await;
             match outcome {
                 Ok(Ok(r)) => {
                     eprintln!(
@@ -12884,7 +13168,12 @@ async fn capture_scheduler_tick<F>(
                 }
                 Ok(Err((code, msg))) => {
                     eprintln!("engram scheduler: capture failed [{code}]: {msg}");
-                    log_cloud_quota(&state);
+                    // CloudTarget owns a blocking reqwest runtime. Construct and
+                    // drop it on the blocking pool; dropping it on this async task
+                    // panics and would kill the scheduler after a capture failure.
+                    let quota_state = Arc::clone(&state);
+                    let _ =
+                        tokio::task::spawn_blocking(move || log_cloud_quota(&quota_state)).await;
                 }
                 Err(join) => eprintln!("engram scheduler: capture panicked: {join}"),
             }
@@ -12953,6 +13242,7 @@ impl SchedulerGuardPriority {
         inputs: &engram_core::scheduler::SchedulerInputs,
         staged_backlog: u64,
         can_publish: bool,
+        capture_failure_blocked: bool,
     ) -> Option<SchedulerGuardClaim> {
         let backlog_changed = staged_backlog != self.observed_staged_backlog;
         self.observed_staged_backlog = staged_backlog;
@@ -12971,7 +13261,8 @@ impl SchedulerGuardPriority {
             return Some(SchedulerGuardClaim::Publish);
         }
 
-        let capture_admissible = staged_backlog < BACKPRESSURE_CAPTURE_LIMIT;
+        let capture_admissible =
+            staged_backlog < BACKPRESSURE_CAPTURE_LIMIT && !capture_failure_blocked;
         if capture_will_run(inputs) && capture_admissible {
             return Some(SchedulerGuardClaim::Capture);
         }
@@ -13163,7 +13454,13 @@ async fn scheduler_loop_with_params(
                 }
             }
         };
-        let guard_claim = guard_priority.claim(&inputs, staged_backlog, can_publish);
+        let capture_failure_blocked = capture_failure_ceiling_reached(&state);
+        let guard_claim = guard_priority.claim(
+            &inputs,
+            staged_backlog,
+            can_publish,
+            capture_failure_blocked,
+        );
         if let Some(claim) = guard_claim {
             eprintln!(
                 "engram scheduler: GC inventory slice deferred -- {} holds guard priority; \
@@ -15781,7 +16078,7 @@ mod tests {
             wire_cap(ObjectType::DedupMap)
         );
 
-        persist_dedup_map(store, &ks, [5u8; 16], &ctx, &[0u8; 24], Some(body));
+        let _ = persist_dedup_map(store, &ks, [5u8; 16], &ctx, &[0u8; 24], Some(body));
 
         let (_id, chunks, _digest) = store
             .get_dedup_map_chunks()
@@ -15821,7 +16118,7 @@ mod tests {
         };
 
         // Control: a body under the cap persists.
-        persist_dedup_map(
+        let _ = persist_dedup_map(
             store,
             &ks,
             [3u8; 16],
@@ -15846,7 +16143,7 @@ mod tests {
             seed ^= seed << 17;
             *byte = seed as u8;
         }
-        persist_dedup_map(store, &ks, [4u8; 16], &ctx, &[0u8; 24], Some(oversized));
+        let _ = persist_dedup_map(store, &ks, [4u8; 16], &ctx, &[0u8; 24], Some(oversized));
 
         // The capture must still be able to proceed: no panic, no poisoned
         // store, and the previous map is left intact rather than half-written.
@@ -15920,6 +16217,223 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
+    #[test]
+    fn standing_capture_cost_preserves_absence_zero_and_between_attempt_rate() {
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        let store = state.store.as_ref().unwrap();
+
+        store
+            .record_capture_attempt(Some("capture_failed"), Some("not metered"))
+            .unwrap();
+        let unmeasured = state.status(&json!({}));
+        assert_eq!(
+            unmeasured["captureAttempt"]["standingCost"]["bytesReadPerAttempt"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            unmeasured["captureAttempt"]["standingCost"]["bytesWrittenPerAttempt"],
+            serde_json::Value::Null
+        );
+
+        store.record_capture_attempt(None, None).unwrap();
+        store
+            .record_capture_attempt_with_cost(
+                Some("capture_failed"),
+                Some("metered zero"),
+                Some(engram_store::CaptureAttemptCost {
+                    bytes_read: 0,
+                    bytes_written: 0,
+                }),
+                Some([1; 32]),
+            )
+            .unwrap();
+        let measured_zero = state.status(&json!({}));
+        assert_eq!(
+            measured_zero["captureAttempt"]["standingCost"]["bytesReadPerAttempt"],
+            json!(0)
+        );
+        assert_eq!(
+            measured_zero["captureAttempt"]["standingCost"]["bytesWrittenPerAttempt"],
+            json!(0)
+        );
+
+        store.record_capture_attempt(None, None).unwrap();
+        for detail in ["first", "second"] {
+            store
+                .record_capture_attempt_with_cost(
+                    Some("capture_failed"),
+                    Some(detail),
+                    Some(engram_store::CaptureAttemptCost {
+                        bytes_read: 100,
+                        bytes_written: 300,
+                    }),
+                    Some([2; 32]),
+                )
+                .unwrap();
+            if detail == "first" {
+                std::thread::sleep(std::time::Duration::from_millis(1_100));
+            }
+        }
+        let between_attempts = state.status(&json!({}));
+        let standing = between_attempts["captureAttempt"]["standingCost"].clone();
+        assert_eq!(standing["state"], "retrying");
+        assert_eq!(standing["attemptsSinceSuccess"], 2);
+        assert_eq!(standing["bytesReadPerAttempt"], 100);
+        assert_eq!(standing["bytesWrittenPerAttempt"], 300);
+        assert!(standing["cadenceSeconds"]
+            .as_u64()
+            .is_some_and(|value| value >= 1));
+        assert!(standing["bytesReadPerHour"]
+            .as_u64()
+            .is_some_and(|value| value > 0));
+        assert!(standing["bytesWrittenPerHour"]
+            .as_u64()
+            .is_some_and(|value| value > 0));
+
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let still_between = state.status(&json!({}));
+        assert_eq!(
+            still_between["captureAttempt"]["standingCost"], standing,
+            "the loop's standing rate must not disappear or fall to zero between attempts"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn scheduler_failure_ceiling_stops_capture_until_environment_recovers() {
+        let (path, state, source, valid_descriptor) = backup_test_fixture();
+        let missing_descriptor = path.join("temporarily-missing-catalog.json");
+        let valid_descriptor_bytes = std::fs::read(&valid_descriptor).unwrap();
+        let state = Arc::new(state);
+        let mut upload_progress = StagedUploadProgress::default();
+
+        for _ in 0..CAPTURE_FAILURE_CEILING {
+            let descriptor = missing_descriptor.clone();
+            let source = source.clone();
+            capture_scheduler_tick(
+                Arc::clone(&state),
+                &due_capture_inputs(),
+                false,
+                &mut upload_progress,
+                move |_| {
+                    json!({
+                        "descriptorPath": descriptor,
+                        "sourceRoot": source,
+                        "captureOnly": true,
+                    })
+                },
+            )
+            .await;
+        }
+        let capture_acquisitions = || {
+            state
+                .run_acquisitions
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|kind| **kind == RunKind::Backup)
+                .count()
+        };
+        assert_eq!(capture_acquisitions(), CAPTURE_FAILURE_CEILING as usize);
+        assert_eq!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .capture_attempt()
+                .unwrap()
+                .unwrap()
+                .consecutive_failures,
+            CAPTURE_FAILURE_CEILING
+        );
+
+        let descriptor = missing_descriptor.clone();
+        let source_for_halted_tick = source.clone();
+        capture_scheduler_tick(
+            Arc::clone(&state),
+            &due_capture_inputs(),
+            false,
+            &mut upload_progress,
+            move |_| {
+                json!({
+                    "descriptorPath": descriptor,
+                    "sourceRoot": source_for_halted_tick,
+                    "captureOnly": true,
+                })
+            },
+        )
+        .await;
+        assert_eq!(
+            capture_acquisitions(),
+            CAPTURE_FAILURE_CEILING as usize,
+            "an exhausted scheduler circuit must perform no further capture work"
+        );
+        assert_eq!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .generation_stats()
+                .unwrap()
+                .staged,
+            0,
+            "the halted tick must not stage a generation"
+        );
+
+        // Recovery is event-driven, not timer-driven: the descriptor becoming
+        // available changes the durable environment witness and admits one probe.
+        std::fs::write(&missing_descriptor, valid_descriptor_bytes).unwrap();
+        let descriptor = missing_descriptor.clone();
+        let source_for_recovery = source.clone();
+        capture_scheduler_tick(
+            Arc::clone(&state),
+            &due_capture_inputs(),
+            false,
+            &mut upload_progress,
+            move |_| {
+                json!({
+                    "descriptorPath": descriptor,
+                    "sourceRoot": source_for_recovery,
+                    "captureOnly": true,
+                })
+            },
+        )
+        .await;
+        assert_eq!(
+            capture_acquisitions(),
+            CAPTURE_FAILURE_CEILING as usize + 1,
+            "a changed environment must admit an automatic recovery capture"
+        );
+        assert_eq!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .generation_stats()
+                .unwrap()
+                .staged,
+            1
+        );
+        assert_eq!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .capture_attempt()
+                .unwrap()
+                .unwrap()
+                .consecutive_failures,
+            0,
+            "the successful recovery probe resets the streak"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
     /// A capture that RUNS on this tick must not be parked behind the GC walk --
     /// and a decision that runs nothing must not park the walk either.
     ///
@@ -15947,7 +16461,7 @@ mod tests {
             event_trigger_pending: false,
         };
         let claim = |inputs: &engram_core::scheduler::SchedulerInputs, staged_backlog| {
-            SchedulerGuardPriority::default().claim(inputs, staged_backlog, false)
+            SchedulerGuardPriority::default().claim(inputs, staged_backlog, false, false)
         };
 
         // ARM 1 -- Idle. CONTROL: no capture due, the walk runs. Without this
@@ -16336,7 +16850,7 @@ mod tests {
             "migration and scheduler must account progress to the same pass"
         );
         assert_eq!(
-            priority.claim(&base, 1, true),
+            priority.claim(&base, 1, true, false),
             Some(SchedulerGuardClaim::Publish),
             "new staged work must get an immediate publication attempt"
         );
@@ -16345,7 +16859,7 @@ mod tests {
                 now_ms: base.now_ms + tick * 5 * 60 * 1000,
                 ..base
             };
-            let claim = priority.claim(&inputs, 1, true);
+            let claim = priority.claim(&inputs, 1, true, false);
             assert!(
                 gc_walk_should_run(&inputs, claim, true),
                 "unchanged backlog must leave five-minute walk slice {tick} available"
@@ -16356,7 +16870,7 @@ mod tests {
             ..base
         };
         assert_eq!(
-            priority.claim(&hourly_retry, 1, true),
+            priority.claim(&hourly_retry, 1, true, false),
             Some(SchedulerGuardClaim::Publish),
             "persistent staged work must retry at the realistic hourly publish cadence"
         );
@@ -19543,12 +20057,16 @@ mod tests {
             ]}"#,
         )
         .unwrap();
+        let mut capture_cost = None;
         let run = state
-            .backup_run_inner(&json!({
-                "descriptorPath": descriptor,
-                "sourceRoot": source,
-                "captureOnly": true,
-            }))
+            .backup_run_inner(
+                &json!({
+                    "descriptorPath": descriptor,
+                    "sourceRoot": source,
+                    "captureOnly": true,
+                }),
+                &mut capture_cost,
+            )
             .unwrap();
         assert_eq!(run["pageDb"][0]["entry"], json!("page-test/db"));
         assert!(run["pageDb"][0]["runCount"].as_u64().unwrap() > 0);
@@ -20410,7 +20928,7 @@ mod tests {
         );
 
         std::fs::write(path.join(hex16(&manifest_id)), b"manifest").unwrap();
-        let sequence = commit_generation_after_staging_barrier(
+        let (sequence, journal_bytes) = commit_generation_after_staging_barrier(
             &staging,
             &journal,
             &mut mint,
@@ -20422,6 +20940,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sequence, 41);
+        assert!(
+            journal_bytes > 16,
+            "the encrypted journal bytes are counted"
+        );
         assert!(record_called.get());
         assert_eq!(staging.resume().unwrap(), journal);
 
@@ -23799,6 +24321,60 @@ mod tests {
             cloud.reservation_request_count(),
             2,
             "the drain must reserve the generation after the terminal one"
+        );
+
+        drop(state);
+        drop(cloud);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn exhausted_capture_ceiling_still_drains_a_staged_generation() {
+        let (path, state, cloud, publish, generation, pseudonym) = staged_sim_publication();
+        let store = state.store.as_ref().unwrap();
+        for attempt in 0..CAPTURE_FAILURE_CEILING {
+            store
+                .record_capture_attempt_with_cost(
+                    Some("capture_failed"),
+                    Some(&format!("seed failure {attempt}")),
+                    Some(engram_store::CaptureAttemptCost {
+                        bytes_read: 4_000,
+                        bytes_written: 12_000,
+                    }),
+                    Some([9; 32]),
+                )
+                .unwrap();
+        }
+        state.refresh_health_cache();
+        assert!(capture_failure_ceiling_reached(&state));
+        assert_eq!(state.health_report().2["captureHalted"], json!(true));
+        cloud.set_head(pseudonym, generation.commit_hash);
+
+        let state = Arc::new(state);
+        drain_staged_backlog(Arc::clone(&state), publish, None).await;
+
+        let published = state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation(Some(generation.device_seq))
+            .unwrap()
+            .unwrap();
+        assert!(
+            published.published,
+            "the capture circuit must never gate publication of completed staged work"
+        );
+        let attempt = state
+            .store
+            .as_ref()
+            .unwrap()
+            .capture_attempt()
+            .unwrap()
+            .unwrap();
+        assert_eq!(attempt.consecutive_failures, 0);
+        assert_eq!(
+            attempt.recovery_reason.as_deref(),
+            Some("staged_generation_published")
         );
 
         drop(state);
