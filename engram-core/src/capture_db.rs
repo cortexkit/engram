@@ -6,6 +6,7 @@
 //! and seals position-addressed whole regions. Both paths keep plaintext only
 //! in a private staging subdirectory and delete it before returning.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -14,14 +15,19 @@ use std::time::{Duration, Instant};
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OpenFlags};
 
+use crate::chunker::MAX_CHUNK;
+use crate::commit::MANIFEST_REFERENCE_BUDGET;
 use crate::dedup::{DedupMap, RegionColdReason, PAGE_DB_GEOMETRY_VERSION};
 use crate::staging::{
     ChunkRef, PageDbReuploadReason, PageDbStatus, StageError, StagedItem, Staging,
 };
-/// The format rejects an Item above 65,536 DataRefs. Refuse at 60,000 so
-/// fragmentation remains a named PageDb condition with ample manifest headroom,
-/// never a generic decoder or envelope-cap failure.
-pub const PAGE_DB_RUN_BUDGET: usize = 60_000;
+/// Compatibility budget for callers capturing one PageDb outside a fleet plan.
+/// Production fleet capture apportions the same 60,000-reference manifest budget
+/// across every PageDb entry after reserving references for other mechanisms.
+pub const PAGE_DB_RUN_BUDGET: usize = MANIFEST_REFERENCE_BUDGET;
+
+/// The strict decoder accepts at most 65,536 DataRefs in one Item.
+pub const PAGE_DB_ITEM_REFERENCE_LIMIT: usize = 1 << 16;
 
 #[derive(Debug)]
 pub enum DbCaptureError {
@@ -31,6 +37,17 @@ pub enum DbCaptureError {
     PageFragmentation {
         run_count: usize,
         run_budget: usize,
+    },
+    ManifestReferenceBudget {
+        projected: usize,
+        budget: usize,
+    },
+    PageDbCannotFitManifestBudget {
+        entry_id: String,
+        page_count: usize,
+        page_size: usize,
+        run_budget: usize,
+        minimum_run_count: usize,
     },
     /// A PageDb read transaction lets writers continue only in WAL mode;
     /// rollback-journal modes can block the owner's writer for the whole sweep.
@@ -146,6 +163,21 @@ struct PageSweep {
     read_transaction_hold: Duration,
 }
 
+/// Cheap PageDb shape read used before any page bytes are swept or staged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageDbSourceGeometry {
+    pub page_count: usize,
+    pub page_size: usize,
+}
+
+/// One entry's fleet-apportioned geometry projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlannedPageDbGeometry {
+    pub run_budget: usize,
+    pub projected_run_count: usize,
+    pub region_bytes: u64,
+}
+
 enum PageDbAttempt {
     Captured(PageDbCapture),
     Fragmented {
@@ -209,6 +241,49 @@ fn wal_companion_present(path: &Path) -> bool {
     let mut name = path.as_os_str().to_os_string();
     name.push("-wal");
     Path::new(&name).exists()
+}
+
+/// Read only the pager shape needed for fleet planning. This deliberately uses
+/// the same WAL and journal-mode guards as the later sweep, but it never reads a
+/// page body, hashes content, compresses, encrypts, or creates staging output.
+pub fn inspect_page_db_geometry(source_db: &Path) -> Result<PageDbSourceGeometry, DbCaptureError> {
+    if header_declares_wal(source_db) && !wal_companion_present(source_db) {
+        return Err(DbCaptureError::PageSweep(format!(
+            "{}: the -wal companion is absent, so this database would be read at its \
+             last checkpoint and silently omit every commit after it",
+            source_db.display()
+        )));
+    }
+
+    let mut connection = open_page_source(source_db)?;
+    let journal_mode: String = connection
+        .query_row("PRAGMA main.journal_mode", [], |row| row.get(0))
+        .map_err(|error| DbCaptureError::PageSweep(format!("read journal_mode: {error}")))?;
+    if !journal_mode.eq_ignore_ascii_case("wal") {
+        return Err(DbCaptureError::UnsupportedJournalMode(journal_mode));
+    }
+    let transaction = connection.transaction().map_err(|error| {
+        DbCaptureError::PageSweep(format!("BEGIN planning transaction: {error}"))
+    })?;
+    let page_size_i64: i64 = transaction
+        .query_row("PRAGMA main.page_size", [], |row| row.get(0))
+        .map_err(|error| DbCaptureError::PageSweep(format!("read page_size: {error}")))?;
+    let page_count_i64: i64 = transaction
+        .query_row("PRAGMA main.page_count", [], |row| row.get(0))
+        .map_err(|error| DbCaptureError::PageSweep(format!("read page_count: {error}")))?;
+    let page_size = usize::try_from(page_size_i64)
+        .ok()
+        .filter(|size| size.is_power_of_two() && (512..=65_536).contains(size))
+        .ok_or_else(|| DbCaptureError::PageSweep(format!("invalid page_size {page_size_i64}")))?;
+    let page_count = usize::try_from(page_count_i64)
+        .map_err(|_| DbCaptureError::PageSweep(format!("invalid page_count {page_count_i64}")))?;
+    transaction.commit().map_err(|error| {
+        DbCaptureError::PageSweep(format!("COMMIT planning transaction: {error}"))
+    })?;
+    Ok(PageDbSourceGeometry {
+        page_count,
+        page_size,
+    })
 }
 
 fn sweep_pages(source_db: &Path, image_path: &Path) -> Result<PageSweep, DbCaptureError> {
@@ -344,6 +419,12 @@ fn region_pages_for(page_count: usize, budget: usize) -> Option<usize> {
     page_count.div_ceil(budget).checked_next_power_of_two()
 }
 
+fn region_bytes_for(page_count: usize, page_size: usize, budget: usize) -> Option<u64> {
+    let pages = region_pages_for(page_count, budget)?;
+    let bytes = pages.checked_mul(page_size)?;
+    (bytes <= MAX_CHUNK).then_some(bytes as u64)
+}
+
 #[derive(Debug, Clone, Copy)]
 struct SelectedRegionGeometry {
     region_bytes: u64,
@@ -362,18 +443,16 @@ fn select_region_geometry(
     let established = match dedup.map(|map| map.region_geometry(entry_id)) {
         Some(Ok(geometry)) => geometry,
         Some(Err(RegionColdReason::Migration)) => {
-            let pages = region_pages_for(page_count, budget)?;
             return Some(SelectedRegionGeometry {
-                region_bytes: (pages as u64).checked_mul(page_size as u64)?,
+                region_bytes: region_bytes_for(page_count, page_size, budget)?,
                 full_reupload_reason: Some(PageDbReuploadReason::Migration),
                 repacked_sequentially: false,
                 prior_region_count: 0,
             });
         }
         Some(Err(RegionColdReason::NonConforming)) => {
-            let pages = region_pages_for(page_count, budget)?;
             return Some(SelectedRegionGeometry {
-                region_bytes: (pages as u64).checked_mul(page_size as u64)?,
+                region_bytes: region_bytes_for(page_count, page_size, budget)?,
                 full_reupload_reason: Some(PageDbReuploadReason::InvalidRegionMetadata),
                 repacked_sequentially: false,
                 prior_region_count: 0,
@@ -383,9 +462,8 @@ fn select_region_geometry(
     };
 
     let Some(established) = established else {
-        let pages = region_pages_for(page_count, budget)?;
         return Some(SelectedRegionGeometry {
-            region_bytes: (pages as u64).checked_mul(page_size as u64)?,
+            region_bytes: region_bytes_for(page_count, page_size, budget)?,
             full_reupload_reason: Some(PageDbReuploadReason::Cold),
             repacked_sequentially: false,
             prior_region_count: 0,
@@ -394,13 +472,12 @@ fn select_region_geometry(
 
     let established_pages = usize::try_from(established.region_bytes)
         .ok()
-        .filter(|bytes| bytes.is_multiple_of(page_size))
+        .filter(|bytes| *bytes <= MAX_CHUNK && bytes.is_multiple_of(page_size))
         .map(|bytes| bytes / page_size)
         .filter(|pages| pages.is_power_of_two());
     let Some(established_pages) = established_pages else {
-        let pages = region_pages_for(page_count, budget)?;
         return Some(SelectedRegionGeometry {
-            region_bytes: (pages as u64).checked_mul(page_size as u64)?,
+            region_bytes: region_bytes_for(page_count, page_size, budget)?,
             full_reupload_reason: Some(PageDbReuploadReason::InvalidRegionMetadata),
             repacked_sequentially: false,
             prior_region_count: 0,
@@ -418,16 +495,138 @@ fn select_region_geometry(
     // A geometry change already re-uploads the entry. Select for twice the
     // current page count so the next boundary is a full doubling away.
     let projected = page_count.checked_mul(2)?;
-    let pages = region_pages_for(projected, budget)?;
-    let selected_bytes = (pages as u64)
-        .checked_mul(page_size as u64)?
-        .max(established.region_bytes.checked_mul(2)?);
+    let projected_bytes = region_bytes_for(projected, page_size, budget)?;
+    let selected_bytes = projected_bytes.max(established.region_bytes.checked_mul(2)?);
+    if selected_bytes > MAX_CHUNK as u64 {
+        return None;
+    }
     Some(SelectedRegionGeometry {
         region_bytes: selected_bytes,
         full_reupload_reason: Some(PageDbReuploadReason::GeometryChange),
         repacked_sequentially: true,
         prior_region_count: 0,
     })
+}
+
+/// Apportion one generation's remaining reference budget in proportion to each
+/// PageDb's page count. Equal shares would grant small databases unnecessarily
+/// fine regions while forcing the largest database into coarse, high-amplification
+/// reuploads; proportional shares keep the target region size roughly uniform.
+/// A one-reference floor keeps small databases capturable. Leftover references
+/// go to the largest fractional remainders, which makes allocation deterministic
+/// and preserves the full budget.
+pub(crate) fn plan_page_db_geometries(
+    sources: &BTreeMap<String, PageDbSourceGeometry>,
+    reference_budget: usize,
+    dedup: Option<&DedupMap>,
+) -> Result<BTreeMap<String, PlannedPageDbGeometry>, DbCaptureError> {
+    if sources.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    if reference_budget < sources.len() {
+        return Err(DbCaptureError::ManifestReferenceBudget {
+            projected: sources.len(),
+            budget: reference_budget,
+        });
+    }
+
+    let total_pages: u128 = sources
+        .values()
+        .map(|source| source.page_count as u128)
+        .sum();
+    let distributable = reference_budget - sources.len();
+    let mut allocations = BTreeMap::new();
+    let mut remainders = Vec::with_capacity(sources.len());
+    let mut allocated = 0usize;
+    for (entry_id, source) in sources {
+        let product = (distributable as u128) * (source.page_count as u128);
+        let (weighted, remainder) = match product.checked_div(total_pages) {
+            Some(weighted) => (weighted as usize, product - weighted * total_pages),
+            None => (0usize, 0u128),
+        };
+        let share = 1usize.checked_add(weighted).ok_or_else(|| {
+            DbCaptureError::PageSweep("PageDb reference allocation overflow".into())
+        })?;
+        allocated = allocated.checked_add(share).ok_or_else(|| {
+            DbCaptureError::PageSweep("PageDb reference allocation overflow".into())
+        })?;
+        allocations.insert(entry_id.clone(), share);
+        remainders.push((entry_id.clone(), remainder));
+    }
+    remainders.sort_by(|(left_id, left), (right_id, right)| {
+        right.cmp(left).then_with(|| left_id.cmp(right_id))
+    });
+    let unallocated = reference_budget.checked_sub(allocated).ok_or_else(|| {
+        DbCaptureError::PageSweep("PageDb reference allocation exceeded its budget".into())
+    })?;
+    for (entry_id, _) in remainders.into_iter().take(unallocated) {
+        *allocations
+            .get_mut(&entry_id)
+            .expect("allocation and remainder keys are identical") += 1;
+    }
+
+    let mut planned = BTreeMap::new();
+    for (entry_id, source) in sources {
+        let run_budget = allocations[entry_id].min(PAGE_DB_ITEM_REFERENCE_LIMIT);
+        if source.page_count == 0 {
+            planned.insert(
+                entry_id.clone(),
+                PlannedPageDbGeometry {
+                    run_budget,
+                    projected_run_count: 0,
+                    region_bytes: 0,
+                },
+            );
+            continue;
+        }
+        let Some(geometry) = select_region_geometry(
+            entry_id,
+            source.page_count,
+            source.page_size,
+            dedup,
+            run_budget,
+        ) else {
+            // Do not fall back to WholeDb here. Its 256 KiB minimum CDC chunks
+            // can emit up to sixteen references for the bytes represented by one
+            // legal 4 MiB region, so fallback cannot prove the apportioned share.
+            // A named planning refusal is cheaper and safer than gambling on a
+            // second geometry after payload capture has begun.
+            let maximum_region_pages = MAX_CHUNK / source.page_size;
+            return Err(DbCaptureError::PageDbCannotFitManifestBudget {
+                entry_id: entry_id.clone(),
+                page_count: source.page_count,
+                page_size: source.page_size,
+                run_budget,
+                minimum_run_count: source.page_count.div_ceil(maximum_region_pages),
+            });
+        };
+        let region_pages = usize::try_from(geometry.region_bytes)
+            .ok()
+            .filter(|bytes| *bytes > 0 && bytes.is_multiple_of(source.page_size))
+            .map(|bytes| bytes / source.page_size)
+            .ok_or_else(|| {
+                DbCaptureError::PageSweep("planned PageDb region geometry is invalid".into())
+            })?;
+        let projected_run_count = source.page_count.div_ceil(region_pages);
+        if projected_run_count > run_budget || projected_run_count > PAGE_DB_ITEM_REFERENCE_LIMIT {
+            return Err(DbCaptureError::PageDbCannotFitManifestBudget {
+                entry_id: entry_id.clone(),
+                page_count: source.page_count,
+                page_size: source.page_size,
+                run_budget,
+                minimum_run_count: projected_run_count,
+            });
+        }
+        planned.insert(
+            entry_id.clone(),
+            PlannedPageDbGeometry {
+                run_budget,
+                projected_run_count,
+                region_bytes: geometry.region_bytes,
+            },
+        );
+    }
+    Ok(planned)
 }
 
 impl Staging<'_> {
@@ -447,13 +646,50 @@ impl Staging<'_> {
         )
     }
 
-    fn capture_page_db_with_budget(
+    pub(crate) fn capture_page_db_with_budget(
         &self,
         entry_id: &str,
         source_db: &Path,
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         dedup: Option<&DedupMap>,
         run_budget: usize,
+    ) -> Result<PageDbCapture, DbCaptureError> {
+        self.capture_page_db_with_budget_policy(
+            entry_id,
+            source_db,
+            mint_object_id,
+            dedup,
+            run_budget,
+            true,
+        )
+    }
+
+    pub(crate) fn capture_page_db_with_manifest_budget(
+        &self,
+        entry_id: &str,
+        source_db: &Path,
+        mint_object_id: &mut dyn FnMut() -> [u8; 16],
+        dedup: Option<&DedupMap>,
+        run_budget: usize,
+    ) -> Result<PageDbCapture, DbCaptureError> {
+        self.capture_page_db_with_budget_policy(
+            entry_id,
+            source_db,
+            mint_object_id,
+            dedup,
+            run_budget,
+            false,
+        )
+    }
+
+    fn capture_page_db_with_budget_policy(
+        &self,
+        entry_id: &str,
+        source_db: &Path,
+        mint_object_id: &mut dyn FnMut() -> [u8; 16],
+        dedup: Option<&DedupMap>,
+        run_budget: usize,
+        allow_whole_db_fallback: bool,
     ) -> Result<PageDbCapture, DbCaptureError> {
         fs::create_dir_all(&self.dir)?;
         let snapshot_dir = self.dir.join("snapshot");
@@ -472,9 +708,10 @@ impl Staging<'_> {
             let Some(geometry) =
                 select_region_geometry(entry_id, page_count, sweep.page_size, dedup, run_budget)
             else {
+                let maximum_region_pages = MAX_CHUNK / sweep.page_size;
                 return Ok(PageDbAttempt::Fragmented {
                     sweep,
-                    run_count: page_count,
+                    run_count: page_count.div_ceil(maximum_region_pages),
                     run_budget,
                 });
             };
@@ -574,10 +811,15 @@ impl Staging<'_> {
                 }),
                 Ok(()),
             ) => {
-                // Keep the WholeDb fallback as a last resort. Region selection
-                // normally guarantees the Item budget; if arithmetic or an
-                // injected tighter budget still cannot fit, WholeDb is safer
-                // than publishing an undecodable Item.
+                if !allow_whole_db_fallback {
+                    return Err(DbCaptureError::PageFragmentation {
+                        run_count,
+                        run_budget,
+                    });
+                }
+                // Standalone PageDb callers retain the legacy WholeDb fallback.
+                // Fleet capture disables it because CDC cannot prove that a
+                // fallback stays inside this entry's manifest share.
                 let items = self.capture_whole_db(entry_id, source_db, mint_object_id, dedup)?;
                 Ok(PageDbCapture {
                     items,
@@ -650,9 +892,11 @@ impl Staging<'_> {
 mod tests {
     use super::*;
     use crate::chunker::FIXED_CHUNK;
-    use crate::commit::{DataRef, Entry, ObjRef};
+    use crate::commit::{
+        CommitHeader, DataRef, Entry, ManifestReferenceProjectionError, ObjRef, SignedCommit,
+    };
     use crate::dedup::{DedupMap, MapRow};
-    use crate::envelope::ObjectType;
+    use crate::envelope::{Encoding, ObjectContext, ObjectType};
     use crate::publish::journal_to_entries;
     use crate::restore::{ChunkSource, RestoreError, RestoreJournal, RestoreRun, RestoreState};
     use crate::staging::{CaptureRoots, Journal, StageError, Staging};
@@ -1555,6 +1799,208 @@ mod tests {
                 .read_chunk(reference)
                 .expect("last-resort fallback stages ordinary WholeDb chunks");
         }
+    }
+
+    #[test]
+    fn fleet_geometry_seals_multiple_large_page_dbs_with_one_manifest_budget() {
+        let sources = BTreeMap::from([
+            (
+                "magic-context/context-db".to_string(),
+                PageDbSourceGeometry {
+                    page_count: 1_170_792,
+                    page_size: 4096,
+                },
+            ),
+            (
+                "prefrontal-core/store".to_string(),
+                PageDbSourceGeometry {
+                    page_count: 374_285,
+                    page_size: 4096,
+                },
+            ),
+            (
+                "prefrontal-routing/store".to_string(),
+                PageDbSourceGeometry {
+                    page_count: 123_065,
+                    page_size: 4096,
+                },
+            ),
+        ]);
+        let old_per_entry_projection = sources
+            .iter()
+            .map(|(entry_id, source)| {
+                let geometry = select_region_geometry(
+                    entry_id,
+                    source.page_count,
+                    source.page_size,
+                    None,
+                    PAGE_DB_RUN_BUDGET,
+                )
+                .unwrap();
+                source
+                    .page_count
+                    .div_ceil(geometry.region_bytes as usize / source.page_size)
+            })
+            .sum::<usize>();
+        assert_eq!(old_per_entry_projection, 114_141);
+        assert!(old_per_entry_projection > MANIFEST_REFERENCE_BUDGET);
+
+        let planned = plan_page_db_geometries(&sources, MANIFEST_REFERENCE_BUDGET, None)
+            .expect("the fleet geometry must fit one manifest budget");
+        let projected = planned
+            .values()
+            .map(|entry| entry.projected_run_count)
+            .sum::<usize>();
+        assert!(projected <= MANIFEST_REFERENCE_BUDGET);
+        assert!(
+            planned
+                .values()
+                .all(|entry| entry.region_bytes == 32 * 4096),
+            "proportional shares should select one fleet-wide target region granularity"
+        );
+        assert_eq!(
+            planned
+                .values()
+                .map(|entry| entry.run_budget)
+                .sum::<usize>(),
+            MANIFEST_REFERENCE_BUDGET,
+            "proportional apportionment must preserve the entire fleet budget"
+        );
+
+        let mut journal = Journal {
+            module_id: "fleet".into(),
+            ..Default::default()
+        };
+        let mut serial = 0u64;
+        for (entry_id, source) in &sources {
+            let geometry = planned[entry_id];
+            let mut chunks = Vec::with_capacity(geometry.projected_run_count);
+            for _ in 0..geometry.projected_run_count {
+                serial += 1;
+                let digest = *blake3::hash(&serial.to_le_bytes()).as_bytes();
+                let mut object_id = [0u8; 16];
+                object_id.copy_from_slice(&digest[..16]);
+                chunks.push(ChunkRef {
+                    object_id,
+                    digest,
+                    raw_len: geometry.region_bytes,
+                    encoding_id: Encoding::Zstd as u8,
+                    key_epoch: 0,
+                    slice: None,
+                    wire_len: None,
+                    staged_locally: true,
+                });
+            }
+            journal.entries.insert(
+                entry_id.clone(),
+                vec![StagedItem {
+                    path: "db".into(),
+                    raw_len: (source.page_count * source.page_size) as u64,
+                    digest: *blake3::hash(entry_id.as_bytes()).as_bytes(),
+                    is_db: true,
+                    chunks,
+                }],
+            );
+        }
+        assert_eq!(crate::staging::journal_reference_count(&journal), projected);
+
+        let entries = journal_to_entries(&journal, &DedupMap::default(), 0, 1).entries;
+        crate::commit::validate_manifest_reference_projection(
+            projected,
+            &entries,
+            MANIFEST_REFERENCE_BUDGET,
+        )
+        .expect("journal projection and canonical manifest must agree");
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[0x5a; 32]);
+        let commit = SignedCommit::build(
+            CommitHeader {
+                fmt_features: 0,
+                writer_device_id: [0x11; 16],
+                writer_device_seq: 1,
+                control_head: [0x22; 32],
+                parents: vec![],
+                key_epoch: 0,
+                entries_hash: [0; 32],
+                state_root: [0; 32],
+                checkpoint: true,
+                checkpoint_anchors: vec![],
+                header_archives: vec![],
+            },
+            &entries,
+            &signing_key,
+        );
+        let plaintext = commit.to_manifest_plaintext(&entries);
+        let bmk = [0x33; 32];
+        let context = ObjectContext {
+            account_id: [0x44; 16],
+            keyset_id: [0x55; 16],
+            key_epoch: 0,
+            object_type: ObjectType::Manifest,
+            object_id: [0x66; 16],
+            encoding: Encoding::Zstd,
+        };
+        let wire = crate::envelope::seal(&bmk, &context, &[0x77; 24], &plaintext)
+            .expect("the multi-PageDb generation must seal below the manifest wire cap");
+        assert!(wire.len() as u64 <= crate::envelope::wire_cap(ObjectType::Manifest));
+        let opened = crate::envelope::open(&bmk, &context, &wire).unwrap();
+        let (_, sealed_entries) = crate::commit::decode_manifest_plaintext(&opened).unwrap();
+        assert_eq!(
+            crate::commit::manifest_reference_count(&sealed_entries),
+            projected,
+            "the projection must equal the references decoded from the sealed manifest"
+        );
+
+        let mut mutated = entries.clone();
+        let extra = mutated[0].items[0].data[0].clone();
+        mutated[0].items[0].data.push(extra);
+        assert_eq!(
+            crate::commit::validate_manifest_reference_projection(
+                projected,
+                &mutated,
+                MANIFEST_REFERENCE_BUDGET,
+            ),
+            Err(ManifestReferenceProjectionError::Drift {
+                projected,
+                actual: projected + 1,
+            }),
+            "adding one unprojected DataRef must trip the pre-seal drift guard"
+        );
+    }
+
+    #[test]
+    fn fleet_geometry_refuses_the_first_page_that_cannot_fit_maximum_regions() {
+        let maximum_region_pages = MAX_CHUNK / 4096;
+        let boundary_pages = maximum_region_pages * MANIFEST_REFERENCE_BUDGET;
+        let boundary = BTreeMap::from([(
+            "mod/db".to_string(),
+            PageDbSourceGeometry {
+                page_count: boundary_pages,
+                page_size: 4096,
+            },
+        )]);
+        let accepted = plan_page_db_geometries(&boundary, MANIFEST_REFERENCE_BUDGET, None)
+            .expect("the exact maximum-region boundary must remain capturable");
+        assert_eq!(
+            accepted["mod/db"].projected_run_count,
+            MANIFEST_REFERENCE_BUDGET
+        );
+        assert_eq!(accepted["mod/db"].region_bytes, MAX_CHUNK as u64);
+
+        let mutated = BTreeMap::from([(
+            "mod/db".to_string(),
+            PageDbSourceGeometry {
+                page_count: boundary_pages + 1,
+                page_size: 4096,
+            },
+        )]);
+        assert!(matches!(
+            plan_page_db_geometries(&mutated, MANIFEST_REFERENCE_BUDGET, None),
+            Err(DbCaptureError::PageDbCannotFitManifestBudget {
+                run_budget: MANIFEST_REFERENCE_BUDGET,
+                minimum_run_count,
+                ..
+            }) if minimum_run_count == MANIFEST_REFERENCE_BUDGET + 1
+        ));
     }
 
     #[test]

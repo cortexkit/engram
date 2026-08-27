@@ -26,6 +26,15 @@ pub const CTX_ENTRIES: &str = "engram/v1/entries";
 pub const CTX_ROOT_LEAF: &str = "engram/v1/state-root/leaf";
 pub const CTX_ROOT_NODE: &str = "engram/v1/state-root/node";
 
+/// Fleet-wide cap on manifest data references selected during capture planning.
+///
+/// A whole-object reference occupies 62 canonical bytes, including its `DataRef`
+/// tag. At 60,000 references that is about 3.55 MiB of mostly incompressible
+/// identity material inside a 16 MiB manifest wire cap. Keeping the reference
+/// budget below one quarter of the wire cap leaves the rest for item metadata,
+/// non-PageDb entries, compression overhead, and fleet growth.
+pub const MANIFEST_REFERENCE_BUDGET: usize = 60_000;
+
 /// §6.0: the universal commit reference.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitRef {
@@ -86,6 +95,38 @@ pub struct Entry {
     /// Spike: FullSnapshot only (variant tag 0 on the wire; tag 1 =
     /// DeltaRef, reserved for the retention slice).
     pub items: Vec<Item>,
+}
+
+/// Count every `DataRef` that the canonical manifest body will encode.
+pub fn manifest_reference_count(entries: &[Entry]) -> usize {
+    entries
+        .iter()
+        .flat_map(|entry| &entry.items)
+        .map(|item| item.data.len())
+        .sum()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManifestReferenceProjectionError {
+    Drift { projected: usize, actual: usize },
+    OverBudget { actual: usize, budget: usize },
+}
+
+/// Keep the journal projection, canonical manifest construction, and fleet cap
+/// on one checked path immediately before sealing.
+pub fn validate_manifest_reference_projection(
+    projected: usize,
+    entries: &[Entry],
+    budget: usize,
+) -> Result<(), ManifestReferenceProjectionError> {
+    let actual = manifest_reference_count(entries);
+    if actual != projected {
+        return Err(ManifestReferenceProjectionError::Drift { projected, actual });
+    }
+    if actual > budget {
+        return Err(ManifestReferenceProjectionError::OverBudget { actual, budget });
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
