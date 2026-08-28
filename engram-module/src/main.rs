@@ -749,6 +749,57 @@ impl Drop for GcLeaseGuard<'_> {
     }
 }
 
+/// The last capture-failure gate verdict computed by the scheduler.
+///
+/// The environment witness requires fleet discovery, so health and guard
+/// arbitration consume this in-memory result rather than approximating the gate
+/// from the durable streak. The timestamp makes an old verdict distinguishable
+/// from a current one without repeating discovery on either consumer path.
+#[derive(Debug, Default, Clone, Copy)]
+enum CaptureFailureGateEvaluation {
+    #[default]
+    NotEvaluated,
+    Evaluated {
+        halted: bool,
+        evaluated_at: std::time::Instant,
+    },
+}
+
+impl CaptureFailureGateEvaluation {
+    fn evaluated(halted: bool) -> Self {
+        Self::Evaluated {
+            halted,
+            evaluated_at: std::time::Instant::now(),
+        }
+    }
+
+    fn halted(self) -> Option<bool> {
+        match self {
+            Self::NotEvaluated => None,
+            Self::Evaluated { halted, .. } => Some(halted),
+        }
+    }
+
+    fn age(self) -> Option<std::time::Duration> {
+        match self {
+            Self::NotEvaluated => None,
+            Self::Evaluated { evaluated_at, .. } => Some(evaluated_at.elapsed()),
+        }
+    }
+
+    fn state_name(self) -> &'static str {
+        match self {
+            Self::NotEvaluated => "not_evaluated",
+            Self::Evaluated { halted: true, .. } => "halted",
+            Self::Evaluated { halted: false, .. } => "open",
+        }
+    }
+
+    fn preserves_capture_guard_priority(self) -> bool {
+        !matches!(self.halted(), Some(true))
+    }
+}
+
 /// Last-known module state served on the health lane. The supervisor's
 /// health probe has a 5s deadline and runs while long operations hold the
 /// store, so the health path must NEVER touch SQLite, the keystore file,
@@ -765,9 +816,8 @@ struct HealthSnapshot {
     /// Whether staged-generation backpressure is holding captures. Derived at
     /// refresh time so the probe can report it without a store read.
     capture_halted: bool,
-    /// A separate circuit breaker for repeated capture failures. Publication is
-    /// not governed by this field and remains able to drain staged work.
-    capture_failure_halted: bool,
+    /// The durable streak is diagnostic only. Whether it actually closes the
+    /// capture gate comes from CaptureFailureGateEvaluation.
     capture_failure_count: u64,
     /// When this snapshot was computed. Because the cache refreshes only
     /// when a run RETURNS, every field above is frozen for the whole
@@ -964,6 +1014,10 @@ struct EngramState {
     #[cfg(test)]
     run_acquisitions: std::sync::Mutex<Vec<RunKind>>,
     health_cache: std::sync::RwLock<HealthSnapshot>,
+    /// Authoritative scheduler evaluation of the capture-failure gate. This is
+    /// separate from HealthSnapshot so a just-computed verdict is visible before
+    /// any later store-backed health refresh, while the probe still performs no I/O.
+    capture_failure_gate: std::sync::RwLock<CaptureFailureGateEvaluation>,
     /// Consecutive stale-dedup-plan self-heal recaptures taken without an
     /// intervening successful publish, bounded by
     /// MAX_CONSECUTIVE_STALE_DEDUP_SELF_HEALS. Past the bound backup.run stops
@@ -997,7 +1051,10 @@ struct EngramState {
 /// partial coverage explicit. Cadence spans every failure in the streak because
 /// it is a property of the scheduler loop. With fewer than two failures, cadence
 /// and hourly rates remain absent rather than inventing a configured interval.
-fn capture_standing_cost(row: &engram_store::CaptureAttemptRow) -> serde_json::Value {
+fn capture_standing_cost(
+    row: &engram_store::CaptureAttemptRow,
+    gate: CaptureFailureGateEvaluation,
+) -> serde_json::Value {
     let cadence_seconds = row.streak_started_at.and_then(|started_at| {
         let intervals = row.consecutive_failures.checked_sub(1)?;
         (intervals > 0).then(|| row.attempted_at.saturating_sub(started_at) / intervals)
@@ -1015,17 +1072,24 @@ fn capture_standing_cost(row: &engram_store::CaptureAttemptRow) -> serde_json::V
             })
         })
     };
+    let state = if row.consecutive_failures >= CAPTURE_FAILURE_CEILING {
+        match gate.halted() {
+            Some(true) => "halted",
+            Some(false) => "retrying",
+            None => "not_evaluated",
+        }
+    } else if row.consecutive_failures > 0 {
+        "retrying"
+    } else if row.recovered_at.is_some() {
+        "recovered"
+    } else {
+        "idle"
+    };
     json!({
-        "state": if row.consecutive_failures >= CAPTURE_FAILURE_CEILING {
-            "halted"
-        } else if row.consecutive_failures > 0 {
-            "retrying"
-        } else if row.recovered_at.is_some() {
-            "recovered"
-        } else {
-            "idle"
-        },
+        "state": state,
         "failureCeiling": CAPTURE_FAILURE_CEILING,
+        "failureGateState": gate.state_name(),
+        "failureGateAgeMs": gate.age().map(|age| age.as_millis() as u64),
         "attemptsSinceSuccess": row.consecutive_failures,
         "firstFailureAt": row.streak_started_at,
         "cadenceSeconds": cadence_seconds,
@@ -1225,6 +1289,21 @@ impl EngramState {
             .and_then(|kf| kf.load().ok().flatten())
     }
 
+    fn capture_failure_gate_evaluation(&self) -> CaptureFailureGateEvaluation {
+        self.capture_failure_gate
+            .read()
+            .map(|evaluation| *evaluation)
+            .unwrap_or_default()
+    }
+
+    fn record_capture_failure_gate_evaluation(&self, halted: bool) -> CaptureFailureGateEvaluation {
+        let evaluation = CaptureFailureGateEvaluation::evaluated(halted);
+        if let Ok(mut cached) = self.capture_failure_gate.write() {
+            *cached = evaluation;
+        }
+        evaluation
+    }
+
     /// Health answers from the cached snapshot + atomics ONLY — no store,
     /// keystore, or config I/O. A probe during a long run must return
     /// last-known state within the supervisor's 5s deadline (the overnight
@@ -1242,6 +1321,8 @@ impl EngramState {
             .read()
             .map(|guard| guard.clone())
             .unwrap_or_default();
+        let capture_failure_gate = self.capture_failure_gate_evaluation();
+        let capture_failure_halted = capture_failure_gate.halted();
         let captures_running = (self.active_run.load(std::sync::atomic::Ordering::Acquire)
             == RunKind::Backup.metric_code()) as u8;
         // Oldest in-flight management op (name + age). A scan under a
@@ -1256,10 +1337,9 @@ impl EngramState {
             .map(|generation| generation.to_string())
             .unwrap_or_else(|| "none".into());
         // Degraded rather than Failing: the module is healthy and the work is
-        // stopped, which is the supervisor's "report, do not restart" case.
-        // Do not restart the module: staged-generation backpressure and the
-        // repeated-failure circuit are durable, while a restart can interrupt
-        // publication or another operation already in progress.
+        // stopped or not yet measured, which is the supervisor's "report, do not
+        // restart" case. Restarting cannot settle an unknown verdict, and it can
+        // interrupt publication or another operation already in progress.
         let mut halt_reasons = Vec::new();
         if snap.capture_halted {
             halt_reasons.push(format!(
@@ -1268,20 +1348,28 @@ impl EngramState {
                 snap.staged_unpublished
             ));
         }
-        if snap.capture_failure_halted {
+        if capture_failure_halted == Some(true) {
             halt_reasons.push(format!(
                 "{} consecutive capture failures reached ceiling \
                  {CAPTURE_FAILURE_CEILING}",
                 snap.capture_failure_count
             ));
         }
-        let (status, halt_detail) = if halt_reasons.is_empty() {
-            (HealthStatus::Ok, String::new())
+        let gate_unknown = capture_failure_halted.is_none();
+        let status = if halt_reasons.is_empty() && !gate_unknown {
+            HealthStatus::Ok
         } else {
-            (
-                HealthStatus::Degraded,
-                format!(" capture=HALTED ({})", halt_reasons.join("; ")),
-            )
+            HealthStatus::Degraded
+        };
+        let halt_detail = if halt_reasons.is_empty() {
+            String::new()
+        } else {
+            format!(" capture=HALTED ({})", halt_reasons.join("; "))
+        };
+        let gate_detail = if gate_unknown {
+            " captureFailureGate=NOT_EVALUATED (the scheduler has not measured the environment)"
+        } else {
+            ""
         };
         // A stale gauge under a bare `ok` is the silent form of this surface:
         // `ok` answers "is the process alive and answering", while the snapshot
@@ -1299,19 +1387,28 @@ impl EngramState {
             ),
         };
         let detail = format!(
-            "enrolled={} staged={} lastPublished={} cloudConfigured={}{halt_detail}{tick_detail}",
+            "enrolled={} staged={} lastPublished={} cloudConfigured={}{halt_detail}{gate_detail}{tick_detail}",
             if snap.enrolled { "yes" } else { "no" },
             snap.staged,
             last_published,
             if snap.cloud_configured { "yes" } else { "no" },
         );
+        let capture_halted = if snap.capture_halted {
+            Some(true)
+        } else {
+            capture_failure_halted
+        };
         let mut metrics = json!({
             "enrolled": snap.enrolled,
             "capturesRunning": captures_running,
             "stagedUnpublished": snap.staged_unpublished,
-            "captureHalted": snap.capture_halted || snap.capture_failure_halted,
+            "captureHalted": capture_halted,
             "captureBackpressureHalted": snap.capture_halted,
-            "captureFailureCeilingReached": snap.capture_failure_halted,
+            "captureFailureCeilingReached": capture_failure_halted,
+            "captureFailureGateState": capture_failure_gate.state_name(),
+            "captureFailureGateAgeMs": capture_failure_gate
+                .age()
+                .map(|age| age.as_millis() as u64),
             "captureConsecutiveFailures": snap.capture_failure_count,
             // How stale the counters above are. A long publish holds them
             // at their pre-run values, so a large age means "ask
@@ -1366,10 +1463,11 @@ impl EngramState {
             staged_unpublished: stats.staged_unpublished,
             last_published: stats.last_published,
             cloud_configured: cloud_configured(&json!({})),
-            // Both values are read here, off the health lane. The probe itself
-            // remains a cache/atomic-only operation under its five-second bound.
+            // Store-backed values are read here, off the health lane. The probe
+            // itself remains a cache/atomic-only operation under its five-second
+            // bound; the environment-dependent failure verdict lives in its own
+            // scheduler-written in-memory cache.
             capture_halted: stats.staged_unpublished >= BACKPRESSURE_CAPTURE_LIMIT,
-            capture_failure_halted: capture_failure_count >= CAPTURE_FAILURE_CEILING,
             capture_failure_count,
             computed_at: Some(std::time::Instant::now()),
         };
@@ -1674,6 +1772,7 @@ impl EngramState {
         // plus SILENCE: a row older than a couple of cadences means the loop
         // stopped reaching the funnel, which is the state nothing on this box
         // could express while it was in it for eleven hours.
+        let capture_failure_gate = self.capture_failure_gate_evaluation();
         let capture_attempt = self
             .store
             .as_ref()
@@ -1687,7 +1786,7 @@ impl EngramState {
                         .map(capture_outcome_class)
                         .unwrap_or("ok")
                 };
-                let standing_cost = capture_standing_cost(&row);
+                let standing_cost = capture_standing_cost(&row, capture_failure_gate);
                 json!({
                     "class": class,
                     "code": row.outcome_code,
@@ -12559,6 +12658,7 @@ where
         #[cfg(test)]
         run_acquisitions: Default::default(),
         health_cache: Default::default(),
+        capture_failure_gate: Default::default(),
         in_flight_ops: Default::default(),
         consecutive_stale_dedup_self_heals: Default::default(),
         last_drain_skip_log: Default::default(),
@@ -13063,14 +13163,6 @@ fn capture_environment_token(state: &EngramState, params: &serde_json::Value) ->
     *hasher.finalize().as_bytes()
 }
 
-fn capture_failure_ceiling_reached(state: &EngramState) -> bool {
-    state
-        .store
-        .as_ref()
-        .and_then(|store| store.capture_attempt().ok().flatten())
-        .is_some_and(|attempt| attempt.consecutive_failures >= CAPTURE_FAILURE_CEILING)
-}
-
 fn capture_failure_gate_holds(state: &EngramState, environment: [u8; 32]) -> bool {
     state
         .store
@@ -13084,15 +13176,56 @@ fn capture_failure_gate_holds(state: &EngramState, environment: [u8; 32]) -> boo
         })
 }
 
-async fn capture_scheduler_tick<F>(
+fn evaluate_capture_failure_gate(
+    state: &EngramState,
+    environment: [u8; 32],
+) -> CaptureFailureGateEvaluation {
+    let halted = capture_failure_gate_holds(state, environment);
+    state.record_capture_failure_gate_evaluation(halted)
+}
+
+struct PreparedSchedulerCapture {
+    params: serde_json::Value,
+    network_upload: bool,
+    gate: CaptureFailureGateEvaluation,
+}
+
+fn prepare_scheduler_capture<F>(
+    state: &EngramState,
+    inputs: &engram_core::scheduler::SchedulerInputs,
+    capture_params: F,
+) -> Option<PreparedSchedulerCapture>
+where
+    F: FnOnce(bool) -> serde_json::Value,
+{
+    if !capture_will_run(inputs) {
+        return None;
+    }
+    let network_upload = matches!(
+        engram_core::scheduler::upload_gate(inputs),
+        engram_core::scheduler::UploadGate::Upload
+    );
+    // Fleet discovery belongs on the scheduler lane. The resulting verdict is
+    // cached before arbitration, so neither guard priority nor health needs to
+    // repeat the filesystem walk or approximate the environment-sensitive gate.
+    let mut params = capture_params(network_upload);
+    let environment = capture_environment_token(state, &params);
+    params[SCHEDULER_CAPTURE_ENVIRONMENT_PARAM] = json!(hex32(&environment));
+    let gate = evaluate_capture_failure_gate(state, environment);
+    Some(PreparedSchedulerCapture {
+        params,
+        network_upload,
+        gate,
+    })
+}
+
+async fn capture_scheduler_tick_with_evaluation(
     state: Arc<EngramState>,
     inputs: &engram_core::scheduler::SchedulerInputs,
     q_due: bool,
     upload_progress: &mut StagedUploadProgress,
-    capture_params: F,
-) where
-    F: FnOnce(bool) -> serde_json::Value + Send + 'static,
-{
+    capture: Option<PreparedSchedulerCapture>,
+) {
     // Check upload progress on every scheduler tick, including ticks when no
     // capture is due: progress resets the stalled-tick counter, while no progress
     // consumes it. After the budget permits capture, the latch stays open until
@@ -13106,17 +13239,16 @@ async fn capture_scheduler_tick<F>(
             );
         }
         engram_core::scheduler::Decision::RunFull => {
-            let network_upload = matches!(
-                engram_core::scheduler::upload_gate(inputs),
-                engram_core::scheduler::UploadGate::Upload
-            );
-            // Build the filesystem-only environment witness before minting a
-            // worker token. A tripped capture circuit must stop the whole attempt,
-            // not exchange one expensive loop for a five-minute network preflight.
-            let mut params = capture_params(network_upload);
-            let environment = capture_environment_token(&state, &params);
-            params[SCHEDULER_CAPTURE_ENVIRONMENT_PARAM] = json!(hex32(&environment));
-            if capture_failure_gate_holds(&state, environment) {
+            let Some(PreparedSchedulerCapture {
+                mut params,
+                network_upload,
+                gate,
+            }) = capture
+            else {
+                eprintln!("engram scheduler: due capture had no gate evaluation; deferring safely");
+                return;
+            };
+            if gate.halted() == Some(true) {
                 eprintln!(
                     "engram scheduler: capture=HALTED after {} consecutive failures; \
                      no capture work will run until the executable, capture contract, or \
@@ -13183,6 +13315,20 @@ async fn capture_scheduler_tick<F>(
     }
 }
 
+#[cfg(test)]
+async fn capture_scheduler_tick<F>(
+    state: Arc<EngramState>,
+    inputs: &engram_core::scheduler::SchedulerInputs,
+    q_due: bool,
+    upload_progress: &mut StagedUploadProgress,
+    capture_params: F,
+) where
+    F: FnOnce(bool) -> serde_json::Value,
+{
+    let capture = prepare_scheduler_capture(&state, inputs, capture_params);
+    capture_scheduler_tick_with_evaluation(state, inputs, q_due, upload_progress, capture).await;
+}
+
 fn gc_preview_walk_due(
     store: &engram_store::EngramStore,
     now_ms: u64,
@@ -13242,7 +13388,7 @@ impl SchedulerGuardPriority {
         inputs: &engram_core::scheduler::SchedulerInputs,
         staged_backlog: u64,
         can_publish: bool,
-        capture_failure_blocked: bool,
+        capture_failure_gate: CaptureFailureGateEvaluation,
     ) -> Option<SchedulerGuardClaim> {
         let backlog_changed = staged_backlog != self.observed_staged_backlog;
         self.observed_staged_backlog = staged_backlog;
@@ -13261,8 +13407,13 @@ impl SchedulerGuardPriority {
             return Some(SchedulerGuardClaim::Publish);
         }
 
-        let capture_admissible =
-            staged_backlog < BACKPRESSURE_CAPTURE_LIMIT && !capture_failure_blocked;
+        // An unevaluated gate preserves capture priority. A claim only keeps the
+        // resumable GC walk from taking the non-queueing RunGuard; it does not run
+        // capture or bypass the real gate. Treating uncertainty as blocked could
+        // let GC refuse a capture that the imminent evaluation admits, whereas
+        // treating it as open costs at most one deferrable inventory slice.
+        let capture_admissible = staged_backlog < BACKPRESSURE_CAPTURE_LIMIT
+            && capture_failure_gate.preserves_capture_guard_priority();
         if capture_will_run(inputs) && capture_admissible {
             return Some(SchedulerGuardClaim::Capture);
         }
@@ -13385,6 +13536,21 @@ async fn scheduler_loop_with_params(
             last_any_capture_ms: last_full_unix * 1000,
             event_trigger_pending: false,
         };
+        // Evaluate the environment-sensitive gate before any RunGuard owner is
+        // chosen. The prepared params carry this exact evaluation through to the
+        // later capture, preventing arbitration and execution from consulting
+        // different predicates on the same tick.
+        let capture_params = scheduler_params.clone();
+        let prepared_capture = prepare_scheduler_capture(&state, &inputs, move |upload| {
+            // Fleet discovery params; the metered gate drops the cloud half by
+            // clearing the config-derived target (staging still runs — §14's
+            // stage-only rule).
+            let mut params = capture_params;
+            if !upload {
+                params["stageOnly"] = json!(true);
+            }
+            params
+        });
         // The scheduled garbage-collection inventory is checked on every tick,
         // independently of capture cadence. An active inventory resumes every
         // tick; only a fully completed walk waits for
@@ -13454,13 +13620,9 @@ async fn scheduler_loop_with_params(
                 }
             }
         };
-        let capture_failure_blocked = capture_failure_ceiling_reached(&state);
-        let guard_claim = guard_priority.claim(
-            &inputs,
-            staged_backlog,
-            can_publish,
-            capture_failure_blocked,
-        );
+        let capture_failure_gate = state.capture_failure_gate_evaluation();
+        let guard_claim =
+            guard_priority.claim(&inputs, staged_backlog, can_publish, capture_failure_gate);
         if let Some(claim) = guard_claim {
             eprintln!(
                 "engram scheduler: GC inventory slice deferred -- {} holds guard priority; \
@@ -13640,22 +13802,12 @@ async fn scheduler_loop_with_params(
         // was refused. Release its reservation before capture, which may become
         // admissible after a successful drain empties the backpressure queue.
         drop(publish_reservation);
-        let capture_params = scheduler_params.clone();
-        capture_scheduler_tick(
+        capture_scheduler_tick_with_evaluation(
             Arc::clone(&state),
             &inputs,
             q_due,
             &mut upload_progress,
-            move |upload| {
-                // Fleet discovery params; the metered gate drops the cloud half
-                // by clearing the config-derived target (staging still runs —
-                // §14's stage-only rule).
-                let mut params = capture_params.clone();
-                if !upload {
-                    params["stageOnly"] = json!(true);
-                }
-                params
-            },
+            prepared_capture,
         )
         .await;
     }
@@ -15669,9 +15821,11 @@ mod tests {
         else {
             panic!("expected a HealthCheck response");
         };
-        assert_eq!(status, HealthStatus::Ok);
+        assert_eq!(status, HealthStatus::Degraded);
         let metrics = metrics.expect("metrics present");
         assert_eq!(metrics["enrolled"], json!(false));
+        assert_eq!(metrics["captureHalted"], serde_json::Value::Null);
+        assert_eq!(metrics["captureFailureGateState"], json!("not_evaluated"));
         assert_eq!(metrics["capturesRunning"], json!(1));
         assert_eq!(metrics["stagedUnpublished"], json!(0));
         // The counters are a snapshot, so the probe reports how old they
@@ -15686,6 +15840,7 @@ mod tests {
     #[test]
     fn health_reports_degraded_only_when_the_backpressure_gate_halts_capture() {
         let (path, state) = ceremony_test_state();
+        state.record_capture_failure_gate_evaluation(false);
         let store = state.store.as_ref().expect("fixture store");
         let stage = |seq: u64| {
             store
@@ -16434,6 +16589,212 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
+    #[test]
+    fn historical_null_capture_environment_reports_open_and_preserves_capture_priority() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let store = state.store.as_ref().unwrap();
+        for attempt in 0..168 {
+            store
+                .record_capture_attempt_with_cost(
+                    Some("capture_failed"),
+                    Some(&format!("historical failure {attempt}")),
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+        let row = store.capture_attempt().unwrap().unwrap();
+        assert_eq!(row.consecutive_failures, 168);
+        assert_eq!(
+            row.attempt_environment, None,
+            "precondition: the historical latch must have no environment witness"
+        );
+
+        let params = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+        let environment = capture_environment_token(&state, &params);
+        assert!(
+            !capture_failure_gate_holds(&state, environment),
+            "a missing historical environment cannot satisfy the real gate"
+        );
+        let mut inputs = due_capture_inputs();
+        inputs.network_metered = false;
+        let prepared = prepare_scheduler_capture(&state, &inputs, move |_| params)
+            .expect("the due capture must be prepared");
+        assert_eq!(prepared.gate.halted(), Some(false));
+
+        state.refresh_health_cache();
+        let (health, detail, metrics) = state.health_report();
+        assert_eq!(health, HealthStatus::Ok, "open gate detail: {detail}");
+        assert_eq!(metrics["captureHalted"], json!(false));
+        assert_eq!(metrics["captureFailureCeilingReached"], json!(false));
+        assert_eq!(metrics["captureFailureGateState"], json!("open"));
+        assert!(
+            metrics["captureFailureGateAgeMs"].is_u64(),
+            "an evaluated verdict must carry its staleness qualification"
+        );
+        assert!(
+            !detail.contains("capture=HALTED"),
+            "the report must agree with the gate: {detail}"
+        );
+        let status = state.status(&json!({}));
+        assert_eq!(
+            status["captureAttempt"]["standingCost"]["state"],
+            json!("retrying"),
+            "backup.status must not turn a high streak with a mismatched environment into a halt"
+        );
+        assert!(
+            status["captureAttempt"]["standingCost"]["failureGateAgeMs"].is_u64(),
+            "backup.status must qualify its cached verdict with the evaluation age"
+        );
+
+        assert!(
+            gc_walk_should_run(&inputs, None, true),
+            "precondition: without a capture claim the unmetered GC walk must run"
+        );
+        let claim = SchedulerGuardPriority::default().claim(
+            &inputs,
+            0,
+            false,
+            state.capture_failure_gate_evaluation(),
+        );
+        assert!(
+            !gc_walk_should_run(&inputs, claim, true),
+            "a capture admitted by the real gate must keep guard priority over the resumable walk"
+        );
+
+        drop(prepared);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn matching_capture_environment_halts_reporters_and_releases_the_gc_walk() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let params = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+        let environment = capture_environment_token(&state, &params);
+        let store = state.store.as_ref().unwrap();
+        for attempt in 0..(CAPTURE_FAILURE_CEILING + 4) {
+            store
+                .record_capture_attempt_with_cost(
+                    Some("capture_failed"),
+                    Some(&format!("matching failure {attempt}")),
+                    None,
+                    Some(environment),
+                )
+                .unwrap();
+        }
+        assert!(
+            capture_failure_gate_holds(&state, environment),
+            "the streak and environment must satisfy the real gate"
+        );
+
+        let mut inputs = due_capture_inputs();
+        inputs.network_metered = false;
+        let prepared = prepare_scheduler_capture(&state, &inputs, move |_| params)
+            .expect("the due capture must be prepared");
+        assert_eq!(prepared.gate.halted(), Some(true));
+        state.refresh_health_cache();
+
+        let (health, detail, metrics) = state.health_report();
+        assert_eq!(health, HealthStatus::Degraded);
+        assert!(detail.contains("capture=HALTED"), "halt detail: {detail}");
+        assert_eq!(metrics["captureHalted"], json!(true));
+        assert_eq!(metrics["captureFailureCeilingReached"], json!(true));
+        assert_eq!(metrics["captureFailureGateState"], json!("halted"));
+        let status = state.status(&json!({}));
+        assert_eq!(
+            status["captureAttempt"]["standingCost"]["state"],
+            json!("halted")
+        );
+
+        assert!(
+            gc_walk_should_run(&inputs, None, true),
+            "precondition: the unmetered GC walk is otherwise eligible"
+        );
+        let claim = SchedulerGuardPriority::default().claim(
+            &inputs,
+            0,
+            false,
+            state.capture_failure_gate_evaluation(),
+        );
+        assert!(
+            gc_walk_should_run(&inputs, claim, true),
+            "a capture stopped by the real gate must not take a guard slice from the walk"
+        );
+
+        drop(prepared);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn unknown_capture_gate_is_reported_and_preserves_due_capture_priority() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let params = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "captureOnly": true,
+        });
+        let environment = capture_environment_token(&state, &params);
+        let store = state.store.as_ref().unwrap();
+        for attempt in 0..CAPTURE_FAILURE_CEILING {
+            store
+                .record_capture_attempt_with_cost(
+                    Some("capture_failed"),
+                    Some(&format!("unevaluated failure {attempt}")),
+                    None,
+                    Some(environment),
+                )
+                .unwrap();
+        }
+        state.refresh_health_cache();
+
+        let (health, detail, metrics) = state.health_report();
+        assert_eq!(health, HealthStatus::Degraded);
+        assert!(
+            detail.contains("captureFailureGate=NOT_EVALUATED"),
+            "unknown gate detail: {detail}"
+        );
+        assert_eq!(metrics["captureHalted"], serde_json::Value::Null);
+        assert_eq!(
+            metrics["captureFailureCeilingReached"],
+            serde_json::Value::Null
+        );
+        assert_eq!(metrics["captureFailureGateAgeMs"], serde_json::Value::Null);
+        assert_eq!(
+            state.status(&json!({}))["captureAttempt"]["standingCost"]["state"],
+            json!("not_evaluated")
+        );
+
+        let mut inputs = due_capture_inputs();
+        inputs.network_metered = false;
+        assert!(
+            gc_walk_should_run(&inputs, None, true),
+            "precondition: without a capture claim the unmetered GC walk must run"
+        );
+        let claim = SchedulerGuardPriority::default().claim(
+            &inputs,
+            0,
+            false,
+            state.capture_failure_gate_evaluation(),
+        );
+        assert!(
+            !gc_walk_should_run(&inputs, claim, true),
+            "an unknown verdict must preserve a due capture's guard priority; the claim cannot bypass the gate"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
     /// A capture that RUNS on this tick must not be parked behind the GC walk --
     /// and a decision that runs nothing must not park the walk either.
     ///
@@ -16461,7 +16822,12 @@ mod tests {
             event_trigger_pending: false,
         };
         let claim = |inputs: &engram_core::scheduler::SchedulerInputs, staged_backlog| {
-            SchedulerGuardPriority::default().claim(inputs, staged_backlog, false, false)
+            SchedulerGuardPriority::default().claim(
+                inputs,
+                staged_backlog,
+                false,
+                CaptureFailureGateEvaluation::evaluated(false),
+            )
         };
 
         // ARM 1 -- Idle. CONTROL: no capture due, the walk runs. Without this
@@ -16850,7 +17216,12 @@ mod tests {
             "migration and scheduler must account progress to the same pass"
         );
         assert_eq!(
-            priority.claim(&base, 1, true, false),
+            priority.claim(
+                &base,
+                1,
+                true,
+                CaptureFailureGateEvaluation::evaluated(false),
+            ),
             Some(SchedulerGuardClaim::Publish),
             "new staged work must get an immediate publication attempt"
         );
@@ -16859,7 +17230,12 @@ mod tests {
                 now_ms: base.now_ms + tick * 5 * 60 * 1000,
                 ..base
             };
-            let claim = priority.claim(&inputs, 1, true, false);
+            let claim = priority.claim(
+                &inputs,
+                1,
+                true,
+                CaptureFailureGateEvaluation::evaluated(false),
+            );
             assert!(
                 gc_walk_should_run(&inputs, claim, true),
                 "unchanged backlog must leave five-minute walk slice {tick} available"
@@ -16870,7 +17246,12 @@ mod tests {
             ..base
         };
         assert_eq!(
-            priority.claim(&hourly_retry, 1, true, false),
+            priority.claim(
+                &hourly_retry,
+                1,
+                true,
+                CaptureFailureGateEvaluation::evaluated(false),
+            ),
             Some(SchedulerGuardClaim::Publish),
             "persistent staged work must retry at the realistic hourly publish cadence"
         );
@@ -24345,8 +24726,8 @@ mod tests {
                 )
                 .unwrap();
         }
+        evaluate_capture_failure_gate(&state, [9; 32]);
         state.refresh_health_cache();
-        assert!(capture_failure_ceiling_reached(&state));
         assert_eq!(state.health_report().2["captureHalted"], json!(true));
         cloud.set_head(pseudonym, generation.commit_hash);
 
@@ -25489,6 +25870,7 @@ mod tests {
                 active_run: Default::default(),
                 run_acquisitions: Default::default(),
                 health_cache: Default::default(),
+                capture_failure_gate: Default::default(),
                 in_flight_ops: Default::default(),
                 consecutive_stale_dedup_self_heals: Default::default(),
                 last_drain_skip_log: Default::default(),
