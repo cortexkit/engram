@@ -14521,6 +14521,11 @@ fn manifest(module_id: &str) -> ModuleManifest {
         // value here would be worse than none, because the whole point of the
         // field is to be trusted.
         provenance: None,
+        // Honestly absent, not "no ephemerals": engram declares no self-signals
+        // because none have been designed for it, and None is the encoding that
+        // says undeclared rather than asserting there are none. Same discipline
+        // as provenance above and as null-vs-zero on the status surface.
+        self_signals: None,
         provides: vec![ProviderRole::ManagementSurface {
             // Concurrent delivery is load-bearing, not merely tolerated: a
             // wire-driven publish runs for minutes, and serial delivery would
