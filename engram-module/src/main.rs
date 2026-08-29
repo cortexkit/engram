@@ -1485,10 +1485,6 @@ impl EngramState {
         let enrollment = self.enrollment();
 
         // Latest generation + staleness from the ledger.
-        let latest = self
-            .store
-            .as_ref()
-            .and_then(|s| s.latest_generation().ok().flatten());
         let latest_row = self
             .store
             .as_ref()
@@ -2022,11 +2018,28 @@ impl EngramState {
             }),
         };
 
-        let mut last_generation = latest.as_ref().map(|(seq, _, published)| {
+        let mut last_generation = latest_row.as_ref().map(|row| {
+            let skips = row.capture_skips.as_ref().map(|skips| {
+                skips
+                    .iter()
+                    .map(|skip| {
+                        json!({
+                            "entryId": skip.entry_id,
+                            "cause": skip.cause.as_str(),
+                            "reason": skip.reason,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            });
             json!({
-                "generation": seq,
-                "published": published,
+                "generation": row.device_seq,
+                "published": row.published,
                 "capturedUnix": last_capture_unix,
+                // Skips are generation-local runtime facts. NULL means this
+                // generation predates the measurement; zero means its completed
+                // capture measured no omissions.
+                "skippedEntries": row.capture_skips.as_ref().map(Vec::len),
+                "skips": skips,
             })
         });
         if let (Some(reason), Some(last_generation)) = (rechunk_reason, last_generation.as_mut()) {
@@ -9193,10 +9206,11 @@ impl EngramState {
                 journal.page_db.insert(entry_id, status);
             }
             // Carry every module's skipped entries into the fleet
-            // journal so the honesty report is complete across modules.
-            for (entry_id, reason) in one.skipped {
-                journal.skipped.insert(entry_id, reason);
-            }
+            // journal so the honesty report is complete across modules. Causes
+            // travel separately from prose so a later reader never has to infer
+            // the emitting code path by matching words in the reason.
+            journal.skip_causes.extend(one.skip_causes);
+            journal.skipped.extend(one.skipped);
             journal.capture_cost.merge(one.capture_cost);
         }
         // Only a completed fleet walk is a measurement. A partial journal would
@@ -9206,6 +9220,34 @@ impl EngramState {
         } else {
             *capture_cost = Some(journal.capture_cost);
         }
+        let capture_skips = journal
+            .skipped
+            .iter()
+            .map(|(entry_id, reason)| {
+                let cause = journal.skip_causes.get(entry_id).copied().ok_or_else(|| {
+                    (
+                        "capture_failed".to_string(),
+                        format!("capture skip for {entry_id} has no emitting cause"),
+                    )
+                })?;
+                let cause = match cause {
+                    engram_core::staging::CaptureSkipCause::ExcludedRootSymlink => {
+                        engram_store::GenerationCaptureSkipCause::ExcludedRootSymlink
+                    }
+                    engram_core::staging::CaptureSkipCause::NonRegularFilesystemEntry => {
+                        engram_store::GenerationCaptureSkipCause::NonRegularFilesystemEntry
+                    }
+                    engram_core::staging::CaptureSkipCause::UnimplementedMechanism => {
+                        engram_store::GenerationCaptureSkipCause::UnimplementedMechanism
+                    }
+                };
+                Ok(engram_store::GenerationCaptureSkip {
+                    entry_id: entry_id.clone(),
+                    cause,
+                    reason: reason.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, (String, String)>>()?;
         let _ = store.record_capture_phase("sealing_manifest");
         let projected_manifest_references = engram_core::staging::journal_reference_count(&journal);
         if projected_manifest_references > reference_plan.reference_budget {
@@ -9417,7 +9459,7 @@ impl EngramState {
             &mut mint,
             &[manifest_object_id],
             || {
-                store.record_generation(
+                store.record_generation_with_skips(
                     reservation,
                     pub_id,
                     commit_hash,
@@ -9426,6 +9468,7 @@ impl EngramState {
                     chunk_policy,
                     entry_count,
                     staged_bytes,
+                    &capture_skips,
                 )
             },
         )?;
@@ -9494,6 +9537,7 @@ impl EngramState {
             staged_bytes,
             uploaded_bytes: None,
             uploaded_objects: None,
+            capture_skips: Some(capture_skips.clone()),
             created_at: 0,
             published: false,
         };
@@ -9550,14 +9594,20 @@ impl EngramState {
         let published = cloud_result.is_some();
         let cloud_detail = cloud_result.unwrap_or(serde_json::Value::Null);
 
-        // Surface every skipped entry (owner-export / log-stream not
-        // wired here) — a backup that silently omits declared data is
-        // dishonest; the caller sees exactly what was NOT captured.
-        let skipped: Vec<serde_json::Value> = journal
-            .skipped
+        // Surface every runtime omission, whether it drops an entire entry or
+        // leaves non-regular nodes out of an otherwise captured filetree. A
+        // backup that silently omits declared data is dishonest; the caller sees
+        // exactly what was not captured.
+        let skipped = capture_skips
             .iter()
-            .map(|(entry_id, reason)| json!({ "entry": entry_id, "reason": reason }))
-            .collect();
+            .map(|skip| {
+                json!({
+                    "entry": skip.entry_id,
+                    "cause": skip.cause.as_str(),
+                    "reason": skip.reason,
+                })
+            })
+            .collect::<Vec<_>>();
         let page_db = journal
             .page_db
             .iter()
@@ -15615,6 +15665,7 @@ mod tests {
             staged_bytes: 100,
             uploaded_bytes: None,
             uploaded_objects: None,
+            capture_skips: None,
             created_at: 1,
             published: true,
         }];
@@ -16586,6 +16637,85 @@ mod tests {
         );
 
         drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn scheduler_persists_skips_after_discarding_the_capture_reply() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        std::fs::write(
+            &descriptor,
+            r#"{"schema_version":1,"module_id":"configs","entries":[
+                {"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"},
+                {"entry_id":"configs/export","class":"portable","mechanism":"owner-export","export_contract":{"op":"configs.export","version":1}}
+            ]}"#,
+        )
+        .unwrap();
+        let state = Arc::new(state);
+        let mut upload_progress = StagedUploadProgress::default();
+        let scheduler_source = source.clone();
+        let scheduler_descriptor = descriptor.clone();
+        capture_scheduler_tick(
+            Arc::clone(&state),
+            &due_capture_inputs(),
+            false,
+            &mut upload_progress,
+            move |_| {
+                json!({
+                    "descriptorPath": scheduler_descriptor,
+                    "sourceRoot": scheduler_source,
+                    "captureOnly": true,
+                })
+            },
+        )
+        .await;
+
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation(None)
+            .unwrap()
+            .expect("the autonomous capture must stage a generation");
+        let expected = vec![engram_store::GenerationCaptureSkip {
+            entry_id: "configs/export".into(),
+            cause: engram_store::GenerationCaptureSkipCause::UnimplementedMechanism,
+            reason: "owner-export capture is unimplemented: nothing invokes the owning module's export op, so a declared owner-export entry is never captured".into(),
+        }];
+        assert_eq!(
+            generation.capture_skips,
+            Some(expected.clone()),
+            "the scheduler discards backup.run's reply, so this assertion must read the generation row"
+        );
+        let status_state = Arc::clone(&state);
+        let status = tokio::task::spawn_blocking(move || status_state.status(&json!({})))
+            .await
+            .unwrap();
+        assert_eq!(status["lastGeneration"]["skippedEntries"], json!(1));
+        assert_eq!(
+            status["lastGeneration"]["skips"],
+            json!([{
+                "entryId": "configs/export",
+                "cause": "unimplemented_mechanism",
+                "reason": expected[0].reason,
+            }])
+        );
+        drop(state);
+        let (_, reopened) = ceremony_test_state_at(path.clone());
+        assert_eq!(
+            reopened
+                .store
+                .as_ref()
+                .unwrap()
+                .generation(None)
+                .unwrap()
+                .unwrap()
+                .capture_skips,
+            Some(expected),
+            "the autonomous omission must remain readable after the capture and store close"
+        );
+
+        drop(reopened);
         let _ = std::fs::remove_dir_all(path);
     }
 
@@ -20586,6 +20716,67 @@ mod tests {
 
         drop(state);
         let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[test]
+    fn clean_capture_reports_measured_zero_skips() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        state
+            .backup_run(&json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }))
+            .expect("clean capture");
+
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation(None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(generation.capture_skips, Some(vec![]));
+        let status = state.status(&json!({}));
+        assert_eq!(status["lastGeneration"]["skippedEntries"], json!(0));
+        assert_eq!(status["lastGeneration"]["skips"], json!([]));
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn pre_change_generation_reports_skip_measurement_unknown() {
+        let (path, state) = ceremony_test_state();
+        let connection = rusqlite::Connection::open(path.join("store.db")).unwrap();
+        connection
+            .execute(
+                "INSERT INTO generations
+                 (pub_id, commit_hash, manifest_object_id, key_epoch, entry_count,
+                  staged_bytes, published, created_at)
+                 VALUES (?1, ?2, ?3, 0, 1, 1, 0, 7)",
+                rusqlite::params![[0x71u8; 16], [0x72u8; 32], [0x73u8; 16]],
+            )
+            .unwrap();
+        drop(connection);
+
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation(None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(generation.capture_skips, None);
+        let status = state.status(&json!({}));
+        assert_eq!(
+            status["lastGeneration"]["skippedEntries"],
+            serde_json::Value::Null
+        );
+        assert_eq!(status["lastGeneration"]["skips"], serde_json::Value::Null);
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
     }
 
     #[test]
@@ -25472,6 +25663,7 @@ mod tests {
             staged_bytes: 1,
             uploaded_bytes: None,
             uploaded_objects: None,
+            capture_skips: None,
             created_at: 1,
             published: false,
         };
@@ -26269,6 +26461,7 @@ mod tests {
             staged_bytes: 1,
             uploaded_bytes: Some(1),
             uploaded_objects: Some(1),
+            capture_skips: None,
             created_at: 1,
             published: true,
         };

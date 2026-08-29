@@ -35,7 +35,7 @@
 
 use cortexkit_store::{open_sqlite, Migration, SqliteStore, StoreError};
 use cortexkit_store_types::StorageDescriptor;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, types::Type, OptionalExtension};
 
 const NS: &str = "engram";
 
@@ -50,6 +50,11 @@ fn fixed_bytes<const N: usize>(value: Vec<u8>, label: &str) -> Result<[u8; N], r
     value.try_into().map_err(|_| {
         rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(label)))
     })
+}
+
+fn decode_capture_skips(bytes: Vec<u8>) -> Result<Vec<GenerationCaptureSkip>, rusqlite::Error> {
+    serde_json::from_slice(&bytes)
+        .map_err(|error| rusqlite::Error::FromSqlConversionFailure(10, Type::Blob, Box::new(error)))
 }
 
 const MIGRATIONS: &[Migration] = &[
@@ -668,6 +673,24 @@ const MIGRATIONS: &[Migration] = &[
         ALTER TABLE capture_attempt_latch ADD COLUMN recovery_reason TEXT;
         "#,
     },
+    Migration {
+        version: 31,
+        // Skips are facts about one completed generation, so they stay on that
+        // generation rather than the latest-attempt latch. NULL means a legacy
+        // generation was never measured; an encoded empty list means measured
+        // and clean. The nullable addition lets older binaries keep selecting and
+        // inserting their known columns.
+        //
+        // The three causes a writer can currently emit are permanent structural
+        // facts: an excluded root was a symlink, a filesystem node was non-regular,
+        // or a capture mechanism had no implementation. Transient I/O never enters
+        // Journal.skipped; it aborts capture. Do not reserve a transient cause here:
+        // add one only if an emitting skip path and its test are added together.
+        statements: r#"
+        ALTER TABLE generations ADD COLUMN capture_skips_json BLOB
+            CHECK (capture_skips_json IS NULL OR length(capture_skips_json) > 0);
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -843,9 +866,9 @@ impl GenerationReservation {
 
 /// The columns `query_generation` selects, in select order: device_seq, pub_id,
 /// commit_hash, manifest_object_id, key_epoch, chunk_policy, entry_count,
-/// staged_bytes, uploaded_bytes, uploaded_objects, created_at, published.
-/// Named so the absent-versus-error helper has one type to speak about instead
-/// of repeating a twelve-element tuple.
+/// staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json, created_at,
+/// published. Named so the absent-versus-error helper has one type to speak about
+/// instead of repeating a thirteen-element tuple.
 type GenerationTuple = (
     u64,
     Vec<u8>,
@@ -857,9 +880,37 @@ type GenerationTuple = (
     u64,
     Option<u64>,
     Option<u64>,
+    Option<Vec<GenerationCaptureSkip>>,
     u64,
     bool,
 );
+
+/// The capture code path that emitted a skip persisted with the generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GenerationCaptureSkipCause {
+    ExcludedRootSymlink,
+    NonRegularFilesystemEntry,
+    UnimplementedMechanism,
+}
+
+impl GenerationCaptureSkipCause {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExcludedRootSymlink => "excluded_root_symlink",
+            Self::NonRegularFilesystemEntry => "non_regular_filesystem_entry",
+            Self::UnimplementedMechanism => "unimplemented_mechanism",
+        }
+    }
+}
+
+/// One omission attributed to a declared entry while capturing a generation.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GenerationCaptureSkip {
+    pub entry_id: String,
+    pub cause: GenerationCaptureSkipCause,
+    pub reason: String,
+}
 
 /// One generation-ledger row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -882,6 +933,9 @@ pub struct GenerationRow {
     /// incomplete publications; those rows are deliberately unknown.
     pub uploaded_bytes: Option<u64>,
     pub uploaded_objects: Option<u64>,
+    /// Runtime omissions observed for this generation. `None` means the
+    /// generation predates this measurement; `Some(vec![])` is measured-clean.
+    pub capture_skips: Option<Vec<GenerationCaptureSkip>>,
     /// Capture time used to calculate the time between generations and derive
     /// publication interval trends.
     pub created_at: u64,
@@ -1358,7 +1412,9 @@ impl EngramStore {
 
     /// Insert a completed generation at the exact sequence reserved before its
     /// manifest was signed. Consuming the opaque reservation keeps signing and
-    /// ledger persistence on one allocation path.
+    /// ledger persistence on one allocation path. Callers with no omissions use
+    /// this measured-empty form; capture paths with omissions use
+    /// `record_generation_with_skips` so the row and evidence commit together.
     #[allow(clippy::too_many_arguments)]
     pub fn record_generation(
         &self,
@@ -1371,14 +1427,44 @@ impl EngramStore {
         entry_count: u64,
         staged_bytes: u64,
     ) -> Result<u64, EngramStoreError> {
+        self.record_generation_with_skips(
+            reservation,
+            pub_id,
+            commit_hash,
+            manifest_object_id,
+            key_epoch,
+            chunk_policy,
+            entry_count,
+            staged_bytes,
+            &[],
+        )
+    }
+
+    /// Insert a completed generation and the runtime skips measured by its walk.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_generation_with_skips(
+        &self,
+        reservation: GenerationReservation,
+        pub_id: [u8; 16],
+        commit_hash: [u8; 32],
+        manifest_object_id: [u8; 16],
+        key_epoch: u32,
+        chunk_policy: ChunkPolicy,
+        entry_count: u64,
+        staged_bytes: u64,
+        capture_skips: &[GenerationCaptureSkip],
+    ) -> Result<u64, EngramStoreError> {
         let device_seq = reservation.device_seq;
+        let capture_skips_json = serde_json::to_vec(capture_skips).map_err(|error| {
+            EngramStoreError::InvalidData(format!("serializing capture skips: {error}"))
+        })?;
         self.inner
             .with_conn_fenced(|conn| {
                 conn.execute(
                     "INSERT INTO generations
                    (device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
-                    entry_count, staged_bytes, published, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, unixepoch())",
+                    entry_count, staged_bytes, published, created_at, capture_skips_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, unixepoch(), ?9)",
                     params![
                         device_seq as i64,
                         pub_id,
@@ -1387,7 +1473,8 @@ impl EngramStore {
                         key_epoch as i64,
                         chunk_policy.as_str(),
                         entry_count as i64,
-                        staged_bytes as i64
+                        staged_bytes as i64,
+                        capture_skips_json,
                     ],
                 )?;
                 Ok(device_seq)
@@ -1460,8 +1547,11 @@ impl EngramStore {
                     r.get::<_, i64>(7)? as u64,
                     r.get::<_, Option<i64>>(8)?.map(|value| value as u64),
                     r.get::<_, Option<i64>>(9)?.map(|value| value as u64),
-                    r.get::<_, i64>(10)? as u64,
-                    r.get::<_, i64>(11)? != 0,
+                    r.get::<_, Option<Vec<u8>>>(10)?
+                        .map(decode_capture_skips)
+                        .transpose()?,
+                    r.get::<_, i64>(11)? as u64,
+                    r.get::<_, i64>(12)? != 0,
                 ))
             };
             // Each arm yields a Result so a failed read stays distinguishable
@@ -1471,7 +1561,8 @@ impl EngramStore {
                 (Some(s), true) => conn
                     .query_row(
                         "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
-                         entry_count, staged_bytes, uploaded_bytes, uploaded_objects, created_at, published
+                         entry_count, staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json,
+                         created_at, published
                          FROM generations WHERE device_seq = ?1 AND published = 0",
                         params![s as i64],
                         map,
@@ -1479,7 +1570,8 @@ impl EngramStore {
                 (Some(s), false) => conn
                     .query_row(
                         "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
-                         entry_count, staged_bytes, uploaded_bytes, uploaded_objects, created_at, published
+                         entry_count, staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json,
+                         created_at, published
                          FROM generations WHERE device_seq = ?1",
                         params![s as i64],
                         map,
@@ -1487,7 +1579,8 @@ impl EngramStore {
                 (None, true) => conn
                     .query_row(
                         "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
-                         entry_count, staged_bytes, uploaded_bytes, uploaded_objects, created_at, published
+                         entry_count, staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json,
+                         created_at, published
                          FROM generations WHERE published = 0 ORDER BY device_seq DESC LIMIT 1",
                         [],
                         map,
@@ -1495,7 +1588,8 @@ impl EngramStore {
                 (None, false) => conn
                     .query_row(
                         "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
-                         entry_count, staged_bytes, uploaded_bytes, uploaded_objects, created_at, published
+                         entry_count, staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json,
+                         created_at, published
                          FROM generations ORDER BY device_seq DESC LIMIT 1",
                         [],
                         map,
@@ -1515,6 +1609,7 @@ impl EngramStore {
                 staged_bytes,
                 uploaded_bytes,
                 uploaded_objects,
+                capture_skips,
                 created_at,
                 published,
             )| {
@@ -1535,6 +1630,7 @@ impl EngramStore {
                     staged_bytes,
                     uploaded_bytes,
                     uploaded_objects,
+                    capture_skips,
                     created_at,
                     published,
                 }
@@ -2402,7 +2498,8 @@ impl EngramStore {
         let rows = self.inner.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
-                         entry_count, staged_bytes, uploaded_bytes, uploaded_objects, created_at, published
+                         entry_count, staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json,
+                         created_at, published
                  FROM generations WHERE published = 1 ORDER BY device_seq ASC",
             )?;
             let rows = stmt
@@ -2418,8 +2515,11 @@ impl EngramStore {
                         r.get::<_, i64>(7)? as u64,
                         r.get::<_, Option<i64>>(8)?.map(|value| value as u64),
                         r.get::<_, Option<i64>>(9)?.map(|value| value as u64),
-                        r.get::<_, i64>(10)? as u64,
-                        r.get::<_, i64>(11)? != 0,
+                        r.get::<_, Option<Vec<u8>>>(10)?
+                            .map(decode_capture_skips)
+                            .transpose()?,
+                        r.get::<_, i64>(11)? as u64,
+                        r.get::<_, i64>(12)? != 0,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -2439,6 +2539,7 @@ impl EngramStore {
                     staged_bytes,
                     uploaded_bytes,
                     uploaded_objects,
+                    capture_skips,
                     created_at,
                     _published,
                 )| {
@@ -2459,6 +2560,7 @@ impl EngramStore {
                         staged_bytes,
                         uploaded_bytes,
                         uploaded_objects,
+                        capture_skips,
                         created_at,
                         published: true,
                     }
@@ -2474,7 +2576,8 @@ impl EngramStore {
         let rows = self.inner.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
-                         entry_count, staged_bytes, uploaded_bytes, uploaded_objects, created_at, published
+                         entry_count, staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json,
+                         created_at, published
                  FROM generations WHERE published = 0 ORDER BY device_seq ASC",
             )?;
             let rows = stmt
@@ -2490,8 +2593,11 @@ impl EngramStore {
                         r.get::<_, i64>(7)? as u64,
                         r.get::<_, Option<i64>>(8)?.map(|value| value as u64),
                         r.get::<_, Option<i64>>(9)?.map(|value| value as u64),
-                        r.get::<_, i64>(10)? as u64,
-                        r.get::<_, i64>(11)? != 0,
+                        r.get::<_, Option<Vec<u8>>>(10)?
+                            .map(decode_capture_skips)
+                            .transpose()?,
+                        r.get::<_, i64>(11)? as u64,
+                        r.get::<_, i64>(12)? != 0,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -2511,6 +2617,7 @@ impl EngramStore {
                     staged_bytes,
                     uploaded_bytes,
                     uploaded_objects,
+                    capture_skips,
                     created_at,
                     _published,
                 )| {
@@ -2531,6 +2638,7 @@ impl EngramStore {
                         staged_bytes,
                         uploaded_bytes,
                         uploaded_objects,
+                        capture_skips,
                         created_at,
                         published: false,
                     }
@@ -5165,6 +5273,114 @@ mod tests {
                 1,
             )
             .is_err());
+    }
+
+    #[test]
+    fn generation_capture_skips_distinguish_legacy_clean_and_structural_causes() {
+        let (dir, store) = store();
+        let clean = store
+            .record_generation(
+                store.reserve_generation().unwrap(),
+                [0x11; 16],
+                [0x12; 32],
+                [0x13; 16],
+                0,
+                ChunkPolicy::ContentDefined,
+                1,
+                1,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .generation(Some(clean))
+                .unwrap()
+                .unwrap()
+                .capture_skips,
+            Some(vec![]),
+            "a current clean capture must persist a measured empty list"
+        );
+
+        let expected = vec![
+            GenerationCaptureSkip {
+                entry_id: "alpha/export".into(),
+                cause: GenerationCaptureSkipCause::UnimplementedMechanism,
+                reason: "owner-export capture is unimplemented".into(),
+            },
+            GenerationCaptureSkip {
+                entry_id: "alpha/local".into(),
+                cause: GenerationCaptureSkipCause::ExcludedRootSymlink,
+                reason: "device-local root was a symlink".into(),
+            },
+            GenerationCaptureSkip {
+                entry_id: "alpha/tree".into(),
+                cause: GenerationCaptureSkipCause::NonRegularFilesystemEntry,
+                reason: "events.fifo has no restorable file content".into(),
+            },
+        ];
+        let skipped = store
+            .record_generation_with_skips(
+                store.reserve_generation().unwrap(),
+                [0x21; 16],
+                [0x22; 32],
+                [0x23; 16],
+                0,
+                ChunkPolicy::ContentDefined,
+                1,
+                1,
+                &expected,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .generation(Some(skipped))
+                .unwrap()
+                .unwrap()
+                .capture_skips,
+            Some(expected.clone())
+        );
+
+        store
+            .inner
+            .with_conn_fenced(|conn| {
+                // Omitting `capture_skips_json` reproduces a row written by an older
+                // binary; NULL must remain unknown, not default measured-clean.
+                conn.execute(
+                    "INSERT INTO generations
+                     (pub_id, commit_hash, manifest_object_id, key_epoch, entry_count,
+                      staged_bytes, published, created_at)
+                     VALUES (?1, ?2, ?3, 0, 1, 1, 0, 7)",
+                    params![[0x31u8; 16], [0x32u8; 32], [0x33u8; 16]],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let legacy = store.generation(None).unwrap().unwrap();
+        assert_eq!(legacy.capture_skips, None);
+
+        drop(store);
+        let reopened = EngramStore::open(&StorageDescriptor {
+            module_id: "engram-test".to_string(),
+            storage_namespace: "engram".to_string(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: dir.join("store.db").to_string_lossy().to_string(),
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            reopened
+                .generation(Some(skipped))
+                .unwrap()
+                .unwrap()
+                .capture_skips,
+            Some(expected),
+            "skip evidence must survive closing and reopening the store"
+        );
+        assert_eq!(
+            reopened.generation(None).unwrap().unwrap().capture_skips,
+            None,
+            "reopening must not rewrite a legacy unknown as clean"
+        );
     }
 
     #[test]
