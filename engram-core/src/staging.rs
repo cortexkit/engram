@@ -208,6 +208,11 @@ pub struct Journal {
     /// it and the generation is honestly labelled incomplete-for-these.
     #[serde(default)]
     pub skipped: BTreeMap<String, String>,
+    /// The code path that emitted each human-readable skip reason. This is a
+    /// source fact, not a policy disposition: future coverage policy can map it
+    /// without parsing prose or freezing that future policy into today's journal.
+    #[serde(default)]
+    pub skip_causes: BTreeMap<String, CaptureSkipCause>,
     /// Dedup decision and predecessor persisted with the staged generation.
     /// A resumed publication must reserve and CAS the same sets even after the
     /// local cache or cloud head has changed.
@@ -226,6 +231,26 @@ pub struct Journal {
     /// barrier. An unset flag on resume means CAPTURING crashed:
     /// discard and restart (§7 crash table).
     pub complete: bool,
+}
+
+/// The mechanically distinct code path that emitted a capture skip.
+///
+/// These names describe what happened, not how a later coverage policy should
+/// classify severity. New causes are added only with a real emitting path and a
+/// test; reserving causes no writer can emit would create an untestable contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureSkipCause {
+    ExcludedRootSymlink,
+    NonRegularFilesystemEntry,
+    UnimplementedMechanism,
+}
+
+impl Journal {
+    fn record_skip(&mut self, entry_id: String, cause: CaptureSkipCause, reason: String) {
+        self.skip_causes.insert(entry_id.clone(), cause);
+        self.skipped.insert(entry_id, reason);
+    }
 }
 
 /// Count the references that `journal_to_entries` is projected to encode.
@@ -599,8 +624,9 @@ impl Staging<'_> {
                     crate::catalog::Class::Rebuild => "rebuild",
                     crate::catalog::Class::Portable => "excluded portable",
                 };
-                journal.skipped.insert(
+                journal.record_skip(
                     entry.entry_id.clone(),
+                    CaptureSkipCause::ExcludedRootSymlink,
                     format!(
                         "{class} filetree root '{}' is a symlink and was not followed",
                         root.display()
@@ -626,8 +652,9 @@ impl Staging<'_> {
                         // file-only manifest could restore. Keep the regular files, but
                         // use the existing visible-skip report so the local generation is
                         // honest about the filesystem entries it did not represent.
-                        journal.skipped.insert(
+                        journal.record_skip(
                             entry.entry_id.clone(),
+                            CaptureSkipCause::NonRegularFilesystemEntry,
                             format!(
                                 "non-regular filesystem entries have no restorable file content and \
                                  were skipped: '{paths}'"
@@ -740,16 +767,18 @@ impl Staging<'_> {
                 // reads as "turn something on" when the honest answer is
                 // "this is unimplemented".
                 CaptureMechanism::OwnerExport => {
-                    journal.skipped.insert(
+                    journal.record_skip(
                         entry.entry_id.clone(),
+                        CaptureSkipCause::UnimplementedMechanism,
                         "owner-export capture is unimplemented: nothing invokes the owning \
                          module's export op, so a declared owner-export entry is never captured"
                             .into(),
                     );
                 }
                 CaptureMechanism::LogStream => {
-                    journal.skipped.insert(
+                    journal.record_skip(
                         entry.entry_id.clone(),
+                        CaptureSkipCause::UnimplementedMechanism,
                         "log-stream capture is unimplemented: cursored tail capture has no \
                          code path, so a declared log-stream entry is never captured"
                             .into(),
@@ -1570,6 +1599,10 @@ mod sweep_tests {
                  'events.fifo'"
             )
         );
+        assert_eq!(
+            journal.skip_causes.get("m/tree"),
+            Some(&CaptureSkipCause::NonRegularFilesystemEntry)
+        );
     }
 
     #[cfg(unix)]
@@ -1612,6 +1645,10 @@ mod sweep_tests {
                 "non-regular filesystem entries have no restorable file content and were skipped: \
                  'service.sock'"
             )
+        );
+        assert_eq!(
+            socket_journal.skip_causes.get("m/tree"),
+            Some(&CaptureSkipCause::NonRegularFilesystemEntry)
         );
 
         // Use the system null device as the declared filetree root so this arm
@@ -1819,6 +1856,10 @@ mod sweep_tests {
             journal.skipped.contains_key("mixed/mid"),
             "owner-export skip must be visible, got {:?}",
             journal.skipped
+        );
+        assert_eq!(
+            journal.skip_causes.get("mixed/mid"),
+            Some(&CaptureSkipCause::UnimplementedMechanism)
         );
     }
 
@@ -2084,6 +2125,10 @@ mod sweep_tests {
         assert!(
             journal.skipped["m/local"].contains("is a symlink and was not followed"),
             "the excluded symlink must carry a specific reason"
+        );
+        assert_eq!(
+            journal.skip_causes.get("m/local"),
+            Some(&CaptureSkipCause::ExcludedRootSymlink)
         );
         let captured = journal.entries["m/portable"][0]
             .chunks
