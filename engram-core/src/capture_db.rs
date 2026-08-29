@@ -21,9 +21,13 @@ use crate::dedup::{DedupMap, RegionColdReason, PAGE_DB_GEOMETRY_VERSION};
 use crate::staging::{
     CaptureCost, ChunkRef, PageDbReuploadReason, PageDbStatus, StageError, StagedItem, Staging,
 };
-/// Compatibility budget for callers capturing one PageDb outside a fleet plan.
-/// Production fleet capture apportions the same 60,000-reference manifest budget
-/// across every PageDb entry after reserving references for other mechanisms.
+/// Geometry-shaping budget for PageDb entries.
+///
+/// Fleet planning applies this budget before considering Filetree or WholeDb
+/// references. The production fleet has 1,668,142 4 KiB pages: proportional
+/// allocation at `B = 60_000` is 27.8 pages per reference, which rounds to a
+/// 32-page (128 KiB) region. Letting unrelated entries reduce `B` would make
+/// their growth permanently coarsen that geometry.
 pub const PAGE_DB_RUN_BUDGET: usize = MANIFEST_REFERENCE_BUDGET;
 
 /// The strict decoder accepts at most 65,536 DataRefs in one Item.
@@ -485,6 +489,11 @@ fn select_region_geometry(
         });
     };
     if page_count.div_ceil(established_pages) <= budget {
+        // Published region metadata does not record why its geometry was chosen.
+        // A coarse entry starved by an old fleet allocation is indistinguishable
+        // from a formerly larger database that later shrank. Keep grow-only until
+        // that cause is represented durably; guessing here would turn an ordinary
+        // VACUUM into an unexpected full re-upload.
         return Some(SelectedRegionGeometry {
             region_bytes: established.region_bytes,
             full_reupload_reason: None,
@@ -509,13 +518,16 @@ fn select_region_geometry(
     })
 }
 
-/// Apportion one generation's remaining reference budget in proportion to each
-/// PageDb's page count. Equal shares would grant small databases unnecessarily
-/// fine regions while forcing the largest database into coarse, high-amplification
-/// reuploads; proportional shares keep the target region size roughly uniform.
-/// A one-reference floor keeps small databases capturable. Leftover references
+/// Apportion the PageDb reference floor in proportion to each database's page
+/// count. Equal shares would grant small databases unnecessarily fine regions
+/// while forcing the largest database into coarse, high-amplification reuploads;
+/// proportional shares keep the target region size roughly uniform. Fleet
+/// planning passes the full geometry-shaping budget here before it accounts for
+/// other mechanisms, so a growing Filetree cannot reduce this floor.
+///
+/// A one-reference minimum keeps small databases capturable. Leftover references
 /// go to the largest fractional remainders, which makes allocation deterministic
-/// and preserves the full budget.
+/// and preserves the full shaping budget.
 pub(crate) fn plan_page_db_geometries(
     sources: &BTreeMap<String, PageDbSourceGeometry>,
     reference_budget: usize,
