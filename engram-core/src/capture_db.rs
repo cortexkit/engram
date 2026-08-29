@@ -181,6 +181,7 @@ pub(crate) struct PlannedPageDbGeometry {
     pub run_budget: usize,
     pub projected_run_count: usize,
     pub region_bytes: u64,
+    pub full_reupload_reason: Option<PageDbReuploadReason>,
 }
 
 enum PageDbAttempt {
@@ -488,12 +489,26 @@ fn select_region_geometry(
             prior_region_count: 0,
         });
     };
+    let warranted_region_bytes = region_bytes_for(page_count, page_size, budget)?;
+    let correction_threshold = warranted_region_bytes.checked_mul(4)?;
+    if established.region_bytes >= correction_threshold {
+        // Correct an established region size only when it is at least 4x larger
+        // than the size warranted by the current page count and budget. The 4x
+        // threshold leaves one doubling as grow-only hysteresis. After correction
+        // the sizes match, so this branch cannot trigger again until page count or
+        // budget changes.
+        //
+        // The correction requires one full re-upload: about 4.7 GB for the current
+        // database. Changing its regions from 1 MiB to 128 KiB reduces hourly
+        // rewrite volume by 8x, recovering that one-time cost in about four hours.
+        return Some(SelectedRegionGeometry {
+            region_bytes: warranted_region_bytes,
+            full_reupload_reason: Some(PageDbReuploadReason::BudgetFloorCorrection),
+            repacked_sequentially: false,
+            prior_region_count: 0,
+        });
+    }
     if page_count.div_ceil(established_pages) <= budget {
-        // Published region metadata does not record why its geometry was chosen.
-        // A coarse entry starved by an old fleet allocation is indistinguishable
-        // from a formerly larger database that later shrank. Keep grow-only until
-        // that cause is represented durably; guessing here would turn an ordinary
-        // VACUUM into an unexpected full re-upload.
         return Some(SelectedRegionGeometry {
             region_bytes: established.region_bytes,
             full_reupload_reason: None,
@@ -588,6 +603,7 @@ pub(crate) fn plan_page_db_geometries(
                     run_budget,
                     projected_run_count: 0,
                     region_bytes: 0,
+                    full_reupload_reason: None,
                 },
             );
             continue;
@@ -636,6 +652,7 @@ pub(crate) fn plan_page_db_geometries(
                 run_budget,
                 projected_run_count,
                 region_bytes: geometry.region_bytes,
+                full_reupload_reason: geometry.full_reupload_reason,
             },
         );
     }
@@ -1033,6 +1050,57 @@ mod tests {
         let entries = journal_to_entries(&journal, &DedupMap::default(), 0, 1).entries;
         let encoded = crate::commit::encode_body(&entries);
         crate::commit::decode_body(&encoded).expect("PageDb manifest body must round-trip")
+    }
+
+    fn production_page_db_sources() -> BTreeMap<String, PageDbSourceGeometry> {
+        BTreeMap::from([
+            (
+                "magic-context/context-db".to_string(),
+                PageDbSourceGeometry {
+                    page_count: 1_170_792,
+                    page_size: 4096,
+                },
+            ),
+            (
+                "prefrontal-core/store".to_string(),
+                PageDbSourceGeometry {
+                    page_count: 374_285,
+                    page_size: 4096,
+                },
+            ),
+            (
+                "prefrontal-routing/store".to_string(),
+                PageDbSourceGeometry {
+                    page_count: 123_065,
+                    page_size: 4096,
+                },
+            ),
+        ])
+    }
+
+    fn established_region_map(entry_id: &str, region_bytes: u64) -> DedupMap {
+        let digest = [0xA5; 32];
+        let mut map = DedupMap::default();
+        map.region_rows.insert(
+            crate::dedup::RegionMapKey {
+                entry_id: entry_id.to_string(),
+                geometry_version: PAGE_DB_GEOMETRY_VERSION,
+                region_bytes,
+                region_index: 0,
+            },
+            crate::dedup::RegionMapRow {
+                region_digest: digest,
+                object: ObjRef {
+                    object_id: [0x5A; 16],
+                    digest,
+                    encoding_id: Encoding::Zstd as u8,
+                    key_epoch: 0,
+                    raw_len: region_bytes,
+                },
+                wire_len: None,
+            },
+        );
+        map
     }
 
     struct StagedSource<'a> {
@@ -1990,6 +2058,91 @@ mod tests {
             }),
             "adding one unprojected DataRef must trip the pre-seal drift guard"
         );
+    }
+
+    #[test]
+    fn production_fleet_corrects_starved_geometry_and_reports_full_reupload() {
+        let entry_id = "magic-context/context-db";
+        let starved = established_region_map(entry_id, 1024 * 1024);
+        assert_eq!(
+            starved
+                .region_geometry(entry_id)
+                .unwrap()
+                .unwrap()
+                .region_bytes,
+            1024 * 1024,
+            "fixture must establish the production 1 MiB geometry"
+        );
+
+        let planned = plan_page_db_geometries(
+            &production_page_db_sources(),
+            MANIFEST_REFERENCE_BUDGET,
+            Some(&starved),
+        )
+        .unwrap();
+        assert_eq!(planned[entry_id].region_bytes, 128 * 1024);
+        assert_eq!(planned[entry_id].projected_run_count, 36_588);
+        assert_eq!(
+            planned[entry_id].full_reupload_reason,
+            Some(PageDbReuploadReason::BudgetFloorCorrection)
+        );
+        assert_eq!(
+            planned[entry_id]
+                .full_reupload_reason
+                .map(PageDbReuploadReason::as_str),
+            Some("budget_floor_correction")
+        );
+
+        let threshold = established_region_map(entry_id, 512 * 1024);
+        let threshold_plan = plan_page_db_geometries(
+            &production_page_db_sources(),
+            MANIFEST_REFERENCE_BUDGET,
+            Some(&threshold),
+        )
+        .unwrap();
+        assert_eq!(threshold_plan[entry_id].region_bytes, 128 * 1024);
+        assert_eq!(
+            threshold_plan[entry_id].full_reupload_reason,
+            Some(PageDbReuploadReason::BudgetFloorCorrection),
+            "exactly two doublings of divergence must trigger the correction"
+        );
+
+        let corrected = established_region_map(entry_id, 128 * 1024);
+        let next = plan_page_db_geometries(
+            &production_page_db_sources(),
+            MANIFEST_REFERENCE_BUDGET,
+            Some(&corrected),
+        )
+        .unwrap();
+        assert_eq!(next[entry_id].region_bytes, 128 * 1024);
+        assert_eq!(
+            next[entry_id].full_reupload_reason, None,
+            "a correction matching current conditions must extinguish itself"
+        );
+    }
+
+    #[test]
+    fn one_doubling_of_coarse_geometry_preserves_grow_only_hysteresis() {
+        let entry_id = "magic-context/context-db";
+        let hysteresis = established_region_map(entry_id, 256 * 1024);
+        assert_eq!(
+            hysteresis
+                .region_geometry(entry_id)
+                .unwrap()
+                .unwrap()
+                .region_bytes,
+            256 * 1024,
+            "fixture must be exactly one doubling coarser than the floor warrants"
+        );
+
+        let planned = plan_page_db_geometries(
+            &production_page_db_sources(),
+            MANIFEST_REFERENCE_BUDGET,
+            Some(&hysteresis),
+        )
+        .unwrap();
+        assert_eq!(planned[entry_id].region_bytes, 256 * 1024);
+        assert_eq!(planned[entry_id].full_reupload_reason, None);
     }
 
     #[test]

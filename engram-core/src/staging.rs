@@ -154,6 +154,7 @@ pub enum PageDbReuploadReason {
     Migration,
     InvalidRegionMetadata,
     GeometryChange,
+    BudgetFloorCorrection,
 }
 
 impl PageDbReuploadReason {
@@ -163,6 +164,7 @@ impl PageDbReuploadReason {
             Self::Migration => "migration",
             Self::InvalidRegionMetadata => "invalid_region_metadata",
             Self::GeometryChange => "geometry_change",
+            Self::BudgetFloorCorrection => "budget_floor_correction",
         }
     }
 }
