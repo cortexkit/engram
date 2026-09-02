@@ -36,6 +36,7 @@
 use cortexkit_store::{open_sqlite, Migration, SqliteStore, StoreError};
 use cortexkit_store_types::StorageDescriptor;
 use rusqlite::{params, types::Type, OptionalExtension};
+use std::collections::BTreeMap;
 
 const NS: &str = "engram";
 
@@ -53,6 +54,11 @@ fn fixed_bytes<const N: usize>(value: Vec<u8>, label: &str) -> Result<[u8; N], r
 }
 
 fn decode_capture_skips(bytes: Vec<u8>) -> Result<Vec<GenerationCaptureSkip>, rusqlite::Error> {
+    serde_json::from_slice(&bytes)
+        .map_err(|error| rusqlite::Error::FromSqlConversionFailure(10, Type::Blob, Box::new(error)))
+}
+
+fn decode_entry_references(bytes: Vec<u8>) -> Result<BTreeMap<String, u64>, rusqlite::Error> {
     serde_json::from_slice(&bytes)
         .map_err(|error| rusqlite::Error::FromSqlConversionFailure(10, Type::Blob, Box::new(error)))
 }
@@ -691,6 +697,21 @@ const MIGRATIONS: &[Migration] = &[
             CHECK (capture_skips_json IS NULL OR length(capture_skips_json) > 0);
         "#,
     },
+    Migration {
+        version: 32,
+        // Reference occupancy of the sealed manifest body, recorded on the
+        // generation it describes. NULL means the generation predates this
+        // accounting and its occupancy is UNKNOWN; an encoded empty map or a
+        // zero count means measured. A legacy row must never read as a
+        // measured zero, so both columns stay nullable and are written
+        // together or not at all.
+        statements: r#"
+        ALTER TABLE generations ADD COLUMN manifest_references INTEGER
+            CHECK (manifest_references IS NULL OR manifest_references >= 0);
+        ALTER TABLE generations ADD COLUMN manifest_entry_references_json BLOB
+            CHECK (manifest_entry_references_json IS NULL OR length(manifest_entry_references_json) > 0);
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -867,8 +888,9 @@ impl GenerationReservation {
 /// The columns `query_generation` selects, in select order: device_seq, pub_id,
 /// commit_hash, manifest_object_id, key_epoch, chunk_policy, entry_count,
 /// staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json, created_at,
-/// published. Named so the absent-versus-error helper has one type to speak about
-/// instead of repeating a thirteen-element tuple.
+/// published, manifest_references, manifest_entry_references_json. Named so the
+/// absent-versus-error helper has one type to speak about instead of repeating a
+/// fifteen-element tuple.
 type GenerationTuple = (
     u64,
     Vec<u8>,
@@ -883,6 +905,8 @@ type GenerationTuple = (
     Option<Vec<GenerationCaptureSkip>>,
     u64,
     bool,
+    Option<u64>,
+    Option<BTreeMap<String, u64>>,
 );
 
 /// The capture code path that emitted a skip persisted with the generation.
@@ -912,6 +936,16 @@ pub struct GenerationCaptureSkip {
     pub reason: String,
 }
 
+/// Reference occupancy of a generation's sealed manifest body, recorded with
+/// the generation row so the budget horizon has durable history after the
+/// staging dir is swept. Counts are taken from the sealed manifest itself,
+/// never from the planning-time projection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestReferenceAccounting {
+    pub references: u64,
+    pub entry_references: BTreeMap<String, u64>,
+}
+
 /// One generation-ledger row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenerationRow {
@@ -936,6 +970,14 @@ pub struct GenerationRow {
     /// Runtime omissions observed for this generation. `None` means the
     /// generation predates this measurement; `Some(vec![])` is measured-clean.
     pub capture_skips: Option<Vec<GenerationCaptureSkip>>,
+    /// `DataRef`s sealed into this generation's manifest body, counted from
+    /// the manifest itself at capture time. `None` means the generation
+    /// predates this accounting: unknown occupancy, never a measured zero.
+    pub manifest_references: Option<u64>,
+    /// The same count as `manifest_references`, broken down by entry so the
+    /// largest consumers of the reference budget can be named. Written
+    /// together with `manifest_references` or not at all.
+    pub manifest_entry_references: Option<BTreeMap<String, u64>>,
     /// Capture time used to calculate the time between generations and derive
     /// publication interval trends.
     pub created_at: u64,
@@ -1454,17 +1496,59 @@ impl EngramStore {
         staged_bytes: u64,
         capture_skips: &[GenerationCaptureSkip],
     ) -> Result<u64, EngramStoreError> {
+        self.record_generation_full(
+            reservation,
+            pub_id,
+            commit_hash,
+            manifest_object_id,
+            key_epoch,
+            chunk_policy,
+            entry_count,
+            staged_bytes,
+            capture_skips,
+            None,
+        )
+    }
+
+    /// Insert a completed generation with its skips and its sealed manifest's
+    /// reference accounting. The accounting rides the same INSERT as the row
+    /// itself: a generation and the evidence describing its budget occupancy
+    /// commit together, so no crash window can leave a row whose accounting
+    /// silently reads as never-measured when it was.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_generation_full(
+        &self,
+        reservation: GenerationReservation,
+        pub_id: [u8; 16],
+        commit_hash: [u8; 32],
+        manifest_object_id: [u8; 16],
+        key_epoch: u32,
+        chunk_policy: ChunkPolicy,
+        entry_count: u64,
+        staged_bytes: u64,
+        capture_skips: &[GenerationCaptureSkip],
+        reference_accounting: Option<&ManifestReferenceAccounting>,
+    ) -> Result<u64, EngramStoreError> {
         let device_seq = reservation.device_seq;
         let capture_skips_json = serde_json::to_vec(capture_skips).map_err(|error| {
             EngramStoreError::InvalidData(format!("serializing capture skips: {error}"))
         })?;
+        let entry_references_json = reference_accounting
+            .map(|accounting| serde_json::to_vec(&accounting.entry_references))
+            .transpose()
+            .map_err(|error| {
+                EngramStoreError::InvalidData(format!("serializing entry references: {error}"))
+            })?;
+        let manifest_references =
+            reference_accounting.map(|accounting| accounting.references as i64);
         self.inner
             .with_conn_fenced(|conn| {
                 conn.execute(
                     "INSERT INTO generations
                    (device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
-                    entry_count, staged_bytes, published, created_at, capture_skips_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, unixepoch(), ?9)",
+                    entry_count, staged_bytes, published, created_at, capture_skips_json,
+                    manifest_references, manifest_entry_references_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, unixepoch(), ?9, ?10, ?11)",
                     params![
                         device_seq as i64,
                         pub_id,
@@ -1475,6 +1559,8 @@ impl EngramStore {
                         entry_count as i64,
                         staged_bytes as i64,
                         capture_skips_json,
+                        manifest_references,
+                        entry_references_json,
                     ],
                 )?;
                 Ok(device_seq)
@@ -1552,6 +1638,10 @@ impl EngramStore {
                         .transpose()?,
                     r.get::<_, i64>(11)? as u64,
                     r.get::<_, i64>(12)? != 0,
+                    r.get::<_, Option<i64>>(13)?.map(|value| value as u64),
+                    r.get::<_, Option<Vec<u8>>>(14)?
+                        .map(decode_entry_references)
+                        .transpose()?,
                 ))
             };
             // Each arm yields a Result so a failed read stays distinguishable
@@ -1562,7 +1652,7 @@ impl EngramStore {
                     .query_row(
                         "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
                          entry_count, staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json,
-                         created_at, published
+                         created_at, published, manifest_references, manifest_entry_references_json
                          FROM generations WHERE device_seq = ?1 AND published = 0",
                         params![s as i64],
                         map,
@@ -1571,7 +1661,7 @@ impl EngramStore {
                     .query_row(
                         "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
                          entry_count, staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json,
-                         created_at, published
+                         created_at, published, manifest_references, manifest_entry_references_json
                          FROM generations WHERE device_seq = ?1",
                         params![s as i64],
                         map,
@@ -1580,7 +1670,7 @@ impl EngramStore {
                     .query_row(
                         "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
                          entry_count, staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json,
-                         created_at, published
+                         created_at, published, manifest_references, manifest_entry_references_json
                          FROM generations WHERE published = 0 ORDER BY device_seq DESC LIMIT 1",
                         [],
                         map,
@@ -1589,7 +1679,7 @@ impl EngramStore {
                     .query_row(
                         "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
                          entry_count, staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json,
-                         created_at, published
+                         created_at, published, manifest_references, manifest_entry_references_json
                          FROM generations ORDER BY device_seq DESC LIMIT 1",
                         [],
                         map,
@@ -1612,6 +1702,8 @@ impl EngramStore {
                 capture_skips,
                 created_at,
                 published,
+                manifest_references,
+                manifest_entry_references,
             )| {
                 let mut p = [0u8; 16];
                 p.copy_from_slice(&pub_id);
@@ -1631,6 +1723,8 @@ impl EngramStore {
                     uploaded_bytes,
                     uploaded_objects,
                     capture_skips,
+                    manifest_references,
+                    manifest_entry_references,
                     created_at,
                     published,
                 }
@@ -2498,8 +2592,8 @@ impl EngramStore {
         let rows = self.inner.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
-                         entry_count, staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json,
-                         created_at, published
+                          entry_count, staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json,
+                          created_at, published, manifest_references, manifest_entry_references_json
                  FROM generations WHERE published = 1 ORDER BY device_seq ASC",
             )?;
             let rows = stmt
@@ -2520,6 +2614,10 @@ impl EngramStore {
                             .transpose()?,
                         r.get::<_, i64>(11)? as u64,
                         r.get::<_, i64>(12)? != 0,
+                        r.get::<_, Option<i64>>(13)?.map(|value| value as u64),
+                        r.get::<_, Option<Vec<u8>>>(14)?
+                            .map(decode_entry_references)
+                            .transpose()?,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -2542,6 +2640,8 @@ impl EngramStore {
                     capture_skips,
                     created_at,
                     _published,
+                    manifest_references,
+                    manifest_entry_references,
                 )| {
                     let mut p = [0u8; 16];
                     p.copy_from_slice(&pub_id);
@@ -2561,6 +2661,8 @@ impl EngramStore {
                         uploaded_bytes,
                         uploaded_objects,
                         capture_skips,
+                        manifest_references,
+                        manifest_entry_references,
                         created_at,
                         published: true,
                     }
@@ -2576,8 +2678,8 @@ impl EngramStore {
         let rows = self.inner.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
-                         entry_count, staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json,
-                         created_at, published
+                          entry_count, staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json,
+                          created_at, published, manifest_references, manifest_entry_references_json
                  FROM generations WHERE published = 0 ORDER BY device_seq ASC",
             )?;
             let rows = stmt
@@ -2598,6 +2700,10 @@ impl EngramStore {
                             .transpose()?,
                         r.get::<_, i64>(11)? as u64,
                         r.get::<_, i64>(12)? != 0,
+                        r.get::<_, Option<i64>>(13)?.map(|value| value as u64),
+                        r.get::<_, Option<Vec<u8>>>(14)?
+                            .map(decode_entry_references)
+                            .transpose()?,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -2620,6 +2726,8 @@ impl EngramStore {
                     capture_skips,
                     created_at,
                     _published,
+                    manifest_references,
+                    manifest_entry_references,
                 )| {
                     let mut p = [0u8; 16];
                     p.copy_from_slice(&pub_id);
@@ -2639,6 +2747,8 @@ impl EngramStore {
                         uploaded_bytes,
                         uploaded_objects,
                         capture_skips,
+                        manifest_references,
+                        manifest_entry_references,
                         created_at,
                         published: false,
                     }
@@ -5381,6 +5491,82 @@ mod tests {
             None,
             "reopening must not rewrite a legacy unknown as clean"
         );
+    }
+
+    #[test]
+    fn generation_reference_accounting_distinguishes_unmeasured_zero_and_measured() {
+        let (_dir, store) = store();
+
+        // Legacy path (and any binary predating the accounting) leaves NULL.
+        let legacy = store
+            .record_generation(
+                store.reserve_generation().unwrap(),
+                [0x41; 16],
+                [0x42; 32],
+                [0x43; 16],
+                0,
+                ChunkPolicy::ContentDefined,
+                1,
+                1,
+            )
+            .unwrap();
+        let row = store.generation(Some(legacy)).unwrap().unwrap();
+        assert_eq!(row.manifest_references, None);
+        assert_eq!(row.manifest_entry_references, None);
+
+        // A measured generation with no entries is a real zero, not unknown.
+        let empty = store
+            .record_generation_full(
+                store.reserve_generation().unwrap(),
+                [0x51; 16],
+                [0x52; 32],
+                [0x53; 16],
+                0,
+                ChunkPolicy::ContentDefined,
+                0,
+                1,
+                &[],
+                Some(&ManifestReferenceAccounting {
+                    references: 0,
+                    entry_references: BTreeMap::new(),
+                }),
+            )
+            .unwrap();
+        let row = store.generation(Some(empty)).unwrap().unwrap();
+        assert_eq!(row.manifest_references, Some(0));
+        assert_eq!(row.manifest_entry_references, Some(BTreeMap::new()));
+
+        let entry_references = BTreeMap::from([
+            ("alpha/tree".to_string(), 7u64),
+            ("beta/db".to_string(), 3u64),
+        ]);
+        let measured = store
+            .record_generation_full(
+                store.reserve_generation().unwrap(),
+                [0x61; 16],
+                [0x62; 32],
+                [0x63; 16],
+                0,
+                ChunkPolicy::ContentDefined,
+                2,
+                1,
+                &[],
+                Some(&ManifestReferenceAccounting {
+                    references: 10,
+                    entry_references: entry_references.clone(),
+                }),
+            )
+            .unwrap();
+        let row = store.generation(Some(measured)).unwrap().unwrap();
+        assert_eq!(row.manifest_references, Some(10));
+        assert_eq!(row.manifest_entry_references, Some(entry_references));
+        // The listing paths used by backup.status must carry the same values.
+        let unpublished = store.list_unpublished_generations().unwrap();
+        let row = unpublished
+            .iter()
+            .find(|row| row.device_seq == measured)
+            .unwrap();
+        assert_eq!(row.manifest_references, Some(10));
     }
 
     #[test]
