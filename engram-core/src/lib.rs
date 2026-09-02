@@ -35,6 +35,7 @@ pub mod jwt;
 pub mod path_identity;
 #[cfg(feature = "client")]
 pub mod publish;
+pub mod reference_budget;
 #[cfg(feature = "client")]
 pub mod restore;
 pub mod roots;

@@ -106,6 +106,22 @@ pub fn manifest_reference_count(entries: &[Entry]) -> usize {
         .sum()
 }
 
+/// The same count as `manifest_reference_count`, broken down per entry.
+///
+/// The aggregate answers "how close is the cap"; this breakdown answers "who
+/// is consuming it". Counts come from the sealed manifest body, so they sum
+/// exactly to `manifest_reference_count` — a projection computed at planning
+/// time is a different quantity and must not be substituted here.
+pub fn entry_reference_counts(entries: &[Entry]) -> BTreeMap<String, u64> {
+    entries
+        .iter()
+        .map(|entry| {
+            let references = entry.items.iter().map(|item| item.data.len() as u64).sum();
+            (entry.entry_id.clone(), references)
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManifestReferenceProjectionError {
     Drift { projected: usize, actual: usize },

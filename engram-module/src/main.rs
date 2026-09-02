@@ -986,6 +986,61 @@ fn saturation_status(
     })
 }
 
+/// Manifest reference budget occupancy, rendered so a countdown cannot be
+/// mistaken for room. Counts come from the ledger's durable per-generation
+/// accounting (the sealed manifest's own `DataRef` count, recorded at capture
+/// time) — never from the planning-time projection and never from a cloud
+/// manifest fetch, both of which would either drift from what was sealed or
+/// put a decode on this latency-sensitive path.
+///
+/// `horizon` carries the honest states a bare number cannot: "unknown" when
+/// fewer than two measured generations exist (NOT infinite headroom — the
+/// growth rate is unmeasured), "notGrowing" when a measured rate is not
+/// rising, and "countingDown" with `daysToBudget` when it is.
+fn reference_budget_status(
+    published: &[engram_store::GenerationRow],
+    latest: Option<&engram_store::GenerationRow>,
+) -> serde_json::Value {
+    let to_sample =
+        |row: &engram_store::GenerationRow| engram_core::reference_budget::ReferenceSample {
+            captured_at: row.created_at,
+            references: row.manifest_references,
+            entry_references: row.manifest_entry_references.clone(),
+        };
+    let mut samples: Vec<_> = published.iter().map(to_sample).collect();
+    // The freshest occupancy fact is a staged generation mid-publication: it
+    // is exactly the manifest whose budget use the next capture will add to.
+    if let Some(row) = latest.filter(|row| !row.published) {
+        samples.push(to_sample(row));
+    }
+    let report = engram_core::reference_budget::classify(
+        &samples,
+        engram_core::commit::MANIFEST_REFERENCE_BUDGET as u64,
+    );
+    json!({
+        // Measured from the sealed manifest body; "source" is named so a
+        // future planning-time projection cannot be added here and pass as
+        // the same quantity.
+        "source": "sealed_manifest",
+        "budget": report.budget,
+        "used": report.used,
+        "spare": report.spare,
+        "growthPerDay": report.growth_per_day,
+        "daysToBudget": report.days_to_budget,
+        "horizon": report.horizon.as_str(),
+        "sampleCount": report.sample_count,
+        "topConsumers": report.top_consumers.iter().map(|entry| json!({
+            "entryId": entry.entry_id,
+            "references": entry.references,
+            "growthPerDay": entry.growth_per_day,
+            // Days until this entry ALONE would exhaust the fleet's remaining
+            // budget at its own rate (see EntryConsumption).
+            "daysToBudget": entry.days_to_budget,
+            "horizon": entry.horizon.as_str(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
 /// How many consecutive stale-dedup-plan self-heal recaptures backup.run may
 /// take before it stops recapturing and reports a degraded state. Three rides
 /// out a transient reserve race (a pin momentarily delete-pending) while still
@@ -2065,6 +2120,7 @@ impl EngramState {
             "excludedEntries": excluded,
             "gc": gc,
             "saturationAlarm": saturation_alarm,
+            "manifestReferenceBudget": reference_budget_status(&published_generations, latest_row.as_ref()),
             "settlementBlockers": settlement_blockers,
             "sessionBlockers": session_blockers,
             "storeReady": self.store.is_some(),
@@ -9405,6 +9461,16 @@ impl EngramState {
         let entry_count = split.entries.len() as u64;
         let commit_hash = commit.commit_hash();
 
+        // Budget occupancy is measured from the sealed manifest body itself,
+        // not from the planning-time projection: the projection gates capture,
+        // but only the sealed count can tell an operator what a generation
+        // actually consumed. Recording it with the row keeps per-generation
+        // history available for the growth horizon after staging is swept.
+        let reference_accounting = engram_store::ManifestReferenceAccounting {
+            references: engram_core::commit::manifest_reference_count(&split.entries) as u64,
+            entry_references: engram_core::commit::entry_reference_counts(&split.entries),
+        };
+
         // Seal the manifest into staging alongside the chunks — it IS
         // one of the publication's upload objects, and the restore
         // path reads it back from here until cloud GETs exist.
@@ -9477,7 +9543,7 @@ impl EngramState {
             &mut mint,
             &[manifest_object_id],
             || {
-                store.record_generation_with_skips(
+                store.record_generation_full(
                     reservation,
                     pub_id,
                     commit_hash,
@@ -9487,6 +9553,7 @@ impl EngramState {
                     entry_count,
                     staged_bytes,
                     &capture_skips,
+                    Some(&reference_accounting),
                 )
             },
         )?;
@@ -9556,6 +9623,8 @@ impl EngramState {
             uploaded_bytes: None,
             uploaded_objects: None,
             capture_skips: Some(capture_skips.clone()),
+            manifest_references: Some(reference_accounting.references),
+            manifest_entry_references: Some(reference_accounting.entry_references.clone()),
             created_at: 0,
             published: false,
         };
@@ -15691,6 +15760,8 @@ mod tests {
             uploaded_bytes: None,
             uploaded_objects: None,
             capture_skips: None,
+            manifest_references: None,
+            manifest_entry_references: None,
             created_at: 1,
             published: true,
         }];
@@ -15799,6 +15870,203 @@ mod tests {
         );
         drop(state);
         let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// Decode a generation's staged manifest and count its references — the
+    /// authoritative expectation a status report must match, computed from
+    /// the sealed body rather than from the ledger column under test.
+    fn staged_manifest_reference_counts(
+        row: &engram_store::GenerationRow,
+        kf: &keystore::KeystoreFile,
+        ks: &keystore::Keystore,
+    ) -> Option<(u64, std::collections::BTreeMap<String, u64>)> {
+        let bmk = ks.bmk_for_epoch(row.key_epoch)?;
+        let wire = std::fs::read(
+            kf.data_dir()
+                .join("staging")
+                .join(hex16(&row.pub_id))
+                .join(hex16(&row.manifest_object_id)),
+        )
+        .ok()?;
+        let context = engram_core::envelope::ObjectContext {
+            account_id: ks.account_id,
+            keyset_id: ks.keyset_id,
+            object_id: row.manifest_object_id,
+            object_type: engram_core::envelope::ObjectType::Manifest,
+            key_epoch: row.key_epoch,
+            encoding: engram_core::envelope::Encoding::Zstd,
+        };
+        let plaintext = engram_core::envelope::open(&bmk, &context, &wire).ok()?;
+        let (commit, entries) = engram_core::commit::decode_manifest_plaintext(&plaintext)?;
+        if commit.commit_hash() != row.commit_hash {
+            return None;
+        }
+        Some((
+            engram_core::commit::manifest_reference_count(&entries) as u64,
+            engram_core::commit::entry_reference_counts(&entries),
+        ))
+    }
+
+    #[test]
+    fn reference_budget_status_reports_sealed_manifest_occupancy() {
+        let (path, state) = three_published_generations();
+        let mut rows = state
+            .store
+            .as_ref()
+            .unwrap()
+            .list_published_generations()
+            .unwrap();
+        assert_eq!(rows.len(), 3);
+        for (index, row) in rows.iter_mut().enumerate() {
+            assert!(
+                row.manifest_references.is_some(),
+                "the capture path must record sealed-manifest accounting"
+            );
+            // Spread capture times a day apart so the horizon is computable;
+            // the fixture captures an unchanged source, so the measured rate
+            // is zero and the verdict must be measured-not-growing.
+            row.created_at = index as u64 * 86_400;
+        }
+        let ks = state.enrollment().unwrap();
+        let kf = state.keystore.as_ref().unwrap();
+        let latest = rows.last().unwrap();
+        let (expected_total, expected_entries) = staged_manifest_reference_counts(latest, kf, &ks)
+            .expect("latest staging must contain a readable manifest");
+        assert!(expected_total > 0);
+        assert_eq!(
+            Some(expected_total),
+            latest.manifest_references,
+            "the recorded occupancy must equal the sealed manifest's own count"
+        );
+        assert_eq!(
+            Some(&expected_entries),
+            latest.manifest_entry_references.as_ref()
+        );
+
+        let report = reference_budget_status(&rows, rows.last());
+        assert_eq!(report["budget"], 60_000);
+        assert_eq!(report["source"], "sealed_manifest");
+        assert_eq!(report["used"], expected_total);
+        assert_eq!(report["spare"], 60_000 - expected_total);
+        assert_eq!(report["horizon"], "notGrowing");
+        assert_eq!(report["daysToBudget"], serde_json::Value::Null);
+        assert_eq!(report["sampleCount"], 3);
+        assert_eq!(
+            report["topConsumers"][0],
+            json!({
+                "entryId": "configs/tree",
+                "references": expected_entries["configs/tree"],
+                "growthPerDay": 0.0,
+                "daysToBudget": serde_json::Value::Null,
+                "horizon": "notGrowing",
+            })
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    fn budget_row(
+        seq: u64,
+        at: u64,
+        manifest_references: Option<u64>,
+        entry_references: Option<std::collections::BTreeMap<String, u64>>,
+    ) -> engram_store::GenerationRow {
+        engram_store::GenerationRow {
+            device_seq: seq,
+            pub_id: [seq as u8; 16],
+            commit_hash: [2; 32],
+            manifest_object_id: [3; 16],
+            key_epoch: 0,
+            chunk_policy: engram_store::ChunkPolicy::ContentDefined,
+            entry_count: 1,
+            staged_bytes: 100,
+            uploaded_bytes: None,
+            uploaded_objects: None,
+            capture_skips: None,
+            manifest_references,
+            manifest_entry_references: entry_references,
+            created_at: at,
+            published: true,
+        }
+    }
+
+    #[test]
+    fn reference_budget_status_distinguishes_unmeasured_from_zero() {
+        let legacy = budget_row(1, 0, None, None);
+        let report = reference_budget_status(&[legacy], None);
+        assert_eq!(report["used"], serde_json::Value::Null);
+        assert_eq!(report["spare"], serde_json::Value::Null);
+        assert_eq!(report["horizon"], "unknown");
+        assert_eq!(report["daysToBudget"], serde_json::Value::Null);
+        assert_eq!(report["sampleCount"], 0);
+
+        // Measured-and-zero is a real measurement, not the legacy unknown.
+        let measured_zero = budget_row(1, 0, Some(0), Some(Default::default()));
+        let report = reference_budget_status(&[measured_zero], None);
+        assert_eq!(report["used"], 0);
+        assert_eq!(report["spare"], 60_000);
+
+        // A single measured generation has no rate: the horizon must read
+        // unknown, never as unlimited headroom.
+        let single = budget_row(1, 0, Some(681), None);
+        let report = reference_budget_status(&[single], None);
+        assert_eq!(report["horizon"], "unknown");
+        assert_eq!(report["daysToBudget"], serde_json::Value::Null);
+        assert_ne!(report["horizon"], "notGrowing");
+    }
+
+    /// A growing entry across several generations: the quoted horizon must
+    /// shorten as the rate rises. This is the property the surface exists
+    /// for, so it is asserted through the rendered status JSON, not only the
+    /// core classifier.
+    #[test]
+    fn reference_budget_status_shortens_horizon_as_entry_grows() {
+        let entries = |big: u64| {
+            std::collections::BTreeMap::from([
+                ("configs/big".to_string(), big),
+                ("configs/flat".to_string(), 500u64),
+            ])
+        };
+        let mut rows = Vec::new();
+        let mut horizons = Vec::new();
+        for (index, big) in [1_000u64, 2_000, 4_000, 8_000].iter().enumerate() {
+            let entry_references = entries(*big);
+            let total = entry_references.values().sum();
+            rows.push(budget_row(
+                index as u64 + 1,
+                index as u64 * 86_400,
+                Some(total),
+                Some(entry_references),
+            ));
+            let report = reference_budget_status(&rows, None);
+            horizons.push((
+                report["horizon"].as_str().unwrap().to_string(),
+                report["daysToBudget"].as_f64(),
+            ));
+        }
+        assert_eq!(horizons[0].0, "unknown");
+        let mut previous = None;
+        for (day, (state, days)) in horizons.iter().enumerate().skip(1) {
+            assert_eq!(
+                state, "countingDown",
+                "day {day}: a rising rate counts down"
+            );
+            let days = days.expect("counting down quotes daysToBudget");
+            if let Some(previous) = previous {
+                assert!(
+                    days < previous,
+                    "day {day}: horizon {days} must shorten as the rate rises (was {previous})"
+                );
+            }
+            previous = Some(days);
+        }
+        let final_report = reference_budget_status(&rows, None);
+        let big = &final_report["topConsumers"][0];
+        assert_eq!(big["entryId"], "configs/big");
+        assert_eq!(big["horizon"], "countingDown");
+        let flat = &final_report["topConsumers"][1];
+        assert_eq!(flat["entryId"], "configs/flat");
+        assert_eq!(flat["horizon"], "notGrowing");
     }
 
     /// The enrollment adopts the CKCRED account identity: the JWT sub is
@@ -25689,6 +25957,8 @@ mod tests {
             uploaded_bytes: None,
             uploaded_objects: None,
             capture_skips: None,
+            manifest_references: None,
+            manifest_entry_references: None,
             created_at: 1,
             published: false,
         };
@@ -26487,6 +26757,8 @@ mod tests {
             uploaded_bytes: Some(1),
             uploaded_objects: Some(1),
             capture_skips: None,
+            manifest_references: None,
+            manifest_entry_references: None,
             created_at: 1,
             published: true,
         };
