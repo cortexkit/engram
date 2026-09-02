@@ -1846,7 +1846,7 @@ dependencies = [
 
 [[package]]
 name = "subc-control"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1855,12 +1855,15 @@ dependencies = [
 
 [[package]]
 name = "subc-core"
-version = "0.12.0"
+version = "0.15.0"
 dependencies = [
  "cortexkit-paths",
  "fs4",
  "getrandom 0.2.17",
+ "reqwest",
  "rlimit",
+ "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -1880,7 +1883,7 @@ version = "0.0.0"
 
 [[package]]
 name = "subc-protocol"
-version = "0.14.0"
+version = "0.17.0"
 dependencies = [
  "serde",
  "serde_json",

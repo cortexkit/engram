@@ -14528,23 +14528,18 @@ fn control_flags() -> Flags {
 /// module-owned SQLite the §7/§9 journals and the §5.3 dedup map live
 /// in (owns_schema: true — engram defines those tables).
 fn manifest(module_id: &str) -> ModuleManifest {
-    ModuleManifest {
-        module_id: module_id.to_string(),
-        module_version: env!("CARGO_PKG_VERSION").to_string(),
-        protocol_ver: PROTOCOL_VERSION,
-        trust_tier: TrustTier::FirstParty,
-        // Wire-optional but construct-required, and honestly absent: this build
-        // carries no CK_BUILD_* facts, so the daemon serves declared_absent
-        // rather than a rev someone could mistake for provenance. A fabricated
-        // value here would be worse than none, because the whole point of the
-        // field is to be trusted.
-        provenance: None,
-        // Honestly absent, not "no ephemerals": engram declares no self-signals
-        // because none have been designed for it, and None is the encoding that
-        // says undeclared rather than asserting there are none. Same discipline
-        // as provenance above and as null-vs-zero on the status surface.
-        self_signals: None,
-        provides: vec![ProviderRole::ManagementSurface {
+    // Built through the builder rather than a struct literal because
+    // ModuleManifest is #[non_exhaustive]: builder setters are additive, so a
+    // field landing upstream no longer breaks this construction site the way
+    // self_signals did one wave ago.
+    ModuleManifest::builder(
+        module_id,
+        env!("CARGO_PKG_VERSION"),
+        TrustTier::FirstParty,
+        manifest_bindings(),
+    )
+    .protocol_ver(PROTOCOL_VERSION)
+    .provides(vec![ProviderRole::ManagementSurface {
             // Concurrent delivery is load-bearing, not merely tolerated: a
             // wire-driven publish runs for minutes, and serial delivery would
             // park channel-0 health probes behind it until the supervisor tore
@@ -14723,31 +14718,38 @@ fn manifest(module_id: &str) -> ModuleManifest {
             config_schema: json!({ "type": "object" }),
             observability: Vec::new(),
             identity_scope: vec![IdentityScope::Project],
-        }],
-        consumes: Vec::new(),
-        // No capability-grammar claims. Omitting the block is the documented way
-        // to keep the pre-capability manifest contract, and engram has nothing
-        // to declare under it: it provides no capability another module
-        // consumes, and it requires none -- its cloud plane is reached over
-        // HTTPS rather than through the mesh, and its inputs are descriptor
-        // files it reads from disk.
-        //
-        // Left as None rather than an empty CapabilityDeclarations because the
-        // two are not the same claim. An empty block asserts "I have declared my
-        // capabilities, and there are none"; None asserts nothing, which is the
-        // honest state until a capability actually exists to name.
-        capabilities: None,
-        bindings: Bindings {
-            storage: StorageBinding {
-                kind: StorageKind::Sqlite,
-                scope: StorageScope::Project,
-                owns_schema: true,
-            },
-            vault_grants: Vec::new(),
-            identity: IdentityBinding {
-                requires: Vec::new(),
-                optional: Vec::new(),
-            },
+        }])
+    // consumes, capabilities, self_signals and provenance are all left at their
+    // builder defaults, and every one of them means UNDECLARED rather than
+    // "measured and empty".
+    //
+    // Engram consumes nothing and has no capability-grammar claims: it provides
+    // no capability another module consumes and requires none, since its cloud
+    // plane is reached over HTTPS rather than through the mesh and its inputs
+    // are descriptor files read from disk. An empty CapabilityDeclarations
+    // would assert "I have declared my capabilities, and there are none";
+    // absence asserts nothing, which is the honest state until one exists to
+    // name. Same reasoning for provenance (this build carries no CK_BUILD_*
+    // facts) and self_signals (none designed) -- a fabricated value in either
+    // is worse than absence, because the point of both fields is to be trusted.
+    .build()
+}
+
+/// Storage is the module-owned SQLite that the §7/§9 journals and the §5.3 dedup
+/// map live in (`owns_schema: true` — engram defines those tables).
+/// Project-scoped because backups are per-project catalog entries and §3
+/// descriptors are read per project root.
+fn manifest_bindings() -> Bindings {
+    Bindings {
+        storage: StorageBinding {
+            kind: StorageKind::Sqlite,
+            scope: StorageScope::Project,
+            owns_schema: true,
+        },
+        vault_grants: Vec::new(),
+        identity: IdentityBinding {
+            requires: Vec::new(),
+            optional: Vec::new(),
         },
     }
 }
