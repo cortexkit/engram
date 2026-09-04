@@ -262,6 +262,11 @@ fn main() -> ExitCode {
             purge_request_and_execution_skip_poisoned_object_hydration,
         ),
         trial(
+            "quota_adjust_skips_poisoned_hydration_and_persists_floor",
+            Arc::clone(&fixture),
+            quota_adjust_skips_poisoned_hydration_and_persists_floor,
+        ),
+        trial(
             "stale_roster_projection_rebuilds_before_rekeyed_device_auth",
             Arc::clone(&fixture),
             stale_roster_projection_rebuilds_before_rekeyed_device_auth,
@@ -838,6 +843,98 @@ fn purge_request_and_execution_skip_poisoned_object_hydration(
     if executed["objectsDeleted"].as_u64().unwrap_or(0) == 0 {
         return Err("purge execution deleted no R2 objects".into());
     }
+    Ok(())
+}
+
+fn quota_adjust_skips_poisoned_hydration_and_persists_floor(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0x5A)?;
+    let object_id = [0x5B; 16];
+    let pub_id = [0x5C; 16];
+    let wire = object_wire(account.id, object_id, 0x5D);
+    account.reserve(pub_id, 0, &[object_id], wire.len() as u64)?;
+    let stored = account
+        .client
+        .put_object(&hex(&object_id), &wire, 0, Some((pub_id, 0)))?;
+    assert_status(&stored, 200, "populated quota-adjust object fixture")?;
+
+    harness.poison_object_hydration(account.id, object_id)?;
+    let wide_read = account.client.session_reseed_status(account.id)?;
+    assert_status(
+        &wide_read,
+        500,
+        "wide account-state hydration must fail under the object poison",
+    )?;
+
+    let raised_quota = 32u64 << 30;
+    let nonce = account.client.next_nonce();
+    let request = engram_core::client_ops::quota_adjust(
+        &account.device,
+        &account.op_context(),
+        raised_quota,
+        nonce,
+    );
+    let raised = account
+        .client
+        .post_account_signed_operation(account.id, request.clone())?;
+    assert_status(&raised, 200, "cold narrow quota raise")?;
+    assert_equal(
+        raised.json()?["quotaBytes"].as_u64(),
+        Some(raised_quota),
+        "quota raise response",
+    )?;
+
+    let replayed = account
+        .client
+        .post_account_signed_operation(account.id, request)?;
+    assert_status(&replayed, 409, "narrow quota-adjust nonce fence")?;
+    assert_contains(
+        &replayed.text(),
+        "nonce replayed",
+        "narrow quota-adjust replay refusal",
+    )?;
+
+    let persisted = account.client.state(account.id)?;
+    assert_status(&persisted, 200, "state after narrow quota raise")?;
+    let persisted = persisted.json()?;
+    assert_equal(
+        persisted["quotaBytes"].as_u64(),
+        Some(raised_quota),
+        "durable quota raise",
+    )?;
+    let used_bytes = persisted["usedBytes"]
+        .as_u64()
+        .ok_or_else(|| "state usedBytes is not a u64".to_string())?;
+    if used_bytes == 0 {
+        return Err("quota floor fixture did not persist used bytes".into());
+    }
+
+    let below_floor = used_bytes - 1;
+    let lower = engram_core::client_ops::quota_adjust(
+        &account.device,
+        &account.op_context(),
+        below_floor,
+        account.client.next_nonce(),
+    );
+    let refused = account
+        .client
+        .post_account_signed_operation(account.id, lower)?;
+    assert_status(&refused, 409, "narrow quota lower below used bytes")?;
+    assert_contains(
+        &refused.text(),
+        "quota cannot be lowered below current used_bytes",
+        "narrow quota floor refusal",
+    )?;
+
+    let unchanged = account.client.state(account.id)?;
+    assert_status(&unchanged, 200, "state after refused quota lower")?;
+    assert_equal(
+        unchanged.json()?["quotaBytes"].as_u64(),
+        Some(raised_quota),
+        "refused quota lower preserves durable quota",
+    )?;
     Ok(())
 }
 

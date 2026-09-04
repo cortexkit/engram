@@ -146,6 +146,7 @@ enum SignedOperationLoadPath {
     NarrowRegisterHistorical,
     NarrowRegistrationComplete,
     NarrowAccountPurgeRequest,
+    NarrowQuotaAdjust,
     ExplicitWide,
 }
 
@@ -161,6 +162,7 @@ fn signed_operation_load_path(operation: Operation) -> SignedOperationLoadPath {
         Operation::RegisterHistorical => SignedOperationLoadPath::NarrowRegisterHistorical,
         Operation::RegistrationComplete => SignedOperationLoadPath::NarrowRegistrationComplete,
         Operation::AccountPurgeRequest => SignedOperationLoadPath::NarrowAccountPurgeRequest,
+        Operation::QuotaAdjust => SignedOperationLoadPath::NarrowQuotaAdjust,
         Operation::GenesisCreate
         | Operation::ControlHeadCas
         | Operation::ObjectCommit
@@ -177,7 +179,6 @@ fn signed_operation_load_path(operation: Operation) -> SignedOperationLoadPath {
         | Operation::ReseedOverride
         | Operation::RestorePinRelease
         | Operation::SessionRootsAttest
-        | Operation::QuotaAdjust
         | Operation::ManifestRetire
         | Operation::ManifestRescue
         | Operation::RetentionPolicySet
@@ -659,6 +660,8 @@ impl DurableObject for EngramAccountDo {
                         self.handle_narrow_registration_complete(&body).await
                     } else if load_path == SignedOperationLoadPath::NarrowAccountPurgeRequest {
                         self.handle_narrow_account_purge_request(&body).await
+                    } else if load_path == SignedOperationLoadPath::NarrowQuotaAdjust {
+                        self.handle_narrow_quota_adjust(&body).await
                     } else {
                         self.handle_explicit_wide_op(&account, &body, bootstrap)
                             .await
@@ -2498,6 +2501,50 @@ impl EngramAccountDo {
                 Response::from_json(&serde_json::json!({
                     "ok":"purge_accepted",
                     "status":"run DELETE /account/<account-id>/purge to execute; state is queryable until deletion completes",
+                }))
+            }
+            Err(error) => {
+                let (message, status) = gateway_error(&error);
+                Response::error(message, status)
+            }
+        }
+    }
+
+    async fn handle_narrow_quota_adjust(&self, body: &[u8]) -> Result<Response> {
+        if self.rebuilding() {
+            return self.rebuilding_response();
+        }
+        let (request, op_body) = match split_signed_wire(body) {
+            Ok(parsed) => parsed,
+            Err(_) => return Response::error("malformed request", 400),
+        };
+        let mut meter = self.take_request_meter();
+        meter.do_requests = meter.do_requests.saturating_add(1);
+        let outcome = match sql_state::process_quota_adjust(
+            &self.state,
+            &request,
+            op_body,
+            Date::now().as_millis(),
+            meter,
+            Date::now().as_millis() as i64,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                console_error!("narrow quota-adjust transaction failed: {error}");
+                return Response::error("quota-adjust state transaction failed", 500);
+            }
+        };
+        match outcome {
+            Ok(committed) => {
+                // SQL is authoritative; discard snapshots that predate the quota,
+                // nonce, clock, and metering updates.
+                self.cache.supersede_checkout();
+                self.drop_cache();
+                Response::from_json(&serde_json::json!({
+                    "ok":"quota_adjusted",
+                    "quotaBytes":committed.quota_bytes,
                 }))
             }
             Err(error) => {
@@ -4990,6 +5037,14 @@ mod tests {
     }
 
     #[test]
+    fn quota_adjust_uses_narrow_load_path() {
+        assert_eq!(
+            signed_operation_load_path(Operation::QuotaAdjust),
+            SignedOperationLoadPath::NarrowQuotaAdjust
+        );
+    }
+
+    #[test]
     fn purge_slice_resumes_without_deleting_state_before_r2_is_empty() {
         let prefix = "0123456789abcdef0123456789abcdef/";
         let backend = TestPurgeBackend::with_objects(prefix, PURGE_DELETE_BATCH_SIZE as usize + 1);
@@ -5088,6 +5143,7 @@ mod tests {
                     | Operation::RegisterHistorical
                     | Operation::RegistrationComplete
                     | Operation::AccountPurgeRequest
+                    | Operation::QuotaAdjust
             ) {
                 continue;
             }
