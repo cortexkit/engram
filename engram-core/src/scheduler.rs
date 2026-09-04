@@ -106,6 +106,58 @@ pub fn staleness(i: &SchedulerInputs) -> Staleness {
     }
 }
 
+/// Publish-staleness thresholds, chosen independently of the capture ones
+/// because the two failures differ in kind. A capture can be legitimately
+/// deferred by policy (battery, metered network); a publish has no policy
+/// reason to wait — it rides the five-minute drain ticker immediately behind
+/// each capture, so a publish that falls behind means publishes are FAILING,
+/// not deferred. One missed hourly cycle can still be a long upload in
+/// progress, so `Behind` waits for two consecutive cycles to produce staged
+/// work with none shipped.
+pub const PUBLISH_BEHIND_MS: u64 = 2 * HOURLY_MS;
+/// The loud bound mirrors the 24h capture hard bound on purpose: the design
+/// guarantees no LOCAL snapshot is ever older than a day, and the cloud copy
+/// deserves the same bound — a day with nothing reaching the cloud is a
+/// broken backup regardless of cause. (Metered-without-opt-in deferral still
+/// reports truthfully: "no off-machine copy" is a fact a reader needs even
+/// when it was chosen.)
+pub const PUBLISH_STALE_MS: u64 = HARD_BOUND_MS;
+
+/// Publish-side staleness for §15 status, kept distinct from capture
+/// `Staleness` because a generation that captures and never publishes is not
+/// a backup: capture age and publish age diverge exactly when publication is
+/// broken while captures look healthy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishStaleness {
+    /// No generation has ever reached the cloud. Absence, not age: this must
+    /// never render as a huge duration (a very old timestamp) or as fresh.
+    NeverPublished,
+    Fresh,
+    /// Two publish cadences missed — publishes are failing, not deferred.
+    Behind,
+    /// Past the day-scale loud bound: nothing has left the machine in over
+    /// 24h, so there is no off-machine copy of a full day's work.
+    StaleLoud,
+}
+
+/// Classify publish recency. `last_publish_ms` is `None` when no generation
+/// has ever published — an honest absence, never a very large age.
+pub fn publish_staleness(now_ms: u64, last_publish_ms: Option<u64>) -> PublishStaleness {
+    match last_publish_ms {
+        None => PublishStaleness::NeverPublished,
+        Some(publish_ms) => {
+            let age = now_ms.saturating_sub(publish_ms);
+            if age >= PUBLISH_STALE_MS {
+                PublishStaleness::StaleLoud
+            } else if age >= PUBLISH_BEHIND_MS {
+                PublishStaleness::Behind
+            } else {
+                PublishStaleness::Fresh
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,6 +294,36 @@ mod tests {
             staleness(&i),
             Staleness::StaleLoud,
             "never-captured is loud"
+        );
+    }
+
+    #[test]
+    fn publish_staleness_labels() {
+        let now = 100 * HOURLY_MS;
+        assert_eq!(
+            publish_staleness(now, None),
+            PublishStaleness::NeverPublished,
+            "never-published is absence, not a huge age and not fresh"
+        );
+        assert_eq!(
+            publish_staleness(now, Some(now - HOURLY_MS)),
+            PublishStaleness::Fresh
+        );
+        assert_eq!(
+            publish_staleness(now, Some(now - PUBLISH_BEHIND_MS)),
+            PublishStaleness::Behind,
+            "two missed publish cadences is the failing-publish signal"
+        );
+        assert_eq!(
+            publish_staleness(now, Some(now - PUBLISH_STALE_MS)),
+            PublishStaleness::StaleLoud,
+            "a full day with nothing off-machine is loud"
+        );
+        // A future timestamp (clock skew) saturates to fresh, never to a
+        // negative age wrapping into a huge one.
+        assert_eq!(
+            publish_staleness(now, Some(now + HOURLY_MS)),
+            PublishStaleness::Fresh
         );
     }
 }
