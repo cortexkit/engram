@@ -9,6 +9,7 @@ use engram_core::cloud::gateway::{
     verify_journal_intent_fences, verify_journal_intent_request,
     verify_object_reserve_authorization, verify_object_reserve_envelope_fences,
     verify_object_reserve_fences, verify_put_claim_fences, verify_put_finalize_fences,
+    verify_quota_adjust_envelope_fences, verify_quota_adjust_request,
     verify_register_historical_envelope_fences, verify_register_historical_fences,
     verify_register_historical_request, verify_registration_complete_envelope_fences,
     verify_registration_complete_fences, verify_registration_complete_request,
@@ -1020,6 +1021,11 @@ pub struct CommittedDeviceAuth {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommittedAccountPurgeRequest;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommittedQuotaAdjust {
+    pub quota_bytes: u64,
+}
+
 const MAX_CONTROL_RECORD_BYTES: usize = 1024 * 1024;
 const GC_SNAPSHOT_SCAN_BATCH_SIZE: usize = GC_SNAPSHOT_PAGE_SIZE;
 
@@ -1970,6 +1976,18 @@ fn read_register_state(sql: &SqlStorage) -> Result<RegisterState> {
             .payload
             .as_slice(),
     )
+}
+
+fn persist_register_payload(sql: &SqlStorage, payload: &[u8]) -> Result<()> {
+    exec(
+        sql,
+        "INSERT OR REPLACE INTO registers(id,payload) VALUES(1,?)",
+        vec![payload.to_vec().into()],
+    )
+}
+
+fn persist_register_state(sql: &SqlStorage, register: &RegisterState) -> Result<()> {
+    persist_register_payload(sql, &encode(register)?)
 }
 
 fn read_account_id(sql: &SqlStorage) -> Result<Option<[u8; 16]>> {
@@ -3663,6 +3681,132 @@ pub async fn process_account_purge_request(
         .await?;
     let outcome = outcome.borrow_mut().take();
     outcome.ok_or_else(|| err("account-purge transaction produced no outcome"))
+}
+
+/// Adjust the account quota from the durable register and roster projection,
+/// without materializing object, closure, or registry rows.
+pub async fn process_quota_adjust(
+    state: &State,
+    req: &SignedReq,
+    op_body: &[u8],
+    platform_now_ms: u64,
+    mut meter: MeterDelta,
+    meter_now_ms: i64,
+) -> Result<std::result::Result<CommittedQuotaAdjust, GatewayError>> {
+    let storage = state.storage();
+    let sql = storage.sql();
+    let req = req.clone();
+    let op_body = op_body.to_vec();
+    let outcome = Rc::new(RefCell::new(None));
+    let transaction_outcome = Rc::clone(&outcome);
+    storage
+        .transaction(move |_txn| async move {
+            prepare_narrow_schema(&sql)?;
+            let Some(roster) = load_or_rebuild_roster(&sql)? else {
+                *transaction_outcome.borrow_mut() =
+                    Some(Err(GatewayError::Precondition("no account")));
+                return Ok(());
+            };
+            let mut register = read_register_state(&sql)?;
+            let mut mint_state = match read_mint_state(&sql)? {
+                Some(state) => Some(state),
+                None => backfill_mint_state(&sql)?,
+            };
+            if let Some(mint) = mint_state.as_ref() {
+                if mint.account_generation != register.account_generation
+                    || mint.purging != register.purging
+                    || mint.reseed_inventory_pending != register.reseed_inventory_pending
+                {
+                    return Err(err("quota-adjust fence register disagrees with mint state"));
+                }
+                register.last_do_ms = register.last_do_ms.max(mint.last_do_ms);
+            }
+            let now_do_ms = register.last_do_ms.max(platform_now_ms);
+            let nonce_seen = row_exists(
+                &sql,
+                "SELECT EXISTS(SELECT 1 FROM nonces WHERE nonce=?1 LIMIT 1) AS present",
+                vec![req.nonce.to_vec().into()],
+            )?;
+            let reseed_unconfirmed = row_exists(
+                &sql,
+                "SELECT EXISTS(SELECT 1 FROM reseed_unconfirmed LIMIT 1) AS present",
+                vec![],
+            )?;
+            let session_reseed_unacked = row_exists(
+                &sql,
+                "SELECT EXISTS(SELECT 1 FROM session_reseed_unacked LIMIT 1) AS present",
+                vec![],
+            )?;
+            if let Err(error) = verify_quota_adjust_envelope_fences(
+                &req,
+                now_do_ms,
+                register.account_generation,
+                nonce_seen,
+                register.purging,
+                register.reseed_inventory_pending || reseed_unconfirmed || session_reseed_unacked,
+            ) {
+                *transaction_outcome.borrow_mut() = Some(Err(error));
+                return Ok(());
+            }
+            let new_quota = match verify_quota_adjust_request(
+                &req,
+                &op_body,
+                &roster,
+                register.account_generation,
+                register.used_bytes,
+            ) {
+                Ok(new_quota) => new_quota,
+                Err(error) => {
+                    *transaction_outcome.borrow_mut() = Some(Err(error));
+                    return Ok(());
+                }
+            };
+
+            register.quota_bytes = new_quota;
+            register.last_do_ms = now_do_ms;
+            if let Some(mint) = mint_state.as_mut() {
+                mint.last_do_ms = now_do_ms;
+                write_mint_state(&sql, mint)?;
+            }
+            exec(
+                &sql,
+                "INSERT INTO nonces(nonce,expires_at_ms) VALUES(?1,?2)",
+                vec![req.nonce.to_vec().into(), be(req.expiry_do_ms).into()],
+            )?;
+            exec(
+                &sql,
+                "DELETE FROM nonces WHERE expires_at_ms<=?1",
+                vec![be(now_do_ms).into()],
+            )?;
+            meter.do_sql_rows_written = meter
+                .do_sql_rows_written
+                .saturating_add(3 + u64::from(mint_state.is_some()));
+            let mut facts = Vec::new();
+            for folded in
+                metering::fold_storage(&mut register.usage_fold, register.used_bytes, meter_now_ms)
+            {
+                facts.push(metering::fact_for(
+                    roster.account_id,
+                    UsageResource::R2StorageByteHours,
+                    folded.quantity,
+                    folded.period_start_ms,
+                    meter_now_ms,
+                    UsageFactKind::Emission,
+                    None,
+                    folded.reason,
+                ));
+            }
+            facts.extend(counted_facts(roster.account_id, meter, meter_now_ms));
+            persist_register_state(&sql, &register)?;
+            write_usage_facts_fail_open(&sql, &facts);
+            *transaction_outcome.borrow_mut() = Some(Ok(CommittedQuotaAdjust {
+                quota_bytes: new_quota,
+            }));
+            Ok(())
+        })
+        .await?;
+    let outcome = outcome.borrow_mut().take();
+    outcome.ok_or_else(|| err("quota-adjust transaction produced no outcome"))
 }
 
 /// Append one journal record through exact indexed lookups. Envelope checks,
@@ -7235,11 +7379,7 @@ fn persist_delta_rows(
     // meter; iterate that same Vec instead of regenerating an identical one.
     for operation in plan.iter().cloned() {
         match operation {
-            DeltaOp::Registers => exec(
-                sql,
-                "INSERT OR REPLACE INTO registers(id,payload) VALUES(1,?)",
-                vec![register_payload.to_vec().into()],
-            )?,
+            DeltaOp::Registers => persist_register_payload(sql, register_payload)?,
             DeltaOp::MintState => write_mint_state(
                 sql,
                 &MintState {

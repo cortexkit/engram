@@ -1506,6 +1506,47 @@ pub fn verify_account_purge_envelope_fences(
     )
 }
 
+/// Apply the same checks used for normal writes to quota changes in both
+/// persistence paths. Keeping this helper public lets the SQL-only path enforce
+/// freshness, replay protection, generation, purge, and post-reseed checks too.
+pub fn verify_quota_adjust_envelope_fences(
+    req: &SignedReq,
+    now_do_ms: u64,
+    current_generation: u32,
+    nonce_seen: bool,
+    purging: bool,
+    reseed_frozen: bool,
+) -> Result<(), GatewayError> {
+    verify_standard_write_envelope_fences(
+        req,
+        now_do_ms,
+        current_generation,
+        nonce_seen,
+        purging,
+        reseed_frozen,
+    )
+}
+
+/// Check the request's authority and decode its new quota for either persistence
+/// path. Reject a quota below the durably recorded `used_bytes` value so the
+/// account cannot claim less storage than it has already used.
+pub fn verify_quota_adjust_request(
+    req: &SignedReq,
+    op_body: &[u8],
+    roster: &RosterState,
+    account_generation: u32,
+    used_bytes: u64,
+) -> Result<u64, GatewayError> {
+    verify_req(req, op_body, roster, account_generation).map_err(GatewayError::Req)?;
+    let new_quota = u64::from_le_bytes(op_body.try_into().map_err(|_| GatewayError::Malformed)?);
+    if new_quota < used_bytes {
+        return Err(GatewayError::Precondition(
+            "quota cannot be lowered below current used_bytes",
+        ));
+    }
+    Ok(new_quota)
+}
+
 /// Verify the roster-bound purge request and its fixed confirmation body once
 /// for both storage paths.
 pub fn verify_account_purge_request(
@@ -4523,6 +4564,15 @@ impl Gateway {
                 self.state.purging,
                 reseed_frozen,
             )?;
+        } else if req.operation == Operation::QuotaAdjust {
+            verify_quota_adjust_envelope_fences(
+                &req,
+                now_do_ms,
+                self.state.account_generation,
+                nonce_seen,
+                self.state.purging,
+                reseed_frozen,
+            )?;
         } else {
             check_envelope_freshness(&req, now_do_ms)?;
             if nonce_seen {
@@ -6627,15 +6677,13 @@ impl Gateway {
             .roster
             .as_ref()
             .ok_or(GatewayError::Precondition("no account"))?;
-        verify_req(req, op_body, roster, self.state.account_generation)
-            .map_err(GatewayError::Req)?;
-        let new_quota =
-            u64::from_le_bytes(op_body.try_into().map_err(|_| GatewayError::Malformed)?);
-        if new_quota < self.state.used_bytes {
-            return Err(GatewayError::Precondition(
-                "quota cannot be lowered below current used_bytes",
-            ));
-        }
+        let new_quota = verify_quota_adjust_request(
+            req,
+            op_body,
+            roster,
+            self.state.account_generation,
+            self.state.used_bytes,
+        )?;
         self.state.quota_bytes = new_quota;
         self.mark_registers();
         Ok(GatewayOk::QuotaAdjusted {
@@ -12140,6 +12188,162 @@ mod tests {
             73,
         );
         assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::PurgeAccepted);
+    }
+
+    fn quota_adjust_request_fixture() -> (SignedReq, Vec<u8>, RosterState, SigningKey) {
+        let (gateway, device, control_head) = fresh_with_genesis();
+        let body = (2u64 << 30).to_le_bytes().to_vec();
+        let request = sign_req(
+            &device,
+            [0xAA; 16],
+            Operation::QuotaAdjust,
+            [0; 32],
+            &body,
+            [0x74; 16],
+            [0x74; 24],
+            120_100,
+            control_head,
+            0,
+        );
+        (request, body, gateway.roster.unwrap(), device)
+    }
+
+    #[test]
+    fn quota_adjust_shared_envelope_fences_cover_every_wide_guard() {
+        let (request, _, _, _) = quota_adjust_request_fixture();
+        assert_eq!(
+            verify_quota_adjust_envelope_fences(&request, 100, 0, false, false, false),
+            Ok(())
+        );
+        assert_eq!(
+            verify_quota_adjust_envelope_fences(&request, 120_100, 0, false, false, false),
+            Err(GatewayError::Expired)
+        );
+        let mut far_future = request.clone();
+        far_future.expiry_do_ms = 100 + MAX_ENVELOPE_WINDOW_MS + 1;
+        assert_eq!(
+            verify_quota_adjust_envelope_fences(&far_future, 100, 0, false, false, false),
+            Err(GatewayError::Precondition(
+                "envelope expiry exceeds the freshness window"
+            ))
+        );
+        assert_eq!(
+            verify_quota_adjust_envelope_fences(&request, 100, 0, true, false, false),
+            Err(GatewayError::NonceReplayed)
+        );
+        assert_eq!(
+            verify_quota_adjust_envelope_fences(&request, 100, 1, false, false, false),
+            Err(GatewayError::Req(ReqError::StaleGeneration))
+        );
+        assert_eq!(
+            verify_quota_adjust_envelope_fences(&request, 100, 0, false, true, false),
+            Err(GatewayError::Precondition("account is being purged"))
+        );
+        assert_eq!(
+            verify_quota_adjust_envelope_fences(&request, 100, 0, false, false, true),
+            Err(GatewayError::Precondition(
+                "account writes are frozen pending post-reseed head confirmation"
+            ))
+        );
+    }
+
+    #[test]
+    fn quota_adjust_shared_request_validation_covers_authority_and_floor() {
+        let (request, body, roster, device) = quota_adjust_request_fixture();
+        let requested_quota = 2u64 << 30;
+        assert_eq!(
+            verify_quota_adjust_request(&request, &body, &roster, 0, requested_quota),
+            Ok(requested_quota),
+            "a quota equal to durable used_bytes remains admissible"
+        );
+        assert_eq!(
+            verify_quota_adjust_request(&request, &body, &roster, 0, requested_quota + 1),
+            Err(GatewayError::Precondition(
+                "quota cannot be lowered below current used_bytes"
+            ))
+        );
+        assert_eq!(
+            verify_quota_adjust_request(&request, b"different", &roster, 0, 0),
+            Err(GatewayError::Req(ReqError::BodyMismatch))
+        );
+        let malformed_body = vec![1, 2, 3];
+        let malformed = sign_req(
+            &device,
+            roster.account_id,
+            Operation::QuotaAdjust,
+            [0; 32],
+            &malformed_body,
+            [0x75; 16],
+            [0x75; 24],
+            120_100,
+            roster.head,
+            0,
+        );
+        assert_eq!(
+            verify_quota_adjust_request(&malformed, &malformed_body, &roster, 0, 0),
+            Err(GatewayError::Malformed)
+        );
+        let mut bad_signature = request.clone();
+        bad_signature.sig[0] ^= 1;
+        assert_eq!(
+            verify_quota_adjust_request(&bad_signature, &body, &roster, 0, 0),
+            Err(GatewayError::Req(ReqError::BadSignature))
+        );
+        let mut wrong_account = request.clone();
+        wrong_account.account_id = [0xAB; 16];
+        assert_eq!(
+            verify_quota_adjust_request(&wrong_account, &body, &roster, 0, 0),
+            Err(GatewayError::Req(ReqError::WrongAccount))
+        );
+        let stale_head = sign_req(
+            &device,
+            roster.account_id,
+            Operation::QuotaAdjust,
+            [0; 32],
+            &body,
+            [0x76; 16],
+            [0x76; 24],
+            120_100,
+            [0xEE; 32],
+            0,
+        );
+        assert_eq!(
+            verify_quota_adjust_request(&stale_head, &body, &roster, 0, 0),
+            Err(GatewayError::Req(ReqError::StaleControlHead))
+        );
+        let stranger = key(8);
+        let unauthorized = sign_req(
+            &stranger,
+            roster.account_id,
+            Operation::QuotaAdjust,
+            [0; 32],
+            &body,
+            [0x77; 16],
+            [0x77; 24],
+            120_100,
+            roster.head,
+            0,
+        );
+        assert_eq!(
+            verify_quota_adjust_request(&unauthorized, &body, &roster, 0, 0),
+            Err(GatewayError::Req(ReqError::UnauthorizedSigner))
+        );
+        let stale_generation = sign_req(
+            &device,
+            roster.account_id,
+            Operation::QuotaAdjust,
+            [0; 32],
+            &body,
+            [0x78; 16],
+            [0x78; 24],
+            120_100,
+            roster.head,
+            1,
+        );
+        assert_eq!(
+            verify_quota_adjust_request(&stale_generation, &body, &roster, 0, 0),
+            Err(GatewayError::Req(ReqError::StaleGeneration))
+        );
     }
 
     /// QUOTA_ADJUST: a roster-device-signed op that sets the data quota.

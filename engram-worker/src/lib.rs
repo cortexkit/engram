@@ -134,6 +134,7 @@ mod guard_tests {
         MAX_PUT_BYTES, MAX_SIGNED_OP_BYTES,
     };
     use crate::auth::CredentialProfile;
+    use engram_core::signed_req::Operation;
     use worker::Method;
 
     #[test]
@@ -204,7 +205,10 @@ mod guard_tests {
         (13, "AccountPurgeRequest: destruction"),
         (16, "ReseedConfirm: §12.4 reopen authority"),
         (17, "ReseedOverride: §12.4 reopen authority"),
-        (21, "QuotaAdjust: fleet management, human-gated"),
+        (
+            Operation::QuotaAdjust as u8,
+            "QuotaAdjust: fleet management, human-gated",
+        ),
         (
             24,
             "RetentionPolicySet: sets the bound ManifestRetire destroys to",
