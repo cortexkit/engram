@@ -812,6 +812,12 @@ struct HealthSnapshot {
     staged: u64,
     staged_unpublished: u64,
     last_published: Option<u64>,
+    /// Unix seconds of the last COMPLETED publication, from the same store
+    /// read as the counts above. `None` means no generation has ever reached
+    /// the cloud — absence, not a very large age. Capture freshness and
+    /// publish freshness diverge exactly when publication is broken while
+    /// captures keep running, so the health lane tracks both.
+    last_publish_unix: Option<u64>,
     cloud_configured: bool,
     /// Whether staged-generation backpressure is holding captures. Derived at
     /// refresh time so the probe can report it without a store read.
@@ -843,6 +849,21 @@ const BACKPRESSURE_CAPTURE_LIMIT: u64 = 3;
 /// without a timer that would replay a permanent fault forever.
 const CAPTURE_FAILURE_CEILING: u64 = 3;
 const SCHEDULER_CAPTURE_ENVIRONMENT_PARAM: &str = "__schedulerCaptureEnvironment";
+
+/// Compact age rendering for the health line — "5d", "7h", "12m": one
+/// unit, no decimals, because the line is scanned at a glance in a fleet
+/// list beside twenty other modules.
+fn health_age_short(age_secs: u64) -> String {
+    const DAY_SECS: u64 = 24 * 60 * 60;
+    const HOUR_SECS: u64 = 60 * 60;
+    if age_secs >= DAY_SECS {
+        format!("{}d", age_secs / DAY_SECS)
+    } else if age_secs >= HOUR_SECS {
+        format!("{}h", age_secs / HOUR_SECS)
+    } else {
+        format!("{}m", age_secs / 60)
+    }
+}
 
 fn manifest_object_count(
     row: &engram_store::GenerationRow,
@@ -1391,14 +1412,67 @@ impl EngramState {
             .last_published
             .map(|generation| generation.to_string())
             .unwrap_or_else(|| "none".into());
+        // Publish staleness answers the consequential question — how long
+        // since anything reached the cloud — which capture-side gates cannot:
+        // in the five-day outage behind this measure, captures stayed fresh
+        // and the only signal was backpressure reading as ordinary
+        // throttling. A generation that captures and never publishes is not a
+        // backup, so a stalled publish is reported by name, not hidden inside
+        // its backpressure symptom. Wall-clock reads are not I/O; the probe
+        // path stays store-free.
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let publish_state = engram_core::scheduler::publish_staleness(
+            now_unix * 1000,
+            snap.last_publish_unix.map(|unix| unix * 1000),
+        );
+        let publish_age_secs = snap
+            .last_publish_unix
+            .map(|unix| now_unix.saturating_sub(unix));
+        let publish_detail = match publish_state {
+            engram_core::scheduler::PublishStaleness::Fresh => String::new(),
+            engram_core::scheduler::PublishStaleness::NeverPublished => {
+                " publish=NEVER (no generation has reached the cloud)".to_string()
+            }
+            engram_core::scheduler::PublishStaleness::Behind => format!(
+                " publish=BEHIND (last publish {} ago)",
+                health_age_short(publish_age_secs.unwrap_or(0))
+            ),
+            engram_core::scheduler::PublishStaleness::StaleLoud => format!(
+                " publish=STALE (no off-machine copy for {})",
+                health_age_short(publish_age_secs.unwrap_or(0))
+            ),
+        };
+        // A stalled publish is degraded service even while a fix is in
+        // flight: the supervisor's Degraded means "report, do not restart",
+        // and an in-flight publish is separately visible via tick=DEFERRED
+        // and activeRunKind. NeverPublished stays informational — a fresh
+        // enrollment legitimately stages its first generation minutes before
+        // the first publish can land, so absence alone never degrades.
+        let publish_loud = matches!(
+            publish_state,
+            engram_core::scheduler::PublishStaleness::Behind
+                | engram_core::scheduler::PublishStaleness::StaleLoud
+        );
         // Degraded rather than Failing: the module is healthy and the work is
         // stopped or not yet measured, which is the supervisor's "report, do not
         // restart" case. Restarting cannot settle an unknown verdict, and it can
         // interrupt publication or another operation already in progress.
         let mut halt_reasons = Vec::new();
         if snap.capture_halted {
+            // Backpressure is the MECHANISM; when the publish side is stale
+            // the stalled publication is the CAUSE, and the line names the
+            // cause first so a five-day publish outage cannot read as
+            // ordinary throttling.
+            let cause = if publish_loud {
+                "publication stalled; "
+            } else {
+                ""
+            };
             halt_reasons.push(format!(
-                "{} staged generations await publish; backpressure cap \
+                "{cause}{} staged generations await publish; backpressure cap \
                  {BACKPRESSURE_CAPTURE_LIMIT}",
                 snap.staged_unpublished
             ));
@@ -1411,7 +1485,7 @@ impl EngramState {
             ));
         }
         let gate_unknown = capture_failure_halted.is_none();
-        let status = if halt_reasons.is_empty() && !gate_unknown {
+        let status = if halt_reasons.is_empty() && !gate_unknown && !publish_loud {
             HealthStatus::Ok
         } else {
             HealthStatus::Degraded
@@ -1441,8 +1515,12 @@ impl EngramState {
                 " tick=DEFERRED (run kind {code} holds the scheduler; counters are pre-run)"
             ),
         };
+        // The publish verdict precedes the capture-halt detail so the line
+        // leads with whichever side is worse: a publish outage with healthy
+        // captures reads publish-first instead of burying the consequential
+        // fact behind its backpressure symptom.
         let detail = format!(
-            "enrolled={} staged={} lastPublished={} cloudConfigured={}{halt_detail}{gate_detail}{tick_detail}",
+            "enrolled={} staged={} lastPublished={} cloudConfigured={}{publish_detail}{halt_detail}{gate_detail}{tick_detail}",
             if snap.enrolled { "yes" } else { "no" },
             snap.staged,
             last_published,
@@ -1465,6 +1543,18 @@ impl EngramState {
                 .age()
                 .map(|age| age.as_millis() as u64),
             "captureConsecutiveFailures": snap.capture_failure_count,
+            // Publish recency in machine-readable form, mirroring the
+            // publish= segment of the detail line. `lastPublishUnix` and
+            // `publishAgeSeconds` are null when no generation has ever
+            // reached the cloud — never-published is absence, not a huge age.
+            "lastPublishUnix": snap.last_publish_unix,
+            "publishAgeSeconds": publish_age_secs,
+            "publishStaleness": match publish_state {
+                engram_core::scheduler::PublishStaleness::NeverPublished => "never_published",
+                engram_core::scheduler::PublishStaleness::Fresh => "fresh",
+                engram_core::scheduler::PublishStaleness::Behind => "behind",
+                engram_core::scheduler::PublishStaleness::StaleLoud => "stale",
+            },
             // How stale the counters above are. A long publish holds them
             // at their pre-run values, so a large age means "ask
             // backup.status", not "nothing is happening".
@@ -1517,6 +1607,7 @@ impl EngramState {
             staged: stats.staged,
             staged_unpublished: stats.staged_unpublished,
             last_published: stats.last_published,
+            last_publish_unix: stats.last_publish_unix,
             cloud_configured: cloud_configured(&json!({})),
             // Store-backed values are read here, off the health lane. The probe
             // itself remains a cache/atomic-only operation under its five-second
@@ -1686,6 +1777,28 @@ impl EngramState {
                 engram_core::scheduler::Staleness::Fresh => "fresh",
                 engram_core::scheduler::Staleness::Behind => "behind",
                 engram_core::scheduler::Staleness::StaleLoud => "STALE: no backup within 24h",
+            }
+        };
+        // Publish staleness stands next to capture staleness rather than
+        // folding into it: the two diverge exactly when publication is broken
+        // while captures keep running, which is the failure this field exists
+        // to make visible. `lastPublishUnix`/`publishAgeSeconds` stay null
+        // for a never-published account — absence, not a very large age.
+        let last_publish_unix = generation_stats.last_publish_unix;
+        let publish_age_secs = last_publish_unix.map(|unix| now_unix.saturating_sub(unix));
+        let publish_staleness = if enrollment.is_none() {
+            "not_enrolled"
+        } else {
+            match engram_core::scheduler::publish_staleness(
+                now_unix * 1000,
+                last_publish_unix.map(|unix| unix * 1000),
+            ) {
+                engram_core::scheduler::PublishStaleness::NeverPublished => "never_published",
+                engram_core::scheduler::PublishStaleness::Fresh => "fresh",
+                engram_core::scheduler::PublishStaleness::Behind => "behind",
+                engram_core::scheduler::PublishStaleness::StaleLoud => {
+                    "STALE: nothing reached the cloud within 24h"
+                }
             }
         };
 
@@ -2110,6 +2223,9 @@ impl EngramState {
             "devicePseudonym": enrollment.as_ref().map(|k| hex16(&k.device_pseudonym)),
             "lastGeneration": last_generation,
             "staleness": staleness,
+            "lastPublishUnix": last_publish_unix,
+            "publishAgeSeconds": publish_age_secs,
+            "publishStaleness": publish_staleness,
             "captureRefusal": capture_refusal,
             "pageDbFragmentation": page_db_fragmentation,
             "uncapturableEntries": uncapturable_entry_count,
@@ -16276,6 +16392,237 @@ mod tests {
         state
             .active_run
             .store(0, std::sync::atomic::Ordering::Release);
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// Seed a ledger that separates publish staleness from capture
+    /// staleness: optionally one published generation whose publish time is
+    /// `published_age_secs` in the past (None = never published), plus
+    /// `staged` fresh staged-unpublished generations so capture recency
+    /// reads as now. The publish time is backdated through a direct ledger
+    /// write — the same raw-connection seeding the skip-measurement tests
+    /// use — because `complete_publication` honestly stamps the current
+    /// time and a stalled publish is exactly what cannot be produced by
+    /// calling it.
+    fn publish_staleness_fixture(
+        published_age_secs: Option<u64>,
+        staged: u64,
+    ) -> (std::path::PathBuf, EngramState) {
+        let (path, state) = ceremony_test_state();
+        // Enroll locally so backup.status exercises its enrolled staleness
+        // path rather than short-circuiting to not_enrolled.
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        state.record_capture_failure_gate_evaluation(false);
+        let store = state.store.as_ref().expect("fixture store");
+        let stage = |seq: u64| {
+            store
+                .record_generation(
+                    store.reserve_generation().expect("reserve a generation"),
+                    [seq as u8; 16],
+                    [seq as u8; 32],
+                    [seq as u8; 16],
+                    0,
+                    engram_store::ChunkPolicy::ContentDefined,
+                    1,
+                    1,
+                )
+                .expect("stage a generation")
+        };
+        if let Some(age_secs) = published_age_secs {
+            let published = stage(1);
+            store
+                .complete_publication(published, 0, 0, 1, [9; 16])
+                .expect("publish the first generation");
+            let connection = rusqlite::Connection::open(path.join("store.db")).unwrap();
+            connection
+                .execute(
+                    "UPDATE generations SET published_at = unixepoch() - ?1
+                     WHERE device_seq = ?2",
+                    rusqlite::params![age_secs as i64, published as i64],
+                )
+                .expect("backdate the publish time");
+            drop(connection);
+            for seq in 2..(2 + staged) {
+                stage(seq);
+            }
+        } else {
+            for seq in 1..=staged {
+                stage(seq);
+            }
+        }
+        (path, state)
+    }
+
+    /// The production outage this surface exists to expose: captures fresh,
+    /// the last publish five days old, and the backpressure cap reached —
+    /// the shape that previously read as ordinary throttling while nothing
+    /// had left the machine in five days. The line must lead with the
+    /// publish age, and the halt reason must name the stalled publication
+    /// as the cause of the backpressure rather than reporting only the
+    /// mechanism.
+    #[test]
+    fn health_line_leads_with_publish_staleness_when_captures_keep_running() {
+        let five_days = 5 * 24 * 60 * 60;
+        let (path, state) = publish_staleness_fixture(Some(five_days), BACKPRESSURE_CAPTURE_LIMIT);
+        state.refresh_health_cache();
+
+        let (status, detail, metrics) = state.health_report();
+        assert_eq!(
+            status,
+            HealthStatus::Degraded,
+            "five days without anything reaching the cloud is not ok: {detail}"
+        );
+        let publish_pos = detail
+            .find("publish=STALE")
+            .unwrap_or_else(|| panic!("the line must lead with the publish verdict, got {detail}"));
+        assert!(
+            detail.contains("no off-machine copy for 5d"),
+            "the publish age must be stated in words, got {detail}"
+        );
+        let halt_pos = detail
+            .find("capture=HALTED")
+            .expect("the backpressure halt is still reported");
+        assert!(
+            publish_pos < halt_pos,
+            "publish staleness is the worse fact and must lead the capture symptom: {detail}"
+        );
+        assert!(
+            detail.contains("publication stalled"),
+            "backpressure must name its cause when publication is the stall: {detail}"
+        );
+        assert_eq!(metrics["publishStaleness"], json!("stale"));
+        assert!(
+            metrics["publishAgeSeconds"].as_u64().unwrap_or(0) >= five_days - 60,
+            "the publish age must be machine-readable too: {metrics}"
+        );
+
+        // backup.status reports the same divergence: capture reads fresh
+        // while the publish side carries the five-day age.
+        let status_json = state.status(&json!({}));
+        assert_eq!(
+            status_json["staleness"],
+            json!("fresh"),
+            "captures ARE fresh — that is why this outage hid for five days"
+        );
+        assert!(
+            status_json["publishStaleness"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("STALE"),
+            "the publish side must be loud: {status_json}"
+        );
+        assert!(
+            status_json["publishAgeSeconds"].as_u64().unwrap_or(0) >= five_days - 60,
+            "the surface must report the publish age: {status_json}"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// Never-published is honest absence: null timestamps and a `NEVER`
+    /// verdict, never a huge age (which would misstate a fresh install as a
+    /// five-day outage) and never fresh (which would hide a module that has
+    /// never reached the cloud).
+    #[test]
+    fn publish_staleness_never_published_reads_as_absence_not_age() {
+        let (path, state) = publish_staleness_fixture(None, 1);
+        state.refresh_health_cache();
+
+        let (status, detail, metrics) = state.health_report();
+        assert!(
+            detail.contains("publish=NEVER"),
+            "never-published must say so in words, got {detail}"
+        );
+        assert!(
+            !detail.contains("publish=STALE") && !detail.contains("publish=BEHIND"),
+            "absence must not render as a staleness age, got {detail}"
+        );
+        assert_eq!(metrics["lastPublishUnix"], serde_json::Value::Null);
+        assert_eq!(metrics["publishAgeSeconds"], serde_json::Value::Null);
+        assert_eq!(metrics["publishStaleness"], json!("never_published"));
+        assert_eq!(
+            status,
+            HealthStatus::Ok,
+            "a fresh install stages its first generation minutes before the \
+             first publish can land; absence alone is informational, not degraded: {detail}"
+        );
+
+        let status_json = state.status(&json!({}));
+        assert_eq!(status_json["publishStaleness"], json!("never_published"));
+        assert_eq!(status_json["lastPublishUnix"], serde_json::Value::Null);
+        assert_eq!(status_json["publishAgeSeconds"], serde_json::Value::Null);
+        assert_eq!(
+            status_json["staleness"],
+            json!("fresh"),
+            "the capture side just staged a generation"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// Both sides healthy: a publish just landed and the newest capture is
+    /// current, so the surface must raise nothing.
+    #[test]
+    fn publish_and_capture_fresh_raise_no_publish_alarm() {
+        let (path, state) = publish_staleness_fixture(Some(0), 0);
+        state.refresh_health_cache();
+
+        let (status, detail, metrics) = state.health_report();
+        assert_eq!(status, HealthStatus::Ok, "nothing is wrong: {detail}");
+        assert!(
+            !detail.contains("publish=STALE")
+                && !detail.contains("publish=BEHIND")
+                && !detail.contains("publish=NEVER"),
+            "a healthy publish lane stays quiet, got {detail}"
+        );
+        assert_eq!(metrics["publishStaleness"], json!("fresh"));
+        assert!(metrics["publishAgeSeconds"].as_u64().unwrap_or(u64::MAX) <= 60);
+
+        let status_json = state.status(&json!({}));
+        assert_eq!(status_json["publishStaleness"], json!("fresh"));
+        assert_eq!(status_json["staleness"], json!("fresh"));
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// The inverse divergence: a publish just landed (an old staged
+    /// generation drained) while no fresh capture exists. The publish
+    /// measure must stay fresh AND must not mask the capture staleness the
+    /// existing surface already reports.
+    #[test]
+    fn fresh_publish_does_not_mask_stalled_captures() {
+        let (path, state) = publish_staleness_fixture(Some(0), 0);
+        // Backdate the only generation's CAPTURE to five days ago; its
+        // publish time stays now.
+        let connection = rusqlite::Connection::open(path.join("store.db")).unwrap();
+        connection
+            .execute(
+                "UPDATE generations SET created_at = unixepoch() - 5 * 86400",
+                [],
+            )
+            .expect("backdate the capture time");
+        drop(connection);
+        state.refresh_health_cache();
+
+        let (_, detail, metrics) = state.health_report();
+        assert!(
+            !detail.contains("publish=STALE") && !detail.contains("publish=BEHIND"),
+            "a publish that just landed is not stale, got {detail}"
+        );
+        assert_eq!(metrics["publishStaleness"], json!("fresh"));
+
+        let status_json = state.status(&json!({}));
+        assert_eq!(status_json["publishStaleness"], json!("fresh"));
+        assert_eq!(
+            status_json["staleness"],
+            json!("STALE: no backup within 24h"),
+            "capture staleness must survive the fresh publish signal"
+        );
 
         drop(state);
         let _ = std::fs::remove_dir_all(path);

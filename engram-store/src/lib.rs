@@ -712,6 +712,25 @@ const MIGRATIONS: &[Migration] = &[
             CHECK (manifest_entry_references_json IS NULL OR length(manifest_entry_references_json) > 0);
         "#,
     },
+    Migration {
+        version: 33,
+        // When this generation's publication completed — the input to publish
+        // staleness reporting. Written in the same UPDATE that flips
+        // `published`, so a row can never be published with its publish time
+        // unknown going forward. NULL on a published row means the row
+        // predates this column; those are backfilled from `created_at`, the
+        // closest honest approximation — historically a publish followed its
+        // capture within minutes, and the alternative (NULL forever) would
+        // read every upgraded install as never-published until its next
+        // publish. Staged-unpublished rows stay NULL: they have no publish
+        // time, and inventing one would mask exactly the stall this column
+        // exists to report.
+        statements: r#"
+        ALTER TABLE generations ADD COLUMN published_at INTEGER
+            CHECK (published_at IS NULL OR published_at >= 0);
+        UPDATE generations SET published_at = created_at WHERE published = 1;
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1013,6 +1032,10 @@ pub struct GenerationStats {
     pub staged: u64,
     pub staged_unpublished: u64,
     pub last_published: Option<u64>,
+    /// Unix seconds of the most recent completed publication. `None` means no
+    /// generation has ever reached the cloud — an honest absence, distinct
+    /// from a publish long ago.
+    pub last_publish_unix: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1803,7 +1826,8 @@ impl EngramStore {
                 conn.query_row(
                     "SELECT COUNT(*),
                             COALESCE(SUM(CASE WHEN published = 0 THEN 1 ELSE 0 END), 0),
-                            MAX(CASE WHEN published = 1 THEN device_seq END)
+                            MAX(CASE WHEN published = 1 THEN device_seq END),
+                            MAX(CASE WHEN published = 1 THEN published_at END)
                      FROM generations",
                     [],
                     |row| {
@@ -1811,6 +1835,9 @@ impl EngramStore {
                             staged: row.get::<_, i64>(0)? as u64,
                             staged_unpublished: row.get::<_, i64>(1)? as u64,
                             last_published: row.get::<_, Option<i64>>(2)?.map(|value| value as u64),
+                            last_publish_unix: row
+                                .get::<_, Option<i64>>(3)?
+                                .map(|value| value as u64),
                         })
                     },
                 )
@@ -1901,7 +1928,8 @@ impl EngramStore {
             .with_conn_fenced(|conn| {
                 let changed = conn.execute(
                     "UPDATE generations
-                     SET published = 1, uploaded_bytes = ?2, uploaded_objects = ?3
+                     SET published = 1, uploaded_bytes = ?2, uploaded_objects = ?3,
+                         published_at = unixepoch()
                      WHERE device_seq = ?1",
                     params![
                         device_seq as i64,
@@ -1984,7 +2012,7 @@ impl EngramStore {
                 };
 
                 let changed = conn.execute(
-                    "UPDATE generations SET published = 1
+                    "UPDATE generations SET published = 1, published_at = unixepoch()
                      WHERE device_seq = ?1 AND commit_hash = ?2 AND published = 0",
                     params![device_seq as i64, commit_hash],
                 )?;
@@ -5350,7 +5378,8 @@ mod tests {
             GenerationStats {
                 staged: 2,
                 staged_unpublished: 2,
-                last_published: None
+                last_published: None,
+                last_publish_unix: None,
             }
         );
         s.complete_publication(seq1, 0, 0, 2, [0xC1; 16]).unwrap();
@@ -5361,13 +5390,23 @@ mod tests {
                 .device_seq,
             seq1
         );
-        assert_eq!(
-            s.generation_stats().unwrap(),
-            GenerationStats {
-                staged: 2,
-                staged_unpublished: 1,
-                last_published: Some(seq1)
-            }
+        let stats = s.generation_stats().unwrap();
+        assert_eq!(stats.staged, 2);
+        assert_eq!(stats.staged_unpublished, 1);
+        assert_eq!(stats.last_published, Some(seq1));
+        // Completing the publication stamped its publish time in the same
+        // transaction; never-published reads None, published reads a real
+        // timestamp.
+        let published_at = stats
+            .last_publish_unix
+            .expect("a completed publication has a publish time");
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(
+            now_unix.saturating_sub(published_at) <= 60,
+            "publish time must be approximately now, got {published_at} vs {now_unix}"
         );
         assert!(s.unpublished_generation(Some(seq1)).unwrap().is_none());
         // Duplicate pub_id refused (one generation per publication).
