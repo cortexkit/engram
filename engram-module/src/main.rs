@@ -952,6 +952,24 @@ fn validate_capture_entry_ids<'a>(
     })
 }
 
+/// Loud-staleness labels, derived from the thresholds they describe so the
+/// text cannot disagree with the gate. These previously said "within 24h"
+/// while StaleLoud had moved to three days with the daily cadence -- a status
+/// line that names a number the code no longer uses is the reporter-versus-
+/// gate disagreement this module keeps paying for, in one more costume.
+const LOUD_STALE_DAYS: u64 =
+    engram_core::scheduler::HARD_BOUND_MS / engram_core::scheduler::FULL_CAPTURE_CADENCE_MS;
+const PUBLISH_LOUD_STALE_DAYS: u64 =
+    engram_core::scheduler::PUBLISH_STALE_MS / engram_core::scheduler::FULL_CAPTURE_CADENCE_MS;
+
+fn capture_stale_loud_label() -> String {
+    format!("STALE: no backup within {LOUD_STALE_DAYS} days")
+}
+
+fn publish_stale_loud_label() -> String {
+    format!("STALE: nothing reached the cloud within {PUBLISH_LOUD_STALE_DAYS} days")
+}
+
 fn saturation_status(
     rows: &[engram_store::GenerationRow],
     capture_gated: bool,
@@ -1762,7 +1780,7 @@ impl EngramState {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let staleness = if enrollment.is_none() {
-            "not_enrolled"
+            "not_enrolled".to_string()
         } else {
             let i = engram_core::scheduler::SchedulerInputs {
                 now_ms: now_unix * 1000,
@@ -1774,9 +1792,9 @@ impl EngramState {
                 event_trigger_pending: false,
             };
             match engram_core::scheduler::staleness(&i) {
-                engram_core::scheduler::Staleness::Fresh => "fresh",
-                engram_core::scheduler::Staleness::Behind => "behind",
-                engram_core::scheduler::Staleness::StaleLoud => "STALE: no backup within 24h",
+                engram_core::scheduler::Staleness::Fresh => "fresh".to_string(),
+                engram_core::scheduler::Staleness::Behind => "behind".to_string(),
+                engram_core::scheduler::Staleness::StaleLoud => capture_stale_loud_label(),
             }
         };
         // Publish staleness stands next to capture staleness rather than
@@ -1787,18 +1805,18 @@ impl EngramState {
         let last_publish_unix = generation_stats.last_publish_unix;
         let publish_age_secs = last_publish_unix.map(|unix| now_unix.saturating_sub(unix));
         let publish_staleness = if enrollment.is_none() {
-            "not_enrolled"
+            "not_enrolled".to_string()
         } else {
             match engram_core::scheduler::publish_staleness(
                 now_unix * 1000,
                 last_publish_unix.map(|unix| unix * 1000),
             ) {
-                engram_core::scheduler::PublishStaleness::NeverPublished => "never_published",
-                engram_core::scheduler::PublishStaleness::Fresh => "fresh",
-                engram_core::scheduler::PublishStaleness::Behind => "behind",
-                engram_core::scheduler::PublishStaleness::StaleLoud => {
-                    "STALE: nothing reached the cloud within 24h"
+                engram_core::scheduler::PublishStaleness::NeverPublished => {
+                    "never_published".to_string()
                 }
+                engram_core::scheduler::PublishStaleness::Fresh => "fresh".to_string(),
+                engram_core::scheduler::PublishStaleness::Behind => "behind".to_string(),
+                engram_core::scheduler::PublishStaleness::StaleLoud => publish_stale_loud_label(),
             }
         };
 
@@ -16645,7 +16663,10 @@ mod tests {
         assert_eq!(status_json["publishStaleness"], json!("fresh"));
         assert_eq!(
             status_json["staleness"],
-            json!("STALE: no backup within 24h"),
+            // A literal, deliberately NOT the label helper: a test that calls the
+            // same function it checks cannot notice the text drifting from the
+            // threshold. The number here must match HARD_BOUND_MS by hand.
+            json!("STALE: no backup within 3 days"),
             "capture staleness must survive the fresh publish signal"
         );
 
