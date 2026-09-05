@@ -1365,7 +1365,21 @@ pub type StoredDedupMap = ([u8; 16], Vec<Vec<u8>>, [u8; 32]);
 impl EngramStore {
     pub fn open(descriptor: &StorageDescriptor) -> Result<Self, EngramStoreError> {
         let inner = open_sqlite(descriptor)?;
-        inner.migrate(NS, MIGRATIONS)?;
+        let outcome = inner.migrate(NS, MIGRATIONS)?;
+        // A store written by a longer chain than this binary carries is the
+        // rollback path, and it is supported: every engram migration is
+        // additive by policy, so an older binary still reads the newer store.
+        // It is also the one condition a placement card has had to state by
+        // hand ("schema 33 under a 31-chain binary"). Log it so the daemon
+        // itself is the witness rather than the operator's memory -- and so a
+        // rollback that was NOT intended reads as one on first start.
+        if outcome.store_ahead() {
+            eprintln!(
+                "engram store: store_ahead -- schema {} recorded, binary chain max {} \
+                 (rollback path; additive migrations, proceeding)",
+                outcome.recorded, outcome.chain_max
+            );
+        }
         Ok(Self { inner })
     }
 
