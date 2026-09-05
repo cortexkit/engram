@@ -154,7 +154,6 @@ pub enum PageDbReuploadReason {
     Migration,
     InvalidRegionMetadata,
     GeometryChange,
-    BudgetFloorCorrection,
 }
 
 impl PageDbReuploadReason {
@@ -164,7 +163,6 @@ impl PageDbReuploadReason {
             Self::Migration => "migration",
             Self::InvalidRegionMetadata => "invalid_region_metadata",
             Self::GeometryChange => "geometry_change",
-            Self::BudgetFloorCorrection => "budget_floor_correction",
         }
     }
 }
@@ -309,7 +307,7 @@ impl ManifestReferencePlan {
 }
 
 #[cfg(feature = "capture-db")]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum ManifestReferencePlanError {
     Source {
         entry_id: String,
@@ -318,19 +316,6 @@ pub enum ManifestReferencePlanError {
     Budget {
         projected: usize,
         budget: usize,
-        detail: String,
-    },
-    /// A fixed-geometry mechanism exceeded the references left after the
-    /// PageDb floor. The named entry is the largest contributor, so a growing
-    /// Filetree is reported instead of silently coarsening an unrelated PageDb.
-    NonPageDbBudget {
-        entry_id: String,
-        entry_projected: usize,
-        projected: usize,
-        budget: usize,
-        remaining: usize,
-        page_db_floor_references: usize,
-        page_db_region_bytes: BTreeMap<String, u64>,
         detail: String,
     },
 }
@@ -361,16 +346,15 @@ fn projected_refs_for_bytes(raw_len: u64) -> Result<usize, String> {
 }
 
 /// Walk source metadata and SQLite pager shapes before staging any payload.
-/// PageDb geometry is selected from the fleet-wide shaping budget first. Filetree
-/// and WholeDb counts are conservative upper bounds because every CDC chunk
-/// except the final one is at least `MIN_CHUNK`; they consume only the references
-/// left after the exact PageDb projection.
+/// Filetree and WholeDb counts are conservative upper bounds because every CDC
+/// chunk except the final one is at least `MIN_CHUNK`; PageDb counts are exact
+/// for the observed page counts and selected region geometries.
 #[cfg(feature = "capture-db")]
 pub fn plan_manifest_references(
     plans: &[(&CapturePlan, CaptureRoots<'_>)],
     dedup: Option<&DedupMap>,
 ) -> Result<ManifestReferencePlan, ManifestReferencePlanError> {
-    let mut non_page_db_references = BTreeMap::new();
+    let mut non_page_db_references = 0usize;
     let mut page_db_sources = BTreeMap::new();
 
     for (plan, roots) in plans {
@@ -417,7 +401,6 @@ pub fn plan_manifest_references(
                             detail: format!("walking source metadata: {error}"),
                         }
                     })?;
-                    let mut entry_references = 0usize;
                     for file in walked.regular {
                         let raw_len = fs::metadata(&file)
                             .map_err(|error| ManifestReferencePlanError::Source {
@@ -431,26 +414,13 @@ pub fn plan_manifest_references(
                                 detail,
                             }
                         })?;
-                        entry_references =
-                            entry_references.checked_add(projected).ok_or_else(|| {
-                                ManifestReferencePlanError::Budget {
-                                    projected: usize::MAX,
-                                    budget: MANIFEST_REFERENCE_BUDGET,
-                                    detail: format!(
-                                        "{} Filetree reference projection overflow",
-                                        entry.entry_id
-                                    ),
-                                }
+                        non_page_db_references = non_page_db_references
+                            .checked_add(projected)
+                            .ok_or_else(|| ManifestReferencePlanError::Budget {
+                                projected: usize::MAX,
+                                budget: MANIFEST_REFERENCE_BUDGET,
+                                detail: "non-PageDb reference projection overflow".into(),
                             })?;
-                    }
-                    if non_page_db_references
-                        .insert(entry.entry_id.clone(), entry_references)
-                        .is_some()
-                    {
-                        return Err(ManifestReferencePlanError::Source {
-                            entry_id: entry.entry_id.clone(),
-                            detail: "duplicate non-PageDb entry in manifest reference plan".into(),
-                        });
                     }
                 }
                 CaptureMechanism::WholeDb => {
@@ -477,151 +447,74 @@ pub fn plan_manifest_references(
                             detail,
                         }
                     })?;
-                    if non_page_db_references
-                        .insert(entry.entry_id.clone(), projected)
-                        .is_some()
-                    {
-                        return Err(ManifestReferencePlanError::Source {
-                            entry_id: entry.entry_id.clone(),
-                            detail: "duplicate non-PageDb entry in manifest reference plan".into(),
-                        });
-                    }
+                    non_page_db_references = non_page_db_references
+                        .checked_add(projected)
+                        .ok_or_else(|| ManifestReferencePlanError::Budget {
+                            projected: usize::MAX,
+                            budget: MANIFEST_REFERENCE_BUDGET,
+                            detail: "non-PageDb reference projection overflow".into(),
+                        })?;
                 }
                 CaptureMechanism::OwnerExport | CaptureMechanism::LogStream => {}
             }
         }
     }
 
-    plan_manifest_reference_counts(&page_db_sources, &non_page_db_references, dedup)
-}
-
-#[cfg(feature = "capture-db")]
-fn plan_manifest_reference_counts(
-    page_db_sources: &BTreeMap<String, crate::capture_db::PageDbSourceGeometry>,
-    non_page_db_references: &BTreeMap<String, usize>,
-    dedup: Option<&DedupMap>,
-) -> Result<ManifestReferencePlan, ManifestReferencePlanError> {
-    // Use the full B=60,000 budget only to choose PageDb region sizes. The
-    // production fleet's 1,668,142 4 KiB pages divide to 27.8 pages per
-    // reference, then round to 32-page (128 KiB) regions. Reserve only the exact
-    // references those regions emit, leaving rounding slack for other mechanisms
-    // without allowing their growth to change PageDb geometry.
-    let page_db = crate::capture_db::plan_page_db_geometries(
-        page_db_sources,
-        MANIFEST_REFERENCE_BUDGET,
-        dedup,
-    )
-    .map_err(|error| match error {
-        crate::capture_db::DbCaptureError::ManifestReferenceBudget {
-            projected,
-            budget: _,
-        } => ManifestReferencePlanError::Budget {
-            projected,
+    if non_page_db_references > MANIFEST_REFERENCE_BUDGET {
+        return Err(ManifestReferencePlanError::Budget {
+            projected: non_page_db_references,
             budget: MANIFEST_REFERENCE_BUDGET,
-            detail: format!("PageDb floor cannot fit the fleet budget: {error:?}"),
-        },
-        crate::capture_db::DbCaptureError::PageDbCannotFitManifestBudget {
-            minimum_run_count,
-            ..
-        } => ManifestReferencePlanError::Budget {
-            projected: minimum_run_count,
-            budget: MANIFEST_REFERENCE_BUDGET,
-            detail: format!("PageDb floor cannot fit the fleet budget: {error:?}"),
-        },
-        _ => ManifestReferencePlanError::Source {
-            entry_id: "fleet".into(),
-            detail: format!("planning PageDb geometry: {error:?}"),
-        },
-    })?;
-    let page_db_floor_references = page_db.values().try_fold(0usize, |total, entry| {
-        total.checked_add(entry.projected_run_count).ok_or_else(|| {
-            ManifestReferencePlanError::Budget {
-                projected: usize::MAX,
-                budget: MANIFEST_REFERENCE_BUDGET,
-                detail: "PageDb floor reference projection overflow".into(),
-            }
-        })
-    })?;
-    let remaining = MANIFEST_REFERENCE_BUDGET
-        .checked_sub(page_db_floor_references)
-        .ok_or_else(|| ManifestReferencePlanError::Budget {
-            projected: page_db_floor_references,
-            budget: MANIFEST_REFERENCE_BUDGET,
-            detail: "PageDb floor exceeds the fleet manifest reference budget".into(),
-        })?;
-    let projected_non_page_db_references =
-        non_page_db_references
-            .values()
-            .try_fold(0usize, |total, projected| {
-                total
-                    .checked_add(*projected)
-                    .ok_or_else(|| ManifestReferencePlanError::Budget {
-                        projected: usize::MAX,
-                        budget: MANIFEST_REFERENCE_BUDGET,
-                        detail: "non-PageDb reference projection overflow".into(),
-                    })
+            detail: "non-PageDb entries consume the fleet-wide manifest reference budget".into(),
+        });
+    }
+    let page_db_budget = MANIFEST_REFERENCE_BUDGET - non_page_db_references;
+    let page_db =
+        crate::capture_db::plan_page_db_geometries(&page_db_sources, page_db_budget, dedup)
+            .map_err(|error| match error {
+                crate::capture_db::DbCaptureError::ManifestReferenceBudget {
+                    projected,
+                    budget: _,
+                } => ManifestReferencePlanError::Budget {
+                    projected: non_page_db_references.saturating_add(projected),
+                    budget: MANIFEST_REFERENCE_BUDGET,
+                    detail: format!("{error:?}"),
+                },
+                crate::capture_db::DbCaptureError::PageDbCannotFitManifestBudget {
+                    minimum_run_count,
+                    ..
+                } => ManifestReferencePlanError::Budget {
+                    projected: non_page_db_references.saturating_add(minimum_run_count),
+                    budget: MANIFEST_REFERENCE_BUDGET,
+                    detail: format!("{error:?}"),
+                },
+                _ => ManifestReferencePlanError::Source {
+                    entry_id: "fleet".into(),
+                    detail: format!("planning PageDb geometry: {error:?}"),
+                },
             })?;
-    let projected_reference_count = page_db_floor_references
-        .checked_add(projected_non_page_db_references)
+    let projected_page_db_references = page_db
+        .values()
+        .map(|entry| entry.projected_run_count)
+        .sum::<usize>();
+    let projected_reference_count = non_page_db_references
+        .checked_add(projected_page_db_references)
         .ok_or_else(|| ManifestReferencePlanError::Budget {
             projected: usize::MAX,
             budget: MANIFEST_REFERENCE_BUDGET,
             detail: "fleet manifest reference projection overflow".into(),
         })?;
-
-    if projected_non_page_db_references > remaining {
-        let (entry_id, entry_projected) = non_page_db_references
-            .iter()
-            .max_by(|(left_id, left), (right_id, right)| {
-                left.cmp(right).then_with(|| right_id.cmp(left_id))
-            })
-            .expect("a positive non-PageDb overflow has at least one entry");
-        let page_db_region_bytes = page_db
-            .iter()
-            .map(|(entry_id, geometry)| (entry_id.clone(), geometry.region_bytes))
-            .collect::<BTreeMap<_, _>>();
-        let geometry_detail = page_db
-            .iter()
-            .map(|(entry_id, geometry)| {
-                format!(
-                    "{entry_id}={} bytes/{} refs",
-                    geometry.region_bytes, geometry.projected_run_count
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        let entry_detail = non_page_db_references
-            .iter()
-            .map(|(entry_id, projected)| format!("{entry_id}={projected}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        // Filetree CDC parameters are format constants, and WholeDb has no
-        // adaptive manifest geometry. Coarsening PageDb would silently charge a
-        // quiet database; omitting a portable entry would silently publish an
-        // incomplete full snapshot. Until either mechanism gains a budget-aware
-        // representation, refuse before staging and report the contributors.
-        return Err(ManifestReferencePlanError::NonPageDbBudget {
-            entry_id: entry_id.clone(),
-            entry_projected: *entry_projected,
+    if projected_reference_count > MANIFEST_REFERENCE_BUDGET {
+        return Err(ManifestReferencePlanError::Budget {
             projected: projected_reference_count,
             budget: MANIFEST_REFERENCE_BUDGET,
-            remaining,
-            page_db_floor_references,
-            page_db_region_bytes,
-            detail: format!(
-                "PageDb floor [{geometry_detail}] reserves {page_db_floor_references} references; \
-                 non-PageDb projections [{entry_detail}] need \
-                 {projected_non_page_db_references} of {remaining} remaining references; largest \
-                 contributor is {entry_id} ({entry_projected})"
-            ),
+            detail: "fleet manifest reference projection exceeds its budget".into(),
         });
     }
 
     Ok(ManifestReferencePlan {
         reference_budget: MANIFEST_REFERENCE_BUDGET,
         projected_reference_count,
-        projected_non_page_db_references,
+        projected_non_page_db_references: non_page_db_references,
         page_db,
     })
 }
@@ -1500,149 +1393,6 @@ fn walk_files(root: &Path) -> std::io::Result<WalkedFiles> {
     walked.regular.sort();
     walked.non_regular.sort();
     Ok(walked)
-}
-
-#[cfg(all(test, feature = "capture-db"))]
-mod manifest_reference_plan_tests {
-    use super::*;
-    use crate::capture_db::PageDbSourceGeometry;
-
-    fn production_page_db_sources() -> BTreeMap<String, PageDbSourceGeometry> {
-        BTreeMap::from([
-            (
-                "magic-context/context-db".to_string(),
-                PageDbSourceGeometry {
-                    page_count: 1_170_792,
-                    page_size: 4096,
-                },
-            ),
-            (
-                "prefrontal-core/store".to_string(),
-                PageDbSourceGeometry {
-                    page_count: 374_285,
-                    page_size: 4096,
-                },
-            ),
-            (
-                "prefrontal-routing/store".to_string(),
-                PageDbSourceGeometry {
-                    page_count: 123_065,
-                    page_size: 4096,
-                },
-            ),
-        ])
-    }
-
-    fn production_filetree_references() -> BTreeMap<String, usize> {
-        BTreeMap::from([
-            ("aft/backups-opencode".to_string(), 5_066),
-            ("aft/backups-opencode-parked".to_string(), 4_243),
-            ("broca/session-wals".to_string(), 28_374),
-            ("fleet/other-filetrees".to_string(), 3_317),
-        ])
-    }
-
-    #[test]
-    fn production_fleet_keeps_page_db_floor_at_128_kib() {
-        let error = plan_manifest_reference_counts(
-            &production_page_db_sources(),
-            &production_filetree_references(),
-            None,
-        )
-        .expect_err("the measured Filetrees exceed the post-floor remainder");
-
-        let ManifestReferencePlanError::NonPageDbBudget {
-            entry_id,
-            entry_projected,
-            projected,
-            remaining,
-            page_db_floor_references,
-            page_db_region_bytes,
-            ..
-        } = error
-        else {
-            panic!("production overflow must retain its PageDb floor geometry");
-        };
-        assert_eq!(entry_id, "broca/session-wals");
-        assert_eq!(entry_projected, 28_374);
-        assert_eq!(page_db_floor_references, 52_131);
-        assert_eq!(remaining, 7_869);
-        assert_eq!(projected, 93_131);
-        assert_eq!(
-            page_db_region_bytes,
-            BTreeMap::from([
-                ("magic-context/context-db".to_string(), 128 * 1024),
-                ("prefrontal-core/store".to_string(), 128 * 1024),
-                ("prefrontal-routing/store".to_string(), 128 * 1024),
-            ]),
-            "non-PageDb demand must not collapse the measured fleet to 1 MiB regions"
-        );
-    }
-
-    #[test]
-    fn filetree_growth_does_not_change_page_db_floor_geometry() {
-        let sources = production_page_db_sources();
-        let baseline =
-            plan_manifest_reference_counts(&sources, &production_filetree_references(), None)
-                .unwrap_err();
-        let mut grown_filetrees = production_filetree_references();
-        *grown_filetrees.get_mut("broca/session-wals").unwrap() *= 2;
-        let grown = plan_manifest_reference_counts(&sources, &grown_filetrees, None).unwrap_err();
-
-        let floor = |error: ManifestReferencePlanError| match error {
-            ManifestReferencePlanError::NonPageDbBudget {
-                projected,
-                page_db_floor_references,
-                page_db_region_bytes,
-                ..
-            } => (projected, page_db_floor_references, page_db_region_bytes),
-            other => panic!("expected reported non-PageDb overflow, got {other:?}"),
-        };
-        let (baseline_projected, baseline_floor, baseline_geometry) = floor(baseline);
-        let (grown_projected, grown_floor, grown_geometry) = floor(grown);
-        assert!(
-            grown_projected > baseline_projected,
-            "the growth fixture must increase its projection"
-        );
-        assert_eq!(grown_floor, baseline_floor);
-        assert_eq!(grown_geometry, baseline_geometry);
-        assert_eq!(grown_geometry["magic-context/context-db"], 128 * 1024);
-    }
-
-    #[test]
-    fn post_floor_overflow_reports_the_non_page_db_entry() {
-        let page_db = BTreeMap::from([(
-            "quiet/db".to_string(),
-            PageDbSourceGeometry {
-                page_count: 32,
-                page_size: 4096,
-            },
-        )]);
-        let non_page_db = BTreeMap::from([("growing/tree".to_string(), 59_969)]);
-        let error = plan_manifest_reference_counts(&page_db, &non_page_db, None).unwrap_err();
-
-        let ManifestReferencePlanError::NonPageDbBudget {
-            entry_id,
-            entry_projected,
-            projected,
-            budget,
-            remaining,
-            page_db_floor_references,
-            detail,
-            ..
-        } = error
-        else {
-            panic!("overflow must be a reported non-PageDb condition");
-        };
-        assert_eq!(entry_id, "growing/tree");
-        assert_eq!(entry_projected, 59_969);
-        assert_eq!(projected, 60_001);
-        assert_eq!(budget, MANIFEST_REFERENCE_BUDGET);
-        assert_eq!(remaining, 59_968);
-        assert_eq!(page_db_floor_references, 32);
-        assert!(detail.contains("growing/tree"));
-        assert!(detail.contains("PageDb floor"));
-    }
 }
 
 #[cfg(all(test, feature = "capture-db"))]

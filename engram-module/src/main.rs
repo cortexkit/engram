@@ -9293,11 +9293,10 @@ impl EngramState {
         }
 
         // Page counts and filesystem lengths are cheap to inspect now that fleet
-        // discovery has assembled the complete generation. Reserve PageDb's
-        // geometry floor first, then prove the remaining mechanisms fit before
-        // creating staging so a structurally impossible manifest cannot trigger a
-        // page sweep, hashing, compression, encryption, or multi-gigabyte staging
-        // write on every scheduler tick.
+        // discovery has assembled the complete generation. Apportion one global
+        // reference budget before creating staging so a structurally impossible
+        // manifest cannot trigger a page sweep, hashing, compression, encryption,
+        // or multi-gigabyte staging write on every scheduler tick.
         let _ = store.record_capture_phase("planning_manifest");
         let config_home = config::config_home();
         let reference_inputs = capture_set
@@ -9322,23 +9321,6 @@ impl EngramState {
                             "fleet capture refused before payload capture or staging: projected \
                      {projected} manifest references exceed the {budget}-reference budget; \
                      {detail}"
-                        ),
-                    ),
-                    engram_core::staging::ManifestReferencePlanError::NonPageDbBudget {
-                        entry_id,
-                        entry_projected,
-                        projected,
-                        budget,
-                        remaining,
-                        detail,
-                        ..
-                    } => (
-                        "manifest_reference_budget".to_string(),
-                        format!(
-                            "fleet capture refused before payload capture or staging: {entry_id} \
-                             projects {entry_projected} non-PageDb references but only {remaining} \
-                             remain after the PageDb floor; projected {projected} manifest \
-                             references exceed the {budget}-reference budget; {detail}"
                         ),
                     ),
                     engram_core::staging::ManifestReferencePlanError::Source {
