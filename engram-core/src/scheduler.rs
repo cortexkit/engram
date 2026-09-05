@@ -4,9 +4,9 @@
 //! decisions; nothing in here does IO.
 //!
 //! Policy (§14, Q1 as ratified):
-//! - AC + unmetered: event triggers + hourly cadence, full catalog.
+//! - AC + unmetered: event triggers + daily cadence, full catalog.
 //! - Battery: WAL-tail/log increments only; store snapshots deferred.
-//! - HARD BOUND: no store snapshot older than 24h regardless of power —
+//! - HARD BOUND: no store snapshot older than 72h regardless of power —
 //!   a bounded catch-up run executes even on battery when hit.
 //! - Metered network: uploads opt-in; staging continues locally.
 //! - Staleness beyond bounds is a LOUD status (§15), never silent.
@@ -47,7 +47,13 @@ pub enum UploadGate {
 }
 
 pub const HOURLY_MS: u64 = 60 * 60 * 1000;
-pub const HARD_BOUND_MS: u64 = 24 * HOURLY_MS;
+/// Full catalogs run daily to bound retained generation storage.
+pub const FULL_CAPTURE_CADENCE_MS: u64 = 24 * HOURLY_MS;
+/// Two missed daily opportunities warrant a warning.
+pub const CAPTURE_BEHIND_MS: u64 = 2 * FULL_CAPTURE_CADENCE_MS;
+/// Allow battery deferral beyond the daily cadence, but force catch-up after
+/// three days. This leaves a full day between the warning and loud failure.
+pub const HARD_BOUND_MS: u64 = 3 * FULL_CAPTURE_CADENCE_MS;
 /// Battery increment cadence (cheap, small): every 15 minutes.
 pub const INCREMENT_MS: u64 = 15 * 60 * 1000;
 
@@ -61,8 +67,8 @@ pub fn decide(i: &SchedulerInputs) -> Decision {
         return Decision::RunFull;
     }
     if i.on_ac {
-        // AC: event triggers + hourly cadence, full catalog.
-        if i.event_trigger_pending || full_age >= HOURLY_MS {
+        // AC: event triggers + daily cadence, full catalog.
+        if i.event_trigger_pending || full_age >= FULL_CAPTURE_CADENCE_MS {
             return Decision::RunFull;
         }
     } else {
@@ -91,7 +97,7 @@ pub enum Staleness {
     Fresh,
     /// Past cadence but within the hard bound.
     Behind,
-    /// Past the 24h hard bound — loud status, never silent.
+    /// Past the 72h hard bound — loud status, never silent.
     StaleLoud,
 }
 
@@ -99,29 +105,22 @@ pub fn staleness(i: &SchedulerInputs) -> Staleness {
     let full_age = i.now_ms.saturating_sub(i.last_full_capture_ms);
     if i.last_full_capture_ms == 0 || full_age >= HARD_BOUND_MS {
         Staleness::StaleLoud
-    } else if full_age >= 2 * HOURLY_MS {
+    } else if full_age >= CAPTURE_BEHIND_MS {
         Staleness::Behind
     } else {
         Staleness::Fresh
     }
 }
 
-/// Publish-staleness thresholds, chosen independently of the capture ones
-/// because the two failures differ in kind. A capture can be legitimately
-/// deferred by policy (battery, metered network); a publish has no policy
-/// reason to wait — it rides the five-minute drain ticker immediately behind
-/// each capture, so a publish that falls behind means publishes are FAILING,
-/// not deferred. One missed hourly cycle can still be a long upload in
-/// progress, so `Behind` waits for two consecutive cycles to produce staged
-/// work with none shipped.
-pub const PUBLISH_BEHIND_MS: u64 = 2 * HOURLY_MS;
-/// The loud bound mirrors the 24h capture hard bound on purpose: the design
-/// guarantees no LOCAL snapshot is ever older than a day, and the cloud copy
-/// deserves the same bound — a day with nothing reaching the cloud is a
-/// broken backup regardless of cause. (Metered-without-opt-in deferral still
-/// reports truthfully: "no off-machine copy" is a fact a reader needs even
-/// when it was chosen.)
-pub const PUBLISH_STALE_MS: u64 = HARD_BOUND_MS;
+/// Measure absolute cloud-copy age, not delay since the latest capture:
+/// repeated captures must not reset the warning during a publication outage.
+/// The five-minute drain follows daily captures, so two daily cycles allow a
+/// normal capture/upload to finish without warning throughout the idle day.
+/// Policy deferrals (including metered uploads) still report copy age honestly.
+pub const PUBLISH_BEHIND_MS: u64 = 2 * FULL_CAPTURE_CADENCE_MS;
+/// Three days without an off-machine copy is loud, matching the capture
+/// catch-up bound while still detecting multi-day publication outages.
+pub const PUBLISH_STALE_MS: u64 = 3 * FULL_CAPTURE_CADENCE_MS;
 
 /// Publish-side staleness for §15 status, kept distinct from capture
 /// `Staleness` because a generation that captures and never publishes is not
@@ -133,10 +132,10 @@ pub enum PublishStaleness {
     /// never render as a huge duration (a very old timestamp) or as fresh.
     NeverPublished,
     Fresh,
-    /// Two publish cadences missed — publishes are failing, not deferred.
+    /// Two daily cycles without a publish, whether failed or policy-deferred.
     Behind,
     /// Past the day-scale loud bound: nothing has left the machine in over
-    /// 24h, so there is no off-machine copy of a full day's work.
+    /// 72h, so three days of work may have no off-machine copy.
     StaleLoud,
 }
 
@@ -174,23 +173,23 @@ mod tests {
         }
     }
 
-    /// REQ-14-1: a 72h simulated timeline — AC by day, battery by
-    /// night, one long all-battery stretch — asserting the 24h hard
+    /// REQ-14-1: a 144h simulated timeline — AC by day, battery by
+    /// night, one long all-battery stretch — asserting the 72h hard
     /// bound is NEVER exceeded by more than one decision interval and
     /// battery time runs increments, not fulls.
     #[test]
-    fn simulation_72h_hard_bound_holds() {
+    fn simulation_144h_hard_bound_holds() {
         let tick = 5 * 60 * 1000; // 5-minute sampling
         let mut last_full: u64 = 1; // an initial full at t=1
         let mut last_any: u64 = 1;
         let mut fulls_on_battery = 0u32;
         let mut max_full_gap: u64 = 0;
 
-        for step in 1..(72 * 12) {
+        for step in 1..(144 * 12) {
             let now = 1 + step * tick;
-            // Battery 20:00–08:00; one full-battery day from h36 to h60.
+            // Battery 20:00–08:00; a long battery stretch from h36 to h120.
             let hour = (now / HOURLY_MS) % 24;
-            let day_battery = (36 * HOURLY_MS..60 * HOURLY_MS).contains(&now);
+            let day_battery = (36 * HOURLY_MS..120 * HOURLY_MS).contains(&now);
             let on_ac = !day_battery && (8..20).contains(&hour);
 
             let i = SchedulerInputs {
@@ -223,16 +222,17 @@ mod tests {
             "hard bound violated: {}h",
             max_full_gap / HOURLY_MS
         );
-        // The only battery fulls are hard-bound catch-ups (the 24h+
+        // The only battery fulls are hard-bound catch-ups (the 72h+
         // stretch forces exactly one).
         assert_eq!(fulls_on_battery, 1, "exactly the bounded catch-up");
-        // Battery increments kept data loss small the whole time.
     }
 
     #[test]
     fn ac_cadence_and_event_triggers() {
-        let mut i = base(10 * HOURLY_MS);
-        i.last_full_capture_ms = i.now_ms - HOURLY_MS + 1;
+        let mut i = base(100 * HOURLY_MS);
+        i.last_full_capture_ms = i.now_ms - 23 * HOURLY_MS;
+        assert_eq!(decide(&i), Decision::Idle, "not due at 23 hours");
+        i.last_full_capture_ms = i.now_ms - 24 * HOURLY_MS + 1;
         assert_eq!(decide(&i), Decision::Idle);
         i.event_trigger_pending = true;
         assert_eq!(
@@ -241,13 +241,13 @@ mod tests {
             "event trigger runs full on AC"
         );
         i.event_trigger_pending = false;
-        i.last_full_capture_ms = i.now_ms - HOURLY_MS;
-        assert_eq!(decide(&i), Decision::RunFull, "hourly cadence");
+        i.last_full_capture_ms = i.now_ms - 24 * HOURLY_MS;
+        assert_eq!(decide(&i), Decision::RunFull, "daily cadence");
     }
 
     #[test]
     fn battery_defers_stores_but_not_past_hard_bound() {
-        let mut i = base(30 * HOURLY_MS);
+        let mut i = base(100 * HOURLY_MS);
         i.on_ac = false;
         i.last_full_capture_ms = i.now_ms - 2 * HOURLY_MS;
         i.last_any_capture_ms = i.now_ms - INCREMENT_MS;
@@ -261,6 +261,9 @@ mod tests {
             "events degrade to increments on battery"
         );
         i.event_trigger_pending = false;
+        assert_eq!(HARD_BOUND_MS, 72 * HOURLY_MS);
+        i.last_full_capture_ms = i.now_ms - 72 * HOURLY_MS + 1;
+        assert_eq!(decide(&i), Decision::Idle, "battery may defer until bound");
         i.last_full_capture_ms = i.now_ms - HARD_BOUND_MS;
         assert_eq!(
             decide(&i),
@@ -271,13 +274,13 @@ mod tests {
 
     #[test]
     fn metered_gates_uploads_not_staging() {
-        let mut i = base(10 * HOURLY_MS);
+        let mut i = base(100 * HOURLY_MS);
         i.network_metered = true;
         assert_eq!(upload_gate(&i), UploadGate::StageOnly);
         i.metered_upload_optin = true;
         assert_eq!(upload_gate(&i), UploadGate::Upload);
         // The decision function is unaffected by network class.
-        i.last_full_capture_ms = i.now_ms - HOURLY_MS;
+        i.last_full_capture_ms = i.now_ms - 24 * HOURLY_MS;
         assert_eq!(decide(&i), Decision::RunFull);
     }
 
@@ -285,9 +288,15 @@ mod tests {
     fn staleness_labels() {
         let mut i = base(100 * HOURLY_MS);
         assert_eq!(staleness(&i), Staleness::Fresh);
-        i.last_full_capture_ms = i.now_ms - 3 * HOURLY_MS;
+        i.last_full_capture_ms = i.now_ms - 23 * HOURLY_MS;
+        assert_eq!(staleness(&i), Staleness::Fresh);
+        i.last_full_capture_ms = i.now_ms - 48 * HOURLY_MS + 1;
+        assert_eq!(staleness(&i), Staleness::Fresh);
+        i.last_full_capture_ms = i.now_ms - 48 * HOURLY_MS;
         assert_eq!(staleness(&i), Staleness::Behind);
-        i.last_full_capture_ms = i.now_ms - HARD_BOUND_MS;
+        i.last_full_capture_ms = i.now_ms - 72 * HOURLY_MS + 1;
+        assert_eq!(staleness(&i), Staleness::Behind);
+        i.last_full_capture_ms = i.now_ms - 72 * HOURLY_MS;
         assert_eq!(staleness(&i), Staleness::StaleLoud);
         i.last_full_capture_ms = 0;
         assert_eq!(
@@ -299,25 +308,38 @@ mod tests {
 
     #[test]
     fn publish_staleness_labels() {
-        let now = 100 * HOURLY_MS;
+        let now = 200 * HOURLY_MS;
         assert_eq!(
             publish_staleness(now, None),
             PublishStaleness::NeverPublished,
             "never-published is absence, not a huge age and not fresh"
         );
         assert_eq!(
-            publish_staleness(now, Some(now - HOURLY_MS)),
+            publish_staleness(now, Some(now - 23 * HOURLY_MS)),
             PublishStaleness::Fresh
         );
         assert_eq!(
-            publish_staleness(now, Some(now - PUBLISH_BEHIND_MS)),
+            publish_staleness(now, Some(now - 48 * HOURLY_MS)),
             PublishStaleness::Behind,
             "two missed publish cadences is the failing-publish signal"
         );
         assert_eq!(
-            publish_staleness(now, Some(now - PUBLISH_STALE_MS)),
+            publish_staleness(now, Some(now - 72 * HOURLY_MS)),
             PublishStaleness::StaleLoud,
-            "a full day with nothing off-machine is loud"
+            "three days with nothing off-machine is loud"
+        );
+        assert_eq!(
+            publish_staleness(now, Some(now - 48 * HOURLY_MS + 1)),
+            PublishStaleness::Fresh
+        );
+        assert_eq!(
+            publish_staleness(now, Some(now - 72 * HOURLY_MS + 1)),
+            PublishStaleness::Behind
+        );
+        assert_eq!(
+            publish_staleness(now, Some(now - 5 * 24 * HOURLY_MS)),
+            PublishStaleness::StaleLoud,
+            "five-day publication outage remains loud"
         );
         // A future timestamp (clock skew) saturates to fresh, never to a
         // negative age wrapping into a huge one.

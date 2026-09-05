@@ -833,6 +833,8 @@ pub const GC_SNAPSHOT_PAGE_SIZE: usize = 256;
 // --- Retention registry constants (spec §3.5, §6.3, §8.5) ---
 /// Steady-state cap on registry entries per device (spec §3.5). A device may
 /// publish over the cap only while it is actively retiring old entries.
+/// At one daily generation, 64 entries span roughly 64 days; event/manual
+/// captures consume entries too, so this is a count cap, not a time guarantee.
 pub const MAX_REGISTRY_ENTRIES_PER_DEVICE: usize = 64;
 /// Maximum serialized closure bytes per device's registry (spec §3.5).
 pub const MAX_REGISTRY_BYTES_PER_DEVICE: u64 = 8 * 1024 * 1024;
@@ -848,9 +850,12 @@ pub const MAX_RETIRE_BATCH: usize = 256;
 pub const MANIFEST_RETIRE_PLAN_DOMAIN: &[u8] = b"engram/v1/manifest-retire-plan";
 const MANIFEST_RETIRE_PLAN_VERSION: u8 = 1;
 /// Retention window range (§7): 0 (head-only) through 8.
+/// Eight daily predecessors provide roughly eight days of history; additional
+/// event/manual generations shorten that horizon without changing this cap.
 pub const MAX_RETENTION_N: u8 = 8;
 /// Time after a successful ManifestRetire execution during which an over-cap
 /// publication is admitted; twice the garbage-collection grace period.
+/// This remains 42 days (roughly 42 daily publications), not a generation cap.
 pub const OVERAGE_PROGRESS_WINDOW_MS: u64 = 2 * GC_GRACE_MS;
 /// A row exposed by the lease-bound snapshot and the read-only preview.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
