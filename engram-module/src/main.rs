@@ -13633,7 +13633,8 @@ impl SchedulerGuardPriority {
     ///
     /// The first publishable backlog observation, and every change in its count,
     /// claims immediately. A backlog that does not change claims again only once
-    /// per hourly full-capture cadence. The five-minute scheduler therefore gives
+    /// per hour, independently of full-capture cadence: publication retries must
+    /// not wait a day for priority. The five-minute scheduler therefore gives
     /// a persistent publication eleven intervening walk opportunities instead of
     /// yielding forever merely because an unpublished row remains durable.
     fn claim(
@@ -16590,6 +16591,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
+    #[test]
+    fn daily_capture_and_publish_remain_healthy_at_23_hours() {
+        let age_secs = 23 * 60 * 60;
+        let (path, state) = publish_staleness_fixture(Some(age_secs), 0);
+        let connection = rusqlite::Connection::open(path.join("store.db")).unwrap();
+        connection
+            .execute(
+                "UPDATE generations SET created_at = unixepoch() - ?1",
+                [age_secs],
+            )
+            .unwrap();
+        state.refresh_health_cache();
+        let (status, detail, metrics) = state.health_report();
+        assert_eq!(status, HealthStatus::Ok, "healthy daily account: {detail}");
+        assert!(!detail.contains("publish=BEHIND") && !detail.contains("publish=STALE"));
+        assert_eq!(metrics["publishStaleness"], json!("fresh"));
+        let status_json = state.status(&json!({}));
+        assert_eq!(status_json["publishStaleness"], json!("fresh"));
+        assert_eq!(status_json["staleness"], json!("fresh"));
+        drop(connection);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
     /// The inverse divergence: a publish just landed (an old staged
     /// generation drained) while no fresh capture exists. The publish
     /// measure must stay fresh AND must not mask the capture staleness the
@@ -17583,7 +17608,7 @@ mod tests {
     fn only_a_capture_that_runs_takes_the_tick_from_the_gc_walk() {
         let hour_ms = engram_core::scheduler::HOURLY_MS;
         let base = |last_capture_ms: u64, on_ac: bool| engram_core::scheduler::SchedulerInputs {
-            now_ms: 10 * hour_ms,
+            now_ms: 100 * hour_ms,
             on_ac,
             network_metered: false,
             metered_upload_optin: false,
@@ -17602,7 +17627,7 @@ mod tests {
 
         // ARM 1 -- Idle. CONTROL: no capture due, the walk runs. Without this
         // arm a predicate that always returns false would pass.
-        let idle_tick = base(10 * hour_ms - 60_000, true);
+        let idle_tick = base(100 * hour_ms - 60_000, true);
         assert!(
             matches!(
                 engram_core::scheduler::decide(&idle_tick),
@@ -17617,7 +17642,7 @@ mod tests {
 
         // ARM 2 -- RunFull. THE PRIORITY: a capture that will actually run takes
         // the tick.
-        let full_tick = base(8 * hour_ms, true);
+        let full_tick = base(76 * hour_ms, true);
         assert!(
             matches!(
                 engram_core::scheduler::decide(&full_tick),
@@ -17636,7 +17661,7 @@ mod tests {
         // capture. Yielding to it surrenders the slice to nobody. This arm is
         // what a `!= Idle` gate gets wrong, and it fails loudly if the gate ever
         // widens back to "the scheduler has an opinion".
-        let increment_tick = base(10 * hour_ms - 20 * 60_000, false);
+        let increment_tick = base(100 * hour_ms - 20 * 60_000, false);
         assert!(
             matches!(
                 engram_core::scheduler::decide(&increment_tick),
@@ -17961,7 +17986,7 @@ mod tests {
     }
 
     /// The scheduler ticks every five minutes while healthy accounts normally
-    /// publish on the hourly full-capture cadence. A persistent staged row gets
+    /// publish on the daily full-capture cadence. A persistent staged row gets
     /// an immediate migration/publication claim and an hourly retry, while the
     /// same durable inventory receives eleven scheduler slices between claims.
     /// Both callers therefore advance the shared pass under production cadence;
@@ -18023,7 +18048,7 @@ mod tests {
                 CaptureFailureGateEvaluation::evaluated(false),
             ),
             Some(SchedulerGuardClaim::Publish),
-            "persistent staged work must retry at the realistic hourly publish cadence"
+            "persistent staged work must reclaim priority hourly, independently of daily capture"
         );
     }
 
