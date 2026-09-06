@@ -864,19 +864,14 @@ fn health_age_short(age_secs: u64) -> String {
     }
 }
 
-fn manifest_object_count(
+fn decode_generation_manifest(
     row: &engram_store::GenerationRow,
-    kf: &keystore::KeystoreFile,
     ks: &keystore::Keystore,
-) -> Option<u64> {
-    let bmk = ks.bmk_for_epoch(row.key_epoch)?;
-    let wire = std::fs::read(
-        kf.data_dir()
-            .join("staging")
-            .join(hex16(&row.pub_id))
-            .join(hex16(&row.manifest_object_id)),
-    )
-    .ok()?;
+    wire: &[u8],
+) -> Result<Vec<engram_core::commit::Entry>, String> {
+    let bmk = ks
+        .bmk_for_epoch(row.key_epoch)
+        .ok_or_else(|| format!("generation {} key epoch is unavailable", row.device_seq))?;
     let context = engram_core::envelope::ObjectContext {
         account_id: ks.account_id,
         keyset_id: ks.keyset_id,
@@ -885,11 +880,32 @@ fn manifest_object_count(
         key_epoch: row.key_epoch,
         encoding: engram_core::envelope::Encoding::Zstd,
     };
-    let plaintext = engram_core::envelope::open(&bmk, &context, &wire).ok()?;
-    let (commit, entries) = engram_core::commit::decode_manifest_plaintext(&plaintext)?;
+    let plaintext = engram_core::envelope::open(&bmk, &context, wire)
+        .map_err(|error| format!("opening manifest envelope: {error:?}"))?;
+    let (commit, entries) = engram_core::commit::decode_manifest_plaintext(&plaintext)
+        .ok_or_else(|| "decoding manifest plaintext".to_string())?;
     if commit.commit_hash() != row.commit_hash {
-        return None;
+        return Err("manifest commit hash does not match the published generation".into());
     }
+    if !commit.body_matches(&entries) {
+        return Err("manifest body does not match its signed entries hash".into());
+    }
+    Ok(entries)
+}
+
+fn manifest_object_count(
+    row: &engram_store::GenerationRow,
+    kf: &keystore::KeystoreFile,
+    ks: &keystore::Keystore,
+) -> Option<u64> {
+    let wire = std::fs::read(
+        kf.data_dir()
+            .join("staging")
+            .join(hex16(&row.pub_id))
+            .join(hex16(&row.manifest_object_id)),
+    )
+    .ok()?;
+    let entries = decode_generation_manifest(row, ks, &wire).ok()?;
     // Publishing costs one claim/PUT/finalize cycle per distinct payload
     // object. Multiple PageDb runs can name one slab, so counting DataRefs
     // would overstate the denominator after sparse churn.
@@ -906,6 +922,70 @@ fn manifest_object_count(
         }
     }
     Some(object_ids.len() as u64)
+}
+
+fn published_manifest_coverage(
+    row: &engram_store::GenerationRow,
+    kf: &keystore::KeystoreFile,
+    ks: &keystore::Keystore,
+    target: Option<&cloud::CloudTarget>,
+) -> Result<Vec<serde_json::Value>, String> {
+    let manifest_path = kf
+        .data_dir()
+        .join("staging")
+        .join(hex16(&row.pub_id))
+        .join(hex16(&row.manifest_object_id));
+    let local = std::fs::read(&manifest_path)
+        .map_err(|error| {
+            format!(
+                "reading local manifest {}: {error}",
+                manifest_path.display()
+            )
+        })
+        .and_then(|wire| decode_generation_manifest(row, ks, &wire));
+    let entries = match local {
+        Ok(entries) => entries,
+        Err(local_error) => {
+            let cloud = target.ok_or_else(|| {
+                format!("{local_error}; cloud manifest read is unavailable without a worker target")
+            })?;
+            let wire = cloud
+                .get_object(&row.manifest_object_id)
+                .map_err(|error| format!("{local_error}; reading cloud manifest: {error:?}"))?
+                .ok_or_else(|| format!("{local_error}; cloud manifest object was not found"))?;
+            decode_generation_manifest(row, ks, &wire)
+                .map_err(|error| format!("{local_error}; cloud manifest is undecodable: {error}"))?
+        }
+    };
+
+    let mut coverage = Vec::with_capacity(entries.len());
+    for entry in entries {
+        // Match entry_churn's accounting: one row owns each distinct manifest
+        // object reference once, and its byte figure is the referenced object's
+        // recorded raw length rather than a local staging-file measurement.
+        let mut objects = std::collections::BTreeSet::new();
+        for item in entry.items {
+            for data in item.data {
+                let object = match data {
+                    engram_core::commit::DataRef::Whole { obj } => obj,
+                    engram_core::commit::DataRef::Slice { slab, .. } => slab,
+                };
+                objects.insert((object.object_id, object.raw_len));
+            }
+        }
+        let bytes = objects.iter().try_fold(0u64, |total, (_, length)| {
+            total.checked_add(*length).ok_or_else(|| {
+                format!("manifest byte total overflows for entry {}", entry.entry_id)
+            })
+        })?;
+        coverage.push(json!({
+            "entryId": entry.entry_id,
+            "objects": objects.len(),
+            "bytes": bytes,
+        }));
+    }
+    coverage.sort_by(|left, right| left["entryId"].as_str().cmp(&right["entryId"].as_str()));
+    Ok(coverage)
 }
 
 fn validate_capture_entry_ids<'a>(
@@ -2071,6 +2151,12 @@ impl EngramState {
             .as_ref()
             .zip(worker_target.as_ref())
             .and_then(|(ks, target)| target.account_state(ks.account_id).ok());
+        let published_coverage = newest_published.as_ref().map(|row| {
+            match (self.keystore.as_ref(), enrollment.as_ref()) {
+                (Some(kf), Some(ks)) => published_manifest_coverage(row, kf, ks, worker_target),
+                _ => Err("local enrollment material is unavailable".to_string()),
+            }
+        });
         let cloud_purged = enrollment.as_ref().is_some_and(|ks| ks.cloud_purged)
             || self
                 .store
@@ -2266,7 +2352,11 @@ impl EngramState {
             }),
         };
 
-        let mut last_generation = latest_row.as_ref().map(|row| {
+        // Once a published head exists, this object stays anchored to that head
+        // while a newer capture is only staged. Per-entry coverage must never move
+        // ahead of the generation an operator can actually restore from the cloud.
+        let reported_generation = newest_published.as_ref().or(latest_row.as_ref());
+        let mut last_generation = reported_generation.map(|row| {
             let skips = row.capture_skips.as_ref().map(|skips| {
                 skips
                     .iter()
@@ -2279,10 +2369,23 @@ impl EngramState {
                     })
                     .collect::<Vec<_>>()
             });
+            let (entries, entries_error) = match published_coverage.as_ref() {
+                Some(Ok(entries)) => (json!(entries), None),
+                Some(Err(error)) => (serde_json::Value::Null, Some(error.as_str())),
+                None => (
+                    serde_json::Value::Null,
+                    Some("no generation has been published"),
+                ),
+            };
             json!({
                 "generation": row.device_seq,
                 "published": row.published,
-                "capturedUnix": last_capture_unix,
+                "capturedUnix": row.created_at,
+                // The declared count is retained as an independent cross-check
+                // against the rows decoded from the published manifest.
+                "entryCount": row.entry_count,
+                "entries": entries,
+                "entriesError": entries_error,
                 // Skips are generation-local runtime facts. NULL means this
                 // generation predates the measurement; zero means its completed
                 // capture measured no omissions.
@@ -18484,12 +18587,200 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
+    fn publish_status_generation(
+        state: &EngramState,
+        cloud: &SimCloud,
+        capture: &serde_json::Value,
+    ) -> engram_store::GenerationRow {
+        cloud.follow_manifest_cas_head();
+        state.backup_run(capture).expect("capture status fixture");
+        let generation = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .expect("captured generation");
+        state
+            .backup_publish(&cloud.params())
+            .expect("publish status fixture");
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .generation(Some(generation.device_seq))
+            .unwrap()
+            .expect("published generation row")
+    }
+
     #[test]
-    fn status_mints_one_worker_token_for_all_of_its_cloud_reads() {
-        let (path, state) = ceremony_test_state();
-        state.enroll(&json!({"localOnly": true})).unwrap();
+    fn status_lists_published_manifest_entries_with_counts_and_bytes() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_module_entries(
+            &data_home,
+            "visual",
+            &[
+                ("visual/zeta", "zeta", 0x22),
+                ("visual/empty", "empty", 0x33),
+                ("visual/alpha", "alpha", 0x11),
+            ],
+        );
+        std::fs::write(data_home.join("visual/empty/data.bin"), []).unwrap();
         let ks = state.enrollment().unwrap();
         let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        let generation = publish_status_generation(&state, &cloud, &json!({"captureOnly": true}));
+
+        let status = state.status(&cloud.params());
+        let entries = status["lastGeneration"]
+            .get("entries")
+            .and_then(serde_json::Value::as_array)
+            .expect("published manifest coverage must be an array");
+        assert_eq!(
+            status["lastGeneration"]["generation"],
+            json!(generation.device_seq)
+        );
+        assert_eq!(status["lastGeneration"]["entryCount"], json!(entries.len()));
+        assert_eq!(
+            entries,
+            &vec![
+                json!({"entryId":"visual/alpha","objects":1,"bytes":96_000}),
+                json!({"entryId":"visual/empty","objects":0,"bytes":0}),
+                json!({"entryId":"visual/zeta","objects":1,"bytes":96_000}),
+            ],
+            "coverage must preserve empty manifest entries and use sorted per-entry object refs and raw lengths"
+        );
+        assert!(entries.iter().all(|entry| entry.get("mechanism").is_none()),
+            "the current manifest format does not carry capture mechanisms, so status must not guess them");
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[test]
+    fn status_published_entries_exclude_planned_capture_skips() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        let module_dir = data_home.join("configs");
+        std::fs::create_dir_all(module_dir.join("tree")).unwrap();
+        std::fs::write(module_dir.join("tree/data.bin"), vec![0x5a; 96_000]).unwrap();
+        write_fleet_descriptor(
+            &data_home,
+            "configs",
+            r#"{"schema_version":1,"module_id":"configs","entries":[
+                {"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"},
+                {"entry_id":"configs/export","class":"portable","mechanism":"owner-export","export_contract":{"op":"configs.export","version":1}}
+            ]}"#,
+        );
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        publish_status_generation(&state, &cloud, &json!({"captureOnly": true}));
+
+        let status = state.status(&cloud.params());
+        let planned = status["fleet"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|module| module["module"] == json!("configs"))
+            .unwrap()["plannedEntries"]
+            .as_array()
+            .unwrap();
+        assert!(
+            planned
+                .iter()
+                .any(|entry| entry["entryId"] == json!("configs/export")),
+            "control: the skipped entry must be present in the catalog plan"
+        );
+        let entries = status["lastGeneration"]["entries"].as_array().unwrap();
+        assert_eq!(status["lastGeneration"]["entryCount"], json!(entries.len()));
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry["entryId"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["configs/tree"],
+            "only entries sealed into the published manifest are covered"
+        );
+        assert_eq!(status["lastGeneration"]["skippedEntries"], json!(1));
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[test]
+    fn status_reports_null_entries_when_published_manifest_is_unreadable() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        let generation = publish_status_generation(
+            &state,
+            &cloud,
+            &json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }),
+        );
+        std::fs::remove_dir_all(
+            state
+                .keystore
+                .as_ref()
+                .unwrap()
+                .data_dir()
+                .join("staging")
+                .join(hex16(&generation.pub_id)),
+        )
+        .unwrap();
+        cloud.forget_object(&generation.manifest_object_id);
+
+        let status = state.status(&cloud.params());
+        let last = status["lastGeneration"]
+            .as_object()
+            .expect("a published generation must remain reportable");
+        let entries = last
+            .get("entries")
+            .expect("the unreadable arm must retain the entries key");
+        assert!(
+            entries.is_null(),
+            "unreadable coverage is unknown, not empty"
+        );
+        assert!(
+            last.get("entriesError")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|error| !error.is_empty()),
+            "the unreadable arm must explain why coverage is unknown"
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn status_mints_one_worker_token_for_all_of_its_cloud_reads() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        let generation = publish_status_generation(
+            &state,
+            &cloud,
+            &json!({
+                "descriptorPath": descriptor,
+                "sourceRoot": source,
+                "captureOnly": true,
+            }),
+        );
+        std::fs::remove_dir_all(
+            state
+                .keystore
+                .as_ref()
+                .unwrap()
+                .data_dir()
+                .join("staging")
+                .join(hex16(&generation.pub_id)),
+        )
+        .unwrap();
+        let mints_before_status = cloud.mint_count();
 
         let status = state.status(&json!({ "workerUrl": cloud.base_url.clone() }));
         assert_eq!(
@@ -18497,7 +18788,11 @@ mod tests {
             json!(true),
             "control: the status call must have reached the cloud at all"
         );
-        let mints = cloud.mint_count();
+        assert!(
+            status["lastGeneration"]["entries"].is_array(),
+            "control: status must have fetched the swept manifest from the cloud"
+        );
+        let mints = cloud.mint_count() - mints_before_status;
         assert!(
             mints >= 1,
             "control: a cloud-reaching status must mint at least once, got {mints}"
