@@ -17,3 +17,16 @@
 # leaves the database malformed with no error returned.
 [env]
 LIBSQLITE3_FLAGS = "-DSQLITE_ENABLE_DBPAGE_VTAB"
+
+# `cargo gate` is the typed test command. A bare `cargo test` re-resolves
+# against whatever version a sibling crate has on disk and REWRITES Cargo.lock
+# on the way -- cargo announces it in two lines nobody reads above the result
+# line -- and the next `git add` sweeps a dependency change into a commit
+# about something else. Four such sweeps sit in this repo's history. With
+# --locked, cargo is a reader: a moved sibling refuses instead of being
+# absorbed, and absorbing becomes a deliberate `cargo update` in its own
+# commit. The alias is shorter to type than the unguarded spelling on
+# purpose; a guarded path that costs more keystrokes loses exactly when it
+# matters, which is the hurried run before a commit.
+[alias]
+gate = "test --locked"
