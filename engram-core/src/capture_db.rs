@@ -78,14 +78,22 @@ impl From<StageError> for DbCaptureError {
 }
 
 /// Snapshot `source_db` with the backup API into `dest` (a fresh file
-/// in a 0700 dir). Busy-retry: 100 pages per step, 50ms pause when the
-/// source is busy/locked, bounded by `max_wall`.
+/// in a 0700 dir). The whole database is copied in one step so another
+/// connection cannot commit between steps and restart the backup. In WAL mode,
+/// the source's writers remain unblocked because the backup holds a snapshot;
+/// only checkpointing is deferred for the sub-second copy duration of WholeDb
+/// stores. Multi-gigabyte stores use PageDb instead. In rollback-journal mode,
+/// the copy holds a SHARED lock and blocks writers for its duration, which is
+/// preferable to an unbounded restart storm. Acquiring the read transaction
+/// retries every 50ms when busy/locked, bounded by `max_wall`.
 fn snapshot_db(source_db: &Path, dest: &Path, max_wall: Duration) -> Result<(), DbCaptureError> {
     let src = Connection::open_with_flags(
         source_db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|e| DbCaptureError::Open(format!("open source read-only: {e}")))?;
+    src.busy_timeout(Duration::ZERO)
+        .map_err(|e| DbCaptureError::Open(format!("disable source busy timeout: {e}")))?;
     let mut dst = Connection::open(dest)
         .map_err(|e| DbCaptureError::Open(format!("open snapshot dest: {e}")))?;
 
@@ -94,11 +102,10 @@ fn snapshot_db(source_db: &Path, dest: &Path, max_wall: Duration) -> Result<(), 
     let deadline = std::time::Instant::now() + max_wall;
     loop {
         match backup
-            .step(100)
+            .step(-1)
             .map_err(|e| DbCaptureError::Backup(format!("step: {e}")))?
         {
             StepResult::Done => break,
-            StepResult::More => {}
             StepResult::Busy | StepResult::Locked => {
                 if std::time::Instant::now() >= deadline {
                     return Err(DbCaptureError::Backup(
@@ -107,8 +114,8 @@ fn snapshot_db(source_db: &Path, dest: &Path, max_wall: Duration) -> Result<(), 
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            // StepResult is non_exhaustive; any future variant is a
-            // failure we refuse to guess about.
+            // A one-step backup cannot return More. StepResult is also
+            // non-exhaustive, so refuse both More and any future variant.
             other => {
                 return Err(DbCaptureError::Backup(format!(
                     "unexpected backup step result: {other:?}"
@@ -914,6 +921,11 @@ mod tests {
     use crate::restore::{ChunkSource, RestoreError, RestoreJournal, RestoreRun, RestoreState};
     use crate::staging::{CaptureRoots, Journal, StageError, Staging};
     use std::collections::BTreeMap;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    };
+    use std::thread;
 
     fn tempdir(label: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!(
@@ -963,6 +975,87 @@ mod tests {
                 .unwrap();
         }
         tx.commit().unwrap();
+    }
+
+    fn make_hot_backup_db(path: &Path, rows: u32) -> (i64, u32) {
+        let connection = Connection::open(path).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA page_size=4096;
+                 PRAGMA journal_mode=WAL;
+                 PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB NOT NULL);",
+            )
+            .unwrap();
+        let value = vec![0xA5; 3072];
+        let transaction = connection.unchecked_transaction().unwrap();
+        for _ in 0..rows {
+            transaction
+                .execute("INSERT INTO t (v) VALUES (?1)", [&value])
+                .unwrap();
+        }
+        transaction.commit().unwrap();
+        connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        let page_count = connection
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap();
+        (i64::from(rows), page_count)
+    }
+
+    struct HotWriter {
+        stop: Arc<AtomicBool>,
+        committed_counts: Arc<Mutex<Vec<i64>>>,
+        join: Option<thread::JoinHandle<()>>,
+    }
+
+    impl Drop for HotWriter {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(join) = self.join.take() {
+                join.join().expect("hot writer thread panicked");
+            }
+        }
+    }
+
+    fn start_hot_writer(path: PathBuf, initial_count: i64) -> HotWriter {
+        let stop = Arc::new(AtomicBool::new(false));
+        let committed_counts = Arc::new(Mutex::new(vec![initial_count]));
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let thread_stop = Arc::clone(&stop);
+        let thread_counts = Arc::clone(&committed_counts);
+        let join = thread::spawn(move || {
+            let connection = Connection::open(path).unwrap();
+            connection
+                .execute_batch(
+                    "PRAGMA journal_mode=WAL;
+                     PRAGMA synchronous=OFF;
+                     PRAGMA wal_autocheckpoint=0;",
+                )
+                .unwrap();
+            let mut next_id = initial_count + 1;
+            while !thread_stop.load(Ordering::Acquire) {
+                connection
+                    .execute(
+                        "INSERT INTO t (id, v) VALUES (?1, ?2)",
+                        (next_id, b"writer".as_slice()),
+                    )
+                    .unwrap();
+                thread_counts.lock().unwrap().push(next_id);
+                let _ = ready_tx.try_send(());
+                next_id += 1;
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("hot writer did not commit its first row");
+        HotWriter {
+            stop,
+            committed_counts,
+            join: Some(join),
+        }
     }
 
     fn staging<'a>(bmk: &'a [u8; 32], dir: &Path) -> Staging<'a> {
@@ -1393,6 +1486,135 @@ mod tests {
             .unwrap();
         assert_eq!(rows, 75);
         assert_eq!(integrity, "ok");
+    }
+
+    #[test]
+    fn one_step_snapshot_is_point_in_time_under_continuous_commits() {
+        let tmp = tempdir("point-in-time");
+        let source = tmp.join("source.db");
+        let snapshot = tmp.join("snapshot.db");
+        let (initial_count, _) = make_hot_backup_db(&source, 3_000);
+        let writer = start_hot_writer(source.clone(), initial_count);
+        let committed_counts = Arc::clone(&writer.committed_counts);
+
+        snapshot_db(&source, &snapshot, Duration::from_secs(10)).unwrap();
+        drop(writer);
+
+        integrity_check(&snapshot).unwrap();
+        let connection =
+            Connection::open_with_flags(&snapshot, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let (row_count, max_rowid): (i64, Option<i64>) = connection
+            .query_row("SELECT COUNT(*), MAX(id) FROM t", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(
+            max_rowid,
+            Some(row_count),
+            "the snapshot must contain a contiguous committed prefix"
+        );
+        assert!(
+            committed_counts.lock().unwrap().contains(&row_count),
+            "snapshot row count {row_count} was never observed after a writer commit"
+        );
+    }
+
+    #[test]
+    fn one_step_snapshot_finishes_under_continuous_commits() {
+        let tmp = tempdir("continuous-liveness");
+        let source = tmp.join("source.db");
+        let snapshot = tmp.join("snapshot.db");
+        let (initial_count, page_count) = make_hot_backup_db(&source, 8_192);
+        assert!(
+            page_count >= 2_000,
+            "liveness fixture has only {page_count} pages"
+        );
+        let writer = start_hot_writer(source.clone(), initial_count);
+        let (result_tx, result_rx) = mpsc::sync_channel(1);
+        let started = Instant::now();
+        let snapshot_thread = thread::spawn(move || {
+            let result = snapshot_db(&source, &snapshot, Duration::from_secs(10));
+            let _ = result_tx.send(result);
+        });
+
+        let outcome = result_rx.recv_timeout(Duration::from_secs(10));
+        drop(writer);
+        match outcome {
+            Ok(result) => {
+                snapshot_thread.join().unwrap();
+                result.expect("snapshot returned an error before the liveness deadline");
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "snapshot returned after the 10 s liveness deadline"
+                );
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                drop(snapshot_thread);
+                panic!("snapshot did not return within 10 s under continuous commits");
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                snapshot_thread.join().unwrap();
+                panic!("snapshot thread disconnected without returning a result");
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_busy_retry_stops_at_capture_deadline() {
+        let tmp = tempdir("busy-deadline");
+        let source = tmp.join("source.db");
+        let snapshot = tmp.join("snapshot.db");
+        let setup = Connection::open(&source).unwrap();
+        setup
+            .execute_batch(
+                "PRAGMA journal_mode=DELETE;
+                 CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL);
+                 INSERT INTO t (v) VALUES ('held');",
+            )
+            .unwrap();
+        drop(setup);
+
+        let blocker = Connection::open(&source).unwrap();
+        blocker
+            .execute_batch("PRAGMA busy_timeout=0; BEGIN EXCLUSIVE;")
+            .unwrap();
+        let max_wall = Duration::from_millis(250);
+        let (result_tx, result_rx) = mpsc::sync_channel(1);
+        let started = Instant::now();
+        let snapshot_thread = thread::spawn(move || {
+            let result = snapshot_db(&source, &snapshot, max_wall);
+            let _ = result_tx.send(result);
+        });
+
+        let outcome = result_rx.recv_timeout(max_wall + Duration::from_secs(2));
+        let elapsed = started.elapsed();
+        blocker.execute_batch("ROLLBACK;").unwrap();
+        match outcome {
+            Ok(Err(DbCaptureError::Backup(message))) => {
+                snapshot_thread.join().unwrap();
+                assert_eq!(message, "source stayed busy past the capture deadline");
+            }
+            Ok(other) => {
+                snapshot_thread.join().unwrap();
+                panic!("busy snapshot returned an unexpected result: {other:?}");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                drop(snapshot_thread);
+                panic!("busy snapshot did not return within 2 s of its capture deadline");
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                snapshot_thread.join().unwrap();
+                panic!("busy snapshot thread disconnected without returning a result");
+            }
+        }
+        assert!(
+            elapsed >= max_wall,
+            "busy snapshot returned after {elapsed:?}, before its {max_wall:?} deadline"
+        );
+        assert!(
+            elapsed < max_wall + Duration::from_secs(1),
+            "busy snapshot returned too late: {elapsed:?} for a {max_wall:?} deadline"
+        );
     }
 
     /// §8.2: capture works while a writer holds the live DB (WAL mode
