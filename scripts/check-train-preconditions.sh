@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Assert the CI-gated train-branch preconditions still hold in ci.yml.
+#
+# Every one of these was verified once by hand on 2026-09-06 and reported to
+# the fleet. The hold on private repos has no end date, and this workflow
+# will be edited many times before protection is ever enabled -- a narrowed
+# trigger or a path-gated job would go unnoticed until the day it matters,
+# which is the worst moment to learn it. A note records a procedure; this
+# runs it. Wired into ci.yml so the check ages with the file it checks.
+#
+# Three assertions:
+#   1. on.push.branches includes train/**   -- else a train branch produces no
+#      check and the first fast-forward lands on a run that never happened.
+#   2. no job or step `if` on github.ref or github.event_name -- else the
+#      workflow fires on a train and the gated job silently skips. Read each
+#      `if` VALUE via YAML parse: a folded `if: >-` puts the condition on the
+#      lines below the key, invisible to a line grep.
+#   3. concurrency.group keys on github.ref -- else a train push cancels the
+#      in-flight master run in a shared group.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+python3 - <<'PY'
+import sys, yaml
+d = yaml.safe_load(open(".github/workflows/ci.yml"))
+on = d.get(True, d.get("on", {}))
+failures = []
+
+branches = on.get("push", {}).get("branches", [])
+if "train/**" not in branches:
+    failures.append(f"push trigger lacks train/**: {branches}")
+
+def walk(o, path=""):
+    if isinstance(o, dict):
+        for k, v in o.items():
+            if k == "if":
+                cond = str(v)
+                if "github.ref" in cond or "github.event_name" in cond:
+                    failures.append(f"path-dependent `if` at {path}: {cond.strip()}")
+            walk(v, f"{path}.{k}" if path else k)
+    elif isinstance(o, list):
+        for i, v in enumerate(o):
+            walk(v, f"{path}[{i}]")
+walk(d.get("jobs", {}), "jobs")
+
+group = str(d.get("concurrency", {}).get("group", ""))
+if "github.ref" not in group:
+    failures.append(f"concurrency.group does not key on github.ref: {group!r}")
+
+if failures:
+    print("train preconditions FAILED:")
+    for f in failures:
+        print(f"  - {f}")
+    sys.exit(1)
+print("train preconditions hold: train/** triggered, no path-gated jobs, per-ref concurrency")
+PY

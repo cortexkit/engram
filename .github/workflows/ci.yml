@@ -34,6 +34,11 @@ jobs:
         with:
           path: engram
 
+      # Runs before anything is built so drift in this file fails in
+      # seconds, not after nine minutes of the real gate.
+      - name: Train-branch preconditions still hold
+        run: engram/scripts/check-train-preconditions.sh
+
       # The workspace path-deps two private siblings: subconscious
       # (subc-protocol/subc-transport, plus subc-core as a dev-dep for
       # the in-process-daemon E2E) and commons (cortexkit-store for the
