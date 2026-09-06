@@ -2055,9 +2055,18 @@ impl EngramState {
         // target keeps the reads live (status must report what the cloud
         // actually holds, so none of this may be cached) while paying for the
         // credential once.
-        let worker_target = enrollment
+        let worker_target_or_reason = enrollment
             .as_ref()
-            .and_then(|ks| cloud_worker_target(params, ks));
+            .map(|ks| cloud_worker_target_or_reason(params, ks));
+        let worker_target = worker_target_or_reason
+            .as_ref()
+            .and_then(|result| result.as_ref().ok());
+        // Set only when a cloud IS configured and the credential could not
+        // be minted; "no cloud configured" stays a plain absence.
+        let worker_token_failure: Option<String> = match worker_target_or_reason.as_ref() {
+            Some(Err(WorkerTargetUnavailable::MintFailed(detail))) => Some(detail.clone()),
+            _ => None,
+        };
         let account_state = enrollment
             .as_ref()
             .zip(worker_target.as_ref())
@@ -2189,25 +2198,57 @@ impl EngramState {
                     "lastSweeps": last_sweeps.clone(),
                     "previewWalk": preview_walk.clone(),
                 }),
+                // A failed cloud read must not answer the questions it could
+                // not ask. `retentionN: 0` states "no policy" and
+                // `eligibleCount: 0` states "nothing to retire" -- both
+                // legitimate values on a healthy account -- so a reader who
+                // does not check for the `error` key would take a dark cloud
+                // for a clean one. Null is the value that says "unmeasured";
+                // the local-store fields (wal, sweeps, walk) are still real.
                 Err(error) => json!({
                         "configured": true,
                         "error": format!("{error:?}"),
                         "account": hex16(&keystore.account_id),
-                        "retentionN": 0,
-                        "retentionWindow": 0,
-                        "retentionMigrationPending": false,
-                        "registryIncomplete": [],
-                        "retirementEligible": 0,
-                        "retirementQuarantined": 0,
-                        "eligibleCount": 0,
-                        "quarantinedCount": 0,
-                        "retirementDeletesPending": 0,
-                        "retirement_deletes_pending": 0,
+                        "retentionN": null,
+                        "retentionWindow": null,
+                        "retentionMigrationPending": null,
+                        "registryIncomplete": null,
+                        "retirementEligible": null,
+                        "retirementQuarantined": null,
+                        "eligibleCount": null,
+                        "quarantinedCount": null,
+                        "retirementDeletesPending": null,
+                        "retirement_deletes_pending": null,
                         "wal": wal.clone(),
                         "lastSweeps": last_sweeps.clone(),
                         "previewWalk": preview_walk.clone(),
                 }),
             },
+            // Enrolled, cloud configured, but no credential could be minted:
+            // the cloud is DARK, not absent. Reporting `configured: false`
+            // here would tell a reader to go check the config file for a
+            // failure that lives on the network or in the control head.
+            (Some(keystore), None) if worker_token_failure.is_some() => json!({
+                "configured": true,
+                "error": format!(
+                    "worker token unavailable: {}",
+                    worker_token_failure.as_deref().unwrap_or("unknown")
+                ),
+                "account": hex16(&keystore.account_id),
+                "retentionN": null,
+                "retentionWindow": null,
+                "retentionMigrationPending": null,
+                "registryIncomplete": null,
+                "retirementEligible": null,
+                "retirementQuarantined": null,
+                "eligibleCount": null,
+                "quarantinedCount": null,
+                "retirementDeletesPending": null,
+                "retirement_deletes_pending": null,
+                "wal": wal.clone(),
+                "lastSweeps": last_sweeps.clone(),
+                "previewWalk": preview_walk.clone(),
+            }),
             _ => json!({
                 "configured": false,
                 "retentionN": 0,
@@ -8118,8 +8159,27 @@ fn cloud_worker_target(
     params: &serde_json::Value,
     keystore: &keystore::Keystore,
 ) -> Option<cloud::CloudTarget> {
-    let target = cloud_target(params)?;
-    target.ensure_worker_token(keystore).ok().map(|_| target)
+    cloud_worker_target_or_reason(params, keystore).ok()
+}
+
+/// `cloud_worker_target` keeping the reason a target could not be built,
+/// for surfaces that must distinguish "no cloud configured" from "cloud
+/// configured, credential mint failed" -- two states that read as one
+/// `None` to a caller who only needs a target.
+fn cloud_worker_target_or_reason(
+    params: &serde_json::Value,
+    keystore: &keystore::Keystore,
+) -> Result<cloud::CloudTarget, WorkerTargetUnavailable> {
+    let target = cloud_target(params).ok_or(WorkerTargetUnavailable::NotConfigured)?;
+    target
+        .ensure_worker_token(keystore)
+        .map_err(|error| WorkerTargetUnavailable::MintFailed(format!("{error:?}")))?;
+    Ok(target)
+}
+
+enum WorkerTargetUnavailable {
+    NotConfigured,
+    MintFailed(String),
 }
 
 /// Construct a cloud target at the point a cloud operation starts. In
@@ -18255,6 +18315,80 @@ mod tests {
         let _ = std::fs::remove_dir_all(home);
     }
 
+    /// A cloud read that fails must not answer the questions it could not
+    /// ask. `retentionN: 0` and `eligibleCount: 0` are legitimate values on
+    /// a healthy account, so an error arm emitting them is indistinguishable
+    /// from a clean read to anyone not checking the `error` key. Control arm
+    /// proves the same fields are numbers when the read succeeds; without it
+    /// this passes against a status that nulls them unconditionally.
+    #[test]
+    fn gc_status_error_arm_reports_unmeasured_not_zero() {
+        let (path, state) = ceremony_test_state();
+        state.enroll(&json!({"localOnly": true})).unwrap();
+        let ks = state.enrollment().unwrap();
+
+        // Control: a reachable cloud answers with measured numbers.
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        let ok = state.status(&json!({ "workerUrl": cloud.base_url.clone() }));
+        assert!(
+            ok["gc"]["error"].is_null(),
+            "control must take the success arm"
+        );
+        for field in ["retentionN", "eligibleCount", "quarantinedCount"] {
+            assert!(
+                ok["gc"][field].is_number(),
+                "control: {field} must be measured on a reachable cloud, got {}",
+                ok["gc"][field]
+            );
+        }
+
+        // A closed port: the credential mint fails before any field is learned.
+        let dark = state.status(&json!({ "workerUrl": "http://127.0.0.1:1" }));
+        assert_eq!(
+            dark["gc"]["configured"],
+            json!(true),
+            "a configured cloud that is unreachable is DARK, not unconfigured"
+        );
+        assert!(
+            dark["gc"]["error"]
+                .as_str()
+                .is_some_and(|e| e.starts_with("worker token unavailable")),
+            "precondition: the dark cloud must take the mint-failed arm, got {}",
+            dark["gc"]["error"]
+        );
+        // The mint answers, the /state read is what fails. This is the other
+        // error arm, and the two must agree on unmeasured.
+        cloud.set_state_unavailable(true);
+        let gone = state.status(&json!({ "workerUrl": cloud.base_url.clone() }));
+        assert_eq!(gone["gc"]["configured"], json!(true));
+        assert!(
+            gone["gc"]["error"]
+                .as_str()
+                .is_some_and(|e| !e.starts_with("worker token unavailable")),
+            "precondition: a failing /state must take the /state-failed arm, got {}",
+            gone["gc"]["error"]
+        );
+        for (label, status) in [("dark", &dark), ("gone", &gone)] {
+            for field in [
+                "retentionN",
+                "retentionWindow",
+                "retentionMigrationPending",
+                "registryIncomplete",
+                "eligibleCount",
+                "quarantinedCount",
+                "retirementDeletesPending",
+            ] {
+                assert!(
+                    status["gc"][field].is_null(),
+                    "{label}: {field} must read unmeasured when the cloud read failed, got {}",
+                    status["gc"][field]
+                );
+            }
+        }
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
     #[test]
     fn status_reports_inventory_walk_progress_and_absence() {
         let (path, state) = ceremony_test_state();
@@ -27323,6 +27457,11 @@ mod tests {
         behavior: SimPurgeBehavior,
         authorized: bool,
         account_present: bool,
+        /// When set, `/state` answers 500 while every other route (the mint
+        /// included) keeps working -- the shape of a Durable Object that
+        /// hydrates too much on one read. Lives here because this struct
+        /// already reaches the `/state` handler.
+        state_unavailable: bool,
     }
 
     type SimPurge = std::sync::Arc<std::sync::Mutex<SimPurgeState>>;
@@ -27438,6 +27577,7 @@ mod tests {
                 behavior: SimPurgeBehavior::Clean,
                 authorized: false,
                 account_present: true,
+                state_unavailable: false,
             }));
             let intents: SimIntents =
                 std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -27816,6 +27956,10 @@ mod tests {
             self.purge.lock().unwrap().behavior = behavior;
         }
 
+        fn set_state_unavailable(&self, unavailable: bool) {
+            self.purge.lock().unwrap().state_unavailable = unavailable;
+        }
+
         fn remove_account(&self) {
             let mut purge = self.purge.lock().unwrap();
             purge.account_present = false;
@@ -28170,7 +28314,12 @@ mod tests {
             }
         } else if path.contains("/state") {
             state_requests.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            if !purge.lock().unwrap().account_present {
+            if purge.lock().unwrap().state_unavailable {
+                (
+                    500,
+                    b"Durable Object's isolate exceeded its memory limit".to_vec(),
+                )
+            } else if !purge.lock().unwrap().account_present {
                 (404, br#"{"code":"account_not_found"}"#.to_vec())
             } else {
                 let heads = head
