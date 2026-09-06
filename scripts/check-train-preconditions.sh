@@ -19,9 +19,11 @@
 #      in-flight master run in a shared group.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-python3 - <<'PY'
+# This override exists for the self-test; normal runs keep checking ci.yml.
+workflow="${TRAIN_PRECONDITIONS_WORKFLOW:-.github/workflows/ci.yml}"
+python3 - "$workflow" <<'PY'
 import sys, yaml
-d = yaml.safe_load(open(".github/workflows/ci.yml"))
+d = yaml.safe_load(open(sys.argv[1]))
 on = d.get(True, d.get("on", {}))
 failures = []
 
@@ -57,7 +59,10 @@ def walk(o, path=""):
     elif isinstance(o, list):
         for i, v in enumerate(o):
             walk(v, f"{path}[{i}]")
-walk(d.get("jobs", {}), "jobs")
+jobs = d.get("jobs", {})
+if not jobs:
+    failures.append("workflow defines zero jobs")
+walk(jobs, "jobs")
 
 group = str(d.get("concurrency", {}).get("group", ""))
 if "github.ref" not in group:
@@ -71,9 +76,9 @@ if failures:
 # Name what was examined, never only the verdict: a parse that found zero
 # jobs, or a step that never ran, must not print the same line as a
 # healthy workflow. The counts are the denominator a reader can check.
-n_if = sum(1 for _ in _iter_ifs(d.get("jobs", {})))
+n_if = sum(1 for _ in _iter_ifs(jobs))
 print(
     f"train preconditions hold: branches={branches} if-conditions-read={n_if} "
-    f"concurrency.group={group!r} jobs={list(d.get('jobs', {}).keys())}"
+    f"concurrency.group={group!r} jobs={list(jobs.keys())}"
 )
 PY

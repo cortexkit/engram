@@ -36,6 +36,9 @@ jobs:
 
       # Runs before anything is built so drift in this file fails in
       # seconds, not after nine minutes of the real gate.
+      - name: Train preconditions self-test
+        run: scripts/check-train-preconditions.selftest.sh
+
       - name: Train-branch preconditions still hold
         run: scripts/check-train-preconditions.sh
 
