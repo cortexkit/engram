@@ -32,9 +32,8 @@ use serde::Deserialize;
 use serde_json::json;
 use subc_protocol::{
     manifest::{
-        Bindings, Concurrency, IdentityBinding, IdentityScope, ManagementOperation,
-        ManagementOperationKind, ModuleManifest, ProviderRole, StorageBinding, StorageKind,
-        StorageScope, TrustTier,
+        Concurrency, IdentityScope, ManagementOperation, ManagementOperationKind, ModuleManifest,
+        ProviderRole,
     },
     session::{
         HealthStatus, ModuleControlRequest, ModuleControlResponse, MODULE_CONTROL_OP_HEALTH_CHECK,
@@ -14858,12 +14857,7 @@ fn manifest(module_id: &str) -> ModuleManifest {
     // ModuleManifest is #[non_exhaustive]: builder setters are additive, so a
     // field landing upstream no longer breaks this construction site the way
     // self_signals did one wave ago.
-    ModuleManifest::builder(
-        module_id,
-        env!("CARGO_PKG_VERSION"),
-        TrustTier::FirstParty,
-        manifest_bindings(),
-    )
+    ModuleManifest::builder(module_id, env!("CARGO_PKG_VERSION"))
     .protocol_ver(PROTOCOL_VERSION)
     .provides(vec![ProviderRole::ManagementSurface {
             // Concurrent delivery is load-bearing, not merely tolerated: a
@@ -15059,25 +15053,6 @@ fn manifest(module_id: &str) -> ModuleManifest {
     // facts) and self_signals (none designed) -- a fabricated value in either
     // is worse than absence, because the point of both fields is to be trusted.
     .build()
-}
-
-/// Storage is the module-owned SQLite that the §7/§9 journals and the §5.3 dedup
-/// map live in (`owns_schema: true` — engram defines those tables).
-/// Project-scoped because backups are per-project catalog entries and §3
-/// descriptors are read per project root.
-fn manifest_bindings() -> Bindings {
-    Bindings {
-        storage: StorageBinding {
-            kind: StorageKind::Sqlite,
-            scope: StorageScope::Project,
-            owns_schema: true,
-        },
-        vault_grants: Vec::new(),
-        identity: IdentityBinding {
-            requires: Vec::new(),
-            optional: Vec::new(),
-        },
-    }
 }
 
 fn parse_subc_arg(args: impl IntoIterator<Item = OsString>) -> Result<PathBuf, ModuleError> {
@@ -30901,7 +30876,10 @@ mod tests {
     #[test]
     fn manifest_shape() {
         let m = manifest("engram");
-        assert_eq!(m.trust_tier, TrustTier::FirstParty);
+        // trust_tier and bindings are undeclared on purpose: the daemon reads
+        // neither on any production path, so sending them was fabrication.
+        assert_eq!(m.trust_tier, None);
+        assert_eq!(m.bindings, None);
         let ProviderRole::ManagementSurface {
             operations,
             identity_scope,
@@ -30955,7 +30933,6 @@ mod tests {
             ManagementOperationKind::Mutate
         ));
         assert_eq!(identity_scope, &vec![IdentityScope::Project]);
-        assert!(m.bindings.storage.owns_schema);
     }
 
     #[test]
