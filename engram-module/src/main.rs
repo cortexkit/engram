@@ -9129,6 +9129,9 @@ impl EngramState {
                     "no_storage".to_string(),
                     "data dir has no parent".to_string(),
                 ))?;
+                if let Some(diag) = fleet::layout_divergence(&kf.data_dir(), "engram") {
+                    eprintln!("engram scheduler: {diag}");
+                }
                 let discovery = fleet::discover(&data_home);
                 if let Some(error) = discovery.error {
                     return Err(("capture_failed".to_string(), error));

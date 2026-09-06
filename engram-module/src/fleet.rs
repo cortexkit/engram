@@ -17,6 +17,14 @@
 //! discovery finds every enrolled module) whenever subc's storage
 //! convention is touched. Last re-derived 2026-09-06 (16 modules found).
 //!
+//! The copy is also CROSS-CHECKED at runtime against the callable that
+//! exists (`cortexkit_store_types::module_data_dir`), which is the
+//! writer's answer -- where this module's env says its data dir WOULD
+//! be. HELLO_ACK stays authoritative because it is where the daemon
+//! actually put us; the callable is a witness, not a source. When they
+//! disagree the daemon logs it, so the silent-by-construction divergence
+//! above becomes loud without a human remembering to re-derive.
+//!
 //! Two pins from the ruling, both fail-loud:
 //! - a module data dir WITHOUT a descriptor is NOT ENROLLED (reported
 //!   as such, never guessed at);
@@ -24,6 +32,22 @@
 //!   ERROR (never captured under either name).
 
 use std::path::{Path, PathBuf};
+
+/// Compare the daemon-delivered module data dir against the conventional
+/// one. `Some(diagnostic)` means the copied layout fact and the fleet's
+/// resolver no longer agree; the caller keeps using `delivered`.
+pub fn layout_divergence(delivered: &Path, module_id: &str) -> Option<String> {
+    let conventional = PathBuf::from(cortexkit_store_types::module_data_dir(module_id));
+    if delivered == conventional {
+        return None;
+    }
+    Some(format!(
+        "module data dir from HELLO_ACK ({}) differs from the fleet resolver's ({}); \
+         discovery trusts HELLO_ACK, but the copied layout fact in fleet.rs may be stale",
+        delivered.display(),
+        conventional.display()
+    ))
+}
 
 /// One module's discovery outcome.
 #[derive(Debug)]
@@ -187,6 +211,26 @@ pub fn discover(cortexkit_data_home: &Path) -> FleetDiscovery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cross-check must agree with the resolver on the conventional
+    /// path and disagree on any other -- both arms, or a checker that
+    /// always returns None passes the first and is worthless.
+    #[test]
+    fn layout_divergence_is_silent_on_the_conventional_dir_and_loud_off_it() {
+        let conventional = PathBuf::from(cortexkit_store_types::module_data_dir("engram"));
+        assert_eq!(layout_divergence(&conventional, "engram"), None);
+
+        let elsewhere = conventional.parent().unwrap().join("not-engram");
+        let diag = layout_divergence(&elsewhere, "engram").expect("divergence reported");
+        assert!(
+            diag.contains("not-engram"),
+            "names the delivered dir: {diag}"
+        );
+        assert!(
+            diag.contains("trusts HELLO_ACK"),
+            "states which side wins: {diag}"
+        );
+    }
 
     fn tempdir() -> PathBuf {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
