@@ -1609,17 +1609,38 @@ impl EngramState {
     /// moment the stall began and report it forever as current.
     fn refresh_health_cache(&self) {
         let enrolled = self.enrollment().is_some();
-        let stats = self
-            .store
-            .as_ref()
-            .and_then(|store| store.generation_stats().ok())
-            .unwrap_or_default();
-        let capture_failure_count = self
-            .store
-            .as_ref()
-            .and_then(|store| store.capture_attempt().ok().flatten())
-            .map(|attempt| attempt.consecutive_failures)
-            .unwrap_or(0);
+        // A store that cannot be read must not become a snapshot that reads
+        // as "never published, nothing staged, nothing halted". Every one of
+        // those defaults is also a legitimate value on a fresh account, so a
+        // fabricated snapshot is indistinguishable from a true one -- and it
+        // would stamp computed_at, so the age gauge would call it fresh. On
+        // a read failure the previous snapshot stands and its age keeps
+        // growing, which is the one signal that says "refresh is failing"
+        // rather than "nothing is happening".
+        let (stats, capture_failure_count) = match self.store.as_ref() {
+            None => (engram_store::GenerationStats::default(), 0),
+            Some(store) => {
+                let stats = match store.generation_stats() {
+                    Ok(stats) => stats,
+                    Err(error) => {
+                        eprintln!(
+                            "engram: health refresh skipped, generation stats unreadable: {error}"
+                        );
+                        return;
+                    }
+                };
+                let failures = match store.capture_attempt() {
+                    Ok(attempt) => attempt.map(|a| a.consecutive_failures).unwrap_or(0),
+                    Err(error) => {
+                        eprintln!(
+                            "engram: health refresh skipped, capture attempt unreadable: {error}"
+                        );
+                        return;
+                    }
+                };
+                (stats, failures)
+            }
+        };
         let snapshot = HealthSnapshot {
             enrolled,
             staged: stats.staged,
@@ -16695,6 +16716,40 @@ mod tests {
             fresh_ms < aged_ms,
             "recomputing the cache must restamp it: {fresh_ms}ms is not below {aged_ms}ms"
         );
+    }
+
+    /// An unreadable store must leave the previous snapshot standing, age
+    /// and all. The alternative -- defaults with a fresh timestamp -- reads
+    /// as "never published, nothing staged, nothing halted, computed just
+    /// now", every field of which is also true of a healthy new account.
+    /// Non-vacuous: restoring `.ok().unwrap_or_default()` restamps the
+    /// snapshot and the age assertion fails by name.
+    #[test]
+    fn health_refresh_keeps_the_previous_snapshot_when_the_store_is_unreadable() {
+        let (path, state) = ceremony_test_state();
+        state.refresh_health_cache();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        // Poison the store underneath the open connection: the next SELECT
+        // on generations fails with "no such table". A second raw handle is
+        // the only way to do that without reaching into the store's fence.
+        let raw = rusqlite::Connection::open(path.join("store.db")).unwrap();
+        raw.execute_batch("DROP TABLE generations;").unwrap();
+        // Precondition arm: the poison actually reaches the read this test
+        // is about, or the assertion below passes on a healthy store.
+        assert!(
+            state.store.as_ref().unwrap().generation_stats().is_err(),
+            "poison must make generation_stats fail, or this test proves nothing"
+        );
+
+        state.refresh_health_cache();
+        let (_, _, after) = state.health_report();
+        let age_ms = after["snapshotAgeMs"].as_u64().expect("age reported");
+        assert!(
+            age_ms >= 25,
+            "an unreadable store must not restamp the snapshot; age reset to {age_ms}ms"
+        );
+        let _ = std::fs::remove_dir_all(path);
     }
 
     /// backup.status answers honestly; backup.run refuses with the
