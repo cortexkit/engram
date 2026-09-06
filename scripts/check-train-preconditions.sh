@@ -36,6 +36,16 @@ if "train/**" not in branches:
 if "master" not in branches:
     failures.append(f"push trigger lacks master (the only observer while unprotected): {branches}")
 
+def _iter_ifs(o):
+    if isinstance(o, dict):
+        for k, v in o.items():
+            if k == "if":
+                yield v
+            yield from _iter_ifs(v)
+    elif isinstance(o, list):
+        for v in o:
+            yield from _iter_ifs(v)
+
 def walk(o, path=""):
     if isinstance(o, dict):
         for k, v in o.items():
@@ -58,5 +68,12 @@ if failures:
     for f in failures:
         print(f"  - {f}")
     sys.exit(1)
-print("train preconditions hold: master + train/** triggered, no path-gated jobs, per-ref concurrency")
+# Name what was examined, never only the verdict: a parse that found zero
+# jobs, or a step that never ran, must not print the same line as a
+# healthy workflow. The counts are the denominator a reader can check.
+n_if = sum(1 for _ in _iter_ifs(d.get("jobs", {})))
+print(
+    f"train preconditions hold: branches={branches} if-conditions-read={n_if} "
+    f"concurrency.group={group!r} jobs={list(d.get('jobs', {}).keys())}"
+)
 PY
