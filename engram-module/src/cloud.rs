@@ -218,10 +218,10 @@ impl CloudTarget {
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
         let status = response.status().as_u16();
-        let text = response.text().unwrap_or_default();
         if status != 200 {
-            return Err(CloudError::Rejected(status, text));
+            return Err(CloudError::Rejected(status, error_body(response)));
         }
+        let text = response.text().unwrap_or_default();
         let value: serde_json::Value = serde_json::from_str(&text)
             .map_err(|error| CloudError::Http(format!("bad device-auth response: {error}")))?;
         let token = value["token"]
@@ -862,10 +862,7 @@ impl CloudTarget {
         let resp = req.send().map_err(|e| CloudError::Http(e.to_string()))?;
         let status = resp.status().as_u16();
         if status != 200 {
-            return Err(CloudError::Rejected(
-                status,
-                resp.text().unwrap_or_default(),
-            ));
+            return Err(CloudError::Rejected(status, error_body(resp)));
         }
         Ok(())
     }
@@ -887,7 +884,7 @@ impl CloudTarget {
                     .to_vec(),
             )),
             404 => Ok(None),
-            s => Err(CloudError::Rejected(s, resp.text().unwrap_or_default())),
+            s => Err(CloudError::Rejected(s, error_body(resp))),
         }
     }
 
@@ -942,7 +939,7 @@ impl CloudTarget {
             .map_err(|e| CloudError::Http(e.to_string()))?;
         if resp.status().as_u16() != 200 {
             let status = resp.status().as_u16();
-            let text = resp.text().unwrap_or_default();
+            let text = error_body(resp);
             self.maybe_discard_stale_token(status, &text);
             return Err(CloudError::Rejected(status, text));
         }
@@ -991,11 +988,12 @@ impl CloudTarget {
             .send()
             .map_err(|e| CloudError::Http(e.to_string()))?;
         let status = resp.status().as_u16();
-        let text = resp.text().unwrap_or_default();
         if status != 200 {
+            let text = error_body(resp);
             self.maybe_discard_stale_token(status, &text);
             return Err(CloudError::Rejected(status, text));
         }
+        let text = resp.text().unwrap_or_default();
         serde_json::from_str(&text).map_err(|e| CloudError::Http(format!("bad json: {e}")))
     }
 
@@ -1034,11 +1032,12 @@ impl CloudTarget {
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
         let status = response.status().as_u16();
-        let text = response.text().unwrap_or_default();
         if status != 200 {
+            let text = error_body(response);
             self.maybe_discard_stale_token(status, &text);
             return Err(CloudError::Rejected(status, text));
         }
+        let text = response.text().unwrap_or_default();
         serde_json::from_str(&text)
             .map_err(|error| CloudError::Http(format!("bad registry projection: {error}")))
     }
@@ -1093,10 +1092,10 @@ impl CloudTarget {
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
         let status = response.status().as_u16();
-        let text = response.text().unwrap_or_default();
         if status != 200 {
-            return Err(CloudError::Rejected(status, text));
+            return Err(CloudError::Rejected(status, error_body(response)));
         }
+        let text = response.text().unwrap_or_default();
         serde_json::from_str(&text)
             .map_err(|error| CloudError::Http(format!("bad GC snapshot: {error}")))
     }
@@ -1119,10 +1118,10 @@ impl CloudTarget {
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
         let status = response.status().as_u16();
-        let text = response.text().unwrap_or_default();
         if status != 200 {
-            return Err(CloudError::Rejected(status, text));
+            return Err(CloudError::Rejected(status, error_body(response)));
         }
+        let text = response.text().unwrap_or_default();
         serde_json::from_str(&text)
             .map_err(|error| CloudError::Http(format!("bad GC plan status: {error}")))
     }
@@ -1148,10 +1147,7 @@ impl CloudTarget {
             .map_err(|error| CloudError::Http(error.to_string()))?;
         let status = response.status().as_u16();
         if status != 200 {
-            return Err(CloudError::Rejected(
-                status,
-                response.text().unwrap_or_default(),
-            ));
+            return Err(CloudError::Rejected(status, error_body(response)));
         }
         Ok(())
     }
@@ -1178,10 +1174,7 @@ impl CloudTarget {
             .map_err(|error| CloudError::Http(error.to_string()))?;
         let status = response.status().as_u16();
         if status != 200 {
-            return Err(CloudError::Rejected(
-                status,
-                response.text().unwrap_or_default(),
-            ));
+            return Err(CloudError::Rejected(status, error_body(response)));
         }
         Ok(())
     }
@@ -1195,10 +1188,10 @@ impl CloudTarget {
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
         let status = response.status().as_u16();
-        let text = response.text().unwrap_or_default();
         if status != 200 {
-            return Err(CloudError::Rejected(status, text));
+            return Err(CloudError::Rejected(status, error_body(response)));
         }
+        let text = response.text().unwrap_or_default();
         serde_json::from_str(&text)
             .map_err(|error| CloudError::Http(format!("bad GC delete response: {error}")))
     }
@@ -1508,10 +1501,7 @@ impl CloudTarget {
             .map_err(|e| CloudError::Http(e.to_string()))?;
         let status = resp.status().as_u16();
         if status != 200 {
-            return Err(CloudError::Rejected(
-                status,
-                resp.text().unwrap_or_default(),
-            ));
+            return Err(CloudError::Rejected(status, error_body(resp)));
         }
         if resp
             .headers()
@@ -1623,10 +1613,10 @@ impl CloudTarget {
             .send()
             .map_err(|e| CloudError::Http(e.to_string()))?;
         let status = response.status().as_u16();
-        let text = response.text().unwrap_or_default();
         if status != 200 && status != 202 {
-            return Err(CloudError::Rejected(status, text));
+            return Err(CloudError::Rejected(status, error_body(response)));
         }
+        let text = response.text().unwrap_or_default();
         serde_json::from_str(&text)
             .map_err(|e| CloudError::Http(format!("bad purge response: {e}")))
     }
@@ -1646,10 +1636,10 @@ impl CloudTarget {
             .send()
             .map_err(|e| CloudError::Http(e.to_string()))?;
         let status = response.status().as_u16();
-        let text = response.text().unwrap_or_default();
         if status != 200 {
-            return Err(CloudError::Rejected(status, text));
+            return Err(CloudError::Rejected(status, error_body(response)));
         }
+        let text = response.text().unwrap_or_default();
         serde_json::from_str(&text)
             .map_err(|e| CloudError::Http(format!("bad purge status response: {e}")))
     }
@@ -1860,10 +1850,10 @@ impl CloudTarget {
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
         let status = response.status().as_u16();
-        let text = response.text().unwrap_or_default();
         if status != 200 {
-            return Err(CloudError::Rejected(status, text));
+            return Err(CloudError::Rejected(status, error_body(response)));
         }
+        let text = response.text().unwrap_or_default();
         serde_json::from_str(&text).map_err(|error| {
             CloudError::Http(format!("bad session registration response: {error}"))
         })
@@ -1892,10 +1882,10 @@ impl CloudTarget {
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
         let status = response.status().as_u16();
-        let text = response.text().unwrap_or_default();
         if status != 200 {
-            return Err(CloudError::Rejected(status, text));
+            return Err(CloudError::Rejected(status, error_body(response)));
         }
+        let text = response.text().unwrap_or_default();
         let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
             CloudError::Http(format!("bad session authorization response: {error}"))
         })?;
@@ -1929,10 +1919,10 @@ impl CloudTarget {
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
         let status = response.status().as_u16();
-        let text = response.text().unwrap_or_default();
         if status != 200 {
-            return Err(CloudError::Rejected(status, text));
+            return Err(CloudError::Rejected(status, error_body(response)));
         }
+        let text = response.text().unwrap_or_default();
         serde_json::from_str(&text)
             .map_err(|error| CloudError::Http(format!("bad session response: {error}")))
     }
@@ -1953,7 +1943,6 @@ impl CloudTarget {
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
         let status = response.status().as_u16();
-        let text = response.text().unwrap_or_default();
         if status == 404 {
             // The module can roll out before the separately deployed Worker.
             // An unknown narrow route means the reseed fence is UNKNOWN, not
@@ -1965,8 +1954,9 @@ impl CloudTarget {
             });
         }
         if status != 200 {
-            return Err(CloudError::Rejected(status, text));
+            return Err(CloudError::Rejected(status, error_body(response)));
         }
+        let text = response.text().unwrap_or_default();
         serde_json::from_str(&text)
             .map_err(|error| CloudError::Http(format!("bad session reseed status: {error}")))
     }
@@ -1981,10 +1971,10 @@ impl CloudTarget {
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
         let status = response.status().as_u16();
-        let text = response.text().unwrap_or_default();
         if status != 200 {
-            return Err(CloudError::Rejected(status, text));
+            return Err(CloudError::Rejected(status, error_body(response)));
         }
+        let text = response.text().unwrap_or_default();
         serde_json::from_str(&text)
             .map_err(|error| CloudError::Http(format!("bad account state response: {error}")))
     }
@@ -2027,10 +2017,10 @@ impl CloudTarget {
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
         let status = response.status().as_u16();
-        let text = response.text().unwrap_or_default();
         if status != 200 {
-            return Err(CloudError::Rejected(status, text));
+            return Err(CloudError::Rejected(status, error_body(response)));
         }
+        let text = response.text().unwrap_or_default();
         serde_json::from_str(&text)
             .map_err(|error| CloudError::Http(format!("bad session read response: {error}")))
     }
@@ -2052,7 +2042,7 @@ impl CloudTarget {
                     .to_vec(),
             )),
             404 => Ok(None),
-            s => Err(CloudError::Rejected(s, resp.text().unwrap_or_default())),
+            s => Err(CloudError::Rejected(s, error_body(resp))),
         }
     }
 }
@@ -2219,6 +2209,32 @@ pub enum CloudError {
     StagingMissing(#[allow(dead_code)] String),
 }
 
+/// The response body an error carries. Bounded, because the body is
+/// logged, latched in SQLite, and shown on backup.status: an upstream
+/// that starts echoing request fields or serving HTML error pages must
+/// not put kilobytes at rest through the error path. Truncation is
+/// marked so a reader knows the tail is missing rather than absent.
+fn error_body(response: reqwest::blocking::Response) -> String {
+    const MAX_BYTES: usize = 1024;
+
+    let Ok(text) = response.text() else {
+        return String::new();
+    };
+    if text.len() <= MAX_BYTES {
+        return text;
+    }
+
+    let total_bytes = text.len();
+    let mut cutoff = MAX_BYTES;
+    while !text.is_char_boundary(cutoff) {
+        cutoff -= 1;
+    }
+    format!(
+        "{} …[truncated, {total_bytes} bytes total]",
+        &text[..cutoff]
+    )
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -2345,10 +2361,10 @@ impl CloudTarget {
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
         let status = response.status().as_u16();
-        let text = response.text().unwrap_or_default();
         if status != 200 {
-            return Err(CloudError::Rejected(status, text));
+            return Err(CloudError::Rejected(status, error_body(response)));
         }
+        let text = response.text().unwrap_or_default();
         serde_json::from_str(&text).map_err(|error| CloudError::Http(format!("bad json: {error}")))
     }
 
@@ -2369,11 +2385,12 @@ impl CloudTarget {
         }
         let resp = req.send().map_err(|e| CloudError::Http(e.to_string()))?;
         let status = resp.status().as_u16();
-        let text = resp.text().unwrap_or_default();
         if status != 200 {
+            let text = error_body(resp);
             self.maybe_discard_stale_token(status, &text);
             return Err(CloudError::Rejected(status, text));
         }
+        let text = resp.text().unwrap_or_default();
         serde_json::from_str(&text).map_err(|e| CloudError::Http(format!("bad json: {e}")))
     }
 
@@ -2392,10 +2409,10 @@ impl CloudTarget {
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
         let status = response.status().as_u16();
-        let text = response.text().unwrap_or_default();
         if status != 200 {
-            return Err(CloudError::Rejected(status, text));
+            return Err(CloudError::Rejected(status, error_body(response)));
         }
+        let text = response.text().unwrap_or_default();
         serde_json::from_str(&text).map_err(|error| CloudError::Http(format!("bad json: {error}")))
     }
 
@@ -2423,7 +2440,7 @@ impl CloudTarget {
             .map_err(|e| CloudError::Http(e.to_string()))?;
         let status = resp.status().as_u16();
         if status != 200 {
-            let text = resp.text().unwrap_or_default();
+            let text = error_body(resp);
             self.maybe_discard_stale_token(status, &text);
             return Err(CloudError::Rejected(status, text));
         }
@@ -2460,7 +2477,7 @@ impl CloudTarget {
         if response.status().as_u16() != 200 {
             return Err(CloudError::Rejected(
                 response.status().as_u16(),
-                response.text().unwrap_or_default(),
+                error_body(response),
             ));
         }
         let _ = account_id;
@@ -2780,7 +2797,69 @@ impl CloudTarget {
 
 #[cfg(test)]
 mod tests {
-    use super::GcStatus;
+    use super::{error_body, GcStatus};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn response_with_body(body: &str) -> reqwest::blocking::Response {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let body = body.as_bytes().to_vec();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            stream.read(&mut request).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(&body).unwrap();
+        });
+
+        let response = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{address}"))
+            .send()
+            .unwrap();
+        server.join().unwrap();
+        response
+    }
+
+    #[test]
+    fn error_body_bounds_long_responses_and_preserves_short_ones() {
+        let short = "short opaque refusal";
+        let short_result = error_body(response_with_body(short));
+        assert_eq!(short_result, short);
+        assert!(
+            !short_result.contains("[truncated"),
+            "an under-cap body must not carry a truncation marker"
+        );
+
+        let long = "x".repeat(1100);
+        let long_result = error_body(response_with_body(&long));
+        assert!(
+            long_result.len() < long.len(),
+            "an over-cap response must be shortened"
+        );
+        assert_eq!(
+            long_result,
+            format!("{} …[truncated, 1100 bytes total]", "x".repeat(1024))
+        );
+    }
+
+    #[test]
+    fn error_body_moves_a_mid_character_cap_to_a_valid_boundary() {
+        let body = format!("{}é-tail", "a".repeat(1023));
+        assert_eq!(body.len(), 1030, "the cap must fall inside the é");
+        assert_eq!(
+            error_body(response_with_body(&body)),
+            format!("{} …[truncated, 1030 bytes total]", "a".repeat(1023))
+        );
+    }
 
     /// The Worker deploys BEFORE the module, so a quarantine entry always
     /// reaches a module built before the shape it carries. This asserts the
