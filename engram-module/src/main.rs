@@ -1216,6 +1216,7 @@ fn capture_outcome_class(code: &str) -> &'static str {
         // halted until a successful capture or recovery witness clears the circuit.
         "capture_failed"
         | "dedup_map_unreadable"
+        | "store_unreadable"
         | "manifest_reference_budget"
         | "manifest_reference_projection_drift"
         | "stale_dedup_plan_degraded" => "halted",
@@ -9325,7 +9326,22 @@ impl EngramState {
         // here mints a credential that is released when `rebuild_target`
         // drops at the end of this preamble — capture never holds a credential
         // handle that could expire while staging.
-        let published_head = store.newest_published_generation().ok().flatten();
+        // A store read failure here MUST refuse, not read as "never published".
+        // The `if let Some` below is what routes a device with a head through
+        // the dedup rebuild, and the rebuild's own refusal exists to stop a
+        // capture that would re-upload the entire catalog. An error mapped to
+        // None skips both, and the capture proceeds with an empty map against
+        // a genesis plan -- the full re-upload the guard was built to prevent,
+        // staged in full and then swept when the head CAS refuses it.
+        let published_head = store.newest_published_generation().map_err(|error| {
+            (
+                "store_unreadable".to_string(),
+                format!(
+                    "cannot read the published head, refusing to capture against an \
+                     unknown one: {error:?}"
+                ),
+            )
+        })?;
         if let Some(newest) = published_head.as_ref() {
             // Phase writes bracket the intervals that are otherwise silent. The
             // rebuild's slab fetch is the longest of them and had no surface at
@@ -25103,6 +25119,67 @@ mod tests {
             "gen 2 (swept, never-published) digest must NOT resolve after publish"
         );
 
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// A store that cannot say whether a head exists must refuse capture,
+    /// not proceed as if none does. Proceeding plans against genesis with an
+    /// empty map: the whole catalog is hashed, sealed and staged, and the
+    /// head CAS then refuses it. Run a normal capture first to establish the
+    /// staging baseline, then make only the published-head lookup fail, so
+    /// that failure is the one changed condition behind the refusal.
+    #[test]
+    fn unreadable_published_head_refuses_capture_before_staging() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        let jwt_path = path.join("account.jwt");
+        std::fs::write(&jwt_path, "fresh-jwt").unwrap();
+        let capture = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "workerUrl": cloud.base_url,
+            "jwtPath": jwt_path,
+            "captureOnly": true,
+        });
+        state
+            .backup_run(&capture)
+            .expect("control: capture runs on a healthy store");
+        let staging_dirs = || {
+            std::fs::read_dir(path.join("staging"))
+                .map(|d| d.count())
+                .unwrap_or(0)
+        };
+        let before = staging_dirs();
+        assert!(before >= 1, "control: the first capture must have staged");
+
+        // Drop the generations table through a second connection so the
+        // store's own published-head lookup now fails with "no such table".
+        // The assertion right after proves the failure reaches that lookup;
+        // without it, a refusal below could come from some other cause.
+        let raw = rusqlite::Connection::open(path.join("store.db")).unwrap();
+        raw.execute_batch("DROP TABLE generations;").unwrap();
+        assert!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .newest_published_generation()
+                .is_err(),
+            "poison must make the head read fail, or this test proves nothing"
+        );
+
+        let error = state
+            .backup_run(&capture)
+            .expect_err("an unreadable head must refuse capture");
+        assert_eq!(error.0, "store_unreadable", "typed refusal: {}", error.1);
+        assert_eq!(
+            staging_dirs(),
+            before,
+            "the refusal must land before a byte is staged"
+        );
         drop(cloud);
         drop(state);
         let _ = std::fs::remove_dir_all(path);
