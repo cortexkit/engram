@@ -6,6 +6,14 @@ on:
     # master. Without it the first train lands on a check that never ran.
     branches: [master, 'train/**']
   pull_request:
+  # The push gate asks "is this change good". This run asks "is what already
+  # landed still good against the siblings as they are NOW". Engram's CI
+  # checks out subconscious and commons at their tips, so a green sha stays
+  # green only until a sibling ships -- which happened five times in one day
+  # while this line was being written. Same sha, push=success in the
+  # morning, schedule=failure by noon, nothing in this repo moved.
+  schedule:
+    - cron: '0 6 * * *'
 
 concurrency:
   group: ci-${{ github.ref }}
