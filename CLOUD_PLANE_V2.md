@@ -1,12 +1,22 @@
-# Cloud Plane v2 — design draft 4
+# Cloud Plane v2 — design draft 5
 
-Status: DRAFT 4 for adversarial re-review. Three panels so far (a201e5c,
-d05895f, 26cf265). The third closed B3 (sync), M-budget and the floor
-authority fold, and left three blockers: quota arithmetic narrated in four
-contradicting places, reconstruction with no precedence between retired
-evidence and surviving payloads, and "invisible until commit" asserted
-alongside single-transaction invariants. Draft 4 folds those. Nothing is
-built. Premise unchanged: unreleased product, wipe is free, no migration.
+Status: DRAFT 5. Four panels (a201e5c, d05895f, 26cf265, 74f1874). The
+fourth (two surviving seats after one exhausted) found ONE blocker — a
+pre-crash delete claim re-executed post-crash before pins are rebuilt — and
+five majors, all folded here. Nothing is built. Premise unchanged:
+unreleased product, wipe is free, no migration.
+
+## Draft 5 changelog (fourth panel)
+
+| Finding | Draft 4 defect | Draft 5 |
+|---|---|---|
+| B-reconstruction pin window | step 2 queued a fenced `delete_execute` before step 4 rebuilt pins; the executor checked token equality only | surviving-payload-with-intent → `DeletePending(unclaimed)`, no token, not executable; freeze set before any step-2 task is schedulable; RE-CLAIMED after unfreeze through the full §7.3 predicate against rebuilt rows; the executor re-runs the protective predicate before every delete (§7.3, §7.5) |
+| M-session rows | §5.8's table omitted the session family; "one increment site (Reserve)" false for session claims; session abort refunded and removed the row (a second decrement site) | session rows added; session abort/expiry redefined as `Claimed → DeletePending` (no refund); the counting rule restated as first-admission increments once, delete-confirm decrements once (§5.8) |
+| M-protective set | §7.3 re-check enumerated `Retained`/`Quarantined` only, omitting the transitional states §2 promised were protective | the protective set is defined once in §2 and referenced by name; only `Retired`, `Lost`, `Deleting` are non-protective (§7.3, §4) |
+| M-staged rollback | an aborted multi-page staging held refcounts and protection forever | `expiry_sweep` rolls a `Staged` settlement back page-wise (§5.5) |
+| M-trait journal reads | JournalAppend's fences had no declared read | `journal_tail`, `journal_record`; `nonce_seen`/`expired_nonces` named to their fences (§2) |
+| Minor §6 q4 | resolved in the draft's favour but unstated | stated: the GET consults no roster, so no enumeration oracle (§6) |
+| ProtectedUnknown | reconstruction-admitted objects were outside the §5.8 state set | added to the counted set (§5.8) |
 
 ## Draft 4 changelog (third panel)
 
@@ -128,6 +138,8 @@ pub trait AccountRows {
     fn pin(&self, pin_id: &PinId) -> R<Option<PinRow>>;
     fn pins_on(&self, dev: &Pseudonym, rank: u64, after: Option<Cursor>) -> R<Page<PinRow>>;      // live pins over a generation (and its entries)
     fn nonce_seen(&self, nonce: &Nonce) -> R<bool>;
+    fn journal_tail(&self, dev: &Pseudonym) -> R<Option<JournalTail>>;        // (seq, object_id, kind) of the last intent record
+    fn journal_record(&self, dev: &Pseudonym, seq: u64) -> R<Option<JournalRow>>; // idempotent re-append check
     fn rate_counter(&self, key: &RateKey, window: u64) -> R<u32>;
     fn registers(&self) -> R<Registers>;
     fn roster(&self) -> R<RosterState>;                                     // device roster, materialised
@@ -206,7 +218,12 @@ pub trait AccountRows {
   `retired`; human floor release → `floor_release`; the session route's
   reseed fence → `session_reseed_unacked`; session settlement →
   `session_watermark`; §6 limits → `rate_counter`; staged settlement across
-  DO restarts → `staged_settlement` + `task`. A delete candidate shared by
+  DO restarts → `staged_settlement` + `task`; JournalAppend's gapless-tail
+  and same-binding-repeat fences → `journal_tail` + `journal_record`;
+  envelope replay (every signed op) and §6 challenge consumption →
+  `nonce_seen`; nonce table bounding → `expired_nonces` (the `expiry_sweep`
+  task drains it, which is what keeps the table at ~MAX_ENVELOPE_WINDOW
+  rows). A delete candidate shared by
   arbitrarily many generations is re-checked through `object_generations`
   PAGES inside the `Deleting(cursor)` state machine, so reverse fan-out is
   bounded per page rather than per candidate.
@@ -306,7 +323,7 @@ Restore pins are rows over generations/entries, and pin protection is checked
 as a separate predicate at every delete decision — pins never touch refcount.
 The delete-claim re-check (§7.3) finds the generations that reference a
 candidate through `object_generations` and refuses if any of them is pinned
-or still has a `Retained`/`Quarantined` entry referencing the object.
+or still has an entry in the §2 protective set referencing the object.
 
 ### 4.3 Privacy residual (stated, not dismissed)
 
@@ -375,7 +392,13 @@ recovery wrapper, so a recovered device derives the same pseudonyms.
    is never evidence of a PUT.
 5. Expiry: `Claimed` rows of an unfinalised reservation → `DeletePending`
    with the tombstone bound to `wire_b3` (today's late-PUT fence, unchanged).
-   Reuse claims carry no allotment and are untouched. Quota effects in §5.8.
+   Reuse claims carry no allotment and are untouched. If the reservation had
+   a staged settlement in flight (`Staged` generation, support and entry
+   rows written page-wise, refcounts bumped), the `expiry_sweep` task rolls
+   it back PAGE-WISE in the same state machine: each page decrements the
+   refcounts its `Staged` support rows bumped and removes those rows; the
+   generation row is removed last. A `Staged` row therefore protects only
+   until the reservation's own expiry, never forever. Quota effects in §5.8.
 6. Staged settlement hold: from `Begin` to `Commit` the reservation is open,
    and open reservations protect their claimed AND reused ids from the §7.3
    delete claim exactly as open reservations protect pins today
@@ -404,7 +427,7 @@ narrations contradicted each other. Draft 4 states the invariant and derives
 every operation's effect from it:
 
 ```
-used_bytes == Σ wire_len over objects in {Claimed, Live, Quarantined-referenced, DeletePending}
+used_bytes == Σ wire_len over objects in {Claimed, Live, Quarantined-referenced, DeletePending, ProtectedUnknown}
             + Σ unspent_allotment over reservations in state Open
 ```
 
@@ -417,10 +440,16 @@ used_bytes == Σ wire_len over objects in {Claimed, Live, Quarantined-referenced
 | Expiry | same refund, exactly once, gated on `Open → Expired` | Claimed → DeletePending (still counted) | as the refund only |
 | delete-confirm | — | DeletePending → Deleted | −= wire_len, once, in the same transaction, for EVERY DeletePending row — they were all counted (Claimed via allotment, Live via Claimed) |
 | Quarantine / rescue | — | entry_state only | 0 |
+| SessionClaimBatch(wire_len) | — (no reservation) | Claimed row, counted | += wire_len — the session plane's ONE increment site, charged at claim as today |
+| session settlement (session DO → account) | — | Claimed → Live after the R2-head check | 0 |
+| session abort / session expiry | — | Claimed → DeletePending (today's refund-and-remove is REPLACED; the row stays counted) | 0 |
+| reconstruction admission | — | surviving payload → ProtectedUnknown or DeletePending(unclaimed), counted | initialised from surviving payloads only |
 
-There is exactly one increment site per byte (Reserve) and one decrement
-site per object (delete-confirm), plus one refund per reservation for the
-allotment nobody claimed. A row is never in `DeletePending` without having
+Each byte is counted exactly once, at the operation that first admits it
+(Reserve for the publish plane, SessionClaimBatch for the session plane,
+reconstruction admission after DO loss), and decremented exactly once, at
+delete-confirm — there is no other decrement site; session abort no longer
+refunds. Plus one refund per reservation for the allotment nobody claimed. A row is never in `DeletePending` without having
 been counted, so the executor never needs to ask whether to decrement.
 `used_bytes` cannot go negative because every decrement retires a row whose
 `wire_len` is a summand of the invariant. Property test: the invariant holds
@@ -470,6 +499,10 @@ What each attacker gets:
 - Revoked device: learns it is revoked (refused at step 3, nothing
   consumed). Repeatable only within the step-0 limit.
 - Holder of a current device key: reads the chain. They already can.
+- The challenge GET names a device key but consults no roster: it answers
+  identically for enrolled and unenrolled keys (a stateless HMAC over what
+  was presented), so it is not an enumeration oracle; the only party that
+  learns the key exists is the server, which holds the roster already.
 - Distributed challenge-issuance flood: can exhaust ITS OWN `(account,
   source)` quota, not the victim's. Residual: a flood from the victim's own
   source address starves that source for the window — accepted, stated.
@@ -547,9 +580,15 @@ Retention {
   `unreferenced_since + grace ≤ now` are CLAIMED into `DeletePending` with a
   delete token `(object_id, wire_b3, account_generation, claim_seq)` in ONE
   transaction that re-checks, through `object_generations`, every generation
-  referencing the candidate: none pinned (`pins_on`), none with a `Retained`
-  or `Quarantined` entry referencing it, no open reservation holding it
-  (§5.6) — only rows past that boundary are ever handed to R2. `PinSet`, publish reuse (`ClaimBatch` on a
+  referencing the candidate: none pinned (`pins_on`), none with an entry in
+  the PROTECTIVE SET referencing it — the protective set is defined once, in
+  §2: every transitional state (`Staged`, `Retiring`, `Rescuing`) plus
+  `Retained` and `Quarantined`; only `Retired`, `Lost` and `Deleting` are
+  non-protective — and no open reservation holding it (§5.6, `open_holds_on`).
+  The executor re-runs the SAME predicate immediately before each R2 delete,
+  in addition to token equality; a row that regained protection between
+  claim and execute is skipped and its token voided. Only rows past that
+  boundary are ever handed to R2. `PinSet`, publish reuse (`ClaimBatch` on a
   `DeletePending` id) and rescue REFUSE ids past the boundary
   (`delete_pending_reuse`, as today). The R2 delete executor revalidates the
   token against the row immediately before each delete (the row is the
@@ -592,14 +631,21 @@ Order on DO loss:
 2. Rebuild `objects` from the R2 inventory. For each surviving payload:
    if a `DeleteIntent` names it with a matching `wire_b3` → it is a
    surviving-payload-with-intent (the crash landed between intent and
-   delete): install it as `DeletePending` with a fresh delete token, counted
-   in `used_bytes`, and queue a fenced `delete_execute` — NOT as
+   delete): install it as `DeletePending(unclaimed)` — counted in
+   `used_bytes`, NO delete token, NOT executable — and NOT as
    `protected-unknown`, and NOT refused (today's `reseed_register_retired`
    refuses an id already in `objects`; v2's replay runs first and the
    inventory admission consults `retired`). If no intent names it →
    `protected-unknown`. `used_bytes` is initialised from surviving payloads
    only; no refund is replayed.
-3. FREEZE reclamation.
+3. FREEZE reclamation. The freeze is set in the same transaction as step 1
+   begins, before any task from step 2 is schedulable: `delete_execute`
+   refuses to run while frozen, and `DeletePending(unclaimed)` rows have no
+   token to execute anyway. A pre-crash delete claim is NOT re-executed; it
+   is RE-CLAIMED after the unfreeze (step 5) through the full §7.3 predicate
+   — pins, protective entries, open holds — against the rows reattestation
+   rebuilt. A pin that the crash lost and step 4 restored therefore refuses
+   the re-claim exactly as it would have refused the original.
 4. Each device on its next tick runs `ReattestGenerations`: from its local
    ledger (rebuilt from its manifests in R2) it re-submits `(rank,
    manifest_id, commit_hash, roster, closure, entries)` per retained
@@ -640,24 +686,17 @@ Session DO internals; space-targeted thinning; manifest-as-tree; keystore
 under a Keychain-held key and the baseline schema v1 (same wipe window,
 separate change).
 
-## 10. Open questions for the panel (draft 4)
+## 10. Open questions for the panel (draft 5)
 
-1. §5.8: is the invariant complete — is there any row state that holds bytes
-   in R2 and is a summand of neither term (a `Staged` support row's object is
-   `Claimed` or `Live`, so it is covered; a session-claimed tail object
-   before settlement is `Claimed` under the session receipt — confirm)?
-2. §2 transitional protection: a `Retiring(cursor)` entry protects its objects
-   until its commit page; is there a schedule where a page-wise decrement
-   under `Retiring` lets refcount reach 0 for an object the same entry still
-   references on a later page (the decrement is per membership row, so it
-   should not, but this is the place to look)?
-3. §7.5 step 2: admitting a surviving-payload-with-intent as `DeletePending`
-   re-queues its deletion without human confirmation. It was already claimed
-   pre-crash, so the decision was made — but is there a window where the
-   pre-crash claim would have been refused by a pin that reconstruction has
-   not yet seen (pins are rows and reconstruction rebuilds them from
-   reattestation AFTER step 2)? If so, the delete must wait for the unfreeze.
-4. §6 step 1: binding the challenge to the requester's key requires the
-   challenge GET to carry the key — is an unauthenticated GET that names a
-   device key a disclosure (it says "this key exists" to the server only, and
-   the server already knows its roster), or an enumeration lever?
+1. §7.5: after the unfreeze, `DeletePending(unclaimed)` rows are re-claimed
+   through the full predicate. If the re-claim is REFUSED (a restored pin
+   protects the object), the row must return to a live state — which one?
+   The draft says `Live` if any protective entry references it, else
+   `ProtectedUnknown`; confirm no path leaves it `DeletePending` without a
+   token forever (a counted row nothing can execute or rescue).
+2. §5.8 session abort as `Claimed → DeletePending`: a session tail that is
+   aborted and re-uploaded under a new claim_seq with the SAME bytes hits
+   `delete_pending_reuse` on the id until delete-confirm. Is that refusal
+   acceptable for the writer loop's retry shape, or must the session plane
+   mint a fresh object id per attempt (it does today for folds — confirm for
+   tails)?
