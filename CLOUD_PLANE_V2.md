@@ -1,12 +1,20 @@
-# Cloud Plane v2 — design draft 6
+# Cloud Plane v2 — design draft 7
 
-Status: DRAFT 6. Five panels (a201e5c, d05895f, 26cf265, 74f1874, 94419b4).
-The fifth (two surviving seats) answered draft 5's open question 2 AGAINST
-the fold and found one blocker in it — session abort as `DeletePending`
-wedges the writer, whose retry deliberately reuses the same id — plus three
-majors on the same theme (rows entering `DeletePending` with no driven exit).
-All folded here. Nothing is built. Premise unchanged: unreleased product,
-wipe is free, no migration.
+Status: DRAFT 7. Six panels (a201e5c, d05895f, 26cf265, 74f1874, 94419b4,
+0d49ce1). The sixth (two surviving seats) found ONE blocker — draft 6
+assumed a post-abort retry re-presents the same binding, and the shipped
+writer does not guarantee it — plus four majors, all folded here. Nothing is
+built. Premise unchanged: unreleased product, wipe is free, no migration.
+
+## Draft 7 changelog (sixth panel)
+
+| Finding | Draft 6 defect | Draft 7 |
+|---|---|---|
+| B-binding drift | rule (a) assumed the retry presents the same `(claim_seq, id, binding)`; the writer repacks to the current watermark (new `last_seq`, new id) and seals under the current key (same id, new `wire_b3`); rule (b) named two refusals and the shipped `UploadError` cannot carry any | durable immutable `PendingTailClaim` per attempt; rule (a) is a CAS on the FULL binding with a fresh expiry; the terminal set adds `object_id_bound_differently` and `claim_seq_conflict`; typed wire codes and `UploadError` variants are named as build obligations (§5.8) |
+| M-expiry refresh | re-adoption did not refresh the claim expiry, so a stale row was immediately expirable again | re-adoption installs a fresh expiry; liveness property carries its fairness qualification (§5.8) |
+| M-late PUT vs confirm | an edge PUT admitted at expiry−ε could land after the executor's delete and be hidden by `Deleted` | confirm waits `expiry + MAX_EDGE_UPLOAD_MS` and the executor heads R2 after its delete; edge refuses receipts that would outlive the bound (§7.3, §5.3) |
+| M-provenance | HeadCas admitted any pending row with a matching binding, so a session tail could be named into a publish closure | pending rows are admitted only when claimed by the committing `pub_id`; session claims are never closure members (§5.4) |
+| M-stale intent | an unclaimed row returning to Live left its `DeleteIntent` in R2 for a later reconstruction to re-apply | leaving `DeletePending` queues an idempotent intent revoke; step 1 treats an absent intent object as never written (§7.3, §7.5) |
 
 ## Draft 6 changelog (fifth panel)
 
@@ -391,8 +399,12 @@ recovery wrapper, so a recovered device derives the same pseudonyms.
    the client. Heads are issued in parallel per page (≤256, within the
    subrequest budget). A member with no row, a mismatched binding, or a
    failed head refuses the page (`upload_unverified`, naming the id); nothing
-   flips. On `Commit` with every page verified, the reservation's claims are
-   PARTITIONED: Upload claims in the committed closure are ADOPTED (pending →
+   flips. A pending row is admitted to a generation ONLY if it was claimed
+   by THIS reservation's `pub_id` (a provenance fence: session claims and
+   another reservation's pending rows are never closure members, even when
+   an account holder names their deterministic ids in a closure; pins stay
+   generation/entry-scoped). On `Commit` with every page verified, the
+   reservation's claims are PARTITIONED: Upload claims in the committed closure are ADOPTED (pending →
    `Live`); Upload claims NOT in the closure are ABANDONED (pending →
    `DeletePending` with the `wire_b3` tombstone, exactly as expiry treats
    them, their bytes still counted until delete-confirm); Reuse claims are
@@ -465,22 +477,47 @@ reconstruction admission after DO loss), and decremented exactly once, at
 delete-confirm — there is no other decrement site; session abort no longer
 refunds.
 
-**Session writer liveness (fifth panel).** The shipped writer derives
-`tail_object_id` as a pure function of `(session_ref, claim_seq, first_seq,
-last_seq)` and advances `next_claim_seq` only on a successful finalize, so a
-retry after abort presents the SAME id and binding. Two rules make that a
-re-claim rather than a wedge: (a) server side, a `SessionClaimBatch` whose
-`(session_ref, claim_seq, binding)` matches a `DeletePending(unclaimed,
-session)` row re-adopts it to `Claimed` — the bytes are the same bytes, the
-row was never handed a delete token, nothing was deleted; (b) writer side,
-the typed refusals `delete_pending_reuse` (a token was issued: the delete
-claim ran after abort) and `retired_id` (confirmed) are NOT `WriterError::
-Upload`; the writer advances `claim_seq`, derives a fresh id for the same
-frames, and retries. Today's `abort_session_claim` REMOVES the row, which
+**Session writer liveness (fifth and sixth panels).** The shipped writer
+derives `tail_object_id` from `(session_ref, claim_seq, first_seq, last_seq)`
+and advances `next_claim_seq` only on a successful finalize — but a retry
+does NOT reliably present the same binding: `upload_after_barrier` repacks
+from `next_upload_seq` to the CURRENT durable watermark with no durable
+record of the attempt, so newly durable frames can enlarge `last_seq` (new
+id, same `claim_seq`), and the uploader seals under the current
+`(key_epoch, bmk)`, which the id excludes, so a rotation keeps the id and
+changes `wire_b3`. Therefore, BEFORE the first `SessionClaimBatch` of an
+attempt, the writer durably installs a `PendingTailClaim` — `(session_ref,
+claim_seq, first_seq, last_seq, object_id, wire_len, wire_b3,
+account_generation, key_epoch)` — and every ambiguous PUT/finalize retry
+reuses that IMMUTABLE attempt; frames that became durable after it was
+installed wait for the next `claim_seq`; a rotation invalidates the attempt
+(the terminal set below) rather than re-sealing under it. Three rules then
+make a retry a re-claim rather than a wedge: (a) server side, a `SessionClaimBatch` whose
+FULL persisted binding `(session_ref, claim_seq, first_seq, last_seq,
+object_id, wire_len, wire_b3, key_epoch)` matches a `DeletePending
+(unclaimed, session)` row re-adopts it to `Claimed` by CAS AND INSTALLS A
+FRESH CLAIM EXPIRY — the bytes are the same bytes, the row was never handed
+a delete token, nothing was deleted; (b) writer side, a TERMINAL SET of
+machine-readable refusals consumes the pending attempt and advances
+`claim_seq`: `delete_pending_reuse` (a token was issued), `retired_id`
+(confirmed), `object_id_bound_differently` (same id, different bytes —
+rotation or any binding drift), and `claim_seq_conflict` (the session
+claim-seq fence refusing the known aborted attempt). None of these is
+`WriterError::Upload`; the wire carries a typed code and `UploadError` gains
+a variant per code (today it has only `BatchFloor` and a string `Rejected`,
+and `upload_cloud_error` erases the type — rule (b) is an implementation
+obligation on the module, stated here so it is built). Rebinding the same
+R2 id to new bytes is NEVER a substitute: create-if-absent may already hold
+the old bytes. (c) Fairness: the liveness property assumes the writer is
+not aborted again before its refreshed expiry — under adversarial
+abort/expiry after every re-adoption `claim_seq` never advances and `Live`
+is never reached; stated, since a cooperating writer is the only writer. Today's `abort_session_claim` REMOVES the row, which
 is how the retry self-heals; v2 keeps the row (so bytes stay counted until
 confirm) and moves the healing into (a)+(b). Property: for every schedule
-of {claim, abort, delete_claim, delete_confirm} × {writer retry}, the writer
-reaches `Live` for its frames within two claim_seq values. Plus one refund per reservation for the allotment nobody claimed. A row is never in `DeletePending` without having
+of {claim, abort, expiry, delete_claim, delete_confirm} × {writer retry,
+writer fold, key rotation} in which the writer is not aborted again within
+its refreshed expiry, the writer reaches `Live` for its frames within two
+claim_seq values. Plus one refund per reservation for the allotment nobody claimed. A row is never in `DeletePending` without having
 been counted, so the executor never needs to ask whether to decrement.
 `used_bytes` cannot go negative because every decrement retires a row whose
 `wire_len` is a summand of the invariant. Property test: the invariant holds
@@ -632,7 +669,21 @@ Retention {
   rows and driven to completion by §7.4; no row waits for a client. Session
   rows are the one exception to grace: an unclaimed SESSION row is eligible
   for a token as soon as its claim expiry has passed, because nothing but
-  the writer's own re-claim (§5.8) can ever reference it.
+  the writer's own re-claim (§5.8) can ever reference it — with one fence:
+  an edge receipt admitted before expiry may still be WRITING. Delete-
+  confirm for any row therefore waits until `expiry + MAX_EDGE_UPLOAD_MS`
+  (the edge refuses to begin a PUT whose receipt would outlive that bound,
+  §5.3) AND the executor performs an R2 head after its delete: a payload
+  that landed late is deleted again before confirm, so `Deleted` is never
+  written over bytes still in R2. The same rule closes the corresponding
+  publish-plane race for abandoned reservation claims.
+- **A row that leaves `DeletePending` revokes its intent.** When a re-claim
+  returns an unclaimed row to `Live` or `ProtectedUnknown`, the same
+  transaction queues a `DeleteIntentRevoke` for `{account}/retired/
+  {account_generation}/{claim_seq}` (an R2 delete of the intent object,
+  idempotent by key); §7.5 step 1 treats an intent whose object is absent
+  as never written. Otherwise a later reconstruction would re-read the
+  stale intent and re-demote a payload the executor had already spared.
 - **`ProtectedUnknown` is a candidacy class, not a parking lot.** An object
   whose binding is KNOWN (row present, `wire_b3` present) and whose
   protection later lapses — a pin released, its last protective entry
@@ -743,16 +794,16 @@ Session DO internals; space-targeted thinning; manifest-as-tree; keystore
 under a Keychain-held key and the baseline schema v1 (same wipe window,
 separate change).
 
-## 10. Open questions for the panel (draft 6)
+## 10. Open questions for the panel (draft 7)
 
-1. §5.8 rule (a): re-adopting an unclaimed session row requires the binding
-   to match — `(session_ref, claim_seq, first_seq, last_seq, wire_b3)`. The
-   writer re-derives `wire_b3` from the same frames; is there a schedule
-   where a fold or rotation changes the sealed bytes between abort and retry
-   while `claim_seq` has not advanced, so the retry presents the same id
-   with a different `wire_b3` and is refused `object_id_bound_differently`
-   permanently? If so, rule (b) must also cover that refusal.
-2. §7.3: an unclaimed SESSION row is eligible for a delete token at claim
-   expiry rather than after grace. Confirm nothing but the writer's own
-   re-claim can reference it (no session pin, no generation support) so the
-   short eligibility cannot delete bytes something else needs.
+1. §5.8 `PendingTailClaim`: it is installed BEFORE the first claim of an
+   attempt and consumed by success or by the terminal set. Is there a crash
+   window in which the writer restarts with a pending attempt whose frames
+   are no longer the durable prefix (a WAL truncation or fold between
+   install and restart), such that the attempt can neither be presented nor
+   consumed? If so, the restart rule must be stated (probably: an attempt
+   whose `(first_seq, last_seq)` is no longer a durable prefix is consumed
+   as `claim_seq_conflict` locally, without a server round trip).
+2. §7.3 `expiry + MAX_EDGE_UPLOAD_MS`: name a value and check it against the
+   shipped edge's largest object (5 MiB tail) on a slow link; a bound the
+   edge must refuse to exceed is a product limit on upload duration.
