@@ -1,0 +1,190 @@
+<!-- Tracked copy of the restore-unit contract. docs/ is a gitignored nested repo that peers cannot read; module rows are OWNER-STATED and this file is the one other seats build against. -->
+
+# Proposal: cross-module unit restore ("give me session X as of Tuesday")
+
+Status: RATIFIED by SUBC 2026-07-17 (pm_d40a790c) WITH ONE STRUCTURAL
+COUNTER, ACCEPTED: the orchestrator lives in ENGRAM (restore.unit
+management op), not in subc — a fleet.restore_unit daemon verb would
+put module business logic (generations, kind semantics, join ordering)
+inside subc-core, violating the thin-core invariant (subc knows modules
+only by HELLO + config). Engram already holds every ingredient: it is
+the generation authority (the same-generation rule is engram's own
+invariant to enforce), owns manifest knowledge + selective
+materialization + temp lifecycle, and consumes owners' import_unit
+verbs over the established reserved-principal module-to-module
+transport (owner-export pattern, opposite direction). Content-blindness
+survives: kind/id are opaque pass-through strings; engram never opens
+an artifact; owners do all merging. The kind→participating-modules
+mapping is CONFIG (engram.jsonc `restore_kinds: {session: [broca,
+magic-context]}`) or caller-supplied — deliberately not content
+knowledge. CLI reach: `ck engram restore-unit` via exec-dispatch.
+Broca + MC halves relayed by SUBC from the ratifying seat.
+
+## Problem
+
+A user-facing unit (a session) spans modules: broca holds the
+transcript (one `wal/<session-id>.wal` per session), MC holds the
+session-scoped context that makes it usable. Restoring one without the
+other yields a dead session. No single module can own the join:
+engram is content-blind by design (it cannot know what a session is),
+and neither broca nor MC can see the other's data.
+
+## Shape (three small pieces, one per party)
+
+1. ENGRAM — selective materialization (SHIPPED, d063216):
+   `restore.run {generation, paths: [...], targetRoot: <temp>, dryRun?}`
+   materializes only the named manifest entries into a temp tree,
+   digest-verified, with the restore-pin closure scoped to exactly
+   those entries' chunks. For broca that is one WAL file (seconds, a
+   few MB); for MC it is their whole store file (rows are not
+   file-addressable — WholeDb restore of a deduped SQLite file is
+   cheap). Engram's contract stops at verified bytes in a temp dir.
+   The GENERATION is the coherence anchor: one fleet-wide capture pass
+   contains both modules' state at the same moment (minutes of skew).
+
+2. OWNERS — a selective import verb, common shape:
+   `<module>.import_unit {kind: "session", id: <session-id>, source: <temp path>}`
+   - broca: WAL ADOPTION, not a ck-import wrapper (BROCA correction,
+     accepted 2026-07-17): ck-import is a foreign-harness converter
+     that flattens to one synthetic episode — running it on a
+     same-generation native WAL would lose episode structure, frozen
+     run configs, usage history, and origin stamps, and a post-restore
+     resume would render from the wrong config. Adoption: digest
+     verify → file placement → structural validation via broca's
+     normal open path (record digests + torn-tail truncation already
+     handle crash-cut captures) → replay() lineage classification →
+     LOUD refusal if the lineage already exists or a live lease holds
+     the session → serves exactly as pre-loss, derived accelerators
+     rebuild lazily. Cross-harness restores may compose with the
+     converter later; the primary path is lossless adoption.
+   - MC: NEW — sized Small-Medium (~1-2 days, the nine-table fenced
+     session-copy core exists from their broca-import lane; new code
+     is attach/projection + conflict posture). Owner-contract pins
+     (MC, accepted 2026-07-17):
+     (a) source = a temp-tree path ENGRAM owns and deletes after the
+     op returns; MC retains no handle; same-machine only.
+     (b) SCHEMA: read-only attach cannot migrate, so MC first opens
+     the temp store STANDALONE WRITABLE, migrates the temp copy to
+     today's schema, then re-opens read-only for the fenced copy —
+     the orchestrator must tolerate the temp artifact being mutated
+     before the copy. An artifact NEWER than the running module =
+     typed schema_fence reject.
+     (c) SCOPE: session-keyed rows ONLY; project-scoped tables
+     (memories, workspaces) are OUT — those ride the memory-sync
+     lane with merge-on-read; a session restore must not smuggle
+     memory-pool time travel through the side door.
+     CONFLICT POSTURE: session state is single-writer, so live rows
+     present = a REVERT question, not a merge. Default: typed refusal
+     {live_rows, live_coverage, artifact_coverage}. Explicit
+     mode:"replace" deletes live session rows + installs the restored
+     generation in ONE fenced transaction, bumping row_version + the
+     revert epoch so the next transform self-coordinates against the
+     restored basis. No silent merge, ever. The orchestrator surfaces
+     the refusal and REQUIRES the explicit replace flag — never
+     defaults it.
+   An owner that does not support a kind refuses loudly. No central
+   kind registry; session id is the fleet-common key.
+
+3. ENGRAM — the orchestrating verb (revised per SUBC counter):
+   `restore.unit {kind: "session", id, generation}` on engram's own
+   management surface: materialize every participating module's
+   artifacts FROM THE SAME GENERATION → invoke each owner's
+   import_unit over the reserved-principal consumer connection → clean
+   the temp. The same-generation rule lives where the generation
+   authority lives. Participating modules per kind come from
+   engram.jsonc (`restore_kinds`) or the caller — never from content.
+
+## Wire-draft pins (channel rm_toolu_01QTW6ihcxHX8b5MU5UbFzBa, 2026-07-17)
+
+Recorded early by the three seats for the orchestrator draft:
+
+- BROCA [#9]: live-lease refusal is REGISTRY-level (a session with a
+  live actor refuses adoption even when the WAL file is absent
+  post-loss) — the orchestrator treats `session_live` as
+  RETRY-AFTER-IDLE, not an escalating error. Typed refusal codes:
+  `lineage_exists | session_live | digest_mismatch |
+  structurally_invalid`. Source path: plain file path inside the temp
+  tree, no symlink traversal, placement is a COPY; the temp tree must
+  survive until broca's ack returns (engram's deletion is
+  unconditional after).
+- SUBC [#10]: wire shape = ordinary management-op pattern — consumer
+  connection route.opens each owner (management_surface, module_id
+  from restore_kinds), Request frame with {op/method, kind, id,
+  source}. PIN EACH OWNER'S ENVELOPE EXACTLY (op vs method, wrapped
+  {result:...} vs flat responses differ across owners) with a
+  fail-first test per owner. Reserved principal is stamped by the
+  daemon at route.bind; owners gate on it as in owner-export.
+  restore_kinds = {kind: [module_id]}, order = call order; unknown
+  kinds refused at the orchestrator BEFORE any materialization.
+- MC [#11]: import_unit carries a command_id (modeled on their
+  state.import) — idempotent retry; a same-command replay returns the
+  recorded outcome, never re-copies (response loss is safe). The
+  typed refusal carries {live_rows, live_coverage_ordinal,
+  artifact_coverage_ordinal, live_last_activity_ms} so the CLI
+  renders an honest replace-confirm without a second round trip;
+  replace stays an explicit re-invoke with mode:"replace", never an
+  interactive escalation inside the op.
+- BROCA [#12]: idempotency adopted for adoption too — import_unit
+  takes an idempotency key, outcome recorded through the same durable
+  path as session.import (content digest + recorded outcome):
+  same-key replay returns the recorded outcome without re-placement;
+  mismatched-content replay fails loud (ImportIdReuse semantics). A
+  blind retry after a lost response is safe — `lineage_exists` then
+  means genuinely occupied by DIFFERENT content, distinguished by
+  digest. Envelope pin: broca's surface is the wrapped {result:...}
+  convention (same as session.import).
+
+## Non-goals
+
+- Engram learning domain semantics (violates zero-knowledge design).
+- Catalog-entry unit tagging (cannot reach rows inside SQLite files).
+- Multi-master or partial-generation joins (same-generation only).
+
+## Stage-2 relationship
+
+Stage-2 makes sessions addressable encrypted streams (and carries MC's
+memory sync on the same machinery, keyed by the same session ids), so
+"session X as of T" becomes a checkpoint-token query. This proposal is
+deliberately thin so it remains worth having afterward: it is the
+offline/disaster path; stage-2 is the live path.
+
+## Asks (updated post-ratification)
+
+- BROCA: thin import_unit wrapper over ck-import (relayed by SUBC).
+- MC: size `import_unit {kind: "session"}` (attach + row-copy + merge)
+  — relayed by SUBC; MC now on engram's peer registry for direct
+  follow-up.
+- ENGRAM (next slice, after stage-2 spec freeze): restore.unit
+  orchestration op + restore_kinds config + consumer-direction
+  module-to-module calls.
+
+## Per-module restore pins (fleet channel, 2026-09-06)
+
+Capture is `whole-db` for every store below: the online backup API is what
+makes the snapshot consistent, and that stays. RESTORE is not whole-file
+placement for any of them. The orchestrator places the unit at the module's
+CANONICAL data dir, and the owner's `import_unit` handler is the ONLY writer;
+a whole-file placement of a pinned store is a refusal, not a default. A
+whole-db drill of any of these would SUCCEED, place valid rows, and quietly
+re-arm expired authority or license past mutations under a stale incarnation —
+the flattering-direction pass, on the surface that only runs during an incident.
+
+| module    | placement                                              | import handler keeps                              | must never come back                                                                  |
+|-----------|--------------------------------------------------------|---------------------------------------------------|---------------------------------------------------------------------------------------|
+
+
+
+
+
+
+
+Owner-stated (CALLO [#283], PLEX [#284], CKCRED by peer message); the
+descriptor schema has no field for these, so this table is the record until
+the coverage format grows one. Drills for callosum and plexus run through
+their import handlers when those exist, not before.
+
+Facts read from `catalog::plan` while pinning: `rebuild` and `device-local`
+rows are EXCLUDED classes (declared, never captured), so the retired
+`filetree` copies several modules keep beside their live store are not backed
+up and carry no stale-copy hazard; the hazard is only a `filetree` row over a
+SQLite file in a captured class, and the fleet has none today.
