@@ -1817,6 +1817,150 @@ pub fn expired_reservation_delete_entry(
     }))
 }
 
+#[derive(Debug, Clone)]
+pub struct RestorePinRequest {
+    pub action: u8,
+    pub pin_id: [u8; 16],
+    pub ttl_ms: u64,
+    pub object_ids: BTreeSet<[u8; 16]>,
+}
+
+pub fn parse_restore_pin_request(body: &[u8]) -> Result<RestorePinRequest, GatewayError> {
+    if body.len() < 29 {
+        return Err(GatewayError::Malformed);
+    }
+    let ttl_ms = u64::from_le_bytes(body[17..25].try_into().unwrap());
+    let count = u32::from_le_bytes(body[25..29].try_into().unwrap()) as usize;
+    if ttl_ms == 0
+        || ttl_ms > 72 * 60 * 60 * 1000
+        || count == 0
+        || count > 1 << 16
+        || body.len() != 29 + count * 16
+    {
+        return Err(GatewayError::Malformed);
+    }
+    let object_ids: BTreeSet<_> = body[29..].as_chunks::<16>().0.iter().copied().collect();
+    if object_ids.len() != count {
+        return Err(GatewayError::Malformed);
+    }
+    Ok(RestorePinRequest {
+        action: body[0],
+        pin_id: body[1..17].try_into().unwrap(),
+        ttl_ms,
+        object_ids,
+    })
+}
+
+pub struct RestorePinFenceInput<'a> {
+    pub pending_delete: bool,
+    pub existing: Option<&'a RestorePinRow>,
+    pub pin_generation: u64,
+    pub gc_protection_generation: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RestorePinTransition {
+    pub pin_generation: u64,
+    pub gc_protection_generation: u64,
+    pub expires_do_ms: u64,
+}
+
+pub fn verify_restore_pin_fences(
+    input: &RestorePinFenceInput<'_>,
+    request: &RestorePinRequest,
+    now_do_ms: u64,
+    mut object: impl FnMut(&[u8; 16]) -> Option<(ObjectState, u32)>,
+) -> Result<RestorePinTransition, GatewayError> {
+    if input.pending_delete {
+        return Err(GatewayError::Precondition("delete_pending_reuse"));
+    }
+    let mut counts_available = true;
+    for id in &request.object_ids {
+        match object(id) {
+            Some((ObjectState::Live | ObjectState::Quarantined { .. }, count)) => {
+                counts_available &= count < u32::MAX;
+            }
+            Some((ObjectState::DeletePending, _)) => {
+                return Err(GatewayError::Precondition("delete_pending_reuse"))
+            }
+            _ => return Err(GatewayError::Precondition("pin object unavailable")),
+        }
+    }
+    match request.action {
+        0 => {
+            if input.existing.is_some() {
+                return Err(GatewayError::Precondition("pin id already exists"));
+            }
+            if !counts_available {
+                return Err(GatewayError::Precondition("pin count exhausted"));
+            }
+        }
+        1 => {
+            let pin = input
+                .existing
+                .ok_or(GatewayError::Precondition("pin does not exist"))?;
+            if pin.object_ids != request.object_ids {
+                return Err(GatewayError::Precondition(
+                    "renewal must preserve the exact pinned closure",
+                ));
+            }
+        }
+        _ => return Err(GatewayError::Malformed),
+    }
+    restore_pin_generation_transition(
+        input.pin_generation,
+        input.gc_protection_generation,
+        now_do_ms.saturating_add(request.ttl_ms),
+    )
+}
+
+pub fn verify_restore_pin_release_fences(
+    body: &[u8],
+    existing: Option<&RestorePinRow>,
+    pin_generation: u64,
+    gc_protection_generation: u64,
+) -> Result<RestorePinTransition, GatewayError> {
+    if body.len() != 16 {
+        return Err(GatewayError::Malformed);
+    }
+    existing.ok_or(GatewayError::Precondition("pin does not exist"))?;
+    restore_pin_generation_transition(pin_generation, gc_protection_generation, 0)
+}
+
+pub fn restore_pin_generation_transition(
+    pin_generation: u64,
+    gc_protection_generation: u64,
+    expires_do_ms: u64,
+) -> Result<RestorePinTransition, GatewayError> {
+    Ok(RestorePinTransition {
+        pin_generation: pin_generation
+            .checked_add(1)
+            .ok_or(GatewayError::Precondition("pin generation exhausted"))?,
+        gc_protection_generation: gc_protection_generation.checked_add(1).ok_or(
+            GatewayError::Precondition("protection generation exhausted"),
+        )?,
+        expires_do_ms,
+    })
+}
+
+/// Registry demotion uses the largest registered rank, not a publication cursor.
+/// A second restore pin still protects an otherwise out-of-window manifest.
+pub fn restore_pin_demotes(
+    rank: u64,
+    head_rank: u64,
+    retention_n: u8,
+    state: EntryState,
+    still_pinned: bool,
+) -> bool {
+    rank < head_rank.saturating_sub(u64::from(retention_n))
+        && state == EntryState::ActiveRetained
+        && !still_pinned
+}
+
+pub fn restore_pin_promotes(state: EntryState) -> bool {
+    state == EntryState::RetirementEligible
+}
+
 /// Apply every reservation admission fence after storage has reduced the pin
 /// and upload sets to their first refusal, if any.
 pub fn verify_object_reserve_fences(
@@ -5890,55 +6034,31 @@ impl Gateway {
         if !self.state.pending_r2_delete.is_empty() {
             return Err(GatewayError::Precondition("delete_pending_reuse"));
         }
-        let action = *op_body.first().ok_or(GatewayError::Malformed)?;
-        let pin_id: [u8; 16] = op_body
-            .get(1..17)
-            .ok_or(GatewayError::Malformed)?
-            .try_into()
-            .unwrap();
-        let ttl_ms = u64::from_le_bytes(
-            op_body
-                .get(17..25)
-                .ok_or(GatewayError::Malformed)?
-                .try_into()
-                .unwrap(),
-        );
-        const TTL_CEIL_MS: u64 = 72 * 60 * 60 * 1000;
-        if ttl_ms == 0 || ttl_ms > TTL_CEIL_MS {
-            return Err(GatewayError::Malformed);
-        }
-        let count = u32::from_le_bytes(
-            op_body
-                .get(25..29)
-                .ok_or(GatewayError::Malformed)?
-                .try_into()
-                .unwrap(),
-        ) as usize;
-        if count == 0 || count > 1 << 16 || op_body.len() != 29 + count * 16 {
-            return Err(GatewayError::Malformed);
-        }
-        let mut object_ids = BTreeSet::new();
-        for i in 0..count {
-            let at = 29 + i * 16;
-            let id = op_body[at..at + 16].try_into().unwrap();
-            if !object_ids.insert(id) {
-                return Err(GatewayError::Malformed);
-            }
-        }
-        for id in &object_ids {
-            match self.state.objects.get(id).map(|row| &row.state) {
-                Some(ObjectState::Live | ObjectState::Quarantined { .. }) => {}
-                Some(ObjectState::DeletePending) => {
-                    return Err(GatewayError::Precondition("delete_pending_reuse"))
-                }
-                _ => return Err(GatewayError::Precondition("pin object unavailable")),
-            }
-        }
+        let request = parse_restore_pin_request(op_body)?;
+        let transition = verify_restore_pin_fences(
+            &RestorePinFenceInput {
+                pending_delete: !self.state.pending_r2_delete.is_empty(),
+                existing: self.state.restore_pins.get(&request.pin_id),
+                pin_generation: self.state.pin_generation,
+                gc_protection_generation: self.state.gc_protection_generation,
+            },
+            &request,
+            now_do_ms,
+            |id| {
+                self.state
+                    .objects
+                    .get(id)
+                    .map(|row| (row.state.clone(), row.pin_count))
+            },
+        )?;
+        let RestorePinRequest {
+            action,
+            pin_id,
+            object_ids,
+            ..
+        } = request;
         match action {
             0 => {
-                if self.state.restore_pins.contains_key(&pin_id) {
-                    return Err(GatewayError::Precondition("pin id already exists"));
-                }
                 for id in &object_ids {
                     let row = self.state.objects.get_mut(id).unwrap();
                     row.pin_count = row
@@ -5950,7 +6070,7 @@ impl Gateway {
                     pin_id,
                     RestorePinRow {
                         object_ids,
-                        expires_do_ms: now_do_ms + ttl_ms,
+                        expires_do_ms: transition.expires_do_ms,
                     },
                 );
             }
@@ -5960,33 +6080,27 @@ impl Gateway {
                     .restore_pins
                     .get_mut(&pin_id)
                     .ok_or(GatewayError::Precondition("pin does not exist"))?;
-                if pin.object_ids != object_ids {
-                    return Err(GatewayError::Precondition(
-                        "renewal must preserve the exact pinned closure",
-                    ));
-                }
-                pin.expires_do_ms = now_do_ms + ttl_ms;
+                pin.expires_do_ms = transition.expires_do_ms;
             }
             _ => return Err(GatewayError::Malformed),
         }
+        self.state.pin_generation = transition.pin_generation;
+        self.state.gc_protection_generation = transition.gc_protection_generation;
         let pinned_objects = self.state.restore_pins[&pin_id].object_ids.clone();
         self.state.dirty.pins.insert(pin_id);
         for id in &pinned_objects {
             self.mark_object(*id);
         }
-        self.bump_pin_protection_generation()?;
 
-        // §10.4: add/renew bumps every device owning an entry rooted at a
-        // pinned manifest. An entry-pin may promote a RetirementEligible
-        // entry back to ActiveRetained (spec §5.3 reverse transition).
+        // Adding a pin promotes eligible entries rooted at pinned manifests.
+        // Each device whose entries are promoted gets one registry generation bump.
         if action == 0 {
             let affected_devices: Vec<[u8; 16]> = self
                 .state
                 .generation_registry
                 .iter()
                 .filter(|(_, entry)| {
-                    pinned_objects.contains(&entry.manifest_id)
-                        && entry.state == EntryState::RetirementEligible
+                    pinned_objects.contains(&entry.manifest_id) && restore_pin_promotes(entry.state)
                 })
                 .map(|((dev, _), _)| *dev)
                 .collect::<BTreeSet<_>>()
@@ -6001,7 +6115,7 @@ impl Gateway {
                     .filter(|((dev, _rank), entry)| {
                         *dev == *device
                             && pinned_objects.contains(&entry.manifest_id)
-                            && entry.state == EntryState::RetirementEligible
+                            && restore_pin_promotes(entry.state)
                     })
                     .map(|((_, rank), _)| *rank)
                     .collect();
@@ -6039,6 +6153,12 @@ impl Gateway {
             return Err(GatewayError::Malformed);
         }
         let pin_id: [u8; 16] = op_body.try_into().unwrap();
+        let transition = verify_restore_pin_release_fences(
+            op_body,
+            self.state.restore_pins.get(&pin_id),
+            self.state.pin_generation,
+            self.state.gc_protection_generation,
+        )?;
         let pin = self
             .state
             .restore_pins
@@ -6050,7 +6170,8 @@ impl Gateway {
         for id in &released_ids {
             self.mark_object(*id);
         }
-        self.bump_pin_protection_generation()?;
+        self.state.pin_generation = transition.pin_generation;
+        self.state.gc_protection_generation = transition.gc_protection_generation;
 
         // §10.4 / §5.2: pin release re-evaluates window membership. Every
         // device owning an entry rooted at a released manifest gets its
@@ -8456,16 +8577,19 @@ impl Gateway {
     fn demote_out_of_window(&mut self, device: [u8; 16], n: u8) -> Vec<([u8; 16], u64)> {
         let mut changed = Vec::new();
         let head_rank = self.head_rank(device).unwrap_or(0);
-        let threshold = head_rank.saturating_sub(u64::from(n));
         let ranks: Vec<u64> = self
             .state
             .generation_registry
             .iter()
             .filter(|((dev, rank), entry)| {
                 *dev == device
-                    && *rank < threshold
-                    && entry.state == EntryState::ActiveRetained
-                    && !self.entry_pinned(entry.manifest_id)
+                    && restore_pin_demotes(
+                        *rank,
+                        head_rank,
+                        n,
+                        entry.state,
+                        self.entry_pinned(entry.manifest_id),
+                    )
             })
             .map(|((_, rank), _)| *rank)
             .collect();

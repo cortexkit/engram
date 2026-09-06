@@ -4006,6 +4006,353 @@ pub async fn process_journal_intent_append(
     outcome.ok_or_else(|| err("journal append transaction produced no outcome"))
 }
 
+#[derive(Deserialize)]
+struct RestorePinObjectSqlRow {
+    #[serde(with = "serde_bytes")]
+    object_id: Vec<u8>,
+    state: i64,
+    pin_count: i64,
+}
+
+#[derive(Deserialize)]
+struct RestorePinRegistrySqlRow {
+    #[serde(with = "serde_bytes")]
+    device_pseudonym: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    rank: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    manifest_id: Vec<u8>,
+    state: i64,
+}
+
+fn restore_pin_key_args(ids: &[[u8; 16]]) -> (String, Vec<SqlStorageValue>) {
+    let placeholders = (1..=ids.len())
+        .map(|n| format!("?{n}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    (
+        placeholders,
+        ids.iter().map(|id| id.to_vec().into()).collect(),
+    )
+}
+
+fn read_restore_pin(sql: &SqlStorage, pin_id: [u8; 16]) -> Result<Option<RestorePinRow>> {
+    let rows: Vec<RestorePinSqlRow> = sql
+        .exec(
+            "SELECT pin_id,object_id,expires_at_ms FROM restore_pins WHERE pin_id=?1",
+            vec![pin_id.to_vec().into()],
+        )?
+        .to_array()?;
+    let Some(first) = rows.first() else {
+        return Ok(None);
+    };
+    let expires_do_ms = u64be(&first.expires_at_ms)?;
+    let object_ids = rows
+        .into_iter()
+        .map(|row| id(row.object_id, "restore pin object"))
+        .collect::<Result<_>>()?;
+    Ok(Some(RestorePinRow {
+        object_ids,
+        expires_do_ms,
+    }))
+}
+
+fn update_restore_pin_counts(
+    sql: &SqlStorage,
+    ids: &BTreeSet<[u8; 16]>,
+    increment: bool,
+) -> Result<()> {
+    let ids = ids.iter().copied().collect::<Vec<_>>();
+    for chunk in ids.chunks(KEYED_OBJECT_LOOKUP_KEY_CAPACITY) {
+        let (keys, args) = restore_pin_key_args(chunk);
+        let expression = if increment {
+            "pin_count+1"
+        } else {
+            "MAX(pin_count-1,0)"
+        };
+        exec(
+            sql,
+            &format!("UPDATE objects SET pin_count={expression} WHERE object_id IN ({keys})"),
+            args,
+        )?;
+    }
+    Ok(())
+}
+
+/// Registry rows are selected by manifest first, then by affected device only.
+/// Remaining pin membership is an indexed probe after the release has been staged.
+fn update_restore_pin_registry(
+    sql: &SqlStorage,
+    register: &mut RegisterState,
+    ids: &BTreeSet<[u8; 16]>,
+    promote: bool,
+    meter: &mut MeterDelta,
+) -> Result<Option<GatewayError>> {
+    use engram_core::cloud::gateway::{restore_pin_demotes, restore_pin_promotes};
+    let ids = ids.iter().copied().collect::<Vec<_>>();
+    let mut affected: BTreeSet<[u8; 16]> = BTreeSet::new();
+    let mut promotions = Vec::new();
+    for chunk in ids.chunks(KEYED_OBJECT_LOOKUP_KEY_CAPACITY) {
+        let (keys, args) = restore_pin_key_args(chunk);
+        let rows: Vec<RestorePinRegistrySqlRow> = sql.exec(
+            &format!("SELECT device_pseudonym,rank,manifest_id,state FROM generation_registry WHERE manifest_id IN ({keys})"), args,
+        )?.to_array()?;
+        for row in rows {
+            let state = entry_state_from_sql(row.state)?;
+            if (promote && restore_pin_promotes(state))
+                || (!promote && state == EntryState::ActiveRetained)
+            {
+                let device = id(row.device_pseudonym, "restore registry device")?;
+                affected.insert(device);
+                if promote {
+                    promotions.push((device, u64be(&row.rank)?));
+                }
+            }
+        }
+    }
+    let mut changes = promotions;
+    for device in &affected {
+        if !promote {
+            let rows: Vec<RestorePinRegistrySqlRow> = sql.exec(
+                "SELECT device_pseudonym,rank,manifest_id,state FROM generation_registry WHERE device_pseudonym=?1",
+                vec![device.to_vec().into()],
+            )?.to_array()?;
+            let head_rank = rows
+                .iter()
+                .map(|row| u64be(&row.rank))
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .max()
+                .unwrap_or(0);
+            for row in rows {
+                let pinned = row_exists(
+                    sql,
+                    "SELECT EXISTS(SELECT 1 FROM restore_pins WHERE object_id=?1) AS present",
+                    vec![row.manifest_id.into()],
+                )?;
+                let rank = u64be(&row.rank)?;
+                if restore_pin_demotes(
+                    rank,
+                    head_rank,
+                    register.retention_n,
+                    entry_state_from_sql(row.state)?,
+                    pinned,
+                ) {
+                    changes.push((*device, rank));
+                }
+            }
+        }
+        let current = register
+            .retention_registry_generation
+            .iter_mut()
+            .find(|(key, _)| key.as_slice() == device);
+        if let Some((_, generation)) = current {
+            let Some(next) = generation.checked_add(1) else {
+                return Ok(Some(GatewayError::Precondition(
+                    "registry generation exhausted",
+                )));
+            };
+            *generation = next;
+        } else {
+            register
+                .retention_registry_generation
+                .push((device.to_vec(), 1));
+        }
+    }
+    meter.do_sql_rows_written = meter
+        .do_sql_rows_written
+        .saturating_add(changes.len() as u64);
+    for (device, rank) in changes {
+        exec(
+            sql,
+            "UPDATE generation_registry SET state=?3 WHERE device_pseudonym=?1 AND rank=?2",
+            vec![
+                device.to_vec().into(),
+                be(rank).into(),
+                (if promote { 0i64 } else { 1i64 }).into(),
+            ],
+        )?;
+    }
+    Ok(None)
+}
+
+pub async fn process_restore_pin(
+    state: &State,
+    req: &SignedReq,
+    op_body: &[u8],
+    platform_now_ms: u64,
+    meter: MeterDelta,
+    meter_now_ms: i64,
+) -> Result<std::result::Result<engram_core::cloud::gateway::GatewayOk, GatewayError>> {
+    process_restore_pin_mutation(
+        state,
+        req,
+        op_body,
+        platform_now_ms,
+        meter,
+        meter_now_ms,
+        false,
+    )
+    .await
+}
+
+pub async fn process_restore_pin_release(
+    state: &State,
+    req: &SignedReq,
+    op_body: &[u8],
+    platform_now_ms: u64,
+    meter: MeterDelta,
+    meter_now_ms: i64,
+) -> Result<std::result::Result<engram_core::cloud::gateway::GatewayOk, GatewayError>> {
+    process_restore_pin_mutation(
+        state,
+        req,
+        op_body,
+        platform_now_ms,
+        meter,
+        meter_now_ms,
+        true,
+    )
+    .await
+}
+
+/// Keyed pin validation, expiry, and registry changes commit together. Any typed
+/// refusal rolls the expiry sweep back as well as the requested mutation.
+async fn process_restore_pin_mutation(
+    state: &State,
+    req: &SignedReq,
+    op_body: &[u8],
+    platform_now_ms: u64,
+    mut meter: MeterDelta,
+    meter_now_ms: i64,
+    release: bool,
+) -> Result<std::result::Result<engram_core::cloud::gateway::GatewayOk, GatewayError>> {
+    use engram_core::cloud::gateway::{
+        parse_restore_pin_request, restore_pin_generation_transition, verify_restore_pin_fences,
+        verify_restore_pin_release_fences, GatewayOk, RestorePinFenceInput,
+    };
+    let storage = state.storage();
+    let sql = storage.sql();
+    let req = req.clone();
+    let op_body = op_body.to_vec();
+    let outcome = Rc::new(RefCell::new(None));
+    let transaction_outcome = Rc::clone(&outcome);
+    macro_rules! admit {
+        ($value:expr) => {
+            match $value {
+                Ok(value) => value,
+                Err(error) => {
+                    *transaction_outcome.borrow_mut() = Some(Err(error));
+                    return Err(err("restore pin transaction refused"));
+                }
+            }
+        };
+    }
+    let transaction_result = storage.transaction(move |_txn| async move {
+        prepare_narrow_schema(&sql)?;
+        let roster = admit!(load_or_rebuild_roster(&sql)?.ok_or(GatewayError::Precondition("no account")));
+        let mut register = read_register_state(&sql)?;
+        let mut mint_state = match read_mint_state(&sql)? { Some(state) => Some(state), None => backfill_mint_state(&sql)? };
+        if let Some(mint) = mint_state.as_ref() {
+            if mint.account_generation != register.account_generation || mint.purging != register.purging || mint.reseed_inventory_pending != register.reseed_inventory_pending {
+                return Err(err("restore pin fence register disagrees with mint state"));
+            }
+            register.last_do_ms = register.last_do_ms.max(mint.last_do_ms);
+        }
+        let now_do_ms = register.last_do_ms.max(platform_now_ms);
+        let nonce_seen = row_exists(&sql, "SELECT EXISTS(SELECT 1 FROM nonces WHERE nonce=?1 LIMIT 1) AS present", vec![req.nonce.to_vec().into()])?;
+        let reseed_unconfirmed = row_exists(&sql, "SELECT EXISTS(SELECT 1 FROM reseed_unconfirmed LIMIT 1) AS present", vec![])?;
+        let session_reseed_unacked = row_exists(&sql, "SELECT EXISTS(SELECT 1 FROM session_reseed_unacked LIMIT 1) AS present", vec![])?;
+        admit!(verify_object_reserve_envelope_fences(&req, now_do_ms, register.account_generation, nonce_seen, register.purging, register.reseed_inventory_pending || reseed_unconfirmed || session_reseed_unacked));
+        admit!(verify_object_reserve_authorization(&req, &op_body, &roster, register.account_generation));
+        let expired: Vec<RestorePinSqlRow> = sql.exec("SELECT pin_id,object_id,expires_at_ms FROM restore_pins WHERE expires_at_ms<=?1", vec![be(now_do_ms).into()])?.to_array()?;
+        let mut expired_pins: BTreeMap<[u8; 16], BTreeSet<[u8; 16]>> = BTreeMap::new();
+        for row in expired { expired_pins.entry(id(row.pin_id, "expired pin")?).or_default().insert(id(row.object_id, "expired pin object")?); }
+        let mut released = BTreeSet::new();
+        for (pin_id, ids) in &expired_pins {
+            update_restore_pin_counts(&sql, ids, false)?;
+            exec(&sql, "DELETE FROM restore_pins WHERE pin_id=?1", vec![pin_id.to_vec().into()])?;
+            released.extend(ids.iter().copied());
+            meter.do_sql_rows_written = meter.do_sql_rows_written.saturating_add(2 * ids.len() as u64);
+        }
+        if !expired_pins.is_empty() {
+            let transition = admit!(restore_pin_generation_transition(register.pin_generation, register.gc_protection_generation, 0));
+            register.pin_generation = transition.pin_generation;
+            register.gc_protection_generation = transition.gc_protection_generation;
+            if let Some(error) = update_restore_pin_registry(&sql, &mut register, &released, false, &mut meter)? { admit!(Err::<(), _>(error)); }
+        }
+        let committed = if release {
+            if op_body.len() != 16 { admit!(Err::<(), _>(GatewayError::Malformed)); }
+            let pin_id = op_body.as_slice().try_into().unwrap();
+            let existing = read_restore_pin(&sql, pin_id)?;
+            let transition = admit!(verify_restore_pin_release_fences(&op_body, existing.as_ref(), register.pin_generation, register.gc_protection_generation));
+            let pin = existing.unwrap();
+            update_restore_pin_counts(&sql, &pin.object_ids, false)?;
+            exec(&sql, "DELETE FROM restore_pins WHERE pin_id=?1", vec![pin_id.to_vec().into()])?;
+            if let Some(error) = update_restore_pin_registry(&sql, &mut register, &pin.object_ids, false, &mut meter)? { admit!(Err::<(), _>(error)); }
+            register.pin_generation = transition.pin_generation;
+            register.gc_protection_generation = transition.gc_protection_generation;
+            meter.do_sql_rows_written = meter.do_sql_rows_written.saturating_add(2 * pin.object_ids.len() as u64);
+            GatewayOk::PinReleased { pin_generation: transition.pin_generation }
+        } else {
+            let pending_delete = row_exists(&sql, "SELECT EXISTS(SELECT 1 FROM pending_r2_delete LIMIT 1) AS present", vec![])?;
+            if pending_delete { admit!(Err::<(), _>(GatewayError::Precondition("delete_pending_reuse"))); }
+            let request = admit!(parse_restore_pin_request(&op_body));
+            let existing = read_restore_pin(&sql, request.pin_id)?;
+            let mut objects = BTreeMap::new();
+            let ids = request.object_ids.iter().copied().collect::<Vec<_>>();
+            for chunk in ids.chunks(KEYED_OBJECT_LOOKUP_KEY_CAPACITY) {
+                let (keys, args) = restore_pin_key_args(chunk);
+                let rows: Vec<RestorePinObjectSqlRow> = sql.exec(&format!("SELECT object_id,state,pin_count FROM objects WHERE object_id IN ({keys})"), args)?.to_array()?;
+                for row in rows {
+                    let state = match row.state { 1 => ObjectState::Live, 2 => ObjectState::Quarantined { plan_digest: [0;32], quarantined_at_ms: 0 }, 3 => ObjectState::DeletePending, 0 => ObjectState::UploadPending, _ => return Err(err("unknown restore object lifecycle")) };
+                    objects.insert(id(row.object_id, "restore object")?, (state, u32::try_from(row.pin_count).map_err(|_| err("invalid restore pin count"))?));
+                }
+            }
+            let transition = admit!(verify_restore_pin_fences(&RestorePinFenceInput { pending_delete, existing: existing.as_ref(), pin_generation: register.pin_generation, gc_protection_generation: register.gc_protection_generation }, &request, now_do_ms, |id| objects.get(id).cloned()));
+            if request.action == 0 {
+                update_restore_pin_counts(&sql, &request.object_ids, true)?;
+                for object_id in &request.object_ids {
+                    exec(&sql, "INSERT INTO restore_pins(pin_id,object_id,expires_at_ms) VALUES(?1,?2,?3)", vec![request.pin_id.to_vec().into(), object_id.to_vec().into(), be(transition.expires_do_ms).into()])?;
+                }
+                if let Some(error) = update_restore_pin_registry(&sql, &mut register, &request.object_ids, true, &mut meter)? { admit!(Err::<(), _>(error)); }
+            } else {
+                exec(&sql, "UPDATE restore_pins SET expires_at_ms=?2 WHERE pin_id=?1", vec![request.pin_id.to_vec().into(), be(transition.expires_do_ms).into()])?;
+            }
+            register.pin_generation = transition.pin_generation;
+            register.gc_protection_generation = transition.gc_protection_generation;
+            meter.do_sql_rows_written = meter.do_sql_rows_written.saturating_add((if request.action == 0 { 2 } else { 1 }) * request.object_ids.len() as u64);
+            GatewayOk::PinSet { pin_id: request.pin_id, pin_generation: transition.pin_generation }
+        };
+        register.last_do_ms = now_do_ms;
+        if let Some(mint) = mint_state.as_mut() { mint.last_do_ms = now_do_ms; write_mint_state(&sql, mint)?; }
+        exec(&sql, "INSERT INTO nonces(nonce,expires_at_ms) VALUES(?1,?2)", vec![req.nonce.to_vec().into(), be(req.expiry_do_ms).into()])?;
+        exec(&sql, "DELETE FROM nonces WHERE expires_at_ms<=?1", vec![be(now_do_ms).into()])?;
+        meter.do_sql_rows_written = meter.do_sql_rows_written.saturating_add(4);
+        let mut facts = Vec::new();
+        for folded in metering::fold_storage(&mut register.usage_fold, register.used_bytes, meter_now_ms) {
+            facts.push(metering::fact_for(roster.account_id, UsageResource::R2StorageByteHours, folded.quantity, folded.period_start_ms, meter_now_ms, UsageFactKind::Emission, None, folded.reason));
+        }
+        facts.extend(counted_facts(roster.account_id, meter, meter_now_ms));
+        exec(&sql, "INSERT OR REPLACE INTO registers(id,payload) VALUES(1,?1)", vec![encode(&register)?.into()])?;
+        write_usage_facts_fail_open(&sql, &facts);
+        *transaction_outcome.borrow_mut() = Some(Ok(committed));
+        Ok(())
+    }).await;
+    let outcome = outcome.borrow_mut().take();
+    match outcome {
+        Some(Err(error)) => Ok(Err(error)),
+        Some(Ok(committed)) => {
+            transaction_result?;
+            Ok(Ok(committed))
+        }
+        None => {
+            transaction_result?;
+            Err(err("restore pin transaction produced no outcome"))
+        }
+    }
+}
+
 type ObjectReserveOutcome = std::result::Result<CommittedObjectReserve, GatewayError>;
 
 fn stage_object_reserve_children(

@@ -85,6 +85,16 @@ pub struct ObjectReservePersistence {
     pub pending_delete_rows: i64,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct RestorePinPersistence {
+    pub pin_counts: Vec<i64>,
+    pub pin_rows: i64,
+    pub registry_states: Vec<i64>,
+    pub registry_generation: u64,
+    pub pin_generation: u64,
+    pub gc_generation: u64,
+}
+
 pub enum RuntimeAvailability {
     Available(PathBuf),
     Missing(String),
@@ -181,6 +191,119 @@ impl WorkerHarness {
     pub fn restart(&mut self) -> Result<(), String> {
         self.stop_worker();
         self.spawn_worker()
+    }
+
+    fn with_restore_pin_sql<T>(
+        &mut self,
+        account_id: [u8; 16],
+        action: impl FnOnce(&Connection) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.stop_worker();
+        let result = open_account_do(&self.persist_dir, account_id)
+            .and_then(|(connection, _)| action(&connection));
+        let restart = self.spawn_worker();
+        let value = result?;
+        restart?;
+        Ok(value)
+    }
+
+    pub fn set_restore_pin_object_state(
+        &mut self,
+        account_id: [u8; 16],
+        object_id: [u8; 16],
+        state: i64,
+    ) -> Result<(), String> {
+        self.with_restore_pin_sql(account_id, |connection| {
+            let changed = connection
+                .execute(
+                    "UPDATE objects SET state=?2 WHERE object_id=?1",
+                    params![object_id.to_vec(), state],
+                )
+                .map_err(|error| error.to_string())?;
+            if changed != 1 {
+                return Err(format!("restore pin fixture changed {changed} object rows"));
+            }
+            Ok(())
+        })
+    }
+
+    /// Rank zero is outside a two-generation window rooted at rank three.
+    /// The oldest entry starts eligible so pin acquisition must promote it.
+    pub fn seed_restore_pin_registry(
+        &mut self,
+        account_id: [u8; 16],
+        device: [u8; 16],
+        manifests: &[[u8; 16]; 4],
+    ) -> Result<(), String> {
+        self.with_restore_pin_sql(account_id, |connection| {
+            for (rank, manifest) in manifests.iter().enumerate() {
+                connection.execute("INSERT OR REPLACE INTO generation_registry(device_pseudonym,rank,manifest_id,parent_manifest,closure,closure_bytes,state,registered_at_ms,quarantined_at_ms,q_plan_digest,delete_completion) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,NULL,NULL,NULL)", params![device.to_vec(), (rank as u64).to_be_bytes().to_vec(), manifest.to_vec(), vec![0u8;16], serde_json::to_vec(&vec![*manifest]).unwrap(), 1u64.to_be_bytes().to_vec(), if rank == 0 {1} else {0}, 0u64.to_be_bytes().to_vec()]).map_err(|error| error.to_string())?;
+            }
+            let payload: Vec<u8> = connection.query_row("SELECT payload FROM registers WHERE id=1", [], |row| row.get(0)).map_err(|error| error.to_string())?;
+            let mut register: Value = serde_json::from_slice(&payload).map_err(|error| error.to_string())?;
+            register["retention_n"] = serde_json::json!(2);
+            register["retention_registry_generation"] = serde_json::json!([[device.to_vec(), 27]]);
+            connection.execute("UPDATE registers SET payload=?1 WHERE id=1", params![serde_json::to_vec(&register).unwrap()]).map_err(|error| error.to_string())?;
+            Ok(())
+        })
+    }
+
+    pub fn read_restore_pin_persistence(
+        &mut self,
+        account_id: [u8; 16],
+        device: [u8; 16],
+        objects: &[[u8; 16]],
+    ) -> Result<RestorePinPersistence, String> {
+        self.with_restore_pin_sql(account_id, |connection| {
+            let pin_counts = objects
+                .iter()
+                .map(|object| {
+                    connection
+                        .query_row(
+                            "SELECT pin_count FROM objects WHERE object_id=?1",
+                            params![object.to_vec()],
+                            |row| row.get(0),
+                        )
+                        .map_err(|error| error.to_string())
+                })
+                .collect::<Result<Vec<i64>, _>>()?;
+            let pin_rows = connection
+                .query_row("SELECT COUNT(*) FROM restore_pins", [], |row| row.get(0))
+                .map_err(|error| error.to_string())?;
+            let payload: Vec<u8> = connection
+                .query_row("SELECT payload FROM registers WHERE id=1", [], |row| {
+                    row.get(0)
+                })
+                .map_err(|error| error.to_string())?;
+            let register: Value =
+                serde_json::from_slice(&payload).map_err(|error| error.to_string())?;
+            let mut statement = connection
+                .prepare(
+                    "SELECT state FROM generation_registry WHERE device_pseudonym=?1 ORDER BY rank",
+                )
+                .map_err(|error| error.to_string())?;
+            let registry_states = statement
+                .query_map(params![device.to_vec()], |row| row.get(0))
+                .map_err(|error| error.to_string())?
+                .collect::<Result<Vec<i64>, _>>()
+                .map_err(|error| error.to_string())?;
+            let generations: Vec<(Vec<u8>, u64)> =
+                serde_json::from_value(register["retention_registry_generation"].clone())
+                    .map_err(|error| error.to_string())?;
+            let registry_generation = generations
+                .into_iter()
+                .find(|(key, _)| *key == device)
+                .map(|(_, generation)| generation)
+                .unwrap_or(0);
+            Ok(RestorePinPersistence {
+                pin_counts,
+                pin_rows,
+                registry_states,
+                registry_generation,
+                pin_generation: register["pin_generation"].as_u64().unwrap(),
+                gc_generation: register["gc_protection_generation"].as_u64().unwrap(),
+            })
+        })
     }
 
     /// Corrupt one populated object's stored digest and restart the runtime.

@@ -147,6 +147,8 @@ enum SignedOperationLoadPath {
     NarrowRegistrationComplete,
     NarrowAccountPurgeRequest,
     NarrowQuotaAdjust,
+    NarrowRestorePin,
+    NarrowRestorePinRelease,
     ExplicitWide,
 }
 
@@ -163,6 +165,8 @@ fn signed_operation_load_path(operation: Operation) -> SignedOperationLoadPath {
         Operation::RegistrationComplete => SignedOperationLoadPath::NarrowRegistrationComplete,
         Operation::AccountPurgeRequest => SignedOperationLoadPath::NarrowAccountPurgeRequest,
         Operation::QuotaAdjust => SignedOperationLoadPath::NarrowQuotaAdjust,
+        Operation::RestorePin => SignedOperationLoadPath::NarrowRestorePin,
+        Operation::RestorePinRelease => SignedOperationLoadPath::NarrowRestorePinRelease,
         Operation::GenesisCreate
         | Operation::ControlHeadCas
         | Operation::ObjectCommit
@@ -173,11 +177,9 @@ fn signed_operation_load_path(operation: Operation) -> SignedOperationLoadPath {
         | Operation::LeaseRelease
         | Operation::QuotaReserve
         | Operation::DoReseed
-        | Operation::RestorePin
         | Operation::TokenHeadCas
         | Operation::ReseedConfirm
         | Operation::ReseedOverride
-        | Operation::RestorePinRelease
         | Operation::SessionRootsAttest
         | Operation::ManifestRetire
         | Operation::ManifestRescue
@@ -662,6 +664,10 @@ impl DurableObject for EngramAccountDo {
                         self.handle_narrow_account_purge_request(&body).await
                     } else if load_path == SignedOperationLoadPath::NarrowQuotaAdjust {
                         self.handle_narrow_quota_adjust(&body).await
+                    } else if load_path == SignedOperationLoadPath::NarrowRestorePin {
+                        self.handle_narrow_restore_pin(&body, false).await
+                    } else if load_path == SignedOperationLoadPath::NarrowRestorePinRelease {
+                        self.handle_narrow_restore_pin(&body, true).await
                     } else {
                         self.handle_explicit_wide_op(&account, &body, bootstrap)
                             .await
@@ -2506,6 +2512,60 @@ impl EngramAccountDo {
             Err(error) => {
                 let (message, status) = gateway_error(&error);
                 Response::error(message, status)
+            }
+        }
+    }
+
+    async fn handle_narrow_restore_pin(&self, body: &[u8], release: bool) -> Result<Response> {
+        if self.rebuilding() {
+            return self.rebuilding_response();
+        }
+        let (request, op_body) = match split_signed_wire(body) {
+            Ok(parsed) => parsed,
+            Err(_) => return Response::error("malformed request", 400),
+        };
+        let mut meter = self.take_request_meter();
+        meter.do_requests = meter.do_requests.saturating_add(1);
+        let now = Date::now().as_millis();
+        let result = if release {
+            sql_state::process_restore_pin_release(
+                &self.state,
+                &request,
+                op_body,
+                now,
+                meter,
+                now as i64,
+            )
+            .await
+        } else {
+            sql_state::process_restore_pin(&self.state, &request, op_body, now, meter, now as i64)
+                .await
+        };
+        match result {
+            Ok(Ok(committed)) => {
+                // A cached wide snapshot predating a committed pin must never overwrite it.
+                self.cache.supersede_checkout();
+                self.drop_cache();
+                match committed {
+                    GatewayOk::PinSet {
+                        pin_id,
+                        pin_generation,
+                    } => Response::from_json(
+                        &serde_json::json!({"ok":"pin_set","pinId":hex(&pin_id),"pinGeneration":pin_generation}),
+                    ),
+                    GatewayOk::PinReleased { pin_generation } => Response::from_json(
+                        &serde_json::json!({"ok":"pin_released","pinGeneration":pin_generation}),
+                    ),
+                    _ => Response::error("unexpected restore pin result", 500),
+                }
+            }
+            Ok(Err(error)) => {
+                let (message, status) = gateway_error(&error);
+                Response::error(message, status)
+            }
+            Err(error) => {
+                console_error!("narrow restore pin transaction failed: {error}");
+                Response::error("restore pin state transaction failed", 500)
             }
         }
     }
@@ -5144,6 +5204,8 @@ mod tests {
                     | Operation::RegistrationComplete
                     | Operation::AccountPurgeRequest
                     | Operation::QuotaAdjust
+                    | Operation::RestorePin
+                    | Operation::RestorePinRelease
             ) {
                 continue;
             }

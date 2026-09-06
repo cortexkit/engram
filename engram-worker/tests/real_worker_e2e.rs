@@ -57,6 +57,31 @@ fn main() -> ExitCode {
 
     let trials = vec![
         trial(
+            "narrow_restore_pin_poison_precondition_add_renew_release",
+            Arc::clone(&fixture),
+            narrow_restore_pin_poison_precondition_add_renew_release,
+        ),
+        trial(
+            "narrow_restore_pin_chunk_boundary_delete_pending_is_atomic",
+            Arc::clone(&fixture),
+            narrow_restore_pin_chunk_boundary_delete_pending_is_atomic,
+        ),
+        trial(
+            "narrow_restore_pin_renew_preserves_exact_closure",
+            Arc::clone(&fixture),
+            narrow_restore_pin_renew_preserves_exact_closure,
+        ),
+        trial(
+            "narrow_restore_pin_registry_promotion_and_two_pin_release",
+            Arc::clone(&fixture),
+            narrow_restore_pin_registry_promotion_and_two_pin_release,
+        ),
+        trial(
+            "narrow_restore_pin_wide_gateway_parity",
+            Arc::clone(&fixture),
+            narrow_restore_pin_wide_gateway_parity,
+        ),
+        trial(
             "write_once_content_binding_refuses_changed_bytes_and_accepts_identical_retry",
             Arc::clone(&fixture),
             write_once_content_binding_refuses_changed_bytes_and_accepts_identical_retry,
@@ -1394,6 +1419,308 @@ fn stale_roster_projection_rebuilds_before_rekeyed_device_auth(
         .client
         .post_device_auth(account.id, rotated_request)?;
     assert_status(&rotated, 200, "rotated device mint")?;
+    Ok(())
+}
+
+fn restore_pin_wire(
+    account: &mut Account,
+    action: u8,
+    pin: [u8; 16],
+    objects: &[[u8; 16]],
+) -> Vec<u8> {
+    let context = account.op_context();
+    let nonce = account.client.next_nonce();
+    match action {
+        0 => engram_core::client_ops::restore_pin_set(
+            &account.device,
+            &context,
+            pin,
+            3_600_000,
+            objects,
+            nonce,
+        ),
+        1 => engram_core::client_ops::restore_pin_renew(
+            &account.device,
+            &context,
+            pin,
+            3_600_000,
+            objects,
+            nonce,
+        ),
+        _ => engram_core::client_ops::restore_pin_release(&account.device, &context, pin, nonce),
+    }
+}
+
+fn send_restore_pin(
+    account: &mut Account,
+    action: u8,
+    pin: [u8; 16],
+    objects: &[[u8; 16]],
+) -> Result<real_worker::HttpResponse, String> {
+    let wire = restore_pin_wire(account, action, pin, objects);
+    account.client.post_signed_operation(account.id, wire)
+}
+
+fn narrow_restore_pin_poison_precondition_add_renew_release(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0xB0)?;
+    let ids = [[0x31; 16], [0x32; 16]];
+    publish_seed_generation(&mut account, ids[0], ids[1], [0x34; 16], 0x35)?;
+    assert_status(
+        &account.client.session_reseed_status(account.id)?,
+        200,
+        "CONTROL: published objects must hydrate before poisoning",
+    )?;
+    harness.poison_object_hydration(account.id, ids[0])?;
+    let wide = account.client.session_reseed_status(account.id)?;
+    assert_status(
+        &wide,
+        500,
+        "PRECONDITION: poisoned full object hydration must fail",
+    )?;
+    for action in [0, 1, 2] {
+        let response = send_restore_pin(&mut account, action, [0x33; 16], &ids)?;
+        assert_status(&response, 200, "restore pin under hydration poison")?;
+        assert_equal(
+            response.json()?["ok"].as_str(),
+            Some(if action == 2 {
+                "pin_released"
+            } else {
+                "pin_set"
+            }),
+            "restore pin reply shape",
+        )?;
+    }
+    let persisted = harness.read_restore_pin_persistence(account.id, account.pseudonym, &ids)?;
+    assert_equal(
+        persisted.pin_counts,
+        vec![0, 0],
+        "released poisoned objects",
+    )?;
+    assert_equal(persisted.pin_rows, 0, "released closure removed")
+}
+
+fn narrow_restore_pin_chunk_boundary_delete_pending_is_atomic(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0xB1)?;
+    let ids = (0..251u16)
+        .map(|ordinal| {
+            let mut id = [0x41; 16];
+            id[..2].copy_from_slice(&ordinal.to_be_bytes());
+            id
+        })
+        .collect::<Vec<_>>();
+    harness.seed_live_historical_objects(account.id, &ids, ObjectType::Chunk as i64)?;
+    harness.set_restore_pin_object_state(account.id, ids[125], 3)?;
+    let before = harness.read_restore_pin_persistence(account.id, account.pseudonym, &ids)?;
+    let refused = send_restore_pin(&mut account, 0, [0x42; 16], &ids)?;
+    assert_status(&refused, 409, "middle-chunk DeletePending refusal")?;
+    assert_contains(
+        &refused.text(),
+        "delete_pending_reuse",
+        "DeletePending error parity",
+    )?;
+    assert_equal(
+        harness.read_restore_pin_persistence(account.id, account.pseudonym, &ids)?,
+        before,
+        "no partial counts or register bump",
+    )?;
+    harness.set_restore_pin_object_state(account.id, ids[125], 1)?;
+    assert_status(
+        &send_restore_pin(&mut account, 0, [0x42; 16], &ids)?,
+        200,
+        "251 keyed pin writes",
+    )?;
+    assert_equal(
+        harness
+            .read_restore_pin_persistence(account.id, account.pseudonym, &ids)?
+            .pin_counts,
+        vec![1; 251],
+        "all chunks incremented",
+    )?;
+    assert_status(
+        &send_restore_pin(&mut account, 2, [0x42; 16], &[])?,
+        200,
+        "251 keyed release writes",
+    )?;
+    assert_equal(
+        harness
+            .read_restore_pin_persistence(account.id, account.pseudonym, &ids)?
+            .pin_counts,
+        vec![0; 251],
+        "all chunks decremented",
+    )
+}
+
+fn narrow_restore_pin_renew_preserves_exact_closure(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0xB2)?;
+    let ids = [[0x51; 16], [0x52; 16]];
+    harness.seed_live_historical_objects(account.id, &ids, ObjectType::Chunk as i64)?;
+    assert_status(
+        &send_restore_pin(&mut account, 0, [0x53; 16], &ids[..1])?,
+        200,
+        "initial pin",
+    )?;
+    let before = harness.read_restore_pin_persistence(account.id, account.pseudonym, &ids)?;
+    let refused = send_restore_pin(&mut account, 1, [0x53; 16], &ids)?;
+    assert_status(&refused, 409, "renew changed closure")?;
+    assert_contains(
+        &refused.text(),
+        "renewal must preserve the exact pinned closure",
+        "renew error parity",
+    )?;
+    assert_equal(
+        harness.read_restore_pin_persistence(account.id, account.pseudonym, &ids)?,
+        before,
+        "renew refusal is atomic",
+    )?;
+    assert_status(
+        &send_restore_pin(&mut account, 1, [0x53; 16], &ids[..1])?,
+        200,
+        "exact renewal",
+    )
+}
+
+fn narrow_restore_pin_registry_promotion_and_two_pin_release(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0xB3)?;
+    let ids = [[0x61; 16], [0x62; 16], [0x63; 16], [0x64; 16]];
+    harness.seed_live_historical_objects(account.id, &ids, ObjectType::Manifest as i64)?;
+    harness.seed_restore_pin_registry(account.id, account.pseudonym, &ids)?;
+    let before = harness.read_restore_pin_persistence(account.id, account.pseudonym, &ids)?;
+    assert_equal(
+        before.registry_states,
+        vec![1, 0, 0, 0],
+        "eligible oldest outside N=2 window",
+    )?;
+    assert_status(
+        &send_restore_pin(&mut account, 0, [0x65; 16], &ids[..1])?,
+        200,
+        "promoting pin",
+    )?;
+    let promoted = harness.read_restore_pin_persistence(account.id, account.pseudonym, &ids)?;
+    assert_equal(
+        promoted.registry_states,
+        vec![0, 0, 0, 0],
+        "pin promotes RetirementEligible",
+    )?;
+    assert_equal(
+        promoted.registry_generation,
+        before.registry_generation + 1,
+        "promotion generation bump",
+    )?;
+    assert_status(
+        &send_restore_pin(&mut account, 0, [0x66; 16], &ids[..1])?,
+        200,
+        "second pin",
+    )?;
+    assert_status(
+        &send_restore_pin(&mut account, 2, [0x65; 16], &[])?,
+        200,
+        "release first pin",
+    )?;
+    let still_pinned = harness.read_restore_pin_persistence(account.id, account.pseudonym, &ids)?;
+    assert_equal(
+        still_pinned.registry_states,
+        vec![0, 0, 0, 0],
+        "remaining restore pin prevents demotion",
+    )?;
+    assert_equal(
+        still_pinned.registry_generation,
+        before.registry_generation + 2,
+        "release bumps owning device even without demotion",
+    )?;
+    assert_status(
+        &send_restore_pin(&mut account, 2, [0x66; 16], &[])?,
+        200,
+        "release final pin",
+    )?;
+    let released = harness.read_restore_pin_persistence(account.id, account.pseudonym, &ids)?;
+    assert_equal(
+        released.registry_states,
+        vec![1, 0, 0, 0],
+        "release demotes only rank below head minus N",
+    )?;
+    assert_equal(
+        released.registry_generation,
+        before.registry_generation + 3,
+        "final release registry generation",
+    )?;
+    assert_equal(released.pin_counts, vec![0; 4], "both pin counts released")
+}
+
+fn narrow_restore_pin_wide_gateway_parity(harness: &Mutex<WorkerHarness>) -> Result<(), String> {
+    use engram_core::cloud::gateway::{
+        Gateway, GatewayError, GatewayHydration, GatewayOk, GatewayState, ObjectRow, ObjectState,
+    };
+    let mut harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0xB4)?;
+    let id = [0xD4; 16];
+    harness.seed_live_historical_objects(account.id, &[id], ObjectType::Chunk as i64)?;
+    let mut hydration = GatewayHydration {
+        chain: vec![account.genesis_bytes.clone()],
+        upload_seq_hi: 1_000_000,
+        quota_bytes: 1 << 30,
+        ..Default::default()
+    };
+    hydration.objects.insert(
+        id,
+        ObjectRow {
+            bytes: 1,
+            pin_count: 0,
+            object_type: ObjectType::Chunk as u8,
+            upload_seq: 1_000_000,
+            wire_b3: [0; 32],
+            state: ObjectState::Live,
+        },
+    );
+    let mut wide = Gateway::load(GatewayState::from_hydration(hydration))
+        .map_err(|error| format!("wide fixture: {error:?}"))?;
+    let pin = [7; 16];
+    for action in [0, 1, 2, 2] {
+        let wire = restore_pin_wire(&mut account, action, pin, &[id]);
+        let expected = wide.process(&wire, now_ms());
+        let actual = account.client.post_signed_operation(account.id, wire)?;
+        match expected {
+            Ok(GatewayOk::PinSet {
+                pin_id,
+                pin_generation,
+            }) => {
+                assert_status(&actual, 200, "wide PinSet parity")?;
+                assert_equal(
+                    actual.json()?,
+                    serde_json::json!({"ok":"pin_set","pinId":hex(&pin_id),"pinGeneration":pin_generation}),
+                    "wide PinSet JSON parity",
+                )?;
+            }
+            Ok(GatewayOk::PinReleased { pin_generation }) => {
+                assert_status(&actual, 200, "wide PinReleased parity")?;
+                assert_equal(
+                    actual.json()?,
+                    serde_json::json!({"ok":"pin_released","pinGeneration":pin_generation}),
+                    "wide PinReleased JSON parity",
+                )?;
+            }
+            Err(GatewayError::Precondition("pin does not exist")) => {
+                assert_status(&actual, 409, "wide absent release parity")?;
+                assert_contains(
+                    &actual.text(),
+                    "pin does not exist",
+                    "wide release error parity",
+                )?;
+            }
+            other => return Err(format!("unexpected wide pin result: {other:?}")),
+        }
+    }
     Ok(())
 }
 
@@ -2812,6 +3139,7 @@ struct Account {
     device: SigningKey,
     control_head: [u8; 32],
     client: WorkerClient,
+    genesis_bytes: Vec<u8>,
 }
 
 impl Account {
@@ -2877,6 +3205,7 @@ impl Account {
             device,
             control_head,
             client,
+            genesis_bytes: record_to_bytes(&genesis),
         })
     }
 
