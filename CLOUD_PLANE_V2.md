@@ -1,10 +1,22 @@
-# Cloud Plane v2 — design draft 5
+# Cloud Plane v2 — design draft 6
 
-Status: DRAFT 5. Four panels (a201e5c, d05895f, 26cf265, 74f1874). The
-fourth (two surviving seats after one exhausted) found ONE blocker — a
-pre-crash delete claim re-executed post-crash before pins are rebuilt — and
-five majors, all folded here. Nothing is built. Premise unchanged:
-unreleased product, wipe is free, no migration.
+Status: DRAFT 6. Five panels (a201e5c, d05895f, 26cf265, 74f1874, 94419b4).
+The fifth (two surviving seats) answered draft 5's open question 2 AGAINST
+the fold and found one blocker in it — session abort as `DeletePending`
+wedges the writer, whose retry deliberately reuses the same id — plus three
+majors on the same theme (rows entering `DeletePending` with no driven exit).
+All folded here. Nothing is built. Premise unchanged: unreleased product,
+wipe is free, no migration.
+
+## Draft 6 changelog (fifth panel)
+
+| Finding | Draft 5 defect | Draft 6 |
+|---|---|---|
+| B-session wedge | abort → `DeletePending`; the writer's retry reuses `(claim_seq, id)` and hits `delete_pending_reuse` forever; today `abort_session_claim` removes the row and that is the healing path | matching `(session_ref, claim_seq, binding)` RE-ADOPTS an unclaimed session row to `Claimed`; `delete_pending_reuse`/`retired_id` are typed refusals the writer answers by advancing `claim_seq`; liveness property stated (§5.8) |
+| M-unclaimed exit | `DeletePending(unclaimed)` rows had no execution path to confirm and no exit to Live | `delete_claim` walks them totally, driven by §7.4: token past grace, else back to Live/ProtectedUnknown; session rows eligible at claim expiry (§7.3) |
+| M-step-4 Lost | reattest recorded pending-delete members as `Lost`, so restored pins had nothing to attach to — defeating the pin-window fix | only CONFIRMED-deleted members are Lost; unclaimed members get support and pins like Live, and the post-unfreeze re-claim decides them (§7.5) |
+| M-ProtectedUnknown | refcount-0 `ProtectedUnknown` objects never re-entered candidacy after a pin release | `ProtectedUnknown` with a known binding re-enters §7.3 automatically on protection lapse; `ReclaimUnknown` only for objects no surviving device attests to (§7.3) |
+| Minor idempotent re-claim | no table row for the same-binding session retry | added (§5.8) |
 
 ## Draft 5 changelog (fourth panel)
 
@@ -442,14 +454,33 @@ used_bytes == Σ wire_len over objects in {Claimed, Live, Quarantined-referenced
 | Quarantine / rescue | — | entry_state only | 0 |
 | SessionClaimBatch(wire_len) | — (no reservation) | Claimed row, counted | += wire_len — the session plane's ONE increment site, charged at claim as today |
 | session settlement (session DO → account) | — | Claimed → Live after the R2-head check | 0 |
-| session abort / session expiry | — | Claimed → DeletePending (today's refund-and-remove is REPLACED; the row stays counted) | 0 |
+| session abort / session expiry | — | Claimed → `DeletePending(unclaimed, session)` (today's refund-and-remove is REPLACED; the row stays counted) | 0 |
+| SessionClaimBatch RE-CLAIM: same `(session_ref, claim_seq, binding)` over a `DeletePending(unclaimed, session)` row | — | `DeletePending(unclaimed)` → Claimed (the row and its bytes are re-adopted; a mismatched binding is `object_id_bound_differently`) | 0 (already counted) |
+| SessionClaimBatch / ClaimBatch over a row that is `DeletePending` WITH a token, `Deleted`, or `retired` | — | REFUSED, typed: `delete_pending_reuse` / `retired_id` — the writer advances `claim_seq` and derives a fresh id (writer-side rule below) | 0 |
 | reconstruction admission | — | surviving payload → ProtectedUnknown or DeletePending(unclaimed), counted | initialised from surviving payloads only |
 
 Each byte is counted exactly once, at the operation that first admits it
 (Reserve for the publish plane, SessionClaimBatch for the session plane,
 reconstruction admission after DO loss), and decremented exactly once, at
 delete-confirm — there is no other decrement site; session abort no longer
-refunds. Plus one refund per reservation for the allotment nobody claimed. A row is never in `DeletePending` without having
+refunds.
+
+**Session writer liveness (fifth panel).** The shipped writer derives
+`tail_object_id` as a pure function of `(session_ref, claim_seq, first_seq,
+last_seq)` and advances `next_claim_seq` only on a successful finalize, so a
+retry after abort presents the SAME id and binding. Two rules make that a
+re-claim rather than a wedge: (a) server side, a `SessionClaimBatch` whose
+`(session_ref, claim_seq, binding)` matches a `DeletePending(unclaimed,
+session)` row re-adopts it to `Claimed` — the bytes are the same bytes, the
+row was never handed a delete token, nothing was deleted; (b) writer side,
+the typed refusals `delete_pending_reuse` (a token was issued: the delete
+claim ran after abort) and `retired_id` (confirmed) are NOT `WriterError::
+Upload`; the writer advances `claim_seq`, derives a fresh id for the same
+frames, and retries. Today's `abort_session_claim` REMOVES the row, which
+is how the retry self-heals; v2 keeps the row (so bytes stay counted until
+confirm) and moves the healing into (a)+(b). Property: for every schedule
+of {claim, abort, delete_claim, delete_confirm} × {writer retry}, the writer
+reaches `Live` for its frames within two claim_seq values. Plus one refund per reservation for the allotment nobody claimed. A row is never in `DeletePending` without having
 been counted, so the executor never needs to ask whether to decrement.
 `used_bytes` cannot go negative because every decrement retires a row whose
 `wire_len` is a summand of the invariant. Property test: the invariant holds
@@ -590,7 +621,26 @@ Retention {
   claim and execute is skipped and its token voided. Only rows past that
   boundary are ever handed to R2. `PinSet`, publish reuse (`ClaimBatch` on a
   `DeletePending` id) and rescue REFUSE ids past the boundary
-  (`delete_pending_reuse`, as today). The R2 delete executor revalidates the
+  (`delete_pending_reuse`, as today). **Unclaimed rows exit by the same
+  task.** `DeletePending(unclaimed)` — reached by session abort/expiry,
+  abandoned reservation claims, reconstruction admission, or a token voided
+  when protection was regained — carries `unreferenced_since = the moment it
+  entered` and is walked by the `delete_claim` task like any candidate: past
+  grace and unprotected → token issued (→ execute → confirm); protected by a
+  pin or a protective entry → `Live` if any entry in the protective set
+  references it, else `ProtectedUnknown`. The walk is TOTAL over unclaimed
+  rows and driven to completion by §7.4; no row waits for a client. Session
+  rows are the one exception to grace: an unclaimed SESSION row is eligible
+  for a token as soon as its claim expiry has passed, because nothing but
+  the writer's own re-claim (§5.8) can ever reference it.
+- **`ProtectedUnknown` is a candidacy class, not a parking lot.** An object
+  whose binding is KNOWN (row present, `wire_b3` present) and whose
+  protection later lapses — a pin released, its last protective entry
+  retired — re-enters §7.3 candidacy automatically from `unreferenced_since`
+  = the lapse. `ReclaimUnknown` (human) is needed ONLY for objects with NO
+  referencing generation at all after reconstruction completes (a payload no
+  surviving device attests to), which is the only case where the server
+  cannot tell a lost generation from an orphan. The R2 delete executor revalidates the
   token against the row immediately before each delete (the row is the
   authority; a token that no longer matches is skipped) and marks the row
   `Deleted` + writes the retired-id row (§7.5) in one transaction per batch.
@@ -650,12 +700,19 @@ Order on DO loss:
    ledger (rebuilt from its manifests in R2) it re-submits `(rank,
    manifest_id, commit_hash, roster, closure, entries)` per retained
    generation. The server checks every closure member against `retired` and
-   the pending-delete set FIRST: a member that is retired or pending delete
-   is a PRE-DISASTER RETIREMENT, not an error — the entries referencing it
-   are recorded `entry_state = Lost`, the generation is admitted with its
-   surviving support only, and the device's tick completes. Reattestation
-   never installs support for a retired or pending-delete id, so it cannot
-   resurrect one. A `Lost` entry is not restorable and reads as such on
+   `DeleteConfirmed` evidence FIRST: a member that is CONFIRMED deleted (its
+   payload is gone) is a PRE-DISASTER RETIREMENT, not an error — the entries
+   referencing it are recorded `entry_state = Lost`, the generation is
+   admitted with its surviving support only, and the device's tick
+   completes. Reattestation never installs support for a confirmed-deleted
+   id, so it cannot resurrect one. A member that is `DeletePending
+   (unclaimed)` — payload PRESENT, intent written, delete never ran — is
+   NOT lost: support and pins are installed for it exactly as for a Live
+   member, because the crash cut the delete before it happened and the
+   re-claim after unfreeze (step 3) is what decides it, against the rows
+   this step rebuilt. That ordering is the pin-window fix: had step 4 marked
+   such members Lost, the restored pin would have had nothing to attach to
+   and the re-claim would have found nothing to refuse it. A `Lost` entry is not restorable and reads as such on
    `/generations`; it does not hold a floor.
 5. Reclamation unfreezes when every roster device has re-attested (with or
    without `Lost` entries) or been revoked (the reseed REOPEN RULE, reused).
@@ -686,17 +743,16 @@ Session DO internals; space-targeted thinning; manifest-as-tree; keystore
 under a Keychain-held key and the baseline schema v1 (same wipe window,
 separate change).
 
-## 10. Open questions for the panel (draft 5)
+## 10. Open questions for the panel (draft 6)
 
-1. §7.5: after the unfreeze, `DeletePending(unclaimed)` rows are re-claimed
-   through the full predicate. If the re-claim is REFUSED (a restored pin
-   protects the object), the row must return to a live state — which one?
-   The draft says `Live` if any protective entry references it, else
-   `ProtectedUnknown`; confirm no path leaves it `DeletePending` without a
-   token forever (a counted row nothing can execute or rescue).
-2. §5.8 session abort as `Claimed → DeletePending`: a session tail that is
-   aborted and re-uploaded under a new claim_seq with the SAME bytes hits
-   `delete_pending_reuse` on the id until delete-confirm. Is that refusal
-   acceptable for the writer loop's retry shape, or must the session plane
-   mint a fresh object id per attempt (it does today for folds — confirm for
-   tails)?
+1. §5.8 rule (a): re-adopting an unclaimed session row requires the binding
+   to match — `(session_ref, claim_seq, first_seq, last_seq, wire_b3)`. The
+   writer re-derives `wire_b3` from the same frames; is there a schedule
+   where a fold or rotation changes the sealed bytes between abort and retry
+   while `claim_seq` has not advanced, so the retry presents the same id
+   with a different `wire_b3` and is refused `object_id_bound_differently`
+   permanently? If so, rule (b) must also cover that refusal.
+2. §7.3: an unclaimed SESSION row is eligible for a delete token at claim
+   expiry rather than after grace. Confirm nothing but the writer's own
+   re-claim can reference it (no session pin, no generation support) so the
+   short eligibility cannot delete bytes something else needs.
