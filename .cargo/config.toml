@@ -30,3 +30,7 @@ LIBSQLITE3_FLAGS = "-DSQLITE_ENABLE_DBPAGE_VTAB"
 # matters, which is the hurried run before a commit.
 [alias]
 gate = "test --locked"
+# `cargo lint` is CI's clippy step verbatim. The flag that matters is
+# --all-targets: without it test code is never linted, and a train went red on
+# a lint in a test double that every local clippy run had passed.
+lint = "clippy --workspace --all-targets --locked -- -D warnings"
