@@ -105,11 +105,11 @@ jobs:
         run: cargo metadata --locked --format-version 1 > /dev/null
 
       - name: Build
-        run: cargo build --workspace --all-targets
+        run: cargo build --workspace --all-targets --locked
 
       - name: Version probe contract
         run: |
-          out="$(cargo run -q -p engram-module -- --version)"
+          out="$(cargo run -q -p engram-module --locked -- --version)"
           echo "probe: $out"
           [ "$out" = "ck-engram 0.1.0" ] || { echo "version probe contract violated"; exit 1; }
 
@@ -117,14 +117,14 @@ jobs:
         run: npm ci --prefix engram-worker --ignore-scripts
 
       - name: Tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Clippy
         run: |
           rustup component add clippy
-          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Worker (wasm32)
         run: |
-          cargo build -p engram-worker --target wasm32-unknown-unknown
-          cargo clippy -p engram-worker --target wasm32-unknown-unknown -- -D warnings
+          cargo build -p engram-worker --target wasm32-unknown-unknown --locked
+          cargo clippy -p engram-worker --target wasm32-unknown-unknown --locked -- -D warnings
