@@ -11684,7 +11684,14 @@ impl EngramState {
         ))?;
         let requested_paths = parse_restore_paths(params)?;
         let seq = params["generation"].as_u64();
-        let cloud = cloud_target(params);
+        // MINT, not merely construct. Restore reads the chain, the head state
+        // and the objects, all bearer-gated; on a device-auth deployment the
+        // account JWT on disk is normally absent or long expired, so an
+        // un-minted target turns every restore into "log in first" -- on the
+        // one surface a user reaches for when something is already wrong.
+        // The un-minted target stays as the fallback so a device that cannot
+        // mint keeps the behaviour it had.
+        let cloud = cloud_worker_target(params, &ks).or_else(|| cloud_target(params));
         let (control_chain, cloud_heads, cloud_state) = if let Some(target) = cloud.as_ref() {
             let chain = fetch_verified_control_chain(Some(target), &ks.account_id)?
                 .expect("a cloud target always yields a chain result");
@@ -19731,6 +19738,69 @@ mod tests {
             )
             .unwrap();
         store.generation(Some(device_seq)).unwrap().unwrap()
+    }
+
+    /// Restore must run on the device's own credential. Every read it makes
+    /// (chain, head state, objects) is bearer-gated, and on a device-auth
+    /// deployment the account JWT on disk is long expired -- so a restore
+    /// that only constructs an un-minted target is a restore that says "log
+    /// in first" on the surface a user reaches for when something is already
+    /// wrong. The cloud here refuses every non-worker bearer, as the edge
+    /// does; the control arm proves the fixture can restore at all before
+    /// the JWT is expired, so a refusal afterwards is about the credential.
+    #[test]
+    fn restore_mints_a_worker_token_instead_of_relying_on_the_account_jwt() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        let jwt_path = path.join("account.jwt");
+        std::fs::write(&jwt_path, "fresh-jwt").unwrap();
+        let capture = json!({
+            "descriptorPath": descriptor,
+            "sourceRoot": source,
+            "workerUrl": cloud.base_url,
+            "jwtPath": jwt_path,
+            "captureOnly": true,
+        });
+        state.backup_run(&capture).unwrap();
+        let gen1 = state
+            .store
+            .as_ref()
+            .unwrap()
+            .unpublished_generation(None)
+            .unwrap()
+            .unwrap();
+        cloud.set_head(ks.device_pseudonym, gen1.commit_hash);
+        state
+            .backup_publish(&json!({
+                "workerUrl": cloud.base_url,
+                "jwtPath": jwt_path,
+                "generation": gen1.device_seq,
+            }))
+            .unwrap();
+
+        let restore = |target: &std::path::Path| {
+            state.restore_run(&json!({
+                "generation": gen1.device_seq,
+                "targetRoot": target,
+                "workerUrl": cloud.base_url,
+                "jwtPath": jwt_path,
+                "dryRun": true,
+            }))
+        };
+        // Control: with a live JWT the cloud-backed dry run works.
+        restore(&path.join("restore-live-jwt")).expect("control: restore with a live JWT");
+
+        cloud.expire_account_jwt();
+        let report = restore(&path.join("restore-expired-jwt"))
+            .expect("restore must mint a worker token once the account JWT is dead");
+        assert!(
+            report.get("dryRun").is_some() || report.get("entries").is_some(),
+            "the dry run must return its report, got {report}"
+        );
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
     }
 
     #[test]
