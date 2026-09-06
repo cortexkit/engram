@@ -28,6 +28,13 @@ failures = []
 branches = on.get("push", {}).get("branches", [])
 if "train/**" not in branches:
     failures.append(f"push trigger lacks train/**: {branches}")
+# While this repo is unprotected (private, no branch protection), the
+# master trigger is the ONLY observer of an off-train push. Dropping it is
+# safe only once protection refuses an unchecked sha -- and that day has no
+# date. A workflow that quietly became train-only would pass the arm above
+# and watch nothing.
+if "master" not in branches:
+    failures.append(f"push trigger lacks master (the only observer while unprotected): {branches}")
 
 def walk(o, path=""):
     if isinstance(o, dict):
@@ -51,5 +58,5 @@ if failures:
     for f in failures:
         print(f"  - {f}")
     sys.exit(1)
-print("train preconditions hold: train/** triggered, no path-gated jobs, per-ref concurrency")
+print("train preconditions hold: master + train/** triggered, no path-gated jobs, per-ref concurrency")
 PY

@@ -197,11 +197,44 @@ fn parse_template(value: &serde_json::Value, field: &str) -> Result<String, Conf
     Ok(template.to_string())
 }
 
-/// The fleet config home: `$XDG_CONFIG_HOME`, or `~/.config` when unset.
+/// The fleet config home, resolved the way the daemon resolves its own
+/// (`subc-core` `default_config_path`): `$XDG_CONFIG_HOME`, then on
+/// Windows `%APPDATA%` or `%USERPROFILE%\AppData\Roaming`, then
+/// `$HOME/.config`. An EMPTY variable counts as unset on every rung, as
+/// the daemon's `non_empty_os_var` does.
+///
+/// This is a copy of the daemon's ladder, not a call: subc exposes no
+/// reader-shaped config-home helper yet (one is owed in
+/// cortexkit-store-types; this becomes a call when it lands). Until
+/// then a divergence is silent by construction -- engram would read a
+/// config nobody edits while the daemon reads the one the operator
+/// wrote -- so the rungs and their guards are mirrored exactly and
+/// dated. The platform guard is a parameter so both arms are testable
+/// from any host. Last re-derived against subc-core 2026-09-06, where
+/// two rungs were missing and empty variables were honoured as paths.
 pub fn config_home() -> Option<PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+    config_home_from(&|key| std::env::var_os(key), cfg!(windows))
+}
+
+/// The empty-means-unset rule lives HERE, not in the env accessor, so the
+/// unit test exercises the shipped filter rather than its own fixture's.
+pub(crate) fn config_home_from(
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    windows: bool,
+) -> Option<PathBuf> {
+    let env = |key: &str| env(key).filter(|value| !value.is_empty());
+    if let Some(config_home) = env("XDG_CONFIG_HOME") {
+        return Some(PathBuf::from(config_home));
+    }
+    if windows {
+        if let Some(app_data) = env("APPDATA") {
+            return Some(PathBuf::from(app_data));
+        }
+        if let Some(user_profile) = env("USERPROFILE") {
+            return Some(PathBuf::from(user_profile).join("AppData").join("Roaming"));
+        }
+    }
+    env("HOME").map(|home| PathBuf::from(home).join(".config"))
 }
 
 /// The conventional config path: ~/.config/cortexkit/engram.jsonc.
@@ -258,6 +291,53 @@ fn strip_comments(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn env_of<'a>(
+        pairs: &'a [(&'a str, &'a str)],
+    ) -> impl Fn(&str) -> Option<std::ffi::OsString> + 'a {
+        move |key| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| std::ffi::OsString::from(v))
+        }
+    }
+
+    /// Mirrors the daemon's ladder rung for rung, both guards, so a drift on
+    /// either side reads as a named failure here rather than as engram
+    /// reading a config the operator never edited.
+    #[test]
+    fn config_home_matches_the_daemon_ladder_on_both_platforms() {
+        let p = |s: &str| PathBuf::from(s);
+        // XDG wins everywhere, including over the Windows rungs.
+        let e = env_of(&[
+            ("XDG_CONFIG_HOME", "/x"),
+            ("APPDATA", "C:\\a"),
+            ("HOME", "/h"),
+        ]);
+        assert_eq!(config_home_from(&e, false), Some(p("/x")));
+        assert_eq!(config_home_from(&e, true), Some(p("/x")));
+        // An EMPTY XDG_CONFIG_HOME is unset, not a relative root. Before this
+        // ladder existed it resolved to `cortexkit/engram.jsonc` under the cwd.
+        let e = env_of(&[("XDG_CONFIG_HOME", ""), ("HOME", "/h")]);
+        assert_eq!(config_home_from(&e, false), Some(p("/h/.config")));
+        // Windows rungs fire only under the Windows guard -- the reverse of
+        // insula's defect, where they fired on POSIX hosts carrying APPDATA.
+        let e = env_of(&[
+            ("APPDATA", "C:\\a"),
+            ("USERPROFILE", "C:\\u"),
+            ("HOME", "/h"),
+        ]);
+        assert_eq!(config_home_from(&e, true), Some(p("C:\\a")));
+        assert_eq!(config_home_from(&e, false), Some(p("/h/.config")));
+        let e = env_of(&[("USERPROFILE", "C:\\u"), ("HOME", "/h")]);
+        assert_eq!(
+            config_home_from(&e, true),
+            Some(p("C:\\u").join("AppData").join("Roaming"))
+        );
+        // Nothing set: honest None, never a cwd-relative guess.
+        assert_eq!(config_home_from(&env_of(&[]), false), None);
+    }
 
     fn tmp(name: &str, content: &str) -> PathBuf {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
