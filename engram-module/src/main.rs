@@ -2854,7 +2854,8 @@ impl EngramState {
                     "challenge was not issued by this device".into(),
                 ));
             }
-            let Some(target) = cloud_target(params) else {
+            let Some(target) = cloud_worker_target(params, &ks).or_else(|| cloud_target(params))
+            else {
                 return Err((
                     "cloud_required".into(),
                     "enrollment approval requires the cloud control plane".into(),
@@ -2932,7 +2933,7 @@ impl EngramState {
             intent
         };
 
-        let Some(target) = cloud_target(params) else {
+        let Some(target) = cloud_worker_target(params, &ks).or_else(|| cloud_target(params)) else {
             return Err((
                 "cloud_required".into(),
                 "enrollment approval requires the cloud control plane".into(),
@@ -3268,10 +3269,18 @@ impl EngramState {
             .enrollment()
             .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
         if let Some(wal) = store.rotation_wal().map_err(store_error)? {
-            let target = cloud_target(params).ok_or((
-                "cloud_required".into(),
-                "resuming key rotation requires the cloud control plane".into(),
-            ))?;
+            let target = cloud_worker_target(params, &ks)
+                .or_else(|| cloud_target(params))
+                .ok_or((
+                    "cloud_required".into(),
+                    "resuming key rotation requires the cloud control plane".into(),
+                ))?;
+            if target.ensure_worker_token(&ks).is_err() {
+                if let Some(record) = engram_core::control::record_from_bytes(&wal.control_record) {
+                    let projected = engram_core::control::record_hash(&record);
+                    let _ = target.mint_with_projected_head(&ks, projected);
+                }
+            }
             let result = self.resume_rotation(&ks, kf, store, &target, wal);
             if result.is_ok() {
                 let control_seq = self
@@ -3865,11 +3874,13 @@ impl EngramState {
                         .into(),
                 )
             })?;
-            let target = cloud_target(params).ok_or((
-                "cloud_required".into(),
-                "confirming a recovered device requires workerUrl and accountJwt so its bootstrap key can be replaced"
-                    .into(),
-            ))?;
+            let target = cloud_worker_target(params, &ks)
+                .or_else(|| cloud_target(params))
+                .ok_or((
+                    "cloud_required".into(),
+                    "confirming a recovered device requires the cloud control plane so its bootstrap key can be replaced"
+                        .into(),
+                ))?;
             return self.finish_recovery_rekey(
                 store,
                 kf,
@@ -4980,7 +4991,11 @@ impl EngramState {
             ));
         }
         let mut publication = "pending_cloud_registration";
-        if let (Some(ks), Some(target)) = (self.enrollment(), cloud_target(params)) {
+        if let Some((ks, target)) = self.enrollment().and_then(|ks| {
+            cloud_worker_target(params, &ks)
+                .or_else(|| cloud_target(params))
+                .map(|target| (ks, target))
+        }) {
             let generation = target
                 .current_generation(&ks.account_id)
                 .map_err(|error| ("generation_unavailable".into(), format!("{error:?}")))?;
@@ -5134,7 +5149,11 @@ impl EngramState {
             .get_lease_state(session_ref)
             .map_err(store_error)?
             .ok_or(("not_found".into(), "session has not been registered".into()))?;
-        if let (Some(ks), Some(target)) = (self.enrollment(), cloud_target(params)) {
+        if let Some((ks, target)) = self.enrollment().and_then(|ks| {
+            cloud_worker_target(params, &ks)
+                .or_else(|| cloud_target(params))
+                .map(|target| (ks, target))
+        }) {
             // The explicit operator confirmation is the only path that sets
             // FORCE. The driver persists the takeover state and acquire id
             // before the signed account/session request is issued.
@@ -8648,7 +8667,7 @@ impl EngramState {
             .map(|b| format!("{b:02x}"))
             .collect();
         let staging_dir = kf.data_dir().join("staging").join(&pub_hex);
-        let cloud = cloud_target(params);
+        let cloud = cloud_worker_target(params, &ks).or_else(|| cloud_target(params));
         let control_chain = fetch_verified_control_chain(cloud.as_ref(), &ks.account_id)?;
 
         // Match the generation's recorded epoch to its BMK so verification
@@ -11553,7 +11572,7 @@ impl EngramState {
             .data_dir()
             .join("staging")
             .join(hex16(&generation.pub_id));
-        let cloud = cloud_target(params);
+        let cloud = cloud_worker_target(params, &ks).or_else(|| cloud_target(params));
         let control_chain = fetch_verified_control_chain(cloud.as_ref(), &ks.account_id)?;
         let (key_epoch, bmk) = Self::restore_generation_key(&ks, &generation)?;
         let manifest_wire =
@@ -19354,6 +19373,135 @@ mod tests {
         drop(cloud);
         drop(state);
         let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn session_register_survives_an_expired_account_jwt() {
+        let (path, state) = ceremony_test_state();
+        let enrolled = state.enroll(&json!({"localOnly": true})).unwrap();
+        state
+            .recovery_confirm(&json!({"recoveryCode": enrolled["recoveryCode"]}))
+            .unwrap();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        cloud.expire_account_jwt();
+
+        let result = state.session_register(&json!({
+            "workerUrl": cloud.base_url,
+            "accountJwt": "sim-test-jwt",
+            "sessionRef": hex16(&[0x31; 16]),
+        }));
+        assert!(
+            result.is_ok(),
+            "session.register must self-mint past an expired account JWT: {result:?}"
+        );
+        assert_eq!(result.unwrap()["publication"], json!("cloud_registered"));
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn session_force_take_survives_an_expired_account_jwt() {
+        let (path, state) = ceremony_test_state();
+        let enrolled = state.enroll(&json!({"localOnly": true})).unwrap();
+        state
+            .recovery_confirm(&json!({"recoveryCode": enrolled["recoveryCode"]}))
+            .unwrap();
+        let ks = state.enrollment().unwrap();
+        let session_ref = [0x32; 16];
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .put_lease_state(&engram_store::LeaseRow {
+                session_ref,
+                state: engram_store::LeaseState::Inactive,
+                classification_blob: None,
+                classification_term: Some(0),
+                classification_token_hash: Some([0; 32]),
+                classification_cloud_durable: Some(false),
+                pub_ok: engram_store::LeasePubOk::QuotaBlocked,
+                last_token_hash: Some([0; 32]),
+                acquire_id: None,
+                ack_through_seq: 0,
+                renewal_deadline_unix_ms: None,
+            })
+            .unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        cloud.queue_session_status(
+            200,
+            json!({
+                "term": 1,
+                "holder": hex16(&ks.device_pseudonym),
+                "expiryDoMs": session_wall_now_ms().saturating_add(120_000),
+                "tokenSeq": 0,
+                "currentBlobB3": hex32(&[0; 32]),
+            }),
+        );
+        cloud.expire_account_jwt();
+
+        let result = state.session_force_take(&json!({
+            "workerUrl": cloud.base_url,
+            "accountJwt": "sim-test-jwt",
+            "sessionRef": hex16(&session_ref),
+            "confirm": true,
+        }));
+        assert!(
+            result.is_ok(),
+            "session.force_take must self-mint past an expired account JWT: {result:?}"
+        );
+        assert_eq!(result.unwrap()["leaseState"], json!("active"));
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn backup_verify_survives_an_expired_account_jwt() {
+        let fixture = historical_manifest_fixture(false);
+        let stale = fixture.state.enrollment().unwrap();
+        sync_chain(
+            &direct_cloud_target(&fixture.cloud),
+            &stale,
+            fixture.state.keystore.as_ref().unwrap(),
+        )
+        .unwrap();
+        fixture.cloud.expire_account_jwt();
+
+        let result = fixture.state.backup_verify(&fixture.cloud_params());
+        assert!(
+            result.is_ok(),
+            "backup.verify must self-mint past an expired account JWT: {result:?}"
+        );
+        assert_eq!(result.unwrap()["manifestVerified"], json!(true));
+        fixture.cleanup();
+    }
+
+    #[test]
+    fn restore_unit_survives_an_expired_account_jwt() {
+        let fixture = historical_manifest_fixture(false);
+        let stale = fixture.state.enrollment().unwrap();
+        sync_chain(
+            &direct_cloud_target(&fixture.cloud),
+            &stale,
+            fixture.state.keystore.as_ref().unwrap(),
+        )
+        .unwrap();
+        fixture.cloud.expire_account_jwt();
+
+        let result = fixture
+            .state
+            .restore_unit_generation(&fixture.cloud_params());
+        assert!(
+            result.is_ok(),
+            "restore.unit must self-mint past an expired account JWT: {:?}",
+            result.as_ref().err()
+        );
+        drop(result);
+        fixture.cleanup();
     }
 
     fn backup_test_fixture() -> (
@@ -28492,6 +28640,8 @@ mod tests {
                             .load(std::sync::atomic::Ordering::Acquire),
                         "registryEntries": registry_entries,
                         "heads": heads,
+                        "usedBytes": 0,
+                        "quotaBytes": 1,
                         // Production /state carries the GC status fields and the
                         // module deserializes them from this same document.
                         // Omitting them made every gc_status() call fail, so
@@ -28505,6 +28655,8 @@ mod tests {
                     .unwrap(),
                 )
             }
+        } else if path.contains("/session-register") {
+            (200, br#"{"registered":true}"#.to_vec())
         } else if path.contains("/session/") && path.contains("/status") {
             session_status_requests.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             let (status, value) = session_statuses
@@ -28532,9 +28684,13 @@ mod tests {
                 .map(|length| length as usize)
                 .and_then(|length| request.get(header_end + 4..header_end + 4 + length))
                 .and_then(engram_core::signed_req::req_from_bytes);
-            if let Some(signed) = signed
-                .filter(|signed| signed.operation == engram_core::signed_req::Operation::LeaseRenew)
-            {
+            if let Some(signed) = signed.filter(|signed| {
+                matches!(
+                    signed.operation,
+                    engram_core::signed_req::Operation::LeaseAcquire
+                        | engram_core::signed_req::Operation::LeaseRenew
+                )
+            }) {
                 lease_generations
                     .lock()
                     .unwrap()
@@ -28564,11 +28720,24 @@ mod tests {
             } else {
                 (409, br#"{"code":"simulated_lease_stop"}"#.to_vec())
             }
+        } else if path.contains("/session/") && path.contains("/token") {
+            (200, br#"{"current":null}"#.to_vec())
         } else if path.contains("/session/") && path.ends_with("/op") {
-            // The queued status is the durable post-mutation state; dropping
-            // this response reproduces a renewal that landed at the Session DO
-            // but whose caller sees only a transport failure.
-            (503, br#"{"code":"simulated_lease_response_lost"}"#.to_vec())
+            let operation = request
+                .get(header_end..header_end + 4)
+                .and_then(|prefix| prefix.try_into().ok())
+                .map(u32::from_le_bytes)
+                .map(|length| length as usize)
+                .and_then(|length| request.get(header_end + 4..header_end + 4 + length))
+                .and_then(engram_core::signed_req::req_from_bytes)
+                .map(|request| request.operation);
+            if operation == Some(engram_core::signed_req::Operation::LeaseAcquire) {
+                (200, br#"{"ok":"acquired"}"#.to_vec())
+            } else {
+                // Renewal tests deliberately model a mutation whose response is
+                // lost so the client has to reconcile the queued status read.
+                (503, br#"{"code":"simulated_lease_response_lost"}"#.to_vec())
+            }
         } else if path.contains("/op") {
             // Test injection: yank a staged wire after intent binding so the
             // subsequent PUT loop exercises mid-stream staging_missing.
@@ -29293,6 +29462,23 @@ mod tests {
         let error = fork.new.enroll_complete(&complete).unwrap_err();
         assert_eq!(error.0, "chain_fork");
         fork.cleanup();
+    }
+
+    #[test]
+    fn enroll_approve_survives_an_expired_account_jwt() {
+        let fixture = ceremony_fixture();
+        fixture.cloud.expire_account_jwt();
+        let mut params = fixture.cloud.params();
+        params["challengeId"] = fixture.challenge["challengeId"].clone();
+        params["confirm"] = json!(true);
+
+        let approval = fixture.approver.enroll_approve(&params);
+        assert!(
+            approval.is_ok(),
+            "enroll.approve must self-mint past an expired account JWT: {approval:?}"
+        );
+        assert!(approval.unwrap()["approveBlob"].as_str().is_some());
+        fixture.cleanup();
     }
 
     #[test]
@@ -30036,6 +30222,21 @@ mod tests {
     }
 
     #[test]
+    fn recovery_confirm_survives_an_expired_account_jwt() {
+        let fixture = recovery_ceremony_fixture();
+        fixture.recovery.recover(&fixture.params()).unwrap();
+        fixture.cloud.expire_account_jwt();
+
+        let confirmed = fixture.recovery.recovery_confirm(&fixture.params());
+        assert!(
+            confirmed.is_ok(),
+            "recovery_confirm must self-mint past an expired account JWT: {confirmed:?}"
+        );
+        assert_eq!(confirmed.unwrap()["complete"], json!(true));
+        fixture.cleanup();
+    }
+
+    #[test]
     fn interrupted_recovery_rekey_reuses_exact_random_key_and_confirmation_clears_witnesses() {
         let fixture = recovery_ceremony_fixture();
         fixture.recovery.recover(&fixture.params()).unwrap();
@@ -30355,6 +30556,41 @@ mod tests {
         let retry = fixture.approver.revoke(&params).unwrap();
         assert_eq!(retry["recoveryCode"], json!(code));
         assert_eq!(key_rotate_count(&fixture.cloud.chain()), 1);
+        fixture.cleanup();
+    }
+
+    #[test]
+    fn revoke_resumes_rotation_wal_with_an_expired_account_jwt() {
+        let _rotation_guard = ROTATION_TEST_LOCK.lock().unwrap();
+        let fixture = approved_ceremony_fixture();
+        let params = rotation_params(&fixture);
+        let account_id = fixture.approver.enrollment().unwrap().account_id;
+        inject_rotation_crash_after_append(account_id);
+        let error = fixture.approver.revoke(&params).unwrap_err();
+        assert_eq!(error.0, "injected_rotation_crash");
+        fixture.cloud.expire_account_jwt();
+
+        let resumed = fixture.approver.revoke(&params);
+        assert!(
+            resumed.is_ok(),
+            "revoke WAL resume must self-mint past an expired account JWT: {resumed:?}"
+        );
+        assert!(resumed.unwrap()["recoveryCode"].as_str().is_some());
+        fixture.cleanup();
+    }
+
+    #[test]
+    fn revoke_wrapper_upload_uses_a_worker_token_with_an_expired_account_jwt() {
+        let _rotation_guard = ROTATION_TEST_LOCK.lock().unwrap();
+        let fixture = approved_ceremony_fixture();
+        fixture.cloud.expire_account_jwt();
+
+        let result = fixture.approver.revoke(&rotation_params(&fixture));
+        assert!(
+            result.is_ok(),
+            "revoke wrapper upload must use the worker token after account JWT expiry: {result:?}"
+        );
+        assert!(result.unwrap()["recoveryCode"].as_str().is_some());
         fixture.cleanup();
     }
 

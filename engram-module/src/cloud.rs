@@ -847,14 +847,16 @@ pub fn publish_blocking(
 }
 
 impl CloudTarget {
-    /// PUT the recovery wrapper at its locator (idempotent write-once,
-    /// same digest discipline as objects).
+    /// PUT the recovery wrapper at its locator. Repeating the same bytes is
+    /// idempotent, while conflicting bytes at that locator are refused. This
+    /// route accepts a minted worker token; bootstrap callers without one still
+    /// fall back to the JWT.
     pub fn put_wrapper(&self, locator: &[u8; 32], wire: &[u8]) -> Result<(), CloudError> {
         let url = format!("{}/wrapper/{}", self.base_url, hex(locator));
         let mut req = self
             .client()
             .put(&url)
-            .bearer_auth(&self.jwt)
+            .bearer_auth(self.bearer())
             .body(wire.to_vec());
         if let Some(att) = &self.attestation {
             req = req.header("x-engram-enable-attestation", att);
