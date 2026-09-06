@@ -2807,8 +2807,12 @@ mod tests {
         let body = body.as_bytes().to_vec();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
+            // The request is read only to drain it; the double answers the same
+            // body whatever was asked. A short read is fine here, an empty one
+            // means the client never sent anything and the fixture is broken.
             let mut request = [0u8; 1024];
-            stream.read(&mut request).unwrap();
+            let received = stream.read(&mut request).unwrap();
+            assert!(received > 0, "the fixture client must send a request");
             write!(
                 stream,
                 "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
