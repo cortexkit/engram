@@ -173,6 +173,7 @@ the flattering-direction pass, on the surface that only runs during an incident.
 
 | module    | placement                                              | import handler keeps                              | must never come back                                                                  |
 |-----------|--------------------------------------------------------|---------------------------------------------------|---------------------------------------------------------------------------------------|
+| engram | engram/store (own bookkeeping; declared out of capture, class rebuild) | NOT RESTORED FROM BACKUP: nothing in store.db is authoritative — the published head and control chain are; a fresh machine re-derives the ledger, dedup map, journals and walk cursors from the cloud (22 Aug recovery drill). keystore.json is the one non-derivable file and cannot be captured inside a backup only its own key opens; the recovery code is its safety net by design. Removal-evidence answer: engram's removal-shaped fact is generation retirement, whose evidence is written SERVER-SIDE (retired-id rows / DeleteIntent, written before the R2 delete, CLOUD_PLANE_V2 §7.5) — outside every file a local restore could replace; the local store never holds the only copy of a removal. |
 
 
 
