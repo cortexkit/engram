@@ -1,11 +1,25 @@
-# Cloud Plane v2 — design draft 3
+# Cloud Plane v2 — design draft 4
 
-Status: DRAFT 3 for adversarial re-review. Draft 1 (a201e5c) and draft 2
-(d05895f) each went to a three-family panel; the second panel closed B4,
-M-privacy, M-quota and M-alarm and left two blockers standing plus one new
-one. Draft 3 folds those. Nothing is built. Premise unchanged: the product is
-unreleased, everything cloud-side and local can be wiped, there is no
-migration and no coexistence.
+Status: DRAFT 4 for adversarial re-review. Three panels so far (a201e5c,
+d05895f, 26cf265). The third closed B3 (sync), M-budget and the floor
+authority fold, and left three blockers: quota arithmetic narrated in four
+contradicting places, reconstruction with no precedence between retired
+evidence and surviving payloads, and "invisible until commit" asserted
+alongside single-transaction invariants. Draft 4 folds those. Nothing is
+built. Premise unchanged: unreleased product, wipe is free, no migration.
+
+## Draft 4 changelog (third panel)
+
+| Finding | Draft 3 defect | Draft 4 |
+|---|---|---|
+| B-quota | allotment debited at claim AND at commit; expiry tombstones decremented `used_bytes` for never-counted rows; abandoned Upload claims on a finalised reservation had no transition | ONE invariant (§5.8) with every operation's effect derived from it; Commit partitions claims into adopted/abandoned/released; every `DeletePending` row was counted, so delete-confirm always decrements |
+| B-reconstruction | write-before-delete evidence + surviving payload = a cut the kept code refuses; reattest of a generation with pre-crash-deleted objects deadlocked the freeze | `DeleteIntent` vs `DeleteConfirmed`; evidence replayed BEFORE inventory admission; surviving-payload-with-intent → fenced `DeletePending`; reattest records `Lost` entries and completes; human revoke is the named escape (§7.5) |
+| B-visibility | "invisible until commit" vs "one transaction" cannot both hold for 2^28 membership rows | atomic visibility by STATE: transitional states `Staged`/`Retiring`/`Rescuing`/`Deleting` written page-wise, protecting from the first page, excluded from scans, one bounded flip at commit; invariants over settled states; scheduler drives abandoned tasks (§2) |
+| M-generation deletion | unspecified; could remove the reverse index a pin lookup needs | `gc_generation` task after `delete_execute`; CAS into `Deleting` that `PinSet` refuses; ordered preconditions (§4.2) |
+| M-trait | `pins_on`/`generation_entries`/`generations_by_manifest` unpaged; no object→open-hold read; no release/retired reads | cursors everywhere; `open_holds_on`, `retired`, `floor_release` added and named in the fence list (§2) |
+| M-device floor | no release for a stranded device's newest generation | the per-device floor blocks whole-generation retirement only; per-entry release empties it entry by entry; no single-op device release by design (§7.3) |
+| M-sync burn / pre-crypto work | an unenrolled self-signer could consume a captured challenge; invalid-signature floods were unbounded | challenge bound to the intended signer's key at issuance; consumed only after roster membership; per-`(account, source)` limit charged before any cryptography (§6) |
+| M-scheduler kinds | rescue/reattest had no driver | task kinds enumerated for every resumable machine (§7.4) |
 
 ## Draft 3 changelog (second panel)
 
@@ -100,16 +114,19 @@ pub trait AccountRows {
     fn objects(&self, ids: &IdSet<256>) -> R<Vec<Option<ObjectRow>>>;
     fn pending_bindings(&self, ids: &IdSet<256>) -> R<Vec<Option<PendingRow>>>; // (reservation, type, len, b3, state)
     fn generation(&self, dev: &Pseudonym, rank: u64) -> R<Option<GenerationRow>>;
-    fn generation_entries(&self, dev: &Pseudonym, rank: u64) -> R<Page<GenerationEntryRow>>; // roster of one generation
+    fn generation_entries(&self, dev: &Pseudonym, rank: u64, after: Option<Cursor>) -> R<Page<GenerationEntryRow>>;
     fn latest_captured_rank(&self, dev: &Pseudonym, entry: &EntryPseudonym) -> R<Option<u64>>; // indexed: the per-(device, entry) floor
-    fn generations_by_manifest(&self, manifest: &ObjectId) -> R<Page<(Pseudonym, u64)>>;
+    fn floor_release(&self, dev: &Pseudonym, entry: &EntryPseudonym) -> R<Option<FloorRelease>>; // persisted human release (rank, at)
+    fn generations_by_manifest(&self, manifest: &ObjectId, after: Option<Cursor>) -> R<Page<(Pseudonym, u64)>>;
     fn object_generations(&self, id: &ObjectId, after: Option<Cursor>) -> R<Page<(Pseudonym, u64)>>; // reverse support index
+    fn open_holds_on(&self, id: &ObjectId, after: Option<Cursor>) -> R<Page<(PubId, ClaimSeq)>>;   // reverse index over pending rows: open reservations holding this id
+    fn retired(&self, id: &ObjectId) -> R<Option<RetiredRow>>;              // permanent retired-id evidence, keyed
     fn generation_count(&self, dev: &Pseudonym) -> R<u64>;                // materialised counter
     fn head(&self, dev: &Pseudonym) -> R<Option<HeadRow>>;
     fn reservation(&self, pub_id: &PubId) -> R<Option<ReservationRow>>;
     fn reservation_claims(&self, pub_id: &PubId, after: Option<Cursor>) -> R<Page<PendingRow>>; // expiry + staged-hold cleanup
     fn pin(&self, pin_id: &PinId) -> R<Option<PinRow>>;
-    fn pins_on(&self, dev: &Pseudonym, rank: u64) -> R<Page<PinRow>>;      // live pins over a generation (and its entries)
+    fn pins_on(&self, dev: &Pseudonym, rank: u64, after: Option<Cursor>) -> R<Page<PinRow>>;      // live pins over a generation (and its entries)
     fn nonce_seen(&self, nonce: &Nonce) -> R<bool>;
     fn rate_counter(&self, key: &RateKey, window: u64) -> R<u32>;
     fn registers(&self) -> R<Registers>;
@@ -147,23 +164,52 @@ pub trait AccountRows {
   fences stay pure functions of (request, declared rows).
 - Every operation that can exceed one budget is a RESUMABLE STATE MACHINE
   with a `task` row, not a bigger transaction: HeadCas (`Begin`/`Page`/
-  `Commit`, §5.4), generation retirement, rescue, `ReattestGenerations`.
-  Each page is one transaction under the budget; progress is durable; the
-  operation is invisible to readers and to retention until its commit page.
+  `Commit`, §5.4), entry/generation retirement, rescue, `ReattestGenerations`,
+  generation deletion. Each page is one transaction under the budget;
+  progress is durable in the task row (operation identity, input fences,
+  cursor, owner, deadline); the §7.4 scheduler DRIVES every task row to
+  completion or abort — no state machine depends on a client coming back.
   Admission limits bound each one to a finite number of pages: ≤ 65,536
-  objects and ≤ 4,096 entries per generation (both refused at Reserve /
-  HeadCasBegin), so retirement of any admitted generation completes in a
-  bounded number of pages and cannot leak quota by failing forever.
+  objects and ≤ 4,096 entries per generation, AND ≤ 2^20 `entry_support`
+  rows per generation (refused at HeadCasBegin from the roster's declared
+  per-entry counts), so no admitted operation is unbounded.
+- **Atomic visibility is by STATE, not by transaction.** Draft 3 claimed
+  paged operations were "invisible until commit" while also requiring their
+  effects in one transaction; both cannot hold. Draft 4: every paged
+  operation writes its rows page by page under a TRANSITIONAL state —
+  generations `Staged`, entries `Retiring(cursor)` / `Rescuing(cursor)`,
+  deletions `Deleting(cursor)` — and a single bounded commit page flips ONE
+  row (`generations.state` or `generation_entries.entry_state`) to its
+  settled state. The §4 invariants are stated over SETTLED states; rows in a
+  transitional state are (a) excluded from every retention and demotion
+  scan, (b) counted as PROTECTION by the delete claim (a `Staged` support row
+  or a `Retiring` entry protects its objects exactly as `Retained` does),
+  and (c) counted in refcount incrementally — `support` rows written under
+  `Staged` bump `objects.refcount` when written, and an aborted or expired
+  staging decrements them page-wise on the way out (§5.5 expiry drives it).
+  So a partially settled generation can never be collected, a partially
+  rescued entry is protected from the first page, and no commit page has to
+  fit an unbounded effect set.
+- An abandoned task (client gone, DO restarted) is finished or rolled back
+  by the scheduler within its deadline: HeadCas → expiry (§5.5); retirement
+  and rescue → driven forward (both are safe to complete without the
+  client); reattest → abort to `protected-unknown`; deletion → driven
+  forward.
 - The kept fences were re-derived against these reads, fence by fence:
   head_cas per-device count → `generation_count`; roster regression and the
   per-entry floor → `generation_entries` (previous rank) and
   `latest_captured_rank`; §10.4 pin promotions/demotions →
   `generations_by_manifest` + `pins_on`; the delete-claim re-check →
-  `object_generations` + `pins_on` + `generation_entries`; the delete queue
-  → `pending_deletes`; expiry → `reservation_claims` + paged `expired_*`;
-  the session route's reseed fence → `session_reseed_unacked`; session
-  settlement → `session_watermark`; §6 limits → `rate_counter`; staged
-  settlement across DO restarts → `staged_settlement`.
+  `object_generations` + `pins_on` + `generation_entries` + `open_holds_on`;
+  the delete queue → `pending_deletes`; expiry → `reservation_claims` +
+  paged `expired_*`; retired-id admission (ClaimBatch, reattest) →
+  `retired`; human floor release → `floor_release`; the session route's
+  reseed fence → `session_reseed_unacked`; session settlement →
+  `session_watermark`; §6 limits → `rate_counter`; staged settlement across
+  DO restarts → `staged_settlement` + `task`. A delete candidate shared by
+  arbitrarily many generations is re-checked through `object_generations`
+  PAGES inside the `Deleting(cursor)` state machine, so reverse fan-out is
+  bounded per page rather than per candidate.
 - Equivalence between `SqlRows` and `MemRows` is a property test over random
   effect sequences, not per-operation hand-written tests.
 
@@ -224,9 +270,12 @@ Rules, all enforced in one transaction:
   that increments `objects.refcount`. Multiplicity is therefore recomputed
   from the immutable membership, never guessed as 1. A second rescue finds
   no `Quarantined` entry and changes nothing.
-- **Invariant, asserted after every op in `MemRows` tests:**
+- **Invariant, asserted after every op in `MemRows` tests**, over SETTLED
+  states (rows in `Retiring`/`Rescuing`/`Staged`/`Deleting` are excluded
+  from the count and included in protection, §2):
   `support.active_entries == count(entry_support rows whose entry is Retained)`
-  and `objects.refcount == count(support rows with active_entries > 0)`.
+  and `objects.refcount == count(support rows with active_entries > 0, in
+  generations that are Retained or Staged)`.
   The round-trip property: retire any subset, rescue the same subset, and
   every row equals its pre-retirement state exactly.
 - Retirement past grace (`Quarantined → Retired`) is the point after which
@@ -235,6 +284,23 @@ Rules, all enforced in one transaction:
   holding them has left `Quarantined`.
 - `refcount` reaching 0 stamps `unreferenced_since = now`; a later increment
   clears it. Nothing deletes on refcount alone (§7.3).
+
+### 4.2 Generation deletion (the only time membership rows go away)
+
+A generation row is deleted by a scheduler task (`gc_generation`, §7.4)
+that runs strictly AFTER `delete_execute` has confirmed every object whose
+refcount reached zero through that generation and written its retired-id
+evidence. Preconditions, all CAS'd in the first page: every entry `Retired`
+and past grace; `pins_on` empty; no `task` row (staged/rescue/reattest)
+names the generation; every `support` row at `active_entries == 0`; no
+`object_generations` row of this generation points at an object still in
+`DeletePending`. Then `generations.state → Deleting(cursor)`, which
+`PinSet` REFUSES (`generation_deleting`) — a pin cannot be admitted on a
+generation whose reverse index is being removed — and the pages remove
+`entry_support`, `support`, `object_generations`, `generation_entries`, and
+last the generation row. Cascading removal of zero-support rows never
+touches `objects.refcount` (it is already zero for them). Reconstruction
+(§7.5) treats a generation found in `Deleting` as deleted.
 
 Restore pins are rows over generations/entries, and pin protection is checked
 as a separate predicate at every delete decision — pins never touch refcount.
@@ -296,15 +362,20 @@ recovery wrapper, so a recovered device derives the same pseudonyms.
    the client. Heads are issued in parallel per page (≤256, within the
    subrequest budget). A member with no row, a mismatched binding, or a
    failed head refuses the page (`upload_unverified`, naming the id); nothing
-   flips. On `Commit` with every page verified: pending → `Live`, generation +
-   entry_support + support + object_generations rows, refcounts, head advance,
-   reservation finalised, `allotment − Σ uploaded wire_len` refunded in the
-   same transaction. A pending row is never evidence of a PUT.
+   flips. On `Commit` with every page verified, the reservation's claims are
+   PARTITIONED: Upload claims in the committed closure are ADOPTED (pending →
+   `Live`); Upload claims NOT in the closure are ABANDONED (pending →
+   `DeletePending` with the `wire_b3` tombstone, exactly as expiry treats
+   them, their bytes still counted until delete-confirm); Reuse claims are
+   released holds. Then generation + entry_support + support +
+   object_generations rows, refcounts, head advance, reservation finalised.
+   Every settlement CAS binds `(pub_id, reservation state = Open, page
+   cursor, account generation)`: a page verified before expiry cannot commit
+   after expiry has retired the rows (`reservation_expired`). A pending row
+   is never evidence of a PUT.
 5. Expiry: `Claimed` rows of an unfinalised reservation → `DeletePending`
-   with the tombstone bound to `wire_b3` (today's late-PUT fence, unchanged);
-   the reservation's remaining allotment refunded exactly once, gated on the
-   reservation row transition. Reuse claims carry no allotment and are
-   untouched.
+   with the tombstone bound to `wire_b3` (today's late-PUT fence, unchanged).
+   Reuse claims carry no allotment and are untouched. Quota effects in §5.8.
 6. Staged settlement hold: from `Begin` to `Commit` the reservation is open,
    and open reservations protect their claimed AND reused ids from the §7.3
    delete claim exactly as open reservations protect pins today
@@ -326,40 +397,82 @@ any byte lands; every byte that lands is bound by length and digest before it
 is visible; nothing becomes `Live` without the DO reading R2's own record of
 it.
 
+### 5.8 The quota ledger, as one invariant
+
+Draft 3 described quota by narrating four operations and the panel found the
+narrations contradicted each other. Draft 4 states the invariant and derives
+every operation's effect from it:
+
+```
+used_bytes == Σ wire_len over objects in {Claimed, Live, Quarantined-referenced, DeletePending}
+            + Σ unspent_allotment over reservations in state Open
+```
+
+| Operation | `unspent_allotment` | object rows | `used_bytes` |
+|---|---|---|---|
+| Reserve(bytes) | += bytes | — | += bytes |
+| ClaimBatch Upload(wire_len) | −= wire_len (refused if < 0) | Claimed row, counted | 0 (the allotment already paid) |
+| ClaimBatch Reuse | 0 | none | 0 (already counted as Live) |
+| Commit | refund: `used_bytes −= unspent_allotment; unspent_allotment = 0` | adopted → Live; abandoned → DeletePending (still counted) | as the refund only |
+| Expiry | same refund, exactly once, gated on `Open → Expired` | Claimed → DeletePending (still counted) | as the refund only |
+| delete-confirm | — | DeletePending → Deleted | −= wire_len, once, in the same transaction, for EVERY DeletePending row — they were all counted (Claimed via allotment, Live via Claimed) |
+| Quarantine / rescue | — | entry_state only | 0 |
+
+There is exactly one increment site per byte (Reserve) and one decrement
+site per object (delete-confirm), plus one refund per reservation for the
+allotment nobody claimed. A row is never in `DeletePending` without having
+been counted, so the executor never needs to ask whether to decrement.
+`used_bytes` cannot go negative because every decrement retires a row whose
+`wire_len` is a summand of the invariant. Property test: the invariant holds
+after every operation in random sequences over `MemRows`, including
+expiry-after-page-verified and commit-with-abandoned-claims.
+
 ## 6. Sync: a stale device can always learn the head, and nobody else can
 
 No bearer token is minted. The sync read is itself a signed request whose
 response is sealed to the requester.
 
 `GET /a/:id/sync-challenge` → a stateless challenge: `HMAC(K_do, account ‖
- expiry ‖ random)` with a 60 s expiry, NO row written. Issuance is bounded per
-account and per source IP, not per presented key.
+ expiry ‖ random)` with a 60 s expiry, NO row written. The challenge is
+bound to the intended signer: the request carries the device's public key and
+the HMAC covers it, so a challenge issued to key K is unusable under any other
+key. Issuance is bounded per `(account, source)` pair — not a shared
+per-account pool one distributed attacker can drain — and the bound is a
+liveness lever only; it discloses nothing.
 
 `POST /a/:id/sync` carries a device-signed envelope over `(account, challenge,
 freshness, eph_pk)` where `eph_pk` is a fresh X25519 public key generated by
 the device for this request, with NO control-head claim. The gateway, in
-order: (1) checks challenge validity and freshness WITHOUT mutation; (2)
-verifies the signature against the carried key; (3) only now consumes the
-challenge — written to the nonce table on first presentation, so a
-second presentation of the same challenge is refused whether the first
-succeeded or was refused for a semantic reason; (4) checks CURRENT roster
-membership; (5) replies with the chain tail and the state view ENCRYPTED to
-`eph_pk` (HPKE, base mode, single-shot). Nothing usable leaves the server in
-the clear. Per-key rate limits are charged only after step 2; unauthenticated
-work is bounded by step (0): challenge issuance limits and the signature
-verification cost.
+order: (0) a per-`(account, source)` POST limit is charged BEFORE any
+cryptography, so repeated invalid-signature submissions are bounded without
+consuming anything; (1) checks challenge validity, freshness, and that the
+challenge's bound key equals the envelope's carried key, WITHOUT mutation;
+(2) verifies the signature against the carried key; (3) checks CURRENT
+roster membership; (4) ONLY NOW consumes the challenge — written to the
+nonce table on first authorised presentation; (5) replies with the chain
+tail and the state view ENCRYPTED to `eph_pk` (HPKE, base mode,
+single-shot). Nothing usable leaves the server in the clear. "Verification"
+in this section means steps 1–3 together: a valid signature under a key
+that is not on the roster is a refusal that consumes nothing, so an
+unenrolled self-signer cannot burn a challenge that was never issued to
+their key in the first place (step 1) and could not consume it even if it
+were (step 4 is after step 3).
 
 What each attacker gets:
-- Observer with the victim's challenge, no key: cannot burn it (consumption
-  is after signature verification); cannot mint anything.
+- Observer with the victim's challenge, no key: the challenge is bound to
+  the victim's key, so a self-signed envelope fails step 1; nothing consumed,
+  nothing minted. Repeated attempts are bounded by step 0.
 - Capture-and-block on-path attacker presenting the victim's envelope first:
   the server answers, but the answer is sealed to the victim's `eph_pk`, whose
   private half never left the device. The attacker holds ciphertext; the
   victim retries with a new challenge and a new ephemeral key. The first-
   presenter theft draft 2 conceded is closed by construction.
-- Revoked device: learns it is revoked (refused at step 4). Repeatable only
-  with a fresh challenge each time, rate-limited after authentication.
+- Revoked device: learns it is revoked (refused at step 3, nothing
+  consumed). Repeatable only within the step-0 limit.
 - Holder of a current device key: reads the chain. They already can.
+- Distributed challenge-issuance flood: can exhaust ITS OWN `(account,
+  source)` quota, not the victim's. Residual: a flood from the victim's own
+  source address starves that source for the window — accepted, stated.
 
 Every mutation and every ordinary mint keep exact-head fencing. What this
 deletes: projected heads, `pending_control_appends`, mint-before-sync
@@ -413,7 +526,14 @@ Retention {
 
 ### 7.3 Invariants the gateway enforces
 
-- **Per-device floor**: the newest generation of each device is never retired.
+- **Per-device floor**: the newest generation of each device is never
+  retired AS A WHOLE. It blocks whole-generation retirement only; per-entry
+  retirement of that generation proceeds entry by entry once each entry's
+  own floor has been released by `ReleaseEntryFloor`. So a stranded or
+  revoked device's last generation is reclaimable without a purge — one
+  human release per entry, each naming the rank it gives up — and there is
+  deliberately NO `ReleaseDeviceFloor`: releasing a device's history is
+  N auditable decisions, not one.
 - **Per-(device, entry) floor**: the newest generation in which entry X has
   disposition `Captured` is never retired for X — `latest_captured_rank`.
   A stopped-capturing entry keeps its last copy until a human runs
@@ -447,31 +567,57 @@ Retention {
 ### 7.4 One scheduler
 
 A single durable task table drives the DO alarm: `{reconstruction, freeze,
-expiry_sweep, demotion, delete_claim, delete_execute}` with priorities in that
-order. The alarm handler pops the highest-priority due task, runs one bounded
-page of it, reschedules, and sets the alarm to the earliest next due time.
-Reconstruction and freeze pre-empt everything; nothing calls `delete_alarm`
-unconditionally.
+rescue, retire, expiry_sweep, demotion, delete_claim, delete_execute,
+gc_generation, reattest_abort}` with priorities in that order. The alarm
+handler pops the highest-priority due task, runs one bounded page of it,
+reschedules, and sets the alarm to the earliest next due time. Every §2
+resumable state machine is a task kind here: a `PinSet` that yields a
+multi-page rescue leaves a `rescue` task the alarm drives to its commit page
+without the client; a retirement or generation deletion the same. Deadlines
+are on the task row; an expired HeadCas staging is handed to `expiry_sweep`,
+an expired reattest to `reattest_abort`. Reconstruction and freeze pre-empt
+everything; nothing calls `delete_alarm` unconditionally.
 
 ### 7.5 Reconstruction after DO loss
 
-Rows are DO-durable, so this is a disaster path, not a migration. Order:
-1. Retired-id evidence is written BEFORE any R2 delete, to a per-account R2
-   key `{account}/retired/{claim_seq}` (bounded, append-only), so a crash
-   between R2 delete and the row write still leaves the retirement recorded.
-2. On DO loss, reconstruction (existing alarm) rebuilds `objects` from the R2
-   inventory as today, marks every object `protected-unknown`, replays
-   `{account}/retired/*` to re-install tombstones, initialises `used_bytes`
-   from surviving payload lengths (no refund replay), and FREEZES reclamation.
-3. Each device on its next tick runs `ReattestGenerations`: from its local
-   ledger (which is itself rebuilt from its manifests in R2) it re-submits
-   `(rank, manifest_id, commit_hash, roster, closure, entries)` for every
-   retained generation — the same body as HeadCas minus the head move — under
-   the reconstruction freeze; the server rebuilds support/entry rows and
-   refcounts from these. Reclamation unfreezes when every roster device has
-   re-attested or been revoked (the reseed REOPEN RULE, reused).
-Objects that no re-attestation claims stay `protected-unknown` until the
-operator runs an explicit `ReclaimUnknown` on `/lifecycle` (human).
+Rows are DO-durable, so this is a disaster path, not a migration. Deletion
+has two durable marks, and the cut between them is the state reconstruction
+must expect:
+- `DeleteIntent`: written to R2 at `{account}/retired/{account_generation}/
+  {claim_seq}` — `(object_id, wire_b3, claim_seq)` — BEFORE the R2 delete.
+- `DeleteConfirmed`: the row transition + retired-id row, after the delete.
+
+Order on DO loss:
+1. Replay `{account}/retired/*` FIRST, before admitting any inventory object.
+2. Rebuild `objects` from the R2 inventory. For each surviving payload:
+   if a `DeleteIntent` names it with a matching `wire_b3` → it is a
+   surviving-payload-with-intent (the crash landed between intent and
+   delete): install it as `DeletePending` with a fresh delete token, counted
+   in `used_bytes`, and queue a fenced `delete_execute` — NOT as
+   `protected-unknown`, and NOT refused (today's `reseed_register_retired`
+   refuses an id already in `objects`; v2's replay runs first and the
+   inventory admission consults `retired`). If no intent names it →
+   `protected-unknown`. `used_bytes` is initialised from surviving payloads
+   only; no refund is replayed.
+3. FREEZE reclamation.
+4. Each device on its next tick runs `ReattestGenerations`: from its local
+   ledger (rebuilt from its manifests in R2) it re-submits `(rank,
+   manifest_id, commit_hash, roster, closure, entries)` per retained
+   generation. The server checks every closure member against `retired` and
+   the pending-delete set FIRST: a member that is retired or pending delete
+   is a PRE-DISASTER RETIREMENT, not an error — the entries referencing it
+   are recorded `entry_state = Lost`, the generation is admitted with its
+   surviving support only, and the device's tick completes. Reattestation
+   never installs support for a retired or pending-delete id, so it cannot
+   resurrect one. A `Lost` entry is not restorable and reads as such on
+   `/generations`; it does not hold a floor.
+5. Reclamation unfreezes when every roster device has re-attested (with or
+   without `Lost` entries) or been revoked (the reseed REOPEN RULE, reused).
+   A device that cannot re-attest (its ledger and its manifests both gone)
+   is revoked by the human, which is the named escape; its generations stay
+   `protected-unknown` until `ReclaimUnknown` on `/lifecycle` (human).
+Idempotent at every cut: intent-write / R2-delete / confirm-row are each
+safe to repeat, keyed by `(account_generation, claim_seq)`.
 
 ## 8. Tests
 
@@ -494,24 +640,24 @@ Session DO internals; space-targeted thinning; manifest-as-tree; keystore
 under a Keychain-held key and the baseline schema v1 (same wipe window,
 separate change).
 
-## 10. Open questions for the panel (draft 3)
+## 10. Open questions for the panel (draft 4)
 
-1. §5.4: the DO issues one `R2.head` per uploaded member at settlement,
-   parallel per page of ≤256. Is there a subrequest or CPU ceiling on a DO
-   alarm/request that a 65,536-object generation (256 pages) would hit even
-   when paged, and is `customMetadata` on `R2.head` a durable enough witness
-   (it is written by the edge at PUT after digest verification)?
-2. §6: HPKE-sealing the response to an ephemeral key in the signed envelope —
-   is there a downgrade where the server is induced to answer in the clear,
-   or a way for a capture-and-block attacker to substitute their own
-   `eph_pk` into a victim's envelope without breaking the Ed25519 signature
-   over it?
-3. §7.1: `ReleaseEntryFloor` is human-only. On a single-device account whose
-   only device is lost, the human can still run it (account JWT) — but can a
-   floor be released for a device whose generations are the only copies and
-   the human has NOT restored from them? Should release require a completed
-   restore pin on that rank first?
-4. §4: with immutable membership, generation deletion (after every entry is
-   `Retired` and past grace) is the only time `entry_support` rows go away.
-   Is there any read path that still needs them after that point
-   (reconstruction §7.5 re-attests from the device, so it should not)?
+1. §5.8: is the invariant complete — is there any row state that holds bytes
+   in R2 and is a summand of neither term (a `Staged` support row's object is
+   `Claimed` or `Live`, so it is covered; a session-claimed tail object
+   before settlement is `Claimed` under the session receipt — confirm)?
+2. §2 transitional protection: a `Retiring(cursor)` entry protects its objects
+   until its commit page; is there a schedule where a page-wise decrement
+   under `Retiring` lets refcount reach 0 for an object the same entry still
+   references on a later page (the decrement is per membership row, so it
+   should not, but this is the place to look)?
+3. §7.5 step 2: admitting a surviving-payload-with-intent as `DeletePending`
+   re-queues its deletion without human confirmation. It was already claimed
+   pre-crash, so the decision was made — but is there a window where the
+   pre-crash claim would have been refused by a pin that reconstruction has
+   not yet seen (pins are rows and reconstruction rebuilds them from
+   reattestation AFTER step 2)? If so, the delete must wait for the unfreeze.
+4. §6 step 1: binding the challenge to the requester's key requires the
+   challenge GET to carry the key — is an unauthenticated GET that names a
+   device key a disclosure (it says "this key exists" to the server only, and
+   the server already knows its roster), or an enumeration lever?
