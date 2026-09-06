@@ -12976,6 +12976,20 @@ where
     // snapshots and definite-incomplete staging dirs from a crashed
     // capture are removed BEFORE any new work — not lazily at the next
     // capture, which might never run.
+    //
+    // Config-home viability, said once at boot: every cloud read site
+    // treats an unresolvable config home the same as "operator wrote no
+    // config" and runs local-only. Those are different facts. The first
+    // means the supervised environment did not supply HOME (launchd and
+    // systemd user services do; a system service may not), and a daemon
+    // that silently ran local-only for that reason would read as healthy
+    // in every status field while backing up nothing off-machine.
+    if config::default_path().is_none() {
+        eprintln!(
+            "engram: config home unresolvable (no XDG_CONFIG_HOME or HOME in the \
+             supervised environment); cloud config cannot be read, running local-only"
+        );
+    }
     if let (Some(kf), Some(ks)) = (state.keystore.as_ref(), state.enrollment()) {
         if let Some((key_epoch, bmk0)) = ks.write_key() {
             let removed = engram_core::staging::Staging::sweep_staging_root(
