@@ -7,6 +7,16 @@
 //! declared through the HELLO surface — is SUBC-owned and will arrive
 //! as a subc-protocol change.
 //!
+//! This layout is a COPIED fact, not a called one: engram derives the
+//! fleet root by taking the parent of its own HELLO_ACK data dir, and
+//! nothing links that derivation to subc's writer. A divergence would be
+//! silent by construction -- discovery would walk a directory that is
+//! internally consistent and simply not where the fleet lives. So the
+//! date below is the only mechanism: re-derive against a running daemon
+//! (keystore dir sits exactly one level under the fleet root, and
+//! discovery finds every enrolled module) whenever subc's storage
+//! convention is touched. Last re-derived 2026-09-06 (16 modules found).
+//!
 //! Two pins from the ruling, both fail-loud:
 //! - a module data dir WITHOUT a descriptor is NOT ENROLLED (reported
 //!   as such, never guessed at);
