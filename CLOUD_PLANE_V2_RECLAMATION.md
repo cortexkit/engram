@@ -95,16 +95,33 @@ Retention {
   the writer's own re-claim (§5.8) can ever reference it — with one fence:
   an edge receipt admitted before expiry may still be WRITING. Delete-
   confirm for any row therefore waits until `expiry + MAX_EDGE_UPLOAD_MS`
-  (the edge refuses to begin a PUT whose receipt would outlive that bound,
-  §5.3) AND the executor performs an R2 head after its delete: a payload
+  AND the executor performs an R2 head after its delete. `MAX_EDGE_UPLOAD_MS
+  = 180_000`: the shipped client's total request timeout is 120 s, which
+  caps a writer's upload duration, plus the edge-to-R2 write window and
+  clock margin — sized against the LARGEST admitted body, 16 MiB + 64
+  (`MAX_PUT_BYTES`; the manifest class, not the 5 MiB session tail), and
+  restated as an invariant: `MAX_EDGE_UPLOAD_MS ≥ client_timeout + edge
+  write window`. Edge admission predicate (§5.3): refuse to BEGIN a PUT when
+  the receipt's expiry has passed, or when `now + MAX_EDGE_UPLOAD_MS` would
+  exceed `expiry + MAX_EDGE_UPLOAD_MS` — every admitted PUT lands, or fails,
+  before confirm can run. After the delete, the executor heads R2: a payload
   that landed late is deleted again before confirm, so `Deleted` is never
   written over bytes still in R2. The same rule closes the corresponding
   publish-plane race for abandoned reservation claims.
+- **Delete episodes never share a sequence.** The `claim_seq` in a delete
+  token and in the intent key `{account}/retired/{account_generation}/
+  {claim_seq}` is allocated from a per-account MONOTONE, NEVER-REUSED
+  counter in `Registers` (`delete_episode_seq`), disjoint across episodes
+  and across objects; it is not the session or publish claim sequence. An
+  object deleted, rescued, and deleted again has two intents under two
+  keys, so an earlier episode's queued revoke can never erase a later
+  episode's intent.
 - **A row that leaves `DeletePending` revokes its intent.** When a re-claim
   returns an unclaimed row to `Live` or `ProtectedUnknown`, the same
   transaction queues a `DeleteIntentRevoke` for `{account}/retired/
   {account_generation}/{claim_seq}` (an R2 delete of the intent object,
-  idempotent by key); §7.5 step 1 treats an intent whose object is absent
+  idempotent by key) — a durable row in `pending_revokes`, drained by the
+  `intent_revoke` task kind (§7.4), bounded per page, never by a client; §7.5 step 1 treats an intent whose object is absent
   as never written. Otherwise a later reconstruction would re-read the
   stale intent and re-demote a payload the executor had already spared.
 - **`ProtectedUnknown` is a candidacy class, not a parking lot.** An object
@@ -131,7 +148,9 @@ Retention {
 
 A single durable task table drives the DO alarm: `{reconstruction, freeze,
 rescue, retire, expiry_sweep, demotion, delete_claim, delete_execute,
-gc_generation, reattest_abort}` with priorities in that order. The alarm
+intent_revoke, gc_generation, reattest_abort}` with priorities in that order
+(`intent_revoke` drains `pending_revokes`; it runs AFTER `delete_execute` so
+a revoke for an episode can never precede that episode's own R2 delete). The alarm
 handler pops the highest-priority due task, runs one bounded page of it,
 reschedules, and sets the alarm to the earliest next due time. Every §2
 resumable state machine is a task kind here: a `PinSet` that yields a

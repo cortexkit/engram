@@ -2,6 +2,16 @@
 
 Part of the draft in `CLOUD_PLANE_V2.md`. Newest first.
 
+## Draft 8 changelog (seventh panel, section 7 — first round with NO blocker)
+
+| Finding | Draft 7 defect | Draft 8 |
+|---|---|---|
+| M-bound unnamed | `MAX_EDGE_UPLOAD_MS` had no value or sizing rule, and the review premise (5 MiB largest body) was wrong — the edge admits 16 MiB + 64 | 180 s, sized against `MAX_PUT_BYTES`, invariant `≥ client timeout + edge write window`, admission predicate stated (§7.3) |
+| M-episode seq | the delete token / intent-key `claim_seq` had no allocation discipline; reuse would let a stale revoke erase a fresh intent | per-account monotone never-reused `delete_episode_seq` in Registers, disjoint from session and publish sequences (§7.3) |
+| M-driverless revoke | `DeleteIntentRevoke` was a durable queued obligation with no task kind — the abandoned-machine class §7.4 forbids | `pending_revokes` drained by an `intent_revoke` task kind ordered after `delete_execute` (§7.3, §7.4) |
+
+The seventh panel (two runs, thin seating) found NO blocker across sections 1-6 (run 1) and section 7 (run 2). Remaining before implementation: a read-back of §5.3/§5.5/§5.6/§5.8 against §7.3's restatements by a reader holding both in one package, and a second seat on section 7.
+
 ## Draft 7 changelog (sixth panel)
 
 | Finding | Draft 6 defect | Draft 7 |

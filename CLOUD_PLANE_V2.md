@@ -1,9 +1,9 @@
-# Cloud Plane v2 — design draft 7
+# Cloud Plane v2 — design draft 8
 
-Status: DRAFT 7. Six panels (a201e5c, d05895f, 26cf265, 74f1874, 94419b4,
-0d49ce1). The sixth (two surviving seats) found ONE blocker — draft 6
-assumed a post-abort retry re-presents the same binding, and the shipped
-writer does not guarantee it — plus four majors, all folded here. Nothing is
+Status: DRAFT 8. Seven panels; the seventh (two runs) found NO blocker and
+three majors, folded (changelog file). The sixth found the last blocker —
+draft 6 assumed a post-abort retry re-presents the same binding, and the
+shipped writer does not guarantee it. Nothing is
 built. Premise unchanged: unreleased product, wipe is free, no migration.
 
 
