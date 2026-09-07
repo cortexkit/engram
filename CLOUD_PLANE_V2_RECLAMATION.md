@@ -69,13 +69,13 @@ Retention {
 - Two-phase on rows: `Retained → Quarantined(at)` decrements support per §4;
   after `grace_days`, objects with `refcount == 0` and
   `unreferenced_since + grace ≤ now` are CLAIMED into `DeletePending` with a
-  delete token `(object_id, wire_b3, account_generation, claim_seq)` in ONE
+  delete token `(object_id, wire_b3, account_generation, episode_seq)` in ONE
   transaction that re-checks, through `object_generations`, every generation
   referencing the candidate: none pinned (`pins_on`), none with an entry in
-  the PROTECTIVE SET referencing it — the protective set is defined once, in
-  §2: every transitional state (`Staged`, `Retiring`, `Rescuing`) plus
-  `Retained` and `Quarantined`; only `Retired`, `Lost` and `Deleting` are
-  non-protective — and no open reservation holding it (§5.6, `open_holds_on`).
+  the PROTECTIVE SET referencing it (the §2 enumeration, referenced by
+  name; `Deleting` generations and `Retired`/`Lost` entries are outside it)
+  — and no open reservation holding it (`open_holds_on` over
+  `reservation_holds`, which covers Reuse as well as Upload claims, §5.6).
   The executor re-runs the SAME predicate immediately before each R2 delete,
   in addition to token equality; a row that regained protection between
   claim and execute is skipped and its token voided. Only rows past that
@@ -101,16 +101,16 @@ Retention {
   clock margin — sized against the LARGEST admitted body, 16 MiB + 64
   (`MAX_PUT_BYTES`; the manifest class, not the 5 MiB session tail), and
   restated as an invariant: `MAX_EDGE_UPLOAD_MS ≥ client_timeout + edge
-  write window`. Edge admission predicate (§5.3): refuse to BEGIN a PUT when
-  the receipt's expiry has passed, or when `now + MAX_EDGE_UPLOAD_MS` would
-  exceed `expiry + MAX_EDGE_UPLOAD_MS` — every admitted PUT lands, or fails,
-  before confirm can run. After the delete, the executor heads R2: a payload
+  write window`. The admission predicate lives in §5.3 (refuse to begin when
+  `now + MAX_EDGE_UPLOAD_MS > expiry`; abort a write still open at `expiry +
+  MAX_EDGE_UPLOAD_MS`), so every admitted PUT lands, or fails, before
+  confirm can run. After the delete, the executor heads R2: a payload
   that landed late is deleted again before confirm, so `Deleted` is never
   written over bytes still in R2. The same rule closes the corresponding
   publish-plane race for abandoned reservation claims.
 - **Delete episodes never share a sequence.** The `claim_seq` in a delete
   token and in the intent key `{account}/retired/{account_generation}/
-  {claim_seq}` is allocated from a per-account MONOTONE, NEVER-REUSED
+  {episode_seq}` is allocated from a per-account MONOTONE, NEVER-REUSED
   counter in `Registers` (`delete_episode_seq`), disjoint across episodes
   and across objects; it is not the session or publish claim sequence. An
   object deleted, rescued, and deleted again has two intents under two
@@ -119,7 +119,7 @@ Retention {
 - **A row that leaves `DeletePending` revokes its intent.** When a re-claim
   returns an unclaimed row to `Live` or `ProtectedUnknown`, the same
   transaction queues a `DeleteIntentRevoke` for `{account}/retired/
-  {account_generation}/{claim_seq}` (an R2 delete of the intent object,
+  {account_generation}/{episode_seq}` (an R2 delete of the intent object,
   idempotent by key) — a durable row in `pending_revokes`, drained by the
   `intent_revoke` task kind (§7.4), bounded per page, never by a client; §7.5 step 1 treats an intent whose object is absent
   as never written. Otherwise a later reconstruction would re-read the
@@ -150,7 +150,25 @@ A single durable task table drives the DO alarm: `{reconstruction, freeze,
 rescue, retire, expiry_sweep, demotion, delete_claim, delete_execute,
 intent_revoke, gc_generation, reattest_abort}` with priorities in that order
 (`intent_revoke` drains `pending_revokes`; it runs AFTER `delete_execute` so
-a revoke for an episode can never precede that episode's own R2 delete). The alarm
+a revoke for an episode can never precede that episode's own R2 delete).
+
+Ownership, exhaustively — one owner per machine AND per phase:
+
+| machine | normal progress | deadline / abandonment |
+|---|---|---|
+| HeadCas staging (§5.4) | the CLIENT drives Begin/Page/Commit; each page is one bounded transaction | `expiry_sweep` rolls back page-wise at reservation expiry |
+| entry/generation retirement (§4) | `retire` | `retire` (no client involvement after the policy set) |
+| rescue (§4) | `rescue` | `rescue` |
+| demotion by rank/time (§7.2) | `demotion` | — |
+| delete claim / execute / confirm (§7.3) | `delete_claim`, `delete_execute` | `delete_execute` (token re-validated per page) |
+| intent revoke (§7.3) | `intent_revoke` | `intent_revoke` |
+| generation deletion (§4.2) | `gc_generation` | `gc_generation` |
+| reattest generations / entries (§7.5) | the DEVICE drives pages; `ReattestEntries` is bounded by the roster limits and pages by entry | `reattest_abort` → protected-unknown at deadline |
+| reconstruction, freeze (§7.5) | `reconstruction`, `freeze` | pre-empt everything |
+| session lease / outbox | the SESSION DO's own alarm (§5 step 7) — not this scheduler | its own |
+
+The two client-driven machines (HeadCas staging, reattest) are the ones that
+can be abandoned; each has a named deadline owner above. The alarm
 handler pops the highest-priority due task, runs one bounded page of it,
 reschedules, and sets the alarm to the earliest next due time. Every §2
 resumable state machine is a task kind here: a `PinSet` that yields a
@@ -166,7 +184,7 @@ Rows are DO-durable, so this is a disaster path, not a migration. Deletion
 has two durable marks, and the cut between them is the state reconstruction
 must expect:
 - `DeleteIntent`: written to R2 at `{account}/retired/{account_generation}/
-  {claim_seq}` — `(object_id, wire_b3, claim_seq)` — BEFORE the R2 delete.
+  {episode_seq}` — `(object_id, wire_b3, episode_seq)` — BEFORE the R2 delete.
 - `DeleteConfirmed`: the row transition + retired-id row, after the delete.
 
 Order on DO loss:
@@ -213,4 +231,4 @@ Order on DO loss:
    is revoked by the human, which is the named escape; its generations stay
    `protected-unknown` until `ReclaimUnknown` on `/lifecycle` (human).
 Idempotent at every cut: intent-write / R2-delete / confirm-row are each
-safe to repeat, keyed by `(account_generation, claim_seq)`.
+safe to repeat, keyed by `(account_generation, episode_seq)`.

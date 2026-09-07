@@ -1,7 +1,9 @@
-# Cloud Plane v2 — design draft 8
+# Cloud Plane v2 — design draft 9
 
-Status: DRAFT 8. Seven panels; the seventh (two runs) found NO blocker and
-three majors, folded (changelog file). The sixth found the last blocker —
+Status: DRAFT 9. Eight panels. The read-back (sections 5 against 7.3) found
+ONE blocker — Reuse claims created no row for `open_holds_on` to see — and
+four consistency majors, folded (changelog file). The seventh found no
+mechanism blocker. The sixth found the last blocker —
 draft 6 assumed a post-abort retry re-presents the same binding, and the
 shipped writer does not guarantee it. Nothing is
 built. Premise unchanged: unreleased product, wipe is free, no migration.
@@ -80,7 +82,7 @@ pub trait AccountRows {
     fn floor_release(&self, dev: &Pseudonym, entry: &EntryPseudonym) -> R<Option<FloorRelease>>; // persisted human release (rank, at)
     fn generations_by_manifest(&self, manifest: &ObjectId, after: Option<Cursor>) -> R<Page<(Pseudonym, u64)>>;
     fn object_generations(&self, id: &ObjectId, after: Option<Cursor>) -> R<Page<(Pseudonym, u64)>>; // reverse support index
-    fn open_holds_on(&self, id: &ObjectId, after: Option<Cursor>) -> R<Page<(PubId, ClaimSeq)>>;   // reverse index over pending rows: open reservations holding this id
+    fn open_holds_on(&self, id: &ObjectId, after: Option<Cursor>) -> R<Page<PubId>>;   // reverse index over reservation_holds: every open reservation holding this id, Upload OR Reuse
     fn retired(&self, id: &ObjectId) -> R<Option<RetiredRow>>;              // permanent retired-id evidence, keyed
     fn generation_count(&self, dev: &Pseudonym) -> R<u64>;                // materialised counter
     fn head(&self, dev: &Pseudonym) -> R<Option<HeadRow>>;
@@ -145,8 +147,13 @@ pub trait AccountRows {
   row (`generations.state` or `generation_entries.entry_state`) to its
   settled state. The §4 invariants are stated over SETTLED states; rows in a
   transitional state are (a) excluded from every retention and demotion
-  scan, (b) counted as PROTECTION by the delete claim (a `Staged` support row
-  or a `Retiring` entry protects its objects exactly as `Retained` does),
+  scan, (b) counted as PROTECTION by the delete claim — THE PROTECTIVE SET,
+  defined here and only here, referenced by name everywhere else:
+  generations in {`Staged`, `Retained`}, entries in {`Retained`,
+  `Quarantined`, `Retiring(_)`, `Rescuing(_)`}; NOT protective: generations
+  in `Deleting(_)` (their objects were already confirmed at refcount 0 by
+  §4.2's preconditions, and `PinSet` refuses them) and entries in
+  {`Retired`, `Lost`} —
   and (c) counted in refcount incrementally — `support` rows written under
   `Staged` bump `objects.refcount` when written, and an aborted or expired
   staging decrements them page-wise on the way out (§5.5 expiry drives it).
@@ -239,8 +246,9 @@ Rules, all enforced in one transaction:
   from the immutable membership, never guessed as 1. A second rescue finds
   no `Quarantined` entry and changes nothing.
 - **Invariant, asserted after every op in `MemRows` tests**, over SETTLED
-  states (rows in `Retiring`/`Rescuing`/`Staged`/`Deleting` are excluded
-  from the count and included in protection, §2):
+  states (rows in `Retiring`/`Rescuing`/`Staged` are excluded from the
+  count and included in protection; `Deleting` is excluded from both — the
+  protective set is the §2 enumeration):
   `support.active_entries == count(entry_support rows whose entry is Retained)`
   and `objects.refcount == count(support rows with active_entries > 0, in
   generations that are Retained or Staged)`.
@@ -312,7 +320,11 @@ recovery wrapper, so a recovered device derives the same pseudonyms.
    per-id classification. The client persists receipts (replacing the sidecar)
    and PUTs only the Upload set.
 3. `PUT /o/:id` at the edge carries the receipt and the claim batch; the edge
-   verifies the receipt signature and expiry, re-hashes the presented batch
+   verifies the receipt signature and expiry — refusing to BEGIN when
+   `now + MAX_EDGE_UPLOAD_MS > expiry`, so every admitted write completes
+   or fails before `expiry`, and the edge aborts an R2 write still open at
+   `expiry + MAX_EDGE_UPLOAD_MS` (§7.3 names the value and sizes it against
+   `MAX_PUT_BYTES`) — re-hashes the presented batch
    against the receipt digest, requires a declared `Content-Length ==
    wire_len` (missing or malformed → 411; the precheck is total — today's
    `precheck_content_length` admits a missing length and buffers unbounded),
@@ -357,8 +369,15 @@ recovery wrapper, so a recovered device derives the same pseudonyms.
 6. Staged settlement hold: from `Begin` to `Commit` the reservation is open,
    and open reservations protect their claimed AND reused ids from the §7.3
    delete claim exactly as open reservations protect pins today
-   (`reservation_pins`); an aborted or expired staged settlement releases the
-   hold through step 5. Partially settled objects are never collectible.
+   (`reservation_pins`). THE HOLD IS A ROW, NOT AN INFERENCE: `ClaimBatch`
+   inserts one `reservation_holds (pub_id, object_id, kind ∈ {Upload,
+   Reuse})` row per admitted member in the same transaction as the claim —
+   a Reuse claim creates NO object row (§5.8) and would otherwise be
+   invisible to `open_holds_on`, leaving a reused Live object with refcount
+   0 claimable between ClaimBatch and Commit. `open_holds_on` reads this
+   table. Commit, abort and expiry delete the reservation's hold rows in
+   their own transaction (Commit after the support rows exist, so protection
+   is continuous). Partially settled objects are never collectible.
 7. Session plane: `SessionClaimBatch` on `/session` issues the same receipt
    shape for tail objects (`session_ref`, `claim_seq` in place of `pub_id`).
    The session DO keeps its outbox and alarm (unchanged); its settlement
@@ -399,7 +418,8 @@ used_bytes == Σ wire_len over objects in {Claimed, Live, Quarantined-referenced
 | session settlement (session DO → account) | — | Claimed → Live after the R2-head check | 0 |
 | session abort / session expiry | — | Claimed → `DeletePending(unclaimed, session)` (today's refund-and-remove is REPLACED; the row stays counted) | 0 |
 | SessionClaimBatch RE-CLAIM: same `(session_ref, claim_seq, binding)` over a `DeletePending(unclaimed, session)` row | — | `DeletePending(unclaimed)` → Claimed (the row and its bytes are re-adopted; a mismatched binding is `object_id_bound_differently`) | 0 (already counted) |
-| SessionClaimBatch / ClaimBatch over a row that is `DeletePending` WITH a token, `Deleted`, or `retired` | — | REFUSED, typed: `delete_pending_reuse` / `retired_id` — the writer advances `claim_seq` and derives a fresh id (writer-side rule below) | 0 |
+| SessionClaimBatch over a row that is `DeletePending` WITH a token, `Deleted`, or `retired` | — | REFUSED, typed: `delete_pending_reuse` / `retired_id` — the session writer advances its `claim_seq` and derives a fresh id (writer-side rule below) | 0 |
+| ClaimBatch (publish) over such a row | — | REFUSED, typed: `delete_pending_reuse` / `retired_id` — the publisher re-plans the generation (today's `stale_dedup_plan` self-heal: clear the dedup map, recapture); publish has no per-attempt sequence, its identity is `pub_id` | 0 |
 | reconstruction admission | — | surviving payload → ProtectedUnknown or DeletePending(unclaimed), counted | initialised from surviving payloads only |
 
 Each byte is counted exactly once, at the operation that first admits it
@@ -534,7 +554,7 @@ Session DO internals; space-targeted thinning; manifest-as-tree; keystore
 under a Keychain-held key and the baseline schema v1 (same wipe window,
 separate change).
 
-## 10. Open questions for the panel (draft 7)
+## 10. Open questions for the panel (draft 9)
 
 1. §5.8 `PendingTailClaim`: it is installed BEFORE the first claim of an
    attempt and consumed by success or by the terminal set. Is there a crash
@@ -544,6 +564,9 @@ separate change).
    consumed? If so, the restart rule must be stated (probably: an attempt
    whose `(first_seq, last_seq)` is no longer a durable prefix is consumed
    as `claim_seq_conflict` locally, without a server round trip).
-2. §7.3 `expiry + MAX_EDGE_UPLOAD_MS`: name a value and check it against the
-   shipped edge's largest object (5 MiB tail) on a slow link; a bound the
-   edge must refuse to exceed is a product limit on upload duration.
+2. §5.3/§7.3: the edge aborts an R2 write still open at `expiry +
+   MAX_EDGE_UPLOAD_MS`. Confirm the shipped edge can abort an in-flight
+   `R2.put` (the workers runtime streams the body; an abort must not leave a
+   partial object under the key) — if it cannot, the fence is the post-
+   delete head alone and the wait must exceed the platform's own request
+   ceiling.

@@ -2,6 +2,17 @@
 
 Part of the draft in `CLOUD_PLANE_V2.md`. Newest first.
 
+## Draft 9 changelog (read-back panel: sections 5 vs 7.3 restatements)
+
+| Finding | Draft 8 defect | Draft 9 |
+|---|---|---|
+| B-reuse hold | §5.6 promised open reservations protect reused ids, but `open_holds_on` indexed PENDING rows and a Reuse claim creates none — a reused Live object at refcount 0 was claimable between ClaimBatch and Commit | `reservation_holds (pub_id, object_id, kind)` written per admitted member in the claim transaction, Upload and Reuse alike; `open_holds_on` reads it; released at Commit/abort/expiry (§2, §5.6, §7.3) |
+| M-Deleting | §4 folded `Deleting` into protection; §7.3 declared it non-protective and cited a §2 enumeration §2 never gave | the protective set is enumerated ONCE in §2; `Deleting` is outside it; §4 and §7.3 reference it by name (§2, §4, §7.3) |
+| M-vacuous predicate | §7.3's admission clause `now + M > expiry + M` reduced to `now > expiry`; §5.3 carried no duration rule | §5.3 owns the rule: refuse to begin when `now + M > expiry`, abort a write still open at `expiry + M`; §7.3 references it (§5.3, §7.3) |
+| M-names | delete tokens and intent keys spelled the episode field `claim_seq`; a ledger row extended a session recovery rule to publish | `episode_seq` throughout; the refusal row split into session (advance claim_seq) and publish (re-plan by pub_id) (§5.8, §7.3, §7.5) |
+| M-owners | §7.4 asserted one owner per machine without mapping normal progress vs deadline | exhaustive ownership table, client-driven machines named with their deadline owners (§7.4) |
+| Minor | §10 still headed draft 7; open question 2 stale | rewritten (§10) |
+
 ## Draft 8 changelog (seventh panel, section 7 — first round with NO blocker)
 
 | Finding | Draft 7 defect | Draft 8 |
