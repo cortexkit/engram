@@ -2,6 +2,16 @@
 
 Part of the draft in `CLOUD_PLANE_V2.md`. Newest first.
 
+## Draft 10 changelog (second read-back: NO blocker; seven MATCH, one naming residue, one narration gap)
+
+| Finding | Draft 9 defect | Draft 10 |
+|---|---|---|
+| item 8 publish re-plan | the draft never said how publish avoids a refused id; one seat assumed content-addressed ids and called it a wedge | stated: publish ids are RANDOM per seal (today's `mint_object_id`), the dedup map is local, a re-plan mints a fresh id — the publish analogue of the session `claim_seq` advance (§5.2, §5.8) |
+| item 4 ledger set | `Quarantined-referenced` named a state that does not exist (quarantine moves entry_state only) | counted set is {Claimed, Live, DeletePending, ProtectedUnknown} (§5.8) |
+| item 5 residue | one `claim_seq` left in the episode bullet | `episode_seq` (§7.3) |
+
+Panel nine's verdict: "Explicitly: no finding here blocks implementation." Design frozen for the spec campaign at this commit unless a reader finds otherwise.
+
 ## Draft 9 changelog (read-back panel: sections 5 vs 7.3 restatements)
 
 | Finding | Draft 8 defect | Draft 9 |

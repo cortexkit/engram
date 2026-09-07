@@ -108,7 +108,7 @@ Retention {
   that landed late is deleted again before confirm, so `Deleted` is never
   written over bytes still in R2. The same rule closes the corresponding
   publish-plane race for abandoned reservation claims.
-- **Delete episodes never share a sequence.** The `claim_seq` in a delete
+- **Delete episodes never share a sequence.** The `episode_seq` in a delete
   token and in the intent key `{account}/retired/{account_generation}/
   {episode_seq}` is allocated from a per-account MONOTONE, NEVER-REUSED
   counter in `Registers` (`delete_episode_seq`), disjoint across episodes

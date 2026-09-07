@@ -1,6 +1,6 @@
-# Cloud Plane v2 — design draft 9
+# Cloud Plane v2 — design draft 10
 
-Status: DRAFT 9. Eight panels. The read-back (sections 5 against 7.3) found
+Status: DRAFT 10. Nine panels; the second read-back found NO blocker (three text fixes folded). The read-back (sections 5 against 7.3) found
 ONE blocker — Reuse claims created no row for `open_holds_on` to see — and
 four consistency majors, folded (changelog file). The seventh found no
 mechanism blocker. The sixth found the last blocker —
@@ -309,7 +309,16 @@ recovery wrapper, so a recovered device derives the same pseudonyms.
    (allotment, 24 h expiry). Reply carries a `reservation_token` = server-signed
    `(account, account_generation, pub_id, expiry)`.
 2. `ClaimBatch { pub_id, claims: [(id, type, wire_len, wire_b3)] ≤256 }` →
-   ONE transaction. Each claim is classified: **Reuse** if the id is already
+   ONE transaction. PUBLISH OBJECT IDS ARE RANDOM, minted by the device at
+   seal time (today's `mint_object_id`; the id is not a function of the
+   plaintext, which is what keeps the server from correlating content across
+   accounts); the device's local dedup map is what maps a plaintext digest
+   to an id it already published. A device that re-plans after a
+   `delete_pending_reuse` / `retired_id` refusal clears that map entry and
+   MINTS A FRESH ID for the same bytes, so the refused id is never
+   re-presented — the publish-side analogue of the session writer advancing
+   `claim_seq`. (Session tail ids are the exception and are deterministic
+   from the session sequence, §5.8.) Each claim is classified: **Reuse** if the id is already
    `Live` with an exactly matching `(type, wire_len, wire_b3)` (no upload, no
    debit — the bytes are already in `used_bytes`); **Upload** otherwise, which
    inserts a pending row `(id, reservation, type, wire_len, wire_b3,
@@ -401,7 +410,7 @@ narrations contradicted each other. Draft 4 states the invariant and derives
 every operation's effect from it:
 
 ```
-used_bytes == Σ wire_len over objects in {Claimed, Live, Quarantined-referenced, DeletePending, ProtectedUnknown}
+used_bytes == Σ wire_len over objects in {Claimed, Live, DeletePending, ProtectedUnknown}   (quarantine moves entry_state only; a quarantined entry's objects stay Live)
             + Σ unspent_allotment over reservations in state Open
 ```
 
@@ -419,7 +428,7 @@ used_bytes == Σ wire_len over objects in {Claimed, Live, Quarantined-referenced
 | session abort / session expiry | — | Claimed → `DeletePending(unclaimed, session)` (today's refund-and-remove is REPLACED; the row stays counted) | 0 |
 | SessionClaimBatch RE-CLAIM: same `(session_ref, claim_seq, binding)` over a `DeletePending(unclaimed, session)` row | — | `DeletePending(unclaimed)` → Claimed (the row and its bytes are re-adopted; a mismatched binding is `object_id_bound_differently`) | 0 (already counted) |
 | SessionClaimBatch over a row that is `DeletePending` WITH a token, `Deleted`, or `retired` | — | REFUSED, typed: `delete_pending_reuse` / `retired_id` — the session writer advances its `claim_seq` and derives a fresh id (writer-side rule below) | 0 |
-| ClaimBatch (publish) over such a row | — | REFUSED, typed: `delete_pending_reuse` / `retired_id` — the publisher re-plans the generation (today's `stale_dedup_plan` self-heal: clear the dedup map, recapture); publish has no per-attempt sequence, its identity is `pub_id` | 0 |
+| ClaimBatch (publish) over such a row | — | REFUSED, typed: `delete_pending_reuse` / `retired_id` — the publisher re-plans the generation (today's `stale_dedup_plan` self-heal: clear the dedup map entry, recapture — which MINTS A FRESH RANDOM ID for the same bytes, §5.2); publish has no per-attempt sequence, its identity is `pub_id` | 0 |
 | reconstruction admission | — | surviving payload → ProtectedUnknown or DeletePending(unclaimed), counted | initialised from surviving payloads only |
 
 Each byte is counted exactly once, at the operation that first admits it
