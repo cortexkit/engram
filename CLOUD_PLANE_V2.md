@@ -59,8 +59,9 @@ NOT deleted, corrected from draft 1:
   and their own claim shape (§5.6).
 
 Kept unchanged: envelope/HKDF/AEAD, `signed_req.rs`, control chain and roster
-fold, worker-token JWS, capture, staging, PageDb regions, restore engine, the
-session DO internals.
+fold, worker-token JWS, capture, staging, restore engine, the session DO
+internals. PageDb REGIONS are not kept: they are replaced by page maps, in
+`CLOUD_PLANE_V2_PAGEMAP.md`, which also lists what that deletes.
 
 ## 2. Storage model: the gateway is written over rows
 
