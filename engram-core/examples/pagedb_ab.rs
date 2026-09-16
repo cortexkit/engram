@@ -118,6 +118,39 @@ fn main() {
     let moved_pages = comparable.saturating_sub(same_pages)
         + page_warm.page_digests.len().saturating_sub(comparable);
 
+    // Region amplification for the SAME dirty page set: how many fixed-size
+    // regions would have to be re-uploaded if a region is dirty whenever any
+    // page inside it changed. Answers "does a finer region help" from the
+    // measured scatter rather than from an assumed distribution.
+    let dirty_page_indices: Vec<usize> = page_cold
+        .page_digests
+        .iter()
+        .zip(page_warm.page_digests.iter())
+        .enumerate()
+        .filter(|(_, (a, b))| a != b)
+        .map(|(i, _)| i)
+        .chain(comparable..page_warm.page_digests.len())
+        .collect();
+    let page_bytes = 4096usize;
+    println!(
+        "--- REGION AMPLIFICATION FOR THE SAME {} DIRTY PAGES ---",
+        dirty_page_indices.len()
+    );
+    for region_kib in [4usize, 16, 64, 128, 256, 512, 1024] {
+        let pages_per_region = (region_kib * 1024) / page_bytes;
+        let dirty_regions: std::collections::HashSet<usize> = dirty_page_indices
+            .iter()
+            .map(|i| i / pages_per_region)
+            .collect();
+        let total_regions = page_warm.page_digests.len().div_ceil(pages_per_region);
+        let upload_mib = (dirty_regions.len() * region_kib) as f64 / 1024.0;
+        println!(
+            "  {region_kib:>5} KiB regions: {:>7} of {:>7} dirty -> {upload_mib:>9.1} MiB uploaded",
+            dirty_regions.len(),
+            total_regions
+        );
+    }
+
     // ---- WholeDb, warm: how many chunks actually moved ----
     let t = std::time::Instant::now();
     let whole_warm = match staging.capture_whole_db("ab/whole", &source, &mut mint, None) {

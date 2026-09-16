@@ -18,6 +18,7 @@
 //! surface will expose; ops answer honestly from real state or return
 //! typed not-implemented errors — never fabricated results.
 
+mod capture_hold;
 mod cloud;
 mod config;
 mod fleet;
@@ -9593,6 +9594,20 @@ impl EngramState {
         };
         // The rebuild preamble is behind us; what follows is the capture walk.
         let _ = store.record_capture_phase("capturing");
+        // Quiesce-required entries are read only under an owner-granted hold,
+        // reached over the same per-call management route the restore-unit
+        // import uses. The publication id is the hold's correlation: the
+        // generation sequence does not exist until after the walk.
+        let capture_id = hex16(&pub_id);
+        // The bind identity's project root is the fleet data home (parent of
+        // engram's own data dir); it names the fleet the hold belongs to, not
+        // any one module.
+        let fleet_root = kf
+            .data_dir()
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| kf.data_dir().to_path_buf());
+        let mut hold = capture_hold::wire_capture_hold(&self.connection_file_path, &fleet_root);
         for (module_id, plan, source_root) in &capture_set {
             let roots =
                 engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref());
@@ -9603,6 +9618,10 @@ impl EngramState {
                     &mut mint,
                     Some(&dedup),
                     &reference_plan,
+                    engram_core::staging::CaptureHoldContext {
+                        hold: &mut hold,
+                        capture_id: &capture_id,
+                    },
                 )
                 .map_err(|e| {
                     (

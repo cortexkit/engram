@@ -887,7 +887,7 @@ impl Staging<'_> {
 
         let result = (|| {
             let snap = snap_dir.join("db-snapshot");
-            snapshot_db(source_db, &snap, Duration::from_secs(60))?;
+            snapshot_db(source_db, &snap, crate::staging::CAPTURE_HOLD_DEADLINE)?;
             integrity_check(&snap)?;
             let item = self.stage_file(entry_id, &snap, mint_object_id, dedup)?;
             Ok(vec![item])

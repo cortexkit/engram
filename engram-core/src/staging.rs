@@ -246,6 +246,71 @@ pub enum CaptureSkipCause {
     UnimplementedMechanism,
 }
 
+/// How long capture waits for a writer to get out of the way — an owner
+/// granting a quiesce hold, or a whole-db source that is busy — before it
+/// treats the wait as a refusal. One constant for both so the two "wait for
+/// the writer" bounds cannot drift apart.
+pub const CAPTURE_HOLD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Outcome of asking an entry's owner to pause writes for one capture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HoldOutcome {
+    /// Writes are paused until `release(hold_id)` or the owner's own expiry.
+    Held { hold_id: String },
+    /// The owner would not (or could not, in time) pause. The reason is the
+    /// owner's own text, or engram's name for a transport failure.
+    Refused { reason: String },
+}
+
+/// The owner side of `writer_interaction: quiesce-required`.
+///
+/// Capture cannot know how a module pauses its writer, and reading another
+/// module's lock files would answer only "was it quiet when I looked", never
+/// "was it quiet while I copied". So the entry's OWNER holds the pause, over
+/// the fleet control plane, for the whole walk: `hold` immediately before the
+/// entry is read, `release` after it, success or failure. Core takes the
+/// contract as a trait so tests can script refusals and late replies; the
+/// module supplies the implementation that speaks to the owner.
+pub trait CaptureHold {
+    /// Ask `module_id` to pause writes under `entry_id` for the capture
+    /// identified by `capture_id` (the publication id, hex — the generation's
+    /// sequence is not allocated until after the walk, so the publication id
+    /// is the only identity a hold can be joined to). Must return within
+    /// `deadline`; an implementation that cannot bound the owner's reply must
+    /// report `Refused` itself rather than blocking.
+    fn hold(
+        &mut self,
+        module_id: &str,
+        entry_id: &str,
+        capture_id: &str,
+        deadline: std::time::Duration,
+    ) -> HoldOutcome;
+    /// Release a hold. A failed release is logged by the implementation and
+    /// never fails the generation: a leaked hold is the owner's to expire.
+    fn release(&mut self, module_id: &str, hold_id: &str);
+}
+
+/// The default for callers whose plans carry no quiesce-required entries.
+/// Refuses every hold, so a plan that DOES carry one fails loudly rather than
+/// being captured live under a declaration nobody honoured.
+pub struct NoCaptureHold;
+
+impl CaptureHold for NoCaptureHold {
+    fn hold(&mut self, _: &str, _: &str, _: &str, _: std::time::Duration) -> HoldOutcome {
+        HoldOutcome::Refused {
+            reason: "no capture-hold implementation is wired for this capture".into(),
+        }
+    }
+    fn release(&mut self, _: &str, _: &str) {}
+}
+
+/// Who answers capture holds for this walk, and the identity the holds are
+/// joined to (the publication id, hex).
+pub struct CaptureHoldContext<'h> {
+    pub hold: &'h mut dyn CaptureHold,
+    pub capture_id: &'h str,
+}
+
 impl Journal {
     fn record_skip(&mut self, entry_id: String, cause: CaptureSkipCause, reason: String) {
         self.skip_causes.insert(entry_id.clone(), cause);
@@ -572,11 +637,22 @@ impl Staging<'_> {
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         dedup: Option<&DedupMap>,
     ) -> Result<Journal, StageError> {
-        self.capture_filetrees_uncommitted_inner(plan, roots, mint_object_id, dedup, None)
+        self.capture_filetrees_uncommitted_inner(
+            plan,
+            roots,
+            mint_object_id,
+            dedup,
+            None,
+            CaptureHoldContext {
+                hold: &mut NoCaptureHold,
+                capture_id: "",
+            },
+        )
     }
 
     /// Capture one catalog using the fleet-apportioned PageDb budgets selected
-    /// by [`plan_manifest_references`].
+    /// by [`plan_manifest_references`], asking each quiesce-required entry's
+    /// owner for a hold that spans its walk.
     #[cfg(feature = "capture-db")]
     pub fn capture_filetrees_uncommitted_with_reference_plan(
         &self,
@@ -585,6 +661,7 @@ impl Staging<'_> {
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         dedup: Option<&DedupMap>,
         reference_plan: &ManifestReferencePlan,
+        holds: CaptureHoldContext<'_>,
     ) -> Result<Journal, StageError> {
         self.capture_filetrees_uncommitted_inner(
             plan,
@@ -592,6 +669,7 @@ impl Staging<'_> {
             mint_object_id,
             dedup,
             Some(reference_plan),
+            holds,
         )
     }
 
@@ -603,7 +681,9 @@ impl Staging<'_> {
         dedup: Option<&DedupMap>,
         #[cfg(feature = "capture-db")] reference_plan: Option<&ManifestReferencePlan>,
         #[cfg(not(feature = "capture-db"))] _reference_plan: Option<&()>,
+        holds: CaptureHoldContext<'_>,
     ) -> Result<Journal, StageError> {
+        let CaptureHoldContext { hold, capture_id } = holds;
         fs::create_dir_all(&self.dir)?;
         let gear = Gear::derive(self.bmk);
         let mut journal = Journal {
@@ -636,6 +716,64 @@ impl Staging<'_> {
         }
 
         for entry in &plan.include {
+            // A quiesce-required entry is read only inside an owner-granted
+            // hold: taken here, immediately before the walk, and released after
+            // it on every exit. Every entry in `include` is portable (device-
+            // local and rebuild entries never reach capture), and a portable
+            // entry is a completeness promise, so a refused hold fails the
+            // generation rather than producing one that silently lacks it.
+            let held = if entry.writer_interaction
+                == crate::catalog::WriterInteraction::QuiesceRequired
+            {
+                match hold.hold(
+                    &plan.module_id,
+                    &entry.entry_id,
+                    capture_id,
+                    CAPTURE_HOLD_DEADLINE,
+                ) {
+                    HoldOutcome::Held { hold_id } => Some(hold_id),
+                    HoldOutcome::Refused { reason } => {
+                        return Err(StageError::Io(std::io::Error::other(format!(
+                            "{}: quiesce-required entry needs a capture hold and {} refused it: {reason}",
+                            entry.entry_id, plan.module_id
+                        ))));
+                    }
+                }
+            } else {
+                None
+            };
+            let walked = self.capture_one_entry(
+                entry,
+                roots,
+                mint_object_id,
+                dedup,
+                &gear,
+                &mut journal,
+                #[cfg(feature = "capture-db")]
+                reference_plan,
+            );
+            if let Some(hold_id) = held {
+                hold.release(&plan.module_id, &hold_id);
+            }
+            walked?;
+        }
+        Ok(journal)
+    }
+
+    /// Walk, chunk and seal ONE planned entry into `journal`. Split out so the
+    /// hold/release bracket around it has exactly one body to wrap.
+    #[allow(clippy::too_many_arguments)]
+    fn capture_one_entry(
+        &self,
+        entry: &crate::catalog::PlannedEntry,
+        roots: CaptureRoots<'_>,
+        mint_object_id: &mut dyn FnMut() -> [u8; 16],
+        dedup: Option<&DedupMap>,
+        gear: &Gear,
+        journal: &mut Journal,
+        #[cfg(feature = "capture-db")] reference_plan: Option<&ManifestReferencePlan>,
+    ) -> Result<(), StageError> {
+        {
             match entry.mechanism {
                 CaptureMechanism::Filetree => {
                     let declared_basename = declared_filetree_basename(&entry.rel_path)?;
@@ -674,7 +812,7 @@ impl Staging<'_> {
                         &entry.rel_path,
                         candidates,
                         mint_object_id,
-                        &gear,
+                        gear,
                         dedup,
                     )?;
                     journal
@@ -786,8 +924,7 @@ impl Staging<'_> {
                 }
             }
         }
-
-        Ok(journal)
+        Ok(())
     }
 
     /// Validate every derived item path before opening any source file, then stage
@@ -3079,5 +3216,227 @@ mod dedup_skip_tests {
         // Every referenced chunk is a real staged file, so the barrier
         // fsyncs them all without error.
         st.sync_staged_objects(&old, &[]).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod capture_hold_tests {
+    //! `writer_interaction: quiesce-required` is honoured only if the walk is
+    //! bracketed by the owner's hold. These tests pin the bracket's order, the
+    //! release-on-failure guarantee, the refusal → generation-failure rule, and
+    //! the control that other interactions never ask for a hold.
+
+    use super::*;
+    use crate::catalog::{
+        CaptureMechanism, CapturePlan, CursorAuthority, EntryRoot, PlannedEntry, WriterInteraction,
+    };
+    use std::sync::{Arc, Mutex};
+
+    fn tempdir(label: &str) -> PathBuf {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("engram-hold-{label}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Records every call in order and observes the source tree between hold
+    /// and release, so the test can prove the walk happened INSIDE the hold.
+    struct ScriptedHold {
+        grant: bool,
+        log: Arc<Mutex<Vec<String>>>,
+        /// A marker file the hold WRITES into the source tree when it grants,
+        /// and removes on release. If the captured items contain the marker,
+        /// the walk ran between hold and release.
+        marker: PathBuf,
+        /// When set, granting the hold REMOVES this path first, so the walk
+        /// that follows fails; used to prove release runs on the error exit.
+        remove_on_grant: Option<PathBuf>,
+    }
+
+    impl CaptureHold for ScriptedHold {
+        fn hold(
+            &mut self,
+            module_id: &str,
+            entry_id: &str,
+            capture_id: &str,
+            deadline: std::time::Duration,
+        ) -> HoldOutcome {
+            self.log.lock().unwrap().push(format!(
+                "hold {module_id} {entry_id} {capture_id} {deadline:?}"
+            ));
+            if self.grant {
+                if let Some(path) = &self.remove_on_grant {
+                    fs::remove_dir_all(path).unwrap();
+                }
+                let _ = fs::write(&self.marker, b"held");
+                HoldOutcome::Held {
+                    hold_id: "h-1".into(),
+                }
+            } else {
+                HoldOutcome::Refused {
+                    reason: "session_active, live_sessions: 1".into(),
+                }
+            }
+        }
+        fn release(&mut self, module_id: &str, hold_id: &str) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("release {module_id} {hold_id}"));
+            let _ = fs::remove_file(&self.marker);
+        }
+    }
+
+    fn plan(interaction: WriterInteraction) -> CapturePlan {
+        CapturePlan {
+            module_id: "owner".to_owned(),
+            include: vec![PlannedEntry {
+                entry_id: "owner/tree".to_owned(),
+                mechanism: CaptureMechanism::Filetree,
+                rel_path: PathBuf::from("tree"),
+                root: EntryRoot::Data,
+                cursor_authority: CursorAuthority::Offset,
+                writer_interaction: interaction,
+                export_contract: None,
+                validate_hook: None,
+            }],
+            excluded: Default::default(),
+            excluded_filetrees: Vec::new(),
+        }
+    }
+
+    fn staging(dir: &Path) -> Staging<'static> {
+        static BMK: [u8; 32] = [0x42; 32];
+        Staging {
+            bmk: &BMK,
+            account_id: [1; 16],
+            keyset_id: [2; 16],
+            key_epoch: 0,
+            dir: dir.to_path_buf(),
+        }
+    }
+
+    fn run(
+        interaction: WriterInteraction,
+        grant: bool,
+    ) -> (Result<Journal, StageError>, Vec<String>) {
+        let source = tempdir("src");
+        fs::create_dir_all(source.join("tree")).unwrap();
+        fs::write(source.join("tree/a.txt"), b"alpha").unwrap();
+        let stage = tempdir("stage");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut hold = ScriptedHold {
+            grant,
+            log: log.clone(),
+            marker: source.join("tree/held.marker"),
+            remove_on_grant: None,
+        };
+        let mut ids = || [7; 16];
+        let reference_plan =
+            plan_manifest_references(&[(&plan(interaction), CaptureRoots::data(&source))], None)
+                .unwrap();
+        let result = staging(&stage).capture_filetrees_uncommitted_with_reference_plan(
+            &plan(interaction),
+            CaptureRoots::data(&source),
+            &mut ids,
+            None,
+            &reference_plan,
+            CaptureHoldContext {
+                hold: &mut hold,
+                capture_id: "cap-1",
+            },
+        );
+        let log = log.lock().unwrap().clone();
+        (result, log)
+    }
+
+    #[test]
+    fn a_quiesce_required_entry_is_walked_inside_the_hold() {
+        let (result, log) = run(WriterInteraction::QuiesceRequired, true);
+        let journal = result.expect("granted hold captures");
+        assert_eq!(
+            log,
+            vec![
+                "hold owner owner/tree cap-1 60s".to_string(),
+                "release owner h-1".to_string()
+            ]
+        );
+        // The marker exists only between hold and release; capturing it proves
+        // the walk ran inside the bracket, not before or after it.
+        let items = &journal.entries["owner/tree"];
+        assert!(
+            items.iter().any(|item| item.path.ends_with("held.marker")),
+            "walk must run while the hold is granted; captured: {:?}",
+            items.iter().map(|i| i.path.clone()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_refused_hold_fails_the_generation_with_the_owners_reason() {
+        let (result, log) = run(WriterInteraction::QuiesceRequired, false);
+        let error = result.expect_err("a refused hold must not produce a generation");
+        let text = format!("{error:?}");
+        assert!(text.contains("owner/tree"), "{text}");
+        assert!(text.contains("session_active, live_sessions: 1"), "{text}");
+        assert_eq!(log, vec!["hold owner owner/tree cap-1 60s".to_string()]);
+    }
+
+    #[test]
+    fn other_interactions_never_ask_for_a_hold() {
+        for interaction in [WriterInteraction::None, WriterInteraction::BackupApiLive] {
+            let (result, log) = run(interaction, false);
+            result.expect("no hold, no refusal, capture proceeds");
+            assert!(log.is_empty(), "{interaction:?} asked for a hold: {log:?}");
+        }
+    }
+
+    #[test]
+    fn the_hold_is_released_when_the_walk_fails() {
+        // The tree exists at planning time and vanishes once the hold is
+        // granted (an owner that moves its store aside is one way this
+        // happens), so the walk itself fails; the hold taken before it must
+        // still be released.
+        let source = tempdir("src-fail");
+        fs::create_dir_all(source.join("tree")).unwrap();
+        fs::write(source.join("tree/a.txt"), b"alpha").unwrap();
+        let stage = tempdir("stage-fail");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut hold = ScriptedHold {
+            grant: true,
+            log: log.clone(),
+            marker: source.join("held.marker"),
+            remove_on_grant: Some(source.join("tree")),
+        };
+        let mut ids = || [7; 16];
+        let the_plan = plan(WriterInteraction::QuiesceRequired);
+        let reference_plan =
+            plan_manifest_references(&[(&the_plan, CaptureRoots::data(&source))], None).unwrap();
+        let result = staging(&stage).capture_filetrees_uncommitted_with_reference_plan(
+            &the_plan,
+            CaptureRoots::data(&source),
+            &mut ids,
+            None,
+            &reference_plan,
+            CaptureHoldContext {
+                hold: &mut hold,
+                capture_id: "cap-2",
+            },
+        );
+        result.expect_err("a vanished root fails the walk");
+        let log = log.lock().unwrap().clone();
+        assert_eq!(
+            log.last().map(String::as_str),
+            Some("release owner h-1"),
+            "{log:?}"
+        );
+    }
+
+    #[test]
+    fn the_default_hold_refuses_so_an_unwired_caller_cannot_capture_live() {
+        let out = NoCaptureHold.hold("m", "m/e", "cap", CAPTURE_HOLD_DEADLINE);
+        assert!(matches!(out, HoldOutcome::Refused { .. }));
     }
 }

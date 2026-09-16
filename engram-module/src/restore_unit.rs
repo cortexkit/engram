@@ -35,7 +35,7 @@ struct ResolvedParticipant {
 }
 
 #[derive(Debug)]
-enum OwnerWireError {
+pub(crate) enum OwnerWireError {
     Transport(String),
 }
 
@@ -422,6 +422,47 @@ async fn call_owner_wire(
     project_root: &Path,
     params: Value,
 ) -> Result<OwnerReply, OwnerWireError> {
+    let identity = BindIdentity {
+        project_root: project_root.to_path_buf(),
+        harness: "engram-restore-unit".into(),
+        session: unit_id.into(),
+    };
+    match call_owner_method(
+        connection_file_path,
+        module,
+        identity,
+        OWNER_IMPORT_OP,
+        params,
+    )
+    .await?
+    {
+        Err(error) => {
+            if let Some(reply) = refusal_for_error(module, &error) {
+                return Ok(reply);
+            }
+            Err(OwnerWireError::Transport(format!(
+                "owner rejected import_unit: {}: {}",
+                error.code, error.message
+            )))
+        }
+        Ok(body) => parse_owner_response(module, &body).map_err(|error| {
+            OwnerWireError::Transport(format!("owner envelope rejected: {error}"))
+        }),
+    }
+}
+
+/// One management-surface call to an owner module over a fresh connection:
+/// `Ok(Ok(body))` is the owner's response, `Ok(Err(error))` the owner's own
+/// typed error frame, `Err` a transport or routing failure. Shared by the
+/// restore-unit import and the capture-hold bracket, which differ only in
+/// method, params and what they make of the reply.
+pub(crate) async fn call_owner_method(
+    connection_file_path: &Path,
+    module: &str,
+    identity: BindIdentity,
+    method: &str,
+    params: Value,
+) -> Result<Result<Value, ErrorBody>, OwnerWireError> {
     let connection = connection_file::read(connection_file_path)
         .map_err(|error| OwnerWireError::Transport(format!("read connection file: {error}")))?;
     let endpoint = connection
@@ -434,12 +475,6 @@ async fn call_owner_wire(
     authenticate_client(&mut stream, &connection, std::time::Duration::from_secs(2))
         .await
         .map_err(|error| OwnerWireError::Transport(format!("authenticate to subc: {error}")))?;
-
-    let identity = BindIdentity {
-        project_root: project_root.to_path_buf(),
-        harness: "engram-restore-unit".into(),
-        session: unit_id.into(),
-    };
     let consumer_identity = match (
         std::env::var(subc_protocol::SUBC_MODULE_ID_ENV).ok(),
         std::env::var(subc_protocol::SUBC_LAUNCH_NONCE_ENV).ok(),
@@ -499,7 +534,7 @@ async fn call_owner_wire(
         as u32;
 
     let request_corr = 2u64;
-    let request = json!({"method": OWNER_IMPORT_OP, "params": params});
+    let request = json!({"method": method, "params": params});
     let frame = Frame::build(
         FrameType::Request,
         Flags::new(false, Priority::Interactive, false),
@@ -518,19 +553,12 @@ async fn call_owner_wire(
         let error: ErrorBody = serde_json::from_slice(&response.body).map_err(|parse| {
             OwnerWireError::Transport(format!("owner error is malformed: {parse}"))
         })?;
-        if let Some(reply) = refusal_for_error(module, &error) {
-            return Ok(reply);
-        }
-        return Err(OwnerWireError::Transport(format!(
-            "owner rejected import_unit: {}: {}",
-            error.code, error.message
-        )));
+        return Ok(Err(error));
     }
     let body: Value = serde_json::from_slice(&response.body).map_err(|error| {
         OwnerWireError::Transport(format!("owner response is malformed: {error}"))
     })?;
-    parse_owner_response(module, &body)
-        .map_err(|error| OwnerWireError::Transport(format!("owner envelope rejected: {error}")))
+    Ok(Ok(body))
 }
 
 /// Execute a unit restore after the caller has verified and opened the
