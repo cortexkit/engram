@@ -13736,7 +13736,7 @@ where
 async fn capture_scheduler_tick_with_evaluation(
     state: Arc<EngramState>,
     inputs: &engram_core::scheduler::SchedulerInputs,
-    q_due: bool,
+    q_pass: Option<serde_json::Value>,
     upload_progress: &mut StagedUploadProgress,
     capture: Option<PreparedSchedulerCapture>,
 ) {
@@ -13772,10 +13772,23 @@ async fn capture_scheduler_tick_with_evaluation(
                 state.refresh_health_cache();
                 return;
             }
+            // The mint builds a blocking reqwest client whose runtime must be
+            // created and dropped on the blocking pool: on a current-thread
+            // runtime (every #[tokio::test]) doing it here panics, and on the
+            // daemon's multi-thread runtime it merely blocks a worker.
+            // Read the cloud target from the same params the drain's
+            // `can_publish` check reads (the scheduler's), not from an empty
+            // value that silently falls back to the config file: the two
+            // checks must answer about the same cloud.
             let upload = network_upload
-                && cloud_target(&json!({}))
-                    .zip(state.enrollment())
-                    .is_some_and(|(target, ks)| target.ensure_worker_token(&ks).is_ok());
+                && match cloud_target(&params).zip(state.enrollment()) {
+                    Some((target, ks)) => {
+                        tokio::task::spawn_blocking(move || target.ensure_worker_token(&ks).is_ok())
+                            .await
+                            .unwrap_or(false)
+                    }
+                    None => false,
+                };
             if !upload {
                 params["stageOnly"] = json!(true);
             }
@@ -13789,25 +13802,6 @@ async fn capture_scheduler_tick_with_evaluation(
                         "engram scheduler: capture ok (generation {}, published {})",
                         r["generation"], r["published"]
                     );
-                    if q_due
-                        && r["published"] == true
-                        && upload
-                        && cloud_target(&json!({"phase":"q"})).is_some()
-                    {
-                        let state = Arc::clone(&state);
-                        let _ = tokio::task::spawn_blocking({
-                            let state = Arc::clone(&state);
-                            move || {
-                                state.gc_run(&json!({"phase":"q"}), GcPreviewWalkOwner::Scheduler)
-                            }
-                        })
-                        .await;
-                        let _ = tokio::task::spawn_blocking({
-                            let state = Arc::clone(&state);
-                            move || state.retire(&json!({"phase":"q"}))
-                        })
-                        .await;
-                    }
                 }
                 Ok(Err((code, msg))) if code == "busy" => {
                     let _ = msg; // manual run in flight — next tick retries
@@ -13827,6 +13821,57 @@ async fn capture_scheduler_tick_with_evaluation(
         engram_core::scheduler::Decision::RunIncrements
         | engram_core::scheduler::Decision::Idle => {}
     }
+    // The quarantine pass (chunk GC plan + manifest retirement, phase Q) runs
+    // on its own cadence, after whatever capture this tick did and regardless
+    // of how that capture ended. It used to run only inside a successful,
+    // published capture, which chained reclamation behind publication: once
+    // the account hit its quota, publishing was refused, so the pass never
+    // ran, so nothing was ever quarantined, so nothing could ever be deleted
+    // to make room — a wall that could only be climbed by raising the quota.
+    // Quarantine frees no bytes by itself, but it starts the grace clock that
+    // the D pass (which already runs every tick) deletes against.
+    if let Some(params) = q_pass {
+        run_scheduler_q_pass(&state, inputs, params).await;
+    }
+}
+
+/// Phase Q on the scheduler's clock: needs an upload-admitting network and a
+/// worker token, nothing else. Refusals inside (`busy`, an inventory still
+/// walking, no retention window) are the passes' own and are logged by them.
+async fn run_scheduler_q_pass(
+    state: &Arc<EngramState>,
+    inputs: &engram_core::scheduler::SchedulerInputs,
+    mut params: serde_json::Value,
+) {
+    params["phase"] = json!("q");
+    if !matches!(
+        engram_core::scheduler::upload_gate(inputs),
+        engram_core::scheduler::UploadGate::Upload
+    ) {
+        return;
+    }
+    let Some((target, ks)) = cloud_target(&params).zip(state.enrollment()) else {
+        return;
+    };
+    // CloudTarget owns a blocking reqwest runtime: mint and drop it on the
+    // blocking pool, never on this async task.
+    let minted = tokio::task::spawn_blocking(move || target.ensure_worker_token(&ks).is_ok())
+        .await
+        .unwrap_or(false);
+    if !minted {
+        return;
+    }
+    let gc_params = params.clone();
+    let _ = tokio::task::spawn_blocking({
+        let state = Arc::clone(state);
+        move || state.gc_run(&gc_params, GcPreviewWalkOwner::Scheduler)
+    })
+    .await;
+    let _ = tokio::task::spawn_blocking({
+        let state = Arc::clone(state);
+        move || state.retire(&params)
+    })
+    .await;
 }
 
 #[cfg(test)]
@@ -13840,7 +13885,13 @@ async fn capture_scheduler_tick<F>(
     F: FnOnce(bool) -> serde_json::Value,
 {
     let capture = prepare_scheduler_capture(&state, inputs, capture_params);
-    capture_scheduler_tick_with_evaluation(state, inputs, q_due, upload_progress, capture).await;
+    let q_pass = q_due.then(|| {
+        capture
+            .as_ref()
+            .map(|prepared| prepared.params.clone())
+            .unwrap_or_else(|| json!({}))
+    });
+    capture_scheduler_tick_with_evaluation(state, inputs, q_pass, upload_progress, capture).await;
 }
 
 fn gc_preview_walk_due(
@@ -14320,7 +14371,7 @@ async fn scheduler_loop_with_params(
         capture_scheduler_tick_with_evaluation(
             Arc::clone(&state),
             &inputs,
-            q_due,
+            q_due.then(|| scheduler_params.clone()),
             &mut upload_progress,
             prepared_capture,
         )
@@ -25867,6 +25918,109 @@ mod tests {
                 .rows
                 .is_empty(),
             "cloud-held normal manifest must warm a populated map"
+        );
+
+        drop(cloud);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    /// The quarantine pass must not be chained behind a successful, published
+    /// capture: on an account at its quota every publish is refused, and a pass
+    /// that only ran after a landed publish could never start the grace clock
+    /// that frees space. Three arms: a tick whose publish is refused with 409
+    /// still runs the pass; a tick that is not due for one does not; and the
+    /// pass never runs on a metered network.
+    #[tokio::test]
+    async fn the_quarantine_pass_runs_on_its_own_cadence_even_when_publish_is_refused() {
+        let (path, state, source, descriptor) = backup_test_fixture();
+        let ks = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![ks.genesis_wire.clone()]);
+        cloud.reject_operation(
+            engram_core::signed_req::Operation::ObjectReserve as u8,
+            409,
+            "quota exceeded",
+        );
+        let state = Arc::new(state);
+        let gc_acquisitions = |state: &EngramState| {
+            state
+                .run_acquisitions
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|kind| **kind == RunKind::GarbageCollection)
+                .count()
+        };
+        let upload_inputs = engram_core::scheduler::SchedulerInputs {
+            network_metered: false,
+            ..due_capture_inputs()
+        };
+        let params = {
+            let mut params = cloud.params();
+            params["descriptorPath"] = json!(descriptor);
+            params["sourceRoot"] = json!(source);
+            params
+        };
+
+        // Arm 1: publish refused (409 at reserve), pass due -> the pass runs.
+        state.run_acquisitions.lock().unwrap().clear();
+        let mut upload_progress = StagedUploadProgress::default();
+        let tick_params = params.clone();
+        capture_scheduler_tick(
+            Arc::clone(&state),
+            &upload_inputs,
+            true,
+            &mut upload_progress,
+            move |_| tick_params,
+        )
+        .await;
+        let attempt = state
+            .store
+            .as_ref()
+            .unwrap()
+            .capture_attempt()
+            .unwrap()
+            .unwrap();
+        assert!(
+            attempt
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("quota exceeded")),
+            "precondition: the capture's publish must have been refused, got {attempt:?}"
+        );
+        assert!(
+            gc_acquisitions(&state) >= 1,
+            "the quarantine pass must run although the publish was refused"
+        );
+
+        // Arm 2: same tick shape, pass not due -> no GC acquisition.
+        state.run_acquisitions.lock().unwrap().clear();
+        let tick_params = params.clone();
+        capture_scheduler_tick(
+            Arc::clone(&state),
+            &upload_inputs,
+            false,
+            &mut upload_progress,
+            move |_| tick_params,
+        )
+        .await;
+        assert_eq!(gc_acquisitions(&state), 0, "not due means no pass");
+
+        // Arm 3: due, but the network is metered -> the pass must not upload.
+        state.run_acquisitions.lock().unwrap().clear();
+        let tick_params = params.clone();
+        capture_scheduler_tick(
+            Arc::clone(&state),
+            &due_capture_inputs(),
+            true,
+            &mut upload_progress,
+            move |_| tick_params,
+        )
+        .await;
+        assert_eq!(
+            gc_acquisitions(&state),
+            0,
+            "a metered network gates the pass"
         );
 
         drop(cloud);
