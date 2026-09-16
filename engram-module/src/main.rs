@@ -13853,6 +13853,24 @@ async fn run_scheduler_q_pass(
     let Some((target, ks)) = cloud_target(&params).zip(state.enrollment()) else {
         return;
     };
+    // A Q pass takes a GC lease, and lease acquisition rolls the sweep epoch,
+    // which invalidates any inventory walk banked under the old epoch. Running
+    // Q while the D walk is mid-flight would restart that walk every time Q is
+    // due and never let it complete; so Q waits for the window between walks.
+    // On a large account that window arrives after every completed walk
+    // (hours), so the pass is bounded, not starved.
+    let walk_in_progress = state
+        .store
+        .as_ref()
+        .and_then(|store| store.gc_preview_walk().ok().flatten())
+        .is_some();
+    if walk_in_progress {
+        eprintln!(
+            "engram scheduler: quarantine pass deferred -- an inventory walk is in progress and \
+             the pass's lease would restart it; retrying once the walk completes"
+        );
+        return;
+    }
     // CloudTarget owns a blocking reqwest runtime: mint and drop it on the
     // blocking pool, never on this async task.
     let minted = tokio::task::spawn_blocking(move || target.ensure_worker_token(&ks).is_ok())
@@ -26021,6 +26039,45 @@ mod tests {
             gc_acquisitions(&state),
             0,
             "a metered network gates the pass"
+        );
+
+        // Arm 4: due and uploadable, but an inventory walk is banked -> the
+        // pass defers, because its lease would roll the epoch that walk is
+        // bound to and restart it.
+        state
+            .store
+            .as_ref()
+            .unwrap()
+            .append_gc_preview_page(
+                &engram_store::GcPreviewWalkRow {
+                    owner: GcPreviewWalkOwner::Scheduler.label().into(),
+                    sweep_epoch: 14,
+                    snapshot_digest: [0x11; 32],
+                    next_cursor: Some([0xAB; 16]),
+                    previous_page_digest: [0x22; 32],
+                    pages_fetched: 1,
+                    rows_fetched: 256,
+                    elapsed_ms: 1_000,
+                    updated_at_ms: 1_786_407_273_581,
+                },
+                b"{\"rows\":[]}",
+                None,
+            )
+            .unwrap();
+        state.run_acquisitions.lock().unwrap().clear();
+        let tick_params = params.clone();
+        capture_scheduler_tick(
+            Arc::clone(&state),
+            &upload_inputs,
+            true,
+            &mut upload_progress,
+            move |_| tick_params,
+        )
+        .await;
+        assert_eq!(
+            gc_acquisitions(&state),
+            0,
+            "a banked inventory walk defers the pass"
         );
 
         drop(cloud);
