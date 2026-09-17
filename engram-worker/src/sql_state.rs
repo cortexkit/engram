@@ -1,3 +1,4 @@
+use crate::account_do::rows_sql;
 use crate::metering::{
     self, MeterDelta, StorageFoldState, UsageFactKind, UsageFactRow, UsageResource,
 };
@@ -30,6 +31,7 @@ use engram_core::control::{
     record_from_bytes, record_hash, verify_chain, ControlRecord, RosterFold, RosterState,
 };
 use engram_core::signed_req::SignedReq;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2656,6 +2658,32 @@ fn account_state_roster(records: &[ControlRecord]) -> Result<Option<RosterState>
     }
 }
 
+/// Fetches typed account-state rows through either raw or request-counted SQL.
+pub trait StateReadSql {
+    fn rows<T: DeserializeOwned>(&self, sql: &str, params: &[rows_sql::SqlParam])
+        -> Result<Vec<T>>;
+}
+
+impl StateReadSql for SqlStorage {
+    fn rows<T: DeserializeOwned>(
+        &self,
+        sql: &str,
+        params: &[rows_sql::SqlParam],
+    ) -> Result<Vec<T>> {
+        let params = if params.is_empty() {
+            None
+        } else {
+            Some(
+                params
+                    .iter()
+                    .map(rows_sql::SqlParam::to_storage_value)
+                    .collect(),
+            )
+        };
+        self.exec(sql, params)?.to_array()
+    }
+}
+
 /// Read every value served by the account state route from its narrow SQL
 /// projection. Keep this complete source list in sync with
 /// `account_state_payload`:
@@ -2673,18 +2701,22 @@ fn account_state_roster(records: &[ControlRecord]) -> Result<Option<RosterState>
 ///   `unresolved_authorizations`.
 ///
 /// The object read is bounded by the quarantine index; this path never hydrates
-/// or clones the full object map.
-pub fn read_account_state(state: &State) -> Result<AccountStateRead> {
+/// or clones the full object map. Native tests use a schema marker because a
+/// Workers `SqlStorage` can only be constructed inside the wasm runtime; wasm
+/// callers always prepare the schema on the raw handle before reading rows.
+pub fn read_account_state_with<R: StateReadSql>(
+    #[cfg(target_arch = "wasm32")] schema: &SqlStorage,
+    #[cfg(not(target_arch = "wasm32"))] _schema: &impl Sized,
+    reader: &R,
+) -> Result<AccountStateRead> {
     reset_load_rows();
-    let sql = state.storage().sql();
-    prepare_narrow_schema(&sql)?;
+    #[cfg(target_arch = "wasm32")]
+    prepare_narrow_schema(schema)?;
 
-    let register_rows: Vec<AccountStateRegisterSqlRow> = sql
-        .exec(
-            "SELECT CAST(json_extract(payload,'$.account_generation') AS INTEGER) AS account_generation,CAST(json_extract(payload,'$.quota_bytes') AS TEXT) AS quota_bytes,CAST(json_extract(payload,'$.used_bytes') AS TEXT) AS used_bytes,CAST(json_extract(payload,'$.sweep.current_plan') AS TEXT) AS current_plan,CAST(json_extract(payload,'$.reseed_inventory_pending') AS INTEGER) AS reseed_inventory_pending,COALESCE(CAST(json_extract(payload,'$.session_index_incomplete') AS INTEGER),0) AS session_index_incomplete,COALESCE(CAST(json_extract(payload,'$.session_roots_attested') AS TEXT),'[]') AS session_roots_attested,COALESCE(CAST(json_extract(payload,'$.session_roots_attest_info') AS TEXT),'[]') AS session_roots_attest_info,COALESCE(CAST(json_extract(payload,'$.unresolved_authorizations') AS TEXT),'[]') AS unresolved_authorizations,COALESCE(CAST(json_extract(payload,'$.retention_n') AS INTEGER),1) AS retention_n,COALESCE(CAST(json_extract(payload,'$.retention_migration_pending') AS INTEGER),0) AS retention_migration_pending,COALESCE(CAST(json_extract(payload,'$.migration_pending_devices') AS TEXT),'[]') AS migration_pending_devices,COALESCE(CAST(json_extract(payload,'$.registry_incomplete') AS TEXT),'[]') AS registry_incomplete FROM registers WHERE id=1",
-            None,
-        )?
-        .to_array()?;
+    let register_rows: Vec<AccountStateRegisterSqlRow> = reader.rows(
+        "SELECT CAST(json_extract(payload,'$.account_generation') AS INTEGER) AS account_generation,CAST(json_extract(payload,'$.quota_bytes') AS TEXT) AS quota_bytes,CAST(json_extract(payload,'$.used_bytes') AS TEXT) AS used_bytes,CAST(json_extract(payload,'$.sweep.current_plan') AS TEXT) AS current_plan,CAST(json_extract(payload,'$.reseed_inventory_pending') AS INTEGER) AS reseed_inventory_pending,COALESCE(CAST(json_extract(payload,'$.session_index_incomplete') AS INTEGER),0) AS session_index_incomplete,COALESCE(CAST(json_extract(payload,'$.session_roots_attested') AS TEXT),'[]') AS session_roots_attested,COALESCE(CAST(json_extract(payload,'$.session_roots_attest_info') AS TEXT),'[]') AS session_roots_attest_info,COALESCE(CAST(json_extract(payload,'$.unresolved_authorizations') AS TEXT),'[]') AS unresolved_authorizations,COALESCE(CAST(json_extract(payload,'$.retention_n') AS INTEGER),1) AS retention_n,COALESCE(CAST(json_extract(payload,'$.retention_migration_pending') AS INTEGER),0) AS retention_migration_pending,COALESCE(CAST(json_extract(payload,'$.migration_pending_devices') AS TEXT),'[]') AS migration_pending_devices,COALESCE(CAST(json_extract(payload,'$.registry_incomplete') AS TEXT),'[]') AS registry_incomplete FROM registers WHERE id=1",
+        &[],
+    )?;
     let register_row_count = register_rows.len();
     let mut registers = register_rows
         .into_iter()
@@ -2693,12 +2725,10 @@ pub fn read_account_state(state: &State) -> Result<AccountStateRead> {
         .transpose()?
         .unwrap_or_default();
 
-    let chain_rows: Vec<ChainSqlRow> = sql
-        .exec(
-            "SELECT seq,wire,committed_at_ms FROM control_chain ORDER BY seq",
-            None,
-        )?
-        .to_array()?;
+    let chain_rows: Vec<ChainSqlRow> = reader.rows(
+        "SELECT seq,wire,committed_at_ms FROM control_chain ORDER BY seq",
+        &[],
+    )?;
     let chain_row_count = chain_rows.len();
     let mut control_records = Vec::with_capacity(chain_rows.len());
     for row in chain_rows {
@@ -2713,12 +2743,10 @@ pub fn read_account_state(state: &State) -> Result<AccountStateRead> {
     let roster = account_state_roster(&control_records)?;
     let account_id = roster.as_ref().map(|roster| roster.account_id);
 
-    let head_rows: Vec<HeadSqlRow> = sql
-        .exec(
-            "SELECT device_pseudonym,object_id,commit_hash,key_epoch,encoding_id,closure_complete FROM heads",
-            None,
-        )?
-        .to_array()?;
+    let head_rows: Vec<HeadSqlRow> = reader.rows(
+        "SELECT device_pseudonym,object_id,commit_hash,key_epoch,encoding_id,closure_complete FROM heads",
+        &[],
+    )?;
     let head_row_count = head_rows.len();
     let mut heads = BTreeMap::new();
     for row in head_rows {
@@ -2736,12 +2764,10 @@ pub fn read_account_state(state: &State) -> Result<AccountStateRead> {
     // Bounded, index-backed reads of active lifecycle rows are safe here. The
     // expensive operation is hydrating or cloning every object, not selecting
     // the small state IN (2,3) population through objects_by_state.
-    let quarantine_rows: Vec<QuarantineSqlRow> = sql
-        .exec(
-            "SELECT object_id,object_type,state,quarantined_at_ms,q_plan_digest FROM objects WHERE state IN (2,3) ORDER BY object_id",
-            None,
-        )?
-        .to_array()?;
+    let quarantine_rows: Vec<QuarantineSqlRow> = reader.rows(
+        "SELECT object_id,object_type,state,quarantined_at_ms,q_plan_digest FROM objects WHERE state IN (2,3) ORDER BY object_id",
+        &[],
+    )?;
     let quarantine_row_count = quarantine_rows.len();
     let mut quarantines = Vec::with_capacity(quarantine_rows.len());
     for row in quarantine_rows {
@@ -2766,12 +2792,11 @@ pub fn read_account_state(state: &State) -> Result<AccountStateRead> {
             // the previous code borrowed whatever plan was loaded and emitted
             // zeroes when none was, which reads as a plan digest.
             3 => {
-                let token: Option<DeleteTokenSqlRow> = sql
-                    .exec(
+                let token: Option<DeleteTokenSqlRow> = reader
+                    .rows(
                         "SELECT token FROM pending_r2_delete WHERE object_id=?",
-                        Some(vec![object_id.to_vec().into()]),
+                        &[rows_sql::SqlParam::Blob(object_id.to_vec())],
                     )?
-                    .to_array()?
                     .into_iter()
                     .next();
                 let delete_token = match token {
@@ -2785,12 +2810,10 @@ pub fn read_account_state(state: &State) -> Result<AccountStateRead> {
         quarantines.push(quarantine);
     }
 
-    let session_rows: Vec<SessionIndexSqlRow> = sql
-        .exec(
-            "SELECT session_ref,registered_at_generation,state,terminal_root,last_settled_token_seq FROM session_index",
-            None,
-        )?
-        .to_array()?;
+    let session_rows: Vec<SessionIndexSqlRow> = reader.rows(
+        "SELECT session_ref,registered_at_generation,state,terminal_root,last_settled_token_seq FROM session_index",
+        &[],
+    )?;
     let session_row_count = session_rows.len();
     let mut session_index = BTreeMap::new();
     for row in session_rows {
@@ -2824,9 +2847,8 @@ pub fn read_account_state(state: &State) -> Result<AccountStateRead> {
         );
     }
 
-    let pending_rows: Vec<SessionReseedSqlRow> = sql
-        .exec("SELECT session_ref FROM session_reseed_unacked", None)?
-        .to_array()?;
+    let pending_rows: Vec<SessionReseedSqlRow> =
+        reader.rows("SELECT session_ref FROM session_reseed_unacked", &[])?;
     let pending_row_count = pending_rows.len();
     let pending_session_reseed: BTreeSet<[u8; 16]> = pending_rows
         .into_iter()
@@ -2840,22 +2862,22 @@ pub fn read_account_state(state: &State) -> Result<AccountStateRead> {
         return Err(err("pending session reseed state is inconsistent"));
     }
 
-    let counts: AccountStateCountSqlRow = sql
-        .exec(
+    let counts: AccountStateCountSqlRow = reader
+        .rows(
             "SELECT (SELECT COUNT(*) FROM pending_r2_delete) AS pending_r2_deletes,(SELECT COUNT(*) FROM generation_registry) AS registry_entries,(SELECT COUNT(*) FROM generation_registry WHERE state=1) AS retirement_eligible,(SELECT COUNT(*) FROM generation_registry WHERE state=2) AS retirement_quarantined,(SELECT COUNT(*) FROM delete_attribution) AS retirement_deletes_pending,(SELECT COUNT(*) FROM generation_registry WHERE state NOT IN (0,1,2,3,4)) AS invalid_registry_entries",
-            None,
+            &[],
         )?
-        .one()?;
+        .into_iter()
+        .next()
+        .ok_or_else(|| err("account state count query returned no row"))?;
     if counts.invalid_registry_entries != 0 {
         return Err(err("unknown generation registry lifecycle"));
     }
 
-    let incomplete_rows: Vec<DeviceSqlRow> = sql
-        .exec(
-            "SELECT device_pseudonym FROM (SELECT DISTINCT da.device_pseudonym AS device_pseudonym FROM delete_attribution da LEFT JOIN objects o ON o.object_id=da.object_id AND o.state=3 LEFT JOIN pending_r2_delete p ON p.object_id=da.object_id LEFT JOIN generation_registry g ON g.device_pseudonym=da.device_pseudonym AND g.rank=da.rank AND g.state=3 WHERE o.object_id IS NULL OR p.object_id IS NULL OR g.device_pseudonym IS NULL UNION SELECT g.device_pseudonym AS device_pseudonym FROM generation_registry g WHERE g.state=3 AND g.delete_completion IS NOT NULL AND g.delete_completion != (SELECT COUNT(*) FROM delete_attribution da WHERE da.device_pseudonym=g.device_pseudonym AND da.rank=g.rank)) ORDER BY device_pseudonym",
-            None,
-        )?
-        .to_array()?;
+    let incomplete_rows: Vec<DeviceSqlRow> = reader.rows(
+        "SELECT device_pseudonym FROM (SELECT DISTINCT da.device_pseudonym AS device_pseudonym FROM delete_attribution da LEFT JOIN objects o ON o.object_id=da.object_id AND o.state=3 LEFT JOIN pending_r2_delete p ON p.object_id=da.object_id LEFT JOIN generation_registry g ON g.device_pseudonym=da.device_pseudonym AND g.rank=da.rank AND g.state=3 WHERE o.object_id IS NULL OR p.object_id IS NULL OR g.device_pseudonym IS NULL UNION SELECT g.device_pseudonym AS device_pseudonym FROM generation_registry g WHERE g.state=3 AND g.delete_completion IS NOT NULL AND g.delete_completion != (SELECT COUNT(*) FROM delete_attribution da WHERE da.device_pseudonym=g.device_pseudonym AND da.rank=g.rank)) ORDER BY device_pseudonym",
+        &[],
+    )?;
     let incomplete_row_count = incomplete_rows.len();
     for row in incomplete_rows {
         registers.registry_incomplete.insert(id(
@@ -2928,6 +2950,11 @@ pub fn read_account_state(state: &State) -> Result<AccountStateRead> {
         session_index,
         unresolved_authorizations: registers.unresolved_authorizations,
     })
+}
+
+pub fn read_account_state(state: &State) -> Result<AccountStateRead> {
+    let sql = state.storage().sql();
+    read_account_state_with(&sql, &sql)
 }
 
 #[cfg(test)]

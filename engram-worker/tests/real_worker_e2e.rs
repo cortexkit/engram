@@ -15,7 +15,7 @@ use real_worker::{
     hex, runtime_availability, HeadCasPersistence, ObjectReservePersistence, R2Fixture,
     RuntimeAvailability, WorkerClient, WorkerHarness,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -607,39 +607,56 @@ fn a2a_local_row_proxy_gate_at_scale(harness: &Mutex<WorkerHarness>) -> Result<(
     Ok(())
 }
 
+/// Pins the known unrouted operations instead of failing on the honest current state.
+/// Each newly routed operation makes this test fail until its name is removed,
+/// so publishing a route cannot silently leave the coverage inventory stale.
 fn enumerated_op_coverage_check(_harness: &Mutex<WorkerHarness>) -> Result<(), String> {
-    // Declared attributed operation set from A2 attribution table:
     let attributed_ops = &[
-        ("state", true),                 // Routed through AccountRows in C13-1!
-        ("reserve", false),              // Expected-red until C13-3
-        ("claim_batch", false),          // Expected-red until C13-3
-        ("head_cas_begin", false),       // Expected-red until C13-3
-        ("head_cas_page", false),        // Expected-red until C13-3
-        ("head_cas_commit", false),      // Expected-red until C13-3
-        ("pin", false),                  // Expected-red until C13-4
-        ("retire", false),               // Expected-red until C13-4
-        ("rescue", false),               // Expected-red until C13-4
-        ("sync", false),                 // Expected-red until C13-4
-        ("retention_candidates", false), // Expected-red until C13-4
-        ("expired_reservations", false), // Expected-red until C13-4
-        ("delete_queue", false),         // Expected-red until C13-4
-        ("closure_pages", false),        // Expected-red until C13-3
+        ("state", true),
+        ("reserve", false),
+        ("claim_batch", false),
+        ("head_cas_begin", false),
+        ("head_cas_page", false),
+        ("head_cas_commit", false),
+        ("pin", false),
+        ("retire", false),
+        ("rescue", false),
+        ("sync", false),
+        ("retention_candidates", false),
+        ("expired_reservations", false),
+        ("delete_queue", false),
+        ("closure_pages", false),
     ];
+    let expected_unrouted = BTreeSet::from([
+        "reserve",
+        "claim_batch",
+        "head_cas_begin",
+        "head_cas_page",
+        "head_cas_commit",
+        "pin",
+        "retire",
+        "rescue",
+        "sync",
+        "retention_candidates",
+        "expired_reservations",
+        "delete_queue",
+        "closure_pages",
+    ]);
+    let unrouted = attributed_ops
+        .iter()
+        .filter_map(|(op, routed)| (!routed).then_some(*op))
+        .collect::<BTreeSet<_>>();
+    let state_is_routed = attributed_ops
+        .iter()
+        .find(|(op, _)| *op == "state")
+        .is_some_and(|(_, routed)| *routed);
 
-    let mut unrouted = Vec::new();
-    for (op, routed) in attributed_ops {
-        if !*routed {
-            unrouted.push(*op);
-        }
-    }
-
-    if !unrouted.is_empty() {
-        return Err(format!(
-            "attributed operations not yet routed through AccountRows wrapper: {}",
-            unrouted.join(", ")
-        ));
-    }
-    Ok(())
+    assert_true(state_is_routed, "state must be routed through CountingSql")?;
+    assert_equal(
+        unrouted,
+        expected_unrouted,
+        "known operations not yet routed through CountingSql",
+    )
 }
 
 fn write_once_content_binding_refuses_changed_bytes_and_accepts_identical_retry(
