@@ -307,3 +307,107 @@ fn publish_client_builder_uses_the_closed_named_operation_set() {
         ObjectType::PageMap as u8
     );
 }
+
+#[test]
+fn reservation_pin_path_refuses_a_non_closure_member_type() {
+    use ed25519_dalek::SigningKey;
+    use engram_core::cloud::gateway::{Gateway, GatewayHydration, GatewayOk, GatewayState};
+    use engram_core::control::{
+        bmk_commitment, record_hash, record_to_bytes, sign_record, RecordBody,
+    };
+
+    let device = SigningKey::from_bytes(&[0x51; 32]);
+    let genesis = sign_record(
+        [0; 32],
+        0,
+        &device,
+        RecordBody::Genesis {
+            account_id: [0x52; 16],
+            keyset_id: [0x53; 16],
+            device_pseudonym: [0x54; 16],
+            recovery_authority_pubkey: SigningKey::from_bytes(&[0x55; 32])
+                .verifying_key()
+                .to_bytes(),
+            bmk_commitment: bmk_commitment(&[0x53; 16], 0, &[0x56; 32]),
+            wrapper_locator: [0x57; 32],
+            ts: 1,
+        },
+    );
+    let mut gateway = Gateway::load(GatewayState::from_hydration(GatewayHydration {
+        quota_bytes: 1 << 30,
+        ..Default::default()
+    }))
+    .unwrap();
+    let genesis_context = engram_core::client_ops::OpContext {
+        account_id: [0x52; 16],
+        control_head: [0; 32],
+        account_generation: 0,
+        expiry_do_ms: 10_000,
+    };
+    let genesis_wire = engram_core::client_ops::genesis_create(
+        &device,
+        &genesis_context,
+        record_to_bytes(&genesis),
+        [0x58; 24],
+    );
+    assert!(matches!(
+        gateway.process(&genesis_wire, 100),
+        Ok(GatewayOk::GenesisCreated { .. })
+    ));
+
+    let control_head = record_hash(&genesis);
+    let context = engram_core::client_ops::OpContext {
+        account_id: [0x52; 16],
+        control_head,
+        account_generation: 0,
+        expiry_do_ms: 10_000,
+    };
+    let archive_id = [0x59; 16];
+    let first_pub = [0x5a; 16];
+    let reserve_archive = engram_core::client_ops::object_reserve(
+        &device,
+        &context,
+        first_pub,
+        0,
+        [0x5b; 32],
+        128,
+        &[],
+        &[archive_id],
+        [0x5c; 24],
+    );
+    assert_eq!(
+        gateway.process(&reserve_archive, 101),
+        Ok(GatewayOk::Reserved)
+    );
+    let archive_binding = UploadBinding {
+        pub_id: Some(first_pub),
+        attempt: 0,
+        object_type: ObjectType::HeaderArchive as u8,
+        bytes: 128,
+        wire_b3: [0x5d; 32],
+    };
+    gateway
+        .put_claim(0, archive_id, archive_binding.clone(), 102)
+        .unwrap();
+    gateway
+        .put_finalize(0, archive_id, &archive_binding, 103)
+        .unwrap();
+
+    let reserve_with_bad_pin = engram_core::client_ops::object_reserve(
+        &device,
+        &context,
+        [0x5e; 16],
+        0,
+        [0x5f; 32],
+        1,
+        &[archive_id],
+        &[],
+        [0x60; 24],
+    );
+    assert_eq!(
+        gateway.process(&reserve_with_bad_pin, 104),
+        Err(GatewayError::Precondition(
+            "reuse pin is not a closure-member type"
+        ))
+    );
+}

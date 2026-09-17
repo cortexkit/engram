@@ -9,6 +9,54 @@ use rows_sql::*;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+fn mint_account_jwt(account_id: [u8; 16]) -> String {
+    use ed25519_dalek::{Signer, SigningKey};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let key = SigningKey::from_bytes(&[0xA5; 32]);
+    let iat = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let header = r#"{"alg":"EdDSA","kid":"engram-real-worker-e2e"}"#;
+    let payload = format!(
+        r#"{{"iss":"https://account.cortexkit.io","aud":"cortexkit-fed","sub":"{}","iat":{iat},"exp":{}}}"#,
+        real_worker::hex(&account_id),
+        iat + 900
+    );
+    let signing_input = format!(
+        "{}.{}",
+        engram_core::jwt::b64url_encode(header.as_bytes()),
+        engram_core::jwt::b64url_encode(payload.as_bytes())
+    );
+    let signature = key.sign(signing_input.as_bytes());
+    format!(
+        "{signing_input}.{}",
+        engram_core::jwt::b64url_encode(&signature.to_bytes())
+    )
+}
+
+fn post_publish(
+    base_url: &str,
+    account_id: [u8; 16],
+    jwt: &str,
+    request: &PublishRequest,
+) -> (u16, String) {
+    let response = reqwest::blocking::Client::new()
+        .post(format!(
+            "{base_url}/account/{}/publish",
+            real_worker::hex(&account_id)
+        ))
+        .bearer_auth(jwt)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(serde_json::to_vec(request).unwrap())
+        .send()
+        .unwrap();
+    let status = response.status().as_u16();
+    let body = response.text().unwrap();
+    (status, body)
+}
+
 fn seed_registers<S: AccountRows>(rows: &mut S) {
     rows.apply(&[Effect::UpdateRegisters(Registers {
         used_bytes: 0,
@@ -189,7 +237,7 @@ fn publish_counter_ceiling_is_identical_for_5k_and_50k_accounts() {
 }
 
 #[test]
-fn local_only_and_unknown_types_refuse_while_page_map_is_a_closure_member() {
+fn publish_local_only_and_unknown_types_refuse_while_page_map_is_a_closure_member() {
     for object_type in [engram_core::envelope::ObjectType::DedupMap as u8, 0xff] {
         let mut rows = MemRows::new();
         seed_registers(&mut rows);
@@ -229,7 +277,7 @@ fn local_only_and_unknown_types_refuse_while_page_map_is_a_closure_member() {
 }
 
 #[test]
-fn closure_refusal_message_is_pinned() {
+fn publish_closure_refusal_message_is_pinned() {
     let mut rows = MemRows::new();
     seed_registers(&mut rows);
     let pub_id = [0x41; 16];
@@ -314,11 +362,12 @@ fn sql_publish_writes_only_through_account_rows_apply() {
     .unwrap();
 
     let statements = backend.statement_log.lock().unwrap();
-    assert!(statements.iter().any(|(sql, _)| sql == "BEGIN TRANSACTION"));
     assert!(statements
         .iter()
         .any(|(sql, _)| sql.starts_with("INSERT OR REPLACE INTO v2_reservations")));
-    assert!(statements.iter().any(|(sql, _)| sql == "COMMIT"));
+    assert!(statements
+        .iter()
+        .all(|(sql, _)| sql != "BEGIN TRANSACTION" && sql != "COMMIT"));
     assert!(
         rows.counting()
             .counters()
@@ -403,6 +452,28 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
     };
     let page_map_wire =
         envelope::seal(&[0x73; 32], &page_map_context, &[0x74; 24], &[0x75; 96]).unwrap();
+    let bad_size_id = [0x69; 16];
+    let bad_size_context = ObjectContext {
+        account_id,
+        keyset_id: [0x72; 16],
+        key_epoch: 0,
+        object_type: ObjectType::PageMap,
+        object_id: bad_size_id,
+        encoding: Encoding::Raw,
+    };
+    let bad_size_wire =
+        envelope::seal(&[0x73; 32], &bad_size_context, &[0x68; 24], &[0x67; 96]).unwrap();
+    let manifest_id = [0x70; 16];
+    let manifest_context = ObjectContext {
+        account_id,
+        keyset_id: [0x72; 16],
+        key_epoch: 0,
+        object_type: ObjectType::Manifest,
+        object_id: manifest_id,
+        encoding: Encoding::Raw,
+    };
+    let manifest_wire =
+        envelope::seal(&[0x73; 32], &manifest_context, &[0x6f; 24], &[0x6e; 96]).unwrap();
     let pub_id = [0x76; 16];
     let reserve_context = engram_core::client_ops::OpContext {
         account_id,
@@ -417,9 +488,9 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
         pub_id,
         0,
         [0x77; 32],
-        page_map_wire.len() as u64,
+        (page_map_wire.len() + manifest_wire.len() + bad_size_wire.len()) as u64,
         &[],
-        &[page_map_id],
+        &[page_map_id, manifest_id, bad_size_id],
         reserve_nonce,
     );
     let reserved = client.post_signed_operation(account_id, reserve).unwrap();
@@ -429,6 +500,24 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
         .put_object(&hex(&page_map_id), &page_map_wire, 0, Some((pub_id, 0)))
         .unwrap();
     assert_eq!(stored.status, 200, "PageMap PUT failed: {}", stored.text());
+    let manifest_stored = client
+        .put_object(&hex(&manifest_id), &manifest_wire, 0, Some((pub_id, 0)))
+        .unwrap();
+    assert_eq!(
+        manifest_stored.status,
+        200,
+        "Manifest PUT failed: {}",
+        manifest_stored.text()
+    );
+    let bad_size_stored = client
+        .put_object(&hex(&bad_size_id), &bad_size_wire, 0, Some((pub_id, 0)))
+        .unwrap();
+    assert_eq!(
+        bad_size_stored.status,
+        200,
+        "mismatch fixture PUT failed: {}",
+        bad_size_stored.text()
+    );
 
     let local_id = [0x78; 16];
     let local_context = ObjectContext {
@@ -445,4 +534,133 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
         .unwrap();
     assert_eq!(refused.status, 400);
     assert_eq!(refused.text(), "local-only object type");
+
+    let account_jwt = mint_account_jwt(account_id);
+    let base_url = harness.base_url();
+    let v2_pub = [0x7b; 16];
+    let (status, body) = post_publish(
+        &base_url,
+        account_id,
+        &account_jwt,
+        &PublishRequest::Reserve {
+            pub_id: v2_pub,
+            bytes: (page_map_wire.len() + manifest_wire.len()) as u64,
+            expires_at: now + 120_000,
+        },
+    );
+    assert_eq!(status, 200, "v2 reserve failed: {body}");
+    let (status, body) = post_publish(
+        &base_url,
+        account_id,
+        &account_jwt,
+        &PublishRequest::ClaimBatch {
+            pub_id: v2_pub,
+            claims: vec![
+                PublishClaim {
+                    object_id: page_map_id,
+                    object_type: ObjectType::PageMap as u8,
+                    wire_len: page_map_wire.len() as u64,
+                    wire_b3: *blake3::hash(&page_map_wire).as_bytes(),
+                },
+                PublishClaim {
+                    object_id: manifest_id,
+                    object_type: ObjectType::Manifest as u8,
+                    wire_len: manifest_wire.len() as u64,
+                    wire_b3: *blake3::hash(&manifest_wire).as_bytes(),
+                },
+            ],
+        },
+    );
+    assert_eq!(status, 200, "v2 claim batch failed: {body}");
+    let (status, body) = post_publish(
+        &base_url,
+        account_id,
+        &account_jwt,
+        &PublishRequest::HeadCasBegin {
+            pub_id: v2_pub,
+            device: pseudonym,
+            rank: 1,
+            manifest_id,
+            expected_manifest_id: None,
+            head_hash: [0x7c; 32],
+        },
+    );
+    assert_eq!(status, 200, "v2 head begin failed: {body}");
+    let (status, body) = post_publish(
+        &base_url,
+        account_id,
+        &account_jwt,
+        &PublishRequest::HeadCasPage {
+            pub_id: v2_pub,
+            object_ids: vec![page_map_id, manifest_id],
+        },
+    );
+    assert_eq!(status, 200, "v2 R2 HEAD page failed: {body}");
+    let (status, body) = post_publish(
+        &base_url,
+        account_id,
+        &account_jwt,
+        &PublishRequest::HeadCasCommit {
+            pub_id: v2_pub,
+            device: pseudonym,
+            rank: 1,
+            manifest_id,
+            head_hash: [0x7c; 32],
+        },
+    );
+    assert_eq!(status, 200, "v2 head commit failed: {body}");
+
+    let mismatched_pub = [0x7d; 16];
+    let mismatched_len = bad_size_wire.len() as u64 + 1;
+    let (status, body) = post_publish(
+        &base_url,
+        account_id,
+        &account_jwt,
+        &PublishRequest::Reserve {
+            pub_id: mismatched_pub,
+            bytes: mismatched_len,
+            expires_at: now + 120_000,
+        },
+    );
+    assert_eq!(status, 200, "mismatch reserve failed: {body}");
+    let (status, body) = post_publish(
+        &base_url,
+        account_id,
+        &account_jwt,
+        &PublishRequest::ClaimBatch {
+            pub_id: mismatched_pub,
+            claims: vec![PublishClaim {
+                object_id: bad_size_id,
+                object_type: ObjectType::PageMap as u8,
+                wire_len: mismatched_len,
+                wire_b3: *blake3::hash(&bad_size_wire).as_bytes(),
+            }],
+        },
+    );
+    assert_eq!(status, 200, "mismatch claim failed: {body}");
+    let (status, body) = post_publish(
+        &base_url,
+        account_id,
+        &account_jwt,
+        &PublishRequest::HeadCasBegin {
+            pub_id: mismatched_pub,
+            device: [0x7e; 16],
+            rank: 1,
+            manifest_id: bad_size_id,
+            expected_manifest_id: None,
+            head_hash: [0x7f; 32],
+        },
+    );
+    assert_eq!(status, 200, "mismatch head begin failed: {body}");
+    let (status, body) = post_publish(
+        &base_url,
+        account_id,
+        &account_jwt,
+        &PublishRequest::HeadCasPage {
+            pub_id: mismatched_pub,
+            object_ids: vec![bad_size_id],
+        },
+    );
+    assert_eq!(status, 409, "mismatched R2 HEAD was accepted: {body}");
+    assert_eq!(body, "upload_unverified");
 }

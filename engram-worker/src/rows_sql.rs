@@ -1176,6 +1176,7 @@ impl<B: SqlBackend> SqlRows<B> {
             "CREATE TABLE IF NOT EXISTS v2_pending (object_id BLOB PRIMARY KEY, pub_id BLOB NOT NULL, object_type INTEGER NOT NULL, wire_len INTEGER NOT NULL, wire_b3 BLOB NOT NULL, state INTEGER NOT NULL)",
             "CREATE INDEX IF NOT EXISTS v2_pending_pub_id ON v2_pending(pub_id, object_id)",
             "CREATE TABLE IF NOT EXISTS v2_reservation_holds (pub_id BLOB NOT NULL, object_id BLOB NOT NULL, kind INTEGER NOT NULL, PRIMARY KEY(pub_id, object_id))",
+            "CREATE TABLE IF NOT EXISTS v2_retired (object_id BLOB PRIMARY KEY, retired_at INTEGER NOT NULL)",
             "CREATE INDEX IF NOT EXISTS v2_holds_object_id ON v2_reservation_holds(object_id, pub_id)",
             "CREATE TABLE IF NOT EXISTS v2_reservations (pub_id BLOB PRIMARY KEY, state INTEGER NOT NULL, bytes INTEGER NOT NULL, unspent_allotment INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_heads (device BLOB PRIMARY KEY, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, head_hash BLOB NOT NULL)",
@@ -1719,7 +1720,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         let _ = self
             .counting
             .query_direct(
-                "SELECT retired_at FROM retired WHERE object_id = ?",
+                "SELECT retired_at FROM v2_retired WHERE object_id = ?",
                 &[SqlParam::Blob(id.to_vec())],
             )
             .map_err(|e| RowsError::Storage(e))?;
@@ -2112,19 +2113,15 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
 
     fn apply(&mut self, effects: &[Effect]) -> R<()> {
         self.ensure_publish_schema()?;
-        self.counting
-            .exec_direct("BEGIN TRANSACTION", &[])
-            .map_err(RowsError::Storage)?;
-        let sql_result = effects
+        // Durable Object SQL synchronously coalesces writes made before the
+        // response output gate. Explicit transaction statements are rejected
+        // by the runtime, so validate the whole batch before issuing writes.
+        let mut validated = self.mem_fallback.clone();
+        validated.apply(effects)?;
+        effects
             .iter()
-            .try_for_each(|effect| self.apply_publish_effect(effect));
-        if let Err(error) = sql_result {
-            let _ = self.counting.exec_direct("ROLLBACK", &[]);
-            return Err(error);
-        }
-        self.counting
-            .exec_direct("COMMIT", &[])
-            .map_err(RowsError::Storage)?;
-        self.mem_fallback.apply(effects)
+            .try_for_each(|effect| self.apply_publish_effect(effect))?;
+        self.mem_fallback = validated;
+        Ok(())
     }
 }
