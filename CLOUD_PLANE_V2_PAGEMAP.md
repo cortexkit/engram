@@ -1,7 +1,8 @@
 # Cloud Plane v2 — PageDb page maps (companion to `CLOUD_PLANE_V2.md` §5)
 
-Draft 4 (panels: ct_…9162b96c6918 on draft 1, ct_…64418a5fa6c0 on draft 2,
-ct_…63ce6dc9c958 on draft 3; every finding and its fold is in the changelog
+Draft 5 (panels: ct_…9162b96c6918 on draft 1, ct_…64418a5fa6c0 on draft 2,
+ct_…63ce6dc9c958 on draft 3, ct_…6113a15308a0 on draft 4 — "no design-
+invalidating blockers remain"; every finding and its fold is in the changelog
 at the end). This section replaces the sentence "Kept unchanged: … PageDb regions"
 in `CLOUD_PLANE_V2.md` §1. Region addressing is DELETED in v2; this is what
 takes its place. Everything here is client-side format; the gateway sees only
@@ -11,8 +12,14 @@ code that names object types today: (a) `ObjectType::PageMap` in
 allowlist — today `is_gc_collectible` = `Chunk | Slab`, and the settlement
 path refuses any other type as a closure member — admits `PageMap`; (c) the
 edge's publication class (`Chunk | Slab | Manifest | HeaderArchive`) admits
-`PageMap` so a PUT carrying a `pub_id` is not refused; (d) the closure
-counts in §4. In v2 terms: the gateway's closure model has one more member
+`PageMap` so a PUT carrying a `pub_id` is not refused; (d) the Durable
+Object's OWN publication-class test in `verify_put_claim_fences`
+(`matches!(object_type, 0..=3)`) — a type appended at 9 would fall into the
+non-publication branch and be refused with a `pub_id` or admitted without
+reservation accounting without one; (e) the three error strings that read
+"not Chunk or Slab typed"; (f) the closure counts in §4. The migration
+allowlist in `verify_register_historical_fences` is deleted with the
+migration in v2. In v2 terms: the gateway's closure model has one more member
 type, and nothing in the settlement, refcount or retention logic branches on
 it.
 
@@ -165,13 +172,15 @@ Daily cost for `context.db` at the measured rate: ~26,000 pages → ~100 slabs
 
 **Capture.** Materialise the PUBLISHED head's map for this entry FIRST (§2;
 from the local cache below, else from map objects in staging or cloud —
-never from slabs), and from it decide the repack selection (§4) before any
-page is read. Then ONE pass over the live file under ONE pager read
-transaction (unchanged — this is the 6 GB/h of reads that cannot be avoided
-without owner cooperation) hashes every page, and copies out of the pager
-image every page that is dirty OR belongs to a selected repack slab. Nothing
-is read from the live file after the transaction ends, so a repacked page is
-the same snapshot as its digest. For each index whose digest differs from the map's row, or lies
+never from slabs), and from it compute liveness (§4) before any page is read. Then, under ONE pager read transaction, TWO sweeps of the live file: sweep
+1 hashes every page (the 6 GB/h of reads that cannot be avoided without
+owner cooperation) and yields `D` and the dirty set; the repack selection
+(§4) is computed from the map and `D`; sweep 2 copies out of the still-open
+snapshot every page that is dirty OR belongs to a selected slab. The
+selection needs `D`, which only sweep 1 can produce, and the copies must
+come from the same snapshot as the digests — hence two sweeps, one
+transaction. Nothing is read from the live file after the transaction
+ends. For each index whose digest differs from the map's row, or lies
 beyond the old `page_count`, look the digest up in the **digest index** — a
 projection `page_digest → (slab, offset)` built from the materialised map
 at the start of THIS capture MINUS every row whose slab is in this capture's
@@ -184,8 +193,16 @@ simply dirty and is emitted as a changed row — the repack move never carries
 a digest it did not just compute. Emit tombstones for indices ≥ the new `page_count` that had rows. Emit
 one map object (Base or Patch per §2). A reused location is valid by
 construction: it comes from a row of the head's map, the slab is therefore in
-the head's closure, and slabs are immutable; §2 step 4 verifies it at every
-read.
+the head's closure, and slabs are immutable. **Every row is bind-checked at
+100% before the map is sealed, with zero extra I/O**: for a fresh row the
+slab plaintext and the page digest are both in memory, so the row's `(slab,
+offset)` is checked against the bytes it names; for a Reuse row the digest
+index entry it came from is asserted to carry exactly that digest and
+exactly the `(slab, offset)` written into the row. By induction over
+captures every row of every published map was bind-checked when written;
+§2 step 4 is the reader-side check of the same fact, and `backup.verify`
+sweeps slabs (not pages — pages scatter across slabs and cost egress) on a
+rotating schedule as the independent-author control.
 
 **Closure and admission.** The generation's closure for this entry is: the
 emitted map object and its chunks, every map object on its chain AND each of
@@ -217,12 +234,21 @@ what the corrective is, stated without the reassurance draft 3 gave:
 - The corrective is a NEW generation: read the abandoned slab back from
   staging, re-seal it under a fresh object id, re-point the affected map
   rows to it in a Patch whose `prev` is the landed tip, and publish. Staging
-  retention for a generation therefore ends only after its audit passes,
-  never at publish.
-- The landed generation is marked `closure_incomplete` in the local ledger
-  and on `backup.status`; a restore of it fails typed when the abandoned
-  slab cannot be fetched (it is not silently wrong: the page is never
-  written). The mark is what stops it being reported as a restore point.
+  retention for a generation therefore does not end at publish (below).
+- The landed generation is marked `closure_incomplete` in the LOCAL ledger
+  and on `backup.status`. The mark is local: nothing in the account state
+  carries a client-authored incompleteness fact, so another device (or this
+  one after reinstall) enumerating restore points from the cloud would
+  otherwise offer it. Therefore restore-point enumeration on EVERY device
+  runs the same map-only audit (materialise the tip from map objects, assert
+  every named slab is in that generation's declared roster — the cache-
+  rebuild cost class) before offering a PageDb-bearing generation, and a
+  generation that fails it is listed as unrestorable, not offered. A restore
+  forced past that fails typed when the abandoned slab cannot be fetched;
+  the page is never written.
+- Staging retention for a generation ends after its audit passes OR when
+  retention retires the generation; a device that never returns leaves an
+  unrestorable generation that every enumerator refuses, not a silent one.
 
 Test 6 is that audit and that corrective, not a document. Before any byte is staged, the client
 projects the whole generation's closure count across ALL entries (for a
@@ -285,35 +311,42 @@ most of each such slab is dead weight in R2. So:
   under-half ones, large `D`: kills are capped by `u`, the stream adds
   `⌈D/S⌉` slabs, net positive).
 - **Repack rule.** While `L > 2C`: select under-half slabs in ascending
-  liveness order until either every under-half slab is selected or the
-  moved-page budget `M = D + SLAB_PAGES` is reached; `kills = |selection|`
-  (so `kills ≤ u`, always feasible). Their live pages are copied out of the
-  same snapshot as the dirty pages (§3), packed into the SAME append stream,
-  and emitted as ordinary Patch rows. Every live row of a selected slab is
-  re-pointed this capture — the digest index excludes selected slabs (§3),
-  so nothing can reuse into one — and the capture asserts, in memory before
-  sealing the map, that no row of the new map names a selected slab and
-  `kills == |selection|`.
-- **Progress, by potential.** Let `Φ` = dead pages across live slabs
-  (`L·SLAB_PAGES − live_pages`), so `L ≤ C + Φ/SLAB_PAGES + 1`. A capture
-  adds `⌈(D + moved)/SLAB_PAGES⌉` slabs that are fully live at creation (Φ
-  gains only the short tail, `< SLAB_PAGES`), and every re-dirtied page
-  leaves its old slab dead (`Φ += D_rewritten ≤ D`). Killing an under-half
-  slab with `ℓ` live pages costs `ℓ` moved pages and removes `SLAB_PAGES − ℓ
-  > ℓ` dead ones, so a budget of `M` moved pages removes MORE than `M` dead
-  pages while under-half slabs remain. With `M = D + SLAB_PAGES`, each
-  capture that starts over `2C` either (a) exhausts every under-half slab —
-  after which all slabs are ≥ half live and pigeonhole gives `L ≤ 2C + 1`
-  (the `+1` is the short tail slab) — or (b) lowers `Φ` by more than
-  `SLAB_PAGES` net of this capture's own dead pages. So `Φ`, and with it the
-  excess of `L` over `2C`, strictly drains by at least one slab-equivalent
-  per capture; it does not necessarily fall in the same capture the burst
-  lands, because the burst's own slabs are live.
+  liveness order, and keep selecting until `k ≥ ⌈(D + moved_k)/SLAB_PAGES⌉
+  + 1` (the point at which kills exceed the slabs the stream will add by
+  one) or every under-half slab is selected. The predicate is reached within
+  `2⌈D/SLAB_PAGES⌉ + 3` kills: each extra kill adds fewer than `H` pages to
+  the stream (under-half by selection) but one to `k`, so `k` overtakes
+  `⌈(D + moved_k)/SLAB_PAGES⌉ + 1` by then; moved pages are therefore at
+  most `(2⌈D/SLAB_PAGES⌉ + 3)·H ≈ D + 1.5·SLAB_PAGES`. `kills = |selection|
+  ≤ u`, always feasible. Their live pages are copied in sweep 2 (§3),
+  packed into the SAME append stream as the dirty pages, and emitted as
+  ordinary Patch rows. The digest index excludes selected slabs (§3), so
+  nothing reuses into one, and the capture asserts in memory before sealing
+  the map that no row names a selected slab and `kills == |selection|`.
+- **Progress, counted.** With `q` full new slabs and a short tail, the
+  stream adds `q + 1 = ⌈(D + moved)/SLAB_PAGES⌉` slabs and kills `k`; net
+  `ΔL = q + 1 − k`. Where the predicate was reached, `ΔL ≤ −1`. Where it
+  was not, every under-half slab was killed, and afterwards all slabs are ≥
+  half live except the tail, so pigeonhole gives `L ≤ 2C + 1`. There is no
+  third case. (The dead-page potential `Φ` of draft 4 is the same fact in
+  other units — `ΔΦ = SLAB_PAGES·ΔL` up to the tail — and was only worth
+  stating because draft 4's budget rule could sit at `ΔΦ = 0` for two
+  captures; the predicate rule cannot.)
+- **Cap escalation.** The §3 generation-wide projection runs AFTER sweep 1
+  (when `D`, hence the new-slab count, is known) and before any byte is
+  staged. If the projected closure would exceed 65,536, the selection is
+  extended past under-half slabs — moving ANY slab consolidates, it just
+  costs more pages — until the projection fits, so the capture that would
+  drain the excess is never the one refused. Only if a single entry's
+  `2C + 1` alone cannot fit does the typed refusal fire, and `catalog::plan`
+  already refuses that at enrolment. Live-page conservation puts the true
+  worst `L` near `2.02·C`, well inside the cap for every admitted entry.
+
 - **Bound, stated honestly.** After a burst of `B` re-dirtied pages that
   found `L ≤ 2C`, `L` can rise to at most `2C + 1 + ⌈B/SLAB_PAGES⌉` and
   returns to `≤ 2C + 1` within `⌈B/SLAB_PAGES⌉` further captures, regardless
-  of what those captures dirty (each drains ≥ one slab-equivalent net of its
-  own `D`). So the standing ceiling is `2C + 1 + ⌈D_max/SLAB_PAGES⌉` with the
+  of what those captures dirty (each is `ΔL ≤ −1` net of its own `D`, or
+  ends at `≤ 2C + 1` outright). So the standing ceiling is `2C + 1 + ⌈D_max/SLAB_PAGES⌉` with the
   lag after a burst explicit — an amortised ceiling, not a per-capture
   invariant. A PageDb entry's closure is then ≤ `L + 31 roots + their
   chunks`. `catalog::plan` refuses a PageDb entry whose `2C` alone exceeds
@@ -375,10 +408,12 @@ guard, the WholeDb differential oracle, slab sealing and `validate_slab`.
 5. Cache rebuild from map objects alone: with every slab in staging deleted,
    the cache rebuild succeeds and the next capture is incremental (no fetch
    phase). Cache key: the same `seq` under two different tips must not hit.
-6. Step-4 fires: plant a row whose `(slab, offset)` points at a different
+6. Step-4 and the pre-seal bind checks fire: plant a row whose `(slab, offset)` points at a different
    page of a correctly authenticating slab and require
    `page_digest_mismatch` with NO byte written to the target; plant an
-   offset past `raw_len` and require `page_map_row_out_of_range`.
+   offset past `raw_len` and require `page_map_row_out_of_range`; corrupt
+   one digest-index entry in memory and require the pre-seal Reuse assertion
+   to refuse the capture with no map sealed.
 7. Closure completeness is a CLIENT property with two controls:
    `assert_map_closure_declared` on the roster bytes about to be signed
    (mutation: omit one slab from the declaration and the assertion, not the
@@ -397,12 +432,16 @@ guard, the WholeDb differential oracle, slab sealing and `validate_slab`.
    including both panel counterexamples (constant `D = SLAB_PAGES/2` over
    slabs just under half live; `2C−1` exactly-half slabs plus a few under-
    half ones with `D` at 10% of the file) and `D ∈ {0, 1}` captures. Assert
-   the potential rule: on every capture that starts over `2C`, either all
-   under-half slabs were killed or `Φ` fell by more than `SLAB_PAGES` net;
-   after any burst `B`, `L ≤ 2C + 1` within `⌈B/SLAB_PAGES⌉` captures; no
+   the dichotomy: on every capture that starts over `2C`, either the
+   predicate was reached and `ΔL ≤ −1`, or every under-half slab was killed
+   and `L ≤ 2C + 1` after; include the draft-4 stall schedule (all under-
+   half slabs at `H − 1`, constant `D` in the flat band) and assert it no
+   longer stalls; after any burst `B`, `L ≤ 2C + 1` within `⌈B/SLAB_PAGES⌉`
+   captures; a cap-escalation arm where the projection would exceed 65,536
+   and the capture still proceeds; no
    row of any new map names a selected slab; restore equals the snapshot
-   image byte-exact. Mutations: drop the budget to `D` and watch the drain
-   stall; let the digest index include selected slabs and watch the
+   image byte-exact. Mutations: stop selecting one kill short of the predicate and watch
+   the drain stall; let the digest index include selected slabs and watch the
    no-row-names-a-selected-slab assertion fail; source a repack page from
    the live file after the transaction under a concurrent writer and watch
    the step-4 check refuse.
@@ -461,3 +500,14 @@ Draft 3 panel (ct_…63ce6dc9c958, five seats) and folds:
 | Self-audit's corrective was overstated: the abandoned id is poisoned, the live file has advanced, staging is the only source; no crash window between LANDED and audit | §3: durable `audit_pending`, corrective = re-seal from staging under a fresh id in a new generation, landed generation marked `closure_incomplete`; staging retention ends at audit pass |
 | Step 4 listed the self-audit as a byte reader (it reads maps only) and missed that capture Reuse never reads bytes | §2 step 4: reader set corrected; `backup.verify` page sampling named as the detection path; verify-before-write stated as a requirement |
 | Test 2 compared against the live file (flaky unless quiesced), had no step-4 mutation, no LANDED→audit crash arm, no closure-count assertion | §6: snapshot-image baseline, arm (d), test 6 for step 4, closure count asserted |
+
+Draft 4 panel (ct_…6113a15308a0, four seats; "no design-invalidating blockers remain") and folds:
+
+| finding | fold |
+|---|---|
+| The repack budget needs `D`, which only the hash pass produces, but the selection had to precede the pass | §3: two sweeps under one transaction — hash, select, copy |
+| Draft 4's budget rule could sit at `ΔΦ = 0` for two consecutive captures; lag was up to ~3× the stated bound | §4: selection by the progress predicate (`k ≥ ⌈(D+moved)/S⌉ + 1`), reached within `2⌈D/S⌉ + 3` kills; the (a)/(b) dichotomy is now exhaustive and `Φ` is retired |
+| Server-change list missed the DO's own publication-class test (`0..=3`) and the "not Chunk or Slab" strings | Intro items (d) and (e) |
+| Page sampling in `backup.verify` was no detection story (99%/30 captures needs 14% of pages per run) | §3: 100% pre-seal bind checks on fresh and Reuse rows, zero I/O; `backup.verify` sweeps by slab as the independent control |
+| At the admitted boundary a single-capture burst could push the closure past 65,536 with the draining capture being the one refused | §4 cap escalation: projection after sweep 1, selection extended past under-half slabs until it fits |
+| `closure_incomplete` is local-only; another device would offer the marked generation; staging pinned forever if the device never returns | §3: every enumerator runs the map-only audit before offering; staging retention ends at audit pass OR retirement |
