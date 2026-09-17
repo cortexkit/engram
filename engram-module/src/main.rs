@@ -1105,43 +1105,72 @@ fn saturation_status(
     })
 }
 
-/// Manifest reference budget occupancy, rendered so a countdown cannot be
-/// mistaken for room. Counts come from the ledger's durable per-generation
-/// accounting (the sealed manifest's own `DataRef` count, recorded at capture
-/// time) — never from the planning-time projection and never from a cloud
-/// manifest fetch, both of which would either drift from what was sealed or
-/// put a decode on this latency-sensitive path.
+/// Objects each entry contributes to the generation's closure, from the
+/// captured journal: distinct chunk object ids for chunked entries; for a
+/// PageDb entry the slabs written this capture, the head slabs still
+/// referenced, and every map object on the chain (`seq + 1`). The PageDb
+/// count mirrors the per-entry check `capture_page_db` already ran; summing
+/// across entries is the fleet-wide bound only the module can evaluate.
+fn generation_closure_by_entry(
+    journal: &engram_core::staging::Journal,
+) -> std::collections::BTreeMap<String, u64> {
+    let mut counts = std::collections::BTreeMap::new();
+    for (entry_id, items) in &journal.entries {
+        if let Some(status) = journal.page_db.get(entry_id) {
+            let map_objects = u64::from(status.seq) + 1;
+            counts.insert(
+                entry_id.clone(),
+                status.slabs_written as u64 + status.slabs_reused as u64 + map_objects,
+            );
+            continue;
+        }
+        let distinct: std::collections::BTreeSet<[u8; 16]> = items
+            .iter()
+            .flat_map(|item| item.chunks.iter().map(|chunk| chunk.object_id))
+            .collect();
+        counts.insert(entry_id.clone(), distinct.len() as u64);
+    }
+    counts
+}
+
+/// Generation closure occupancy, rendered so a countdown cannot be mistaken
+/// for room. Counts come from the ledger's durable per-generation accounting
+/// (the sealed manifest's own object closure, recorded at capture time) —
+/// never from the planning-time projection and never from a cloud manifest
+/// fetch, both of which would either drift from what was sealed or put a
+/// decode on this latency-sensitive path.
 ///
 /// `horizon` carries the honest states a bare number cannot: "unknown" when
 /// fewer than two measured generations exist (NOT infinite headroom — the
 /// growth rate is unmeasured), "notGrowing" when a measured rate is not
 /// rising, and "countingDown" with `daysToBudget` when it is.
-fn reference_budget_status(
+fn generation_closure_status(
     published: &[engram_store::GenerationRow],
     latest: Option<&engram_store::GenerationRow>,
 ) -> serde_json::Value {
-    let to_sample =
-        |row: &engram_store::GenerationRow| engram_core::reference_budget::ReferenceSample {
+    let to_sample = |row: &engram_store::GenerationRow| {
+        engram_core::reference_budget::GenerationClosureSample {
             captured_at: row.created_at,
-            references: row.manifest_references,
-            entry_references: row.manifest_entry_references.clone(),
-        };
+            closure_objects: row.manifest_references,
+            entry_objects: row.manifest_entry_references.clone(),
+        }
+    };
     let mut samples: Vec<_> = published.iter().map(to_sample).collect();
     // The freshest occupancy fact is a staged generation mid-publication: it
-    // is exactly the manifest whose budget use the next capture will add to.
+    // is exactly the closure the next capture will build on.
     if let Some(row) = latest.filter(|row| !row.published) {
         samples.push(to_sample(row));
     }
-    let report = engram_core::reference_budget::classify(
+    let report = engram_core::reference_budget::classify_generation_closure(
         &samples,
-        engram_core::commit::MANIFEST_REFERENCE_BUDGET as u64,
+        engram_core::staging::GENERATION_CLOSURE_LIMIT,
     );
     json!({
         // Measured from the sealed manifest body; "source" is named so a
         // future planning-time projection cannot be added here and pass as
         // the same quantity.
         "source": "sealed_manifest",
-        "budget": report.budget,
+        "limit": report.limit,
         "used": report.used,
         "spare": report.spare,
         "growthPerDay": report.growth_per_day,
@@ -1150,10 +1179,10 @@ fn reference_budget_status(
         "sampleCount": report.sample_count,
         "topConsumers": report.top_consumers.iter().map(|entry| json!({
             "entryId": entry.entry_id,
-            "references": entry.references,
+            "objects": entry.objects,
             "growthPerDay": entry.growth_per_day,
-            // Days until this entry ALONE would exhaust the fleet's remaining
-            // budget at its own rate (see EntryConsumption).
+            // Days until this entry ALONE would exhaust the generation's
+            // remaining closure limit at its own rate.
             "daysToBudget": entry.days_to_budget,
             "horizon": entry.horizon.as_str(),
         })).collect::<Vec<_>>(),
@@ -1782,13 +1811,12 @@ impl EngramState {
                             "state": "observed",
                             "entries": journal.page_db.into_iter().map(|(entry_id, status)| json!({
                                 "entryId": entry_id,
-                                "runCount": status.run_count,
-                                "runBudget": status.run_budget,
-                                "fallbackToWholeDb": status.fallback_to_whole_db,
-                                "repackedSequentially": status.repacked_sequentially,
-                                "geometryVersion": status.geometry_version,
-                                "regionBytes": status.region_bytes,
-                                "fullReuploadReason": status.full_reupload_reason.map(|reason| reason.as_str()),
+                                "pageCount": status.page_count,
+                                "mapSeq": status.seq,
+                                "isBase": status.is_base,
+                                "slabsWritten": status.slabs_written,
+                                "slabsReused": status.slabs_reused,
+                                "repackedSlabs": status.repacked_slabs,
                             })).collect::<Vec<_>>(),
                         }),
                         Err(error) => json!({
@@ -2420,7 +2448,7 @@ impl EngramState {
             "excludedEntries": excluded,
             "gc": gc,
             "saturationAlarm": saturation_alarm,
-            "manifestReferenceBudget": reference_budget_status(&published_generations, latest_row.as_ref()),
+            "generationClosure": generation_closure_status(&published_generations, latest_row.as_ref()),
             "settlementBlockers": settlement_blockers,
             "sessionBlockers": session_blockers,
             "storeReady": self.store.is_some(),
@@ -9514,45 +9542,36 @@ impl EngramState {
             }
         }
 
-        // Page counts and filesystem lengths are cheap to inspect now that fleet
-        // discovery has assembled the complete generation. Apportion one global
-        // reference budget before creating staging so a structurally impossible
-        // manifest cannot trigger a page sweep, hashing, compression, encryption,
-        // or multi-gigabyte staging write on every scheduler tick.
+        // Fleet discovery has assembled the complete generation. The page-map
+        // format removed the manifest reference budget that used to be
+        // apportioned here; what remains before staging is the cheap
+        // preflight that made the old planner worth its walk: refuse a
+        // generation whose portable source is absent BEFORE creating a staging
+        // directory, so a missing store cannot cost a multi-gigabyte capture
+        // of every other entry first. The 65,536-object closure bound is
+        // checked over the captured journal before sealing.
         let _ = store.record_capture_phase("planning_manifest");
         let config_home = config::config_home();
-        let reference_inputs = capture_set
-            .iter()
-            .map(|(_, plan, source_root)| {
+        for (module_id, plan, source_root) in &capture_set {
+            let roots =
+                engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref());
+            let absent = roots.absent_portable_sources(plan).map_err(|error| {
                 (
-                    plan,
-                    engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref()),
+                    "capture_failed".to_string(),
+                    format!("preflight for {module_id}: {error:?}"),
                 )
-            })
-            .collect::<Vec<_>>();
-        let reference_plan =
-            engram_core::staging::plan_manifest_references(&reference_inputs, Some(&dedup))
-                .map_err(|error| match error {
-                    engram_core::staging::ManifestReferencePlanError::Budget {
-                        projected,
-                        budget,
-                        detail,
-                    } => (
-                        "manifest_reference_budget".to_string(),
-                        format!(
-                            "fleet capture refused before payload capture or staging: projected \
-                     {projected} manifest references exceed the {budget}-reference budget; \
-                     {detail}"
-                        ),
+            })?;
+            if let Some((entry_id, path)) = absent.first() {
+                return Err((
+                    "capture_failed".to_string(),
+                    format!(
+                        "preflight refused before staging: portable entry {entry_id} of \
+                         {module_id} has no source at {}",
+                        path.display()
                     ),
-                    engram_core::staging::ManifestReferencePlanError::Source {
-                        entry_id,
-                        detail,
-                    } => (
-                        "capture_failed".to_string(),
-                        format!("planning manifest references for {entry_id}: {detail}"),
-                    ),
-                })?;
+                ));
+            }
+        }
 
         // Staging under the keystore's data dir (module-owned space) begins only
         // after the fleet-wide projection has proved this generation feasible.
@@ -9612,12 +9631,11 @@ impl EngramState {
             let roots =
                 engram_core::staging::CaptureRoots::new(source_root, config_home.as_deref());
             let one = staging
-                .capture_filetrees_uncommitted_with_reference_plan(
+                .capture_filetrees_uncommitted_with_holds(
                     plan,
                     roots,
                     &mut mint,
                     Some(&dedup),
-                    &reference_plan,
                     engram_core::staging::CaptureHoldContext {
                         hold: &mut hold,
                         capture_id: &capture_id,
@@ -9679,18 +9697,14 @@ impl EngramState {
             })
             .collect::<Result<Vec<_>, (String, String)>>()?;
         let _ = store.record_capture_phase("sealing_manifest");
+        // Generation closure: every object this generation will name. The sum
+        // across entries is what the cloud admits (65,536), so an over-cap
+        // generation is refused here, before sealing and before any upload.
+        let closure_by_entry = generation_closure_by_entry(&journal);
+        let closure_projection =
+            engram_core::staging::generation_closure_over_cap(&closure_by_entry)
+                .map_err(|error| ("generation_closure_over_cap".to_string(), error.to_string()))?;
         let projected_manifest_references = engram_core::staging::journal_reference_count(&journal);
-        if projected_manifest_references > reference_plan.reference_budget {
-            return Err((
-                "manifest_reference_budget".to_string(),
-                format!(
-                    "capture produced {projected_manifest_references} manifest references after \
-                     planning {} against the {}-reference fleet budget; source growth or a \
-                     projection drifted, so the manifest was refused before sealing",
-                    reference_plan.projected_reference_count, reference_plan.reference_budget,
-                ),
-            ));
-        }
         // Wire lengths for every distinct payload object, including dedup hits.
         // PageDb can publish many logical runs into one slab; object accounting
         // must count that slab once rather than once per manifest DataRef.
@@ -9791,7 +9805,7 @@ impl EngramState {
         engram_core::commit::validate_manifest_reference_projection(
             projected_manifest_references,
             &split.entries,
-            reference_plan.reference_budget,
+            engram_core::staging::GENERATION_CLOSURE_LIMIT as usize,
         )
         .map_err(|error| {
             (
@@ -9822,9 +9836,12 @@ impl EngramState {
         // but only the sealed count can tell an operator what a generation
         // actually consumed. Recording it with the row keeps per-generation
         // history available for the growth horizon after staging is swept.
+        // The ledger columns record the generation's object CLOSURE per entry
+        // (what the cloud admits against 65,536), not the manifest's inline
+        // reference count, which page maps made small and uninformative.
         let reference_accounting = engram_store::ManifestReferenceAccounting {
-            references: engram_core::commit::manifest_reference_count(&split.entries) as u64,
-            entry_references: engram_core::commit::entry_reference_counts(&split.entries),
+            references: closure_projection.used,
+            entry_references: closure_by_entry.clone(),
         };
 
         // Seal the manifest into staging alongside the chunks — it IS
@@ -10057,13 +10074,12 @@ impl EngramState {
             .map(|(entry_id, status)| {
                 json!({
                     "entry": entry_id,
-                    "runCount": status.run_count,
-                    "runBudget": status.run_budget,
-                    "fallbackToWholeDb": status.fallback_to_whole_db,
-                                "repackedSequentially": status.repacked_sequentially,
-                    "geometryVersion": status.geometry_version,
-                    "regionBytes": status.region_bytes,
-                    "fullReuploadReason": status.full_reupload_reason.map(|reason| reason.as_str()),
+                    "pageCount": status.page_count,
+                    "mapSeq": status.seq,
+                    "isBase": status.is_base,
+                    "slabsWritten": status.slabs_written,
+                    "slabsReused": status.slabs_reused,
+                    "repackedSlabs": status.repacked_slabs,
                 })
             })
             .collect::<Vec<_>>();
@@ -16331,7 +16347,7 @@ mod tests {
     }
 
     #[test]
-    fn reference_budget_status_reports_sealed_manifest_occupancy() {
+    fn generation_closure_status_reports_sealed_manifest_occupancy() {
         let (path, state) = three_published_generations();
         let mut rows = state
             .store
@@ -16366,11 +16382,17 @@ mod tests {
             latest.manifest_entry_references.as_ref()
         );
 
-        let report = reference_budget_status(&rows, rows.last());
-        assert_eq!(report["budget"], 60_000);
+        let report = generation_closure_status(&rows, rows.last());
+        assert_eq!(
+            report["limit"],
+            engram_core::staging::GENERATION_CLOSURE_LIMIT
+        );
         assert_eq!(report["source"], "sealed_manifest");
         assert_eq!(report["used"], expected_total);
-        assert_eq!(report["spare"], 60_000 - expected_total);
+        assert_eq!(
+            report["spare"],
+            engram_core::staging::GENERATION_CLOSURE_LIMIT - expected_total
+        );
         assert_eq!(report["horizon"], "notGrowing");
         assert_eq!(report["daysToBudget"], serde_json::Value::Null);
         assert_eq!(report["sampleCount"], 3);
@@ -16414,9 +16436,9 @@ mod tests {
     }
 
     #[test]
-    fn reference_budget_status_distinguishes_unmeasured_from_zero() {
+    fn generation_closure_status_distinguishes_unmeasured_from_zero() {
         let legacy = budget_row(1, 0, None, None);
-        let report = reference_budget_status(&[legacy], None);
+        let report = generation_closure_status(&[legacy], None);
         assert_eq!(report["used"], serde_json::Value::Null);
         assert_eq!(report["spare"], serde_json::Value::Null);
         assert_eq!(report["horizon"], "unknown");
@@ -16425,14 +16447,17 @@ mod tests {
 
         // Measured-and-zero is a real measurement, not the legacy unknown.
         let measured_zero = budget_row(1, 0, Some(0), Some(Default::default()));
-        let report = reference_budget_status(&[measured_zero], None);
+        let report = generation_closure_status(&[measured_zero], None);
         assert_eq!(report["used"], 0);
-        assert_eq!(report["spare"], 60_000);
+        assert_eq!(
+            report["spare"],
+            engram_core::staging::GENERATION_CLOSURE_LIMIT
+        );
 
         // A single measured generation has no rate: the horizon must read
         // unknown, never as unlimited headroom.
         let single = budget_row(1, 0, Some(681), None);
-        let report = reference_budget_status(&[single], None);
+        let report = generation_closure_status(&[single], None);
         assert_eq!(report["horizon"], "unknown");
         assert_eq!(report["daysToBudget"], serde_json::Value::Null);
         assert_ne!(report["horizon"], "notGrowing");
@@ -16443,7 +16468,7 @@ mod tests {
     /// for, so it is asserted through the rendered status JSON, not only the
     /// core classifier.
     #[test]
-    fn reference_budget_status_shortens_horizon_as_entry_grows() {
+    fn generation_closure_status_shortens_horizon_as_entry_grows() {
         let entries = |big: u64| {
             std::collections::BTreeMap::from([
                 ("configs/big".to_string(), big),
@@ -16461,7 +16486,7 @@ mod tests {
                 Some(total),
                 Some(entry_references),
             ));
-            let report = reference_budget_status(&rows, None);
+            let report = generation_closure_status(&rows, None);
             horizons.push((
                 report["horizon"].as_str().unwrap().to_string(),
                 report["daysToBudget"].as_f64(),
@@ -16483,7 +16508,7 @@ mod tests {
             }
             previous = Some(days);
         }
-        let final_report = reference_budget_status(&rows, None);
+        let final_report = generation_closure_status(&rows, None);
         let big = &final_report["topConsumers"][0];
         assert_eq!(big["entryId"], "configs/big");
         assert_eq!(big["horizon"], "countingDown");
@@ -22003,7 +22028,7 @@ mod tests {
     }
 
     #[test]
-    fn backup_status_surfaces_page_db_run_budget_before_fallback() {
+    fn backup_status_surfaces_page_map_status_and_generation_closure() {
         let (data_home, state) = fleet_backup_test_fixture();
         let source = data_home.join("page-source");
         std::fs::create_dir_all(&source).unwrap();
@@ -22046,112 +22071,37 @@ mod tests {
             )
             .unwrap();
         assert_eq!(run["pageDb"][0]["entry"], json!("page-test/db"));
-        assert!(run["pageDb"][0]["runCount"].as_u64().unwrap() > 0);
-        assert_eq!(
-            run["pageDb"][0]["runBudget"],
-            json!(engram_core::capture_db::PAGE_DB_RUN_BUDGET)
-        );
-        assert_eq!(run["pageDb"][0]["fallbackToWholeDb"], json!(false));
-        assert_eq!(run["pageDb"][0]["geometryVersion"], json!(1));
-        assert!(run["pageDb"][0]["regionBytes"].as_u64().unwrap() > 0);
-        assert_eq!(run["pageDb"][0]["fullReuploadReason"], json!("cold"));
+        assert!(run["pageDb"][0]["pageCount"].as_u64().unwrap() > 0);
+        // A first capture with no published head is a Base at map seq 0 and
+        // writes every page into fresh slabs; nothing can be reused yet.
+        assert_eq!(run["pageDb"][0]["mapSeq"], json!(0));
+        assert_eq!(run["pageDb"][0]["isBase"], json!(true));
+        assert!(run["pageDb"][0]["slabsWritten"].as_u64().unwrap() > 0);
+        assert_eq!(run["pageDb"][0]["slabsReused"], json!(0));
 
         let status = state.status(&json!({}));
         assert_eq!(status["pageDbFragmentation"]["state"], json!("observed"));
         let observed = &status["pageDbFragmentation"]["entries"][0];
         assert_eq!(observed["entryId"], json!("page-test/db"));
-        assert_eq!(observed["runCount"], run["pageDb"][0]["runCount"]);
-        assert_eq!(observed["runBudget"], run["pageDb"][0]["runBudget"]);
+        assert_eq!(observed["pageCount"], run["pageDb"][0]["pageCount"]);
+        assert_eq!(observed["mapSeq"], run["pageDb"][0]["mapSeq"]);
+        assert_eq!(observed["isBase"], run["pageDb"][0]["isBase"]);
+        assert_eq!(observed["slabsWritten"], run["pageDb"][0]["slabsWritten"]);
+
+        // The generation closure surface replaced the manifest reference
+        // budget: one measured generation renders its object count against the
+        // admission limit and an unknown horizon (a rate needs two samples).
+        let closure = &status["generationClosure"];
         assert_eq!(
-            observed["geometryVersion"],
-            run["pageDb"][0]["geometryVersion"]
+            closure["limit"],
+            json!(engram_core::staging::GENERATION_CLOSURE_LIMIT)
         );
-        assert_eq!(observed["regionBytes"], run["pageDb"][0]["regionBytes"]);
-        assert_eq!(
-            observed["fullReuploadReason"],
-            run["pageDb"][0]["fullReuploadReason"]
-        );
+        assert!(closure["used"].as_u64().unwrap() > 0);
+        assert_eq!(closure["horizon"], json!("unknown"));
+        assert_eq!(closure["topConsumers"][0]["entryId"], json!("page-test/db"));
+        assert!(status.get("manifestReferenceBudget").is_none());
 
         drop(connection);
-        drop(state);
-        let _ = std::fs::remove_dir_all(data_home);
-    }
-
-    #[test]
-    fn manifest_reference_budget_refuses_sparse_growth_before_staging_and_latches_status() {
-        let (data_home, state) = fleet_backup_test_fixture();
-        let module_dir = data_home.join("oversized");
-        let tree = module_dir.join("tree");
-        std::fs::create_dir_all(&tree).unwrap();
-        let sparse = tree.join("large.bin");
-        let file = std::fs::File::create(&sparse).unwrap();
-        let boundary_bytes = (engram_core::commit::MANIFEST_REFERENCE_BUDGET as u64)
-            * (engram_core::chunker::MIN_CHUNK as u64);
-        file.set_len(boundary_bytes).unwrap();
-        write_fleet_descriptor(
-            &data_home,
-            "oversized",
-            r#"{"schema_version":1,"module_id":"oversized","entries":[
-                {"entry_id":"oversized/tree","class":"portable","mechanism":"filetree","path":"tree"}
-            ]}"#,
-        );
-
-        let discovery = fleet::discover(&data_home);
-        let (plan, source_root) = discovery
-            .modules
-            .iter()
-            .find_map(|module| match module {
-                fleet::ModuleCatalog::Enrolled {
-                    module_id,
-                    data_dir,
-                    plan,
-                } if module_id == "oversized" => Some((plan, data_dir)),
-                _ => None,
-            })
-            .expect("the sparse-file module must be discovered");
-        let inputs = [(plan, engram_core::staging::CaptureRoots::data(source_root))];
-        let boundary = engram_core::staging::plan_manifest_references(&inputs, None)
-            .expect("the exact fleet reference boundary must be accepted");
-        assert_eq!(
-            boundary.projected_reference_count,
-            engram_core::commit::MANIFEST_REFERENCE_BUDGET
-        );
-
-        file.set_len(boundary_bytes + 1).unwrap();
-        let refusal = state
-            .backup_run(&json!({"captureOnly": true}))
-            .expect_err("one additional projected reference must refuse before capture");
-        assert_eq!(refusal.0, "manifest_reference_budget");
-        assert!(refusal.1.contains("60001"), "{}", refusal.1);
-        assert!(refusal.1.contains("60000-reference"), "{}", refusal.1);
-
-        let status = state.status(&json!({}));
-        assert_eq!(
-            status["captureAttempt"]["code"],
-            json!("manifest_reference_budget")
-        );
-        assert_eq!(status["captureAttempt"]["class"], json!("halted"));
-        assert!(status["captureAttempt"]["detail"]
-            .as_str()
-            .unwrap()
-            .contains("refused before payload capture or staging"));
-        let staging_root = state.keystore.as_ref().unwrap().data_dir().join("staging");
-        assert_eq!(
-            std::fs::read_dir(&staging_root)
-                .map(|entries| entries.count())
-                .unwrap_or(0),
-            0,
-            "planning refusal must happen before a generation staging directory exists"
-        );
-        assert!(state
-            .store
-            .as_ref()
-            .unwrap()
-            .list_unpublished_generations()
-            .unwrap()
-            .is_empty());
-
-        drop(file);
         drop(state);
         let _ = std::fs::remove_dir_all(data_home);
     }
@@ -22608,9 +22558,11 @@ mod tests {
 
         let error = state.backup_run(&json!({"captureOnly": true})).unwrap_err();
         assert_eq!(error.0, "capture_failed");
-        assert!(error
-            .1
-            .contains("planning manifest references for beta/state"));
+        assert!(
+            error.1.contains("preflight refused before staging") && error.1.contains("beta/state"),
+            "{}",
+            error.1
+        );
         let staging_root = state.keystore.as_ref().unwrap().data_dir().join("staging");
         assert_eq!(
             std::fs::read_dir(&staging_root)

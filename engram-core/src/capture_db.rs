@@ -105,11 +105,18 @@ pub enum PageMapError {
     DigestMismatch(String),
     #[error("page_map_chain_broken: unknown format_version {0}")]
     UnsupportedFormatVersion(u16),
-    #[error("prev_mismatch: expected head tip {}, got patch prev {actual:?}", hex(&expected.object_id))]
-    PrevMismatch {
-        expected: ObjRef,
-        actual: Option<ObjRef>,
-    },
+    /// The patch's `prev` is not the head's tip: the capture ran against a
+    /// stale head. Boxed so the error stays small on every `Result` in this
+    /// module; the two refs are only read by the refusal's reporter.
+    #[error("prev_mismatch: expected head tip {}, got patch prev {:?}", hex(&.0.expected.object_id), .0.actual)]
+    PrevMismatch(Box<PrevMismatch>),
+}
+
+/// Payload of [`PageMapError::PrevMismatch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrevMismatch {
+    pub expected: ObjRef,
+    pub actual: Option<ObjRef>,
 }
 
 #[derive(Debug, Clone)]
@@ -642,10 +649,10 @@ pub fn check_patch_prev(
 ) -> Result<(), PageMapError> {
     match &patch_header.prev {
         Some(prev_ref) if prev_ref.object_id == head_tip.object_id => Ok(()),
-        _actual => Err(PageMapError::PrevMismatch {
+        _actual => Err(PageMapError::PrevMismatch(Box::new(PrevMismatch {
             expected: head_tip.clone(),
             actual: patch_header.prev.clone(),
-        }),
+        }))),
     }
 }
 
@@ -1182,7 +1189,8 @@ impl Staging<'_> {
                 }],
             };
 
-            let capture_cost = CaptureCost::from_staged_items(&[staged_item.clone()], 0);
+            let capture_cost =
+                CaptureCost::from_staged_items(std::slice::from_ref(&staged_item), 0);
 
             let status = PageDbStatus {
                 page_count: page_count as u32,

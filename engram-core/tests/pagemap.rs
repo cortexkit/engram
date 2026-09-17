@@ -114,8 +114,11 @@ fn insert_new_rows(conn: &Connection, count: usize, seed: usize) {
     }
 }
 
+/// Sealed objects the in-memory source serves, keyed by object id.
+type StoredObjects = HashMap<[u8; 16], (ObjectType, Vec<u8>)>;
+
 struct MemorySource {
-    objects: Mutex<HashMap<[u8; 16], (ObjectType, Vec<u8>)>>,
+    objects: Mutex<StoredObjects>,
 }
 
 impl MemorySource {
@@ -283,7 +286,7 @@ fn test_pagemap_cp2p_test_2_chain_of_31_captures_and_arms() {
                 &mut minter,
                 current_head_map.as_ref(),
             )
-            .expect(&format!("capture step {step} must succeed"));
+            .unwrap_or_else(|e| panic!("capture step {step} must succeed: {e:?}"));
 
         // Store slabs into memory_source for restore
         for slab in &capture.slabs_sealed {
@@ -338,7 +341,7 @@ fn test_pagemap_cp2p_test_2_chain_of_31_captures_and_arms() {
         // RESTORE from published tip into fresh file and assert byte-exact match with snapshot image
         let restored_file = tmp.join(format!("restored-step-{step}.db"));
         restore_page_db(&memory_source, &capture.map_tip, &restored_file)
-            .expect(&format!("restore step {step} must succeed"));
+            .unwrap_or_else(|e| panic!("restore step {step} must succeed: {e:?}"));
 
         let mut restored_bytes = fs::read(&restored_file).unwrap();
         let mut snapshot_bytes = capture.snapshot_image.clone();
@@ -536,8 +539,9 @@ fn test_pagemap_cp2p_test_2_chain_of_31_captures_and_arms() {
             .expect_err("check_patch_prev must refuse patch pointing to stale head");
         assert!(matches!(
             gate_err,
-            PageMapError::PrevMismatch { ref expected, ref actual }
-                if expected.object_id == tip_n.object_id && actual.as_ref().map(|a| a.object_id) == Some(tip_n_minus_1.object_id)
+            PageMapError::PrevMismatch(ref mismatch)
+                if mismatch.expected.object_id == tip_n.object_id
+                    && mismatch.actual.as_ref().map(|a| a.object_id) == Some(tip_n_minus_1.object_id)
         ));
 
         // Step 5: Re-materialise from true head N, re-plan/capture, assert prev == tip N
@@ -917,35 +921,36 @@ fn test_pagemap_durable_self_audit_and_restore_point_enumerator() {
     let slab_a = [0xaa; 16];
     let slab_b = [0xbb; 16];
 
-    let mut rows = Vec::new();
-    rows.push(PageMapRow {
-        page_index: 0,
-        page_digest: [1; 32],
-        slab: Some(SlabRef {
-            object_id: slab_a,
-            digest: [1; 32],
-            encoding_id: 1,
-            key_epoch: 1,
-            raw_len: 4096,
-            wire_len: 4139,
-            wire_b3: [1; 32],
-        }),
-        offset: 0,
-    });
-    rows.push(PageMapRow {
-        page_index: 1,
-        page_digest: [2; 32],
-        slab: Some(SlabRef {
-            object_id: slab_b,
-            digest: [2; 32],
-            encoding_id: 1,
-            key_epoch: 1,
-            raw_len: 4096,
-            wire_len: 4139,
-            wire_b3: [2; 32],
-        }),
-        offset: 0,
-    });
+    let rows = vec![
+        PageMapRow {
+            page_index: 0,
+            page_digest: [1; 32],
+            slab: Some(SlabRef {
+                object_id: slab_a,
+                digest: [1; 32],
+                encoding_id: 1,
+                key_epoch: 1,
+                raw_len: 4096,
+                wire_len: 4139,
+                wire_b3: [1; 32],
+            }),
+            offset: 0,
+        },
+        PageMapRow {
+            page_index: 1,
+            page_digest: [2; 32],
+            slab: Some(SlabRef {
+                object_id: slab_b,
+                digest: [2; 32],
+                encoding_id: 1,
+                key_epoch: 1,
+                raw_len: 4096,
+                wire_len: 4139,
+                wire_b3: [2; 32],
+            }),
+            offset: 0,
+        },
+    ];
 
     let map = PageMap {
         header: PageMapHeader {

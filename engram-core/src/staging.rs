@@ -401,6 +401,29 @@ impl<'a> CaptureRoots<'a> {
             EntryRoot::ConfigHome => self.config_home.ok_or(StageError::RootUnavailable(root)),
         }
     }
+
+    /// Every portable entry of `plan` whose source is absent, by entry id, with
+    /// the path that was looked for. A stat per entry, no walk: this is the
+    /// cheap preflight that lets a caller refuse a whole fleet generation
+    /// before creating a staging directory, rather than after another entry
+    /// has already staged gigabytes.
+    pub fn absent_portable_sources(
+        self,
+        plan: &CapturePlan,
+    ) -> Result<Vec<(String, PathBuf)>, StageError> {
+        let mut absent = Vec::new();
+        for entry in &plan.include {
+            let path = self.resolve(entry.root)?.join(&entry.rel_path);
+            match fs::symlink_metadata(&path) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    absent.push((entry.entry_id.clone(), path));
+                }
+                Err(e) => return Err(StageError::Io(e)),
+            }
+        }
+        Ok(absent)
+    }
 }
 
 #[derive(Debug)]
