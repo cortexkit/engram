@@ -56,6 +56,9 @@ pub enum ObjectType {
     /// LOCAL-ONLY (§5.3): the encrypted digest→object dedup map. Never
     /// uploaded; INDEX role (it names plaintext digests).
     DedupMap = 8,
+    /// PageDb page map (base or patch) or page map chunk (§1, OA3).
+    /// Index role, GC-collectible, 16 MiB caps.
+    PageMap = 9,
 }
 
 impl ObjectType {
@@ -70,6 +73,7 @@ impl ObjectType {
             6 => Self::TokenHeaderArchive,
             7 => Self::StagingJournal,
             8 => Self::DedupMap,
+            9 => Self::PageMap,
             _ => return None,
         })
     }
@@ -78,7 +82,7 @@ impl ObjectType {
     /// beside the closed object-type decoder prevents a client and the
     /// gateway from developing different GC allowlists.
     pub const fn is_gc_collectible(self) -> bool {
-        matches!(self, Self::Chunk | Self::Slab)
+        matches!(self, Self::Chunk | Self::Slab | Self::PageMap)
     }
 
     /// Fail closed for persisted numeric object types. Unknown values are
@@ -95,7 +99,7 @@ impl ObjectType {
                 Role::Manifest
             }
             Self::JournalIntent => Role::Journal,
-            Self::StagingJournal | Self::DedupMap => Role::Index,
+            Self::StagingJournal | Self::DedupMap | Self::PageMap => Role::Index,
         }
     }
 }
@@ -144,6 +148,7 @@ fn raw_len_cap(object_type: ObjectType) -> u64 {
         | ObjectType::HeaderArchive
         | ObjectType::StagingJournal
         | ObjectType::DedupMap => 256 * 1024 * 1024,
+        ObjectType::PageMap => 16 * 1024 * 1024,
         ObjectType::Token | ObjectType::JournalIntent | ObjectType::TokenHeaderArchive => {
             1024 * 1024
         }
@@ -159,7 +164,8 @@ pub fn wire_cap(object_type: ObjectType) -> u64 {
         ObjectType::Manifest
         | ObjectType::HeaderArchive
         | ObjectType::StagingJournal
-        | ObjectType::DedupMap => 16 * 1024 * 1024 + H,
+        | ObjectType::DedupMap
+        | ObjectType::PageMap => 16 * 1024 * 1024 + H,
         ObjectType::Token | ObjectType::JournalIntent | ObjectType::TokenHeaderArchive => {
             1024 * 1024 + H
         }
@@ -257,7 +263,10 @@ pub fn seal(
     // ct_len (= 16-prefix + payload + pad + 16-tag ... i.e. plaintext+16)
     // lands exactly on its bucket boundary (closure finding 11).
     let unpadded_ct = fmt::PLAINTEXT_PREFIX_LEN as u64 + encoded_len + fmt::TAG_LEN as u64;
-    let target_ct = bucket_ct_len(unpadded_ct).ok_or(EnvelopeError::OverCap)?;
+    let target_ct = match ctx.object_type {
+        ObjectType::PageMap => unpadded_ct,
+        _ => bucket_ct_len(unpadded_ct).ok_or(EnvelopeError::OverCap)?,
+    };
     let pad = (target_ct - unpadded_ct) as usize;
 
     let mut plaintext = Vec::with_capacity(fmt::PLAINTEXT_PREFIX_LEN + payload.len() + pad);
