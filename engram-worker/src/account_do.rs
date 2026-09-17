@@ -29,38 +29,9 @@ use worker::*;
 #[path = "rows_sql.rs"]
 pub mod rows_sql;
 
-pub mod routes_v2 {
-    use super::*;
-    use worker::{Method, Request, Response, Result};
-
-    /// Dispatch hook for v2 routes: C13-1 serves /state through AccountRows;
-    /// C13-3 publishes the remaining route surface behind this seam.
-    pub async fn dispatch<B: rows_sql::SqlBackend>(
-        req: &mut Request,
-        rows: &rows_sql::SqlRows<B>,
-        _account_do: &EngramAccountDo,
-    ) -> Option<Result<Response>> {
-        let path = req.path();
-        if req.method() == Method::Get && path.ends_with("/state") {
-            let calling_device = req
-                .headers()
-                .get(crate::DEVICE_PSEUDONYM_HEADER)
-                .ok()
-                .flatten()
-                .and_then(|value| hex_to_array::<16>(&value));
-
-            match rows.read_account_state_view(calling_device) {
-                Ok(payload) => Some(Response::from_json(&payload)),
-                Err(e) => Some(Response::error(
-                    format!("read account state failed: {e}"),
-                    500,
-                )),
-            }
-        } else {
-            None
-        }
-    }
-}
+/// Cloud Plane v2 route surface; the file is the seam route slices land in.
+#[path = "routes_v2.rs"]
+pub mod routes_v2;
 
 /// Wire cap for a staged GC-plan preimage: 512 candidates plus heads and
 /// framing fit comfortably; anything larger is not a well-formed plan.
