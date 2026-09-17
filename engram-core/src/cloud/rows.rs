@@ -27,6 +27,7 @@ pub enum RowsError {
     NotFound(String),
     Conflict(String),
     InvalidInput(String),
+    Unimplemented(&'static str),
     Storage(String),
 }
 
@@ -39,6 +40,7 @@ impl std::fmt::Display for RowsError {
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
             Self::Conflict(msg) => write!(f, "conflict: {msg}"),
             Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
+            Self::Unimplemented(method) => write!(f, "unimplemented row read: {method}"),
             Self::Storage(msg) => write!(f, "storage error: {msg}"),
         }
     }
@@ -147,6 +149,19 @@ pub struct PendingRow {
     pub wire_len: u64,
     pub wire_b3: [u8; 32],
     pub state: ObjectState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReservationHoldKind {
+    Upload,
+    Reuse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReservationHoldRow {
+    pub pub_id: PubId,
+    pub object_id: ObjectId,
+    pub kind: ReservationHoldKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -322,6 +337,10 @@ pub struct DeleteRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     InsertObject(ObjectRow),
+    InsertPending(PendingRow),
+    RemovePending(ObjectId),
+    InsertReservationHold(ReservationHoldRow),
+    RemoveReservationHolds(PubId),
     UpdateObjectState {
         id: ObjectId,
         state: ObjectState,
@@ -349,6 +368,10 @@ pub enum Effect {
         state: ReservationState,
         unspent: u64,
     },
+    UpsertHead(HeadRow),
+    InsertJournal(JournalRow),
+    SetStagedSettlement(StagedRow),
+    ClearStagedSettlement(PubId),
     InsertPin(PinRow),
     DeletePin(PinId),
     InsertSupport(SupportRow),
@@ -408,6 +431,7 @@ pub trait AccountRows {
     fn journal_record(&self, dev: &Pseudonym, seq: u64) -> R<Option<JournalRow>>;
     fn rate_counter(&self, key: &RateKey, window: u64) -> R<u32>;
     fn registers(&self) -> R<Registers>;
+    fn control_head(&self) -> R<[u8; 32]>;
     fn roster(&self) -> R<RosterState>;
     fn session_reseed_unacked(&self) -> R<bool>;
     fn session_watermark(&self, session_ref: &SessionRef) -> R<Option<SessionWatermark>>;
@@ -490,6 +514,7 @@ pub struct MemRows {
     pub manifest_generations: BTreeMap<ObjectId, BTreeSet<(Pseudonym, u64)>>,
     pub object_gen_index: BTreeMap<ObjectId, BTreeSet<(Pseudonym, u64)>>,
     pub open_holds: BTreeMap<ObjectId, BTreeSet<PubId>>,
+    pub reservation_holds: BTreeMap<(PubId, ObjectId), ReservationHoldRow>,
     pub retired_ids: BTreeMap<ObjectId, RetiredRow>,
     pub heads: BTreeMap<Pseudonym, HeadRow>,
     pub reservations: BTreeMap<PubId, ReservationRow>,
@@ -500,6 +525,7 @@ pub struct MemRows {
     pub journal_records: BTreeMap<(Pseudonym, u64), JournalRow>,
     pub rate_records: BTreeMap<RateKey, Vec<u64>>,
     pub reg: Registers,
+    pub control_head: [u8; 32],
     pub roster_state: RosterState,
     pub session_reseed_unacknowledged: bool,
     pub session_watermarks: BTreeMap<SessionRef, SessionWatermark>,
@@ -682,6 +708,10 @@ impl AccountRows for MemRows {
         Ok(self.reg.clone())
     }
 
+    fn control_head(&self) -> R<[u8; 32]> {
+        Ok(self.control_head)
+    }
+
     fn roster(&self) -> R<RosterState> {
         Ok(self.roster_state.clone())
     }
@@ -835,6 +865,49 @@ impl AccountRows for MemRows {
                 Effect::InsertObject(obj) => {
                     self.objects.insert(obj.object_id, obj.clone());
                 }
+                Effect::InsertPending(pending) => {
+                    self.pending_rows.insert(pending.object_id, pending.clone());
+                    self.reservation_claims_map
+                        .entry(pending.pub_id)
+                        .or_default()
+                        .retain(|row| row.object_id != pending.object_id);
+                    self.reservation_claims_map
+                        .entry(pending.pub_id)
+                        .or_default()
+                        .push(pending.clone());
+                }
+                Effect::RemovePending(object_id) => {
+                    self.pending_rows.remove(object_id);
+                    for rows in self.reservation_claims_map.values_mut() {
+                        rows.retain(|row| row.object_id != *object_id);
+                    }
+                }
+                Effect::InsertReservationHold(hold) => {
+                    self.reservation_holds
+                        .insert((hold.pub_id, hold.object_id), hold.clone());
+                    self.open_holds
+                        .entry(hold.object_id)
+                        .or_default()
+                        .insert(hold.pub_id);
+                }
+                Effect::RemoveReservationHolds(pub_id) => {
+                    let object_ids = self
+                        .reservation_holds
+                        .keys()
+                        .filter(|(held_by, _)| held_by == pub_id)
+                        .map(|(_, object_id)| *object_id)
+                        .collect::<Vec<_>>();
+                    self.reservation_holds
+                        .retain(|(held_by, _), _| held_by != pub_id);
+                    for object_id in object_ids {
+                        if let Some(holds) = self.open_holds.get_mut(&object_id) {
+                            holds.remove(pub_id);
+                            if holds.is_empty() {
+                                self.open_holds.remove(&object_id);
+                            }
+                        }
+                    }
+                }
                 Effect::UpdateObjectState { id, state } => {
                     if let Some(obj) = self.objects.get_mut(id) {
                         obj.state = *state;
@@ -889,6 +962,28 @@ impl AccountRows for MemRows {
                         r.state = *state;
                         r.unspent_allotment = *unspent;
                     }
+                }
+                Effect::UpsertHead(head) => {
+                    self.heads.insert(head.device, head.clone());
+                }
+                Effect::InsertJournal(journal) => {
+                    self.journal_records
+                        .insert((journal.device, journal.seq), journal.clone());
+                    self.journal_tails.insert(
+                        journal.device,
+                        JournalTail {
+                            seq: journal.seq,
+                            object_id: journal.object_id,
+                            kind: journal.kind,
+                        },
+                    );
+                }
+                Effect::SetStagedSettlement(staged) => {
+                    self.staged_settlements
+                        .insert(staged.pub_id, staged.clone());
+                }
+                Effect::ClearStagedSettlement(pub_id) => {
+                    self.staged_settlements.remove(pub_id);
                 }
                 Effect::InsertPin(pin) => {
                     self.pins.insert(pin.pin_id, pin.clone());

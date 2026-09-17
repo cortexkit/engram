@@ -633,6 +633,34 @@ pub use state::{
     Hydration as GatewayHydration, PreparedDrain, ReconstructionCursor, RetireReceipt, UsageDelta,
 };
 
+/// Classify types that may consume a publication reservation.
+///
+/// Match the wire enum rather than a discriminant range so adding a new object
+/// type remains fail-closed until its publication semantics are set.
+pub fn is_publication_object_type(object_type: u8) -> bool {
+    matches!(
+        ObjectType::from_u8(object_type),
+        Some(
+            ObjectType::Chunk
+                | ObjectType::Slab
+                | ObjectType::Manifest
+                | ObjectType::HeaderArchive
+                | ObjectType::PageMap
+        )
+    )
+}
+
+/// Classify payloads that may be members of a generation closure.
+///
+/// Closure membership is deliberately distinct from GC collectibility:
+/// neither policy can silently widen when the other changes.
+pub fn is_closure_member_type(object_type: u8) -> bool {
+    matches!(
+        ObjectType::from_u8(object_type),
+        Some(ObjectType::Chunk | ObjectType::Slab | ObjectType::PageMap)
+    )
+}
+
 /// The account's durable view of a session identity.  Retired rows remain
 /// forever so a new session can never reuse an old reference.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1988,7 +2016,7 @@ pub fn verify_object_reserve_fences(
                 GatewayError::Precondition("delete_pending_reuse")
             }
             ObjectReservePinRefusal::WrongType => {
-                GatewayError::Precondition("reuse pin must be Chunk or Slab typed")
+                GatewayError::Precondition("reuse pin is not a closure-member type")
             }
             ObjectReservePinRefusal::Refused => GatewayError::Precondition("pin refused"),
         });
@@ -2409,9 +2437,9 @@ pub fn verify_register_historical_fences(
                         "historical closure member is not live",
                     ));
                 }
-                if !ObjectType::is_gc_collectible_u8(row.object_type) {
+                if !is_closure_member_type(row.object_type) {
                     return Err(GatewayError::Precondition(
-                        "historical closure member is not Chunk or Slab typed",
+                        "historical closure member is not a closure-member type",
                     ));
                 }
                 row
@@ -2726,7 +2754,7 @@ pub fn verify_head_cas_fences(
     }
     if !input.closure_members_collectible {
         return Err(GatewayError::Precondition(
-            "closure member is not Chunk or Slab typed",
+            "closure member is not a closure-member type",
         ));
     }
     let new_rank = match input.rank_hi {
@@ -3203,7 +3231,7 @@ pub fn verify_put_claim_fences(
         false
     };
 
-    let publication_class = matches!(binding.object_type, 0..=3);
+    let publication_class = is_publication_object_type(binding.object_type);
     let mut used_bytes = None;
     let mut reservation_claimed_bytes = None;
     if session_ref.is_some() {
@@ -4976,7 +5004,7 @@ impl Gateway {
                     state: ObjectState::Live,
                     object_type,
                     ..
-                }) if ObjectType::is_gc_collectible_u8(*object_type)
+                }) if is_closure_member_type(*object_type)
                     || (*object_type == ObjectType::Manifest as u8
                         && request.upload_ids.contains(pin)) =>
                 {
@@ -8698,7 +8726,7 @@ impl Gateway {
                     self.state
                         .objects
                         .get(id)
-                        .is_some_and(|row| ObjectType::is_gc_collectible_u8(row.object_type))
+                        .is_some_and(|row| is_closure_member_type(row.object_type))
                 },
             ),
             rank_hi: self.state.rank_hi.get(&request.pseudonym).copied(),
@@ -15454,7 +15482,7 @@ mod gc_tests {
         assert_eq!(
             gw.process(&body, 100),
             Err(GatewayError::Precondition(
-                "closure member is not Chunk or Slab typed"
+                "closure member is not a closure-member type"
             ))
         );
     }
@@ -16913,7 +16941,7 @@ mod gc_tests {
         assert_eq!(
             gw.process(&body, 100),
             Err(GatewayError::Precondition(
-                "historical closure member is not Chunk or Slab typed"
+                "historical closure member is not a closure-member type"
             ))
         );
     }

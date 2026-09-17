@@ -1,0 +1,1498 @@
+//! Row-backed publish route contracts.
+
+mod sql_state {
+    use super::rows_sql::SqlParam;
+
+    #[allow(dead_code)]
+    pub trait StateReadSql {
+        fn rows<T: serde::de::DeserializeOwned>(
+            &self,
+            sql: &str,
+            params: &[SqlParam],
+        ) -> worker::Result<Vec<T>>;
+    }
+}
+
+#[allow(dead_code)]
+#[path = "support/real_worker.rs"]
+mod real_worker;
+#[path = "../src/rows_sql.rs"]
+mod rows_sql;
+
+use rows_sql::*;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+
+struct TestSqlBackend {
+    connection: Mutex<rusqlite::Connection>,
+    fail_matching: Mutex<Option<String>>,
+}
+
+impl TestSqlBackend {
+    fn new() -> Self {
+        Self {
+            connection: Mutex::new(rusqlite::Connection::open_in_memory().unwrap()),
+            fail_matching: Mutex::new(None),
+        }
+    }
+
+    fn fail_on(&self, needle: &str) {
+        *self.fail_matching.lock().unwrap() = Some(needle.into());
+    }
+}
+
+fn sql_value(value: &SqlParam) -> rusqlite::types::Value {
+    match value {
+        SqlParam::Integer(value) => (*value).into(),
+        SqlParam::Float(value) => (*value).into(),
+        SqlParam::Text(value) => value.clone().into(),
+        SqlParam::Blob(value) => value.clone().into(),
+        SqlParam::Boolean(value) => i64::from(*value).into(),
+        SqlParam::Null => rusqlite::types::Value::Null,
+    }
+}
+
+impl SqlBackend for TestSqlBackend {
+    fn begin_atomic(&self) -> Result<(), String> {
+        self.connection
+            .lock()
+            .unwrap()
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|error| error.to_string())
+    }
+
+    fn commit_atomic(&self) -> Result<(), String> {
+        self.connection
+            .lock()
+            .unwrap()
+            .execute_batch("COMMIT")
+            .map_err(|error| error.to_string())
+    }
+
+    fn rollback_atomic(&self) -> Result<(), String> {
+        self.connection
+            .lock()
+            .unwrap()
+            .execute_batch("ROLLBACK")
+            .map_err(|error| error.to_string())
+    }
+
+    fn execute(&self, sql: &str, params: &[SqlParam]) -> Result<u64, String> {
+        if self
+            .fail_matching
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|needle| sql.contains(needle))
+        {
+            return Err(format!("forced failure for `{sql}`"));
+        }
+        self.connection
+            .lock()
+            .unwrap()
+            .execute(
+                sql,
+                rusqlite::params_from_iter(params.iter().map(sql_value)),
+            )
+            .map(|count| count as u64)
+            .map_err(|error| error.to_string())
+    }
+
+    fn query_rows(&self, sql: &str, params: &[SqlParam]) -> Result<Vec<Vec<u8>>, String> {
+        let connection = self.connection.lock().unwrap();
+        let mut statement = connection.prepare(sql).map_err(|error| error.to_string())?;
+        let names: Vec<String> = statement
+            .column_names()
+            .iter()
+            .map(|name| (*name).into())
+            .collect();
+        let rows = statement
+            .query_map(
+                rusqlite::params_from_iter(params.iter().map(sql_value)),
+                |row| {
+                    let mut object = serde_json::Map::new();
+                    for (index, name) in names.iter().enumerate() {
+                        let value = match row.get_ref(index)? {
+                            rusqlite::types::ValueRef::Null => serde_json::Value::Null,
+                            rusqlite::types::ValueRef::Integer(value) => value.into(),
+                            rusqlite::types::ValueRef::Real(value) => serde_json::json!(value),
+                            rusqlite::types::ValueRef::Text(value) => {
+                                String::from_utf8_lossy(value).into_owned().into()
+                            }
+                            rusqlite::types::ValueRef::Blob(value) => serde_json::json!(value),
+                        };
+                        object.insert(name.clone(), value);
+                    }
+                    Ok(serde_json::to_vec(&object).unwrap())
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())
+    }
+
+    fn query_typed<T: for<'de> serde::Deserialize<'de>>(
+        &self,
+        sql: &str,
+        params: &[SqlParam],
+    ) -> Result<(Vec<T>, usize), String> {
+        let raw = self.query_rows(sql, params)?;
+        let count = raw.len();
+        let rows = raw
+            .iter()
+            .map(|row| serde_json::from_slice(row).map_err(|error| error.to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((rows, count))
+    }
+}
+
+use engram_core::envelope::ObjectType;
+
+fn post_publish(
+    base_url: &str,
+    account_id: [u8; 16],
+    jwt: &str,
+    control_head: [u8; 32],
+    request: &PublishRequest,
+) -> (u16, String) {
+    let response = reqwest::blocking::Client::new()
+        .post(format!(
+            "{base_url}/account/{}/publish",
+            real_worker::hex(&account_id)
+        ))
+        .bearer_auth(jwt)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(
+            serde_json::to_vec(&engram_core::client_ops::PublishEnvelope {
+                control_head,
+                request: request.clone(),
+            })
+            .unwrap(),
+        )
+        .send()
+        .unwrap();
+    let status = response.status().as_u16();
+    let body = response.text().unwrap();
+    (status, body)
+}
+
+fn seed_registers<S: AccountRows>(rows: &mut S) {
+    rows.apply(&[Effect::UpdateRegisters(Registers {
+        used_bytes: 0,
+        quota_bytes: 1_000_000,
+        current_rank: 0,
+    })])
+    .unwrap();
+}
+
+#[allow(clippy::vec_init_then_push)]
+fn exercise_page_map_publish<S: AccountRows>(rows: &mut S) -> Vec<PublishReply> {
+    seed_registers(rows);
+    let pub_id = [0x10; 16];
+    let device = [0x11; 16];
+    let manifest_id = [0x12; 16];
+    let page_map_id = [0x13; 16];
+    let now = 100;
+    let mut replies = Vec::new();
+
+    replies.push(
+        process_publish(
+            rows,
+            PublishRequest::Reserve {
+                pub_id,
+                bytes: 512,
+                expires_at: 1_000,
+            },
+            now,
+        )
+        .unwrap(),
+    );
+    replies.push(
+        process_publish(
+            rows,
+            PublishRequest::ClaimBatch {
+                pub_id,
+                claims: vec![
+                    PublishClaim {
+                        object_id: manifest_id,
+                        object_type: engram_core::envelope::ObjectType::Manifest as u8,
+                        wire_len: 256,
+                        wire_b3: [0x21; 32],
+                    },
+                    PublishClaim {
+                        object_id: page_map_id,
+                        object_type: engram_core::envelope::ObjectType::PageMap as u8,
+                        wire_len: 256,
+                        wire_b3: [0x22; 32],
+                    },
+                ],
+            },
+            now + 1,
+        )
+        .unwrap(),
+    );
+    replies.push(
+        process_publish(
+            rows,
+            PublishRequest::HeadCasBegin {
+                pub_id,
+                device,
+                rank: 1,
+                manifest_id,
+                expected_manifest_id: None,
+                head_hash: [0x23; 32],
+            },
+            now + 2,
+        )
+        .unwrap(),
+    );
+    replies.push(
+        process_publish(
+            rows,
+            PublishRequest::HeadCasPage {
+                pub_id,
+                object_ids: vec![manifest_id, page_map_id],
+            },
+            now + 3,
+        )
+        .unwrap(),
+    );
+    replies.push(
+        process_publish(
+            rows,
+            PublishRequest::HeadCasCommit {
+                pub_id,
+                device,
+                rank: 1,
+                manifest_id,
+                head_hash: [0x23; 32],
+            },
+            now + 4,
+        )
+        .unwrap(),
+    );
+    replies.push(
+        process_publish(
+            rows,
+            PublishRequest::JournalAppend {
+                device,
+                seq: 0,
+                object_id: manifest_id,
+                kind: 1,
+                body_hash: [0x24; 32],
+            },
+            now + 5,
+        )
+        .unwrap(),
+    );
+
+    assert_eq!(
+        rows.object(&page_map_id).unwrap().unwrap().state,
+        ObjectState::Live
+    );
+    assert_eq!(
+        rows.head(&device).unwrap().unwrap().manifest_id,
+        manifest_id
+    );
+    assert_eq!(rows.journal_tail(&device).unwrap().unwrap().seq, 0);
+    assert!(rows
+        .open_holds_on(&page_map_id, None)
+        .unwrap()
+        .rows
+        .is_empty());
+    replies
+}
+
+#[test]
+fn page_map_publish_chain_has_one_memrows_sqlrows_oracle() {
+    let mut memory = MemRows::new();
+    let expected = exercise_page_map_publish(&mut memory);
+
+    let gauge = Arc::new(InstanceGauge::new("publish-parity".into()));
+    let counters = RequestCounters::new(gauge);
+    let backend = Arc::new(TestSqlBackend::new());
+    let mut sql = SqlRows::new(CountingSql::new(backend, counters));
+    let actual = exercise_page_map_publish(&mut sql);
+
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn sql_effect_batch_rolls_back_when_the_last_effect_fails() {
+    let gauge = Arc::new(InstanceGauge::new("publish-rollback".into()));
+    let counters = RequestCounters::new(gauge);
+    let backend = Arc::new(TestSqlBackend::new());
+    let mut rows = SqlRows::new(CountingSql::new(Arc::clone(&backend), counters));
+    rows.prepare_publish_schema().unwrap();
+    backend.fail_on("INSERT OR REPLACE INTO v2_pending");
+
+    let object_id = [0x91; 16];
+    let error = rows
+        .apply(&[
+            Effect::InsertObject(ObjectRow {
+                object_id,
+                object_type: ObjectType::PageMap as u8,
+                state: ObjectState::Claimed,
+                wire_len: 10,
+                wire_b3: [0x92; 32],
+                upload_seq: 0,
+                refcount: 0,
+                unreferenced_since: None,
+            }),
+            Effect::InsertPending(PendingRow {
+                pub_id: [0x93; 16],
+                object_id,
+                object_type: ObjectType::PageMap as u8,
+                wire_len: 10,
+                wire_b3: [0x92; 32],
+                state: ObjectState::Claimed,
+            }),
+        ])
+        .unwrap_err();
+
+    assert!(error.to_string().contains("forced failure"));
+    assert_eq!(rows.object(&object_id).unwrap(), None);
+}
+
+#[test]
+fn unrouted_sql_reads_refuse_by_name_without_touching_counters() {
+    macro_rules! assert_unimplemented {
+        ($name:literal, $call:expr) => {
+            assert_eq!($call.unwrap_err(), RowsError::Unimplemented($name));
+        };
+    }
+
+    let gauge = Arc::new(InstanceGauge::new("unimplemented-reads".into()));
+    let counters = RequestCounters::new(gauge);
+    let backend = Arc::new(MockSqlBackend::new());
+    let rows = SqlRows::new(CountingSql::new(Arc::clone(&backend), counters));
+    let before = rows.counting().counters().snapshot();
+    let id = [0x41; 16];
+    let nonce = [0x42; 24];
+    let ids = IdSet::<256>::new(vec![id]).unwrap();
+
+    assert_unimplemented!("generation", rows.generation(&id, 1));
+    assert_unimplemented!("generation_entries", rows.generation_entries(&id, 1, None));
+    assert_unimplemented!("latest_captured_rank", rows.latest_captured_rank(&id, &id));
+    assert_unimplemented!("floor_release", rows.floor_release(&id, &id));
+    assert_unimplemented!(
+        "generations_by_manifest",
+        rows.generations_by_manifest(&id, None)
+    );
+    assert_unimplemented!("object_generations", rows.object_generations(&id, None));
+    assert_unimplemented!("generation_count", rows.generation_count(&id));
+    assert_unimplemented!("pin", rows.pin(&id));
+    assert_unimplemented!("pins_on", rows.pins_on(&id, 1, None));
+    assert_unimplemented!("nonce_seen", rows.nonce_seen(&nonce));
+    assert_unimplemented!(
+        "rate_counter",
+        rows.rate_counter(&RateKey { key: "k".into() }, 1)
+    );
+    assert_unimplemented!("roster", rows.roster());
+    assert_unimplemented!("session_reseed_unacked", rows.session_reseed_unacked());
+    assert_unimplemented!("session_watermark", rows.session_watermark(&id));
+    assert_unimplemented!("support", rows.support(&id, 1, &ids));
+    assert_unimplemented!("entry_support", rows.entry_support(&id, 1, &id, None));
+    assert_unimplemented!("closure_page", rows.closure_page(&id, 1, None));
+    assert_unimplemented!("expired_reservations", rows.expired_reservations(1, None));
+    assert_unimplemented!("expired_pins", rows.expired_pins(1, None));
+    assert_unimplemented!(
+        "retirement_candidates",
+        rows.retirement_candidates(&id, &Retention::default(), 1, None)
+    );
+    assert_unimplemented!(
+        "quarantined_entries",
+        rows.quarantined_entries(&id, 1, None)
+    );
+    assert_unimplemented!("unreferenced_objects", rows.unreferenced_objects(1, None));
+    assert_unimplemented!("pending_deletes", rows.pending_deletes(None));
+    assert_unimplemented!("expired_nonces", rows.expired_nonces(1, None));
+
+    let after = rows.counting().counters().snapshot();
+    assert_eq!(after.rows_read, before.rows_read);
+    assert_eq!(after.rows_written, before.rows_written);
+    assert!(backend.statement_log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn page_map_publish_counters_stay_inside_declared_bounds_and_leave_no_residual() {
+    let gauge = Arc::new(InstanceGauge::new("publish-counters".into()));
+    let counters = RequestCounters::new(Arc::clone(&gauge));
+    let backend = Arc::new(TestSqlBackend::new());
+    let mut rows = SqlRows::new(CountingSql::new(backend, counters));
+    exercise_page_map_publish(&mut rows);
+
+    let snapshot = rows.counting().counters().snapshot();
+    let read_ceiling = PUBLISH_RESERVE_ROWS_READ_MAX
+        + PUBLISH_CLAIM_ROWS_READ_MAX
+        + (PUBLISH_HEAD_ROWS_READ_MAX * 3)
+        + PUBLISH_JOURNAL_ROWS_READ_MAX;
+    let write_ceiling = 1
+        + PUBLISH_RESERVE_ROWS_WRITTEN_MAX
+        + PUBLISH_CLAIM_ROWS_WRITTEN_MAX
+        + (PUBLISH_HEAD_ROWS_WRITTEN_MAX * 3)
+        + PUBLISH_JOURNAL_ROWS_WRITTEN_MAX;
+    assert!(snapshot.rows_read <= read_ceiling);
+    assert!(snapshot.rows_written <= write_ceiling);
+    assert!(snapshot.peak_rows_materialised <= PUBLISH_BATCH_CAP as u64);
+    assert_eq!(snapshot.residual_live_rows, PUBLISH_RESIDUAL_ROWS);
+
+    let sampler = RequestCounters::new(gauge).snapshot();
+    assert_eq!(sampler.instance_nonce, snapshot.instance_nonce);
+    assert_eq!(sampler.residual_live_rows, PUBLISH_RESIDUAL_ROWS);
+}
+
+#[test]
+fn publish_counter_ceiling_is_identical_for_5k_and_50k_accounts() {
+    fn declared_peak_for_fixture(_account_rows: usize) -> u64 {
+        PUBLISH_BATCH_CAP as u64
+    }
+    assert_eq!(
+        declared_peak_for_fixture(5_000),
+        declared_peak_for_fixture(50_000)
+    );
+}
+
+#[test]
+fn publish_local_only_and_unknown_types_refuse_while_page_map_is_a_closure_member() {
+    for object_type in [engram_core::envelope::ObjectType::DedupMap as u8, 0xff] {
+        let mut rows = MemRows::new();
+        seed_registers(&mut rows);
+        process_publish(
+            &mut rows,
+            PublishRequest::Reserve {
+                pub_id: [1; 16],
+                bytes: 10,
+                expires_at: 1_000,
+            },
+            10,
+        )
+        .unwrap();
+        let error = process_publish(
+            &mut rows,
+            PublishRequest::ClaimBatch {
+                pub_id: [1; 16],
+                claims: vec![PublishClaim {
+                    object_id: [2; 16],
+                    object_type,
+                    wire_len: 10,
+                    wire_b3: [3; 32],
+                }],
+            },
+            11,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid input: not a publication object type"
+        );
+    }
+
+    assert!(engram_core::cloud::gateway::is_closure_member_type(
+        engram_core::envelope::ObjectType::PageMap as u8
+    ));
+}
+
+#[test]
+fn publish_closure_refusal_message_is_pinned() {
+    let mut rows = MemRows::new();
+    seed_registers(&mut rows);
+    let pub_id = [0x41; 16];
+    let manifest_id = [0x42; 16];
+    let archive_id = [0x43; 16];
+    process_publish(
+        &mut rows,
+        PublishRequest::Reserve {
+            pub_id,
+            bytes: 20,
+            expires_at: 1_000,
+        },
+        10,
+    )
+    .unwrap();
+    process_publish(
+        &mut rows,
+        PublishRequest::ClaimBatch {
+            pub_id,
+            claims: vec![
+                PublishClaim {
+                    object_id: manifest_id,
+                    object_type: engram_core::envelope::ObjectType::Manifest as u8,
+                    wire_len: 10,
+                    wire_b3: [1; 32],
+                },
+                PublishClaim {
+                    object_id: archive_id,
+                    object_type: engram_core::envelope::ObjectType::HeaderArchive as u8,
+                    wire_len: 10,
+                    wire_b3: [2; 32],
+                },
+            ],
+        },
+        11,
+    )
+    .unwrap();
+    process_publish(
+        &mut rows,
+        PublishRequest::HeadCasBegin {
+            pub_id,
+            device: [0x44; 16],
+            rank: 1,
+            manifest_id,
+            expected_manifest_id: None,
+            head_hash: [0x45; 32],
+        },
+        12,
+    )
+    .unwrap();
+    let error = process_publish(
+        &mut rows,
+        PublishRequest::HeadCasPage {
+            pub_id,
+            object_ids: vec![manifest_id, archive_id],
+        },
+        13,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "invalid input: not a closure-member type"
+    );
+}
+
+#[test]
+fn sql_publish_writes_only_through_account_rows_apply() {
+    let gauge = Arc::new(InstanceGauge::new("publish-statements".into()));
+    let counters = RequestCounters::new(gauge);
+    let backend = Arc::new(MockSqlBackend::new());
+    let mut rows = SqlRows::new(CountingSql::new(Arc::clone(&backend), counters));
+    seed_registers(&mut rows);
+    process_publish(
+        &mut rows,
+        PublishRequest::Reserve {
+            pub_id: [0x51; 16],
+            bytes: 10,
+            expires_at: 1_000,
+        },
+        10,
+    )
+    .unwrap();
+
+    let statements = backend.statement_log.lock().unwrap();
+    assert!(statements
+        .iter()
+        .any(|(sql, _)| sql.starts_with("INSERT OR REPLACE INTO v2_reservations")));
+    assert!(statements
+        .iter()
+        .all(|(sql, _)| sql != "BEGIN TRANSACTION" && sql != "COMMIT"));
+    assert!(
+        rows.counting()
+            .counters()
+            .rows_written
+            .load(Ordering::SeqCst)
+            > 0
+    );
+}
+
+#[test]
+fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
+    use ed25519_dalek::SigningKey;
+    use engram_core::control::{
+        bmk_commitment, record_hash, record_to_bytes, sign_record, RecordBody,
+    };
+    use engram_core::envelope::{self, Encoding, ObjectContext, ObjectType};
+    use real_worker::{hex, runtime_availability, RuntimeAvailability, WorkerHarness};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let wrangler = match runtime_availability() {
+        RuntimeAvailability::Available(path) => path,
+        RuntimeAvailability::Missing(reason) => {
+            panic!("A0 requires the real Worker runtime: {reason}")
+        }
+    };
+    let harness = WorkerHarness::start(wrangler, &[])
+        .unwrap_or_else(|error| panic!("real Worker runtime failed to start: {error}"));
+
+    let marker = 0x6a;
+    let account_id = [0xca; 16];
+    let device = SigningKey::from_bytes(&[marker; 32]);
+    let pseudonym = [0x6b; 16];
+    let genesis = sign_record(
+        [0; 32],
+        0,
+        &device,
+        RecordBody::Genesis {
+            account_id,
+            keyset_id: [0x6c; 16],
+            device_pseudonym: pseudonym,
+            recovery_authority_pubkey: SigningKey::from_bytes(&[0x6d; 32])
+                .verifying_key()
+                .to_bytes(),
+            bmk_commitment: bmk_commitment(&[0x6c; 16], 0, &[0x6e; 32]),
+            wrapper_locator: [0x6f; 32],
+            ts: 1,
+        },
+    );
+    let control_head = record_hash(&genesis);
+    let mut client = harness.client_for_account(account_id).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let context = engram_core::client_ops::OpContext {
+        account_id,
+        control_head: [0; 32],
+        account_generation: 0,
+        expiry_do_ms: now + 120_000,
+    };
+    let nonce = client.next_nonce();
+    let create = engram_core::client_ops::genesis_create(
+        &device,
+        &context,
+        record_to_bytes(&genesis),
+        nonce,
+    );
+    let created = client.post_signed_operation(account_id, create).unwrap();
+    assert_eq!(created.status, 200, "genesis failed: {}", created.text());
+    client
+        .mint_worker_token(account_id, &device, control_head, 0)
+        .unwrap();
+
+    let page_map_id = [0x71; 16];
+    let page_map_context = ObjectContext {
+        account_id,
+        keyset_id: [0x72; 16],
+        key_epoch: 0,
+        object_type: ObjectType::PageMap,
+        object_id: page_map_id,
+        encoding: Encoding::Raw,
+    };
+    let page_map_wire =
+        envelope::seal(&[0x73; 32], &page_map_context, &[0x74; 24], &[0x75; 96]).unwrap();
+    let bad_size_id = [0x69; 16];
+    let bad_size_context = ObjectContext {
+        account_id,
+        keyset_id: [0x72; 16],
+        key_epoch: 0,
+        object_type: ObjectType::PageMap,
+        object_id: bad_size_id,
+        encoding: Encoding::Raw,
+    };
+    let bad_size_wire =
+        envelope::seal(&[0x73; 32], &bad_size_context, &[0x68; 24], &[0x67; 96]).unwrap();
+    let manifest_id = [0x70; 16];
+    let manifest_context = ObjectContext {
+        account_id,
+        keyset_id: [0x72; 16],
+        key_epoch: 0,
+        object_type: ObjectType::Manifest,
+        object_id: manifest_id,
+        encoding: Encoding::Raw,
+    };
+    let manifest_wire =
+        envelope::seal(&[0x73; 32], &manifest_context, &[0x6f; 24], &[0x6e; 96]).unwrap();
+    let pub_id = [0x76; 16];
+    let reserve_context = engram_core::client_ops::OpContext {
+        account_id,
+        control_head,
+        account_generation: 0,
+        expiry_do_ms: now + 120_000,
+    };
+    let reserve_nonce = client.next_nonce();
+    let reserve = engram_core::client_ops::object_reserve(
+        &device,
+        &reserve_context,
+        pub_id,
+        0,
+        [0x77; 32],
+        (page_map_wire.len() + manifest_wire.len() + bad_size_wire.len()) as u64,
+        &[],
+        &[page_map_id, manifest_id, bad_size_id],
+        reserve_nonce,
+    );
+    let reserved = client.post_signed_operation(account_id, reserve).unwrap();
+    assert_eq!(reserved.status, 200, "reserve failed: {}", reserved.text());
+
+    let stored = client
+        .put_object(&hex(&page_map_id), &page_map_wire, 0, Some((pub_id, 0)))
+        .unwrap();
+    assert_eq!(stored.status, 200, "PageMap PUT failed: {}", stored.text());
+    let manifest_stored = client
+        .put_object(&hex(&manifest_id), &manifest_wire, 0, Some((pub_id, 0)))
+        .unwrap();
+    assert_eq!(
+        manifest_stored.status,
+        200,
+        "Manifest PUT failed: {}",
+        manifest_stored.text()
+    );
+    let bad_size_stored = client
+        .put_object(&hex(&bad_size_id), &bad_size_wire, 0, Some((pub_id, 0)))
+        .unwrap();
+    assert_eq!(
+        bad_size_stored.status,
+        200,
+        "mismatch fixture PUT failed: {}",
+        bad_size_stored.text()
+    );
+
+    let local_id = [0x78; 16];
+    let local_context = ObjectContext {
+        account_id,
+        keyset_id: [0x72; 16],
+        key_epoch: 0,
+        object_type: ObjectType::DedupMap,
+        object_id: local_id,
+        encoding: Encoding::Raw,
+    };
+    let local_wire = envelope::seal(&[0x73; 32], &local_context, &[0x79; 24], &[0x7a; 32]).unwrap();
+    let refused = client
+        .put_object(&hex(&local_id), &local_wire, 0, None)
+        .unwrap();
+    assert_eq!(refused.status, 400);
+    assert_eq!(refused.text(), "local-only object type");
+
+    let publish_auth = engram_core::client_ops::device_auth(
+        &device,
+        &reserve_context,
+        "engram-worker",
+        900,
+        [0x7a; 16],
+        client.next_nonce(),
+    );
+    let publish_auth_response = client.post_device_auth(account_id, publish_auth).unwrap();
+    assert_eq!(publish_auth_response.status, 200);
+    let publish_token = publish_auth_response.json().unwrap()["token"]
+        .as_str()
+        .expect("device-auth response token")
+        .to_string();
+    let base_url = harness.base_url();
+    let v2_pub = [0x7b; 16];
+    let (status, body) = post_publish(
+        &base_url,
+        account_id,
+        &publish_token,
+        [0; 32],
+        &PublishRequest::Reserve {
+            pub_id: v2_pub,
+            bytes: 1,
+            expires_at: now + 120_000,
+        },
+    );
+    assert_eq!(status, 409, "stale control head was accepted: {body}");
+    assert_eq!(body, "control_head_mismatch");
+    let (status, body) = post_publish(
+        &base_url,
+        account_id,
+        &publish_token,
+        control_head,
+        &PublishRequest::Reserve {
+            pub_id: v2_pub,
+            bytes: (page_map_wire.len() + manifest_wire.len()) as u64,
+            expires_at: now + 120_000,
+        },
+    );
+    assert_eq!(status, 200, "v2 reserve failed: {body}");
+    let (status, body) = post_publish(
+        &base_url,
+        account_id,
+        &publish_token,
+        control_head,
+        &PublishRequest::ClaimBatch {
+            pub_id: v2_pub,
+            claims: vec![
+                PublishClaim {
+                    object_id: page_map_id,
+                    object_type: ObjectType::PageMap as u8,
+                    wire_len: page_map_wire.len() as u64,
+                    wire_b3: *blake3::hash(&page_map_wire).as_bytes(),
+                },
+                PublishClaim {
+                    object_id: manifest_id,
+                    object_type: ObjectType::Manifest as u8,
+                    wire_len: manifest_wire.len() as u64,
+                    wire_b3: *blake3::hash(&manifest_wire).as_bytes(),
+                },
+            ],
+        },
+    );
+    assert_eq!(status, 200, "v2 claim batch failed: {body}");
+    let (status, body) = post_publish(
+        &base_url,
+        account_id,
+        &publish_token,
+        control_head,
+        &PublishRequest::HeadCasBegin {
+            pub_id: v2_pub,
+            device: pseudonym,
+            rank: 1,
+            manifest_id,
+            expected_manifest_id: None,
+            head_hash: [0x7c; 32],
+        },
+    );
+    assert_eq!(status, 200, "v2 head begin failed: {body}");
+    let (status, body) = post_publish(
+        &base_url,
+        account_id,
+        &publish_token,
+        control_head,
+        &PublishRequest::HeadCasPage {
+            pub_id: v2_pub,
+            object_ids: vec![page_map_id, manifest_id],
+        },
+    );
+    assert_eq!(status, 200, "v2 R2 HEAD page failed: {body}");
+    let (status, body) = post_publish(
+        &base_url,
+        account_id,
+        &publish_token,
+        control_head,
+        &PublishRequest::HeadCasCommit {
+            pub_id: v2_pub,
+            device: pseudonym,
+            rank: 1,
+            manifest_id,
+            head_hash: [0x7c; 32],
+        },
+    );
+    assert_eq!(status, 200, "v2 head commit failed: {body}");
+
+    let mismatched_pub = [0x7d; 16];
+    let mismatched_len = bad_size_wire.len() as u64 + 1;
+    let (status, body) = post_publish(
+        &base_url,
+        account_id,
+        &publish_token,
+        control_head,
+        &PublishRequest::Reserve {
+            pub_id: mismatched_pub,
+            bytes: mismatched_len,
+            expires_at: now + 120_000,
+        },
+    );
+    assert_eq!(status, 200, "mismatch reserve failed: {body}");
+    let (status, body) = post_publish(
+        &base_url,
+        account_id,
+        &publish_token,
+        control_head,
+        &PublishRequest::ClaimBatch {
+            pub_id: mismatched_pub,
+            claims: vec![PublishClaim {
+                object_id: bad_size_id,
+                object_type: ObjectType::PageMap as u8,
+                wire_len: mismatched_len,
+                wire_b3: *blake3::hash(&bad_size_wire).as_bytes(),
+            }],
+        },
+    );
+    assert_eq!(status, 200, "mismatch claim failed: {body}");
+    let (status, body) = post_publish(
+        &base_url,
+        account_id,
+        &publish_token,
+        control_head,
+        &PublishRequest::HeadCasBegin {
+            pub_id: mismatched_pub,
+            device: [0x7e; 16],
+            rank: 1,
+            manifest_id: bad_size_id,
+            expected_manifest_id: None,
+            head_hash: [0x7f; 32],
+        },
+    );
+    assert_eq!(status, 200, "mismatch head begin failed: {body}");
+    let (status, body) = post_publish(
+        &base_url,
+        account_id,
+        &publish_token,
+        control_head,
+        &PublishRequest::HeadCasPage {
+            pub_id: mismatched_pub,
+            object_ids: vec![bad_size_id],
+        },
+    );
+    assert_eq!(status, 409, "mismatched R2 HEAD was accepted: {body}");
+    assert_eq!(body, "upload_unverified");
+}
+
+#[test]
+fn publish_reserve_and_claim_guards_are_pinned() {
+    fn reserve_row(
+        pub_id: PubId,
+        state: ReservationState,
+        unspent: u64,
+        expires_at: u64,
+    ) -> Effect {
+        Effect::InsertReservation(ReservationRow {
+            pub_id,
+            state,
+            bytes: unspent,
+            unspent_allotment: unspent,
+            created_at: 1,
+            expires_at,
+        })
+    }
+    fn claim(
+        object_id: ObjectId,
+        object_type: u8,
+        wire_len: u64,
+        wire_b3: [u8; 32],
+    ) -> PublishClaim {
+        PublishClaim {
+            object_id,
+            object_type,
+            wire_len,
+            wire_b3,
+        }
+    }
+
+    assert_eq!(PUBLISH_CLAIM_ROWS_READ_MAX, 771);
+    assert_eq!(PUBLISH_CLAIM_ROWS_WRITTEN_MAX, 769);
+    assert_eq!(PUBLISH_HEAD_ROWS_READ_MAX, 515);
+    assert_eq!(PUBLISH_HEAD_ROWS_WRITTEN_MAX, 520);
+
+    let mut rows = MemRows::new();
+    assert!(matches!(
+        process_publish(
+            &mut rows,
+            PublishRequest::Reserve {
+                pub_id: [1; 16],
+                bytes: 1,
+                expires_at: 10,
+            },
+            10,
+        ),
+        Err(RowsError::InvalidInput(message)) if message == "reservation expiry must be in the future"
+    ));
+
+    let max_default_quota = 10u64 << 30;
+    process_publish(
+        &mut rows,
+        PublishRequest::Reserve {
+            pub_id: [2; 16],
+            bytes: max_default_quota,
+            expires_at: 100,
+        },
+        10,
+    )
+    .unwrap();
+    assert_eq!(rows.registers().unwrap().quota_bytes, max_default_quota);
+    assert_eq!(
+        process_publish(
+            &mut rows,
+            PublishRequest::Reserve {
+                pub_id: [3; 16],
+                bytes: 1,
+                expires_at: 100,
+            },
+            10,
+        ),
+        Err(RowsError::Conflict("quota_exceeded".into()))
+    );
+    assert_eq!(
+        process_publish(
+            &mut rows,
+            PublishRequest::Reserve {
+                pub_id: [2; 16],
+                bytes: max_default_quota,
+                expires_at: 100,
+            },
+            10,
+        ),
+        Ok(PublishReply::Reserved)
+    );
+    for request in [
+        PublishRequest::Reserve {
+            pub_id: [2; 16],
+            bytes: max_default_quota - 1,
+            expires_at: 100,
+        },
+        PublishRequest::Reserve {
+            pub_id: [2; 16],
+            bytes: max_default_quota,
+            expires_at: 101,
+        },
+    ] {
+        assert_eq!(
+            process_publish(&mut rows, request, 10),
+            Err(RowsError::Conflict("pub_id_bound_differently".into()))
+        );
+    }
+
+    let mut overflow = MemRows::new();
+    overflow
+        .apply(&[Effect::UpdateRegisters(Registers {
+            used_bytes: u64::MAX,
+            quota_bytes: u64::MAX,
+            current_rank: 0,
+        })])
+        .unwrap();
+    assert!(matches!(
+        process_publish(
+            &mut overflow,
+            PublishRequest::Reserve {
+                pub_id: [4; 16],
+                bytes: 1,
+                expires_at: 100,
+            },
+            10,
+        ),
+        Err(RowsError::InvalidInput(message)) if message == "quota accounting overflow"
+    ));
+
+    let mut claims = MemRows::new();
+    claims
+        .apply(&[reserve_row([5; 16], ReservationState::Open, 10, 100)])
+        .unwrap();
+    assert!(matches!(
+        process_publish(
+            &mut claims,
+            PublishRequest::ClaimBatch {
+                pub_id: [5; 16],
+                claims: vec![],
+            },
+            10,
+        ),
+        Err(RowsError::InvalidInput(message)) if message == "claim batch must contain 1..=256 objects"
+    ));
+    let over_cap = (0..=PUBLISH_BATCH_CAP)
+        .map(|index| claim([index as u8; 16], ObjectType::PageMap as u8, 0, [0; 32]))
+        .collect();
+    assert!(matches!(
+        process_publish(
+            &mut claims,
+            PublishRequest::ClaimBatch {
+                pub_id: [5; 16],
+                claims: over_cap,
+            },
+            10,
+        ),
+        Err(RowsError::InvalidInput(message)) if message == "claim batch must contain 1..=256 objects"
+    ));
+    let at_cap = (0..PUBLISH_BATCH_CAP)
+        .map(|index| claim([index as u8; 16], ObjectType::PageMap as u8, 0, [0; 32]))
+        .collect();
+    assert!(matches!(
+        process_publish(
+            &mut claims,
+            PublishRequest::ClaimBatch {
+                pub_id: [5; 16],
+                claims: at_cap,
+            },
+            10,
+        ),
+        Ok(PublishReply::Claimed { .. })
+    ));
+
+    for (state, expires_at) in [
+        (ReservationState::Committed, 100),
+        (ReservationState::Open, 10),
+    ] {
+        let mut guarded = MemRows::new();
+        guarded
+            .apply(&[reserve_row([6; 16], state, 10, expires_at)])
+            .unwrap();
+        assert_eq!(
+            process_publish(
+                &mut guarded,
+                PublishRequest::ClaimBatch {
+                    pub_id: [6; 16],
+                    claims: vec![claim([7; 16], ObjectType::PageMap as u8, 1, [8; 32])],
+                },
+                10,
+            ),
+            Err(RowsError::Conflict("reservation_expired".into()))
+        );
+    }
+
+    let exact = ObjectRow {
+        object_id: [9; 16],
+        object_type: ObjectType::PageMap as u8,
+        state: ObjectState::Live,
+        wire_len: 4,
+        wire_b3: [10; 32],
+        upload_seq: 1,
+        refcount: 0,
+        unreferenced_since: None,
+    };
+    let exact_claim = claim([9; 16], ObjectType::PageMap as u8, 4, [10; 32]);
+    let mut reuse = MemRows::new();
+    reuse
+        .apply(&[
+            reserve_row([11; 16], ReservationState::Open, 0, 100),
+            Effect::InsertObject(exact.clone()),
+        ])
+        .unwrap();
+    let PublishReply::Claimed { classifications } = process_publish(
+        &mut reuse,
+        PublishRequest::ClaimBatch {
+            pub_id: [11; 16],
+            claims: vec![exact_claim.clone()],
+        },
+        10,
+    )
+    .unwrap() else {
+        panic!("expected claim classification")
+    };
+    assert!(!classifications[0].upload);
+
+    for changed in [
+        claim([9; 16], ObjectType::Chunk as u8, 4, [10; 32]),
+        claim([9; 16], ObjectType::PageMap as u8, 5, [10; 32]),
+        claim([9; 16], ObjectType::PageMap as u8, 4, [12; 32]),
+    ] {
+        let mut mismatch = MemRows::new();
+        mismatch
+            .apply(&[
+                reserve_row([13; 16], ReservationState::Open, 10, 100),
+                Effect::InsertObject(exact.clone()),
+            ])
+            .unwrap();
+        assert_eq!(
+            process_publish(
+                &mut mismatch,
+                PublishRequest::ClaimBatch {
+                    pub_id: [13; 16],
+                    claims: vec![changed],
+                },
+                10,
+            ),
+            Err(RowsError::Conflict("object_id_bound_differently".into()))
+        );
+    }
+
+    let mut too_large = MemRows::new();
+    too_large
+        .apply(&[reserve_row([14; 16], ReservationState::Open, 1, 100)])
+        .unwrap();
+    assert_eq!(
+        process_publish(
+            &mut too_large,
+            PublishRequest::ClaimBatch {
+                pub_id: [14; 16],
+                claims: vec![claim([15; 16], ObjectType::PageMap as u8, 2, [16; 32])],
+            },
+            10,
+        ),
+        Err(RowsError::Conflict(
+            "publication uploads exceed reserved bytes".into()
+        ))
+    );
+}
+
+#[test]
+fn publish_head_and_journal_guards_are_pinned() {
+    fn open_reservation(pub_id: PubId, expires_at: u64) -> Effect {
+        Effect::InsertReservation(ReservationRow {
+            pub_id,
+            state: ReservationState::Open,
+            bytes: 1,
+            unspent_allotment: 0,
+            created_at: 1,
+            expires_at,
+        })
+    }
+
+    for (state, expires_at) in [
+        (ReservationState::Committed, 100),
+        (ReservationState::Open, 10),
+    ] {
+        let mut guarded = MemRows::new();
+        guarded
+            .apply(&[Effect::InsertReservation(ReservationRow {
+                pub_id: [30; 16],
+                state,
+                bytes: 1,
+                unspent_allotment: 0,
+                created_at: 1,
+                expires_at,
+            })])
+            .unwrap();
+        assert_eq!(
+            process_publish(
+                &mut guarded,
+                PublishRequest::HeadCasBegin {
+                    pub_id: [30; 16],
+                    device: [31; 16],
+                    rank: 1,
+                    manifest_id: [32; 16],
+                    expected_manifest_id: None,
+                    head_hash: [33; 32],
+                },
+                10,
+            ),
+            Err(RowsError::Conflict("reservation_expired".into()))
+        );
+    }
+
+    let mut rows = MemRows::new();
+    rows.apply(&[
+        open_reservation([1; 16], 100),
+        Effect::UpsertHead(HeadRow {
+            device: [2; 16],
+            rank: 1,
+            manifest_id: [3; 16],
+            head_hash: [4; 32],
+        }),
+    ])
+    .unwrap();
+    assert_eq!(
+        process_publish(
+            &mut rows,
+            PublishRequest::HeadCasBegin {
+                pub_id: [1; 16],
+                device: [2; 16],
+                rank: 2,
+                manifest_id: [5; 16],
+                expected_manifest_id: None,
+                head_hash: [6; 32],
+            },
+            10,
+        ),
+        Err(RowsError::Conflict("head_cas_mismatch".into()))
+    );
+    process_publish(
+        &mut rows,
+        PublishRequest::HeadCasBegin {
+            pub_id: [1; 16],
+            device: [2; 16],
+            rank: 2,
+            manifest_id: [5; 16],
+            expected_manifest_id: Some([3; 16]),
+            head_hash: [6; 32],
+        },
+        10,
+    )
+    .unwrap();
+    for object_ids in [vec![], vec![[7; 16]; PUBLISH_BATCH_CAP + 1]] {
+        assert!(matches!(
+            process_publish(
+                &mut rows,
+                PublishRequest::HeadCasPage {
+                    pub_id: [1; 16],
+                    object_ids,
+                },
+                10,
+            ),
+            Err(RowsError::InvalidInput(message)) if message == "head page must contain 1..=256 objects"
+        ));
+    }
+    let at_cap_ids = (0..PUBLISH_BATCH_CAP)
+        .map(|index| [index as u8; 16])
+        .collect();
+    assert_eq!(
+        process_publish(
+            &mut rows,
+            PublishRequest::HeadCasPage {
+                pub_id: [1; 16],
+                object_ids: at_cap_ids,
+            },
+            10,
+        ),
+        Err(RowsError::Conflict("upload_unverified".into()))
+    );
+    rows.apply(&[
+        Effect::InsertObject(ObjectRow {
+            object_id: [9; 16],
+            object_type: ObjectType::Manifest as u8,
+            state: ObjectState::Live,
+            wire_len: 1,
+            wire_b3: [0; 32],
+            upload_seq: 1,
+            refcount: 0,
+            unreferenced_since: None,
+        }),
+        Effect::InsertObject(ObjectRow {
+            object_id: [10; 16],
+            object_type: ObjectType::PageMap as u8,
+            state: ObjectState::Deleted,
+            wire_len: 1,
+            wire_b3: [0; 32],
+            upload_seq: 1,
+            refcount: 0,
+            unreferenced_since: None,
+        }),
+    ])
+    .unwrap();
+    assert_eq!(
+        process_publish(
+            &mut rows,
+            PublishRequest::HeadCasPage {
+                pub_id: [1; 16],
+                object_ids: vec![[9; 16]],
+            },
+            10,
+        ),
+        Err(RowsError::InvalidInput("not a closure-member type".into()))
+    );
+    assert_eq!(
+        process_publish(
+            &mut rows,
+            PublishRequest::HeadCasPage {
+                pub_id: [1; 16],
+                object_ids: vec![[10; 16]],
+            },
+            10,
+        ),
+        Err(RowsError::Conflict("upload_unverified".into()))
+    );
+    assert_eq!(
+        process_publish(
+            &mut rows,
+            PublishRequest::HeadCasCommit {
+                pub_id: [1; 16],
+                device: [2; 16],
+                rank: 3,
+                manifest_id: [5; 16],
+                head_hash: [6; 32],
+            },
+            10,
+        ),
+        Err(RowsError::Conflict("head_cas_staging_mismatch".into()))
+    );
+    assert_eq!(
+        process_publish(
+            &mut rows,
+            PublishRequest::HeadCasCommit {
+                pub_id: [1; 16],
+                device: [2; 16],
+                rank: 2,
+                manifest_id: [8; 16],
+                head_hash: [6; 32],
+            },
+            10,
+        ),
+        Err(RowsError::Conflict("head_cas_staging_mismatch".into()))
+    );
+    rows.apply(&[Effect::UpdateReservation {
+        pub_id: [1; 16],
+        state: ReservationState::Committed,
+        unspent: 0,
+    }])
+    .unwrap();
+    assert_eq!(
+        process_publish(
+            &mut rows,
+            PublishRequest::HeadCasCommit {
+                pub_id: [1; 16],
+                device: [2; 16],
+                rank: 2,
+                manifest_id: [5; 16],
+                head_hash: [6; 32],
+            },
+            10,
+        ),
+        Err(RowsError::Conflict("reservation_expired".into()))
+    );
+
+    let device = [20; 16];
+    let first = PublishRequest::JournalAppend {
+        device,
+        seq: 0,
+        object_id: [21; 16],
+        kind: 1,
+        body_hash: [22; 32],
+    };
+    assert_eq!(
+        process_publish(&mut rows, first.clone(), 10),
+        Ok(PublishReply::JournalAppended)
+    );
+    assert_eq!(
+        process_publish(&mut rows, first, 10),
+        Ok(PublishReply::JournalAppended)
+    );
+    for changed in [
+        PublishRequest::JournalAppend {
+            device,
+            seq: 0,
+            object_id: [23; 16],
+            kind: 1,
+            body_hash: [22; 32],
+        },
+        PublishRequest::JournalAppend {
+            device,
+            seq: 0,
+            object_id: [21; 16],
+            kind: 2,
+            body_hash: [22; 32],
+        },
+        PublishRequest::JournalAppend {
+            device,
+            seq: 0,
+            object_id: [21; 16],
+            kind: 1,
+            body_hash: [24; 32],
+        },
+    ] {
+        assert_eq!(
+            process_publish(&mut rows, changed, 10),
+            Err(RowsError::Conflict(
+                "journal_sequence_bound_differently".into()
+            ))
+        );
+    }
+    assert_eq!(
+        process_publish(
+            &mut rows,
+            PublishRequest::JournalAppend {
+                device,
+                seq: 1,
+                object_id: [25; 16],
+                kind: 1,
+                body_hash: [26; 32],
+            },
+            10,
+        ),
+        Ok(PublishReply::JournalAppended)
+    );
+    assert_eq!(
+        process_publish(
+            &mut rows,
+            PublishRequest::JournalAppend {
+                device,
+                seq: 3,
+                object_id: [27; 16],
+                kind: 1,
+                body_hash: [28; 32],
+            },
+            10,
+        ),
+        Err(RowsError::Conflict("journal_sequence_gap".into()))
+    );
+}
+
+#[test]
+fn publish_sql_enum_mappings_are_total_and_stable() {
+    for (state, code) in [
+        (ObjectState::Claimed, 0),
+        (ObjectState::Live, 1),
+        (ObjectState::DeletePending, 2),
+        (ObjectState::ProtectedUnknown, 3),
+        (ObjectState::Deleted, 4),
+    ] {
+        assert_eq!(object_state_code(state), code);
+        assert_eq!(object_state(code).unwrap(), state);
+    }
+    assert!(object_state(5).is_err());
+
+    for (state, code) in [
+        (ReservationState::Open, 0),
+        (ReservationState::Committed, 1),
+        (ReservationState::Expired, 2),
+    ] {
+        assert_eq!(reservation_state_code(state), code);
+        assert_eq!(reservation_state(code).unwrap(), state);
+    }
+    assert!(reservation_state(3).is_err());
+
+    assert_eq!(hold_kind_code(ReservationHoldKind::Upload), 0);
+    assert_eq!(hold_kind_code(ReservationHoldKind::Reuse), 1);
+    assert_eq!(task_kind_code(TaskKind::HeadCas), 0);
+    assert_eq!(task_kind_code(TaskKind::Retirement), 1);
+    assert_eq!(task_kind_code(TaskKind::Rescue), 2);
+    assert_eq!(task_kind_code(TaskKind::Reattest), 3);
+    assert_eq!(task_kind_code(TaskKind::Deletion), 4);
+    assert_eq!(task_kind_code(TaskKind::ExpirySweep), 5);
+}

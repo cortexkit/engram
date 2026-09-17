@@ -7,15 +7,132 @@
 //! `super` is `account_do`, which mounts this file with `#[path]`.
 
 use super::*;
+use rows_sql::AccountRows;
+#[cfg(target_arch = "wasm32")]
+use std::{cell::RefCell, rc::Rc};
 use worker::{Method, Request, Response, Result};
 
 /// Dispatch v2 routes while keeping every state row read behind `CountingSql`.
-pub async fn dispatch<B: rows_sql::SqlBackend>(
+pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     req: &mut Request,
     rows: &rows_sql::SqlRows<B>,
     account_do: &EngramAccountDo,
 ) -> Option<Result<Response>> {
     let path = req.path();
+    if req.method() == Method::Post && path.ends_with("/publish") {
+        if let Err(error) = rows.prepare_publish_schema() {
+            return Some(Response::error(
+                format!("publish storage unavailable: {error}"),
+                500,
+            ));
+        }
+        let envelope = match req.json::<rows_sql::PublishEnvelope>().await {
+            Ok(envelope) => envelope,
+            Err(_) => return Some(Response::error("malformed publish request", 400)),
+        };
+        let control_head = match rows.control_head() {
+            Ok(control_head) => control_head,
+            Err(error) => return Some(Response::error(error.to_string(), 500)),
+        };
+        if control_head != envelope.control_head {
+            return Some(Response::error("control_head_mismatch", 409));
+        }
+        let request = envelope.request;
+        if let rows_sql::PublishRequest::HeadCasPage { pub_id, object_ids } = &request {
+            let ids =
+                match rows_sql::IdSet::<{ rows_sql::PUBLISH_BATCH_CAP }>::new(object_ids.clone()) {
+                    Ok(ids) => ids,
+                    Err(error) => return Some(Response::error(error.to_string(), 400)),
+                };
+            let objects = match rows.objects(&ids) {
+                Ok(objects) => objects,
+                Err(error) => return Some(Response::error(error.to_string(), 500)),
+            };
+            let pending = match rows.pending_bindings(&ids) {
+                Ok(pending) => pending,
+                Err(error) => return Some(Response::error(error.to_string(), 500)),
+            };
+            let account = path.trim_matches('/').split('/').nth(1).unwrap_or_default();
+            for ((object_id, object), pending) in ids.iter().zip(objects).zip(pending) {
+                let Some(object) = object else {
+                    return Some(Response::error("upload_unverified", 409));
+                };
+                if object.state == rows_sql::ObjectState::Live {
+                    continue;
+                }
+                let Some(binding) = pending.filter(|binding| binding.pub_id == *pub_id) else {
+                    return Some(Response::error("upload_unverified", 409));
+                };
+                match crate::objects::publication_head_matches(
+                    &account_do.env,
+                    account,
+                    object_id,
+                    binding.object_type,
+                    binding.wire_len,
+                    &binding.wire_b3,
+                )
+                .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => return Some(Response::error("upload_unverified", 409)),
+                    Err(error) => return Some(Err(error)),
+                }
+            }
+        }
+        let now = Date::now().as_millis();
+        #[cfg(target_arch = "wasm32")]
+        let result = {
+            let outcome = Rc::new(RefCell::new(None));
+            let transaction_outcome = Rc::clone(&outcome);
+            let mut publish_rows = rows.fork();
+            let transaction = account_do
+                .state
+                .storage()
+                .transaction(move |_txn| async move {
+                    let result = rows_sql::process_publish(&mut publish_rows, request, now);
+                    let refused = result.is_err();
+                    *transaction_outcome.borrow_mut() = Some(result);
+                    if refused {
+                        Err(worker::Error::RustError(
+                            "publish effect batch refused".into(),
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .await;
+            let captured = outcome.borrow_mut().take();
+            captured.unwrap_or_else(|| {
+                Err(rows_sql::RowsError::Storage(
+                    transaction
+                        .err()
+                        .map(|error| error.to_string())
+                        .unwrap_or_else(|| "publish transaction produced no outcome".into()),
+                ))
+            })
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let result = {
+            let mut publish_rows = rows.fork();
+            rows_sql::process_publish(&mut publish_rows, request, now)
+        };
+        return Some(match result {
+            Ok(reply) => Response::from_json(&reply),
+            Err(
+                error @ (rows_sql::RowsError::CapacityExceeded { .. }
+                | rows_sql::RowsError::InvalidInput(_)),
+            ) => Response::error(error.to_string(), 400),
+            Err(
+                rows_sql::RowsError::NotFound(message) | rows_sql::RowsError::Conflict(message),
+            ) => Response::error(message, 409),
+            Err(rows_sql::RowsError::Unimplemented(method)) => {
+                Response::error(format!("publish row read is not routed: {method}"), 500)
+            }
+            Err(rows_sql::RowsError::Storage(message)) => {
+                Response::error(format!("publish storage failed: {message}"), 500)
+            }
+        });
+    }
     if req.method() != Method::Get || !path.ends_with("/state") {
         return None;
     }
