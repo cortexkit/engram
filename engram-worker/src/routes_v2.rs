@@ -12,10 +12,36 @@ use worker::{Method, Request, Response, Result};
 /// Dispatch v2 routes while keeping every state row read behind `CountingSql`.
 pub async fn dispatch<B: rows_sql::SqlBackend>(
     req: &mut Request,
-    rows: &rows_sql::SqlRows<B>,
+    rows: &mut rows_sql::SqlRows<B>,
     account_do: &EngramAccountDo,
 ) -> Option<Result<Response>> {
     let path = req.path();
+    if req.method() == Method::Post && path.ends_with("/publish") {
+        if let Err(error) = rows.prepare_publish_schema() {
+            return Some(Response::error(
+                format!("publish storage unavailable: {error}"),
+                500,
+            ));
+        }
+        let request = match req.json::<rows_sql::PublishRequest>().await {
+            Ok(request) => request,
+            Err(_) => return Some(Response::error("malformed publish request", 400)),
+        };
+        let now = Date::now().as_millis();
+        return Some(match rows_sql::process_publish(rows, request, now) {
+            Ok(reply) => Response::from_json(&reply),
+            Err(
+                error @ (rows_sql::RowsError::CapacityExceeded { .. }
+                | rows_sql::RowsError::InvalidInput(_)),
+            ) => Response::error(error.to_string(), 400),
+            Err(
+                rows_sql::RowsError::NotFound(message) | rows_sql::RowsError::Conflict(message),
+            ) => Response::error(message, 409),
+            Err(rows_sql::RowsError::Storage(message)) => {
+                Response::error(format!("publish storage failed: {message}"), 500)
+            }
+        });
+    }
     if req.method() != Method::Get || !path.ends_with("/state") {
         return None;
     }

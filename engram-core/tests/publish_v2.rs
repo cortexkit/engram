@@ -123,3 +123,167 @@
 //! dispatch (`Gateway::process` and `Gateway::process_with_seed`) is deleted with the final v1 route;
 //! it is not moved because v2 capabilities are separate route enums rather than one operation-byte
 //! multiplexer.
+
+use engram_core::cloud::gateway::{
+    is_closure_member_type, is_publication_object_type, verify_head_cas_fences,
+    verify_object_reserve_fences, verify_put_claim_fences, GatewayError, HeadCasFenceInput,
+    HeadCasRequest, ObjectReserveFenceInput, ObjectReservePinRefusal, ObjectReserveRequest,
+    PutClaimFenceInput, PutClaimObjectAction, PutReservationFence, UploadBinding,
+};
+use engram_core::envelope::ObjectType;
+
+fn put_claim_input() -> PutClaimFenceInput {
+    PutClaimFenceInput {
+        account_exists: true,
+        account_generation: 7,
+        quota_bytes: 10_000,
+        used_bytes: 100,
+        purging: false,
+        reseed_inventory_pending: false,
+        reseed_unconfirmed: false,
+        retired: false,
+        object: None,
+        existing_binding: None,
+        reservation: Some(PutReservationFence {
+            bytes: 1_000,
+            state: 0,
+            expires_do_ms: 1_000,
+        }),
+        reservation_authorizes_object: true,
+        reservation_claimed_bytes: 0,
+        session_state: None,
+        session_claim_seq_hi: None,
+        existing_session_tail: None,
+        session_protection_generation: 0,
+    }
+}
+
+fn binding(object_type: u8) -> UploadBinding {
+    UploadBinding {
+        pub_id: Some([0x11; 16]),
+        attempt: 0,
+        object_type,
+        bytes: 128,
+        wire_b3: [0x22; 32],
+    }
+}
+
+#[test]
+fn publication_class_admits_page_map_and_refuses_unknown_discriminant() {
+    assert!(is_publication_object_type(ObjectType::PageMap as u8));
+    assert!(!is_publication_object_type(0xff));
+
+    let accepted = verify_put_claim_fences(
+        &put_claim_input(),
+        7,
+        &binding(ObjectType::PageMap as u8),
+        100,
+        None,
+        None,
+    )
+    .expect("PageMap is a reservation-backed publication object");
+    assert_eq!(accepted.object_action, PutClaimObjectAction::InsertPending);
+
+    assert_eq!(
+        verify_put_claim_fences(&put_claim_input(), 7, &binding(0xff), 100, None, None),
+        Err(GatewayError::Precondition("unknown object type"))
+    );
+}
+
+#[test]
+fn closure_member_allowlist_admits_page_map_but_refuses_local_only_types() {
+    assert!(is_closure_member_type(ObjectType::Chunk as u8));
+    assert!(is_closure_member_type(ObjectType::Slab as u8));
+    assert!(is_closure_member_type(ObjectType::PageMap as u8));
+    assert!(!is_closure_member_type(ObjectType::DedupMap as u8));
+
+    // Collectibility is a separate envelope policy, not the closure predicate.
+    assert!(ObjectType::PageMap.is_gc_collectible());
+    assert!(!ObjectType::DedupMap.is_gc_collectible());
+}
+
+#[test]
+fn local_only_put_claim_stays_outside_the_publication_class() {
+    assert_eq!(
+        verify_put_claim_fences(
+            &put_claim_input(),
+            7,
+            &binding(ObjectType::DedupMap as u8),
+            100,
+            None,
+            None,
+        ),
+        Err(GatewayError::Precondition(
+            "non-publication upload must not claim a reservation"
+        ))
+    );
+}
+
+#[test]
+fn closure_member_refusal_messages_use_the_named_policy() {
+    let reserve = ObjectReserveRequest {
+        pub_id: [1; 16],
+        attempt: 0,
+        intent_digest: [2; 32],
+        bytes: 10,
+        pins: vec![[3; 16]],
+        upload_ids: vec![],
+    };
+    let reserve_input = ObjectReserveFenceInput {
+        existing: None,
+        pub_id_intent_matches: true,
+        pin_refusal: Some(ObjectReservePinRefusal::WrongType),
+        upload_refusal: None,
+        pin_counts_available: true,
+        used_bytes: 0,
+        quota_bytes: 100,
+        pin_generation: 0,
+        gc_protection_generation: 0,
+    };
+    assert_eq!(
+        verify_object_reserve_fences(&reserve_input, &reserve, 0),
+        Err(GatewayError::Precondition(
+            "reuse pin is not a closure-member type"
+        ))
+    );
+
+    let head_request = HeadCasRequest {
+        pseudonym: [4; 16],
+        pub_id: [1; 16],
+        attempt: 0,
+        expected: None,
+        new_ref: ([5; 16], [6; 32], 0, 0),
+    };
+    let head_input = HeadCasFenceInput {
+        reservation: Some(PutReservationFence {
+            bytes: 10,
+            state: 0,
+            expires_do_ms: 100,
+        }),
+        new_head_is_upload: true,
+        publication_members_registered: true,
+        publication_member_bindings_match: true,
+        publication_members_live: true,
+        reuse_pins_held: true,
+        current_head: None,
+        pin_generation: 0,
+        gc_protection_generation: 0,
+        pin_count: 0,
+        closure_count: 1,
+        migration_pending: false,
+        new_head_object_type: Some(ObjectType::Manifest as u8),
+        closure_members_present: true,
+        closure_members_collectible: false,
+        rank_hi: None,
+        registry_entry_count: 0,
+        last_retire_executed_at_ms: None,
+        retention_registry_generation: 0,
+        retention_n: 1,
+    };
+    assert_eq!(
+        verify_head_cas_fences(&head_input, &head_request, 1),
+        Err(GatewayError::Precondition(
+            "closure member is not a closure-member type"
+        ))
+    );
+}

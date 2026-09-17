@@ -123,7 +123,7 @@ pub(crate) fn content_length_exceeds(declared: Option<u64>, limit: u64) -> bool 
 }
 
 fn account_route_content_length_limit(route: &str) -> Option<u64> {
-    (route == "op").then_some(MAX_SIGNED_OP_BYTES)
+    matches!(route, "op" | "publish").then_some(MAX_SIGNED_OP_BYTES)
 }
 
 #[cfg(test)]
@@ -497,6 +497,7 @@ fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRout
         (
             Method::Post,
             ["account", account_id, route @ ("op"
+            | "publish"
             | "authorize-session-op"
             | "session-register"
             | "session-retire"

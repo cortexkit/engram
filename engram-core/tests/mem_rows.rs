@@ -207,3 +207,91 @@ fn test_sync_ephemeral_sealed() {
     let shared_client = client_secret.diffie_hellman(&ephemeral_public);
     assert_eq!(shared_server.as_bytes(), shared_client.as_bytes());
 }
+
+#[test]
+fn publish_effects_cover_pending_holds_heads_journal_and_staged_state() {
+    let mut store = MemRows::new();
+    let pub_id = [0x31; 16];
+    let object_id = [0x32; 16];
+    let device = [0x33; 16];
+    let pending = PendingRow {
+        pub_id,
+        object_id,
+        object_type: 9,
+        wire_len: 512,
+        wire_b3: [0x34; 32],
+        state: ObjectState::Claimed,
+    };
+    let staged = StagedRow {
+        pub_id,
+        rank: 7,
+        manifest_id: [0x35; 16],
+        staged_at: 100,
+    };
+
+    store
+        .apply(&[
+            Effect::InsertPending(pending.clone()),
+            Effect::InsertReservationHold(ReservationHoldRow {
+                pub_id,
+                object_id,
+                kind: ReservationHoldKind::Upload,
+            }),
+            Effect::UpsertHead(HeadRow {
+                device,
+                rank: 7,
+                manifest_id: staged.manifest_id,
+                head_hash: [0x36; 32],
+            }),
+            Effect::InsertJournal(JournalRow {
+                seq: 0,
+                device,
+                object_id,
+                kind: 2,
+                body_hash: [0x37; 32],
+            }),
+            Effect::SetStagedSettlement(staged.clone()),
+            Effect::SetTask(TaskRow {
+                kind: TaskKind::HeadCas,
+                cursor: Some("page-1".into()),
+                deadline: 200,
+            }),
+        ])
+        .unwrap();
+
+    let ids = IdSet::<256>::new(vec![object_id]).unwrap();
+    assert_eq!(store.pending_bindings(&ids).unwrap(), vec![Some(pending)]);
+    assert_eq!(
+        store.open_holds_on(&object_id, None).unwrap().rows,
+        vec![pub_id]
+    );
+    assert_eq!(store.head(&device).unwrap().unwrap().rank, 7);
+    assert_eq!(store.journal_tail(&device).unwrap().unwrap().seq, 0);
+    assert_eq!(store.staged_settlement(&pub_id).unwrap(), Some(staged));
+    assert_eq!(
+        store
+            .task(TaskKind::HeadCas)
+            .unwrap()
+            .unwrap()
+            .cursor
+            .as_deref(),
+        Some("page-1")
+    );
+
+    store
+        .apply(&[
+            Effect::RemovePending(object_id),
+            Effect::RemoveReservationHolds(pub_id),
+            Effect::ClearStagedSettlement(pub_id),
+            Effect::ClearTask(TaskKind::HeadCas),
+        ])
+        .unwrap();
+    assert_eq!(store.pending_bindings(&ids).unwrap(), vec![None]);
+    assert!(store
+        .open_holds_on(&object_id, None)
+        .unwrap()
+        .rows
+        .is_empty());
+    assert!(store.staged_settlement(&pub_id).unwrap().is_none());
+    assert!(store.task(TaskKind::HeadCas).unwrap().is_none());
+}

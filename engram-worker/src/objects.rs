@@ -154,7 +154,11 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
     }
     let publication_class = matches!(
         header.object_type,
-        ObjectType::Chunk | ObjectType::Slab | ObjectType::Manifest | ObjectType::HeaderArchive
+        ObjectType::Chunk
+            | ObjectType::Slab
+            | ObjectType::Manifest
+            | ObjectType::HeaderArchive
+            | ObjectType::PageMap
     );
     if publication_class && pub_id.is_none() && session_ref.is_none() {
         return Response::error("publication upload requires reservation binding", 403);
