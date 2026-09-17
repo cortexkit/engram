@@ -9,6 +9,8 @@ use rows_sql::*;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use engram_core::envelope::ObjectType;
+
 fn mint_account_jwt(account_id: [u8; 16]) -> String {
     use ed25519_dalek::{Signer, SigningKey};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -663,4 +665,411 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
     );
     assert_eq!(status, 409, "mismatched R2 HEAD was accepted: {body}");
     assert_eq!(body, "upload_unverified");
+}
+
+#[test]
+fn publish_reserve_and_claim_guards_are_pinned() {
+    fn reserve_row(
+        pub_id: PubId,
+        state: ReservationState,
+        unspent: u64,
+        expires_at: u64,
+    ) -> Effect {
+        Effect::InsertReservation(ReservationRow {
+            pub_id,
+            state,
+            bytes: unspent,
+            unspent_allotment: unspent,
+            created_at: 1,
+            expires_at,
+        })
+    }
+    fn claim(
+        object_id: ObjectId,
+        object_type: u8,
+        wire_len: u64,
+        wire_b3: [u8; 32],
+    ) -> PublishClaim {
+        PublishClaim {
+            object_id,
+            object_type,
+            wire_len,
+            wire_b3,
+        }
+    }
+
+    assert_eq!(PUBLISH_CLAIM_ROWS_READ_MAX, 770);
+    assert_eq!(PUBLISH_CLAIM_ROWS_WRITTEN_MAX, 769);
+    assert_eq!(PUBLISH_HEAD_ROWS_READ_MAX, 514);
+    assert_eq!(PUBLISH_HEAD_ROWS_WRITTEN_MAX, 520);
+
+    let mut rows = MemRows::new();
+    assert!(matches!(
+        process_publish(
+            &mut rows,
+            PublishRequest::Reserve {
+                pub_id: [1; 16],
+                bytes: 1,
+                expires_at: 10,
+            },
+            10,
+        ),
+        Err(RowsError::InvalidInput(message)) if message == "reservation expiry must be in the future"
+    ));
+
+    let max_default_quota = 10u64 << 30;
+    process_publish(
+        &mut rows,
+        PublishRequest::Reserve {
+            pub_id: [2; 16],
+            bytes: max_default_quota,
+            expires_at: 100,
+        },
+        10,
+    )
+    .unwrap();
+    assert_eq!(rows.registers().unwrap().quota_bytes, max_default_quota);
+    assert_eq!(
+        process_publish(
+            &mut rows,
+            PublishRequest::Reserve {
+                pub_id: [3; 16],
+                bytes: 1,
+                expires_at: 100,
+            },
+            10,
+        ),
+        Err(RowsError::Conflict("quota_exceeded".into()))
+    );
+    assert_eq!(
+        process_publish(
+            &mut rows,
+            PublishRequest::Reserve {
+                pub_id: [2; 16],
+                bytes: max_default_quota,
+                expires_at: 100,
+            },
+            10,
+        ),
+        Ok(PublishReply::Reserved)
+    );
+    for request in [
+        PublishRequest::Reserve {
+            pub_id: [2; 16],
+            bytes: max_default_quota - 1,
+            expires_at: 100,
+        },
+        PublishRequest::Reserve {
+            pub_id: [2; 16],
+            bytes: max_default_quota,
+            expires_at: 101,
+        },
+    ] {
+        assert_eq!(
+            process_publish(&mut rows, request, 10),
+            Err(RowsError::Conflict("pub_id_bound_differently".into()))
+        );
+    }
+
+    let mut overflow = MemRows::new();
+    overflow
+        .apply(&[Effect::UpdateRegisters(Registers {
+            used_bytes: u64::MAX,
+            quota_bytes: u64::MAX,
+            current_rank: 0,
+        })])
+        .unwrap();
+    assert!(matches!(
+        process_publish(
+            &mut overflow,
+            PublishRequest::Reserve {
+                pub_id: [4; 16],
+                bytes: 1,
+                expires_at: 100,
+            },
+            10,
+        ),
+        Err(RowsError::InvalidInput(message)) if message == "quota accounting overflow"
+    ));
+
+    let mut claims = MemRows::new();
+    claims
+        .apply(&[reserve_row([5; 16], ReservationState::Open, 10, 100)])
+        .unwrap();
+    assert!(matches!(
+        process_publish(
+            &mut claims,
+            PublishRequest::ClaimBatch {
+                pub_id: [5; 16],
+                claims: vec![],
+            },
+            10,
+        ),
+        Err(RowsError::InvalidInput(message)) if message == "claim batch must contain 1..=256 objects"
+    ));
+    let over_cap = (0..=PUBLISH_BATCH_CAP)
+        .map(|index| claim([index as u8; 16], ObjectType::PageMap as u8, 0, [0; 32]))
+        .collect();
+    assert!(matches!(
+        process_publish(
+            &mut claims,
+            PublishRequest::ClaimBatch {
+                pub_id: [5; 16],
+                claims: over_cap,
+            },
+            10,
+        ),
+        Err(RowsError::InvalidInput(message)) if message == "claim batch must contain 1..=256 objects"
+    ));
+
+    for (state, expires_at) in [
+        (ReservationState::Committed, 100),
+        (ReservationState::Open, 10),
+    ] {
+        let mut guarded = MemRows::new();
+        guarded
+            .apply(&[reserve_row([6; 16], state, 10, expires_at)])
+            .unwrap();
+        assert_eq!(
+            process_publish(
+                &mut guarded,
+                PublishRequest::ClaimBatch {
+                    pub_id: [6; 16],
+                    claims: vec![claim([7; 16], ObjectType::PageMap as u8, 1, [8; 32])],
+                },
+                10,
+            ),
+            Err(RowsError::Conflict("reservation_expired".into()))
+        );
+    }
+
+    let exact = ObjectRow {
+        object_id: [9; 16],
+        object_type: ObjectType::PageMap as u8,
+        state: ObjectState::Live,
+        wire_len: 4,
+        wire_b3: [10; 32],
+        upload_seq: 1,
+        refcount: 0,
+        unreferenced_since: None,
+    };
+    let exact_claim = claim([9; 16], ObjectType::PageMap as u8, 4, [10; 32]);
+    let mut reuse = MemRows::new();
+    reuse
+        .apply(&[
+            reserve_row([11; 16], ReservationState::Open, 0, 100),
+            Effect::InsertObject(exact.clone()),
+        ])
+        .unwrap();
+    let PublishReply::Claimed { classifications } = process_publish(
+        &mut reuse,
+        PublishRequest::ClaimBatch {
+            pub_id: [11; 16],
+            claims: vec![exact_claim.clone()],
+        },
+        10,
+    )
+    .unwrap() else {
+        panic!("expected claim classification")
+    };
+    assert_eq!(classifications[0].upload, false);
+
+    for changed in [
+        claim([9; 16], ObjectType::Chunk as u8, 4, [10; 32]),
+        claim([9; 16], ObjectType::PageMap as u8, 5, [10; 32]),
+        claim([9; 16], ObjectType::PageMap as u8, 4, [12; 32]),
+    ] {
+        let mut mismatch = MemRows::new();
+        mismatch
+            .apply(&[
+                reserve_row([13; 16], ReservationState::Open, 10, 100),
+                Effect::InsertObject(exact.clone()),
+            ])
+            .unwrap();
+        assert_eq!(
+            process_publish(
+                &mut mismatch,
+                PublishRequest::ClaimBatch {
+                    pub_id: [13; 16],
+                    claims: vec![changed],
+                },
+                10,
+            ),
+            Err(RowsError::Conflict("object_id_bound_differently".into()))
+        );
+    }
+
+    let mut too_large = MemRows::new();
+    too_large
+        .apply(&[reserve_row([14; 16], ReservationState::Open, 1, 100)])
+        .unwrap();
+    assert_eq!(
+        process_publish(
+            &mut too_large,
+            PublishRequest::ClaimBatch {
+                pub_id: [14; 16],
+                claims: vec![claim([15; 16], ObjectType::PageMap as u8, 2, [16; 32])],
+            },
+            10,
+        ),
+        Err(RowsError::Conflict(
+            "publication uploads exceed reserved bytes".into()
+        ))
+    );
+}
+
+#[test]
+fn publish_head_and_journal_guards_are_pinned() {
+    fn open_reservation(pub_id: PubId, expires_at: u64) -> Effect {
+        Effect::InsertReservation(ReservationRow {
+            pub_id,
+            state: ReservationState::Open,
+            bytes: 1,
+            unspent_allotment: 0,
+            created_at: 1,
+            expires_at,
+        })
+    }
+
+    let mut rows = MemRows::new();
+    rows.apply(&[
+        open_reservation([1; 16], 100),
+        Effect::UpsertHead(HeadRow {
+            device: [2; 16],
+            rank: 1,
+            manifest_id: [3; 16],
+            head_hash: [4; 32],
+        }),
+    ])
+    .unwrap();
+    assert_eq!(
+        process_publish(
+            &mut rows,
+            PublishRequest::HeadCasBegin {
+                pub_id: [1; 16],
+                device: [2; 16],
+                rank: 2,
+                manifest_id: [5; 16],
+                expected_manifest_id: None,
+                head_hash: [6; 32],
+            },
+            10,
+        ),
+        Err(RowsError::Conflict("head_cas_mismatch".into()))
+    );
+    process_publish(
+        &mut rows,
+        PublishRequest::HeadCasBegin {
+            pub_id: [1; 16],
+            device: [2; 16],
+            rank: 2,
+            manifest_id: [5; 16],
+            expected_manifest_id: Some([3; 16]),
+            head_hash: [6; 32],
+        },
+        10,
+    )
+    .unwrap();
+    for object_ids in [vec![], vec![[7; 16]; PUBLISH_BATCH_CAP + 1]] {
+        assert!(matches!(
+            process_publish(
+                &mut rows,
+                PublishRequest::HeadCasPage {
+                    pub_id: [1; 16],
+                    object_ids,
+                },
+                10,
+            ),
+            Err(RowsError::InvalidInput(message)) if message == "head page must contain 1..=256 objects"
+        ));
+    }
+    assert_eq!(
+        process_publish(
+            &mut rows,
+            PublishRequest::HeadCasCommit {
+                pub_id: [1; 16],
+                device: [2; 16],
+                rank: 3,
+                manifest_id: [5; 16],
+                head_hash: [6; 32],
+            },
+            10,
+        ),
+        Err(RowsError::Conflict("head_cas_staging_mismatch".into()))
+    );
+    assert_eq!(
+        process_publish(
+            &mut rows,
+            PublishRequest::HeadCasCommit {
+                pub_id: [1; 16],
+                device: [2; 16],
+                rank: 2,
+                manifest_id: [8; 16],
+                head_hash: [6; 32],
+            },
+            10,
+        ),
+        Err(RowsError::Conflict("head_cas_staging_mismatch".into()))
+    );
+
+    let device = [20; 16];
+    let first = PublishRequest::JournalAppend {
+        device,
+        seq: 0,
+        object_id: [21; 16],
+        kind: 1,
+        body_hash: [22; 32],
+    };
+    assert_eq!(
+        process_publish(&mut rows, first.clone(), 10),
+        Ok(PublishReply::JournalAppended)
+    );
+    assert_eq!(
+        process_publish(&mut rows, first, 10),
+        Ok(PublishReply::JournalAppended)
+    );
+    for changed in [
+        PublishRequest::JournalAppend {
+            device,
+            seq: 0,
+            object_id: [23; 16],
+            kind: 1,
+            body_hash: [22; 32],
+        },
+        PublishRequest::JournalAppend {
+            device,
+            seq: 0,
+            object_id: [21; 16],
+            kind: 2,
+            body_hash: [22; 32],
+        },
+        PublishRequest::JournalAppend {
+            device,
+            seq: 0,
+            object_id: [21; 16],
+            kind: 1,
+            body_hash: [24; 32],
+        },
+    ] {
+        assert_eq!(
+            process_publish(&mut rows, changed, 10),
+            Err(RowsError::Conflict(
+                "journal_sequence_bound_differently".into()
+            ))
+        );
+    }
+    assert_eq!(
+        process_publish(
+            &mut rows,
+            PublishRequest::JournalAppend {
+                device,
+                seq: 2,
+                object_id: [25; 16],
+                kind: 1,
+                body_hash: [26; 32],
+            },
+            10,
+        ),
+        Err(RowsError::Conflict("journal_sequence_gap".into()))
+    );
 }
