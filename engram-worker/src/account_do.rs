@@ -615,14 +615,14 @@ impl DurableObject for EngramAccountDo {
         #[cfg(target_arch = "wasm32")]
         let counting_sql = rows_sql::CountingSql::new(sql, counters.clone());
         #[cfg(target_arch = "wasm32")]
-        let mut rows = rows_sql::SqlRows::new(counting_sql);
+        let rows = rows_sql::SqlRows::new(counting_sql);
 
         #[cfg(not(target_arch = "wasm32"))]
         let mock = Arc::new(rows_sql::MockSqlBackend::new());
         #[cfg(not(target_arch = "wasm32"))]
         let counting_sql = rows_sql::CountingSql::new(mock, counters.clone());
         #[cfg(not(target_arch = "wasm32"))]
-        let mut rows = rows_sql::SqlRows::new(counting_sql);
+        let rows = rows_sql::SqlRows::new(counting_sql);
 
         // Check TEST_ROW_COUNTERS binding: test-only routes are ONLY active when binding is set!
         let test_binding_active = self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok();
@@ -663,7 +663,7 @@ impl DurableObject for EngramAccountDo {
         }
 
         // v2 routes seam: dispatch /state through AccountRows
-        if let Some(res) = routes_v2::dispatch(&mut req, &mut rows, self).await {
+        if let Some(res) = routes_v2::dispatch(&mut req, &rows, self).await {
             return self.attach_test_counters(res?, &counters);
         }
 

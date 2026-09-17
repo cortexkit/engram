@@ -1,5 +1,17 @@
 //! Row-backed publish route contracts.
 
+mod sql_state {
+    use super::rows_sql::SqlParam;
+
+    pub trait StateReadSql {
+        fn rows<T: serde::de::DeserializeOwned>(
+            &self,
+            sql: &str,
+            params: &[SqlParam],
+        ) -> worker::Result<Vec<T>>;
+    }
+}
+
 #[allow(dead_code)]
 #[path = "support/real_worker.rs"]
 mod real_worker;
@@ -8,7 +20,130 @@ mod rows_sql;
 
 use rows_sql::*;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+struct TestSqlBackend {
+    connection: Mutex<rusqlite::Connection>,
+    fail_matching: Mutex<Option<String>>,
+}
+
+impl TestSqlBackend {
+    fn new() -> Self {
+        Self {
+            connection: Mutex::new(rusqlite::Connection::open_in_memory().unwrap()),
+            fail_matching: Mutex::new(None),
+        }
+    }
+
+    fn fail_on(&self, needle: &str) {
+        *self.fail_matching.lock().unwrap() = Some(needle.into());
+    }
+}
+
+fn sql_value(value: &SqlParam) -> rusqlite::types::Value {
+    match value {
+        SqlParam::Integer(value) => (*value).into(),
+        SqlParam::Float(value) => (*value).into(),
+        SqlParam::Text(value) => value.clone().into(),
+        SqlParam::Blob(value) => value.clone().into(),
+        SqlParam::Boolean(value) => i64::from(*value).into(),
+        SqlParam::Null => rusqlite::types::Value::Null,
+    }
+}
+
+impl SqlBackend for TestSqlBackend {
+    fn begin_atomic(&self) -> Result<(), String> {
+        self.connection
+            .lock()
+            .unwrap()
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|error| error.to_string())
+    }
+
+    fn commit_atomic(&self) -> Result<(), String> {
+        self.connection
+            .lock()
+            .unwrap()
+            .execute_batch("COMMIT")
+            .map_err(|error| error.to_string())
+    }
+
+    fn rollback_atomic(&self) -> Result<(), String> {
+        self.connection
+            .lock()
+            .unwrap()
+            .execute_batch("ROLLBACK")
+            .map_err(|error| error.to_string())
+    }
+
+    fn execute(&self, sql: &str, params: &[SqlParam]) -> Result<u64, String> {
+        if self
+            .fail_matching
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|needle| sql.contains(needle))
+        {
+            return Err(format!("forced failure for `{sql}`"));
+        }
+        self.connection
+            .lock()
+            .unwrap()
+            .execute(
+                sql,
+                rusqlite::params_from_iter(params.iter().map(sql_value)),
+            )
+            .map(|count| count as u64)
+            .map_err(|error| error.to_string())
+    }
+
+    fn query_rows(&self, sql: &str, params: &[SqlParam]) -> Result<Vec<Vec<u8>>, String> {
+        let connection = self.connection.lock().unwrap();
+        let mut statement = connection.prepare(sql).map_err(|error| error.to_string())?;
+        let names: Vec<String> = statement
+            .column_names()
+            .iter()
+            .map(|name| (*name).into())
+            .collect();
+        let rows = statement
+            .query_map(
+                rusqlite::params_from_iter(params.iter().map(sql_value)),
+                |row| {
+                    let mut object = serde_json::Map::new();
+                    for (index, name) in names.iter().enumerate() {
+                        let value = match row.get_ref(index)? {
+                            rusqlite::types::ValueRef::Null => serde_json::Value::Null,
+                            rusqlite::types::ValueRef::Integer(value) => value.into(),
+                            rusqlite::types::ValueRef::Real(value) => serde_json::json!(value),
+                            rusqlite::types::ValueRef::Text(value) => {
+                                String::from_utf8_lossy(value).into_owned().into()
+                            }
+                            rusqlite::types::ValueRef::Blob(value) => serde_json::json!(value),
+                        };
+                        object.insert(name.clone(), value);
+                    }
+                    Ok(serde_json::to_vec(&object).unwrap())
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())
+    }
+
+    fn query_typed<T: for<'de> serde::Deserialize<'de>>(
+        &self,
+        sql: &str,
+        params: &[SqlParam],
+    ) -> Result<(Vec<T>, usize), String> {
+        let raw = self.query_rows(sql, params)?;
+        let count = raw.len();
+        let rows = raw
+            .iter()
+            .map(|row| serde_json::from_slice(row).map_err(|error| error.to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((rows, count))
+    }
+}
 
 use engram_core::envelope::ObjectType;
 
@@ -174,7 +309,7 @@ fn page_map_publish_chain_has_one_memrows_sqlrows_oracle() {
 
     let gauge = Arc::new(InstanceGauge::new("publish-parity".into()));
     let counters = RequestCounters::new(gauge);
-    let backend = Arc::new(MockSqlBackend::new());
+    let backend = Arc::new(TestSqlBackend::new());
     let mut sql = SqlRows::new(CountingSql::new(backend, counters));
     let actual = exercise_page_map_publish(&mut sql);
 
@@ -182,10 +317,47 @@ fn page_map_publish_chain_has_one_memrows_sqlrows_oracle() {
 }
 
 #[test]
+fn sql_effect_batch_rolls_back_when_the_last_effect_fails() {
+    let gauge = Arc::new(InstanceGauge::new("publish-rollback".into()));
+    let counters = RequestCounters::new(gauge);
+    let backend = Arc::new(TestSqlBackend::new());
+    let mut rows = SqlRows::new(CountingSql::new(Arc::clone(&backend), counters));
+    rows.prepare_publish_schema().unwrap();
+    backend.fail_on("INSERT OR REPLACE INTO v2_pending");
+
+    let object_id = [0x91; 16];
+    let error = rows
+        .apply(&[
+            Effect::InsertObject(ObjectRow {
+                object_id,
+                object_type: ObjectType::PageMap as u8,
+                state: ObjectState::Claimed,
+                wire_len: 10,
+                wire_b3: [0x92; 32],
+                upload_seq: 0,
+                refcount: 0,
+                unreferenced_since: None,
+            }),
+            Effect::InsertPending(PendingRow {
+                pub_id: [0x93; 16],
+                object_id,
+                object_type: ObjectType::PageMap as u8,
+                wire_len: 10,
+                wire_b3: [0x92; 32],
+                state: ObjectState::Claimed,
+            }),
+        ])
+        .unwrap_err();
+
+    assert!(error.to_string().contains("forced failure"));
+    assert_eq!(rows.object(&object_id).unwrap(), None);
+}
+
+#[test]
 fn page_map_publish_counters_stay_inside_declared_bounds_and_leave_no_residual() {
     let gauge = Arc::new(InstanceGauge::new("publish-counters".into()));
     let counters = RequestCounters::new(Arc::clone(&gauge));
-    let backend = Arc::new(MockSqlBackend::new());
+    let backend = Arc::new(TestSqlBackend::new());
     let mut rows = SqlRows::new(CountingSql::new(backend, counters));
     exercise_page_map_publish(&mut rows);
 

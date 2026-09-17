@@ -8,12 +8,14 @@
 
 use super::*;
 use rows_sql::AccountRows;
+#[cfg(target_arch = "wasm32")]
+use std::{cell::RefCell, rc::Rc};
 use worker::{Method, Request, Response, Result};
 
 /// Dispatch v2 routes while keeping every state row read behind `CountingSql`.
-pub async fn dispatch<B: rows_sql::SqlBackend>(
+pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     req: &mut Request,
-    rows: &mut rows_sql::SqlRows<B>,
+    rows: &rows_sql::SqlRows<B>,
     account_do: &EngramAccountDo,
 ) -> Option<Result<Response>> {
     let path = req.path();
@@ -78,7 +80,43 @@ pub async fn dispatch<B: rows_sql::SqlBackend>(
             }
         }
         let now = Date::now().as_millis();
-        return Some(match rows_sql::process_publish(rows, request, now) {
+        #[cfg(target_arch = "wasm32")]
+        let result = {
+            let outcome = Rc::new(RefCell::new(None));
+            let transaction_outcome = Rc::clone(&outcome);
+            let mut publish_rows = rows.fork();
+            let transaction = account_do
+                .state
+                .storage()
+                .transaction(move |_txn| async move {
+                    let result = rows_sql::process_publish(&mut publish_rows, request, now);
+                    let refused = result.is_err();
+                    *transaction_outcome.borrow_mut() = Some(result);
+                    if refused {
+                        Err(worker::Error::RustError(
+                            "publish effect batch refused".into(),
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .await;
+            let captured = outcome.borrow_mut().take();
+            captured.unwrap_or_else(|| {
+                Err(rows_sql::RowsError::Storage(
+                    transaction
+                        .err()
+                        .map(|error| error.to_string())
+                        .unwrap_or_else(|| "publish transaction produced no outcome".into()),
+                ))
+            })
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let result = {
+            let mut publish_rows = rows.fork();
+            rows_sql::process_publish(&mut publish_rows, request, now)
+        };
+        return Some(match result {
             Ok(reply) => Response::from_json(&reply),
             Err(
                 error @ (rows_sql::RowsError::CapacityExceeded { .. }

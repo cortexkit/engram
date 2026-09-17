@@ -408,6 +408,16 @@ pub fn build_chunked_statements(
 
 /// Abstract SQL backend executor for host tests and worker DO runtime.
 pub trait SqlBackend: Send + Sync {
+    fn begin_atomic(&self) -> Result<(), String> {
+        Ok(())
+    }
+    fn commit_atomic(&self) -> Result<(), String> {
+        Ok(())
+    }
+    fn rollback_atomic(&self) -> Result<(), String> {
+        Ok(())
+    }
+
     fn execute(&self, sql: &str, params: &[SqlParam]) -> Result<u64, String>;
     fn query_rows(&self, sql: &str, params: &[SqlParam]) -> Result<Vec<Vec<u8>>, String>;
     fn query_typed<T: for<'de> Deserialize<'de>>(
@@ -1157,19 +1167,24 @@ pub(crate) const fn task_kind_code(value: TaskKind) -> i64 {
 /// SqlRows implementation of AccountRows trait holding CountingSql.
 pub struct SqlRows<B: SqlBackend> {
     counting: CountingSql<B>,
-    mem_fallback: MemRows,
 }
 
 impl<B: SqlBackend> SqlRows<B> {
     pub fn new(counting: CountingSql<B>) -> Self {
-        Self {
-            counting,
-            mem_fallback: MemRows::new(),
-        }
+        Self { counting }
     }
 
     pub fn counting(&self) -> &CountingSql<B> {
         &self.counting
+    }
+
+    pub fn fork(&self) -> Self {
+        Self {
+            counting: CountingSql::new(
+                Arc::clone(&self.counting.backend),
+                self.counting.counters.clone(),
+            ),
+        }
     }
 
     pub fn prepare_publish_schema(&self) -> R<()> {
@@ -1337,235 +1352,6 @@ impl<B: SqlBackend> SqlRows<B> {
             .map(|_| ())
             .map_err(RowsError::Storage)
     }
-
-    pub fn read_account_state_view(
-        &self,
-        calling_device: Option<[u8; 16]>,
-    ) -> Result<serde_json::Value, String> {
-        let reg_rows = self
-            .counting
-            .query_typed::<StateRegisterRow>(SQL_STATE_REGISTERS, &[])
-            .map_err(|e| format!("statement `{SQL_STATE_REGISTERS}` failed: {e}"))?;
-        let (reg_row, quota_bytes, used_bytes) = if let Some(first) = reg_rows.first() {
-            let row = first.deref().clone();
-            let q = if row.quota_bytes.is_empty() {
-                0
-            } else {
-                row.quota_bytes.parse::<u64>().map_err(|e| {
-                    format!("failed to parse quota_bytes `{}`: {e}", row.quota_bytes)
-                })?
-            };
-            let u = if row.used_bytes.is_empty() {
-                0
-            } else {
-                row.used_bytes
-                    .parse::<u64>()
-                    .map_err(|e| format!("failed to parse used_bytes `{}`: {e}", row.used_bytes))?
-            };
-            (row, q, u)
-        } else {
-            (StateRegisterRow::default(), 0, 0)
-        };
-
-        let chain_rows = self
-            .counting
-            .query_typed::<StateChainRow>(SQL_STATE_CONTROL_CHAIN, &[])
-            .map_err(|e| format!("statement `{SQL_STATE_CONTROL_CHAIN}` failed: {e}"))?;
-        let mut control_records = Vec::with_capacity(chain_rows.len());
-        for row in chain_rows {
-            if let Some(record) = engram_core::control::record_from_bytes(&row.wire) {
-                control_records.push(record);
-            }
-        }
-        let control = control_records.last().map(|rec| {
-            serde_json::json!({
-                "head": hex(&engram_core::control::record_hash(rec)),
-                "seq": rec.seq,
-            })
-        });
-        let plan_signers: std::collections::BTreeMap<[u8; 32], [u8; 32]> = control_records
-            .iter()
-            .filter_map(|record| match &record.body {
-                engram_core::control::RecordBody::GcPlan { plan_digest, .. } => {
-                    Some((*plan_digest, record.signer_pubkey))
-                }
-                _ => None,
-            })
-            .collect();
-
-        let head_rows = self
-            .counting
-            .query_typed::<StateHeadRow>(SQL_STATE_HEADS, &[])
-            .map_err(|e| format!("statement `{SQL_STATE_HEADS}` failed: {e}"))?;
-        let mut heads = serde_json::Map::new();
-        for row in head_rows {
-            heads.insert(
-                hex(&row.device_pseudonym),
-                serde_json::json!({
-                    "objectId": hex(&row.object_id),
-                    "commitHash": hex(&row.commit_hash),
-                    "keyEpoch": row.key_epoch,
-                    "encodingId": row.encoding_id,
-                }),
-            );
-        }
-
-        let q_rows = self
-            .counting
-            .query_typed::<StateQuarantineRow>(SQL_STATE_QUARANTINES, &[])
-            .map_err(|e| format!("statement `{SQL_STATE_QUARANTINES}` failed: {e}"))?;
-        let mut quarantines = Vec::new();
-        for row in q_rows {
-            let oid = row.object_id.clone();
-            let mut plan_digest_hex = None;
-            let mut plan_signer_hex = None;
-            let mut plan_path = None;
-            let mut quarantined_at = None;
-            let mut delete_token_hex = None;
-
-            if row.state == 2 {
-                if let Some(d) = &row.q_plan_digest {
-                    plan_digest_hex = Some(hex(d));
-                    if d.len() == 32 {
-                        let mut arr = [0u8; 32];
-                        arr.copy_from_slice(d);
-                        if let Some(signer) = plan_signers.get(&arr) {
-                            plan_signer_hex = Some(hex(signer));
-                        }
-                    }
-                    plan_path = Some(format!("/account/<account-id>/gc-plan/{}", hex(d)));
-                }
-                if let Some(q) = &row.quarantined_at_ms {
-                    if q.len() == 8 {
-                        let mut arr = [0u8; 8];
-                        arr.copy_from_slice(q);
-                        quarantined_at = Some(u64::from_be_bytes(arr));
-                    }
-                }
-            } else if row.state == 3 {
-                let tok_rows = self
-                    .counting
-                    .query_typed::<StateDeleteTokenRow>(
-                        SQL_STATE_DELETE_TOKEN,
-                        &[SqlParam::Blob(oid)],
-                    )
-                    .map_err(|e| format!("statement `{SQL_STATE_DELETE_TOKEN}` failed: {e}"))?;
-                if let Some(tok_row) = tok_rows.first() {
-                    delete_token_hex = Some(hex(&tok_row.deref().token));
-                }
-            }
-
-            quarantines.push(serde_json::json!({
-                "objectId": hex(&row.object_id),
-                "objectType": row.object_type,
-                "planDigest": plan_digest_hex,
-                "planSigner": plan_signer_hex,
-                "planPath": plan_path,
-                "quarantinedAt": quarantined_at,
-                "deleteNotBefore": serde_json::Value::Null,
-                "deleteToken": delete_token_hex,
-                "lifecycle": if row.state == 2 { "quarantined" } else { "pending_delete" },
-            }));
-        }
-
-        let session_rows = self
-            .counting
-            .query_typed::<StateSessionIndexRow>(SQL_STATE_SESSION_INDEX, &[])
-            .map_err(|e| format!("statement `{SQL_STATE_SESSION_INDEX}` failed: {e}"))?;
-        let mut sessions = Vec::new();
-        let mut session_last_settled = Vec::new();
-        for row in session_rows {
-            let last_token_seq = if row.last_settled_token_seq.len() == 8 {
-                let mut arr = [0u8; 8];
-                arr.copy_from_slice(&row.last_settled_token_seq);
-                u64::from_be_bytes(arr)
-            } else {
-                0
-            };
-            sessions.push(serde_json::json!({
-                "sessionRef": hex(&row.session_ref),
-                "registeredAtGeneration": row.registered_at_generation,
-                "state": if row.state == 0 { "live" } else { "retired" },
-                "terminalRoot": row.terminal_root.as_deref().map(hex),
-                "lastSettledTokenSeq": last_token_seq,
-            }));
-            session_last_settled.push(serde_json::json!({
-                "sessionRef": hex(&row.session_ref),
-                "lastSettledTokenSeq": last_token_seq,
-            }));
-        }
-
-        let reseed_rows = self
-            .counting
-            .query_typed::<StateSessionReseedRow>(SQL_STATE_SESSION_RESEED, &[])
-            .map_err(|e| format!("statement `{SQL_STATE_SESSION_RESEED}` failed: {e}"))?;
-        let mut pending_ack_sessions = Vec::new();
-        for row in reseed_rows {
-            pending_ack_sessions.push(hex(&row.session_ref));
-        }
-
-        let count_rows = self
-            .counting
-            .query_typed::<StateCountsRow>(SQL_STATE_COUNTS, &[])
-            .map_err(|e| format!("statement `{SQL_STATE_COUNTS}` failed: {e}"))?;
-        let counts = count_rows
-            .first()
-            .map(|t| t.deref())
-            .cloned()
-            .unwrap_or_default();
-
-        let inc_rows = self
-            .counting
-            .query_typed::<StateIncompleteDeviceRow>(SQL_STATE_INCOMPLETE_DEVICES, &[])
-            .map_err(|e| format!("statement `{SQL_STATE_INCOMPLETE_DEVICES}` failed: {e}"))?;
-        let mut registry_incomplete = Vec::new();
-        for row in inc_rows {
-            registry_incomplete.push(hex(&row.device_pseudonym));
-        }
-
-        let mut payload = serde_json::json!({
-            "chainLen": control_records.len(),
-            "control": control,
-            "heads": heads,
-            "generation": reg_row.account_generation,
-            "quotaBytes": quota_bytes,
-            "usedBytes": used_bytes,
-            "gcAlert": !quarantines.is_empty(),
-            "gcPlanSigner": serde_json::Value::Null,
-            "quarantines": quarantines,
-            "pendingR2Deletes": counts.pending_r2_deletes,
-            "retentionN": reg_row.retention_n,
-            "retentionMigrationPending": reg_row.retention_migration_pending != 0,
-            "migrationPendingDevices": Vec::<String>::new(),
-            "registryIncomplete": registry_incomplete,
-            "registryEntries": counts.registry_entries,
-            "retirementEligible": counts.retirement_eligible,
-            "retirementQuarantined": counts.retirement_quarantined,
-            "retirementDeletesPending": counts.retirement_deletes_pending,
-            "sessionReseedUnacked": pending_ack_sessions.clone(),
-            "pendingReseedAckSessions": pending_ack_sessions.clone(),
-            "pendingAckSessions": pending_ack_sessions.clone(),
-            "sessionIndexIncomplete": reg_row.session_index_incomplete != 0,
-            "missingSessionRootsAttesters": Vec::<String>::new(),
-            "sessionRootsAttests": Vec::<serde_json::Value>::new(),
-            "lastSessionRootsAttest": serde_json::Value::Null,
-            "gcBlockers": pending_ack_sessions
-                .iter()
-                .map(|session| format!("session reseed acknowledgement pending: {}", session))
-                .collect::<Vec<_>>(),
-            "sessions": sessions,
-            "sessionLastSettled": session_last_settled,
-        });
-
-        if let (Some(_device), Some(fields)) = (calling_device, payload.as_object_mut()) {
-            fields.insert(
-                "unresolvedTokenCasAuthorization".into(),
-                serde_json::Value::Null,
-            );
-        }
-
-        Ok(payload)
-    }
 }
 
 impl<B: SqlBackend> AccountRows for SqlRows<B> {
@@ -1590,7 +1376,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 unreferenced_since: row.unreferenced_since.map(|value| value as u64),
             }));
         }
-        self.mem_fallback.object(id)
+        Ok(None)
     }
 
     fn objects(&self, ids: &IdSet<256>) -> R<Vec<Option<ObjectRow>>> {
@@ -1618,7 +1404,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                         state: object_state(row.state)?,
                     }))
                 } else {
-                    Ok(self.mem_fallback.pending_rows.get(id).cloned())
+                    Ok(None)
                 }
             })
             .collect()
@@ -1632,7 +1418,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 &[SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64)],
             )
             .map_err(|e| RowsError::Storage(e))?;
-        self.mem_fallback.generation(dev, rank)
+        Ok(None)
     }
 
     fn generation_entries(
@@ -1648,7 +1434,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 &[SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64)],
             )
             .map_err(|e| RowsError::Storage(e))?;
-        self.mem_fallback.generation_entries(dev, rank, after)
+        Page::new(Vec::new(), None)
     }
 
     fn latest_captured_rank(&self, dev: &Pseudonym, entry: &EntryPseudonym) -> R<Option<u64>> {
@@ -1659,7 +1445,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 &[SqlParam::Blob(dev.to_vec()), SqlParam::Blob(entry.to_vec())],
             )
             .map_err(|e| RowsError::Storage(e))?;
-        self.mem_fallback.latest_captured_rank(dev, entry)
+        Ok(None)
     }
 
     fn floor_release(&self, dev: &Pseudonym, entry: &EntryPseudonym) -> R<Option<FloorRelease>> {
@@ -1670,7 +1456,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 &[SqlParam::Blob(dev.to_vec()), SqlParam::Blob(entry.to_vec())],
             )
             .map_err(|e| RowsError::Storage(e))?;
-        self.mem_fallback.floor_release(dev, entry)
+        Ok(None)
     }
 
     fn generations_by_manifest(
@@ -1685,7 +1471,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 &[SqlParam::Blob(manifest.to_vec())],
             )
             .map_err(|e| RowsError::Storage(e))?;
-        self.mem_fallback.generations_by_manifest(manifest, after)
+        Page::new(Vec::new(), None)
     }
 
     fn object_generations(
@@ -1700,7 +1486,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 &[SqlParam::Blob(id.to_vec())],
             )
             .map_err(|e| RowsError::Storage(e))?;
-        self.mem_fallback.object_generations(id, after)
+        Page::new(Vec::new(), None)
     }
 
     fn open_holds_on(&self, id: &ObjectId, after: Option<Cursor>) -> R<Page<PubId>> {
@@ -1712,7 +1498,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
             )
             .map_err(RowsError::Storage)?;
         if rows.is_empty() {
-            return self.mem_fallback.open_holds_on(id, after);
+            return Page::new(Vec::new(), None);
         }
         Page::new(
             rows.into_iter()
@@ -1730,7 +1516,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 &[SqlParam::Blob(id.to_vec())],
             )
             .map_err(|e| RowsError::Storage(e))?;
-        self.mem_fallback.retired(id)
+        Ok(None)
     }
 
     fn generation_count(&self, dev: &Pseudonym) -> R<u64> {
@@ -1741,7 +1527,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 &[SqlParam::Blob(dev.to_vec())],
             )
             .map_err(|e| RowsError::Storage(e))?;
-        self.mem_fallback.generation_count(dev)
+        Ok(0)
     }
 
     fn head(&self, dev: &Pseudonym) -> R<Option<HeadRow>> {
@@ -1761,7 +1547,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 head_hash: fixed(row.head_hash.clone(), "head_hash")?,
             }));
         }
-        self.mem_fallback.head(dev)
+        Ok(None)
     }
 
     fn reservation(&self, pub_id: &PubId) -> R<Option<ReservationRow>> {
@@ -1783,7 +1569,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 expires_at: row.expires_at as u64,
             }));
         }
-        self.mem_fallback.reservation(pub_id)
+        Ok(None)
     }
 
     fn reservation_claims(&self, pub_id: &PubId, after: Option<Cursor>) -> R<Page<PendingRow>> {
@@ -1795,7 +1581,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
             )
             .map_err(RowsError::Storage)?;
         if rows.is_empty() {
-            return self.mem_fallback.reservation_claims(pub_id, after);
+            return Page::new(Vec::new(), None);
         }
         let decoded = rows
             .into_iter()
@@ -1821,7 +1607,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 &[SqlParam::Blob(pin_id.to_vec())],
             )
             .map_err(|e| RowsError::Storage(e))?;
-        self.mem_fallback.pin(pin_id)
+        Ok(None)
     }
 
     fn pins_on(&self, dev: &Pseudonym, rank: u64, after: Option<Cursor>) -> R<Page<PinRow>> {
@@ -1832,7 +1618,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 &[SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64)],
             )
             .map_err(|e| RowsError::Storage(e))?;
-        self.mem_fallback.pins_on(dev, rank, after)
+        Page::new(Vec::new(), None)
     }
 
     fn nonce_seen(&self, nonce: &Nonce) -> R<bool> {
@@ -1843,7 +1629,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 &[SqlParam::Blob(nonce.to_vec())],
             )
             .map_err(|e| RowsError::Storage(e))?;
-        self.mem_fallback.nonce_seen(nonce)
+        Ok(false)
     }
 
     fn journal_tail(&self, dev: &Pseudonym) -> R<Option<JournalTail>> {
@@ -1862,7 +1648,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 kind: row.kind as u8,
             }));
         }
-        self.mem_fallback.journal_tail(dev)
+        Ok(None)
     }
 
     fn journal_record(&self, dev: &Pseudonym, seq: u64) -> R<Option<JournalRow>> {
@@ -1883,7 +1669,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 body_hash: fixed(row.body_hash.clone(), "body_hash")?,
             }));
         }
-        self.mem_fallback.journal_record(dev, seq)
+        Ok(None)
     }
 
     fn rate_counter(&self, key: &RateKey, window: u64) -> R<u32> {
@@ -1897,7 +1683,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 ],
             )
             .map_err(|e| RowsError::Storage(e))?;
-        self.mem_fallback.rate_counter(key, window)
+        Ok(0)
     }
 
     fn registers(&self) -> R<Registers> {
@@ -1916,7 +1702,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 current_rank: row.current_rank as u64,
             });
         }
-        self.mem_fallback.registers()
+        Ok(Registers::default())
     }
 
     fn control_head(&self) -> R<[u8; 32]> {
@@ -1930,7 +1716,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         if let Some(row) = rows.first() {
             return fixed(row.control_head.clone(), "control_head");
         }
-        self.mem_fallback.control_head()
+        Ok([0; 32])
     }
 
     fn roster(&self) -> R<RosterState> {
@@ -1938,7 +1724,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
             .counting
             .query_direct("SELECT device_id FROM roster", &[])
             .map_err(|e| RowsError::Storage(e))?;
-        self.mem_fallback.roster()
+        Ok(RosterState::default())
     }
 
     fn session_reseed_unacked(&self) -> R<bool> {
@@ -1946,7 +1732,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
             .counting
             .query_direct("SELECT 1 FROM session_reseed WHERE unacked = 1", &[])
             .map_err(|e| RowsError::Storage(e))?;
-        self.mem_fallback.session_reseed_unacked()
+        Ok(false)
     }
 
     fn session_watermark(&self, session_ref: &SessionRef) -> R<Option<SessionWatermark>> {
@@ -1957,7 +1743,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 &[SqlParam::Blob(session_ref.to_vec())],
             )
             .map_err(|e| RowsError::Storage(e))?;
-        self.mem_fallback.session_watermark(session_ref)
+        Ok(None)
     }
 
     fn support(&self, dev: &Pseudonym, rank: u64, ids: &IdSet<256>) -> R<Vec<SupportRow>> {
@@ -1968,7 +1754,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 &[SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64)],
             )
             .map_err(|e| RowsError::Storage(e))?;
-        self.mem_fallback.support(dev, rank, ids)
+        Ok(Vec::new())
     }
 
     fn entry_support(
@@ -1989,7 +1775,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 ],
             )
             .map_err(|e| RowsError::Storage(e))?;
-        self.mem_fallback.entry_support(dev, rank, entry, after)
+        Page::new(Vec::new(), None)
     }
 
     fn staged_settlement(&self, pub_id: &PubId) -> R<Option<StagedRow>> {
@@ -2009,7 +1795,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 staged_at: row.staged_at as u64,
             }));
         }
-        self.mem_fallback.staged_settlement(pub_id)
+        Ok(None)
     }
 
     fn task(&self, kind: TaskKind) -> R<Option<TaskRow>> {
@@ -2028,7 +1814,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 deadline: row.deadline as u64,
             }));
         }
-        self.mem_fallback.task(kind)
+        Ok(None)
     }
 
     fn closure_page(&self, dev: &Pseudonym, rank: u64, after: Option<Cursor>) -> R<Page<ObjectId>> {
@@ -2039,7 +1825,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 &[SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64)],
             )
             .map_err(|e| RowsError::Storage(e))?;
-        self.mem_fallback.closure_page(dev, rank, after)
+        Page::new(Vec::new(), None)
     }
 
     fn expired_reservations(&self, now: u64, after: Option<Cursor>) -> R<Page<ReservationRow>> {
@@ -2050,7 +1836,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 &[SqlParam::Integer(now as i64)],
             )
             .map_err(|e| RowsError::Storage(e))?;
-        self.mem_fallback.expired_reservations(now, after)
+        Page::new(Vec::new(), None)
     }
 
     fn expired_pins(&self, now: u64, after: Option<Cursor>) -> R<Page<PinRow>> {
@@ -2061,7 +1847,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 &[SqlParam::Integer(now as i64)],
             )
             .map_err(|e| RowsError::Storage(e))?;
-        self.mem_fallback.expired_pins(now, after)
+        Page::new(Vec::new(), None)
     }
 
     fn retirement_candidates(
@@ -2078,8 +1864,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 &[SqlParam::Blob(dev.to_vec()), SqlParam::Integer(now as i64)],
             )
             .map_err(|e| RowsError::Storage(e))?;
-        self.mem_fallback
-            .retirement_candidates(dev, policy, now, after)
+        Page::new(Vec::new(), None)
     }
 
     fn quarantined_entries(
@@ -2095,7 +1880,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 &[SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64)],
             )
             .map_err(|e| RowsError::Storage(e))?;
-        self.mem_fallback.quarantined_entries(dev, rank, after)
+        Page::new(Vec::new(), None)
     }
 
     fn unreferenced_objects(&self, older_than: u64, after: Option<Cursor>) -> R<Page<ObjectId>> {
@@ -2106,7 +1891,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 &[SqlParam::Integer(older_than as i64)],
             )
             .map_err(|e| RowsError::Storage(e))?;
-        self.mem_fallback.unreferenced_objects(older_than, after)
+        Page::new(Vec::new(), None)
     }
 
     fn pending_deletes(&self, after: Option<Cursor>) -> R<Page<DeleteRow>> {
@@ -2117,7 +1902,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 &[],
             )
             .map_err(|e| RowsError::Storage(e))?;
-        self.mem_fallback.pending_deletes(after)
+        Page::new(Vec::new(), None)
     }
 
     fn expired_nonces(&self, now: u64, after: Option<Cursor>) -> R<Page<Nonce>> {
@@ -2128,20 +1913,28 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 &[SqlParam::Integer(now as i64)],
             )
             .map_err(|e| RowsError::Storage(e))?;
-        self.mem_fallback.expired_nonces(now, after)
+        Page::new(Vec::new(), None)
     }
 
     fn apply(&mut self, effects: &[Effect]) -> R<()> {
         self.ensure_publish_schema()?;
-        // Durable Object SQL synchronously coalesces writes made before the
-        // response output gate. Explicit transaction statements are rejected
-        // by the runtime, so validate the whole batch before issuing writes.
-        let mut validated = self.mem_fallback.clone();
-        validated.apply(effects)?;
-        effects
+        self.counting
+            .backend
+            .begin_atomic()
+            .map_err(RowsError::Storage)?;
+        if let Err(error) = effects
             .iter()
-            .try_for_each(|effect| self.apply_publish_effect(effect))?;
-        self.mem_fallback = validated;
-        Ok(())
+            .try_for_each(|effect| self.apply_publish_effect(effect))
+        {
+            self.counting
+                .backend
+                .rollback_atomic()
+                .map_err(RowsError::Storage)?;
+            return Err(error);
+        }
+        self.counting
+            .backend
+            .commit_atomic()
+            .map_err(RowsError::Storage)
     }
 }
