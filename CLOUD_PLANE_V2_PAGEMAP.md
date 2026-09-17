@@ -1,9 +1,10 @@
 # Cloud Plane v2 — PageDb page maps (companion to `CLOUD_PLANE_V2.md` §5)
 
-Draft 5 (panels: ct_…9162b96c6918 on draft 1, ct_…64418a5fa6c0 on draft 2,
+Draft 6 (panels: ct_…9162b96c6918 on draft 1, ct_…64418a5fa6c0 on draft 2,
 ct_…63ce6dc9c958 on draft 3, ct_…6113a15308a0 on draft 4 — "no design-
-invalidating blockers remain"; every finding and its fold is in the changelog
-at the end). This section replaces the sentence "Kept unchanged: … PageDb regions"
+invalidating blockers remain" — and ct_…6fd1a2b0ac18 on draft 5, which
+proved the repack arithmetic and left two one-paragraph edits; every finding
+and its fold is in the changelog at the end). This section replaces the sentence "Kept unchanged: … PageDb regions"
 in `CLOUD_PLANE_V2.md` §1. Region addressing is DELETED in v2; this is what
 takes its place. Everything here is client-side format; the gateway sees only
 objects in a closure. What changes server-side, enumerated from the
@@ -145,8 +146,9 @@ the contract everything else leans on:
 4. **Every page read through a row is verified against the row.** A row
    binds an index to a digest; `validate_slab` authenticates a slab's own
    bytes and says nothing about which page a row points at. So any consumer
-   that reads page bytes for a row (restore, `backup.verify`'s page sample,
-   the WholeDb oracle) checks `offset × page_bytes + page_bytes ≤ slab.raw_len`
+   that reads page bytes for a row (restore, `backup.verify`'s rotating slab
+   sweep — which fetches one slab and checks EVERY row of the head map that
+   names it — the WholeDb oracle) checks `offset × page_bytes + page_bytes ≤ slab.raw_len`
    (`page_map_row_out_of_range`) and `blake3(slab_plaintext[offset ×
    page_bytes ..][.. page_bytes]) == row.page_digest`
    (`page_digest_mismatch`) before the bytes go anywhere. **The check runs before the page is written anywhere** — today's
@@ -155,8 +157,10 @@ the contract everything else leans on:
    not a nicety. Capture's Reuse path re-references a row WITHOUT reading its
    bytes, so a wrong binding in the head's map propagates forward through
    every capture and is first seen by a reader; that is why `backup.verify`
-   samples pages through step 4 on its own cadence rather than leaving the
-   first read to a restore. An unknown `format_version` is refused typed at
+   sweeps slabs through step 4 on its own cadence — rows grouped by the slab
+   they name, so one fetch verifies hundreds of rows — rather than leaving
+   the first read to a restore. (`validate_slab` alone would not do: it
+   authenticates the slab's bytes, not which page a row points at.) An unknown `format_version` is refused typed at
    step 1.
 
 Staging and the cache are addressed only by the published tip's `ObjRef`
@@ -196,10 +200,16 @@ construction: it comes from a row of the head's map, the slab is therefore in
 the head's closure, and slabs are immutable. **Every row is bind-checked at
 100% before the map is sealed, with zero extra I/O**: for a fresh row the
 slab plaintext and the page digest are both in memory, so the row's `(slab,
-offset)` is checked against the bytes it names; for a Reuse row the digest
-index entry it came from is asserted to carry exactly that digest and
-exactly the `(slab, offset)` written into the row. By induction over
-captures every row of every published map was bind-checked when written;
+offset)` is checked against the bytes it names; for a Reuse row the check is against
+the MATERIALISED HEAD MAP, not the digest index it was looked up in: the
+head-map row (keyed by page index, a different structure from the digest-
+keyed index) whose `(slab, offset)` equals the Reuse row's must carry
+exactly the Reuse row's digest. A corrupted or mis-built index entry then
+produces a row that disagrees with the map and is refused before sealing;
+checking a row against the entry it was copied from would only catch the
+transcription hop. By induction over captures every row of every published
+map was bind-checked when written (fresh rows against bytes, Reuse rows
+against a verified prior map);
 §2 step 4 is the reader-side check of the same fact, and `backup.verify`
 sweeps slabs (not pages — pages scatter across slabs and cost egress) on a
 rotating schedule as the independent-author control.
@@ -310,8 +320,14 @@ most of each such slab is dead weight in R2. So:
   every D" was false (population of `2C−1` exactly-half slabs plus a few
   under-half ones, large `D`: kills are capped by `u`, the stream adds
   `⌈D/S⌉` slabs, net positive).
-- **Repack rule.** While `L > 2C`: select under-half slabs in ascending
-  liveness order, and keep selecting until `k ≥ ⌈(D + moved_k)/SLAB_PAGES⌉
+- **Liveness is projected POST-capture, not read from the head.** After
+  sweep 1 the dirty set is known, and every dirty page's row will leave its
+  old slab; so per-slab liveness (and `u`, and `L`) are computed on the head
+  map WITH the dirty rows removed. Judged on the head map alone, a slab that
+  is half live now could be a quarter live after this capture and the
+  "all survivors are ≥ half live" branch below would be false.
+- **Repack rule.** While projected `L > 2C`: select projected-under-half
+  slabs in ascending projected liveness order, and keep selecting until `k ≥ ⌈(D + moved_k)/SLAB_PAGES⌉
   + 1` (the point at which kills exceed the slabs the stream will add by
   one) or every under-half slab is selected. The predicate is reached within
   `2⌈D/SLAB_PAGES⌉ + 3` kills: each extra kill adds fewer than `H` pages to
@@ -326,8 +342,10 @@ most of each such slab is dead weight in R2. So:
 - **Progress, counted.** With `q` full new slabs and a short tail, the
   stream adds `q + 1 = ⌈(D + moved)/SLAB_PAGES⌉` slabs and kills `k`; net
   `ΔL = q + 1 − k`. Where the predicate was reached, `ΔL ≤ −1`. Where it
-  was not, every under-half slab was killed, and afterwards all slabs are ≥
-  half live except the tail, so pigeonhole gives `L ≤ 2C + 1`. There is no
+  was not, every projected-under-half slab was killed; the survivors are
+  exactly the slabs projected ≥ half live, the projection IS their post-
+  capture liveness, and the stream slabs are full except the tail — so
+  pigeonhole on the post-capture population gives `L ≤ 2C + 1`. There is no
   third case. (The dead-page potential `Φ` of draft 4 is the same fact in
   other units — `ΔΦ = SLAB_PAGES·ΔL` up to the tail — and was only worth
   stating because draft 4's budget rule could sit at `ΔΦ = 0` for two
@@ -412,8 +430,9 @@ guard, the WholeDb differential oracle, slab sealing and `validate_slab`.
    page of a correctly authenticating slab and require
    `page_digest_mismatch` with NO byte written to the target; plant an
    offset past `raw_len` and require `page_map_row_out_of_range`; corrupt
-   one digest-index entry in memory and require the pre-seal Reuse assertion
-   to refuse the capture with no map sealed.
+   one digest-index entry's LOCATION in memory, leaving its digest intact,
+   and require the pre-seal Reuse check (against the head map) to refuse the
+   capture with no map sealed.
 7. Closure completeness is a CLIENT property with two controls:
    `assert_map_closure_declared` on the roster bytes about to be signed
    (mutation: omit one slab from the declaration and the assertion, not the
@@ -435,8 +454,9 @@ guard, the WholeDb differential oracle, slab sealing and `validate_slab`.
    the dichotomy: on every capture that starts over `2C`, either the
    predicate was reached and `ΔL ≤ −1`, or every under-half slab was killed
    and `L ≤ 2C + 1` after; include the draft-4 stall schedule (all under-
-   half slabs at `H − 1`, constant `D` in the flat band) and assert it no
-   longer stalls; after any burst `B`, `L ≤ 2C + 1` within `⌈B/SLAB_PAGES⌉`
+   half slabs at `H − 1`, constant `D` in the flat band) and the draft-5
+   counterexample (half-full survivors drained below half by the capture's
+   own dirty set, `D = page_count/2` uniform) and assert neither stalls; after any burst `B`, `L ≤ 2C + 1` within `⌈B/SLAB_PAGES⌉`
    captures; a cap-escalation arm where the projection would exceed 65,536
    and the capture still proceeds; no
    row of any new map names a selected slab; restore equals the snapshot
@@ -511,3 +531,11 @@ Draft 4 panel (ct_…6113a15308a0, four seats; "no design-invalidating blockers 
 | Page sampling in `backup.verify` was no detection story (99%/30 captures needs 14% of pages per run) | §3: 100% pre-seal bind checks on fresh and Reuse rows, zero I/O; `backup.verify` sweeps by slab as the independent control |
 | At the admitted boundary a single-capture burst could push the closure past 65,536 with the draining capture being the one refused | §4 cap escalation: projection after sweep 1, selection extended past under-half slabs until it fits |
 | `closure_incomplete` is local-only; another device would offer the marked generation; staging pinned forever if the device never returns | §3: every enumerator runs the map-only audit before offering; staging retention ends at audit pass OR retirement |
+
+Draft 5 panel (ct_…6fd1a2b0ac18, four seats; proved the `2⌈D/S⌉ + 3` kill bound is reached and tight) and folds:
+
+| finding | fold |
+|---|---|
+| Branch (b) measured liveness on the head map, but the capture's own dirty set drains survivors below half; `L ≤ 2C + 1` after was false | §4: liveness, `u` and `L` are projected post-capture (head map minus dirty rows) before selection; the pigeonhole then holds on the population that exists after the capture |
+| §2 step 4 still said `backup.verify` samples pages while §3 said it sweeps slabs | §2: rotating slab sweep that checks every row naming the swept slab |
+| The pre-seal Reuse check compared a row against the index entry it was copied from — vacuous against index corruption | §3: Reuse rows are checked against the materialised head map (index-keyed, a different structure); test 6 mutates the index location only |
