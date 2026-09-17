@@ -105,11 +105,20 @@ pub enum RestoreError {
     },
     /// The offline validation hook rejected the installed entry.
     ValidationFailed(String),
+    #[cfg(feature = "capture-db")]
+    PageMap(crate::capture_db::PageMapError),
 }
 
 impl From<std::io::Error> for RestoreError {
     fn from(e: std::io::Error) -> Self {
         RestoreError::Io(e)
+    }
+}
+
+#[cfg(feature = "capture-db")]
+impl From<crate::capture_db::PageMapError> for RestoreError {
+    fn from(e: crate::capture_db::PageMapError) -> Self {
+        RestoreError::PageMap(e)
     }
 }
 
@@ -261,6 +270,75 @@ fn fetch_data_piece(
     Ok(piece.to_vec())
 }
 
+#[cfg(feature = "capture-db")]
+pub fn restore_page_db(
+    source: &dyn ChunkSource,
+    tip_ref: &ObjRef,
+    dest: &Path,
+) -> Result<(), RestoreError> {
+    let fetch_map = |obj: &ObjRef| -> Result<Vec<u8>, crate::capture_db::PageMapError> {
+        source.fetch(obj, ObjectType::PageMap).map_err(|e| {
+            crate::capture_db::PageMapError::ChainBroken(format!("fetch map object: {e:?}"))
+        })
+    };
+    let map = crate::capture_db::materialize_page_map(tip_ref, &fetch_map)
+        .map_err(RestoreError::PageMap)?;
+
+    let page_bytes = map.header.page_bytes as usize;
+    let page_count = map.header.page_count as usize;
+
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+        set_private_dir(parent)?;
+    }
+
+    let mut file = fs::File::create(dest)?;
+    set_private_file(dest)?;
+
+    let mut slab_cache: std::collections::HashMap<[u8; 16], Vec<u8>> =
+        std::collections::HashMap::new();
+
+    for idx in 0..map.header.page_count {
+        let row = map.rows.get(&idx).ok_or_else(|| {
+            RestoreError::PageMap(crate::capture_db::PageMapError::Incomplete(format!(
+                "missing page {idx}"
+            )))
+        })?;
+        let slab_ref = row.slab.as_ref().ok_or_else(|| {
+            RestoreError::PageMap(crate::capture_db::PageMapError::Incomplete(format!(
+                "tombstone at page {idx} in final map"
+            )))
+        })?;
+
+        let slab_bytes = if let Some(cached) = slab_cache.get(&slab_ref.object_id) {
+            cached
+        } else {
+            let fetched = source
+                .fetch(&slab_ref.to_obj_ref(), ObjectType::Slab)
+                .map_err(|e| {
+                    RestoreError::PageMap(crate::capture_db::PageMapError::ChainBroken(format!(
+                        "fetch slab: {e:?}"
+                    )))
+                })?;
+            slab_cache.insert(slab_ref.object_id, fetched);
+            slab_cache.get(&slab_ref.object_id).unwrap()
+        };
+
+        crate::capture_db::verify_page_row(page_bytes, slab_bytes, row)
+            .map_err(RestoreError::PageMap)?;
+
+        let offset = row.offset as usize;
+        let page_slice = &slab_bytes[offset * page_bytes..(offset + 1) * page_bytes];
+        use std::io::Write as _;
+        file.write_all(page_slice)?;
+    }
+
+    file.set_len((page_count as u64) * (page_bytes as u64))?;
+    file.sync_all()?;
+    verify_page_db(dest)?;
+    Ok(())
+}
+
 fn verify_page_db(path: &Path) -> Result<(), RestoreError> {
     #[cfg(feature = "capture-db")]
     {
@@ -353,6 +431,17 @@ pub fn materialize_selected(
                 set_private_file(&dest)?;
                 copied.push(item.path.clone());
                 continue;
+            }
+
+            if item.kind == crate::commit::ItemKind::Db && item.data.len() == 1 {
+                if let crate::commit::DataRef::Whole { obj } = &item.data[0] {
+                    #[cfg(feature = "capture-db")]
+                    {
+                        restore_page_db(source, obj, &dest)?;
+                        copied.push(item.path.clone());
+                        continue;
+                    }
+                }
             }
 
             use std::io::Write as _;

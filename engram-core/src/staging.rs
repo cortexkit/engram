@@ -12,10 +12,6 @@ use std::path::{Path, PathBuf};
 
 use crate::catalog::{CaptureMechanism, CapturePlan, EntryRoot};
 use crate::chunker::Gear;
-#[cfg(feature = "capture-db")]
-use crate::chunker::MIN_CHUNK;
-#[cfg(feature = "capture-db")]
-use crate::commit::MANIFEST_REFERENCE_BUDGET;
 use crate::dedup::DedupMap;
 use crate::envelope::{open, seal, Encoding, EnvelopeError, ObjectContext, ObjectType};
 
@@ -147,53 +143,18 @@ pub struct PublicationPlan {
     pub expected_head: Option<StagedCommitRef>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PageDbReuploadReason {
-    Cold,
-    Migration,
-    InvalidRegionMetadata,
-    GeometryChange,
-}
-
-impl PageDbReuploadReason {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Cold => "cold",
-            Self::Migration => "migration",
-            Self::InvalidRegionMetadata => "invalid_region_metadata",
-            Self::GeometryChange => "geometry_change",
-        }
-    }
-}
-
-/// Observable PageDb region geometry and any expensive fallback for one entry.
+/// Observable PageDb status for one entry under page-map capture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PageDbStatus {
-    pub run_count: u32,
-    pub run_budget: u32,
-    pub fallback_to_whole_db: bool,
+    pub page_count: u32,
+    pub seq: u32,
+    pub is_base: bool,
     #[serde(default)]
-    pub geometry_version: u32,
+    pub slabs_written: usize,
     #[serde(default)]
-    pub region_bytes: u64,
-    /// Present whenever capture intentionally uploaded every region. This makes
-    /// migration, cache loss, and geometry changes visible rather than looking
-    /// like ordinary incremental captures.
+    pub slabs_reused: usize,
     #[serde(default)]
-    pub full_reupload_reason: Option<PageDbReuploadReason>,
-    /// True when the first plan exceeded the run budget and capture repacked
-    /// sequentially, discarding page reuse for this generation.
-    ///
-    /// Reported because a repack is expensive but would otherwise be invisible:
-    /// it uploads the whole database while the entry still reports PageDb with
-    /// no fallback. Without this field, repeated full uploads caused by
-    /// run-budget exhaustion look like ordinary captures. An entry that repacks
-    /// on every capture cannot hold enough reuse within the budget, so its
-    /// workload or geometry wants investigating rather than treating the repack
-    /// as routine.
-    #[serde(default)]
-    pub repacked_sequentially: bool,
+    pub repacked_slabs: usize,
 }
 
 /// The staging journal: the would-be commit body plus enough state to
@@ -343,46 +304,84 @@ pub struct CaptureRoots<'a> {
     config_home: Option<&'a Path>,
 }
 
-/// Cheap fleet projection completed before any source bytes are staged.
-#[cfg(feature = "capture-db")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ManifestReferencePlan {
-    pub reference_budget: usize,
-    pub projected_reference_count: usize,
-    pub projected_non_page_db_references: usize,
-    page_db: BTreeMap<String, crate::capture_db::PlannedPageDbGeometry>,
+/// The v2 fleet-wide admission limit on total closure objects per generation (CP2P §3).
+pub const GENERATION_CLOSURE_LIMIT: u64 = 65_536;
+
+/// How many top consumers `backup.status.generationClosure` and the refusal render.
+pub const GENERATION_CLOSURE_TOP_CONSUMERS: usize = 5;
+
+/// One named consumer in a generation closure projection.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ClosureConsumer {
+    pub entry_id: String,
+    pub objects: u64,
 }
 
-#[cfg(feature = "capture-db")]
-impl ManifestReferencePlan {
-    pub fn projected_page_db_references(&self) -> usize {
-        self.page_db
-            .values()
-            .map(|entry| entry.projected_run_count)
-            .sum()
-    }
-
-    pub fn page_db_run_budget(&self, entry_id: &str) -> Option<usize> {
-        self.page_db.get(entry_id).map(|entry| entry.run_budget)
-    }
-
-    pub fn page_db_region_bytes(&self, entry_id: &str) -> Option<u64> {
-        self.page_db.get(entry_id).map(|entry| entry.region_bytes)
-    }
+/// Fleet-wide projection of generation closure occupancy against the 65,536 limit.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GenerationClosureProjection {
+    pub used: u64,
+    pub limit: u64,
+    pub top_consumers: Vec<ClosureConsumer>,
 }
 
-#[cfg(feature = "capture-db")]
-#[derive(Debug)]
-pub enum ManifestReferencePlanError {
-    Source {
-        entry_id: String,
-        detail: String,
-    },
-    Budget {
-        projected: usize,
-        budget: usize,
-        detail: String,
-    },
+/// Typed refusal emitted when a generation's projected closure exceeds 65,536 objects (CP2P §3).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("generation_closure_over_cap: projected {used} objects exceed limit {limit} ({detail})")]
+pub struct GenerationClosureOverCap {
+    pub used: u64,
+    pub limit: u64,
+    pub top_consumers: Vec<ClosureConsumer>,
+    pub detail: String,
+}
+
+/// Project the total closure count across all entries against the 65,536 limit.
+///
+/// This is the single projection function gating capture and driving
+/// `backup.status.generationClosure` (CP2P §3, C4, A10).
+pub fn generation_closure_over_cap(
+    entries: &BTreeMap<String, u64>,
+) -> Result<GenerationClosureProjection, GenerationClosureOverCap> {
+    let used: u64 = entries.values().copied().sum();
+    let limit = GENERATION_CLOSURE_LIMIT;
+    let mut ranked: Vec<ClosureConsumer> = entries
+        .iter()
+        .map(|(entry_id, &objects)| ClosureConsumer {
+            entry_id: entry_id.clone(),
+            objects,
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.objects
+            .cmp(&a.objects)
+            .then_with(|| a.entry_id.cmp(&b.entry_id))
+    });
+    ranked.truncate(GENERATION_CLOSURE_TOP_CONSUMERS);
+
+    let projection = GenerationClosureProjection {
+        used,
+        limit,
+        top_consumers: ranked,
+    };
+
+    if used > limit {
+        let mut details = Vec::new();
+        for consumer in &projection.top_consumers {
+            details.push(format!(
+                "{}: {} objects",
+                consumer.entry_id, consumer.objects
+            ));
+        }
+        let detail = details.join(", ");
+        Err(GenerationClosureOverCap {
+            used,
+            limit,
+            top_consumers: projection.top_consumers,
+            detail,
+        })
+    } else {
+        Ok(projection)
+    }
 }
 
 impl<'a> CaptureRoots<'a> {
@@ -404,186 +403,6 @@ impl<'a> CaptureRoots<'a> {
     }
 }
 
-#[cfg(feature = "capture-db")]
-fn projected_refs_for_bytes(raw_len: u64) -> Result<usize, String> {
-    usize::try_from(raw_len.div_ceil(MIN_CHUNK as u64))
-        .map_err(|_| "projected reference count overflows usize".to_string())
-}
-
-/// Walk source metadata and SQLite pager shapes before staging any payload.
-/// Filetree and WholeDb counts are conservative upper bounds because every CDC
-/// chunk except the final one is at least `MIN_CHUNK`; PageDb counts are exact
-/// for the observed page counts and selected region geometries.
-#[cfg(feature = "capture-db")]
-pub fn plan_manifest_references(
-    plans: &[(&CapturePlan, CaptureRoots<'_>)],
-    dedup: Option<&DedupMap>,
-) -> Result<ManifestReferencePlan, ManifestReferencePlanError> {
-    let mut non_page_db_references = 0usize;
-    let mut page_db_sources = BTreeMap::new();
-
-    for (plan, roots) in plans {
-        for entry in &plan.include {
-            if !entry.mechanism.is_implemented() {
-                continue;
-            }
-            let base =
-                roots
-                    .resolve(entry.root)
-                    .map_err(|error| ManifestReferencePlanError::Source {
-                        entry_id: entry.entry_id.clone(),
-                        detail: format!("{error:?}"),
-                    })?;
-            let source = refuse_symlink_root(base, &entry.rel_path).map_err(|error| {
-                ManifestReferencePlanError::Source {
-                    entry_id: entry.entry_id.clone(),
-                    detail: format!("{error:?}"),
-                }
-            })?;
-            match entry.mechanism {
-                CaptureMechanism::PageDb => {
-                    let geometry =
-                        crate::capture_db::inspect_page_db_geometry(&source).map_err(|error| {
-                            ManifestReferencePlanError::Source {
-                                entry_id: entry.entry_id.clone(),
-                                detail: format!("{error:?}"),
-                            }
-                        })?;
-                    if page_db_sources
-                        .insert(entry.entry_id.clone(), geometry)
-                        .is_some()
-                    {
-                        return Err(ManifestReferencePlanError::Source {
-                            entry_id: entry.entry_id.clone(),
-                            detail: "duplicate PageDb entry in manifest reference plan".into(),
-                        });
-                    }
-                }
-                CaptureMechanism::Filetree => {
-                    let walked = walk_files(&source).map_err(|error| {
-                        ManifestReferencePlanError::Source {
-                            entry_id: entry.entry_id.clone(),
-                            detail: format!("walking source metadata: {error}"),
-                        }
-                    })?;
-                    for file in walked.regular {
-                        let raw_len = fs::metadata(&file)
-                            .map_err(|error| ManifestReferencePlanError::Source {
-                                entry_id: entry.entry_id.clone(),
-                                detail: format!("reading {} metadata: {error}", file.display()),
-                            })?
-                            .len();
-                        let projected = projected_refs_for_bytes(raw_len).map_err(|detail| {
-                            ManifestReferencePlanError::Source {
-                                entry_id: entry.entry_id.clone(),
-                                detail,
-                            }
-                        })?;
-                        non_page_db_references = non_page_db_references
-                            .checked_add(projected)
-                            .ok_or_else(|| ManifestReferencePlanError::Budget {
-                                projected: usize::MAX,
-                                budget: MANIFEST_REFERENCE_BUDGET,
-                                detail: "non-PageDb reference projection overflow".into(),
-                            })?;
-                    }
-                }
-                CaptureMechanism::WholeDb => {
-                    let mut source_bytes = fs::metadata(&source)
-                        .map_err(|error| ManifestReferencePlanError::Source {
-                            entry_id: entry.entry_id.clone(),
-                            detail: format!("reading {} metadata: {error}", source.display()),
-                        })?
-                        .len();
-                    let mut wal_name = source.as_os_str().to_os_string();
-                    wal_name.push("-wal");
-                    if let Ok(metadata) = fs::metadata(Path::new(&wal_name)) {
-                        source_bytes =
-                            source_bytes.checked_add(metadata.len()).ok_or_else(|| {
-                                ManifestReferencePlanError::Source {
-                                    entry_id: entry.entry_id.clone(),
-                                    detail: "WholeDb source length overflow".into(),
-                                }
-                            })?;
-                    }
-                    let projected = projected_refs_for_bytes(source_bytes).map_err(|detail| {
-                        ManifestReferencePlanError::Source {
-                            entry_id: entry.entry_id.clone(),
-                            detail,
-                        }
-                    })?;
-                    non_page_db_references = non_page_db_references
-                        .checked_add(projected)
-                        .ok_or_else(|| ManifestReferencePlanError::Budget {
-                            projected: usize::MAX,
-                            budget: MANIFEST_REFERENCE_BUDGET,
-                            detail: "non-PageDb reference projection overflow".into(),
-                        })?;
-                }
-                CaptureMechanism::OwnerExport | CaptureMechanism::LogStream => {}
-            }
-        }
-    }
-
-    if non_page_db_references > MANIFEST_REFERENCE_BUDGET {
-        return Err(ManifestReferencePlanError::Budget {
-            projected: non_page_db_references,
-            budget: MANIFEST_REFERENCE_BUDGET,
-            detail: "non-PageDb entries consume the fleet-wide manifest reference budget".into(),
-        });
-    }
-    let page_db_budget = MANIFEST_REFERENCE_BUDGET - non_page_db_references;
-    let page_db =
-        crate::capture_db::plan_page_db_geometries(&page_db_sources, page_db_budget, dedup)
-            .map_err(|error| match error {
-                crate::capture_db::DbCaptureError::ManifestReferenceBudget {
-                    projected,
-                    budget: _,
-                } => ManifestReferencePlanError::Budget {
-                    projected: non_page_db_references.saturating_add(projected),
-                    budget: MANIFEST_REFERENCE_BUDGET,
-                    detail: format!("{error:?}"),
-                },
-                crate::capture_db::DbCaptureError::PageDbCannotFitManifestBudget {
-                    minimum_run_count,
-                    ..
-                } => ManifestReferencePlanError::Budget {
-                    projected: non_page_db_references.saturating_add(minimum_run_count),
-                    budget: MANIFEST_REFERENCE_BUDGET,
-                    detail: format!("{error:?}"),
-                },
-                _ => ManifestReferencePlanError::Source {
-                    entry_id: "fleet".into(),
-                    detail: format!("planning PageDb geometry: {error:?}"),
-                },
-            })?;
-    let projected_page_db_references = page_db
-        .values()
-        .map(|entry| entry.projected_run_count)
-        .sum::<usize>();
-    let projected_reference_count = non_page_db_references
-        .checked_add(projected_page_db_references)
-        .ok_or_else(|| ManifestReferencePlanError::Budget {
-            projected: usize::MAX,
-            budget: MANIFEST_REFERENCE_BUDGET,
-            detail: "fleet manifest reference projection overflow".into(),
-        })?;
-    if projected_reference_count > MANIFEST_REFERENCE_BUDGET {
-        return Err(ManifestReferencePlanError::Budget {
-            projected: projected_reference_count,
-            budget: MANIFEST_REFERENCE_BUDGET,
-            detail: "fleet manifest reference projection exceeds its budget".into(),
-        });
-    }
-
-    Ok(ManifestReferencePlan {
-        reference_budget: MANIFEST_REFERENCE_BUDGET,
-        projected_reference_count,
-        projected_non_page_db_references: non_page_db_references,
-        page_db,
-    })
-}
-
 #[derive(Debug)]
 pub enum StageError {
     Io(std::io::Error),
@@ -602,6 +421,9 @@ pub enum StageError {
     RootUnavailable(EntryRoot),
     /// Journal missing or its `complete` flag unset — partial staging.
     Incomplete,
+    GenerationClosureOverCap(GenerationClosureOverCap),
+    #[cfg(feature = "capture-db")]
+    PageMap(crate::capture_db::PageMapError),
 }
 
 impl From<std::io::Error> for StageError {
@@ -612,6 +434,17 @@ impl From<std::io::Error> for StageError {
 impl From<EnvelopeError> for StageError {
     fn from(e: EnvelopeError) -> Self {
         StageError::Envelope(e)
+    }
+}
+impl From<GenerationClosureOverCap> for StageError {
+    fn from(e: GenerationClosureOverCap) -> Self {
+        StageError::GenerationClosureOverCap(e)
+    }
+}
+#[cfg(feature = "capture-db")]
+impl From<crate::capture_db::PageMapError> for StageError {
+    fn from(e: crate::capture_db::PageMapError) -> Self {
+        StageError::PageMap(e)
     }
 }
 
@@ -627,6 +460,71 @@ impl Staging<'_> {
         }
     }
 
+    fn ctx_raw(&self, object_id: [u8; 16], object_type: ObjectType) -> ObjectContext {
+        ObjectContext {
+            account_id: self.account_id,
+            keyset_id: self.keyset_id,
+            object_id,
+            object_type,
+            key_epoch: self.key_epoch,
+            encoding: Encoding::Raw,
+        }
+    }
+
+    #[cfg(feature = "capture-db")]
+    pub(crate) fn seal_slab(
+        &self,
+        plaintext: &[u8],
+        mint_object_id: &mut dyn FnMut() -> [u8; 16],
+    ) -> Result<crate::capture_db::SlabRef, StageError> {
+        let object_id = mint_object_id();
+        let digest = *blake3::hash(plaintext).as_bytes();
+        let wire = seal(
+            self.bmk,
+            &self.ctx_raw(object_id, ObjectType::Slab),
+            &fresh_nonce(),
+            plaintext,
+        )?;
+        let wire_b3 = *blake3::hash(&wire).as_bytes();
+        let wire_len = wire.len() as u64;
+        let mut file = fs::File::create(self.dir.join(hex(&object_id)))?;
+        file.write_all(&wire)?;
+        Ok(crate::capture_db::SlabRef {
+            object_id,
+            digest,
+            encoding_id: Encoding::Raw as u8,
+            key_epoch: self.key_epoch,
+            raw_len: plaintext.len() as u64,
+            wire_len,
+            wire_b3,
+        })
+    }
+
+    #[cfg(feature = "capture-db")]
+    pub(crate) fn seal_pagemap(
+        &self,
+        plaintext: &[u8],
+        mint_object_id: &mut dyn FnMut() -> [u8; 16],
+    ) -> Result<crate::commit::ObjRef, StageError> {
+        let object_id = mint_object_id();
+        let digest = *blake3::hash(plaintext).as_bytes();
+        let wire = seal(
+            self.bmk,
+            &self.ctx_raw(object_id, ObjectType::PageMap),
+            &fresh_nonce(),
+            plaintext,
+        )?;
+        let mut file = fs::File::create(self.dir.join(hex(&object_id)))?;
+        file.write_all(&wire)?;
+        Ok(crate::commit::ObjRef {
+            object_id,
+            digest,
+            encoding_id: Encoding::Raw as u8,
+            key_epoch: self.key_epoch,
+            raw_len: plaintext.len() as u64,
+        })
+    }
+
     /// CAPTURING: resolve each entry's typed root, then walk, chunk, and seal it.
     /// The caller must finish the generation with `write_journal`, which runs the
     /// shared durability barrier before making the journal resumable.
@@ -637,12 +535,11 @@ impl Staging<'_> {
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         dedup: Option<&DedupMap>,
     ) -> Result<Journal, StageError> {
-        self.capture_filetrees_uncommitted_inner(
+        self.capture_filetrees_uncommitted_with_holds(
             plan,
             roots,
             mint_object_id,
             dedup,
-            None,
             CaptureHoldContext {
                 hold: &mut NoCaptureHold,
                 capture_id: "",
@@ -650,27 +547,15 @@ impl Staging<'_> {
         )
     }
 
-    /// Capture one catalog using the fleet-apportioned PageDb budgets selected
-    /// by [`plan_manifest_references`], asking each quiesce-required entry's
-    /// owner for a hold that spans its walk.
-    #[cfg(feature = "capture-db")]
-    pub fn capture_filetrees_uncommitted_with_reference_plan(
+    pub fn capture_filetrees_uncommitted_with_holds(
         &self,
         plan: &CapturePlan,
         roots: CaptureRoots<'_>,
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         dedup: Option<&DedupMap>,
-        reference_plan: &ManifestReferencePlan,
         holds: CaptureHoldContext<'_>,
     ) -> Result<Journal, StageError> {
-        self.capture_filetrees_uncommitted_inner(
-            plan,
-            roots,
-            mint_object_id,
-            dedup,
-            Some(reference_plan),
-            holds,
-        )
+        self.capture_filetrees_uncommitted_inner(plan, roots, mint_object_id, dedup, holds)
     }
 
     fn capture_filetrees_uncommitted_inner(
@@ -679,8 +564,6 @@ impl Staging<'_> {
         roots: CaptureRoots<'_>,
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
         dedup: Option<&DedupMap>,
-        #[cfg(feature = "capture-db")] reference_plan: Option<&ManifestReferencePlan>,
-        #[cfg(not(feature = "capture-db"))] _reference_plan: Option<&()>,
         holds: CaptureHoldContext<'_>,
     ) -> Result<Journal, StageError> {
         let CaptureHoldContext { hold, capture_id } = holds;
@@ -742,16 +625,8 @@ impl Staging<'_> {
             } else {
                 None
             };
-            let walked = self.capture_one_entry(
-                entry,
-                roots,
-                mint_object_id,
-                dedup,
-                &gear,
-                &mut journal,
-                #[cfg(feature = "capture-db")]
-                reference_plan,
-            );
+            let walked =
+                self.capture_one_entry(entry, roots, mint_object_id, dedup, &gear, &mut journal);
             if let Some(hold_id) = held {
                 hold.release(&plan.module_id, &hold_id);
             }
@@ -771,7 +646,6 @@ impl Staging<'_> {
         dedup: Option<&DedupMap>,
         gear: &Gear,
         journal: &mut Journal,
-        #[cfg(feature = "capture-db")] reference_plan: Option<&ManifestReferencePlan>,
     ) -> Result<(), StageError> {
         {
             match entry.mechanism {
@@ -844,32 +718,9 @@ impl Staging<'_> {
                 #[cfg(feature = "capture-db")]
                 CaptureMechanism::PageDb => {
                     let db_path = refuse_symlink_root(roots.resolve(entry.root)?, &entry.rel_path)?;
-                    let capture = match reference_plan {
-                        Some(reference_plan) => {
-                            let run_budget = reference_plan
-                                .page_db_run_budget(&entry.entry_id)
-                                .ok_or_else(|| {
-                                    StageError::Io(std::io::Error::other(format!(
-                                        "{}: PageDb entry is absent from the fleet manifest reference plan",
-                                        entry.entry_id
-                                    )))
-                                })?;
-                            self.capture_page_db_with_manifest_budget(
-                                &entry.entry_id,
-                                &db_path,
-                                mint_object_id,
-                                dedup,
-                                run_budget,
-                            )
-                        }
-                        None => self.capture_page_db(
-                            &entry.entry_id,
-                            &db_path,
-                            mint_object_id,
-                            dedup,
-                        ),
-                    }
-                    .map_err(|e| {
+                    let capture = self
+                        .capture_page_db(&entry.entry_id, &db_path, mint_object_id, None)
+                        .map_err(|e| {
                             StageError::Io(std::io::Error::other(format!(
                                 "{}: page-db capture: {e:?}",
                                 entry.entry_id
@@ -1048,39 +899,6 @@ impl Staging<'_> {
         })
     }
 
-    /// Seal one position-addressed PageDb region as a whole object. Region
-    /// digests remain BLAKE3 over plaintext and the ordinary whole-object role
-    /// keeps existing `DataRef::Whole` restore semantics unchanged.
-    #[cfg(feature = "capture-db")]
-    pub(crate) fn seal_region(
-        &self,
-        plaintext: &[u8],
-        mint_object_id: &mut dyn FnMut() -> [u8; 16],
-    ) -> Result<ChunkRef, StageError> {
-        let object_id = mint_object_id();
-        let digest = *blake3::hash(plaintext).as_bytes();
-        let wire = seal(
-            self.bmk,
-            &self.ctx(object_id, ObjectType::Chunk),
-            &fresh_nonce(),
-            plaintext,
-        )?;
-        let wire_len = wire.len() as u64;
-        let mut file = fs::File::create(self.dir.join(hex(&object_id)))?;
-        file.write_all(&wire)?;
-        Ok(ChunkRef {
-            object_id,
-            digest,
-            raw_len: plaintext.len() as u64,
-            encoding_id: Encoding::Zstd as u8,
-            key_epoch: self.key_epoch,
-            slice: None,
-            wire_len: Some(wire_len),
-            staged_locally: true,
-        })
-    }
-
-    /// Sync every locally-created object covered by one staging journal.
     /// Additional ids let the generation owner add artifacts such as the
     /// manifest without inventing a second durability path. Skipped chunks are
     /// published cloud objects and therefore have no local file to sync.
@@ -3335,15 +3153,11 @@ mod capture_hold_tests {
             remove_on_grant: None,
         };
         let mut ids = || [7; 16];
-        let reference_plan =
-            plan_manifest_references(&[(&plan(interaction), CaptureRoots::data(&source))], None)
-                .unwrap();
-        let result = staging(&stage).capture_filetrees_uncommitted_with_reference_plan(
+        let result = staging(&stage).capture_filetrees_uncommitted_with_holds(
             &plan(interaction),
             CaptureRoots::data(&source),
             &mut ids,
             None,
-            &reference_plan,
             CaptureHoldContext {
                 hold: &mut hold,
                 capture_id: "cap-1",
@@ -3412,14 +3226,11 @@ mod capture_hold_tests {
         };
         let mut ids = || [7; 16];
         let the_plan = plan(WriterInteraction::QuiesceRequired);
-        let reference_plan =
-            plan_manifest_references(&[(&the_plan, CaptureRoots::data(&source))], None).unwrap();
-        let result = staging(&stage).capture_filetrees_uncommitted_with_reference_plan(
+        let result = staging(&stage).capture_filetrees_uncommitted_with_holds(
             &the_plan,
             CaptureRoots::data(&source),
             &mut ids,
             None,
-            &reference_plan,
             CaptureHoldContext {
                 hold: &mut hold,
                 capture_id: "cap-2",

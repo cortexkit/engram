@@ -6,49 +6,126 @@
 //! and seals position-addressed whole regions. Both paths keep plaintext only
 //! in a private staging subdirectory and delete it before returning.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OpenFlags};
 
-use crate::chunker::MAX_CHUNK;
-use crate::commit::MANIFEST_REFERENCE_BUDGET;
-use crate::dedup::{DedupMap, RegionColdReason, PAGE_DB_GEOMETRY_VERSION};
-use crate::staging::{
-    CaptureCost, ChunkRef, PageDbReuploadReason, PageDbStatus, StageError, StagedItem, Staging,
-};
-/// Compatibility budget for callers capturing one PageDb outside a fleet plan.
-/// Production fleet capture apportions the same 60,000-reference manifest budget
-/// across every PageDb entry after reserving references for other mechanisms.
-pub const PAGE_DB_RUN_BUDGET: usize = MANIFEST_REFERENCE_BUDGET;
+use crate::commit::ObjRef;
+use crate::dedup::DedupMap;
+use crate::envelope::{Encoding, ObjectType};
+use crate::staging::{CaptureCost, ChunkRef, PageDbStatus, StageError, StagedItem, Staging};
 
-/// The strict decoder accepts at most 65,536 DataRefs in one Item.
-pub const PAGE_DB_ITEM_REFERENCE_LIMIT: usize = 1 << 16;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PageMapKind {
+    Base,
+    Patch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PageMapHeader {
+    pub format_version: u16,
+    pub kind: PageMapKind,
+    pub entry_id: String,
+    pub page_bytes: u32,
+    pub page_count: u32,
+    pub seq: u32,
+    pub prev: Option<ObjRef>,
+    pub chunks: Vec<ObjRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SlabRef {
+    pub object_id: [u8; 16],
+    pub digest: [u8; 32],
+    pub encoding_id: u8,
+    pub key_epoch: u32,
+    pub raw_len: u64,
+    pub wire_len: u64,
+    pub wire_b3: [u8; 32],
+}
+
+impl SlabRef {
+    pub fn to_obj_ref(&self) -> ObjRef {
+        ObjRef {
+            object_id: self.object_id,
+            digest: self.digest,
+            encoding_id: self.encoding_id,
+            key_epoch: self.key_epoch,
+            raw_len: self.raw_len,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PageMapRow {
+    pub page_index: u32,
+    pub page_digest: [u8; 32],
+    pub slab: Option<SlabRef>,
+    pub offset: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PageMap {
+    pub header: PageMapHeader,
+    pub rows: Vec<PageMapRow>,
+}
+
+impl PageMap {
+    pub fn encode(&self) -> Result<Vec<u8>, PageMapError> {
+        serde_json::to_vec(self)
+            .map_err(|e| PageMapError::ChainBroken(format!("encode pagemap: {e}")))
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, PageMapError> {
+        let map: Self = serde_json::from_slice(bytes)
+            .map_err(|e| PageMapError::ChainBroken(format!("decode pagemap: {e}")))?;
+        if map.header.format_version != 1 {
+            return Err(PageMapError::UnsupportedFormatVersion(
+                map.header.format_version,
+            ));
+        }
+        Ok(map)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PageMapError {
+    #[error("page_map_chain_broken: {0}")]
+    ChainBroken(String),
+    #[error("page_map_incomplete: {0}")]
+    Incomplete(String),
+    #[error("page_map_row_out_of_range: {0}")]
+    RowOutOfRange(String),
+    #[error("page_digest_mismatch: {0}")]
+    DigestMismatch(String),
+    #[error("page_map_chain_broken: unknown format_version {0}")]
+    UnsupportedFormatVersion(u16),
+    #[error("prev_mismatch: expected head tip {}, got patch prev {actual:?}", hex(&expected.object_id))]
+    PrevMismatch {
+        expected: ObjRef,
+        actual: Option<ObjRef>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct MaterializedPageMap {
+    pub tip_ref: ObjRef,
+    pub header: PageMapHeader,
+    pub rows: BTreeMap<u32, PageMapRow>,
+}
 
 #[derive(Debug)]
 pub enum DbCaptureError {
     Open(String),
     Backup(String),
     PageSweep(String),
-    PageFragmentation {
-        run_count: usize,
-        run_budget: usize,
-    },
-    ManifestReferenceBudget {
-        projected: usize,
-        budget: usize,
-    },
-    PageDbCannotFitManifestBudget {
-        entry_id: String,
-        page_count: usize,
-        page_size: usize,
-        run_budget: usize,
-        minimum_run_count: usize,
-    },
+    PageMap(PageMapError),
+    GenerationClosureOverCap(crate::staging::GenerationClosureOverCap),
     /// A PageDb read transaction lets writers continue only in WAL mode;
     /// rollback-journal modes can block the owner's writer for the whole sweep.
     UnsupportedJournalMode(String),
@@ -74,6 +151,16 @@ impl From<std::io::Error> for DbCaptureError {
 impl From<StageError> for DbCaptureError {
     fn from(e: StageError) -> Self {
         DbCaptureError::Stage(e)
+    }
+}
+impl From<PageMapError> for DbCaptureError {
+    fn from(e: PageMapError) -> Self {
+        DbCaptureError::PageMap(e)
+    }
+}
+impl From<crate::staging::GenerationClosureOverCap> for DbCaptureError {
+    fn from(e: crate::staging::GenerationClosureOverCap) -> Self {
+        DbCaptureError::GenerationClosureOverCap(e)
     }
 }
 
@@ -161,14 +248,9 @@ pub struct PageDbCapture {
     /// Test/telemetry view of the swept page digests. It is returned to the
     /// caller but never serialized into the region manifest or journal.
     pub page_digests: Vec<[u8; 32]>,
-}
-
-struct PageSweep {
-    page_size: usize,
-    page_digests: Vec<[u8; 32]>,
-    image_digest: [u8; 32],
-    raw_len: u64,
-    read_transaction_hold: Duration,
+    pub map_tip: ObjRef,
+    pub slabs_sealed: Vec<SlabRef>,
+    pub snapshot_image: Vec<u8>,
 }
 
 /// Cheap PageDb shape read used before any page bytes are swept or staged.
@@ -176,23 +258,6 @@ struct PageSweep {
 pub struct PageDbSourceGeometry {
     pub page_count: usize,
     pub page_size: usize,
-}
-
-/// One entry's fleet-apportioned geometry projection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PlannedPageDbGeometry {
-    pub run_budget: usize,
-    pub projected_run_count: usize,
-    pub region_bytes: u64,
-}
-
-enum PageDbAttempt {
-    Captured(PageDbCapture),
-    Fragmented {
-        sweep: PageSweep,
-        run_count: usize,
-        run_budget: usize,
-    },
 }
 
 fn sqlite_read_only_uri(path: &Path) -> Result<String, DbCaptureError> {
@@ -294,410 +359,381 @@ pub fn inspect_page_db_geometry(source_db: &Path) -> Result<PageDbSourceGeometry
     })
 }
 
-fn sweep_pages(source_db: &Path, image_path: &Path) -> Result<PageSweep, DbCaptureError> {
-    // Scoped to databases whose header says WAL (byte 18 == 2), read from disk so
-    // no connection is opened first. A rollback-journal database has no companion
-    // by design and must keep reaching the journal-mode refusal below with its own
-    // reason rather than being turned away for a missing file it never had.
-    //
-    // CHECKED BEFORE THE OPEN, AND THAT ORDER IS THE WHOLE GUARD: opening a
-    // companion-less WAL database CREATES a `-wal`, so the same check placed after
-    // `open_page_source` reads a file the line above it just made and can never
-    // fire. Caught by a fixture that kept passing.
-    //
-    // A WAL database whose `-wal` is absent reads back only what had been
-    // CHECKPOINTED, and says nothing about the rest. Measured on the bundled
-    // SQLite: 50 committed rows read back as 1, with `integrity_check` reporting
-    // ok. It does not fail, it answers -- so this must be checked on the
-    // filesystem before the read, because the connection will not object.
-    //
-    // The three histories are indistinguishable from the file alone: a clean
-    // close checkpoints everything and is complete, a copy taken mid-write can be
-    // empty, and a copy taken after a partial checkpoint is an arbitrary prefix.
-    // Only the last one looks like a working database, which is why capturing on
-    // a guess is worse here than refusing.
-    //
-    // Note this is BUILD-DEPENDENT in its symptom, not its danger: Apple's system
-    // SQLite keeps companions on close and refuses such a file with error 14, so
-    // testing this through the macOS sqlite3 CLI or python shows a loud failure
-    // that the bundled build does not produce.
-    if header_declares_wal(source_db) && !wal_companion_present(source_db) {
-        return Err(DbCaptureError::PageSweep(format!(
-            "{}: the -wal companion is absent, so this database would be read at its \
-             last checkpoint and silently omit every commit after it",
-            source_db.display()
-        )));
+pub fn slab_pages_for(page_bytes: usize) -> usize {
+    if page_bytes == 0 {
+        return 256;
     }
-
-    let mut connection = open_page_source(source_db)?;
-    let journal_mode: String = connection
-        .query_row("PRAGMA main.journal_mode", [], |row| row.get(0))
-        .map_err(|error| DbCaptureError::PageSweep(format!("read journal_mode: {error}")))?;
-    if !journal_mode.eq_ignore_ascii_case("wal") {
-        return Err(DbCaptureError::UnsupportedJournalMode(journal_mode));
-    }
-
-    let hold_started = Instant::now();
-    let transaction = connection
-        .transaction()
-        .map_err(|error| DbCaptureError::PageSweep(format!("BEGIN read transaction: {error}")))?;
-    let page_size_i64: i64 = transaction
-        .query_row("PRAGMA main.page_size", [], |row| row.get(0))
-        .map_err(|error| DbCaptureError::PageSweep(format!("read page_size: {error}")))?;
-    let page_count_i64: i64 = transaction
-        .query_row("PRAGMA main.page_count", [], |row| row.get(0))
-        .map_err(|error| DbCaptureError::PageSweep(format!("read page_count: {error}")))?;
-    let page_size = usize::try_from(page_size_i64)
-        .ok()
-        .filter(|size| size.is_power_of_two() && (512..=65_536).contains(size))
-        .ok_or_else(|| DbCaptureError::PageSweep(format!("invalid page_size {page_size_i64}")))?;
-    let page_count = usize::try_from(page_count_i64)
-        .map_err(|_| DbCaptureError::PageSweep(format!("invalid page_count {page_count_i64}")))?;
-
-    let mut image = fs::File::create(image_path)?;
-    let mut image_hasher = blake3::Hasher::new();
-    let mut page_digests = Vec::with_capacity(page_count);
-    {
-        let mut statement = transaction
-            .prepare("SELECT pgno, data FROM sqlite_dbpage ORDER BY pgno")
-            .map_err(|error| DbCaptureError::PageSweep(format!("prepare dbpage sweep: {error}")))?;
-        let mut rows = statement
-            .query([])
-            .map_err(|error| DbCaptureError::PageSweep(format!("query dbpage sweep: {error}")))?;
-        let mut expected_page = 1u64;
-        while let Some(row) = rows
-            .next()
-            .map_err(|error| DbCaptureError::PageSweep(format!("read dbpage row: {error}")))?
-        {
-            let page_number: u64 = row
-                .get(0)
-                .map_err(|error| DbCaptureError::PageSweep(format!("read page number: {error}")))?;
-            let page: Vec<u8> = row
-                .get(1)
-                .map_err(|error| DbCaptureError::PageSweep(format!("read page bytes: {error}")))?;
-            if page_number != expected_page || page.len() != page_size {
-                return Err(DbCaptureError::PageSweep(format!(
-                    "dbpage shape mismatch: expected page {expected_page} of {page_size} bytes, got {page_number} of {} bytes",
-                    page.len()
-                )));
-            }
-            image.write_all(&page)?;
-            image_hasher.update(&page);
-            page_digests.push(*blake3::hash(&page).as_bytes());
-            expected_page += 1;
-        }
-    }
-    if page_digests.len() != page_count {
-        return Err(DbCaptureError::PageSweep(format!(
-            "dbpage count mismatch: PRAGMA reported {page_count}, sweep returned {}",
-            page_digests.len()
-        )));
-    }
-    transaction
-        .commit()
-        .map_err(|error| DbCaptureError::PageSweep(format!("COMMIT read transaction: {error}")))?;
-    let read_transaction_hold = hold_started.elapsed();
-    image.sync_all()?;
-    let raw_len = (page_count as u64)
-        .checked_mul(page_size as u64)
-        .ok_or_else(|| DbCaptureError::PageSweep("database length overflow".into()))?;
-    Ok(PageSweep {
-        page_size,
-        page_digests,
-        image_digest: *image_hasher.finalize().as_bytes(),
-        raw_len,
-        read_transaction_hold,
-    })
+    (4 * 1024 * 1024 / page_bytes).min(256)
 }
 
-fn check_page_db_run_budget(run_count: usize, run_budget: usize) -> Result<(), DbCaptureError> {
-    if run_count > run_budget {
-        return Err(DbCaptureError::PageFragmentation {
-            run_count,
-            run_budget,
-        });
+pub fn verify_page_row(
+    page_bytes: usize,
+    slab_plaintext: &[u8],
+    row: &PageMapRow,
+) -> Result<(), PageMapError> {
+    let offset = row.offset as usize;
+    let slab_len = slab_plaintext.len();
+    if offset.saturating_mul(page_bytes).saturating_add(page_bytes) > slab_len {
+        return Err(PageMapError::RowOutOfRange(format!(
+            "offset {} at page_bytes {} exceeds slab length {}",
+            row.offset, page_bytes, slab_len
+        )));
+    }
+    let slice = &slab_plaintext[offset * page_bytes..(offset + 1) * page_bytes];
+    let computed_digest = *blake3::hash(slice).as_bytes();
+    if computed_digest != row.page_digest {
+        return Err(PageMapError::DigestMismatch(format!(
+            "page {} digest mismatch: expected {:?}, got {:?}",
+            row.page_index, row.page_digest, computed_digest
+        )));
     }
     Ok(())
 }
 
-fn region_pages_for(page_count: usize, budget: usize) -> Option<usize> {
-    if page_count == 0 || budget == 0 {
-        return None;
-    }
-    page_count.div_ceil(budget).checked_next_power_of_two()
-}
+pub fn materialize_page_map(
+    tip_ref: &ObjRef,
+    fetch_map: &dyn Fn(&ObjRef) -> Result<Vec<u8>, PageMapError>,
+) -> Result<MaterializedPageMap, PageMapError> {
+    let mut chain = Vec::new();
+    let mut current_ref = tip_ref.clone();
+    let mut visited = BTreeSet::new();
 
-fn region_bytes_for(page_count: usize, page_size: usize, budget: usize) -> Option<u64> {
-    let pages = region_pages_for(page_count, budget)?;
-    let bytes = pages.checked_mul(page_size)?;
-    (bytes <= MAX_CHUNK).then_some(bytes as u64)
-}
-
-#[derive(Debug, Clone, Copy)]
-struct SelectedRegionGeometry {
-    region_bytes: u64,
-    full_reupload_reason: Option<PageDbReuploadReason>,
-    repacked_sequentially: bool,
-    prior_region_count: u64,
-}
-
-fn select_region_geometry(
-    entry_id: &str,
-    page_count: usize,
-    page_size: usize,
-    dedup: Option<&DedupMap>,
-    budget: usize,
-) -> Option<SelectedRegionGeometry> {
-    let established = match dedup.map(|map| map.region_geometry(entry_id)) {
-        Some(Ok(geometry)) => geometry,
-        Some(Err(RegionColdReason::Migration)) => {
-            return Some(SelectedRegionGeometry {
-                region_bytes: region_bytes_for(page_count, page_size, budget)?,
-                full_reupload_reason: Some(PageDbReuploadReason::Migration),
-                repacked_sequentially: false,
-                prior_region_count: 0,
-            });
+    loop {
+        if !visited.insert(current_ref.object_id) {
+            return Err(PageMapError::ChainBroken(
+                "cycle detected in page map chain".to_string(),
+            ));
         }
-        Some(Err(RegionColdReason::NonConforming)) => {
-            return Some(SelectedRegionGeometry {
-                region_bytes: region_bytes_for(page_count, page_size, budget)?,
-                full_reupload_reason: Some(PageDbReuploadReason::InvalidRegionMetadata),
-                repacked_sequentially: false,
-                prior_region_count: 0,
-            });
+        let bytes = fetch_map(&current_ref)?;
+        let map = PageMap::decode(&bytes)?;
+        chain.push(map);
+        if chain.len() > 31 {
+            return Err(PageMapError::ChainBroken(
+                "walk length exceeds 31".to_string(),
+            ));
         }
-        None => None,
-    };
 
-    let Some(established) = established else {
-        return Some(SelectedRegionGeometry {
-            region_bytes: region_bytes_for(page_count, page_size, budget)?,
-            full_reupload_reason: Some(PageDbReuploadReason::Cold),
-            repacked_sequentially: false,
-            prior_region_count: 0,
-        });
-    };
-
-    let established_pages = usize::try_from(established.region_bytes)
-        .ok()
-        .filter(|bytes| *bytes <= MAX_CHUNK && bytes.is_multiple_of(page_size))
-        .map(|bytes| bytes / page_size)
-        .filter(|pages| pages.is_power_of_two());
-    let Some(established_pages) = established_pages else {
-        return Some(SelectedRegionGeometry {
-            region_bytes: region_bytes_for(page_count, page_size, budget)?,
-            full_reupload_reason: Some(PageDbReuploadReason::InvalidRegionMetadata),
-            repacked_sequentially: false,
-            prior_region_count: 0,
-        });
-    };
-    if page_count.div_ceil(established_pages) <= budget {
-        return Some(SelectedRegionGeometry {
-            region_bytes: established.region_bytes,
-            full_reupload_reason: None,
-            repacked_sequentially: false,
-            prior_region_count: established.region_count,
-        });
+        let latest = chain.last().unwrap();
+        if latest.header.format_version != 1 {
+            return Err(PageMapError::UnsupportedFormatVersion(
+                latest.header.format_version,
+            ));
+        }
+        match latest.header.kind {
+            PageMapKind::Base => {
+                if latest.header.prev.is_some() || latest.header.seq != 0 {
+                    return Err(PageMapError::ChainBroken(
+                        "Base map must have prev == None and seq == 0".to_string(),
+                    ));
+                }
+                break;
+            }
+            PageMapKind::Patch => {
+                let Some(prev_ref) = &latest.header.prev else {
+                    return Err(PageMapError::ChainBroken(
+                        "Patch map must have prev != None".to_string(),
+                    ));
+                };
+                current_ref = prev_ref.clone();
+            }
+        }
     }
 
-    // A geometry change already re-uploads the entry. Select for twice the
-    // current page count so the next boundary is a full doubling away.
-    let projected = page_count.checked_mul(2)?;
-    let projected_bytes = region_bytes_for(projected, page_size, budget)?;
-    let selected_bytes = projected_bytes.max(established.region_bytes.checked_mul(2)?);
-    if selected_bytes > MAX_CHUNK as u64 {
-        return None;
+    let tip = &chain[0];
+    for i in 0..chain.len() {
+        let curr = &chain[i];
+        if curr.header.entry_id != tip.header.entry_id {
+            return Err(PageMapError::ChainBroken(format!(
+                "entry_id mismatch: expected {}, got {}",
+                tip.header.entry_id, curr.header.entry_id
+            )));
+        }
+        if curr.header.page_bytes != tip.header.page_bytes {
+            return Err(PageMapError::ChainBroken(format!(
+                "page_bytes mismatch: expected {}, got {}",
+                tip.header.page_bytes, curr.header.page_bytes
+            )));
+        }
+        if i + 1 < chain.len() {
+            let prev = &chain[i + 1];
+            if curr.header.seq != prev.header.seq + 1 {
+                return Err(PageMapError::ChainBroken(format!(
+                    "seq discontinuity: curr {} != prev {} + 1",
+                    curr.header.seq, prev.header.seq
+                )));
+            }
+        }
     }
-    Some(SelectedRegionGeometry {
-        region_bytes: selected_bytes,
-        full_reupload_reason: Some(PageDbReuploadReason::GeometryChange),
-        repacked_sequentially: true,
-        prior_region_count: 0,
+
+    let mut rows_map: BTreeMap<u32, PageMapRow> = BTreeMap::new();
+    for map in chain.iter().rev() {
+        let rows = if !map.header.chunks.is_empty() {
+            let mut chunk_rows = Vec::new();
+            for chunk_ref in &map.header.chunks {
+                let chunk_bytes = fetch_map(chunk_ref)?;
+                let partial: Vec<PageMapRow> = serde_json::from_slice(&chunk_bytes)
+                    .map_err(|e| PageMapError::ChainBroken(format!("chunk decode: {e}")))?;
+                chunk_rows.extend(partial);
+            }
+            chunk_rows
+        } else {
+            map.rows.clone()
+        };
+
+        for row in rows {
+            if row.slab.is_none() {
+                rows_map.remove(&row.page_index);
+            } else {
+                rows_map.insert(row.page_index, row);
+            }
+        }
+    }
+
+    let expected_count = tip.header.page_count as usize;
+    if rows_map.len() != expected_count {
+        return Err(PageMapError::Incomplete(format!(
+            "page count mismatch: expected {}, got {}",
+            expected_count,
+            rows_map.len()
+        )));
+    }
+    for idx in 0..tip.header.page_count {
+        if !rows_map.contains_key(&idx) {
+            return Err(PageMapError::Incomplete(format!(
+                "hole in page map at index {idx}"
+            )));
+        }
+    }
+    if let Some((&max_idx, _)) = rows_map.iter().next_back() {
+        if max_idx >= tip.header.page_count {
+            return Err(PageMapError::Incomplete(format!(
+                "stray high row at index {max_idx} >= page_count {}",
+                tip.header.page_count
+            )));
+        }
+    }
+
+    Ok(MaterializedPageMap {
+        tip_ref: tip_ref.clone(),
+        header: tip.header.clone(),
+        rows: rows_map,
     })
 }
 
-/// Apportion one generation's remaining reference budget in proportion to each
-/// PageDb's page count. Equal shares would grant small databases unnecessarily
-/// fine regions while forcing the largest database into coarse, high-amplification
-/// reuploads; proportional shares keep the target region size roughly uniform.
-/// A one-reference floor keeps small databases capturable. Leftover references
-/// go to the largest fractional remainders, which makes allocation deterministic
-/// and preserves the full budget.
-pub(crate) fn plan_page_db_geometries(
-    sources: &BTreeMap<String, PageDbSourceGeometry>,
-    reference_budget: usize,
-    dedup: Option<&DedupMap>,
-) -> Result<BTreeMap<String, PlannedPageDbGeometry>, DbCaptureError> {
-    if sources.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    if reference_budget < sources.len() {
-        return Err(DbCaptureError::ManifestReferenceBudget {
-            projected: sources.len(),
-            budget: reference_budget,
-        });
-    }
+#[derive(Debug, Clone, Default)]
+pub struct RepackSelection {
+    pub selected_slabs: BTreeSet<[u8; 16]>,
+    pub moved_pages: usize,
+    pub predicate_reached: bool,
+    pub l_after_projected: usize,
+}
 
-    let total_pages: u128 = sources
-        .values()
-        .map(|source| source.page_count as u128)
-        .sum();
-    let distributable = reference_budget - sources.len();
-    let mut allocations = BTreeMap::new();
-    let mut remainders = Vec::with_capacity(sources.len());
-    let mut allocated = 0usize;
-    for (entry_id, source) in sources {
-        let product = (distributable as u128) * (source.page_count as u128);
-        let (weighted, remainder) = match product.checked_div(total_pages) {
-            Some(weighted) => (weighted as usize, product - weighted * total_pages),
-            None => (0usize, 0u128),
-        };
-        let share = 1usize.checked_add(weighted).ok_or_else(|| {
-            DbCaptureError::PageSweep("PageDb reference allocation overflow".into())
-        })?;
-        allocated = allocated.checked_add(share).ok_or_else(|| {
-            DbCaptureError::PageSweep("PageDb reference allocation overflow".into())
-        })?;
-        allocations.insert(entry_id.clone(), share);
-        remainders.push((entry_id.clone(), remainder));
-    }
-    remainders.sort_by(|(left_id, left), (right_id, right)| {
-        right.cmp(left).then_with(|| left_id.cmp(right_id))
-    });
-    let unallocated = reference_budget.checked_sub(allocated).ok_or_else(|| {
-        DbCaptureError::PageSweep("PageDb reference allocation exceeded its budget".into())
-    })?;
-    for (entry_id, _) in remainders.into_iter().take(unallocated) {
-        *allocations
-            .get_mut(&entry_id)
-            .expect("allocation and remainder keys are identical") += 1;
-    }
+pub fn compute_repack_selection(
+    head_map: &MaterializedPageMap,
+    dirty_indices: &BTreeSet<u32>,
+    new_page_count: u32,
+    slab_pages: usize,
+    extra_escalation_target: Option<usize>,
+) -> RepackSelection {
+    let mut post_capture_live_per_slab: BTreeMap<[u8; 16], usize> = BTreeMap::new();
 
-    let mut planned = BTreeMap::new();
-    for (entry_id, source) in sources {
-        let run_budget = allocations[entry_id].min(PAGE_DB_ITEM_REFERENCE_LIMIT);
-        if source.page_count == 0 {
-            planned.insert(
-                entry_id.clone(),
-                PlannedPageDbGeometry {
-                    run_budget,
-                    projected_run_count: 0,
-                    region_bytes: 0,
-                },
-            );
+    for (&idx, row) in &head_map.rows {
+        if idx >= new_page_count || dirty_indices.contains(&idx) {
             continue;
         }
-        let Some(geometry) = select_region_geometry(
-            entry_id,
-            source.page_count,
-            source.page_size,
-            dedup,
-            run_budget,
-        ) else {
-            // Do not fall back to WholeDb here. Its 256 KiB minimum CDC chunks
-            // can emit up to sixteen references for the bytes represented by one
-            // legal 4 MiB region, so fallback cannot prove the apportioned share.
-            // A named planning refusal is cheaper and safer than gambling on a
-            // second geometry after payload capture has begun.
-            let maximum_region_pages = MAX_CHUNK / source.page_size;
-            return Err(DbCaptureError::PageDbCannotFitManifestBudget {
-                entry_id: entry_id.clone(),
-                page_count: source.page_count,
-                page_size: source.page_size,
-                run_budget,
-                minimum_run_count: source.page_count.div_ceil(maximum_region_pages),
-            });
-        };
-        let region_pages = usize::try_from(geometry.region_bytes)
-            .ok()
-            .filter(|bytes| *bytes > 0 && bytes.is_multiple_of(source.page_size))
-            .map(|bytes| bytes / source.page_size)
-            .ok_or_else(|| {
-                DbCaptureError::PageSweep("planned PageDb region geometry is invalid".into())
-            })?;
-        let projected_run_count = source.page_count.div_ceil(region_pages);
-        if projected_run_count > run_budget || projected_run_count > PAGE_DB_ITEM_REFERENCE_LIMIT {
-            return Err(DbCaptureError::PageDbCannotFitManifestBudget {
-                entry_id: entry_id.clone(),
-                page_count: source.page_count,
-                page_size: source.page_size,
-                run_budget,
-                minimum_run_count: projected_run_count,
-            });
+        if let Some(slab) = &row.slab {
+            *post_capture_live_per_slab
+                .entry(slab.object_id)
+                .or_insert(0) += 1;
         }
-        planned.insert(
-            entry_id.clone(),
-            PlannedPageDbGeometry {
-                run_budget,
-                projected_run_count,
-                region_bytes: geometry.region_bytes,
-            },
-        );
     }
-    Ok(planned)
+
+    let l = post_capture_live_per_slab.len();
+    let c = (new_page_count as usize).div_ceil(slab_pages);
+    let h = slab_pages / 2;
+    let d = dirty_indices.len();
+
+    let mut under_half_slabs: Vec<([u8; 16], usize)> = post_capture_live_per_slab
+        .iter()
+        .filter(|(_, &live)| live < h)
+        .map(|(&slab_id, &live)| (slab_id, live))
+        .collect();
+    under_half_slabs.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut selected_slabs = BTreeSet::new();
+    let mut moved_k = 0usize;
+    let mut predicate_reached = false;
+
+    if l > 2 * c {
+        for (slab_id, live) in &under_half_slabs {
+            selected_slabs.insert(*slab_id);
+            moved_k += *live;
+            let k = selected_slabs.len();
+            let required = (d + moved_k).div_ceil(slab_pages) + 1;
+            if k >= required {
+                predicate_reached = true;
+                break;
+            }
+        }
+    }
+
+    if let Some(target_cap) = extra_escalation_target {
+        let current_closure = (l - selected_slabs.len()) + (d + moved_k).div_ceil(slab_pages) + 31;
+        if current_closure > target_cap {
+            let mut remaining_slabs: Vec<([u8; 16], usize)> = post_capture_live_per_slab
+                .iter()
+                .filter(|(s, _)| !selected_slabs.contains(*s))
+                .map(|(&s, &live)| (s, live))
+                .collect();
+            remaining_slabs.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            for (slab_id, live) in remaining_slabs {
+                selected_slabs.insert(slab_id);
+                moved_k += live;
+                let est_closure =
+                    (l - selected_slabs.len()) + (d + moved_k).div_ceil(slab_pages) + 31;
+                if est_closure <= target_cap {
+                    break;
+                }
+            }
+        }
+    }
+
+    let stream_slabs = (d + moved_k).div_ceil(slab_pages);
+    let l_after = (l - selected_slabs.len()) + stream_slabs;
+
+    RepackSelection {
+        selected_slabs,
+        moved_pages: moved_k,
+        predicate_reached,
+        l_after_projected: l_after,
+    }
+}
+
+pub fn audit_map_closure(
+    tip_ref: &ObjRef,
+    declared_closure: &HashSet<[u8; 16]>,
+    fetch_map: &dyn Fn(&ObjRef) -> Result<Vec<u8>, PageMapError>,
+) -> Result<(), PageMapError> {
+    let map = materialize_page_map(tip_ref, fetch_map)?;
+    for (&idx, row) in &map.rows {
+        if let Some(slab) = &row.slab {
+            if !declared_closure.contains(&slab.object_id) {
+                return Err(PageMapError::Incomplete(format!(
+                    "slab {} at page index {} is not in declared closure",
+                    hex(&slab.object_id),
+                    idx
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Validate that a Patch's `prev` pointer matches the expected head tip before publish.
+///
+/// This is the core validation check of the Expected-Head fence (CP2P §3).
+pub fn check_patch_prev(
+    patch_header: &PageMapHeader,
+    head_tip: &ObjRef,
+) -> Result<(), PageMapError> {
+    match &patch_header.prev {
+        Some(prev_ref) if prev_ref.object_id == head_tip.object_id => Ok(()),
+        _actual => Err(PageMapError::PrevMismatch {
+            expected: head_tip.clone(),
+            actual: patch_header.prev.clone(),
+        }),
+    }
+}
+
+/// Durable post-commit self-audit record.
+///
+/// The durable row persistence is owned by the module layer (engram-store,
+/// `audit_pending` generation row); this struct is the core-produced serde-serialisable
+/// representation of the unverified generation closure state.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AuditPending {
+    pub generation: u64,
+    pub tip_ref: ObjRef,
+    pub declared_closure: HashSet<[u8; 16]>,
+}
+
+impl AuditPending {
+    pub fn new(generation: u64, tip_ref: ObjRef, declared_closure: HashSet<[u8; 16]>) -> Self {
+        Self {
+            generation,
+            tip_ref,
+            declared_closure,
+        }
+    }
+
+    pub fn audit(
+        &self,
+        fetch_map: &dyn Fn(&ObjRef) -> Result<Vec<u8>, PageMapError>,
+    ) -> Result<(), PageMapError> {
+        audit_map_closure(&self.tip_ref, &self.declared_closure, fetch_map)
+    }
 }
 
 impl Staging<'_> {
+    pub fn materialize_head_map(
+        &self,
+        tip_ref: &ObjRef,
+    ) -> Result<MaterializedPageMap, PageMapError> {
+        let fetch_map = |obj: &ObjRef| -> Result<Vec<u8>, PageMapError> {
+            let path = self.dir.join(hex(&obj.object_id));
+            let wire = fs::read(&path).map_err(|e| {
+                PageMapError::ChainBroken(format!("read map {}: {e}", hex(&obj.object_id)))
+            })?;
+            let ctx = crate::envelope::ObjectContext {
+                account_id: self.account_id,
+                keyset_id: self.keyset_id,
+                object_id: obj.object_id,
+                object_type: ObjectType::PageMap,
+                key_epoch: self.key_epoch,
+                encoding: Encoding::Raw,
+            };
+            crate::envelope::open(self.bmk, &ctx, &wire).map_err(|e| {
+                PageMapError::ChainBroken(format!("open map {}: {e:?}", hex(&obj.object_id)))
+            })
+        };
+        materialize_page_map(tip_ref, &fetch_map)
+    }
+
+    pub fn audit_map_closure_staged(
+        &self,
+        tip_ref: &ObjRef,
+        declared_closure: &HashSet<[u8; 16]>,
+    ) -> Result<(), PageMapError> {
+        let fetch_map = |obj: &ObjRef| -> Result<Vec<u8>, PageMapError> {
+            let path = self.dir.join(hex(&obj.object_id));
+            let wire = fs::read(&path).map_err(|e| {
+                PageMapError::ChainBroken(format!("read map {}: {e}", hex(&obj.object_id)))
+            })?;
+            let ctx = crate::envelope::ObjectContext {
+                account_id: self.account_id,
+                keyset_id: self.keyset_id,
+                object_id: obj.object_id,
+                object_type: ObjectType::PageMap,
+                key_epoch: self.key_epoch,
+                encoding: Encoding::Raw,
+            };
+            crate::envelope::open(self.bmk, &ctx, &wire).map_err(|e| {
+                PageMapError::ChainBroken(format!("open map {}: {e:?}", hex(&obj.object_id)))
+            })
+        };
+        audit_map_closure(tip_ref, declared_closure, &fetch_map)
+    }
+
     pub fn capture_page_db(
         &self,
         entry_id: &str,
         source_db: &Path,
         mint_object_id: &mut dyn FnMut() -> [u8; 16],
-        dedup: Option<&DedupMap>,
-    ) -> Result<PageDbCapture, DbCaptureError> {
-        self.capture_page_db_with_budget(
-            entry_id,
-            source_db,
-            mint_object_id,
-            dedup,
-            PAGE_DB_RUN_BUDGET,
-        )
-    }
-
-    pub(crate) fn capture_page_db_with_budget(
-        &self,
-        entry_id: &str,
-        source_db: &Path,
-        mint_object_id: &mut dyn FnMut() -> [u8; 16],
-        dedup: Option<&DedupMap>,
-        run_budget: usize,
-    ) -> Result<PageDbCapture, DbCaptureError> {
-        self.capture_page_db_with_budget_policy(
-            entry_id,
-            source_db,
-            mint_object_id,
-            dedup,
-            run_budget,
-            true,
-        )
-    }
-
-    pub(crate) fn capture_page_db_with_manifest_budget(
-        &self,
-        entry_id: &str,
-        source_db: &Path,
-        mint_object_id: &mut dyn FnMut() -> [u8; 16],
-        dedup: Option<&DedupMap>,
-        run_budget: usize,
-    ) -> Result<PageDbCapture, DbCaptureError> {
-        self.capture_page_db_with_budget_policy(
-            entry_id,
-            source_db,
-            mint_object_id,
-            dedup,
-            run_budget,
-            false,
-        )
-    }
-
-    fn capture_page_db_with_budget_policy(
-        &self,
-        entry_id: &str,
-        source_db: &Path,
-        mint_object_id: &mut dyn FnMut() -> [u8; 16],
-        dedup: Option<&DedupMap>,
-        run_budget: usize,
-        allow_whole_db_fallback: bool,
+        head_map: Option<&MaterializedPageMap>,
     ) -> Result<PageDbCapture, DbCaptureError> {
         fs::create_dir_all(&self.dir)?;
         let snapshot_dir = self.dir.join("snapshot");
@@ -709,153 +745,469 @@ impl Staging<'_> {
         }
 
         let result = (|| {
-            let image_path = snapshot_dir.join("db-pages");
-            let sweep = sweep_pages(source_db, &image_path)?;
-            integrity_check(&image_path)?;
-            let page_count = sweep.page_digests.len();
-            let Some(geometry) =
-                select_region_geometry(entry_id, page_count, sweep.page_size, dedup, run_budget)
-            else {
-                let maximum_region_pages = MAX_CHUNK / sweep.page_size;
-                return Ok(PageDbAttempt::Fragmented {
-                    sweep,
-                    run_count: page_count.div_ceil(maximum_region_pages),
-                    run_budget,
-                });
-            };
-            let region_bytes = usize::try_from(geometry.region_bytes)
-                .ok()
-                .filter(|bytes| *bytes > 0 && bytes.is_multiple_of(sweep.page_size))
-                .ok_or_else(|| {
-                    DbCaptureError::PageSweep("selected PageDb region geometry is invalid".into())
+            if header_declares_wal(source_db) && !wal_companion_present(source_db) {
+                return Err(DbCaptureError::PageSweep(format!(
+                    "{}: the -wal companion is absent, so this database would be read at its \
+                     last checkpoint and silently omit every commit after it",
+                    source_db.display()
+                )));
+            }
+
+            let mut connection = open_page_source(source_db)?;
+            let journal_mode: String = connection
+                .query_row("PRAGMA main.journal_mode", [], |row| row.get(0))
+                .map_err(|error| {
+                    DbCaptureError::PageSweep(format!("read journal_mode: {error}"))
                 })?;
-            let run_count = usize::try_from(sweep.raw_len.div_ceil(geometry.region_bytes))
-                .map_err(|_| DbCaptureError::PageSweep("region count overflows usize".into()))?;
-            if check_page_db_run_budget(run_count, run_budget).is_err() {
-                return Ok(PageDbAttempt::Fragmented {
-                    sweep,
-                    run_count,
-                    run_budget,
-                });
+            if !journal_mode.eq_ignore_ascii_case("wal") {
+                return Err(DbCaptureError::UnsupportedJournalMode(journal_mode));
             }
 
-            let mut image = fs::File::open(&image_path)?;
-            let mut remaining = usize::try_from(sweep.raw_len)
-                .map_err(|_| DbCaptureError::PageSweep("database image is too large".into()))?;
-            let mut regions = Vec::with_capacity(run_count);
-            for region_index in 0..run_count {
-                let len = remaining.min(region_bytes);
-                let mut bytes = vec![0u8; len];
-                image.read_exact(&mut bytes)?;
-                remaining -= len;
-                let region_digest = *blake3::hash(&bytes).as_bytes();
+            let hold_started = Instant::now();
+            let transaction = connection.transaction().map_err(|error| {
+                DbCaptureError::PageSweep(format!("BEGIN read transaction: {error}"))
+            })?;
+            let page_size_i64: i64 = transaction
+                .query_row("PRAGMA main.page_size", [], |row| row.get(0))
+                .map_err(|error| DbCaptureError::PageSweep(format!("read page_size: {error}")))?;
+            let page_count_i64: i64 = transaction
+                .query_row("PRAGMA main.page_count", [], |row| row.get(0))
+                .map_err(|error| DbCaptureError::PageSweep(format!("read page_count: {error}")))?;
+            let page_size = usize::try_from(page_size_i64)
+                .ok()
+                .filter(|size| size.is_power_of_two() && (512..=65_536).contains(size))
+                .ok_or_else(|| {
+                    DbCaptureError::PageSweep(format!("invalid page_size {page_size_i64}"))
+                })?;
+            let page_count = usize::try_from(page_count_i64).map_err(|_| {
+                DbCaptureError::PageSweep(format!("invalid page_count {page_count_i64}"))
+            })?;
+            let slab_pages = slab_pages_for(page_size);
 
-                let reusable = geometry.full_reupload_reason.is_none().then(|| {
-                    dedup?
-                        .region_row(
-                            entry_id,
-                            PAGE_DB_GEOMETRY_VERSION,
-                            geometry.region_bytes,
-                            region_index as u64,
-                        )
-                        .filter(|row| {
-                            row.region_digest == region_digest
-                                && row.object.digest == region_digest
-                                && row.object.raw_len == len as u64
-                                && (region_index as u64) < geometry.prior_region_count
+            let mut page_digests = Vec::with_capacity(page_count);
+            let mut snapshot_image = Vec::with_capacity(page_count * page_size);
+            let mut dirty_indices = BTreeSet::new();
+            {
+                let mut statement = transaction
+                    .prepare("SELECT pgno, data FROM sqlite_dbpage ORDER BY pgno")
+                    .map_err(|error| {
+                        DbCaptureError::PageSweep(format!("prepare dbpage sweep: {error}"))
+                    })?;
+                let mut rows = statement.query([]).map_err(|error| {
+                    DbCaptureError::PageSweep(format!("query dbpage sweep: {error}"))
+                })?;
+                let mut expected_page = 1u64;
+                while let Some(row) = rows.next().map_err(|error| {
+                    DbCaptureError::PageSweep(format!("read dbpage row: {error}"))
+                })? {
+                    let page_number: u64 = row.get(0).map_err(|error| {
+                        DbCaptureError::PageSweep(format!("read page number: {error}"))
+                    })?;
+                    let page: Vec<u8> = row.get(1).map_err(|error| {
+                        DbCaptureError::PageSweep(format!("read page bytes: {error}"))
+                    })?;
+                    if page_number != expected_page || page.len() != page_size {
+                        return Err(DbCaptureError::PageSweep(format!(
+                            "dbpage shape mismatch: expected page {expected_page} of {page_size} bytes, got {page_number} of {} bytes",
+                            page.len()
+                        )));
+                    }
+                    let page_idx = (page_number - 1) as u32;
+                    let digest = *blake3::hash(&page).as_bytes();
+                    page_digests.push(digest);
+                    snapshot_image.extend_from_slice(&page);
+
+                    let is_dirty = match head_map {
+                        None => true,
+                        Some(head) => {
+                            if page_idx >= head.header.page_count {
+                                true
+                            } else {
+                                head.rows.get(&page_idx).map(|r| r.page_digest) != Some(digest)
+                            }
+                        }
+                    };
+                    if is_dirty {
+                        dirty_indices.insert(page_idx);
+                    }
+                    expected_page += 1;
+                }
+            }
+            if page_digests.len() != page_count {
+                return Err(DbCaptureError::PageSweep(format!(
+                    "dbpage count mismatch: PRAGMA reported {page_count}, sweep returned {}",
+                    page_digests.len()
+                )));
+            }
+
+            let repack = match head_map {
+                Some(head) => compute_repack_selection(
+                    head,
+                    &dirty_indices,
+                    page_count as u32,
+                    slab_pages,
+                    None,
+                ),
+                None => RepackSelection::default(),
+            };
+
+            let mut pages_to_copy = BTreeSet::new();
+            for &idx in &dirty_indices {
+                pages_to_copy.insert(idx);
+            }
+            if let Some(head) = head_map {
+                for (&idx, row) in &head.rows {
+                    if idx < page_count as u32 {
+                        if let Some(slab) = &row.slab {
+                            if repack.selected_slabs.contains(&slab.object_id) {
+                                pages_to_copy.insert(idx);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut copied_pages: HashMap<u32, Vec<u8>> = HashMap::new();
+            if !pages_to_copy.is_empty() {
+                let mut statement = transaction
+                    .prepare("SELECT pgno, data FROM sqlite_dbpage ORDER BY pgno")
+                    .map_err(|error| {
+                        DbCaptureError::PageSweep(format!("prepare dbpage copy: {error}"))
+                    })?;
+                let mut rows = statement.query([]).map_err(|error| {
+                    DbCaptureError::PageSweep(format!("query dbpage copy: {error}"))
+                })?;
+                while let Some(row) = rows
+                    .next()
+                    .map_err(|error| DbCaptureError::PageSweep(format!("read copy row: {error}")))?
+                {
+                    let pgno: u64 = row.get(0).map_err(|error| {
+                        DbCaptureError::PageSweep(format!("read copy pgno: {error}"))
+                    })?;
+                    let page_idx = (pgno - 1) as u32;
+                    if pages_to_copy.contains(&page_idx) {
+                        let page_bytes: Vec<u8> = row.get(1).map_err(|error| {
+                            DbCaptureError::PageSweep(format!("read copy page bytes: {error}"))
+                        })?;
+                        copied_pages.insert(page_idx, page_bytes);
+                    }
+                }
+            }
+
+            transaction.commit().map_err(|error| {
+                DbCaptureError::PageSweep(format!("COMMIT read transaction: {error}"))
+            })?;
+            let read_transaction_hold = hold_started.elapsed();
+
+            let mut digest_index: HashMap<[u8; 32], (SlabRef, u16)> = HashMap::new();
+            if let Some(head) = head_map {
+                for row in head.rows.values() {
+                    if let Some(slab) = &row.slab {
+                        if !repack.selected_slabs.contains(&slab.object_id) {
+                            digest_index
+                                .entry(row.page_digest)
+                                .or_insert_with(|| (slab.clone(), row.offset));
+                        }
+                    }
+                }
+            }
+
+            let mut final_rows: Vec<PageMapRow> = Vec::with_capacity(page_count);
+            let mut sealed_slabs: Vec<SlabRef> = Vec::new();
+
+            let mut current_slab_bytes: Vec<u8> = Vec::new();
+            let mut current_slab_rows: Vec<(u32, u16, [u8; 32])> = Vec::new();
+
+            let mut reused_slabs_set = BTreeSet::new();
+            let mut _reused_bytes = 0u64;
+
+            for idx in 0..page_count as u32 {
+                let digest = page_digests[idx as usize];
+
+                if dirty_indices.contains(&idx) {
+                    if let Some((slab_ref, offset)) = digest_index.get(&digest) {
+                        reused_slabs_set.insert(slab_ref.object_id);
+                        _reused_bytes += page_size as u64;
+                        final_rows.push(PageMapRow {
+                            page_index: idx,
+                            page_digest: digest,
+                            slab: Some(slab_ref.clone()),
+                            offset: *offset,
+                        });
+                    } else {
+                        let page_bytes = copied_pages.get(&idx).ok_or_else(|| {
+                            DbCaptureError::PageSweep(format!(
+                                "missing copied bytes for dirty page {idx}"
+                            ))
+                        })?;
+                        let offset_in_slab = current_slab_rows.len() as u16;
+                        current_slab_bytes.extend_from_slice(page_bytes);
+                        current_slab_rows.push((idx, offset_in_slab, digest));
+
+                        if current_slab_rows.len() == slab_pages {
+                            let slab_ref = self.seal_slab(&current_slab_bytes, mint_object_id)?;
+                            for (p_idx, p_off, p_dig) in current_slab_rows.drain(..) {
+                                verify_page_row(
+                                    page_size,
+                                    &current_slab_bytes,
+                                    &PageMapRow {
+                                        page_index: p_idx,
+                                        page_digest: p_dig,
+                                        slab: Some(slab_ref.clone()),
+                                        offset: p_off,
+                                    },
+                                )?;
+                                final_rows.push(PageMapRow {
+                                    page_index: p_idx,
+                                    page_digest: p_dig,
+                                    slab: Some(slab_ref.clone()),
+                                    offset: p_off,
+                                });
+                            }
+                            sealed_slabs.push(slab_ref);
+                            current_slab_bytes.clear();
+                        }
+                    }
+                } else if let Some(head) = head_map {
+                    let head_row = head.rows.get(&idx).unwrap();
+                    let head_slab = head_row.slab.as_ref().unwrap();
+                    if repack.selected_slabs.contains(&head_slab.object_id) {
+                        let page_bytes = copied_pages.get(&idx).ok_or_else(|| {
+                            DbCaptureError::PageSweep(format!(
+                                "missing copied bytes for repack page {idx}"
+                            ))
+                        })?;
+                        let offset_in_slab = current_slab_rows.len() as u16;
+                        current_slab_bytes.extend_from_slice(page_bytes);
+                        current_slab_rows.push((idx, offset_in_slab, digest));
+
+                        if current_slab_rows.len() == slab_pages {
+                            let slab_ref = self.seal_slab(&current_slab_bytes, mint_object_id)?;
+                            for (p_idx, p_off, p_dig) in current_slab_rows.drain(..) {
+                                verify_page_row(
+                                    page_size,
+                                    &current_slab_bytes,
+                                    &PageMapRow {
+                                        page_index: p_idx,
+                                        page_digest: p_dig,
+                                        slab: Some(slab_ref.clone()),
+                                        offset: p_off,
+                                    },
+                                )?;
+                                final_rows.push(PageMapRow {
+                                    page_index: p_idx,
+                                    page_digest: p_dig,
+                                    slab: Some(slab_ref.clone()),
+                                    offset: p_off,
+                                });
+                            }
+                            sealed_slabs.push(slab_ref);
+                            current_slab_bytes.clear();
+                        }
+                    } else {
+                        reused_slabs_set.insert(head_slab.object_id);
+                        _reused_bytes += page_size as u64;
+                        final_rows.push(PageMapRow {
+                            page_index: idx,
+                            page_digest: digest,
+                            slab: Some(head_slab.clone()),
+                            offset: head_row.offset,
+                        });
+                    }
+                }
+            }
+
+            if !current_slab_rows.is_empty() {
+                let slab_ref = self.seal_slab(&current_slab_bytes, mint_object_id)?;
+                for (p_idx, p_off, p_dig) in current_slab_rows.drain(..) {
+                    verify_page_row(
+                        page_size,
+                        &current_slab_bytes,
+                        &PageMapRow {
+                            page_index: p_idx,
+                            page_digest: p_dig,
+                            slab: Some(slab_ref.clone()),
+                            offset: p_off,
+                        },
+                    )?;
+                    final_rows.push(PageMapRow {
+                        page_index: p_idx,
+                        page_digest: p_dig,
+                        slab: Some(slab_ref.clone()),
+                        offset: p_off,
+                    });
+                }
+                sealed_slabs.push(slab_ref);
+                current_slab_bytes.clear();
+            }
+
+            final_rows.sort_by_key(|r| r.page_index);
+
+            if let Some(head) = head_map {
+                for row in &final_rows {
+                    if let Some(slab) = &row.slab {
+                        if !sealed_slabs.iter().any(|s| s.object_id == slab.object_id) {
+                            let matching_head_row = head.rows.values().find(|hr| {
+                                hr.slab.as_ref().map(|s| s.object_id) == Some(slab.object_id)
+                                    && hr.offset == row.offset
+                            });
+                            let Some(hr) = matching_head_row else {
+                                return Err(DbCaptureError::PageSweep(format!(
+                                    "Reuse check failed: no head map row names slab {} at offset {}",
+                                    hex(&slab.object_id), row.offset
+                                )));
+                            };
+                            if hr.page_digest != row.page_digest {
+                                return Err(DbCaptureError::PageSweep(format!(
+                                    "Reuse check failed: head map row digest mismatch at page {}",
+                                    row.page_index
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+
+            for row in &final_rows {
+                if let Some(slab) = &row.slab {
+                    assert!(
+                        !repack.selected_slabs.contains(&slab.object_id),
+                        "invariant violation: row names a selected repack slab"
+                    );
+                }
+            }
+            let mut final_live_slabs = BTreeSet::new();
+            for row in &final_rows {
+                if let Some(slab) = &row.slab {
+                    final_live_slabs.insert(slab.object_id);
+                }
+            }
+            for selected in &repack.selected_slabs {
+                assert!(
+                    !final_live_slabs.contains(selected),
+                    "invariant violation: selected slab was not killed"
+                );
+            }
+
+            let mut patch_rows = Vec::new();
+            let is_base = match head_map {
+                None => true,
+                Some(head) => {
+                    head.header.seq >= 30
+                        || dirty_indices.len() >= page_count / 2
+                        || head.header.page_bytes != page_size as u32
+                }
+            };
+
+            let (kind, seq, prev, rows_to_emit) = if is_base {
+                (PageMapKind::Base, 0, None, final_rows.clone())
+            } else {
+                let head = head_map.unwrap();
+                for row in &final_rows {
+                    let was_same = head
+                        .rows
+                        .get(&row.page_index)
+                        .map(|hr| {
+                            hr.page_digest == row.page_digest
+                                && hr.slab.as_ref().map(|s| s.object_id)
+                                    == row.slab.as_ref().map(|s| s.object_id)
+                                && hr.offset == row.offset
                         })
-                });
-                let reference = match reusable.flatten() {
-                    Some(row) => ChunkRef {
-                        object_id: row.object.object_id,
-                        digest: row.object.digest,
-                        raw_len: row.object.raw_len,
-                        encoding_id: row.object.encoding_id,
-                        key_epoch: row.object.key_epoch,
-                        slice: None,
-                        wire_len: row.wire_len,
-                        staged_locally: false,
-                    },
-                    None => self.seal_region(&bytes, mint_object_id)?,
-                };
-                regions.push(reference);
-            }
-            if remaining != 0 || regions.len() != run_count {
-                return Err(DbCaptureError::PageSweep(
-                    "region capture did not cover the complete image".into(),
-                ));
-            }
+                        .unwrap_or(false);
+                    if !was_same {
+                        patch_rows.push(row.clone());
+                    }
+                }
+                for (&idx, old_row) in &head.rows {
+                    if idx >= page_count as u32 && old_row.slab.is_some() {
+                        patch_rows.push(PageMapRow {
+                            page_index: idx,
+                            page_digest: [0u8; 32],
+                            slab: None,
+                            offset: 0,
+                        });
+                    }
+                }
+                patch_rows.sort_by_key(|r| r.page_index);
+                (
+                    PageMapKind::Patch,
+                    head.header.seq + 1,
+                    Some(head.tip_ref.clone()),
+                    patch_rows,
+                )
+            };
 
-            let items = vec![StagedItem {
-                path: "db".into(),
-                raw_len: sweep.raw_len,
-                digest: sweep.image_digest,
-                is_db: true,
-                chunks: regions,
-            }];
-            let capture_cost = CaptureCost::from_staged_items(&items, sweep.raw_len);
-            Ok(PageDbAttempt::Captured(PageDbCapture {
-                items,
-                status: PageDbStatus {
-                    run_count: u32::try_from(run_count).unwrap_or(u32::MAX),
-                    run_budget: u32::try_from(run_budget).unwrap_or(u32::MAX),
-                    fallback_to_whole_db: false,
-                    geometry_version: PAGE_DB_GEOMETRY_VERSION,
-                    region_bytes: geometry.region_bytes,
-                    full_reupload_reason: geometry.full_reupload_reason,
-                    repacked_sequentially: geometry.repacked_sequentially,
+            let map = PageMap {
+                header: PageMapHeader {
+                    format_version: 1,
+                    kind,
+                    entry_id: entry_id.to_string(),
+                    page_bytes: page_size as u32,
+                    page_count: page_count as u32,
+                    seq,
+                    prev,
+                    chunks: Vec::new(),
                 },
+                rows: rows_to_emit,
+            };
+
+            let total_slabs_count = final_live_slabs.len() as u64;
+            let total_map_objects = 1u64
+                + if let Some(head) = head_map {
+                    (head.header.seq + 1) as u64
+                } else {
+                    0
+                };
+            let mut entries_counts = BTreeMap::new();
+            entries_counts.insert(entry_id.to_string(), total_slabs_count + total_map_objects);
+            crate::staging::generation_closure_over_cap(&entries_counts)?;
+
+            let map_plaintext = map.encode()?;
+            let map_tip = self.seal_pagemap(&map_plaintext, mint_object_id)?;
+
+            let staged_item = StagedItem {
+                path: entry_id.to_string(),
+                raw_len: (page_count as u64) * (page_size as u64),
+                digest: map_tip.digest,
+                is_db: true,
+                chunks: vec![ChunkRef {
+                    object_id: map_tip.object_id,
+                    digest: map_tip.digest,
+                    raw_len: map_tip.raw_len,
+                    encoding_id: map_tip.encoding_id,
+                    key_epoch: map_tip.key_epoch,
+                    slice: None,
+                    wire_len: None,
+                    staged_locally: true,
+                }],
+            };
+
+            let capture_cost = CaptureCost::from_staged_items(&[staged_item.clone()], 0);
+
+            let status = PageDbStatus {
+                page_count: page_count as u32,
+                seq,
+                is_base,
+                slabs_written: sealed_slabs.len(),
+                slabs_reused: reused_slabs_set.len(),
+                repacked_slabs: repack.selected_slabs.len(),
+            };
+
+            Ok(PageDbCapture {
+                items: vec![staged_item],
+                status,
                 capture_cost,
-                read_transaction_hold: sweep.read_transaction_hold,
-                page_digests: sweep.page_digests,
-            }))
+                read_transaction_hold,
+                page_digests,
+                map_tip,
+                slabs_sealed: sealed_slabs,
+                snapshot_image,
+            })
         })();
 
         let cleanup = remove_plaintext_snapshot_dir(&snapshot_dir);
         match (result, cleanup) {
-            (Ok(PageDbAttempt::Captured(capture)), Ok(())) => Ok(capture),
-            (
-                Ok(PageDbAttempt::Fragmented {
-                    sweep,
-                    run_count,
-                    run_budget,
-                }),
-                Ok(()),
-            ) => {
-                if !allow_whole_db_fallback {
-                    return Err(DbCaptureError::PageFragmentation {
-                        run_count,
-                        run_budget,
-                    });
-                }
-                // Standalone PageDb callers retain the legacy WholeDb fallback.
-                // Fleet capture disables it because CDC cannot prove that a
-                // fallback stays inside this entry's manifest share.
-                let mut capture_cost = CaptureCost {
-                    source_bytes_read: sweep.raw_len,
-                    local_bytes_written: sweep.raw_len,
-                };
-                let items = self.capture_whole_db(entry_id, source_db, mint_object_id, dedup)?;
-                let snapshot_bytes = items
-                    .iter()
-                    .fold(0u64, |total, item| total.saturating_add(item.raw_len));
-                capture_cost.merge(CaptureCost::from_staged_items(&items, snapshot_bytes));
-                Ok(PageDbCapture {
-                    items,
-                    status: PageDbStatus {
-                        run_count: u32::try_from(run_count).unwrap_or(u32::MAX),
-                        run_budget: u32::try_from(run_budget).unwrap_or(u32::MAX),
-                        fallback_to_whole_db: true,
-                        geometry_version: PAGE_DB_GEOMETRY_VERSION,
-                        region_bytes: 0,
-                        full_reupload_reason: Some(PageDbReuploadReason::InvalidRegionMetadata),
-                        repacked_sequentially: true,
-                    },
-                    capture_cost,
-                    read_transaction_hold: sweep.read_transaction_hold,
-                    page_digests: sweep.page_digests,
-                })
-            }
+            (Ok(capture), Ok(())) => Ok(capture),
             (Err(capture), Ok(())) => Err(capture),
             (Ok(_), Err(cleanup)) => Err(cleanup),
             (Err(capture), Err(cleanup)) => Err(DbCaptureError::CaptureAndCleanupFailed {
@@ -912,15 +1264,8 @@ impl Staging<'_> {
 mod tests {
     use super::*;
     use crate::chunker::FIXED_CHUNK;
-    use crate::commit::{
-        CommitHeader, DataRef, Entry, ManifestReferenceProjectionError, ObjRef, SignedCommit,
-    };
     use crate::dedup::{DedupMap, MapRow};
-    use crate::envelope::{Encoding, ObjectContext, ObjectType};
-    use crate::publish::journal_to_entries;
-    use crate::restore::{ChunkSource, RestoreError, RestoreJournal, RestoreRun, RestoreState};
-    use crate::staging::{CaptureRoots, Journal, StageError, Staging};
-    use std::collections::BTreeMap;
+    use crate::staging::{CaptureRoots, StageError, Staging};
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, Mutex,
@@ -1102,97 +1447,6 @@ mod tests {
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
             .unwrap();
         connection
-    }
-
-    fn entries_for(entry_id: &str, item: StagedItem) -> Vec<Entry> {
-        let journal = Journal {
-            module_id: "dbmod".into(),
-            entries: BTreeMap::from([(entry_id.to_string(), vec![item])]),
-            complete: true,
-            ..Default::default()
-        };
-        let entries = journal_to_entries(&journal, &DedupMap::default(), 0, 1).entries;
-        let encoded = crate::commit::encode_body(&entries);
-        crate::commit::decode_body(&encoded).expect("PageDb manifest body must round-trip")
-    }
-
-    struct StagedSource<'a> {
-        staging: &'a Staging<'a>,
-        refs: BTreeMap<[u8; 16], ChunkRef>,
-    }
-
-    impl ChunkSource for StagedSource<'_> {
-        fn fetch(&self, object: &ObjRef, object_type: ObjectType) -> Result<Vec<u8>, RestoreError> {
-            let reference = self
-                .refs
-                .get(&object.object_id)
-                .ok_or(RestoreError::ObjectCorrupt(object.object_id))?;
-            let expected_type = if reference.slice.is_some() {
-                ObjectType::Slab
-            } else {
-                ObjectType::Chunk
-            };
-            if object_type != expected_type {
-                return Err(RestoreError::ObjectCorrupt(object.object_id));
-            }
-            self.staging
-                .read_chunk(reference)
-                .map_err(|_| RestoreError::ObjectCorrupt(object.object_id))
-        }
-    }
-
-    struct TestRestoreJournal(BTreeMap<String, RestoreState>);
-
-    impl RestoreJournal for TestRestoreJournal {
-        fn record(&mut self, entry_id: &str, state: RestoreState) {
-            self.0.insert(entry_id.to_string(), state);
-        }
-
-        fn states(&self) -> BTreeMap<String, RestoreState> {
-            self.0.clone()
-        }
-    }
-
-    fn staged_source<'a>(staging: &'a Staging<'a>, items: &[StagedItem]) -> StagedSource<'a> {
-        let refs = items
-            .iter()
-            .flat_map(|item| item.chunks.iter())
-            .map(|reference| (reference.object_id, reference.clone()))
-            .collect();
-        StagedSource { staging, refs }
-    }
-
-    fn restore_database(
-        root: &Path,
-        label: &str,
-        entry_id: &str,
-        entries: &[Entry],
-        source: &dyn ChunkSource,
-    ) -> PathBuf {
-        let live = root.join(format!("{label}-live"));
-        let run = RestoreRun {
-            targets: BTreeMap::from([(entry_id.to_string(), live.clone())]),
-            work_dir: root.join(format!("{label}-work")),
-            source,
-            retain_backup_dir: None,
-            unconsented_backup_dir: None,
-        };
-        let mut journal = TestRestoreJournal(BTreeMap::new());
-        run.prepare(entries, &mut journal).unwrap();
-        let plan = run.plan_entry(entry_id).unwrap();
-        run.install_entry(entry_id, &plan, &mut journal, &|_| Ok(()))
-            .unwrap();
-        assert_eq!(journal.0[entry_id], RestoreState::Committed);
-        live.join("db")
-    }
-
-    fn differing_offsets(left: &[u8], right: &[u8]) -> Vec<usize> {
-        assert_eq!(left.len(), right.len(), "compared database lengths differ");
-        left.iter()
-            .zip(right)
-            .enumerate()
-            .filter_map(|(offset, (left, right))| (left != right).then_some(offset))
-            .collect()
     }
 
     #[cfg(unix)]
@@ -1934,805 +2188,6 @@ mod tests {
             DbCaptureError::UnsupportedJournalMode(ref mode) if mode.eq_ignore_ascii_case("delete")
         ));
         assert!(!staging.dir.join("snapshot").exists());
-    }
-
-    #[test]
-    fn page_db_geometry_adapts_before_the_last_resort_fallback() {
-        assert_eq!(
-            region_pages_for(1_170_792, PAGE_DB_RUN_BUDGET),
-            Some(32),
-            "cold selection uses current pages and matches the measured 128 KiB geometry"
-        );
-        assert_eq!(
-            region_pages_for(1_920_001 * 2, PAGE_DB_RUN_BUDGET),
-            Some(128),
-            "an established geometry crossing its boundary selects against twice the current pages"
-        );
-        let mut established = DedupMap::default();
-        established.region_rows.insert(
-            crate::dedup::RegionMapKey {
-                entry_id: "mod/db".into(),
-                geometry_version: PAGE_DB_GEOMETRY_VERSION,
-                region_bytes: 32 * 4096,
-                region_index: 0,
-            },
-            crate::dedup::RegionMapRow {
-                region_digest: [3; 32],
-                object: ObjRef {
-                    object_id: [4; 16],
-                    digest: [3; 32],
-                    encoding_id: 1,
-                    key_epoch: 0,
-                    raw_len: 32 * 4096,
-                },
-                wire_len: None,
-            },
-        );
-        let grown = select_region_geometry(
-            "mod/db",
-            1_920_001,
-            4096,
-            Some(&established),
-            PAGE_DB_RUN_BUDGET,
-        )
-        .unwrap();
-        assert_eq!(grown.region_bytes, 128 * 4096);
-        assert_eq!(
-            grown.full_reupload_reason,
-            Some(PageDbReuploadReason::GeometryChange)
-        );
-
-        let (_, mut invalid_row) = established.region_rows.pop_first().unwrap();
-        invalid_row.object.raw_len = 3 * 4096;
-        established.region_rows.insert(
-            crate::dedup::RegionMapKey {
-                entry_id: "mod/db".into(),
-                geometry_version: PAGE_DB_GEOMETRY_VERSION,
-                region_bytes: 3 * 4096,
-                region_index: 0,
-            },
-            invalid_row,
-        );
-        let invalid =
-            select_region_geometry("mod/db", 100, 4096, Some(&established), PAGE_DB_RUN_BUDGET)
-                .unwrap();
-        assert_eq!(
-            invalid.full_reupload_reason,
-            Some(PageDbReuploadReason::InvalidRegionMetadata)
-        );
-        assert_eq!(invalid.region_bytes, 4096);
-        assert!(matches!(
-            check_page_db_run_budget(PAGE_DB_RUN_BUDGET + 1, PAGE_DB_RUN_BUDGET),
-            Err(DbCaptureError::PageFragmentation {
-                run_count,
-                run_budget
-            }) if run_count == PAGE_DB_RUN_BUDGET + 1 && run_budget == PAGE_DB_RUN_BUDGET
-        ));
-
-        let tmp = tempdir("pagedb-geometry-budget");
-        let database = tmp.join("live.db");
-        let _writer = make_page_db(&database, 4_000);
-        let stage = staging(&[0x76; 32], &tmp.join("stage"));
-        let capture = stage
-            .capture_page_db_with_budget("mod/db", &database, &mut seq_ids(), None, 1)
-            .unwrap();
-        assert!(!capture.status.fallback_to_whole_db);
-        assert_eq!(capture.status.run_count, 1);
-        assert_eq!(capture.items[0].chunks.len(), 1);
-        assert!(capture.items[0].chunks[0].slice.is_none());
-
-        // A zero reference budget is impossible for any non-empty SQLite image
-        // and therefore falls back to WholeDb instead of publishing an undecodable Item.
-        let fallback_stage = staging(&[0x76; 32], &tmp.join("fallback-stage"));
-        let fallback = fallback_stage
-            .capture_page_db_with_budget("mod/db", &database, &mut seq_ids(), None, 0)
-            .unwrap();
-        assert!(fallback.status.fallback_to_whole_db);
-        assert!(fallback.items.iter().all(|item| !item.is_db));
-        for reference in &fallback.items[0].chunks {
-            fallback_stage
-                .read_chunk(reference)
-                .expect("last-resort fallback stages ordinary WholeDb chunks");
-        }
-    }
-
-    #[test]
-    fn fleet_geometry_seals_multiple_large_page_dbs_with_one_manifest_budget() {
-        let sources = BTreeMap::from([
-            (
-                "magic-context/context-db".to_string(),
-                PageDbSourceGeometry {
-                    page_count: 1_170_792,
-                    page_size: 4096,
-                },
-            ),
-            (
-                "prefrontal-core/store".to_string(),
-                PageDbSourceGeometry {
-                    page_count: 374_285,
-                    page_size: 4096,
-                },
-            ),
-            (
-                "prefrontal-routing/store".to_string(),
-                PageDbSourceGeometry {
-                    page_count: 123_065,
-                    page_size: 4096,
-                },
-            ),
-        ]);
-        let old_per_entry_projection = sources
-            .iter()
-            .map(|(entry_id, source)| {
-                let geometry = select_region_geometry(
-                    entry_id,
-                    source.page_count,
-                    source.page_size,
-                    None,
-                    PAGE_DB_RUN_BUDGET,
-                )
-                .unwrap();
-                source
-                    .page_count
-                    .div_ceil(geometry.region_bytes as usize / source.page_size)
-            })
-            .sum::<usize>();
-        assert_eq!(old_per_entry_projection, 114_141);
-        assert!(old_per_entry_projection > MANIFEST_REFERENCE_BUDGET);
-
-        let planned = plan_page_db_geometries(&sources, MANIFEST_REFERENCE_BUDGET, None)
-            .expect("the fleet geometry must fit one manifest budget");
-        let projected = planned
-            .values()
-            .map(|entry| entry.projected_run_count)
-            .sum::<usize>();
-        assert!(projected <= MANIFEST_REFERENCE_BUDGET);
-        assert!(
-            planned
-                .values()
-                .all(|entry| entry.region_bytes == 32 * 4096),
-            "proportional shares should select one fleet-wide target region granularity"
-        );
-        assert_eq!(
-            planned
-                .values()
-                .map(|entry| entry.run_budget)
-                .sum::<usize>(),
-            MANIFEST_REFERENCE_BUDGET,
-            "proportional apportionment must preserve the entire fleet budget"
-        );
-
-        let mut journal = Journal {
-            module_id: "fleet".into(),
-            ..Default::default()
-        };
-        let mut serial = 0u64;
-        for (entry_id, source) in &sources {
-            let geometry = planned[entry_id];
-            let mut chunks = Vec::with_capacity(geometry.projected_run_count);
-            for _ in 0..geometry.projected_run_count {
-                serial += 1;
-                let digest = *blake3::hash(&serial.to_le_bytes()).as_bytes();
-                let mut object_id = [0u8; 16];
-                object_id.copy_from_slice(&digest[..16]);
-                chunks.push(ChunkRef {
-                    object_id,
-                    digest,
-                    raw_len: geometry.region_bytes,
-                    encoding_id: Encoding::Zstd as u8,
-                    key_epoch: 0,
-                    slice: None,
-                    wire_len: None,
-                    staged_locally: true,
-                });
-            }
-            journal.entries.insert(
-                entry_id.clone(),
-                vec![StagedItem {
-                    path: "db".into(),
-                    raw_len: (source.page_count * source.page_size) as u64,
-                    digest: *blake3::hash(entry_id.as_bytes()).as_bytes(),
-                    is_db: true,
-                    chunks,
-                }],
-            );
-        }
-        assert_eq!(crate::staging::journal_reference_count(&journal), projected);
-
-        let entries = journal_to_entries(&journal, &DedupMap::default(), 0, 1).entries;
-        crate::commit::validate_manifest_reference_projection(
-            projected,
-            &entries,
-            MANIFEST_REFERENCE_BUDGET,
-        )
-        .expect("journal projection and canonical manifest must agree");
-        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[0x5a; 32]);
-        let commit = SignedCommit::build(
-            CommitHeader {
-                fmt_features: 0,
-                writer_device_id: [0x11; 16],
-                writer_device_seq: 1,
-                control_head: [0x22; 32],
-                parents: vec![],
-                key_epoch: 0,
-                entries_hash: [0; 32],
-                state_root: [0; 32],
-                checkpoint: true,
-                checkpoint_anchors: vec![],
-                header_archives: vec![],
-            },
-            &entries,
-            &signing_key,
-        );
-        let plaintext = commit.to_manifest_plaintext(&entries);
-        let bmk = [0x33; 32];
-        let context = ObjectContext {
-            account_id: [0x44; 16],
-            keyset_id: [0x55; 16],
-            key_epoch: 0,
-            object_type: ObjectType::Manifest,
-            object_id: [0x66; 16],
-            encoding: Encoding::Zstd,
-        };
-        let wire = crate::envelope::seal(&bmk, &context, &[0x77; 24], &plaintext)
-            .expect("the multi-PageDb generation must seal below the manifest wire cap");
-        assert!(wire.len() as u64 <= crate::envelope::wire_cap(ObjectType::Manifest));
-        let opened = crate::envelope::open(&bmk, &context, &wire).unwrap();
-        let (_, sealed_entries) = crate::commit::decode_manifest_plaintext(&opened).unwrap();
-        assert_eq!(
-            crate::commit::manifest_reference_count(&sealed_entries),
-            projected,
-            "the projection must equal the references decoded from the sealed manifest"
-        );
-
-        let mut mutated = entries.clone();
-        let extra = mutated[0].items[0].data[0].clone();
-        mutated[0].items[0].data.push(extra);
-        assert_eq!(
-            crate::commit::validate_manifest_reference_projection(
-                projected,
-                &mutated,
-                MANIFEST_REFERENCE_BUDGET,
-            ),
-            Err(ManifestReferenceProjectionError::Drift {
-                projected,
-                actual: projected + 1,
-            }),
-            "adding one unprojected DataRef must trip the pre-seal drift guard"
-        );
-    }
-
-    #[test]
-    fn fleet_geometry_refuses_the_first_page_that_cannot_fit_maximum_regions() {
-        let maximum_region_pages = MAX_CHUNK / 4096;
-        let boundary_pages = maximum_region_pages * MANIFEST_REFERENCE_BUDGET;
-        let boundary = BTreeMap::from([(
-            "mod/db".to_string(),
-            PageDbSourceGeometry {
-                page_count: boundary_pages,
-                page_size: 4096,
-            },
-        )]);
-        let accepted = plan_page_db_geometries(&boundary, MANIFEST_REFERENCE_BUDGET, None)
-            .expect("the exact maximum-region boundary must remain capturable");
-        assert_eq!(
-            accepted["mod/db"].projected_run_count,
-            MANIFEST_REFERENCE_BUDGET
-        );
-        assert_eq!(accepted["mod/db"].region_bytes, MAX_CHUNK as u64);
-
-        let mutated = BTreeMap::from([(
-            "mod/db".to_string(),
-            PageDbSourceGeometry {
-                page_count: boundary_pages + 1,
-                page_size: 4096,
-            },
-        )]);
-        assert!(matches!(
-            plan_page_db_geometries(&mutated, MANIFEST_REFERENCE_BUDGET, None),
-            Err(DbCaptureError::PageDbCannotFitManifestBudget {
-                run_budget: MANIFEST_REFERENCE_BUDGET,
-                minimum_run_count,
-                ..
-            }) if minimum_run_count == MANIFEST_REFERENCE_BUDGET + 1
-        ));
-    }
-
-    #[test]
-    fn page_db_catalog_dispatch_emits_ordered_whole_regions() {
-        let tmp = tempdir("pagedb-dispatch");
-        let source = tmp.join("source");
-        fs::create_dir_all(&source).unwrap();
-        let _writer = make_page_db(&source.join("state.db"), 2_000);
-        let descriptor = r#"{"schema_version":1,"module_id":"dbmod","entries":[
-            {"entry_id":"dbmod/db","class":"portable","mechanism":"page-db","path":"state.db","writer_interaction":"read-transaction-live"}
-        ]}"#;
-        let staging = staging(&[0x75; 32], &tmp.join("stage"));
-        let journal = staging
-            .capture_filetrees(
-                &crate::catalog::plan(descriptor).unwrap(),
-                CaptureRoots::data(&source),
-                &mut seq_ids(),
-                None,
-            )
-            .unwrap();
-        let item = &journal.entries["dbmod/db"][0];
-        let status = journal.page_db["dbmod/db"];
-        assert!(journal.complete);
-        assert!(item.is_db);
-        assert!(item
-            .chunks
-            .iter()
-            .all(|reference| reference.slice.is_none()));
-        assert_eq!(item.chunks.len(), status.run_count as usize);
-        assert_eq!(staging.resume().unwrap(), journal);
-    }
-
-    #[test]
-    fn page_db_real_roundtrip_region_restore_and_whole_db_differential() {
-        let tmp = tempdir("pagedb-roundtrip");
-        let database = tmp.join("live.db");
-        // The owner remains live and WAL-configured, but no write occurs between
-        // the two captures, so the WholeDb differential has no snapshot skew.
-        let _writer = make_page_db(&database, 6_000);
-        let source_bytes = fs::read(&database).unwrap();
-        let bmk = [0x72; 32];
-
-        let page_staging = staging(&bmk, &tmp.join("page-stage"));
-        let page_capture = page_staging
-            .capture_page_db("mod/db", &database, &mut seq_ids(), None)
-            .unwrap();
-        eprintln!(
-            "PageDb round-trip read-transaction hold: {:?}",
-            page_capture.read_transaction_hold
-        );
-        assert!(page_capture.read_transaction_hold < Duration::from_secs(5));
-        assert!(!page_staging.dir.join("snapshot").exists());
-        assert!(page_capture.items[0].is_db);
-        assert!(page_capture.items[0]
-            .chunks
-            .iter()
-            .all(|reference| reference.slice.is_none()));
-        let page_entries = entries_for("mod/db", page_capture.items[0].clone());
-        assert!(page_entries[0].items[0]
-            .data
-            .iter()
-            .all(|data| matches!(data, DataRef::Whole { .. })));
-        let page_source = staged_source(&page_staging, &page_capture.items);
-        let restored_page = restore_database(&tmp, "page", "mod/db", &page_entries, &page_source);
-        let page_bytes = fs::read(&restored_page).unwrap();
-        assert_eq!(page_bytes, source_bytes);
-
-        let whole_staging = staging(&bmk, &tmp.join("whole-stage"));
-        let whole_items = whole_staging
-            .capture_whole_db("mod/db", &database, &mut seq_ids(), None)
-            .unwrap();
-        let whole_entries = entries_for("mod/db", whole_items[0].clone());
-        let whole_source = staged_source(&whole_staging, &whole_items);
-        let restored_whole =
-            restore_database(&tmp, "whole", "mod/db", &whole_entries, &whole_source);
-        let whole_bytes = fs::read(&restored_whole).unwrap();
-        assert_eq!(differing_offsets(&source_bytes, &whole_bytes), vec![27, 95]);
-        assert_eq!(differing_offsets(&page_bytes, &whole_bytes), vec![27, 95]);
-    }
-
-    #[test]
-    fn page_db_region_restore_authenticates_object_digest_and_length() {
-        let tmp = tempdir("pagedb-region-mutation");
-        let database = tmp.join("live.db");
-        let _writer = make_page_db(&database, 2_000);
-        let bmk = [0x73; 32];
-        let staging = staging(&bmk, &tmp.join("stage"));
-        let capture = staging
-            .capture_page_db("mod/db", &database, &mut seq_ids(), None)
-            .unwrap();
-        let entries = entries_for("mod/db", capture.items[0].clone());
-        assert!(matches!(entries[0].items[0].data[0], DataRef::Whole { .. }));
-        let source = staged_source(&staging, &capture.items);
-
-        type Mutation = (&'static str, fn(&mut DataRef));
-        let mutations: [Mutation; 2] = [
-            ("digest", |data| {
-                if let DataRef::Whole { obj } = data {
-                    obj.digest[0] ^= 1;
-                }
-            }),
-            ("length", |data| {
-                if let DataRef::Whole { obj } = data {
-                    obj.raw_len = obj.raw_len.saturating_add(1);
-                }
-            }),
-        ];
-        for (label, mutate) in mutations {
-            let mut mutated = entries.clone();
-            mutate(&mut mutated[0].items[0].data[0]);
-            assert_ne!(mutated, entries, "{label} mutation must actually apply");
-            let run = RestoreRun {
-                targets: BTreeMap::from([(
-                    "mod/db".to_string(),
-                    tmp.join(format!("{label}-live")),
-                )]),
-                work_dir: tmp.join(format!("{label}-work")),
-                source: &source,
-                retain_backup_dir: None,
-                unconsented_backup_dir: None,
-            };
-            let mut journal = TestRestoreJournal(BTreeMap::new());
-            let error = run
-                .prepare(&mutated, &mut journal)
-                .expect_err("mutated region identity must fail before install");
-            assert!(
-                matches!(error, RestoreError::ObjectCorrupt(_)),
-                "wrong {label} must fail object authentication, got {error:?}"
-            );
-        }
-    }
-
-    /// Crossing a geometry budget is an explicit full re-upload, not a silent
-    /// return to content-addressed slices.
-    #[test]
-    fn page_db_geometry_change_reuploads_and_is_reported() {
-        let tmp = tempdir("pagedb-geometry-change");
-        let database = tmp.join("live.db");
-        let _writer = make_page_db(&database, 8_000);
-        let bmk = [0x77; 32];
-        let mut mint = seq_ids();
-
-        let first_stage = staging(&bmk, &tmp.join("stage-first"));
-        let first = first_stage
-            .capture_page_db("mod/db", &database, &mut mint, None)
-            .unwrap();
-        let first_entries = entries_for("mod/db", first.items[0].clone());
-        let mut published = DedupMap::default();
-        published.warm_from_entries(&first_entries);
-        assert_eq!(
-            published
-                .warm_page_db_regions(&first_entries)
-                .region_entries,
-            1
-        );
-        assert!(first.status.run_count > 2, "fixture needs multiple regions");
-
-        let tighter_budget = usize::try_from(first.status.run_count / 2).unwrap();
-        assert!(
-            first.status.run_count as usize > tighter_budget,
-            "established geometry must exceed the injected budget"
-        );
-        let changed_stage = staging(&bmk, &tmp.join("stage-changed"));
-        let changed = changed_stage
-            .capture_page_db_with_budget(
-                "mod/db",
-                &database,
-                &mut mint,
-                Some(&published),
-                tighter_budget,
-            )
-            .unwrap();
-
-        assert_eq!(
-            changed.status.full_reupload_reason,
-            Some(PageDbReuploadReason::GeometryChange)
-        );
-        assert!(changed.status.repacked_sequentially);
-        assert!(changed.status.region_bytes > first.status.region_bytes);
-        assert!(changed.status.run_count as usize <= tighter_budget);
-        assert!(
-            changed.items[0]
-                .chunks
-                .iter()
-                .all(|reference| reference.staged_locally && reference.slice.is_none()),
-            "a geometry change must upload every whole region"
-        );
-    }
-
-    /// Fragmentation must not grow across repeated captures.
-    ///
-    /// Two captures are blind to accumulated layout state: the first split can
-    /// look like ordinary incremental work. Five generations vary their writes
-    /// and assert that the reference-count level stays a function of file geometry,
-    /// not the history of which pages changed.
-    #[test]
-    fn page_db_run_count_does_not_ratchet_across_repeated_captures() {
-        let tmp = tempdir("pagedb-ratchet");
-        let database = tmp.join("live.db");
-        let writer = make_page_db(&database, 8_000);
-        let bmk = [0x75; 32];
-
-        let mut published_map = DedupMap::default();
-        let mut run_counts = Vec::new();
-        let mut local_region_counts = Vec::new();
-        let mut previous_pages: Option<Vec<[u8; 32]>> = None;
-        let mut changed_pages_per_round = Vec::new();
-        let mut mint = seq_ids();
-
-        for generation in 0..5u32 {
-            let stage = staging(&bmk, &tmp.join(format!("stage-{generation}")));
-            let capture = stage
-                .capture_page_db(
-                    "mod/db",
-                    &database,
-                    &mut mint,
-                    (generation > 0).then_some(&published_map),
-                )
-                .unwrap();
-            run_counts.push(capture.status.run_count);
-            local_region_counts.push(
-                capture.items[0]
-                    .chunks
-                    .iter()
-                    .filter(|reference| reference.staged_locally)
-                    .count(),
-            );
-            assert!(!capture.status.fallback_to_whole_db);
-            assert_eq!(
-                capture.items[0].chunks.len(),
-                capture.status.run_count as usize,
-                "each logical region must emit exactly one ordered reference"
-            );
-            if let Some(previous) = previous_pages.as_ref() {
-                let changed = previous
-                    .iter()
-                    .zip(&capture.page_digests)
-                    .filter(|(left, right)| left != right)
-                    .count();
-                changed_pages_per_round.push(changed);
-            }
-            previous_pages = Some(capture.page_digests.clone());
-
-            let entries = entries_for("mod/db", capture.items[0].clone());
-            let mut next = DedupMap::default();
-            next.warm_from_entries(&entries);
-            let report = next.warm_page_db_regions(&entries);
-            assert_eq!(report.region_entries, 1);
-            published_map = next;
-
-            // Use a different set of rows each generation. Rewriting one set
-            // repeatedly would stop changing the image after its first round.
-            let transaction = writer.unchecked_transaction().unwrap();
-            for step in 0..9u32 {
-                let id = 37 + generation * 173 + step * 811;
-                let value = vec![0x40u8.wrapping_add(generation as u8); 960];
-                transaction
-                    .execute("UPDATE t SET v = ?1 WHERE id = ?2", (value, id))
-                    .unwrap();
-            }
-            transaction.commit().unwrap();
-            writer
-                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-                .unwrap();
-        }
-
-        eprintln!("run counts per generation: {run_counts:?}");
-        assert!(
-            changed_pages_per_round.iter().all(|changed| *changed > 0),
-            "every churn round must change the image; observed {changed_pages_per_round:?}"
-        );
-        assert!(
-            run_counts.windows(2).all(|pair| pair[0] == pair[1]),
-            "fixed-size captures must stay at one reference per position-addressed region: {run_counts:?}"
-        );
-        assert!(
-            local_region_counts[1..]
-                .iter()
-                .all(|local| *local > 0 && *local < run_counts[0] as usize / 2),
-            "incremental captures must upload changed regions without re-uploading the image: {local_region_counts:?}"
-        );
-        let baseline = i64::from(run_counts[1]).max(1);
-        let final_count = i64::from(*run_counts.last().unwrap());
-        assert!(
-            final_count <= baseline * 2,
-            "run count is ratcheting above its geometry-defined level: {run_counts:?}"
-        );
-    }
-
-    #[test]
-    fn page_db_growth_below_boundary_reuses_unchanged_regions() {
-        let tmp = tempdir("pagedb-growth");
-        let database = tmp.join("live.db");
-        let writer = make_page_db(&database, 8_000);
-        let bmk = [0x74; 32];
-        let mut mint = seq_ids();
-
-        let first_stage = staging(&bmk, &tmp.join("first-stage"));
-        let first = first_stage
-            .capture_page_db("mod/db", &database, &mut mint, None)
-            .unwrap();
-        let first_entries = entries_for("mod/db", first.items[0].clone());
-        let mut published_map = DedupMap::default();
-        published_map.warm_from_entries(&first_entries);
-        published_map.warm_page_db_regions(&first_entries);
-
-        let transaction = writer.unchecked_transaction().unwrap();
-        for id in 8_000..8_500u32 {
-            transaction
-                .execute(
-                    "INSERT INTO t (id, v) VALUES (?1, ?2)",
-                    (id, vec![id as u8; 960]),
-                )
-                .unwrap();
-        }
-        transaction.commit().unwrap();
-        writer
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-            .unwrap();
-
-        let second_stage = staging(&bmk, &tmp.join("second-stage"));
-        let second = second_stage
-            .capture_page_db("mod/db", &database, &mut mint, Some(&published_map))
-            .unwrap();
-        assert!(
-            second.items[0].raw_len > first.items[0].raw_len,
-            "growth fixture must increase the captured image"
-        );
-        let page_size = first.items[0].raw_len as usize / first.page_digests.len();
-        let established_pages = first.status.region_bytes as usize / page_size;
-        assert!(
-            second.page_digests.len().div_ceil(established_pages) <= PAGE_DB_RUN_BUDGET,
-            "fixture must grow without crossing the established geometry boundary"
-        );
-        assert_eq!(second.status.region_bytes, first.status.region_bytes);
-        assert_eq!(second.status.full_reupload_reason, None);
-        assert!(second.status.run_count > first.status.run_count);
-
-        let local = second.items[0]
-            .chunks
-            .iter()
-            .filter(|reference| reference.staged_locally)
-            .count();
-        let reused = second.items[0].chunks.len() - local;
-        assert!(local > 0, "growth must upload appended or changed regions");
-        assert!(
-            reused > 0,
-            "growth below a boundary must retain unchanged regions"
-        );
-        assert!(second.items[0]
-            .chunks
-            .iter()
-            .all(|reference| reference.slice.is_none()));
-
-        let journal = Journal {
-            module_id: "dbmod".into(),
-            entries: BTreeMap::from([("mod/db".into(), second.items.clone())]),
-            complete: true,
-            ..Default::default()
-        };
-        let split = journal_to_entries(&journal, &published_map, 0, 2);
-        assert_eq!(split.upload_ids.len(), local);
-        assert!(!split.pin_ids.is_empty());
-    }
-
-    #[test]
-    fn page_db_vacuum_and_truncation_keep_established_geometry() {
-        let tmp = tempdir("pagedb-vacuum-truncate");
-        let database = tmp.join("live.db");
-        let writer = make_page_db(&database, 12_000);
-        let bmk = [0x78; 32];
-        let mut mint = seq_ids();
-
-        let first_stage = staging(&bmk, &tmp.join("first-stage"));
-        let first = first_stage
-            .capture_page_db("mod/db", &database, &mut mint, None)
-            .unwrap();
-        let first_entries = entries_for("mod/db", first.items[0].clone());
-        let mut map = DedupMap::default();
-        map.warm_from_entries(&first_entries);
-        map.warm_page_db_regions(&first_entries);
-
-        let transaction = writer.unchecked_transaction().unwrap();
-        for id in (0..12_000u32).step_by(97) {
-            transaction
-                .execute("UPDATE t SET v = ?1 WHERE id = ?2", (vec![0xA5; 960], id))
-                .unwrap();
-        }
-        transaction.commit().unwrap();
-        writer
-            .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
-            .unwrap();
-
-        let vacuum_stage = staging(&bmk, &tmp.join("vacuum-stage"));
-        let vacuum = vacuum_stage
-            .capture_page_db("mod/db", &database, &mut mint, Some(&map))
-            .unwrap();
-        let vacuum_changes = first
-            .page_digests
-            .iter()
-            .zip(&vacuum.page_digests)
-            .filter(|(left, right)| left != right)
-            .count();
-        assert!(
-            vacuum_changes > 0,
-            "VACUUM fixture must rewrite database pages"
-        );
-        assert_eq!(vacuum.status.region_bytes, first.status.region_bytes);
-        assert_eq!(vacuum.status.full_reupload_reason, None);
-        assert_eq!(
-            vacuum.items[0].chunks.len(),
-            vacuum.status.run_count as usize
-        );
-
-        let vacuum_entries = entries_for("mod/db", vacuum.items[0].clone());
-        let mut vacuum_map = DedupMap::default();
-        vacuum_map.warm_from_entries(&vacuum_entries);
-        vacuum_map.warm_page_db_regions(&vacuum_entries);
-
-        writer
-            .execute("DELETE FROM t WHERE id >= 2_000", [])
-            .unwrap();
-        writer
-            .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
-            .unwrap();
-        let truncated_stage = staging(&bmk, &tmp.join("truncated-stage"));
-        let truncated = truncated_stage
-            .capture_page_db("mod/db", &database, &mut mint, Some(&vacuum_map))
-            .unwrap();
-        assert!(
-            truncated.items[0].raw_len < vacuum.items[0].raw_len,
-            "truncation fixture must reduce the image: {} vs {}",
-            truncated.items[0].raw_len,
-            vacuum.items[0].raw_len
-        );
-        assert_eq!(
-            truncated.status.region_bytes, vacuum.status.region_bytes,
-            "shrinkage must never select a finer geometry"
-        );
-        assert_eq!(truncated.status.full_reupload_reason, None);
-        assert!(truncated.status.run_count < vacuum.status.run_count);
-        assert_eq!(
-            truncated.items[0].chunks.len(),
-            truncated.status.run_count as usize
-        );
-    }
-
-    #[test]
-    fn page_db_content_addressed_head_migrates_with_reported_full_upload() {
-        let tmp = tempdir("pagedb-migration");
-        let database = tmp.join("live.db");
-        let _writer = make_page_db(&database, 4_000);
-        let bmk = [0x79; 32];
-        let mut mint = seq_ids();
-
-        let legacy_stage = staging(&bmk, &tmp.join("legacy-stage"));
-        let seed = legacy_stage
-            .capture_page_db("mod/db", &database, &mut mint, None)
-            .unwrap();
-        let mut legacy_entries = entries_for("mod/db", seed.items[0].clone());
-        for data in &mut legacy_entries[0].items[0].data {
-            let DataRef::Whole { obj } = data.clone() else {
-                panic!("seed capture must produce whole regions");
-            };
-            *data = DataRef::Slice {
-                len: obj.raw_len,
-                slab: obj,
-                offset: 0,
-            };
-        }
-        assert!(legacy_entries[0].items[0]
-            .data
-            .iter()
-            .all(|data| matches!(data, DataRef::Slice { .. })));
-
-        let mut migration_map = DedupMap::default();
-        migration_map.warm_from_entries(&legacy_entries);
-        let report = migration_map.warm_page_db_regions(&legacy_entries);
-        assert_eq!(report.migration_entries, 1);
-        assert!(migration_map.region_rows.is_empty());
-        assert_eq!(
-            migration_map.region_geometry("mod/db"),
-            Err(RegionColdReason::Migration)
-        );
-
-        let migrated_stage = staging(&bmk, &tmp.join("migrated-stage"));
-        let migrated = migrated_stage
-            .capture_page_db("mod/db", &database, &mut mint, Some(&migration_map))
-            .unwrap();
-        assert_eq!(
-            migrated.status.full_reupload_reason,
-            Some(PageDbReuploadReason::Migration)
-        );
-        assert!(migrated.items[0]
-            .chunks
-            .iter()
-            .all(|reference| reference.staged_locally && reference.slice.is_none()));
     }
 
     /// A corrupted source fails the integrity gate and leaves no
