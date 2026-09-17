@@ -1,8 +1,18 @@
 //! Unit and property tests for Cloud Plane v2 `SqlRows`, `CountingSql`,
 //! statement builder chunking, and counter semantics.
 
+#[allow(dead_code)]
+#[path = "../src/metering.rs"]
+mod metering;
 #[path = "../src/rows_sql.rs"]
-mod rows_sql;
+pub mod rows_sql;
+#[allow(dead_code)]
+#[path = "../src/sql_state.rs"]
+mod sql_state;
+
+mod account_do {
+    pub use crate::rows_sql;
+}
 
 use rows_sql::*;
 use std::sync::atomic::Ordering;
@@ -418,19 +428,16 @@ fn missing_row_read_increment_fails() {
 }
 
 #[test]
-fn test_read_account_state_view_propagates_query_failure_and_parse_error() {
-    // Arm 1: MockSqlBackend that fails the register query
+fn test_read_account_state_with_propagates_query_failure_and_parse_error() {
     let backend1 = Arc::new(MockSqlBackend::new());
     *backend1.fail_matching_query.lock().unwrap() = Some("registers WHERE id=1".to_string());
     let gauge1 = Arc::new(InstanceGauge::new("test-fail-reg-query".to_string()));
     let counters1 = RequestCounters::new(gauge1);
     let counting1 = CountingSql::new(Arc::clone(&backend1), counters1);
-    let rows1 = SqlRows::new(counting1);
 
-    // Simulate route handler dispatch from routes_v2::dispatch:
-    let route_result = match rows1.read_account_state_view(None) {
-        Ok(payload) => (200, payload.to_string()),
-        Err(e) => (500, format!("read account state failed: {e}")),
+    let route_result = match sql_state::read_account_state_with(&(), &counting1) {
+        Ok(view) => (200, format!("quotaBytes={}", view.quota_bytes)),
+        Err(error) => (500, format!("read account state failed: {error}")),
     };
 
     assert_eq!(
@@ -438,16 +445,15 @@ fn test_read_account_state_view_propagates_query_failure_and_parse_error() {
         "route must answer 500 when register query fails, not 200 with zeros"
     );
     assert!(
-        route_result.1.contains(SQL_STATE_REGISTERS),
+        route_result.1.contains("FROM registers WHERE id=1"),
         "route 500 error body must contain the failed statement, got: {}",
         route_result.1
     );
     assert!(
-        !route_result.1.contains("\"quotaBytes\":0"),
+        !route_result.1.contains("quotaBytes=0"),
         "must not render healthy empty account zeros on query failure"
     );
 
-    // Arm 2: Register row whose quota_bytes is non-numeric text
     let backend2 = Arc::new(MockSqlBackend::new());
     let corrupt_reg_json = serde_json::json!({
         "account_generation": 1,
@@ -468,13 +474,11 @@ fn test_read_account_state_view_propagates_query_failure_and_parse_error() {
     let gauge2 = Arc::new(InstanceGauge::new("test-corrupt-quota".to_string()));
     let counters2 = RequestCounters::new(gauge2);
     let counting2 = CountingSql::new(Arc::clone(&backend2), counters2);
-    let rows2 = SqlRows::new(counting2);
 
-    let parse_err = rows2
-        .read_account_state_view(None)
-        .expect_err("read_account_state_view must return Err when quota_bytes is non-numeric text");
+    let parse_err = sql_state::read_account_state_with(&(), &counting2)
+        .expect_err("read_account_state_with must reject a non-numeric quota");
     assert!(
-        parse_err.contains("quota_bytes"),
-        "error message must name `quota_bytes`, got: {parse_err}"
+        parse_err.to_string().contains("state quota"),
+        "error message must name the corrupt quota, got: {parse_err}"
     );
 }
