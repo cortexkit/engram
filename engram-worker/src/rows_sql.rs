@@ -1092,7 +1092,7 @@ fn fixed<const N: usize>(value: Vec<u8>, field: &'static str) -> R<[u8; N]> {
         .map_err(|_| RowsError::InvalidInput(format!("{field} must be {N} bytes")))
 }
 
-fn object_state(value: i64) -> R<ObjectState> {
+pub(crate) fn object_state(value: i64) -> R<ObjectState> {
     match value {
         0 => Ok(ObjectState::Claimed),
         1 => Ok(ObjectState::Live),
@@ -1103,7 +1103,7 @@ fn object_state(value: i64) -> R<ObjectState> {
     }
 }
 
-const fn object_state_code(value: ObjectState) -> i64 {
+pub(crate) const fn object_state_code(value: ObjectState) -> i64 {
     match value {
         ObjectState::Claimed => 0,
         ObjectState::Live => 1,
@@ -1113,7 +1113,7 @@ const fn object_state_code(value: ObjectState) -> i64 {
     }
 }
 
-fn reservation_state(value: i64) -> R<ReservationState> {
+pub(crate) fn reservation_state(value: i64) -> R<ReservationState> {
     match value {
         0 => Ok(ReservationState::Open),
         1 => Ok(ReservationState::Committed),
@@ -1122,7 +1122,7 @@ fn reservation_state(value: i64) -> R<ReservationState> {
     }
 }
 
-const fn reservation_state_code(value: ReservationState) -> i64 {
+pub(crate) const fn reservation_state_code(value: ReservationState) -> i64 {
     match value {
         ReservationState::Open => 0,
         ReservationState::Committed => 1,
@@ -1130,14 +1130,14 @@ const fn reservation_state_code(value: ReservationState) -> i64 {
     }
 }
 
-const fn hold_kind_code(value: ReservationHoldKind) -> i64 {
+pub(crate) const fn hold_kind_code(value: ReservationHoldKind) -> i64 {
     match value {
         ReservationHoldKind::Upload => 0,
         ReservationHoldKind::Reuse => 1,
     }
 }
 
-const fn task_kind_code(value: TaskKind) -> i64 {
+pub(crate) const fn task_kind_code(value: TaskKind) -> i64 {
     match value {
         TaskKind::HeadCas => 0,
         TaskKind::Retirement => 1,

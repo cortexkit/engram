@@ -1212,3 +1212,37 @@ fn publish_head_and_journal_guards_are_pinned() {
         Err(RowsError::Conflict("journal_sequence_gap".into()))
     );
 }
+
+#[test]
+fn publish_sql_enum_mappings_are_total_and_stable() {
+    for (state, code) in [
+        (ObjectState::Claimed, 0),
+        (ObjectState::Live, 1),
+        (ObjectState::DeletePending, 2),
+        (ObjectState::ProtectedUnknown, 3),
+        (ObjectState::Deleted, 4),
+    ] {
+        assert_eq!(object_state_code(state), code);
+        assert_eq!(object_state(code).unwrap(), state);
+    }
+    assert!(object_state(5).is_err());
+
+    for (state, code) in [
+        (ReservationState::Open, 0),
+        (ReservationState::Committed, 1),
+        (ReservationState::Expired, 2),
+    ] {
+        assert_eq!(reservation_state_code(state), code);
+        assert_eq!(reservation_state(code).unwrap(), state);
+    }
+    assert!(reservation_state(3).is_err());
+
+    assert_eq!(hold_kind_code(ReservationHoldKind::Upload), 0);
+    assert_eq!(hold_kind_code(ReservationHoldKind::Reuse), 1);
+    assert_eq!(task_kind_code(TaskKind::HeadCas), 0);
+    assert_eq!(task_kind_code(TaskKind::Retirement), 1);
+    assert_eq!(task_kind_code(TaskKind::Rescue), 2);
+    assert_eq!(task_kind_code(TaskKind::Reattest), 3);
+    assert_eq!(task_kind_code(TaskKind::Deletion), 4);
+    assert_eq!(task_kind_code(TaskKind::ExpirySweep), 5);
+}
