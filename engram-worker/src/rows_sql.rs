@@ -2082,52 +2082,197 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         Ok(None)
     }
 
-    fn closure_page(
-        &self,
-        _dev: &Pseudonym,
-        _rank: u64,
-        _after: Option<Cursor>,
-    ) -> R<Page<ObjectId>> {
-        Err(RowsError::Unimplemented("closure_page"))
+    fn closure_page(&self, dev: &Pseudonym, rank: u64, after: Option<Cursor>) -> R<Page<ObjectId>> {
+        let after = cursor_blob::<16>(after)?;
+        let (sql, params) = match after {
+            Some(id) => ("SELECT object_id FROM v2_support WHERE device=? AND rank=? AND object_id>? ORDER BY object_id LIMIT 256", vec![SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64), SqlParam::Blob(id.to_vec())]),
+            None => ("SELECT object_id FROM v2_support WHERE device=? AND rank=? ORDER BY object_id LIMIT 256", vec![SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64)]),
+        };
+        let rows = self
+            .counting
+            .query_typed::<V2ObjectIdSqlRow>(sql, &params)
+            .map_err(RowsError::Storage)?;
+        let decoded = rows
+            .iter()
+            .map(|row| fixed(row.object_id.clone(), "object_id"))
+            .collect::<R<Vec<_>>>()?;
+        let next =
+            (decoded.len() == PAGE_CAP).then(|| hex_cursor(decoded.last().expect("full page")));
+        Page::new(decoded, next)
     }
 
-    fn expired_reservations(&self, _now: u64, _after: Option<Cursor>) -> R<Page<ReservationRow>> {
-        Err(RowsError::Unimplemented("expired_reservations"))
+    fn expired_reservations(&self, now: u64, after: Option<Cursor>) -> R<Page<ReservationRow>> {
+        let after = cursor_blob::<16>(after)?;
+        let (sql, params) = match after {
+            Some(id) => ("SELECT pub_id,state,bytes,unspent_allotment,created_at,expires_at FROM v2_reservations WHERE state=0 AND expires_at<=? AND pub_id>? ORDER BY pub_id LIMIT 256", vec![SqlParam::Integer(now as i64), SqlParam::Blob(id.to_vec())]),
+            None => ("SELECT pub_id,state,bytes,unspent_allotment,created_at,expires_at FROM v2_reservations WHERE state=0 AND expires_at<=? ORDER BY pub_id LIMIT 256", vec![SqlParam::Integer(now as i64)]),
+        };
+        let rows = self
+            .counting
+            .query_typed::<V2ReservationSqlRow>(sql, &params)
+            .map_err(RowsError::Storage)?;
+        let decoded = rows
+            .iter()
+            .map(|row| {
+                Ok(ReservationRow {
+                    pub_id: fixed(row.pub_id.clone(), "pub_id")?,
+                    state: reservation_state(row.state)?,
+                    bytes: row.bytes as u64,
+                    unspent_allotment: row.unspent_allotment as u64,
+                    created_at: row.created_at as u64,
+                    expires_at: row.expires_at as u64,
+                })
+            })
+            .collect::<R<Vec<_>>>()?;
+        let next = (decoded.len() == PAGE_CAP)
+            .then(|| hex_cursor(&decoded.last().expect("full page").pub_id));
+        Page::new(decoded, next)
     }
 
-    fn expired_pins(&self, _now: u64, _after: Option<Cursor>) -> R<Page<PinRow>> {
-        Err(RowsError::Unimplemented("expired_pins"))
+    fn expired_pins(&self, now: u64, after: Option<Cursor>) -> R<Page<PinRow>> {
+        let after = cursor_blob::<16>(after)?;
+        let (sql, params) = match after {
+            Some(id) => ("SELECT pin_id,device,rank,created_at,expires_at FROM v2_pins WHERE expires_at<=? AND pin_id>? ORDER BY pin_id LIMIT 256", vec![SqlParam::Integer(now as i64), SqlParam::Blob(id.to_vec())]),
+            None => ("SELECT pin_id,device,rank,created_at,expires_at FROM v2_pins WHERE expires_at<=? ORDER BY pin_id LIMIT 256", vec![SqlParam::Integer(now as i64)]),
+        };
+        let rows = self
+            .counting
+            .query_typed::<V2PinSqlRow>(sql, &params)
+            .map_err(RowsError::Storage)?;
+        let decoded = rows
+            .iter()
+            .map(|row| decode_pin_row(row))
+            .collect::<R<Vec<_>>>()?;
+        let next = (decoded.len() == PAGE_CAP)
+            .then(|| hex_cursor(&decoded.last().expect("full page").pin_id));
+        Page::new(decoded, next)
     }
 
     fn retirement_candidates(
         &self,
-        _dev: &Pseudonym,
-        _policy: &Retention,
-        _now: u64,
-        _after: Option<Cursor>,
+        dev: &Pseudonym,
+        policy: &Retention,
+        now: u64,
+        after: Option<Cursor>,
     ) -> R<Page<GenerationRow>> {
-        Err(RowsError::Unimplemented("retirement_candidates"))
+        let after_rank = after
+            .map(|value| {
+                value
+                    .parse::<u64>()
+                    .map_err(|_| RowsError::InvalidInput("rank cursor is not an integer".into()))
+            })
+            .transpose()?
+            .unwrap_or(0);
+        let head_rank = self.head(dev)?.map_or(0, |head| head.rank);
+        let rank_cutoff = head_rank
+            .saturating_add(1)
+            .saturating_sub(policy.keep_generations);
+        let rows = self.counting.query_typed::<V2GenerationSqlRow>(
+            "SELECT device,rank,manifest_id,commit_hash,parent_manifest_id,published_at,key_epoch,state,cursor,retire_after FROM v2_generations WHERE device=? AND state=1 AND rank>? AND rank<? AND (retire_after IS NULL OR retire_after<=?) ORDER BY rank LIMIT 256",
+            &[SqlParam::Blob(dev.to_vec()), SqlParam::Integer(after_rank as i64), SqlParam::Integer(rank_cutoff as i64), SqlParam::Integer(now as i64)],
+        ).map_err(RowsError::Storage)?;
+        let decoded = rows
+            .iter()
+            .map(|row| decode_generation_row(row))
+            .collect::<R<Vec<_>>>()?;
+        let next = (decoded.len() == PAGE_CAP)
+            .then(|| decoded.last().expect("full page").rank.to_string());
+        Page::new(decoded, next)
     }
 
     fn quarantined_entries(
         &self,
-        _dev: &Pseudonym,
-        _rank: u64,
-        _after: Option<Cursor>,
+        dev: &Pseudonym,
+        rank: u64,
+        after: Option<Cursor>,
     ) -> R<Page<GenerationEntryRow>> {
-        Err(RowsError::Unimplemented("quarantined_entries"))
+        let after = cursor_blob::<16>(after)?;
+        let (sql, params) = match after {
+            Some(entry) => ("SELECT device,rank,entry_pseudonym,disposition,object_count,entry_state,state_at,cursor FROM v2_generation_entries WHERE device=? AND rank=? AND entry_state=1 AND entry_pseudonym>? ORDER BY entry_pseudonym LIMIT 256", vec![SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64), SqlParam::Blob(entry.to_vec())]),
+            None => ("SELECT device,rank,entry_pseudonym,disposition,object_count,entry_state,state_at,cursor FROM v2_generation_entries WHERE device=? AND rank=? AND entry_state=1 ORDER BY entry_pseudonym LIMIT 256", vec![SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64)]),
+        };
+        let rows = self
+            .counting
+            .query_typed::<V2GenerationEntrySqlRow>(sql, &params)
+            .map_err(RowsError::Storage)?;
+        let decoded = rows
+            .iter()
+            .map(|row| decode_generation_entry_row(row))
+            .collect::<R<Vec<_>>>()?;
+        let next = (decoded.len() == PAGE_CAP)
+            .then(|| hex_cursor(&decoded.last().expect("full page").entry_pseudonym));
+        Page::new(decoded, next)
     }
 
-    fn unreferenced_objects(&self, _older_than: u64, _after: Option<Cursor>) -> R<Page<ObjectId>> {
-        Err(RowsError::Unimplemented("unreferenced_objects"))
+    fn unreferenced_objects(&self, older_than: u64, after: Option<Cursor>) -> R<Page<ObjectId>> {
+        let after = cursor_blob::<16>(after)?;
+        let (sql, params) = match after {
+            Some(id) => ("SELECT object_id FROM v2_objects WHERE state IN (1,3) AND refcount=0 AND unreferenced_since<=? AND object_id>? ORDER BY object_id LIMIT 256", vec![SqlParam::Integer(older_than as i64), SqlParam::Blob(id.to_vec())]),
+            None => ("SELECT object_id FROM v2_objects WHERE state IN (1,3) AND refcount=0 AND unreferenced_since<=? ORDER BY object_id LIMIT 256", vec![SqlParam::Integer(older_than as i64)]),
+        };
+        let rows = self
+            .counting
+            .query_typed::<V2ObjectIdSqlRow>(sql, &params)
+            .map_err(RowsError::Storage)?;
+        let decoded = rows
+            .iter()
+            .map(|row| fixed(row.object_id.clone(), "object_id"))
+            .collect::<R<Vec<_>>>()?;
+        let next =
+            (decoded.len() == PAGE_CAP).then(|| hex_cursor(decoded.last().expect("full page")));
+        Page::new(decoded, next)
     }
 
-    fn pending_deletes(&self, _after: Option<Cursor>) -> R<Page<DeleteRow>> {
-        Err(RowsError::Unimplemented("pending_deletes"))
+    fn pending_deletes(&self, after: Option<Cursor>) -> R<Page<DeleteRow>> {
+        let after = cursor_blob::<16>(after)?;
+        let (sql, params) = match after {
+            Some(id) => ("SELECT object_id,scheduled_at FROM v2_deletes WHERE object_id>? ORDER BY object_id LIMIT 256", vec![SqlParam::Blob(id.to_vec())]),
+            None => ("SELECT object_id,scheduled_at FROM v2_deletes ORDER BY object_id LIMIT 256", Vec::new()),
+        };
+        let rows = self
+            .counting
+            .query_typed::<V2DeleteSqlRow>(sql, &params)
+            .map_err(RowsError::Storage)?;
+        let decoded = rows
+            .iter()
+            .map(|row| {
+                Ok(DeleteRow {
+                    object_id: fixed(row.object_id.clone(), "object_id")?,
+                    scheduled_at: row.scheduled_at as u64,
+                })
+            })
+            .collect::<R<Vec<_>>>()?;
+        let next = (decoded.len() == PAGE_CAP)
+            .then(|| hex_cursor(&decoded.last().expect("full page").object_id));
+        Page::new(decoded, next)
     }
 
-    fn expired_nonces(&self, _now: u64, _after: Option<Cursor>) -> R<Page<Nonce>> {
-        Err(RowsError::Unimplemented("expired_nonces"))
+    fn expired_nonces(&self, now: u64, after: Option<Cursor>) -> R<Page<Nonce>> {
+        let after = cursor_blob::<24>(after)?;
+        let (sql, params) = match after {
+            Some(nonce) => (
+                "SELECT nonce FROM v2_nonces WHERE seen_at<=? AND nonce>? ORDER BY nonce LIMIT 256",
+                vec![
+                    SqlParam::Integer(now as i64),
+                    SqlParam::Blob(nonce.to_vec()),
+                ],
+            ),
+            None => (
+                "SELECT nonce FROM v2_nonces WHERE seen_at<=? ORDER BY nonce LIMIT 256",
+                vec![SqlParam::Integer(now as i64)],
+            ),
+        };
+        let rows = self
+            .counting
+            .query_typed::<V2NonceSqlRow>(sql, &params)
+            .map_err(RowsError::Storage)?;
+        let decoded = rows
+            .iter()
+            .map(|row| fixed(row.nonce.clone(), "nonce"))
+            .collect::<R<Vec<_>>>()?;
+        let next =
+            (decoded.len() == PAGE_CAP).then(|| hex_cursor(decoded.last().expect("full page")));
+        Page::new(decoded, next)
     }
 
     fn apply(&mut self, effects: &[Effect]) -> R<()> {
