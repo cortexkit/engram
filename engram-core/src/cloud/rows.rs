@@ -307,12 +307,19 @@ pub struct StagedRow {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TaskKind {
-    HeadCas,
-    Retirement,
+    Reconstruction,
+    Freeze,
     Rescue,
-    Reattest,
-    Deletion,
+    Retirement,
     ExpirySweep,
+    Demotion,
+    DeleteClaim,
+    DeleteExecute,
+    IntentRevoke,
+    GenerationGc,
+    ReattestAbort,
+    HeadCas,
+    Reattest,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -349,11 +356,19 @@ pub enum Effect {
         id: ObjectId,
         delta: i64,
     },
+    UpdateObjectUnreferencedSince {
+        id: ObjectId,
+        at: Option<u64>,
+    },
     InsertGeneration(GenerationRow),
     UpdateGenerationState {
         dev: Pseudonym,
         rank: u64,
         state: GenerationState,
+    },
+    DeleteGeneration {
+        dev: Pseudonym,
+        rank: u64,
     },
     InsertGenerationEntry(GenerationEntryRow),
     UpdateEntryState {
@@ -361,6 +376,16 @@ pub enum Effect {
         rank: u64,
         entry: EntryPseudonym,
         state: EntryState,
+    },
+    DeleteGenerationEntry {
+        dev: Pseudonym,
+        rank: u64,
+        entry: EntryPseudonym,
+    },
+    SetFloorRelease {
+        dev: Pseudonym,
+        entry: EntryPseudonym,
+        release: FloorRelease,
     },
     InsertReservation(ReservationRow),
     UpdateReservation {
@@ -375,6 +400,12 @@ pub enum Effect {
     InsertPin(PinRow),
     DeletePin(PinId),
     InsertSupport(SupportRow),
+    InsertEntrySupport {
+        dev: Pseudonym,
+        rank: u64,
+        entry: EntryPseudonym,
+        id: ObjectId,
+    },
     UpdateSupportActiveEntries {
         dev: Pseudonym,
         rank: u64,
@@ -390,6 +421,9 @@ pub enum Effect {
         timestamp: u64,
     },
     UpdateRegisters(Registers),
+    UpdateRoster(RosterState),
+    SetSessionReseedUnacked(bool),
+    UpsertSessionWatermark(SessionWatermark),
     InsertDelete(DeleteRow),
     RemoveDelete(ObjectId),
     RecordRetired(RetiredRow),
@@ -922,6 +956,11 @@ impl AccountRows for MemRows {
                         }
                     }
                 }
+                Effect::UpdateObjectUnreferencedSince { id, at } => {
+                    if let Some(obj) = self.objects.get_mut(id) {
+                        obj.unreferenced_since = *at;
+                    }
+                }
                 Effect::InsertGeneration(gen) => {
                     self.generations.insert((gen.device, gen.rank), gen.clone());
                     self.manifest_generations
@@ -932,6 +971,18 @@ impl AccountRows for MemRows {
                 Effect::UpdateGenerationState { dev, rank, state } => {
                     if let Some(g) = self.generations.get_mut(&(*dev, *rank)) {
                         g.state = state.clone();
+                    }
+                }
+                Effect::DeleteGeneration { dev, rank } => {
+                    if let Some(generation) = self.generations.remove(&(*dev, *rank)) {
+                        if let Some(rows) =
+                            self.manifest_generations.get_mut(&generation.manifest_id)
+                        {
+                            rows.remove(&(*dev, *rank));
+                            if rows.is_empty() {
+                                self.manifest_generations.remove(&generation.manifest_id);
+                            }
+                        }
                     }
                 }
                 Effect::InsertGenerationEntry(entry) => {
@@ -949,6 +1000,17 @@ impl AccountRows for MemRows {
                     if let Some(e) = self.generation_entries.get_mut(&(*dev, *rank, *entry)) {
                         e.entry_state = state.clone();
                     }
+                }
+                Effect::DeleteGenerationEntry { dev, rank, entry } => {
+                    self.generation_entries.remove(&(*dev, *rank, *entry));
+                    self.entry_supports.remove(&(*dev, *rank, *entry));
+                }
+                Effect::SetFloorRelease {
+                    dev,
+                    entry,
+                    release,
+                } => {
+                    self.floor_releases.insert((*dev, *entry), release.clone());
                 }
                 Effect::InsertReservation(res) => {
                     self.reservations.insert(res.pub_id, res.clone());
@@ -1001,6 +1063,21 @@ impl AccountRows for MemRows {
                         .or_default()
                         .insert((support.device, support.rank));
                 }
+                Effect::InsertEntrySupport {
+                    dev,
+                    rank,
+                    entry,
+                    id,
+                } => {
+                    let rows = self
+                        .entry_supports
+                        .entry((*dev, *rank, *entry))
+                        .or_default();
+                    if !rows.contains(id) {
+                        rows.push(*id);
+                        rows.sort_unstable();
+                    }
+                }
                 Effect::UpdateSupportActiveEntries {
                     dev,
                     rank,
@@ -1026,6 +1103,16 @@ impl AccountRows for MemRows {
                 }
                 Effect::UpdateRegisters(regs) => {
                     self.reg = regs.clone();
+                }
+                Effect::UpdateRoster(roster) => {
+                    self.roster_state = roster.clone();
+                }
+                Effect::SetSessionReseedUnacked(value) => {
+                    self.session_reseed_unacknowledged = *value;
+                }
+                Effect::UpsertSessionWatermark(watermark) => {
+                    self.session_watermarks
+                        .insert(watermark.session_ref, watermark.clone());
                 }
                 Effect::InsertDelete(del) => {
                     self.deletes.insert(del.object_id, del.clone());

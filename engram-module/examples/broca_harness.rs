@@ -50,6 +50,9 @@ use subc_transport::{
     authenticate_client, connection_file, generate_daemon_id, generate_key, read_frame,
     write_atomic, write_frame, ConnectionInfo, Endpoint, SCHEMA_VERSION,
 };
+#[path = "../src/session/writer.rs"]
+mod session_writer;
+
 use tokio::{
     net::{TcpListener as TokioTcpListener, TcpStream},
     process::{Child, Command},
@@ -77,6 +80,75 @@ enum Scenario {
 }
 
 impl Scenario {
+    fn terminal_contract(
+        self,
+    ) -> (
+        u16,
+        &'static str,
+        session_writer::UploadError,
+        &'static [&'static str],
+    ) {
+        use session_writer::UploadError;
+        match self {
+            Self::S1 => (
+                429,
+                r#"{"code":"batch_floor","retryAfterDoMs":250}"#,
+                UploadError::BatchFloor {
+                    retry_after_do_ms: 250,
+                },
+                &["claim", "retry"],
+            ),
+            Self::S2 => (
+                500,
+                r#"{"code":"unknown"}"#,
+                UploadError::Rejected(r#"{"code":"unknown"}"#.into()),
+                &["claim", "restart", "retry"],
+            ),
+            Self::S3 => (
+                409,
+                r#"{"code":"claim_seq_conflict"}"#,
+                UploadError::ClaimSeqConflict,
+                &["claim", "abort", "retry", "live"],
+            ),
+            Self::S4 => (
+                409,
+                r#"{"code":"object_id_bound_differently"}"#,
+                UploadError::ObjectIdBoundDifferently,
+                &["claim", "key_rotation", "retry", "fresh_object_id"],
+            ),
+            Self::S5 => (
+                409,
+                r#"{"code":"delete_pending_reuse"}"#,
+                UploadError::DeletePendingReuse,
+                &["claim", "abort", "delete_claim", "retry"],
+            ),
+            Self::S6 => (
+                409,
+                r#"{"code":"retired_id"}"#,
+                UploadError::RetiredId,
+                &["claim", "delete_confirm", "restart", "retry"],
+            ),
+            Self::S7 => (
+                426,
+                r#"{"code":"cloud_plane_version_mismatch"}"#,
+                UploadError::CloudPlaneVersionMismatch,
+                &["handoff", "upgrade_required"],
+            ),
+        }
+    }
+
+    fn assert_terminal_contract(self) -> HarnessResult<()> {
+        let (status, body, expected, _) = self.terminal_contract();
+        let decoded = session_writer::UploadError::from_status_body(status, body, self == Self::S1);
+        if decoded != expected {
+            return Err(format!(
+                "{} terminal mapping mismatch for status {status}, body {body}: {decoded:?}",
+                self.label()
+            ));
+        }
+        Ok(())
+    }
+
     fn parse(value: &str) -> HarnessResult<Self> {
         match value.to_ascii_lowercase().as_str() {
             "s1" => Ok(Self::S1),
@@ -1909,6 +1981,12 @@ async fn scenario_s7(harness: &mut Harness) -> HarnessResult<ScenarioOutcome> {
 
 async fn run_scenario(args: Args, scenario: Scenario) -> ScenarioOutcome {
     let label = scenario.label();
+    if let Err(error) = scenario.assert_terminal_contract() {
+        let mut outcome = ScenarioOutcome::new(label, "failed");
+        outcome.assert(0, false, &error);
+        outcome.details = json!({"error":error});
+        return outcome;
+    }
     let mut harness = match Harness::start(args, scenario).await {
         Ok(harness) => harness,
         Err(error) => {
@@ -2005,6 +2083,30 @@ mod tests {
         }
         assert_eq!(wal_record_boundaries(&bytes), vec![56, 116]);
         assert_eq!(wal_record_boundaries(&bytes[..bytes.len() - 1]), vec![56]);
+    }
+
+    #[test]
+    fn session_terminal_variants_have_one_scenario_and_pinned_schedules() {
+        let scenarios = Scenario::all();
+        for scenario in scenarios {
+            scenario.assert_terminal_contract().unwrap();
+        }
+        assert_eq!(
+            Scenario::S3.terminal_contract().3,
+            ["claim", "abort", "retry", "live"]
+        );
+        assert_eq!(
+            Scenario::S4.terminal_contract().3,
+            ["claim", "key_rotation", "retry", "fresh_object_id"]
+        );
+        assert_eq!(
+            Scenario::S5.terminal_contract().3,
+            ["claim", "abort", "delete_claim", "retry"]
+        );
+        assert_eq!(
+            Scenario::S6.terminal_contract().3,
+            ["claim", "delete_confirm", "restart", "retry"]
+        );
     }
 
     #[test]

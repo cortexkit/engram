@@ -7,8 +7,12 @@
 pub mod account;
 pub mod explore;
 pub mod gateway;
+pub mod reclamation;
+pub mod reconstruction;
+pub mod rows;
 pub mod session_gateway;
 pub mod session_lease;
+pub mod sync;
 pub mod token;
 pub mod types;
 

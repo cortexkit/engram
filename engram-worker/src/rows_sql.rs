@@ -6,10 +6,7 @@
 
 #![allow(dead_code, unused_imports, clippy::redundant_closure)]
 
-#[path = "../../engram-core/src/cloud/rows.rs"]
-pub mod rows;
-
-pub use rows::*;
+pub use engram_core::cloud::rows::*;
 
 use serde::{Deserialize, Serialize};
 use std::ops::Deref;
@@ -1102,6 +1099,114 @@ struct V2RegistersSqlRow {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+struct V2GenerationSqlRow {
+    #[serde(with = "serde_bytes")]
+    device: Vec<u8>,
+    rank: i64,
+    #[serde(with = "serde_bytes")]
+    manifest_id: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    commit_hash: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    parent_manifest_id: Option<Vec<u8>>,
+    published_at: i64,
+    key_epoch: i64,
+    state: i64,
+    cursor: Option<String>,
+    retire_after: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct V2GenerationEntrySqlRow {
+    #[serde(with = "serde_bytes")]
+    device: Vec<u8>,
+    rank: i64,
+    #[serde(with = "serde_bytes")]
+    entry_pseudonym: Vec<u8>,
+    disposition: i64,
+    object_count: i64,
+    entry_state: i64,
+    state_at: Option<i64>,
+    cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct V2FloorReleaseSqlRow {
+    rank: i64,
+    at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct V2PairSqlRow {
+    #[serde(with = "serde_bytes")]
+    device: Vec<u8>,
+    rank: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct V2PinSqlRow {
+    #[serde(with = "serde_bytes")]
+    pin_id: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    device: Vec<u8>,
+    rank: i64,
+    created_at: i64,
+    expires_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct V2CountSqlRow {
+    count: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct V2RosterSqlRow {
+    #[serde(with = "serde_bytes")]
+    device: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct V2BoolSqlRow {
+    value: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct V2SessionWatermarkSqlRow {
+    #[serde(with = "serde_bytes")]
+    session_ref: Vec<u8>,
+    watermark: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct V2SupportSqlRow {
+    #[serde(with = "serde_bytes")]
+    device: Vec<u8>,
+    rank: i64,
+    #[serde(with = "serde_bytes")]
+    object_id: Vec<u8>,
+    active_entries: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct V2ObjectIdSqlRow {
+    #[serde(with = "serde_bytes")]
+    object_id: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct V2DeleteSqlRow {
+    #[serde(with = "serde_bytes")]
+    object_id: Vec<u8>,
+    scheduled_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct V2NonceSqlRow {
+    #[serde(with = "serde_bytes")]
+    nonce: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct ControlHeadSqlRow {
     #[serde(with = "serde_bytes")]
     control_head: Vec<u8>,
@@ -1160,12 +1265,69 @@ pub(crate) const fn hold_kind_code(value: ReservationHoldKind) -> i64 {
 
 pub(crate) const fn task_kind_code(value: TaskKind) -> i64 {
     match value {
-        TaskKind::HeadCas => 0,
-        TaskKind::Retirement => 1,
+        TaskKind::Reconstruction => 0,
+        TaskKind::Freeze => 1,
         TaskKind::Rescue => 2,
-        TaskKind::Reattest => 3,
-        TaskKind::Deletion => 4,
-        TaskKind::ExpirySweep => 5,
+        TaskKind::Retirement => 3,
+        TaskKind::ExpirySweep => 4,
+        TaskKind::Demotion => 5,
+        TaskKind::DeleteClaim => 6,
+        TaskKind::DeleteExecute => 7,
+        TaskKind::IntentRevoke => 8,
+        TaskKind::GenerationGc => 9,
+        TaskKind::ReattestAbort => 10,
+        TaskKind::HeadCas => 11,
+        TaskKind::Reattest => 12,
+    }
+}
+
+fn generation_state(value: i64, cursor: Option<String>) -> R<GenerationState> {
+    match value {
+        0 => Ok(GenerationState::Staged),
+        1 => Ok(GenerationState::Retained),
+        2 => Ok(GenerationState::Deleting(cursor)),
+        _ => Err(RowsError::InvalidInput("unknown generation state".into())),
+    }
+}
+
+fn generation_state_columns(value: &GenerationState) -> (i64, SqlParam) {
+    match value {
+        GenerationState::Staged => (0, SqlParam::Null),
+        GenerationState::Retained => (1, SqlParam::Null),
+        GenerationState::Deleting(cursor) => {
+            (2, cursor.clone().map_or(SqlParam::Null, SqlParam::Text))
+        }
+    }
+}
+
+fn entry_state(value: i64, state_at: Option<i64>, cursor: Option<String>) -> R<EntryState> {
+    match value {
+        0 => Ok(EntryState::Retained),
+        1 => Ok(EntryState::Quarantined(state_at.unwrap_or_default() as u64)),
+        2 => Ok(EntryState::Retiring(cursor)),
+        3 => Ok(EntryState::Rescuing(cursor)),
+        4 => Ok(EntryState::Retired),
+        5 => Ok(EntryState::Lost),
+        _ => Err(RowsError::InvalidInput("unknown entry state".into())),
+    }
+}
+
+fn entry_state_columns(value: &EntryState) -> (i64, SqlParam, SqlParam) {
+    match value {
+        EntryState::Retained => (0, SqlParam::Null, SqlParam::Null),
+        EntryState::Quarantined(at) => (1, SqlParam::Integer(*at as i64), SqlParam::Null),
+        EntryState::Retiring(cursor) => (
+            2,
+            SqlParam::Null,
+            cursor.clone().map_or(SqlParam::Null, SqlParam::Text),
+        ),
+        EntryState::Rescuing(cursor) => (
+            3,
+            SqlParam::Null,
+            cursor.clone().map_or(SqlParam::Null, SqlParam::Text),
+        ),
+        EntryState::Retired => (4, SqlParam::Null, SqlParam::Null),
+        EntryState::Lost => (5, SqlParam::Null, SqlParam::Null),
     }
 }
 
@@ -1210,6 +1372,22 @@ impl<B: SqlBackend> SqlRows<B> {
             "CREATE TABLE IF NOT EXISTS v2_staged_settlements (pub_id BLOB PRIMARY KEY, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, staged_at INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_tasks (kind INTEGER PRIMARY KEY, cursor TEXT, deadline INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_registers (id INTEGER PRIMARY KEY CHECK(id = 1), used_bytes INTEGER NOT NULL, quota_bytes INTEGER NOT NULL, current_rank INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_generations (device BLOB NOT NULL, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, commit_hash BLOB NOT NULL, parent_manifest_id BLOB, published_at INTEGER NOT NULL, key_epoch INTEGER NOT NULL, state INTEGER NOT NULL, cursor TEXT, retire_after INTEGER, PRIMARY KEY(device, rank))",
+            "CREATE INDEX IF NOT EXISTS v2_generations_manifest ON v2_generations(manifest_id, device, rank)",
+            "CREATE TABLE IF NOT EXISTS v2_generation_entries (device BLOB NOT NULL, rank INTEGER NOT NULL, entry_pseudonym BLOB NOT NULL, disposition INTEGER NOT NULL, object_count INTEGER NOT NULL, entry_state INTEGER NOT NULL, state_at INTEGER, cursor TEXT, PRIMARY KEY(device, rank, entry_pseudonym))",
+            "CREATE TABLE IF NOT EXISTS v2_floor_releases (device BLOB NOT NULL, entry_pseudonym BLOB NOT NULL, rank INTEGER NOT NULL, released_at INTEGER NOT NULL, PRIMARY KEY(device, entry_pseudonym))",
+            "CREATE TABLE IF NOT EXISTS v2_pins (pin_id BLOB PRIMARY KEY, device BLOB NOT NULL, rank INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)",
+            "CREATE INDEX IF NOT EXISTS v2_pins_generation ON v2_pins(device, rank, pin_id)",
+            "CREATE TABLE IF NOT EXISTS v2_nonces (nonce BLOB PRIMARY KEY, seen_at INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_rates (rate_key TEXT NOT NULL, timestamp INTEGER NOT NULL)",
+            "CREATE INDEX IF NOT EXISTS v2_rates_key_time ON v2_rates(rate_key, timestamp)",
+            "CREATE TABLE IF NOT EXISTS v2_roster (device BLOB PRIMARY KEY)",
+            "CREATE TABLE IF NOT EXISTS v2_session_meta (id INTEGER PRIMARY KEY CHECK(id = 1), reseed_unacked INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_session_watermarks (session_ref BLOB PRIMARY KEY, watermark INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_support (device BLOB NOT NULL, rank INTEGER NOT NULL, object_id BLOB NOT NULL, active_entries INTEGER NOT NULL, PRIMARY KEY(device, rank, object_id))",
+            "CREATE INDEX IF NOT EXISTS v2_support_object ON v2_support(object_id, device, rank)",
+            "CREATE TABLE IF NOT EXISTS v2_entry_support (device BLOB NOT NULL, rank INTEGER NOT NULL, entry_pseudonym BLOB NOT NULL, object_id BLOB NOT NULL, PRIMARY KEY(device, rank, entry_pseudonym, object_id))",
+            "CREATE TABLE IF NOT EXISTS v2_deletes (object_id BLOB PRIMARY KEY, scheduled_at INTEGER NOT NULL)",
         ];
         for statement in SCHEMA {
             self.counting

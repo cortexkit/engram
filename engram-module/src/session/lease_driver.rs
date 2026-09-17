@@ -859,6 +859,13 @@ pub struct CloudTailUploader {
 }
 
 impl TailUploader for CloudTailUploader {
+    fn claim_context(&self) -> (u64, u64) {
+        (
+            u64::from(self.account_generation),
+            u64::from(self.key_epoch),
+        )
+    }
+
     fn put_tail(&mut self, mut upload: TailUpload) -> Result<(), UploadError> {
         let context = engram_core::envelope::ObjectContext {
             account_id: self.account_id,
@@ -1040,24 +1047,12 @@ impl TokenCasPublisher for CloudTokenCasPublisher<'_> {
 }
 
 fn upload_cloud_error(error: crate::cloud::CloudError, batch_floor: bool) -> UploadError {
-    if let crate::cloud::CloudError::Rejected(429, body) = &error {
-        if batch_floor {
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
-                if let Some(retry) = value
-                    .get("retryAfterDoMs")
-                    .and_then(serde_json::Value::as_u64)
-                {
-                    return UploadError::BatchFloor {
-                        retry_after_do_ms: retry,
-                    };
-                }
-            }
-            return UploadError::BatchFloor {
-                retry_after_do_ms: 1_000,
-            };
+    match &error {
+        crate::cloud::CloudError::Rejected(status, body) => {
+            UploadError::from_status_body(*status, body, batch_floor)
         }
+        _ => UploadError::Rejected(format!("{error:?}")),
     }
-    UploadError::Rejected(format!("{error:?}"))
 }
 
 fn cloud_transport_error(error: crate::cloud::CloudError) -> TransportError {

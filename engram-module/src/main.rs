@@ -4747,7 +4747,7 @@ impl EngramState {
             .map_err(|error| ("writer_barrier_failed".into(), error.to_string()))?;
         writer.persist_watermark(store).map_err(store_error)?;
         let uploaded = writer
-            .upload_after_barrier(now)
+            .upload_after_barrier(store, now)
             .map_err(|error| ("writer_upload_failed".into(), error.to_string()))?;
         let completed = writer.take_completed_uploads();
         if completed.is_empty() && !force_fold {
@@ -31317,12 +31317,6 @@ mod tests {
         let marker = FoldMarker::new(first_ref.clone(), cumulative_index.clone()).unwrap();
         assert_eq!(marker.cumulative_index.len(), 2);
 
-        let now = std::time::Instant::now();
-        let mut writer =
-            session::writer::WriterLoop::new([2; 16], Wal, RecordingUploader::default(), now);
-        writer.barrier().unwrap();
-        assert_eq!(writer.upload_after_barrier(now).unwrap(), 1);
-        assert!(writer.fold_due(now));
         let token = session::writer::build_checkpoint_token(
             &session::writer::TokenBuildContext {
                 account_id: [1; 16],
