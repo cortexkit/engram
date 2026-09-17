@@ -1825,16 +1825,45 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         Page::new(decoded, None)
     }
 
-    fn pin(&self, _pin_id: &PinId) -> R<Option<PinRow>> {
-        Err(RowsError::Unimplemented("pin"))
+    fn pin(&self, pin_id: &PinId) -> R<Option<PinRow>> {
+        let rows = self
+            .counting
+            .query_typed::<V2PinSqlRow>(
+                "SELECT pin_id,device,rank,created_at,expires_at FROM v2_pins WHERE pin_id=?",
+                &[SqlParam::Blob(pin_id.to_vec())],
+            )
+            .map_err(RowsError::Storage)?;
+        rows.first().map(|row| decode_pin_row(row)).transpose()
     }
 
-    fn pins_on(&self, _dev: &Pseudonym, _rank: u64, _after: Option<Cursor>) -> R<Page<PinRow>> {
-        Err(RowsError::Unimplemented("pins_on"))
+    fn pins_on(&self, dev: &Pseudonym, rank: u64, after: Option<Cursor>) -> R<Page<PinRow>> {
+        let after = cursor_blob::<16>(after)?;
+        let (sql, params) = match after {
+            Some(pin_id) => ("SELECT pin_id,device,rank,created_at,expires_at FROM v2_pins WHERE device=? AND rank=? AND pin_id>? ORDER BY pin_id LIMIT 256", vec![SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64), SqlParam::Blob(pin_id.to_vec())]),
+            None => ("SELECT pin_id,device,rank,created_at,expires_at FROM v2_pins WHERE device=? AND rank=? ORDER BY pin_id LIMIT 256", vec![SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64)]),
+        };
+        let rows = self
+            .counting
+            .query_typed::<V2PinSqlRow>(sql, &params)
+            .map_err(RowsError::Storage)?;
+        let decoded = rows
+            .iter()
+            .map(|row| decode_pin_row(row))
+            .collect::<R<Vec<_>>>()?;
+        let next = (decoded.len() == PAGE_CAP)
+            .then(|| hex_cursor(&decoded.last().expect("full page").pin_id));
+        Page::new(decoded, next)
     }
 
-    fn nonce_seen(&self, _nonce: &Nonce) -> R<bool> {
-        Err(RowsError::Unimplemented("nonce_seen"))
+    fn nonce_seen(&self, nonce: &Nonce) -> R<bool> {
+        let rows = self
+            .counting
+            .query_typed::<V2CountSqlRow>(
+                "SELECT COUNT(*) AS count FROM v2_nonces WHERE nonce=?",
+                &[SqlParam::Blob(nonce.to_vec())],
+            )
+            .map_err(RowsError::Storage)?;
+        Ok(rows.first().and_then(|row| row.count).unwrap_or(0) != 0)
     }
 
     fn journal_tail(&self, dev: &Pseudonym) -> R<Option<JournalTail>> {
@@ -1877,8 +1906,19 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         Ok(None)
     }
 
-    fn rate_counter(&self, _key: &RateKey, _window: u64) -> R<u32> {
-        Err(RowsError::Unimplemented("rate_counter"))
+    fn rate_counter(&self, key: &RateKey, window: u64) -> R<u32> {
+        let rows = self
+            .counting
+            .query_typed::<V2CountSqlRow>(
+                "SELECT COUNT(*) AS count FROM v2_rates WHERE rate_key=? AND timestamp>=?",
+                &[
+                    SqlParam::Text(key.key.clone()),
+                    SqlParam::Integer(window as i64),
+                ],
+            )
+            .map_err(RowsError::Storage)?;
+        let count = rows.first().and_then(|row| row.count).unwrap_or(0);
+        u32::try_from(count).map_err(|_| RowsError::InvalidInput("rate count overflow".into()))
     }
 
     fn registers(&self) -> R<Registers> {
@@ -1915,29 +1955,92 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
     }
 
     fn roster(&self) -> R<RosterState> {
-        Err(RowsError::Unimplemented("roster"))
+        let rows = self
+            .counting
+            .query_typed::<V2RosterSqlRow>("SELECT device FROM v2_roster ORDER BY device", &[])
+            .map_err(RowsError::Storage)?;
+        Ok(RosterState {
+            devices: rows
+                .iter()
+                .map(|row| fixed(row.device.clone(), "device"))
+                .collect::<R<Vec<_>>>()?,
+        })
     }
 
     fn session_reseed_unacked(&self) -> R<bool> {
-        Err(RowsError::Unimplemented("session_reseed_unacked"))
+        let rows = self
+            .counting
+            .query_typed::<V2BoolSqlRow>(
+                "SELECT reseed_unacked AS value FROM v2_session_meta WHERE id=1",
+                &[],
+            )
+            .map_err(RowsError::Storage)?;
+        Ok(rows.first().is_some_and(|row| row.deref().value != 0))
     }
 
-    fn session_watermark(&self, _session_ref: &SessionRef) -> R<Option<SessionWatermark>> {
-        Err(RowsError::Unimplemented("session_watermark"))
+    fn session_watermark(&self, session_ref: &SessionRef) -> R<Option<SessionWatermark>> {
+        let rows = self
+            .counting
+            .query_typed::<V2SessionWatermarkSqlRow>(
+                "SELECT session_ref,watermark FROM v2_session_watermarks WHERE session_ref=?",
+                &[SqlParam::Blob(session_ref.to_vec())],
+            )
+            .map_err(RowsError::Storage)?;
+        rows.first()
+            .map(|row| {
+                Ok(SessionWatermark {
+                    session_ref: fixed(row.session_ref.clone(), "session_ref")?,
+                    watermark: row.watermark as u64,
+                })
+            })
+            .transpose()
     }
 
-    fn support(&self, _dev: &Pseudonym, _rank: u64, _ids: &IdSet<256>) -> R<Vec<SupportRow>> {
-        Err(RowsError::Unimplemented("support"))
+    fn support(&self, dev: &Pseudonym, rank: u64, ids: &IdSet<256>) -> R<Vec<SupportRow>> {
+        let mut decoded = Vec::new();
+        for id in ids.iter() {
+            let rows = self
+                .counting
+                .query_typed::<V2SupportSqlRow>(
+                    "SELECT device,rank,object_id,active_entries FROM v2_support WHERE device=? AND rank=? AND object_id=?",
+                    &[SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64), SqlParam::Blob(id.to_vec())],
+                )
+                .map_err(RowsError::Storage)?;
+            if let Some(row) = rows.first() {
+                decoded.push(SupportRow {
+                    device: fixed(row.device.clone(), "device")?,
+                    rank: row.rank as u64,
+                    object_id: fixed(row.object_id.clone(), "object_id")?,
+                    active_entries: row.active_entries as u64,
+                });
+            }
+        }
+        Ok(decoded)
     }
 
     fn entry_support(
         &self,
-        _dev: &Pseudonym,
-        _rank: u64,
-        _entry: &EntryPseudonym,
-        _after: Option<Cursor>,
+        dev: &Pseudonym,
+        rank: u64,
+        entry: &EntryPseudonym,
+        after: Option<Cursor>,
     ) -> R<Page<ObjectId>> {
-        Err(RowsError::Unimplemented("entry_support"))
+        let after = cursor_blob::<16>(after)?;
+        let (sql, params) = match after {
+            Some(id) => ("SELECT object_id FROM v2_entry_support WHERE device=? AND rank=? AND entry_pseudonym=? AND object_id>? ORDER BY object_id LIMIT 256", vec![SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64), SqlParam::Blob(entry.to_vec()), SqlParam::Blob(id.to_vec())]),
+            None => ("SELECT object_id FROM v2_entry_support WHERE device=? AND rank=? AND entry_pseudonym=? ORDER BY object_id LIMIT 256", vec![SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64), SqlParam::Blob(entry.to_vec())]),
+        };
+        let rows = self
+            .counting
+            .query_typed::<V2ObjectIdSqlRow>(sql, &params)
+            .map_err(RowsError::Storage)?;
+        let decoded = rows
+            .iter()
+            .map(|row| fixed(row.object_id.clone(), "object_id"))
+            .collect::<R<Vec<_>>>()?;
+        let next =
+            (decoded.len() == PAGE_CAP).then(|| hex_cursor(decoded.last().expect("full page")));
+        Page::new(decoded, next)
     }
 
     fn staged_settlement(&self, pub_id: &PubId) -> R<Option<StagedRow>> {
