@@ -445,6 +445,38 @@ pub trait AccountRows {
 
     // Atomic effect application
     fn apply(&mut self, effects: &[Effect]) -> R<()>;
+
+    // State query methods for /state inspection
+    fn read_state_registers(&self) -> R<Option<serde_json::Value>> {
+        Ok(None)
+    }
+    fn read_state_control_chain(&self) -> R<Vec<serde_json::Value>> {
+        Ok(Vec::new())
+    }
+    fn read_state_heads(&self) -> R<Vec<serde_json::Value>> {
+        Ok(Vec::new())
+    }
+    fn read_state_quarantines(&self) -> R<Vec<serde_json::Value>> {
+        Ok(Vec::new())
+    }
+    fn read_state_pending_delete_token(
+        &self,
+        _object_id: &ObjectId,
+    ) -> R<Option<serde_json::Value>> {
+        Ok(None)
+    }
+    fn read_state_session_index(&self) -> R<Vec<serde_json::Value>> {
+        Ok(Vec::new())
+    }
+    fn read_state_session_reseed(&self) -> R<Vec<serde_json::Value>> {
+        Ok(Vec::new())
+    }
+    fn read_state_counts(&self) -> R<Option<serde_json::Value>> {
+        Ok(None)
+    }
+    fn read_state_incomplete_devices(&self) -> R<Vec<serde_json::Value>> {
+        Ok(Vec::new())
+    }
 }
 
 /// In-memory implementation of AccountRows using BTreeMaps.

@@ -22,7 +22,45 @@ use engram_core::cloud::session_gateway::{SessionRetiredOutboxEntry, SettlementO
 use engram_core::signed_req::Operation;
 use serde::Deserialize;
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use worker::*;
+
+#[path = "rows_sql.rs"]
+pub mod rows_sql;
+
+pub mod routes_v2 {
+    use super::*;
+    use worker::{Method, Request, Response, Result};
+
+    /// Dispatch hook for v2 routes: C13-1 serves /state through AccountRows;
+    /// C13-3 publishes the remaining route surface behind this seam.
+    pub async fn dispatch<B: rows_sql::SqlBackend>(
+        req: &mut Request,
+        rows: &rows_sql::SqlRows<B>,
+        _account_do: &EngramAccountDo,
+    ) -> Option<Result<Response>> {
+        let path = req.path();
+        if req.method() == Method::Get && path.ends_with("/state") {
+            let calling_device = req
+                .headers()
+                .get(crate::DEVICE_PSEUDONYM_HEADER)
+                .ok()
+                .flatten()
+                .and_then(|value| hex_to_array::<16>(&value));
+
+            match rows.read_account_state_view(calling_device) {
+                Ok(payload) => Some(Response::from_json(&payload)),
+                Err(e) => Some(Response::error(
+                    format!("read account state failed: {e}"),
+                    500,
+                )),
+            }
+        } else {
+            None
+        }
+    }
+}
 
 /// Wire cap for a staged GC-plan preimage: 512 candidates plus heads and
 /// framing fit comfortably; anything larger is not a well-formed plan.
@@ -542,6 +580,8 @@ pub struct EngramAccountDo {
     cache: GatewayCache,
     reconstruction_account: RefCell<Option<String>>,
     request_meter: RefCell<MeterDelta>,
+    instance_gauge: Arc<rows_sql::InstanceGauge>,
+    test_retained_rows: RefCell<Vec<rows_sql::Tracked<Vec<u8>>>>,
 }
 
 impl PurgeBackend for EngramAccountDo {
@@ -582,16 +622,248 @@ impl PurgeBackend for EngramAccountDo {
 
 impl DurableObject for EngramAccountDo {
     fn new(state: State, env: Env) -> Self {
+        static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nonce = format!("{:016x}{:08x}", Date::now().as_millis(), seq);
         Self {
             state,
             env,
             cache: GatewayCache::new(),
             reconstruction_account: RefCell::new(None),
             request_meter: RefCell::new(MeterDelta::default()),
+            instance_gauge: Arc::new(rows_sql::InstanceGauge::new(nonce)),
+            test_retained_rows: RefCell::new(Vec::new()),
         }
     }
 
     async fn fetch(&self, mut req: Request) -> Result<Response> {
+        let counters = rows_sql::RequestCounters::new(Arc::clone(&self.instance_gauge));
+
+        #[cfg(target_arch = "wasm32")]
+        let sql = Arc::new(self.state.storage().sql());
+        #[cfg(target_arch = "wasm32")]
+        let counting_sql = rows_sql::CountingSql::new(sql, counters.clone());
+        #[cfg(target_arch = "wasm32")]
+        let rows = rows_sql::SqlRows::new(counting_sql);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let mock = Arc::new(rows_sql::MockSqlBackend::new());
+        #[cfg(not(target_arch = "wasm32"))]
+        let counting_sql = rows_sql::CountingSql::new(mock, counters.clone());
+        #[cfg(not(target_arch = "wasm32"))]
+        let rows = rows_sql::SqlRows::new(counting_sql);
+
+        // Check TEST_ROW_COUNTERS binding: test-only routes are ONLY active when binding is set!
+        let test_binding_active = self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok();
+
+        if test_binding_active {
+            let path = req.path();
+            let is_query_retain = req
+                .url()
+                .ok()
+                .and_then(|u| u.query().map(|q| q.contains("test_retain=1")))
+                .unwrap_or(false);
+            if path.ends_with("/test-retain-row") || is_query_retain {
+                let token = counters.create_token();
+                self.test_retained_rows
+                    .borrow_mut()
+                    .push(rows_sql::Tracked::new(vec![0xAA], token));
+                let resp = Response::from_json(&serde_json::json!({
+                    "status": "row_retained",
+                    "retained_count": self.test_retained_rows.borrow().len()
+                }))?;
+                return self.attach_test_counters(resp, &counters);
+            }
+
+            if path.ends_with("/test-sampler")
+                || req
+                    .headers()
+                    .get("x-engram-test-sampler")
+                    .ok()
+                    .flatten()
+                    .is_some()
+            {
+                let resp = Response::from_json(&serde_json::json!({
+                    "status": "sampler_ok",
+                    "residual_sampled": counters.residual_sampled
+                }))?;
+                return self.attach_test_counters(resp, &counters);
+            }
+        }
+
+        // v2 routes seam: dispatch /state through AccountRows
+        if let Some(res) = routes_v2::dispatch(&mut req, &rows, self).await {
+            return self.attach_test_counters(res?, &counters);
+        }
+
+        let response = self.dispatch_v1(req).await?;
+        self.attach_test_counters(response, &counters)
+    }
+
+    async fn alarm(&self) -> Result<Response> {
+        if !self.rebuilding() {
+            let view = self.load_wide_state().await?.snapshot();
+            let marker_alarm_state = GenerationMarkerAlarmState {
+                account_generation: view.account_generation,
+                reseed_inventory_pending: view.reseed_inventory_pending,
+            };
+            if !marker_alarm_state.reseed_inventory_pending {
+                if let Some(account_id) = view
+                    .chain
+                    .first()
+                    .and_then(|wire| engram_core::control::record_from_bytes(wire))
+                    .and_then(|record| match record.body {
+                        engram_core::control::RecordBody::Genesis { account_id, .. } => {
+                            Some(account_id)
+                        }
+                        _ => None,
+                    })
+                {
+                    let account = hex(&account_id);
+                    let marker = self.read_generation_marker(&account).await?;
+                    let meter = MeterDelta {
+                        r2_class_b_ops: 1,
+                        ..Default::default()
+                    };
+                    // The external generation marker must never exceed the
+                    // account's durable generation: that pair means a reseed
+                    // advanced externally without the account reflecting it.
+                    if let GenerationMarkerAlarmDecision::Inconsistency {
+                        marker_generation,
+                        persisted_generation,
+                        rearm_after_ms,
+                    } = generation_marker_alarm_decision(
+                        marker.as_ref().map(|(generation, _)| *generation),
+                        &marker_alarm_state,
+                    ) {
+                        console_error!(
+                            "generation marker inconsistency for account {account}: marker generation {marker_generation} exceeds persisted account generation {persisted_generation}"
+                        );
+                        if let Err(error) = sql_state::record_metering(
+                            &self.state,
+                            account_id,
+                            meter,
+                            Date::now().as_millis() as i64,
+                        )
+                        .await
+                        {
+                            console_error!("usage wake fold skipped: {error}");
+                        }
+                        self.state.storage().set_alarm(rearm_after_ms).await?;
+                        return Response::error(
+                            "generation marker exceeds persisted account generation",
+                            500,
+                        );
+                    }
+                    if let Err(error) = sql_state::record_metering(
+                        &self.state,
+                        account_id,
+                        meter,
+                        Date::now().as_millis() as i64,
+                    )
+                    .await
+                    {
+                        console_error!("usage wake fold skipped: {error}");
+                    }
+                }
+                return Response::ok("no reconstruction pending");
+            }
+            self.cache.mark_reconstructing();
+        }
+        let mut gateway = Gateway::load(self.load_wide_state().await?)
+            .map_err(|_| Error::RustError("gateway hydrate failed".into()))?;
+        // The account identity must survive DO eviction mid-rebuild, so it
+        // is derived from durable state (the verified chain's genesis
+        // record), never from a memory-only cell: a fresh instance whose
+        // alarm fires with no request context would otherwise re-arm
+        // forever and brick the account.
+        let account = match self.reconstruction_account.borrow().clone() {
+            Some(account) => account,
+            None => {
+                let genesis_account = gateway
+                    .snapshot()
+                    .chain
+                    .first()
+                    .and_then(|wire| engram_core::control::record_from_bytes(wire))
+                    .and_then(|record| match record.body {
+                        engram_core::control::RecordBody::Genesis { account_id, .. } => {
+                            Some(hex(&account_id))
+                        }
+                        _ => None,
+                    });
+                match genesis_account {
+                    Some(account) => {
+                        *self.reconstruction_account.borrow_mut() = Some(account.clone());
+                        account
+                    }
+                    None => {
+                        // No verified genesis: nothing to rebuild from.
+                        self.drop_cache();
+                        return Response::error("account rebuilding: no verified genesis", 500);
+                    }
+                }
+            }
+        };
+        if !gateway.snapshot().reseed_inventory_pending {
+            self.ready_gateway(gateway, None)?;
+            return Response::ok("reconstruction complete");
+        }
+        let reconstruction_meter = match self.reconstruct_r2_inventory(&account, &mut gateway).await
+        {
+            Ok(meter) => meter,
+            Err(error) => {
+                self.drop_cache();
+                self.state.storage().set_alarm(1000i64).await?;
+                return Err(error);
+            }
+        };
+        if let Err(error) = self
+            .persist_state_uncounted(&mut gateway, reconstruction_meter, None)
+            .await
+        {
+            self.drop_cache();
+            self.state.storage().set_alarm(1000i64).await?;
+            return Err(error);
+        }
+        self.ready_gateway(gateway, None)?;
+        self.reconstruction_account.borrow_mut().take();
+        if let Err(error) = self.push_reseed_sessions().await {
+            self.state.storage().set_alarm(1000i64).await?;
+            return Err(error);
+        }
+        self.state.storage().delete_alarm().await?;
+        Response::ok("reconstruction complete")
+    }
+}
+
+impl EngramAccountDo {
+    fn attach_test_counters(
+        &self,
+        mut response: Response,
+        counters: &rows_sql::RequestCounters,
+    ) -> Result<Response> {
+        if self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok() {
+            let snap = counters.snapshot();
+            let headers = response.headers_mut();
+            headers.set(rows_sql::HEADER_ROWS_READ, &snap.rows_read.to_string())?;
+            headers.set(
+                rows_sql::HEADER_ROWS_WRITTEN,
+                &snap.rows_written.to_string(),
+            )?;
+            headers.set(
+                rows_sql::HEADER_PEAK_ROWS,
+                &snap.peak_rows_materialised.to_string(),
+            )?;
+            headers.set(
+                rows_sql::HEADER_RESIDUAL_ROWS,
+                &snap.residual_live_rows.to_string(),
+            )?;
+            headers.set(rows_sql::HEADER_INSTANCE_NONCE, &snap.instance_nonce)?;
+        }
+        Ok(response)
+    }
+
+    async fn dispatch_v1(&self, mut req: Request) -> Result<Response> {
         let path = req.path();
         if req
             .headers()
@@ -771,144 +1043,6 @@ impl DurableObject for EngramAccountDo {
             _ => Response::error("not found", 404),
         }
     }
-
-    async fn alarm(&self) -> Result<Response> {
-        if !self.rebuilding() {
-            let view = self.load_wide_state().await?.snapshot();
-            let marker_alarm_state = GenerationMarkerAlarmState {
-                account_generation: view.account_generation,
-                reseed_inventory_pending: view.reseed_inventory_pending,
-            };
-            if !marker_alarm_state.reseed_inventory_pending {
-                if let Some(account_id) = view
-                    .chain
-                    .first()
-                    .and_then(|wire| engram_core::control::record_from_bytes(wire))
-                    .and_then(|record| match record.body {
-                        engram_core::control::RecordBody::Genesis { account_id, .. } => {
-                            Some(account_id)
-                        }
-                        _ => None,
-                    })
-                {
-                    let account = hex(&account_id);
-                    let marker = self.read_generation_marker(&account).await?;
-                    let meter = MeterDelta {
-                        r2_class_b_ops: 1,
-                        ..Default::default()
-                    };
-                    // The external generation marker must never exceed the
-                    // account's durable generation: that pair means a reseed
-                    // advanced externally without the account reflecting it.
-                    if let GenerationMarkerAlarmDecision::Inconsistency {
-                        marker_generation,
-                        persisted_generation,
-                        rearm_after_ms,
-                    } = generation_marker_alarm_decision(
-                        marker.as_ref().map(|(generation, _)| *generation),
-                        &marker_alarm_state,
-                    ) {
-                        console_error!(
-                            "generation marker inconsistency for account {account}: marker generation {marker_generation} exceeds persisted account generation {persisted_generation}"
-                        );
-                        if let Err(error) = sql_state::record_metering(
-                            &self.state,
-                            account_id,
-                            meter,
-                            Date::now().as_millis() as i64,
-                        )
-                        .await
-                        {
-                            console_error!("usage wake fold skipped: {error}");
-                        }
-                        self.state.storage().set_alarm(rearm_after_ms).await?;
-                        return Response::error(
-                            "generation marker exceeds persisted account generation",
-                            500,
-                        );
-                    }
-                    if let Err(error) = sql_state::record_metering(
-                        &self.state,
-                        account_id,
-                        meter,
-                        Date::now().as_millis() as i64,
-                    )
-                    .await
-                    {
-                        console_error!("usage wake fold skipped: {error}");
-                    }
-                }
-                return Response::ok("no reconstruction pending");
-            }
-            self.cache.mark_reconstructing();
-        }
-        let mut gateway = Gateway::load(self.load_wide_state().await?)
-            .map_err(|_| Error::RustError("gateway hydrate failed".into()))?;
-        // The account identity must survive DO eviction mid-rebuild, so it
-        // is derived from durable state (the verified chain's genesis
-        // record), never from a memory-only cell: a fresh instance whose
-        // alarm fires with no request context would otherwise re-arm
-        // forever and brick the account.
-        let account = match self.reconstruction_account.borrow().clone() {
-            Some(account) => account,
-            None => {
-                let genesis_account = gateway
-                    .snapshot()
-                    .chain
-                    .first()
-                    .and_then(|wire| engram_core::control::record_from_bytes(wire))
-                    .and_then(|record| match record.body {
-                        engram_core::control::RecordBody::Genesis { account_id, .. } => {
-                            Some(hex(&account_id))
-                        }
-                        _ => None,
-                    });
-                match genesis_account {
-                    Some(account) => {
-                        *self.reconstruction_account.borrow_mut() = Some(account.clone());
-                        account
-                    }
-                    None => {
-                        // No verified genesis: nothing to rebuild from.
-                        self.drop_cache();
-                        return Response::error("account rebuilding: no verified genesis", 500);
-                    }
-                }
-            }
-        };
-        if !gateway.snapshot().reseed_inventory_pending {
-            self.ready_gateway(gateway, None)?;
-            return Response::ok("reconstruction complete");
-        }
-        let reconstruction_meter = match self.reconstruct_r2_inventory(&account, &mut gateway).await
-        {
-            Ok(meter) => meter,
-            Err(error) => {
-                self.drop_cache();
-                self.state.storage().set_alarm(1000i64).await?;
-                return Err(error);
-            }
-        };
-        if let Err(error) = self
-            .persist_state_uncounted(&mut gateway, reconstruction_meter, None)
-            .await
-        {
-            self.drop_cache();
-            self.state.storage().set_alarm(1000i64).await?;
-            return Err(error);
-        }
-        self.ready_gateway(gateway, None)?;
-        self.reconstruction_account.borrow_mut().take();
-        if let Err(error) = self.push_reseed_sessions().await {
-            self.state.storage().set_alarm(1000i64).await?;
-            return Err(error);
-        }
-        self.state.storage().delete_alarm().await?;
-        Response::ok("reconstruction complete")
-    }
-}
-
-impl EngramAccountDo {
     async fn authorize_session_op(&self, request: &mut Request) -> Result<Response> {
         let session_ref = request
             .url()?
