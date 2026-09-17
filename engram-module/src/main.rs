@@ -16400,7 +16400,7 @@ mod tests {
             report["topConsumers"][0],
             json!({
                 "entryId": "configs/tree",
-                "references": expected_entries["configs/tree"],
+                "objects": expected_entries["configs/tree"],
                 "growthPerDay": 0.0,
                 "daysToBudget": serde_json::Value::Null,
                 "horizon": "notGrowing",
