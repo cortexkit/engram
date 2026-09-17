@@ -27,8 +27,8 @@
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use engram_core::envelope::{
-    object_key, open, parse_header, seal, wire_cap, Encoding, EnvelopeError, ObjectContext,
-    ObjectType, Role,
+    bucket_ct_len_for, object_key, open, parse_header, seal, wire_cap, Encoding, EnvelopeError,
+    ObjectContext, ObjectType, Role,
 };
 use engram_core::fmt::{self, OBJECT_HEADER_LEN, PLAINTEXT_PREFIX_LEN, TAG_LEN};
 
@@ -219,6 +219,57 @@ fn pagemap_derives_under_index_role_and_not_payload_family() {
 const MIB_16: u64 = 16 * 1024 * 1024;
 const RAW_LEN_EXPANSION: u64 = (PLAINTEXT_PREFIX_LEN + TAG_LEN) as u64; // 16 + 16 = 32
 const LARGEST_RAW_AT_WIRE_CAP: u64 = MIB_16 - RAW_LEN_EXPANSION; // 16,777,184 bytes
+
+#[test]
+fn pagemap_padding_buckets_to_next_mib_boundary() {
+    const MIB: u64 = 1024 * 1024;
+
+    // Direct table assertions for bucket_ct_len_for
+    // Below 5 MiB: PageMap follows the chunk-class table (coarser than 1 MiB)
+    assert_eq!(bucket_ct_len_for(ObjectType::PageMap, 100), Some(4096));
+    assert_eq!(
+        bucket_ct_len_for(ObjectType::PageMap, 2 * MIB + 1),
+        Some(2 * MIB + 256 * 1024)
+    );
+    assert_eq!(
+        bucket_ct_len_for(ObjectType::PageMap, 5 * MIB),
+        Some(5 * MIB)
+    );
+    assert_eq!(
+        bucket_ct_len_for(ObjectType::PageMap, 5 * MIB + 1),
+        Some(6 * MIB)
+    );
+    assert_eq!(
+        bucket_ct_len_for(ObjectType::PageMap, 16 * MIB),
+        Some(16 * MIB)
+    );
+    assert_eq!(bucket_ct_len_for(ObjectType::PageMap, 16 * MIB + 1), None);
+    // Non-PageMap types remain capped at the 5 MiB guard bucket
+    assert_eq!(bucket_ct_len_for(ObjectType::Chunk, 5 * MIB + 1), None);
+
+    // End-to-end seal test: raw 5 MiB + 1 byte seals to ct_len exactly 6 MiB
+    // (proves the extension is padding, not pass-through).
+    let raw_len = 5 * MIB + 1;
+    let ctx = make_ctx(ObjectType::PageMap, Encoding::Raw);
+    let content = vec![0x42; raw_len as usize];
+
+    let wire = seal(&BMK, &ctx, &NONCE, &content).expect("5 MiB + 1 raw PageMap must seal");
+    let header = parse_header(&wire).expect("header parses");
+
+    assert_eq!(
+        header.ct_len,
+        6 * MIB,
+        "PageMap of raw 5 MiB + 1 byte must pad to ct_len exactly 6 MiB"
+    );
+    assert_eq!(
+        wire.len(),
+        (OBJECT_HEADER_LEN as u64 + 6 * MIB) as usize,
+        "sealed wire length must equal 43 + 6 MiB"
+    );
+
+    let opened = open(&BMK, &ctx, &wire).expect("opens cleanly");
+    assert_eq!(opened.len(), raw_len as usize);
+}
 
 #[test]
 fn pagemap_wire_cap_largest_raw_length_at_cap_accepted() {
