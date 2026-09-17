@@ -506,6 +506,8 @@ fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRout
             Method::Post,
             ["account", account_id, route @ ("op"
             | "publish"
+            | "sync"
+            | "reclamation"
             | "authorize-session-op"
             | "session-register"
             | "session-retire"
@@ -519,6 +521,7 @@ fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRout
         (
             Method::Get,
             ["account", account_id, route @ ("state"
+            | "sync-challenge"
             | "session-reseed-status"
             | "inventory"
             | "gc-snapshot"
@@ -731,6 +734,72 @@ async fn forward_to_account_do(
     route: &str,
     trailing_segment: Option<&str>,
 ) -> Result<Response> {
+    let unauthenticated_sync = (route == "sync-challenge" && req.method() == Method::Get)
+        || (route == "sync" && req.method() == Method::Post);
+    if unauthenticated_sync {
+        let source = req
+            .headers()
+            .get("cf-connecting-ip")?
+            .or(req.headers().get("x-forwarded-for")?)
+            .unwrap_or_else(|| "unknown".into());
+        let query = req
+            .url()?
+            .query()
+            .map(|value| format!("?{value}"))
+            .unwrap_or_default();
+        let device_key = req.headers().get("x-engram-device-key")?;
+        let method = req.method();
+        let body = if method == Method::Post {
+            let bytes = req.bytes().await?;
+            if bytes.len() > 64 * 1024 {
+                return Response::error("sync request exceeds maximum size", 413);
+            }
+            Some(bytes)
+        } else {
+            None
+        };
+        let ns = env.durable_object("ENGRAM_ACCOUNT")?;
+        let stub = ns.id_from_name(account_id)?.get_stub()?;
+        let mut rate_init = RequestInit::new();
+        rate_init.with_method(Method::Post);
+        let rate_request = Request::new_with_init(
+            &account_do_url(account_id, "sync-rate", None, ""),
+            &rate_init,
+        )?;
+        rate_request
+            .headers()
+            .set("x-engram-sync-source", &source)?;
+        rate_request.headers().set(
+            "x-engram-sync-rate-class",
+            if route == "sync-challenge" {
+                "challenge"
+            } else {
+                "post"
+            },
+        )?;
+        let rate_response = stub.fetch_with_request(rate_request).await?;
+        if rate_response.status_code() != 200 {
+            return Ok(rate_response);
+        }
+
+        let mut init = RequestInit::new();
+        init.with_method(method);
+        if let Some(body) = body {
+            init.with_body(Some(body.into()));
+        }
+        let forwarded = Request::new_with_init(
+            &account_do_url(account_id, route, trailing_segment, &query),
+            &init,
+        )?;
+        forwarded.headers().set("x-engram-sync-source", &source)?;
+        if let Some(device_key) = device_key {
+            forwarded
+                .headers()
+                .set("x-engram-device-key", &device_key)?;
+        }
+        return stub.fetch_with_request(forwarded).await;
+    }
+
     let claims = match auth::verify_request_jwt(&req, env).await {
         Ok(c) => c,
         Err(resp) => return resp,

@@ -12,6 +12,11 @@ use rows_sql::AccountRows;
 use std::{cell::RefCell, rc::Rc};
 use worker::{Method, Request, Response, Result};
 
+#[path = "reclamation_routes.rs"]
+mod reclamation_routes;
+#[path = "sync_routes.rs"]
+mod sync_routes;
+
 /// Dispatch v2 routes while keeping every state row read behind `CountingSql`.
 pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     req: &mut Request,
@@ -19,6 +24,12 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     account_do: &EngramAccountDo,
 ) -> Option<Result<Response>> {
     let path = req.path();
+    if let Some(response) = sync_routes::dispatch(req, rows, account_do).await {
+        return Some(response);
+    }
+    if let Some(response) = reclamation_routes::dispatch(req, rows, account_do).await {
+        return Some(response);
+    }
     if req.method() == Method::Post && path.ends_with("/publish") {
         if let Err(error) = rows.prepare_publish_schema() {
             return Some(Response::error(
