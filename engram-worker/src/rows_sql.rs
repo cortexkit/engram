@@ -468,12 +468,38 @@ impl SqlBackend for worker::SqlStorage {
     }
 }
 
+pub const SQL_STATE_REGISTERS: &str =
+    "SELECT CAST(json_extract(payload,'$.account_generation') AS INTEGER) AS account_generation,CAST(json_extract(payload,'$.quota_bytes') AS TEXT) AS quota_bytes,CAST(json_extract(payload,'$.used_bytes') AS TEXT) AS used_bytes,CAST(json_extract(payload,'$.sweep.current_plan') AS TEXT) AS current_plan,CAST(json_extract(payload,'$.reseed_inventory_pending') AS INTEGER) AS reseed_inventory_pending,COALESCE(CAST(json_extract(payload,'$.session_index_incomplete') AS INTEGER),0) AS session_index_incomplete,COALESCE(CAST(json_extract(payload,'$.session_roots_attested') AS TEXT),'[]') AS session_roots_attested,COALESCE(CAST(json_extract(payload,'$.session_roots_attest_info') AS TEXT),'[]') AS session_roots_attest_info,COALESCE(CAST(json_extract(payload,'$.unresolved_authorizations') AS TEXT),'[]') AS unresolved_authorizations,COALESCE(CAST(json_extract(payload,'$.retention_n') AS INTEGER),1) AS retention_n,COALESCE(CAST(json_extract(payload,'$.retention_migration_pending') AS INTEGER),0) AS retention_migration_pending,COALESCE(CAST(json_extract(payload,'$.migration_pending_devices') AS TEXT),'[]') AS migration_pending_devices,COALESCE(CAST(json_extract(payload,'$.registry_incomplete') AS TEXT),'[]') AS registry_incomplete FROM registers WHERE id=1";
+
+pub const SQL_STATE_CONTROL_CHAIN: &str =
+    "SELECT seq,wire,committed_at_ms FROM control_chain ORDER BY seq";
+
+pub const SQL_STATE_HEADS: &str =
+    "SELECT device_pseudonym,object_id,commit_hash,key_epoch,encoding_id,closure_complete FROM heads";
+
+pub const SQL_STATE_QUARANTINES: &str =
+    "SELECT object_id,object_type,state,quarantined_at_ms,q_plan_digest FROM objects WHERE state IN (2,3) ORDER BY object_id";
+
+pub const SQL_STATE_DELETE_TOKEN: &str = "SELECT token FROM pending_r2_delete WHERE object_id=?";
+
+pub const SQL_STATE_SESSION_INDEX: &str =
+    "SELECT session_ref,registered_at_generation,state,terminal_root,last_settled_token_seq FROM session_index";
+
+pub const SQL_STATE_SESSION_RESEED: &str = "SELECT session_ref FROM session_reseed_unacked";
+
+pub const SQL_STATE_COUNTS: &str =
+    "SELECT (SELECT COUNT(*) FROM pending_r2_delete) AS pending_r2_deletes,(SELECT COUNT(*) FROM generation_registry) AS registry_entries,(SELECT COUNT(*) FROM generation_registry WHERE state=1) AS retirement_eligible,(SELECT COUNT(*) FROM generation_registry WHERE state=2) AS retirement_quarantined,(SELECT COUNT(*) FROM delete_attribution) AS retirement_deletes_pending,(SELECT COUNT(*) FROM generation_registry WHERE state NOT IN (0,1,2,3,4)) AS invalid_registry_entries";
+
+pub const SQL_STATE_INCOMPLETE_DEVICES: &str =
+    "SELECT device_pseudonym FROM (SELECT DISTINCT da.device_pseudonym AS device_pseudonym FROM delete_attribution da LEFT JOIN objects o ON o.object_id=da.object_id AND o.state=3 LEFT JOIN pending_r2_delete p ON p.object_id=da.object_id LEFT JOIN generation_registry g ON g.device_pseudonym=da.device_pseudonym AND g.rank=da.rank AND g.state=3 WHERE o.object_id IS NULL OR p.object_id IS NULL OR g.device_pseudonym IS NULL UNION SELECT g.device_pseudonym AS device_pseudonym FROM generation_registry g WHERE g.state=3 AND g.delete_completion IS NOT NULL AND g.delete_completion != (SELECT COUNT(*) FROM delete_attribution da WHERE da.device_pseudonym=g.device_pseudonym AND da.rank=g.rank)) ORDER BY device_pseudonym";
+
 /// In-memory host-side SQL mock backend for testing.
 #[derive(Debug, Default)]
 pub struct MockSqlBackend {
     pub rows: Mutex<Vec<Vec<u8>>>,
     pub statement_log: Mutex<Vec<(String, Vec<SqlParam>)>>,
     pub fail_after_n_statements: Mutex<Option<usize>>,
+    pub fail_matching_query: Mutex<Option<String>>,
 }
 
 impl MockSqlBackend {
@@ -486,12 +512,20 @@ impl MockSqlBackend {
             rows: Mutex::new(rows),
             statement_log: Mutex::new(Vec::new()),
             fail_after_n_statements: Mutex::new(None),
+            fail_matching_query: Mutex::new(None),
         }
     }
 }
 
 impl SqlBackend for MockSqlBackend {
     fn execute(&self, sql: &str, params: &[SqlParam]) -> Result<u64, String> {
+        if let Some(ref needle) = *self.fail_matching_query.lock().unwrap() {
+            if sql.contains(needle) {
+                return Err(format!(
+                    "mock query execution failure on matching statement `{sql}`"
+                ));
+            }
+        }
         let mut log = self.statement_log.lock().unwrap();
         if let Some(limit) = *self.fail_after_n_statements.lock().unwrap() {
             if log.len() >= limit {
@@ -503,6 +537,13 @@ impl SqlBackend for MockSqlBackend {
     }
 
     fn query_rows(&self, sql: &str, params: &[SqlParam]) -> Result<Vec<Vec<u8>>, String> {
+        if let Some(ref needle) = *self.fail_matching_query.lock().unwrap() {
+            if sql.contains(needle) {
+                return Err(format!(
+                    "mock query execution failure on matching statement `{sql}`"
+                ));
+            }
+        }
         self.statement_log
             .lock()
             .unwrap()
@@ -515,6 +556,13 @@ impl SqlBackend for MockSqlBackend {
         sql: &str,
         params: &[SqlParam],
     ) -> Result<(Vec<T>, usize), String> {
+        if let Some(ref needle) = *self.fail_matching_query.lock().unwrap() {
+            if sql.contains(needle) {
+                return Err(format!(
+                    "mock query execution failure on matching statement `{sql}`"
+                ));
+            }
+        }
         let raw = self.query_rows(sql, params)?;
         let count = raw.len();
         let mut rows = Vec::with_capacity(count);
@@ -749,24 +797,33 @@ impl<B: SqlBackend> SqlRows<B> {
     ) -> Result<serde_json::Value, String> {
         let reg_rows = self
             .counting
-            .query_typed::<StateRegisterRow>(
-                "SELECT CAST(json_extract(payload,'$.account_generation') AS INTEGER) AS account_generation,CAST(json_extract(payload,'$.quota_bytes') AS TEXT) AS quota_bytes,CAST(json_extract(payload,'$.used_bytes') AS TEXT) AS used_bytes,CAST(json_extract(payload,'$.sweep.current_plan') AS TEXT) AS current_plan,CAST(json_extract(payload,'$.reseed_inventory_pending') AS INTEGER) AS reseed_inventory_pending,COALESCE(CAST(json_extract(payload,'$.session_index_incomplete') AS INTEGER),0) AS session_index_incomplete,COALESCE(CAST(json_extract(payload,'$.session_roots_attested') AS TEXT),'[]') AS session_roots_attested,COALESCE(CAST(json_extract(payload,'$.session_roots_attest_info') AS TEXT),'[]') AS session_roots_attest_info,COALESCE(CAST(json_extract(payload,'$.unresolved_authorizations') AS TEXT),'[]') AS unresolved_authorizations,COALESCE(CAST(json_extract(payload,'$.retention_n') AS INTEGER),1) AS retention_n,COALESCE(CAST(json_extract(payload,'$.retention_migration_pending') AS INTEGER),0) AS retention_migration_pending,COALESCE(CAST(json_extract(payload,'$.migration_pending_devices') AS TEXT),'[]') AS migration_pending_devices,COALESCE(CAST(json_extract(payload,'$.registry_incomplete') AS TEXT),'[]') AS registry_incomplete FROM registers WHERE id=1",
-                &[],
-            )
-            .unwrap_or_default();
-        let reg_row = reg_rows
-            .first()
-            .map(|t| t.deref())
-            .cloned()
-            .unwrap_or_default();
+            .query_typed::<StateRegisterRow>(SQL_STATE_REGISTERS, &[])
+            .map_err(|e| format!("statement `{SQL_STATE_REGISTERS}` failed: {e}"))?;
+        let (reg_row, quota_bytes, used_bytes) = if let Some(first) = reg_rows.first() {
+            let row = first.deref().clone();
+            let q = if row.quota_bytes.is_empty() {
+                0
+            } else {
+                row.quota_bytes.parse::<u64>().map_err(|e| {
+                    format!("failed to parse quota_bytes `{}`: {e}", row.quota_bytes)
+                })?
+            };
+            let u = if row.used_bytes.is_empty() {
+                0
+            } else {
+                row.used_bytes
+                    .parse::<u64>()
+                    .map_err(|e| format!("failed to parse used_bytes `{}`: {e}", row.used_bytes))?
+            };
+            (row, q, u)
+        } else {
+            (StateRegisterRow::default(), 0, 0)
+        };
 
         let chain_rows = self
             .counting
-            .query_typed::<StateChainRow>(
-                "SELECT seq,wire,committed_at_ms FROM control_chain ORDER BY seq",
-                &[],
-            )
-            .unwrap_or_default();
+            .query_typed::<StateChainRow>(SQL_STATE_CONTROL_CHAIN, &[])
+            .map_err(|e| format!("statement `{SQL_STATE_CONTROL_CHAIN}` failed: {e}"))?;
         let mut control_records = Vec::with_capacity(chain_rows.len());
         for row in chain_rows {
             if let Some(record) = engram_core::control::record_from_bytes(&row.wire) {
@@ -791,11 +848,8 @@ impl<B: SqlBackend> SqlRows<B> {
 
         let head_rows = self
             .counting
-            .query_typed::<StateHeadRow>(
-                "SELECT device_pseudonym,object_id,commit_hash,key_epoch,encoding_id,closure_complete FROM heads",
-                &[],
-            )
-            .unwrap_or_default();
+            .query_typed::<StateHeadRow>(SQL_STATE_HEADS, &[])
+            .map_err(|e| format!("statement `{SQL_STATE_HEADS}` failed: {e}"))?;
         let mut heads = serde_json::Map::new();
         for row in head_rows {
             heads.insert(
@@ -811,11 +865,8 @@ impl<B: SqlBackend> SqlRows<B> {
 
         let q_rows = self
             .counting
-            .query_typed::<StateQuarantineRow>(
-                "SELECT object_id,object_type,state,quarantined_at_ms,q_plan_digest FROM objects WHERE state IN (2,3) ORDER BY object_id",
-                &[],
-            )
-            .unwrap_or_default();
+            .query_typed::<StateQuarantineRow>(SQL_STATE_QUARANTINES, &[])
+            .map_err(|e| format!("statement `{SQL_STATE_QUARANTINES}` failed: {e}"))?;
         let mut quarantines = Vec::new();
         for row in q_rows {
             let oid = row.object_id.clone();
@@ -845,13 +896,15 @@ impl<B: SqlBackend> SqlRows<B> {
                     }
                 }
             } else if row.state == 3 {
-                if let Ok(tok_rows) = self.counting.query_typed::<StateDeleteTokenRow>(
-                    "SELECT token FROM pending_r2_delete WHERE object_id=?",
-                    &[SqlParam::Blob(oid)],
-                ) {
-                    if let Some(tok_row) = tok_rows.first() {
-                        delete_token_hex = Some(hex(&tok_row.deref().token));
-                    }
+                let tok_rows = self
+                    .counting
+                    .query_typed::<StateDeleteTokenRow>(
+                        SQL_STATE_DELETE_TOKEN,
+                        &[SqlParam::Blob(oid)],
+                    )
+                    .map_err(|e| format!("statement `{SQL_STATE_DELETE_TOKEN}` failed: {e}"))?;
+                if let Some(tok_row) = tok_rows.first() {
+                    delete_token_hex = Some(hex(&tok_row.deref().token));
                 }
             }
 
@@ -870,11 +923,8 @@ impl<B: SqlBackend> SqlRows<B> {
 
         let session_rows = self
             .counting
-            .query_typed::<StateSessionIndexRow>(
-                "SELECT session_ref,registered_at_generation,state,terminal_root,last_settled_token_seq FROM session_index",
-                &[],
-            )
-            .unwrap_or_default();
+            .query_typed::<StateSessionIndexRow>(SQL_STATE_SESSION_INDEX, &[])
+            .map_err(|e| format!("statement `{SQL_STATE_SESSION_INDEX}` failed: {e}"))?;
         let mut sessions = Vec::new();
         let mut session_last_settled = Vec::new();
         for row in session_rows {
@@ -900,11 +950,8 @@ impl<B: SqlBackend> SqlRows<B> {
 
         let reseed_rows = self
             .counting
-            .query_typed::<StateSessionReseedRow>(
-                "SELECT session_ref FROM session_reseed_unacked",
-                &[],
-            )
-            .unwrap_or_default();
+            .query_typed::<StateSessionReseedRow>(SQL_STATE_SESSION_RESEED, &[])
+            .map_err(|e| format!("statement `{SQL_STATE_SESSION_RESEED}` failed: {e}"))?;
         let mut pending_ack_sessions = Vec::new();
         for row in reseed_rows {
             pending_ack_sessions.push(hex(&row.session_ref));
@@ -912,11 +959,8 @@ impl<B: SqlBackend> SqlRows<B> {
 
         let count_rows = self
             .counting
-            .query_typed::<StateCountsRow>(
-                "SELECT (SELECT COUNT(*) FROM pending_r2_delete) AS pending_r2_deletes,(SELECT COUNT(*) FROM generation_registry) AS registry_entries,(SELECT COUNT(*) FROM generation_registry WHERE state=1) AS retirement_eligible,(SELECT COUNT(*) FROM generation_registry WHERE state=2) AS retirement_quarantined,(SELECT COUNT(*) FROM delete_attribution) AS retirement_deletes_pending,(SELECT COUNT(*) FROM generation_registry WHERE state NOT IN (0,1,2,3,4)) AS invalid_registry_entries",
-                &[],
-            )
-            .unwrap_or_default();
+            .query_typed::<StateCountsRow>(SQL_STATE_COUNTS, &[])
+            .map_err(|e| format!("statement `{SQL_STATE_COUNTS}` failed: {e}"))?;
         let counts = count_rows
             .first()
             .map(|t| t.deref())
@@ -925,18 +969,12 @@ impl<B: SqlBackend> SqlRows<B> {
 
         let inc_rows = self
             .counting
-            .query_typed::<StateIncompleteDeviceRow>(
-                "SELECT device_pseudonym FROM (SELECT DISTINCT da.device_pseudonym AS device_pseudonym FROM delete_attribution da LEFT JOIN objects o ON o.object_id=da.object_id AND o.state=3 LEFT JOIN pending_r2_delete p ON p.object_id=da.object_id LEFT JOIN generation_registry g ON g.device_pseudonym=da.device_pseudonym AND g.rank=da.rank AND g.state=3 WHERE o.object_id IS NULL OR p.object_id IS NULL OR g.device_pseudonym IS NULL UNION SELECT g.device_pseudonym AS device_pseudonym FROM generation_registry g WHERE g.state=3 AND g.delete_completion IS NOT NULL AND g.delete_completion != (SELECT COUNT(*) FROM delete_attribution da WHERE da.device_pseudonym=g.device_pseudonym AND da.rank=g.rank)) ORDER BY device_pseudonym",
-                &[],
-            )
-            .unwrap_or_default();
+            .query_typed::<StateIncompleteDeviceRow>(SQL_STATE_INCOMPLETE_DEVICES, &[])
+            .map_err(|e| format!("statement `{SQL_STATE_INCOMPLETE_DEVICES}` failed: {e}"))?;
         let mut registry_incomplete = Vec::new();
         for row in inc_rows {
             registry_incomplete.push(hex(&row.device_pseudonym));
         }
-
-        let quota_bytes = reg_row.quota_bytes.parse::<u64>().unwrap_or(0);
-        let used_bytes = reg_row.used_bytes.parse::<u64>().unwrap_or(0);
 
         let mut payload = serde_json::json!({
             "chainLen": control_records.len(),
@@ -1453,5 +1491,105 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
             .exec_direct("COMMIT", &[])
             .map_err(|e| RowsError::Storage(e))?;
         self.mem_fallback.apply(effects)
+    }
+
+    fn read_state_registers(&self) -> R<Option<serde_json::Value>> {
+        let rows = self
+            .counting
+            .query_values(SQL_STATE_REGISTERS, &[])
+            .map_err(|e| {
+                RowsError::Storage(format!("statement `{SQL_STATE_REGISTERS}` failed: {e}"))
+            })?;
+        Ok(rows.into_iter().next().map(|t| t.deref().clone()))
+    }
+
+    fn read_state_control_chain(&self) -> R<Vec<serde_json::Value>> {
+        let rows = self
+            .counting
+            .query_values(SQL_STATE_CONTROL_CHAIN, &[])
+            .map_err(|e| {
+                RowsError::Storage(format!("statement `{SQL_STATE_CONTROL_CHAIN}` failed: {e}"))
+            })?;
+        Ok(rows.into_iter().map(|t| t.deref().clone()).collect())
+    }
+
+    fn read_state_heads(&self) -> R<Vec<serde_json::Value>> {
+        let rows = self
+            .counting
+            .query_values(SQL_STATE_HEADS, &[])
+            .map_err(|e| {
+                RowsError::Storage(format!("statement `{SQL_STATE_HEADS}` failed: {e}"))
+            })?;
+        Ok(rows.into_iter().map(|t| t.deref().clone()).collect())
+    }
+
+    fn read_state_quarantines(&self) -> R<Vec<serde_json::Value>> {
+        let rows = self
+            .counting
+            .query_values(SQL_STATE_QUARANTINES, &[])
+            .map_err(|e| {
+                RowsError::Storage(format!("statement `{SQL_STATE_QUARANTINES}` failed: {e}"))
+            })?;
+        Ok(rows.into_iter().map(|t| t.deref().clone()).collect())
+    }
+
+    fn read_state_pending_delete_token(
+        &self,
+        object_id: &ObjectId,
+    ) -> R<Option<serde_json::Value>> {
+        let rows = self
+            .counting
+            .query_values(
+                SQL_STATE_DELETE_TOKEN,
+                &[SqlParam::Blob(object_id.to_vec())],
+            )
+            .map_err(|e| {
+                RowsError::Storage(format!("statement `{SQL_STATE_DELETE_TOKEN}` failed: {e}"))
+            })?;
+        Ok(rows.into_iter().next().map(|t| t.deref().clone()))
+    }
+
+    fn read_state_session_index(&self) -> R<Vec<serde_json::Value>> {
+        let rows = self
+            .counting
+            .query_values(SQL_STATE_SESSION_INDEX, &[])
+            .map_err(|e| {
+                RowsError::Storage(format!("statement `{SQL_STATE_SESSION_INDEX}` failed: {e}"))
+            })?;
+        Ok(rows.into_iter().map(|t| t.deref().clone()).collect())
+    }
+
+    fn read_state_session_reseed(&self) -> R<Vec<serde_json::Value>> {
+        let rows = self
+            .counting
+            .query_values(SQL_STATE_SESSION_RESEED, &[])
+            .map_err(|e| {
+                RowsError::Storage(format!(
+                    "statement `{SQL_STATE_SESSION_RESEED}` failed: {e}"
+                ))
+            })?;
+        Ok(rows.into_iter().map(|t| t.deref().clone()).collect())
+    }
+
+    fn read_state_counts(&self) -> R<Option<serde_json::Value>> {
+        let rows = self
+            .counting
+            .query_values(SQL_STATE_COUNTS, &[])
+            .map_err(|e| {
+                RowsError::Storage(format!("statement `{SQL_STATE_COUNTS}` failed: {e}"))
+            })?;
+        Ok(rows.into_iter().next().map(|t| t.deref().clone()))
+    }
+
+    fn read_state_incomplete_devices(&self) -> R<Vec<serde_json::Value>> {
+        let rows = self
+            .counting
+            .query_values(SQL_STATE_INCOMPLETE_DEVICES, &[])
+            .map_err(|e| {
+                RowsError::Storage(format!(
+                    "statement `{SQL_STATE_INCOMPLETE_DEVICES}` failed: {e}"
+                ))
+            })?;
+        Ok(rows.into_iter().map(|t| t.deref().clone()).collect())
     }
 }

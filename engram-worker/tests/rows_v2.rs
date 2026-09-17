@@ -416,3 +416,65 @@ fn missing_row_read_increment_fails() {
         "mutant failing to increment rows_read is caught"
     );
 }
+
+#[test]
+fn test_read_account_state_view_propagates_query_failure_and_parse_error() {
+    // Arm 1: MockSqlBackend that fails the register query
+    let backend1 = Arc::new(MockSqlBackend::new());
+    *backend1.fail_matching_query.lock().unwrap() = Some("registers WHERE id=1".to_string());
+    let gauge1 = Arc::new(InstanceGauge::new("test-fail-reg-query".to_string()));
+    let counters1 = RequestCounters::new(gauge1);
+    let counting1 = CountingSql::new(Arc::clone(&backend1), counters1);
+    let rows1 = SqlRows::new(counting1);
+
+    // Simulate route handler dispatch from routes_v2::dispatch:
+    let route_result = match rows1.read_account_state_view(None) {
+        Ok(payload) => (200, payload.to_string()),
+        Err(e) => (500, format!("read account state failed: {e}")),
+    };
+
+    assert_eq!(
+        route_result.0, 500,
+        "route must answer 500 when register query fails, not 200 with zeros"
+    );
+    assert!(
+        route_result.1.contains(SQL_STATE_REGISTERS),
+        "route 500 error body must contain the failed statement, got: {}",
+        route_result.1
+    );
+    assert!(
+        !route_result.1.contains("\"quotaBytes\":0"),
+        "must not render healthy empty account zeros on query failure"
+    );
+
+    // Arm 2: Register row whose quota_bytes is non-numeric text
+    let backend2 = Arc::new(MockSqlBackend::new());
+    let corrupt_reg_json = serde_json::json!({
+        "account_generation": 1,
+        "quota_bytes": "corrupt_non_numeric_quota",
+        "used_bytes": "5000",
+        "current_plan": null,
+        "reseed_inventory_pending": 0,
+        "session_index_incomplete": 0,
+        "session_roots_attested": "[]",
+        "session_roots_attest_info": "[]",
+        "unresolved_authorizations": "[]",
+        "retention_n": 1,
+        "retention_migration_pending": 0,
+        "migration_pending_devices": "[]",
+        "registry_incomplete": "[]"
+    });
+    *backend2.rows.lock().unwrap() = vec![serde_json::to_vec(&corrupt_reg_json).unwrap()];
+    let gauge2 = Arc::new(InstanceGauge::new("test-corrupt-quota".to_string()));
+    let counters2 = RequestCounters::new(gauge2);
+    let counting2 = CountingSql::new(Arc::clone(&backend2), counters2);
+    let rows2 = SqlRows::new(counting2);
+
+    let parse_err = rows2
+        .read_account_state_view(None)
+        .expect_err("read_account_state_view must return Err when quota_bytes is non-numeric text");
+    assert!(
+        parse_err.contains("quota_bytes"),
+        "error message must name `quota_bytes`, got: {parse_err}"
+    );
+}
