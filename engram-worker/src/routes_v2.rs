@@ -7,6 +7,7 @@
 //! `super` is `account_do`, which mounts this file with `#[path]`.
 
 use super::*;
+use rows_sql::AccountRows;
 use worker::{Method, Request, Response, Result};
 
 /// Dispatch v2 routes while keeping every state row read behind `CountingSql`.
@@ -27,6 +28,47 @@ pub async fn dispatch<B: rows_sql::SqlBackend>(
             Ok(request) => request,
             Err(_) => return Some(Response::error("malformed publish request", 400)),
         };
+        if let rows_sql::PublishRequest::HeadCasPage { pub_id, object_ids } = &request {
+            let ids =
+                match rows_sql::IdSet::<{ rows_sql::PUBLISH_BATCH_CAP }>::new(object_ids.clone()) {
+                    Ok(ids) => ids,
+                    Err(error) => return Some(Response::error(error.to_string(), 400)),
+                };
+            let objects = match rows.objects(&ids) {
+                Ok(objects) => objects,
+                Err(error) => return Some(Response::error(error.to_string(), 500)),
+            };
+            let pending = match rows.pending_bindings(&ids) {
+                Ok(pending) => pending,
+                Err(error) => return Some(Response::error(error.to_string(), 500)),
+            };
+            let account = path.trim_matches('/').split('/').nth(1).unwrap_or_default();
+            for ((object_id, object), pending) in ids.iter().zip(objects).zip(pending) {
+                let Some(object) = object else {
+                    return Some(Response::error("upload_unverified", 409));
+                };
+                if object.state == rows_sql::ObjectState::Live {
+                    continue;
+                }
+                let Some(binding) = pending.filter(|binding| binding.pub_id == *pub_id) else {
+                    return Some(Response::error("upload_unverified", 409));
+                };
+                match crate::objects::publication_head_matches(
+                    &account_do.env,
+                    account,
+                    object_id,
+                    binding.object_type,
+                    binding.wire_len,
+                    &binding.wire_b3,
+                )
+                .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => return Some(Response::error("upload_unverified", 409)),
+                    Err(error) => return Some(Err(error)),
+                }
+            }
+        }
         let now = Date::now().as_millis();
         return Some(match rows_sql::process_publish(rows, request, now) {
             Ok(reply) => Response::from_json(&reply),

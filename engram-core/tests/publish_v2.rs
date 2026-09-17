@@ -287,3 +287,23 @@ fn closure_member_refusal_messages_use_the_named_policy() {
         ))
     );
 }
+
+#[test]
+fn publish_client_builder_uses_the_closed_named_operation_set() {
+    let request = engram_core::client_ops::PublishRequest::ClaimBatch {
+        pub_id: [0x91; 16],
+        claims: vec![engram_core::client_ops::PublishClaim {
+            object_id: [0x92; 16],
+            object_type: ObjectType::PageMap as u8,
+            wire_len: 4096,
+            wire_b3: [0x93; 32],
+        }],
+    };
+    let body = engram_core::client_ops::publish_request(&request).unwrap();
+    let decoded: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(decoded["op"], "claim_batch");
+    assert_eq!(
+        decoded["claims"][0]["object_type"],
+        ObjectType::PageMap as u8
+    );
+}

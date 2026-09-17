@@ -652,53 +652,7 @@ pub const PUBLISH_JOURNAL_ROWS_READ_MAX: u64 = 2;
 pub const PUBLISH_JOURNAL_ROWS_WRITTEN_MAX: u64 = 1;
 pub const PUBLISH_RESIDUAL_ROWS: u64 = 0;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PublishClaim {
-    pub object_id: ObjectId,
-    pub object_type: u8,
-    pub wire_len: u64,
-    pub wire_b3: [u8; 32],
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum PublishRequest {
-    Reserve {
-        pub_id: PubId,
-        bytes: u64,
-        expires_at: u64,
-    },
-    ClaimBatch {
-        pub_id: PubId,
-        claims: Vec<PublishClaim>,
-    },
-    HeadCasBegin {
-        pub_id: PubId,
-        device: Pseudonym,
-        rank: u64,
-        manifest_id: ObjectId,
-        expected_manifest_id: Option<ObjectId>,
-        head_hash: [u8; 32],
-    },
-    HeadCasPage {
-        pub_id: PubId,
-        object_ids: Vec<ObjectId>,
-    },
-    HeadCasCommit {
-        pub_id: PubId,
-        device: Pseudonym,
-        rank: u64,
-        manifest_id: ObjectId,
-        head_hash: [u8; 32],
-    },
-    JournalAppend {
-        device: Pseudonym,
-        seq: u64,
-        object_id: ObjectId,
-        kind: u8,
-        body_hash: [u8; 32],
-    },
-}
+pub use engram_core::client_ops::{PublishClaim, PublishRequest};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimClassification {
@@ -911,8 +865,9 @@ pub fn process_publish<S: AccountRows>(
                 .ok_or_else(|| publish_conflict("head_cas_not_begun"))?;
             let ids = IdSet::<PUBLISH_BATCH_CAP>::new(object_ids)?;
             let objects = rows.objects(&ids)?;
+            let pending = rows.pending_bindings(&ids)?;
             let mut effects = Vec::new();
-            for (object_id, object) in ids.iter().zip(objects) {
+            for ((object_id, object), pending) in ids.iter().zip(objects).zip(pending) {
                 let object = object.ok_or_else(|| publish_conflict("upload_unverified"))?;
                 let is_manifest = *object_id == staged.manifest_id
                     && object.object_type == engram_core::envelope::ObjectType::Manifest as u8;
@@ -925,6 +880,12 @@ pub fn process_publish<S: AccountRows>(
                     return Err(publish_conflict("upload_unverified"));
                 }
                 if object.state == ObjectState::Claimed {
+                    if pending
+                        .as_ref()
+                        .is_none_or(|binding| binding.pub_id != pub_id)
+                    {
+                        return Err(publish_conflict("upload_unverified"));
+                    }
                     effects.push(Effect::UpdateObjectState {
                         id: *object_id,
                         state: ObjectState::Live,

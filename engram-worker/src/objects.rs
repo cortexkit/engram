@@ -89,6 +89,30 @@ async fn exact_r2_binding(
     Ok(bytes_match_binding(&body, object_type, bytes, wire_b3))
 }
 
+/// Verify one staged publication upload using R2's own metadata without
+/// materialising the object body in the Durable Object.
+pub(crate) async fn publication_head_matches(
+    env: &Env,
+    account: &str,
+    object_id: &[u8; 16],
+    object_type: u8,
+    bytes: u64,
+    wire_b3: &[u8; 32],
+) -> Result<bool> {
+    let key = object_key(account, object_id);
+    let Some(object) = bucket(env)?.head(key).await? else {
+        return Ok(false);
+    };
+    let metadata = object.custom_metadata()?;
+    Ok(object.size() == bytes
+        && metadata
+            .get("object_type")
+            .is_some_and(|value| value == &object_type.to_string())
+        && metadata
+            .get("wire_b3")
+            .is_some_and(|value| value == &hex(wire_b3)))
+}
+
 pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<Response> {
     let claims = match auth::verify_request_jwt(&req, env).await {
         Ok(claims) => claims,

@@ -10,6 +10,7 @@
 //! Worker's response headers — clock plumbing is module-layer).
 
 use ed25519_dalek::SigningKey;
+use serde::{Deserialize, Serialize};
 
 use crate::signed_req::{req_to_bytes, sign_req, Operation, SignedReq};
 
@@ -19,6 +20,61 @@ pub struct OpContext {
     pub control_head: [u8; 32],
     pub account_generation: u32,
     pub expiry_do_ms: u64,
+}
+
+/// One binding in a v2 publication claim batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishClaim {
+    pub object_id: [u8; 16],
+    pub object_type: u8,
+    pub wire_len: u64,
+    pub wire_b3: [u8; 32],
+}
+
+/// Closed request set for `POST /account/:id/publish`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum PublishRequest {
+    Reserve {
+        pub_id: [u8; 16],
+        bytes: u64,
+        expires_at: u64,
+    },
+    ClaimBatch {
+        pub_id: [u8; 16],
+        claims: Vec<PublishClaim>,
+    },
+    HeadCasBegin {
+        pub_id: [u8; 16],
+        device: [u8; 16],
+        rank: u64,
+        manifest_id: [u8; 16],
+        expected_manifest_id: Option<[u8; 16]>,
+        head_hash: [u8; 32],
+    },
+    HeadCasPage {
+        pub_id: [u8; 16],
+        object_ids: Vec<[u8; 16]>,
+    },
+    HeadCasCommit {
+        pub_id: [u8; 16],
+        device: [u8; 16],
+        rank: u64,
+        manifest_id: [u8; 16],
+        head_hash: [u8; 32],
+    },
+    JournalAppend {
+        device: [u8; 16],
+        seq: u64,
+        object_id: [u8; 16],
+        kind: u8,
+        body_hash: [u8; 32],
+    },
+}
+
+/// Encode one request for the v2 publish capability route.
+pub fn publish_request(request: &PublishRequest) -> Result<Vec<u8>, serde_json::Error> {
+    serde_json::to_vec(request)
 }
 
 fn assemble(req: &SignedReq, op_body: &[u8]) -> Vec<u8> {
