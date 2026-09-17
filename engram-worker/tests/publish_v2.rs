@@ -1,5 +1,6 @@
 //! Row-backed publish route contracts.
 
+#[allow(dead_code)]
 #[path = "support/real_worker.rs"]
 mod real_worker;
 #[path = "../src/rows_sql.rs"]
@@ -48,6 +49,7 @@ fn seed_registers<S: AccountRows>(rows: &mut S) {
     .unwrap();
 }
 
+#[allow(clippy::vec_init_then_push)]
 fn exercise_page_map_publish<S: AccountRows>(rows: &mut S) -> Vec<PublishReply> {
     seed_registers(rows);
     let pub_id = [0x10; 16];
@@ -901,7 +903,7 @@ fn publish_reserve_and_claim_guards_are_pinned() {
     .unwrap() else {
         panic!("expected claim classification")
     };
-    assert_eq!(classifications[0].upload, false);
+    assert!(!classifications[0].upload);
 
     for changed in [
         claim([9; 16], ObjectType::Chunk as u8, 4, [10; 32]),
