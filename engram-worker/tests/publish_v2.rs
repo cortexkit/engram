@@ -821,6 +821,20 @@ fn publish_reserve_and_claim_guards_are_pinned() {
         ),
         Err(RowsError::InvalidInput(message)) if message == "claim batch must contain 1..=256 objects"
     ));
+    let at_cap = (0..PUBLISH_BATCH_CAP)
+        .map(|index| claim([index as u8; 16], ObjectType::PageMap as u8, 0, [0; 32]))
+        .collect();
+    assert!(matches!(
+        process_publish(
+            &mut claims,
+            PublishRequest::ClaimBatch {
+                pub_id: [5; 16],
+                claims: at_cap,
+            },
+            10,
+        ),
+        Ok(PublishReply::Claimed { .. })
+    ));
 
     for (state, expires_at) in [
         (ReservationState::Committed, 100),
@@ -931,6 +945,38 @@ fn publish_head_and_journal_guards_are_pinned() {
         })
     }
 
+    for (state, expires_at) in [
+        (ReservationState::Committed, 100),
+        (ReservationState::Open, 10),
+    ] {
+        let mut guarded = MemRows::new();
+        guarded
+            .apply(&[Effect::InsertReservation(ReservationRow {
+                pub_id: [30; 16],
+                state,
+                bytes: 1,
+                unspent_allotment: 0,
+                created_at: 1,
+                expires_at,
+            })])
+            .unwrap();
+        assert_eq!(
+            process_publish(
+                &mut guarded,
+                PublishRequest::HeadCasBegin {
+                    pub_id: [30; 16],
+                    device: [31; 16],
+                    rank: 1,
+                    manifest_id: [32; 16],
+                    expected_manifest_id: None,
+                    head_hash: [33; 32],
+                },
+                10,
+            ),
+            Err(RowsError::Conflict("reservation_expired".into()))
+        );
+    }
+
     let mut rows = MemRows::new();
     rows.apply(&[
         open_reservation([1; 16], 100),
@@ -983,6 +1029,65 @@ fn publish_head_and_journal_guards_are_pinned() {
             Err(RowsError::InvalidInput(message)) if message == "head page must contain 1..=256 objects"
         ));
     }
+    let at_cap_ids = (0..PUBLISH_BATCH_CAP)
+        .map(|index| [index as u8; 16])
+        .collect();
+    assert_eq!(
+        process_publish(
+            &mut rows,
+            PublishRequest::HeadCasPage {
+                pub_id: [1; 16],
+                object_ids: at_cap_ids,
+            },
+            10,
+        ),
+        Err(RowsError::Conflict("upload_unverified".into()))
+    );
+    rows.apply(&[
+        Effect::InsertObject(ObjectRow {
+            object_id: [9; 16],
+            object_type: ObjectType::Manifest as u8,
+            state: ObjectState::Live,
+            wire_len: 1,
+            wire_b3: [0; 32],
+            upload_seq: 1,
+            refcount: 0,
+            unreferenced_since: None,
+        }),
+        Effect::InsertObject(ObjectRow {
+            object_id: [10; 16],
+            object_type: ObjectType::PageMap as u8,
+            state: ObjectState::Deleted,
+            wire_len: 1,
+            wire_b3: [0; 32],
+            upload_seq: 1,
+            refcount: 0,
+            unreferenced_since: None,
+        }),
+    ])
+    .unwrap();
+    assert_eq!(
+        process_publish(
+            &mut rows,
+            PublishRequest::HeadCasPage {
+                pub_id: [1; 16],
+                object_ids: vec![[9; 16]],
+            },
+            10,
+        ),
+        Err(RowsError::InvalidInput("not a closure-member type".into()))
+    );
+    assert_eq!(
+        process_publish(
+            &mut rows,
+            PublishRequest::HeadCasPage {
+                pub_id: [1; 16],
+                object_ids: vec![[10; 16]],
+            },
+            10,
+        ),
+        Err(RowsError::Conflict("upload_unverified".into()))
+    );
     assert_eq!(
         process_publish(
             &mut rows,
@@ -1010,6 +1115,26 @@ fn publish_head_and_journal_guards_are_pinned() {
             10,
         ),
         Err(RowsError::Conflict("head_cas_staging_mismatch".into()))
+    );
+    rows.apply(&[Effect::UpdateReservation {
+        pub_id: [1; 16],
+        state: ReservationState::Committed,
+        unspent: 0,
+    }])
+    .unwrap();
+    assert_eq!(
+        process_publish(
+            &mut rows,
+            PublishRequest::HeadCasCommit {
+                pub_id: [1; 16],
+                device: [2; 16],
+                rank: 2,
+                manifest_id: [5; 16],
+                head_hash: [6; 32],
+            },
+            10,
+        ),
+        Err(RowsError::Conflict("reservation_expired".into()))
     );
 
     let device = [20; 16];
@@ -1063,10 +1188,24 @@ fn publish_head_and_journal_guards_are_pinned() {
             &mut rows,
             PublishRequest::JournalAppend {
                 device,
-                seq: 2,
+                seq: 1,
                 object_id: [25; 16],
                 kind: 1,
                 body_hash: [26; 32],
+            },
+            10,
+        ),
+        Ok(PublishReply::JournalAppended)
+    );
+    assert_eq!(
+        process_publish(
+            &mut rows,
+            PublishRequest::JournalAppend {
+                device,
+                seq: 3,
+                object_id: [27; 16],
+                kind: 1,
+                body_hash: [28; 32],
             },
             10,
         ),
