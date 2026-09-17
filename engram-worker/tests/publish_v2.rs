@@ -11,37 +11,11 @@ use std::sync::Arc;
 
 use engram_core::envelope::ObjectType;
 
-fn mint_account_jwt(account_id: [u8; 16]) -> String {
-    use ed25519_dalek::{Signer, SigningKey};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    let key = SigningKey::from_bytes(&[0xA5; 32]);
-    let iat = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let header = r#"{"alg":"EdDSA","kid":"engram-real-worker-e2e"}"#;
-    let payload = format!(
-        r#"{{"iss":"https://account.cortexkit.io","aud":"cortexkit-fed","sub":"{}","iat":{iat},"exp":{}}}"#,
-        real_worker::hex(&account_id),
-        iat + 900
-    );
-    let signing_input = format!(
-        "{}.{}",
-        engram_core::jwt::b64url_encode(header.as_bytes()),
-        engram_core::jwt::b64url_encode(payload.as_bytes())
-    );
-    let signature = key.sign(signing_input.as_bytes());
-    format!(
-        "{signing_input}.{}",
-        engram_core::jwt::b64url_encode(&signature.to_bytes())
-    )
-}
-
 fn post_publish(
     base_url: &str,
     account_id: [u8; 16],
     jwt: &str,
+    control_head: [u8; 32],
     request: &PublishRequest,
 ) -> (u16, String) {
     let response = reqwest::blocking::Client::new()
@@ -51,7 +25,13 @@ fn post_publish(
         ))
         .bearer_auth(jwt)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(serde_json::to_vec(request).unwrap())
+        .body(
+            serde_json::to_vec(&engram_core::client_ops::PublishEnvelope {
+                control_head,
+                request: request.clone(),
+            })
+            .unwrap(),
+        )
         .send()
         .unwrap();
     let status = response.status().as_u16();
@@ -537,13 +517,40 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
     assert_eq!(refused.status, 400);
     assert_eq!(refused.text(), "local-only object type");
 
-    let account_jwt = mint_account_jwt(account_id);
+    let publish_auth = engram_core::client_ops::device_auth(
+        &device,
+        &reserve_context,
+        "engram-worker",
+        900,
+        [0x7a; 16],
+        client.next_nonce(),
+    );
+    let publish_auth_response = client.post_device_auth(account_id, publish_auth).unwrap();
+    assert_eq!(publish_auth_response.status, 200);
+    let publish_token = publish_auth_response.json().unwrap()["token"]
+        .as_str()
+        .expect("device-auth response token")
+        .to_string();
     let base_url = harness.base_url();
     let v2_pub = [0x7b; 16];
     let (status, body) = post_publish(
         &base_url,
         account_id,
-        &account_jwt,
+        &publish_token,
+        [0; 32],
+        &PublishRequest::Reserve {
+            pub_id: v2_pub,
+            bytes: 1,
+            expires_at: now + 120_000,
+        },
+    );
+    assert_eq!(status, 409, "stale control head was accepted: {body}");
+    assert_eq!(body, "control_head_mismatch");
+    let (status, body) = post_publish(
+        &base_url,
+        account_id,
+        &publish_token,
+        control_head,
         &PublishRequest::Reserve {
             pub_id: v2_pub,
             bytes: (page_map_wire.len() + manifest_wire.len()) as u64,
@@ -554,7 +561,8 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
     let (status, body) = post_publish(
         &base_url,
         account_id,
-        &account_jwt,
+        &publish_token,
+        control_head,
         &PublishRequest::ClaimBatch {
             pub_id: v2_pub,
             claims: vec![
@@ -577,7 +585,8 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
     let (status, body) = post_publish(
         &base_url,
         account_id,
-        &account_jwt,
+        &publish_token,
+        control_head,
         &PublishRequest::HeadCasBegin {
             pub_id: v2_pub,
             device: pseudonym,
@@ -591,7 +600,8 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
     let (status, body) = post_publish(
         &base_url,
         account_id,
-        &account_jwt,
+        &publish_token,
+        control_head,
         &PublishRequest::HeadCasPage {
             pub_id: v2_pub,
             object_ids: vec![page_map_id, manifest_id],
@@ -601,7 +611,8 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
     let (status, body) = post_publish(
         &base_url,
         account_id,
-        &account_jwt,
+        &publish_token,
+        control_head,
         &PublishRequest::HeadCasCommit {
             pub_id: v2_pub,
             device: pseudonym,
@@ -617,7 +628,8 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
     let (status, body) = post_publish(
         &base_url,
         account_id,
-        &account_jwt,
+        &publish_token,
+        control_head,
         &PublishRequest::Reserve {
             pub_id: mismatched_pub,
             bytes: mismatched_len,
@@ -628,7 +640,8 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
     let (status, body) = post_publish(
         &base_url,
         account_id,
-        &account_jwt,
+        &publish_token,
+        control_head,
         &PublishRequest::ClaimBatch {
             pub_id: mismatched_pub,
             claims: vec![PublishClaim {
@@ -643,7 +656,8 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
     let (status, body) = post_publish(
         &base_url,
         account_id,
-        &account_jwt,
+        &publish_token,
+        control_head,
         &PublishRequest::HeadCasBegin {
             pub_id: mismatched_pub,
             device: [0x7e; 16],
@@ -657,7 +671,8 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
     let (status, body) = post_publish(
         &base_url,
         account_id,
-        &account_jwt,
+        &publish_token,
+        control_head,
         &PublishRequest::HeadCasPage {
             pub_id: mismatched_pub,
             object_ids: vec![bad_size_id],
@@ -698,9 +713,9 @@ fn publish_reserve_and_claim_guards_are_pinned() {
         }
     }
 
-    assert_eq!(PUBLISH_CLAIM_ROWS_READ_MAX, 770);
+    assert_eq!(PUBLISH_CLAIM_ROWS_READ_MAX, 771);
     assert_eq!(PUBLISH_CLAIM_ROWS_WRITTEN_MAX, 769);
-    assert_eq!(PUBLISH_HEAD_ROWS_READ_MAX, 514);
+    assert_eq!(PUBLISH_HEAD_ROWS_READ_MAX, 515);
     assert_eq!(PUBLISH_HEAD_ROWS_WRITTEN_MAX, 520);
 
     let mut rows = MemRows::new();

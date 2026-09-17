@@ -429,6 +429,7 @@ pub trait AccountRows {
     fn journal_record(&self, dev: &Pseudonym, seq: u64) -> R<Option<JournalRow>>;
     fn rate_counter(&self, key: &RateKey, window: u64) -> R<u32>;
     fn registers(&self) -> R<Registers>;
+    fn control_head(&self) -> R<[u8; 32]>;
     fn roster(&self) -> R<RosterState>;
     fn session_reseed_unacked(&self) -> R<bool>;
     fn session_watermark(&self, session_ref: &SessionRef) -> R<Option<SessionWatermark>>;
@@ -522,6 +523,7 @@ pub struct MemRows {
     pub journal_records: BTreeMap<(Pseudonym, u64), JournalRow>,
     pub rate_records: BTreeMap<RateKey, Vec<u64>>,
     pub reg: Registers,
+    pub control_head: [u8; 32],
     pub roster_state: RosterState,
     pub session_reseed_unacknowledged: bool,
     pub session_watermarks: BTreeMap<SessionRef, SessionWatermark>,
@@ -702,6 +704,10 @@ impl AccountRows for MemRows {
 
     fn registers(&self) -> R<Registers> {
         Ok(self.reg.clone())
+    }
+
+    fn control_head(&self) -> R<[u8; 32]> {
+        Ok(self.control_head)
     }
 
     fn roster(&self) -> R<RosterState> {

@@ -24,10 +24,18 @@ pub async fn dispatch<B: rows_sql::SqlBackend>(
                 500,
             ));
         }
-        let request = match req.json::<rows_sql::PublishRequest>().await {
-            Ok(request) => request,
+        let envelope = match req.json::<rows_sql::PublishEnvelope>().await {
+            Ok(envelope) => envelope,
             Err(_) => return Some(Response::error("malformed publish request", 400)),
         };
+        let control_head = match rows.control_head() {
+            Ok(control_head) => control_head,
+            Err(error) => return Some(Response::error(error.to_string(), 500)),
+        };
+        if control_head != envelope.control_head {
+            return Some(Response::error("control_head_mismatch", 409));
+        }
+        let request = envelope.request;
         if let rows_sql::PublishRequest::HeadCasPage { pub_id, object_ids } = &request {
             let ids =
                 match rows_sql::IdSet::<{ rows_sql::PUBLISH_BATCH_CAP }>::new(object_ids.clone()) {

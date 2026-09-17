@@ -642,17 +642,17 @@ impl<B: SqlBackend> crate::sql_state::StateReadSql for CountingSql<B> {
 }
 
 pub const PUBLISH_BATCH_CAP: usize = 256;
-pub const PUBLISH_RESERVE_ROWS_READ_MAX: u64 = 2;
+pub const PUBLISH_RESERVE_ROWS_READ_MAX: u64 = 3;
 pub const PUBLISH_RESERVE_ROWS_WRITTEN_MAX: u64 = 2;
-pub const PUBLISH_CLAIM_ROWS_READ_MAX: u64 = 2 + (PUBLISH_BATCH_CAP as u64 * 3);
+pub const PUBLISH_CLAIM_ROWS_READ_MAX: u64 = 3 + (PUBLISH_BATCH_CAP as u64 * 3);
 pub const PUBLISH_CLAIM_ROWS_WRITTEN_MAX: u64 = 1 + (PUBLISH_BATCH_CAP as u64 * 3);
-pub const PUBLISH_HEAD_ROWS_READ_MAX: u64 = 2 + (PUBLISH_BATCH_CAP as u64 * 2);
+pub const PUBLISH_HEAD_ROWS_READ_MAX: u64 = 3 + (PUBLISH_BATCH_CAP as u64 * 2);
 pub const PUBLISH_HEAD_ROWS_WRITTEN_MAX: u64 = 8 + (PUBLISH_BATCH_CAP as u64 * 2);
-pub const PUBLISH_JOURNAL_ROWS_READ_MAX: u64 = 2;
+pub const PUBLISH_JOURNAL_ROWS_READ_MAX: u64 = 3;
 pub const PUBLISH_JOURNAL_ROWS_WRITTEN_MAX: u64 = 1;
 pub const PUBLISH_RESIDUAL_ROWS: u64 = 0;
 
-pub use engram_core::client_ops::{PublishClaim, PublishRequest};
+pub use engram_core::client_ops::{PublishClaim, PublishEnvelope, PublishRequest};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimClassification {
@@ -1084,6 +1084,12 @@ struct V2RegistersSqlRow {
     used_bytes: i64,
     quota_bytes: i64,
     current_rank: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ControlHeadSqlRow {
+    #[serde(with = "serde_bytes")]
+    control_head: Vec<u8>,
 }
 
 fn fixed<const N: usize>(value: Vec<u8>, field: &'static str) -> R<[u8; N]> {
@@ -1911,6 +1917,20 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
             });
         }
         self.mem_fallback.registers()
+    }
+
+    fn control_head(&self) -> R<[u8; 32]> {
+        let rows = self
+            .counting
+            .query_typed::<ControlHeadSqlRow>(
+                "SELECT control_head FROM mint_roster_meta WHERE id = 1",
+                &[],
+            )
+            .map_err(RowsError::Storage)?;
+        if let Some(row) = rows.first() {
+            return fixed(row.control_head.clone(), "control_head");
+        }
+        self.mem_fallback.control_head()
     }
 
     fn roster(&self) -> R<RosterState> {

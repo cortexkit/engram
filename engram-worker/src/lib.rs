@@ -340,6 +340,14 @@ mod guard_tests {
             account_route_credential_denial(CredentialProfile::AccountJwt, "gc-delete"),
             None
         );
+        assert_eq!(
+            account_route_credential_denial(CredentialProfile::AccountJwt, "publish"),
+            Some("device_token_required")
+        );
+        assert_eq!(
+            account_route_credential_denial(CredentialProfile::WorkerToken, "publish"),
+            None
+        );
 
         let segments = [
             "account",
@@ -652,9 +660,9 @@ pub(crate) fn operation_credential_denial(
     .then_some("worker_token_forbidden")
 }
 
-/// Route-level deny table for the account-DO forwarding path. Worker tokens
-/// remain refused on gc-delete because it exercises independent irreversible
-/// deletion authority. DELETE purge is admitted because it can only continue a
+/// Route-level deny table for the account-DO forwarding path. Publication
+/// requires a device-scoped Worker token, while Worker tokens remain refused on
+/// gc-delete because it exercises independent irreversible deletion authority. DELETE purge is admitted because it can only continue a
 /// decision already recorded by `AccountPurgeRequest`; the execution route
 /// cannot set or bypass that flag.
 ///
@@ -671,8 +679,11 @@ pub(crate) fn account_route_credential_denial(
     profile: auth::CredentialProfile,
     route: &str,
 ) -> Option<&'static str> {
-    (profile == auth::CredentialProfile::WorkerToken && route == "gc-delete")
-        .then_some("worker_token_forbidden")
+    match (profile, route) {
+        (auth::CredentialProfile::WorkerToken, "gc-delete") => Some("worker_token_forbidden"),
+        (auth::CredentialProfile::AccountJwt, "publish") => Some("device_token_required"),
+        _ => None,
+    }
 }
 
 /// Route a request to the account's DO instance. The JWT gate runs

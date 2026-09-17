@@ -299,8 +299,14 @@ fn publish_client_builder_uses_the_closed_named_operation_set() {
             wire_b3: [0x93; 32],
         }],
     };
-    let body = engram_core::client_ops::publish_request(&request).unwrap();
+    let body =
+        engram_core::client_ops::publish_request(&engram_core::client_ops::PublishEnvelope {
+            control_head: [0x94; 32],
+            request,
+        })
+        .unwrap();
     let decoded: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(decoded["control_head"], serde_json::json!(vec![0x94; 32]));
     assert_eq!(decoded["op"], "claim_batch");
     assert_eq!(
         decoded["claims"][0]["object_type"],

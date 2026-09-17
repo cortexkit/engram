@@ -72,8 +72,17 @@ pub enum PublishRequest {
     },
 }
 
-/// Encode one request for the v2 publish capability route.
-pub fn publish_request(request: &PublishRequest) -> Result<Vec<u8>, serde_json::Error> {
+/// A publication request bound to the exact account control head observed by
+/// the device that minted its short-lived Worker token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishEnvelope {
+    pub control_head: [u8; 32],
+    #[serde(flatten)]
+    pub request: PublishRequest,
+}
+
+/// Encode one exact-head-fenced request for the v2 publish capability route.
+pub fn publish_request(request: &PublishEnvelope) -> Result<Vec<u8>, serde_json::Error> {
     serde_json::to_vec(request)
 }
 
