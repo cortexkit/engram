@@ -3,13 +3,13 @@
 //! This record is intentionally committed before the row-backed publish implementation.  Every
 //! production function in `engram-core/src/cloud/gateway.rs` whose responsibility is sync,
 //! reclamation, reconstruction, or account-side session handling has exactly one terminal
-//! disposition below.  The destination modules are owned by the follow-up route slice; after that
-//! move, row handlers call the pure decisions retained in `gateway.rs` and never hydrate an
-//! account-wide `Gateway`.
+//! disposition below. The named destination modules belong to the remaining row-backed gateway
+//! migration; after that move, handlers call the pure decisions retained in `gateway.rs` and never
+//! hydrate an account-wide `Gateway`.
 //!
 //! `GatewayState` and `Gateway::load` cannot be removed while the non-publish v1 routes still
-//! compile.  Their deletion is therefore the terminal step of the follow-up route slice, together
-//! with these remaining production consumers: `engram-worker/src/sql_state.rs::load`,
+//! compile. Their deletion is therefore part of the terminal row-backed cutover, together with
+//! these remaining production consumers: `engram-worker/src/sql_state.rs::load`,
 //! `engram-worker/src/sql_state.rs::migrate_v2`,
 //! `engram-worker/src/sql_state.rs::migrate_v3_schema`,
 //! `engram-worker/src/account_do.rs::EngramAccountDo::checkout_wide_gateway`,
