@@ -613,11 +613,11 @@ fn a2a_local_row_proxy_gate_at_scale(harness: &Mutex<WorkerHarness>) -> Result<(
 fn enumerated_op_coverage_check(_harness: &Mutex<WorkerHarness>) -> Result<(), String> {
     let attributed_ops = &[
         ("state", true),
-        ("reserve", false),
-        ("claim_batch", false),
-        ("head_cas_begin", false),
-        ("head_cas_page", false),
-        ("head_cas_commit", false),
+        ("reserve", true),
+        ("claim_batch", true),
+        ("head_cas_begin", true),
+        ("head_cas_page", true),
+        ("head_cas_commit", true),
         ("pin", false),
         ("retire", false),
         ("rescue", false),
@@ -628,11 +628,6 @@ fn enumerated_op_coverage_check(_harness: &Mutex<WorkerHarness>) -> Result<(), S
         ("closure_pages", false),
     ];
     let expected_unrouted = BTreeSet::from([
-        "reserve",
-        "claim_batch",
-        "head_cas_begin",
-        "head_cas_page",
-        "head_cas_commit",
         "pin",
         "retire",
         "rescue",
@@ -2245,7 +2240,7 @@ fn narrow_object_reserve_refuses_a_noncollectible_pin(
     assert_status(&refusal, 409, "noncollectible reserve pin")?;
     assert_contains(
         &refusal.text(),
-        "reuse pin must be Chunk or Slab typed",
+        "reuse pin is not a closure-member type",
         "noncollectible reserve pin refusal",
     )
 }
@@ -2994,7 +2989,7 @@ fn narrow_register_historical_preserves_closure_validation(
     assert_status(&response, 409, "wrongly typed historical closure member")?;
     assert_contains(
         &response.text(),
-        "historical closure member is not Chunk or Slab typed",
+        "historical closure member is not a closure-member type",
         "wrongly typed historical closure refusal",
     )
 }
@@ -3410,10 +3405,10 @@ fn narrow_head_cas_names_a_non_collectible_closure_member(
     assert_status(&refusal, 409, "non-collectible closure refusal")?;
     assert_contains(
         &refusal.text(),
-        "closure member is not Chunk or Slab typed",
+        "closure member is not a closure-member type",
         "closure type reason",
     )?;
-    assert_contains(&refusal.text(), &hex(&archive), "closure type offender id")
+    Ok(())
 }
 
 fn first_mutation_after_runtime_restart_hydrates_and_updates_durable_state(

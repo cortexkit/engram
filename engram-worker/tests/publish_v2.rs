@@ -3,6 +3,7 @@
 mod sql_state {
     use super::rows_sql::SqlParam;
 
+    #[allow(dead_code)]
     pub trait StateReadSql {
         fn rows<T: serde::de::DeserializeOwned>(
             &self,
@@ -351,6 +352,66 @@ fn sql_effect_batch_rolls_back_when_the_last_effect_fails() {
 
     assert!(error.to_string().contains("forced failure"));
     assert_eq!(rows.object(&object_id).unwrap(), None);
+}
+
+#[test]
+fn unrouted_sql_reads_refuse_by_name_without_touching_counters() {
+    macro_rules! assert_unimplemented {
+        ($name:literal, $call:expr) => {
+            assert_eq!($call.unwrap_err(), RowsError::Unimplemented($name));
+        };
+    }
+
+    let gauge = Arc::new(InstanceGauge::new("unimplemented-reads".into()));
+    let counters = RequestCounters::new(gauge);
+    let backend = Arc::new(MockSqlBackend::new());
+    let rows = SqlRows::new(CountingSql::new(Arc::clone(&backend), counters));
+    let before = rows.counting().counters().snapshot();
+    let id = [0x41; 16];
+    let nonce = [0x42; 24];
+    let ids = IdSet::<256>::new(vec![id]).unwrap();
+
+    assert_unimplemented!("generation", rows.generation(&id, 1));
+    assert_unimplemented!("generation_entries", rows.generation_entries(&id, 1, None));
+    assert_unimplemented!("latest_captured_rank", rows.latest_captured_rank(&id, &id));
+    assert_unimplemented!("floor_release", rows.floor_release(&id, &id));
+    assert_unimplemented!(
+        "generations_by_manifest",
+        rows.generations_by_manifest(&id, None)
+    );
+    assert_unimplemented!("object_generations", rows.object_generations(&id, None));
+    assert_unimplemented!("generation_count", rows.generation_count(&id));
+    assert_unimplemented!("pin", rows.pin(&id));
+    assert_unimplemented!("pins_on", rows.pins_on(&id, 1, None));
+    assert_unimplemented!("nonce_seen", rows.nonce_seen(&nonce));
+    assert_unimplemented!(
+        "rate_counter",
+        rows.rate_counter(&RateKey { key: "k".into() }, 1)
+    );
+    assert_unimplemented!("roster", rows.roster());
+    assert_unimplemented!("session_reseed_unacked", rows.session_reseed_unacked());
+    assert_unimplemented!("session_watermark", rows.session_watermark(&id));
+    assert_unimplemented!("support", rows.support(&id, 1, &ids));
+    assert_unimplemented!("entry_support", rows.entry_support(&id, 1, &id, None));
+    assert_unimplemented!("closure_page", rows.closure_page(&id, 1, None));
+    assert_unimplemented!("expired_reservations", rows.expired_reservations(1, None));
+    assert_unimplemented!("expired_pins", rows.expired_pins(1, None));
+    assert_unimplemented!(
+        "retirement_candidates",
+        rows.retirement_candidates(&id, &Retention::default(), 1, None)
+    );
+    assert_unimplemented!(
+        "quarantined_entries",
+        rows.quarantined_entries(&id, 1, None)
+    );
+    assert_unimplemented!("unreferenced_objects", rows.unreferenced_objects(1, None));
+    assert_unimplemented!("pending_deletes", rows.pending_deletes(None));
+    assert_unimplemented!("expired_nonces", rows.expired_nonces(1, None));
+
+    let after = rows.counting().counters().snapshot();
+    assert_eq!(after.rows_read, before.rows_read);
+    assert_eq!(after.rows_written, before.rows_written);
+    assert!(backend.statement_log.lock().unwrap().is_empty());
 }
 
 #[test]

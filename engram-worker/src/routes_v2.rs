@@ -125,6 +125,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             Err(
                 rows_sql::RowsError::NotFound(message) | rows_sql::RowsError::Conflict(message),
             ) => Response::error(message, 409),
+            Err(rows_sql::RowsError::Unimplemented(method)) => {
+                Response::error(format!("publish row read is not routed: {method}"), 500)
+            }
             Err(rows_sql::RowsError::Storage(message)) => {
                 Response::error(format!("publish storage failed: {message}"), 500)
             }

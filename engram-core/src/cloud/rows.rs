@@ -27,6 +27,7 @@ pub enum RowsError {
     NotFound(String),
     Conflict(String),
     InvalidInput(String),
+    Unimplemented(&'static str),
     Storage(String),
 }
 
@@ -39,6 +40,7 @@ impl std::fmt::Display for RowsError {
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
             Self::Conflict(msg) => write!(f, "conflict: {msg}"),
             Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
+            Self::Unimplemented(method) => write!(f, "unimplemented row read: {method}"),
             Self::Storage(msg) => write!(f, "storage error: {msg}"),
         }
     }

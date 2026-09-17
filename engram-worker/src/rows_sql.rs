@@ -1039,6 +1039,11 @@ struct V2HoldSqlRow {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+struct V2RetiredSqlRow {
+    retired_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct V2ReservationSqlRow {
     #[serde(with = "serde_bytes")]
     pub_id: Vec<u8>,
@@ -1410,86 +1415,44 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
             .collect()
     }
 
-    fn generation(&self, dev: &Pseudonym, rank: u64) -> R<Option<GenerationRow>> {
-        let _ = self
-            .counting
-            .query_direct(
-                "SELECT manifest_id FROM generations WHERE dev = ? AND rank = ?",
-                &[SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64)],
-            )
-            .map_err(|e| RowsError::Storage(e))?;
-        Ok(None)
+    fn generation(&self, _dev: &Pseudonym, _rank: u64) -> R<Option<GenerationRow>> {
+        Err(RowsError::Unimplemented("generation"))
     }
 
     fn generation_entries(
         &self,
-        dev: &Pseudonym,
-        rank: u64,
-        after: Option<Cursor>,
+        _dev: &Pseudonym,
+        _rank: u64,
+        _after: Option<Cursor>,
     ) -> R<Page<GenerationEntryRow>> {
-        let _ = self
-            .counting
-            .query_direct(
-                "SELECT entry_pseudonym FROM generation_entries WHERE dev = ? AND rank = ?",
-                &[SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64)],
-            )
-            .map_err(|e| RowsError::Storage(e))?;
-        Page::new(Vec::new(), None)
+        Err(RowsError::Unimplemented("generation_entries"))
     }
 
-    fn latest_captured_rank(&self, dev: &Pseudonym, entry: &EntryPseudonym) -> R<Option<u64>> {
-        let _ = self
-            .counting
-            .query_direct(
-                "SELECT max(rank) FROM generation_entries WHERE dev = ? AND entry = ?",
-                &[SqlParam::Blob(dev.to_vec()), SqlParam::Blob(entry.to_vec())],
-            )
-            .map_err(|e| RowsError::Storage(e))?;
-        Ok(None)
+    fn latest_captured_rank(&self, _dev: &Pseudonym, _entry: &EntryPseudonym) -> R<Option<u64>> {
+        Err(RowsError::Unimplemented("latest_captured_rank"))
     }
 
-    fn floor_release(&self, dev: &Pseudonym, entry: &EntryPseudonym) -> R<Option<FloorRelease>> {
-        let _ = self
-            .counting
-            .query_direct(
-                "SELECT rank, at FROM floor_releases WHERE dev = ? AND entry = ?",
-                &[SqlParam::Blob(dev.to_vec()), SqlParam::Blob(entry.to_vec())],
-            )
-            .map_err(|e| RowsError::Storage(e))?;
-        Ok(None)
+    fn floor_release(&self, _dev: &Pseudonym, _entry: &EntryPseudonym) -> R<Option<FloorRelease>> {
+        Err(RowsError::Unimplemented("floor_release"))
     }
 
     fn generations_by_manifest(
         &self,
-        manifest: &ObjectId,
-        after: Option<Cursor>,
+        _manifest: &ObjectId,
+        _after: Option<Cursor>,
     ) -> R<Page<(Pseudonym, u64)>> {
-        let _ = self
-            .counting
-            .query_direct(
-                "SELECT dev, rank FROM generations WHERE manifest_id = ?",
-                &[SqlParam::Blob(manifest.to_vec())],
-            )
-            .map_err(|e| RowsError::Storage(e))?;
-        Page::new(Vec::new(), None)
+        Err(RowsError::Unimplemented("generations_by_manifest"))
     }
 
     fn object_generations(
         &self,
-        id: &ObjectId,
-        after: Option<Cursor>,
+        _id: &ObjectId,
+        _after: Option<Cursor>,
     ) -> R<Page<(Pseudonym, u64)>> {
-        let _ = self
-            .counting
-            .query_direct(
-                "SELECT dev, rank FROM object_generations WHERE object_id = ?",
-                &[SqlParam::Blob(id.to_vec())],
-            )
-            .map_err(|e| RowsError::Storage(e))?;
-        Page::new(Vec::new(), None)
+        Err(RowsError::Unimplemented("object_generations"))
     }
 
-    fn open_holds_on(&self, id: &ObjectId, after: Option<Cursor>) -> R<Page<PubId>> {
+    fn open_holds_on(&self, id: &ObjectId, _after: Option<Cursor>) -> R<Page<PubId>> {
         let rows = self
             .counting
             .query_typed::<V2HoldSqlRow>(
@@ -1509,25 +1472,21 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
     }
 
     fn retired(&self, id: &ObjectId) -> R<Option<RetiredRow>> {
-        let _ = self
+        let rows = self
             .counting
-            .query_direct(
+            .query_typed::<V2RetiredSqlRow>(
                 "SELECT retired_at FROM v2_retired WHERE object_id = ?",
                 &[SqlParam::Blob(id.to_vec())],
             )
-            .map_err(|e| RowsError::Storage(e))?;
-        Ok(None)
+            .map_err(RowsError::Storage)?;
+        Ok(rows.first().map(|row| RetiredRow {
+            object_id: *id,
+            retired_at: row.retired_at as u64,
+        }))
     }
 
-    fn generation_count(&self, dev: &Pseudonym) -> R<u64> {
-        let _ = self
-            .counting
-            .query_direct(
-                "SELECT count(*) FROM generations WHERE dev = ?",
-                &[SqlParam::Blob(dev.to_vec())],
-            )
-            .map_err(|e| RowsError::Storage(e))?;
-        Ok(0)
+    fn generation_count(&self, _dev: &Pseudonym) -> R<u64> {
+        Err(RowsError::Unimplemented("generation_count"))
     }
 
     fn head(&self, dev: &Pseudonym) -> R<Option<HeadRow>> {
@@ -1572,7 +1531,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         Ok(None)
     }
 
-    fn reservation_claims(&self, pub_id: &PubId, after: Option<Cursor>) -> R<Page<PendingRow>> {
+    fn reservation_claims(&self, pub_id: &PubId, _after: Option<Cursor>) -> R<Page<PendingRow>> {
         let rows = self
             .counting
             .query_typed::<V2PendingSqlRow>(
@@ -1599,37 +1558,16 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         Page::new(decoded, None)
     }
 
-    fn pin(&self, pin_id: &PinId) -> R<Option<PinRow>> {
-        let _ = self
-            .counting
-            .query_direct(
-                "SELECT expires_at FROM pins WHERE pin_id = ?",
-                &[SqlParam::Blob(pin_id.to_vec())],
-            )
-            .map_err(|e| RowsError::Storage(e))?;
-        Ok(None)
+    fn pin(&self, _pin_id: &PinId) -> R<Option<PinRow>> {
+        Err(RowsError::Unimplemented("pin"))
     }
 
-    fn pins_on(&self, dev: &Pseudonym, rank: u64, after: Option<Cursor>) -> R<Page<PinRow>> {
-        let _ = self
-            .counting
-            .query_direct(
-                "SELECT pin_id FROM pins WHERE dev = ? AND rank = ?",
-                &[SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64)],
-            )
-            .map_err(|e| RowsError::Storage(e))?;
-        Page::new(Vec::new(), None)
+    fn pins_on(&self, _dev: &Pseudonym, _rank: u64, _after: Option<Cursor>) -> R<Page<PinRow>> {
+        Err(RowsError::Unimplemented("pins_on"))
     }
 
-    fn nonce_seen(&self, nonce: &Nonce) -> R<bool> {
-        let _ = self
-            .counting
-            .query_direct(
-                "SELECT 1 FROM nonces WHERE nonce = ?",
-                &[SqlParam::Blob(nonce.to_vec())],
-            )
-            .map_err(|e| RowsError::Storage(e))?;
-        Ok(false)
+    fn nonce_seen(&self, _nonce: &Nonce) -> R<bool> {
+        Err(RowsError::Unimplemented("nonce_seen"))
     }
 
     fn journal_tail(&self, dev: &Pseudonym) -> R<Option<JournalTail>> {
@@ -1672,18 +1610,8 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         Ok(None)
     }
 
-    fn rate_counter(&self, key: &RateKey, window: u64) -> R<u32> {
-        let _ = self
-            .counting
-            .query_direct(
-                "SELECT count FROM rates WHERE key = ? AND window = ?",
-                &[
-                    SqlParam::Text(key.key.clone()),
-                    SqlParam::Integer(window as i64),
-                ],
-            )
-            .map_err(|e| RowsError::Storage(e))?;
-        Ok(0)
+    fn rate_counter(&self, _key: &RateKey, _window: u64) -> R<u32> {
+        Err(RowsError::Unimplemented("rate_counter"))
     }
 
     fn registers(&self) -> R<Registers> {
@@ -1720,62 +1648,29 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
     }
 
     fn roster(&self) -> R<RosterState> {
-        let _ = self
-            .counting
-            .query_direct("SELECT device_id FROM roster", &[])
-            .map_err(|e| RowsError::Storage(e))?;
-        Ok(RosterState::default())
+        Err(RowsError::Unimplemented("roster"))
     }
 
     fn session_reseed_unacked(&self) -> R<bool> {
-        let _ = self
-            .counting
-            .query_direct("SELECT 1 FROM session_reseed WHERE unacked = 1", &[])
-            .map_err(|e| RowsError::Storage(e))?;
-        Ok(false)
+        Err(RowsError::Unimplemented("session_reseed_unacked"))
     }
 
-    fn session_watermark(&self, session_ref: &SessionRef) -> R<Option<SessionWatermark>> {
-        let _ = self
-            .counting
-            .query_direct(
-                "SELECT watermark FROM session_watermarks WHERE session_ref = ?",
-                &[SqlParam::Blob(session_ref.to_vec())],
-            )
-            .map_err(|e| RowsError::Storage(e))?;
-        Ok(None)
+    fn session_watermark(&self, _session_ref: &SessionRef) -> R<Option<SessionWatermark>> {
+        Err(RowsError::Unimplemented("session_watermark"))
     }
 
-    fn support(&self, dev: &Pseudonym, rank: u64, ids: &IdSet<256>) -> R<Vec<SupportRow>> {
-        let _ = self
-            .counting
-            .query_direct(
-                "SELECT object_id FROM support WHERE dev = ? AND rank = ?",
-                &[SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64)],
-            )
-            .map_err(|e| RowsError::Storage(e))?;
-        Ok(Vec::new())
+    fn support(&self, _dev: &Pseudonym, _rank: u64, _ids: &IdSet<256>) -> R<Vec<SupportRow>> {
+        Err(RowsError::Unimplemented("support"))
     }
 
     fn entry_support(
         &self,
-        dev: &Pseudonym,
-        rank: u64,
-        entry: &EntryPseudonym,
-        after: Option<Cursor>,
+        _dev: &Pseudonym,
+        _rank: u64,
+        _entry: &EntryPseudonym,
+        _after: Option<Cursor>,
     ) -> R<Page<ObjectId>> {
-        let _ = self
-            .counting
-            .query_direct(
-                "SELECT object_id FROM entry_support WHERE dev = ? AND rank = ? AND entry = ?",
-                &[
-                    SqlParam::Blob(dev.to_vec()),
-                    SqlParam::Integer(rank as i64),
-                    SqlParam::Blob(entry.to_vec()),
-                ],
-            )
-            .map_err(|e| RowsError::Storage(e))?;
-        Page::new(Vec::new(), None)
+        Err(RowsError::Unimplemented("entry_support"))
     }
 
     fn staged_settlement(&self, pub_id: &PubId) -> R<Option<StagedRow>> {
@@ -1817,103 +1712,52 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         Ok(None)
     }
 
-    fn closure_page(&self, dev: &Pseudonym, rank: u64, after: Option<Cursor>) -> R<Page<ObjectId>> {
-        let _ = self
-            .counting
-            .query_direct(
-                "SELECT object_id FROM closure_pages WHERE dev = ? AND rank = ?",
-                &[SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64)],
-            )
-            .map_err(|e| RowsError::Storage(e))?;
-        Page::new(Vec::new(), None)
+    fn closure_page(
+        &self,
+        _dev: &Pseudonym,
+        _rank: u64,
+        _after: Option<Cursor>,
+    ) -> R<Page<ObjectId>> {
+        Err(RowsError::Unimplemented("closure_page"))
     }
 
-    fn expired_reservations(&self, now: u64, after: Option<Cursor>) -> R<Page<ReservationRow>> {
-        let _ = self
-            .counting
-            .query_direct(
-                "SELECT pub_id FROM reservations WHERE expires_at <= ?",
-                &[SqlParam::Integer(now as i64)],
-            )
-            .map_err(|e| RowsError::Storage(e))?;
-        Page::new(Vec::new(), None)
+    fn expired_reservations(&self, _now: u64, _after: Option<Cursor>) -> R<Page<ReservationRow>> {
+        Err(RowsError::Unimplemented("expired_reservations"))
     }
 
-    fn expired_pins(&self, now: u64, after: Option<Cursor>) -> R<Page<PinRow>> {
-        let _ = self
-            .counting
-            .query_direct(
-                "SELECT pin_id FROM pins WHERE expires_at <= ?",
-                &[SqlParam::Integer(now as i64)],
-            )
-            .map_err(|e| RowsError::Storage(e))?;
-        Page::new(Vec::new(), None)
+    fn expired_pins(&self, _now: u64, _after: Option<Cursor>) -> R<Page<PinRow>> {
+        Err(RowsError::Unimplemented("expired_pins"))
     }
 
     fn retirement_candidates(
         &self,
-        dev: &Pseudonym,
-        policy: &Retention,
-        now: u64,
-        after: Option<Cursor>,
+        _dev: &Pseudonym,
+        _policy: &Retention,
+        _now: u64,
+        _after: Option<Cursor>,
     ) -> R<Page<GenerationRow>> {
-        let _ = self
-            .counting
-            .query_direct(
-                "SELECT rank FROM generations WHERE dev = ? AND published_at <= ?",
-                &[SqlParam::Blob(dev.to_vec()), SqlParam::Integer(now as i64)],
-            )
-            .map_err(|e| RowsError::Storage(e))?;
-        Page::new(Vec::new(), None)
+        Err(RowsError::Unimplemented("retirement_candidates"))
     }
 
     fn quarantined_entries(
         &self,
-        dev: &Pseudonym,
-        rank: u64,
-        after: Option<Cursor>,
+        _dev: &Pseudonym,
+        _rank: u64,
+        _after: Option<Cursor>,
     ) -> R<Page<GenerationEntryRow>> {
-        let _ = self
-            .counting
-            .query_direct(
-                "SELECT entry_pseudonym FROM generation_entries WHERE dev = ? AND rank = ? AND entry_state = 1",
-                &[SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64)],
-            )
-            .map_err(|e| RowsError::Storage(e))?;
-        Page::new(Vec::new(), None)
+        Err(RowsError::Unimplemented("quarantined_entries"))
     }
 
-    fn unreferenced_objects(&self, older_than: u64, after: Option<Cursor>) -> R<Page<ObjectId>> {
-        let _ = self
-            .counting
-            .query_direct(
-                "SELECT object_id FROM objects WHERE refcount = 0 AND unreferenced_since <= ?",
-                &[SqlParam::Integer(older_than as i64)],
-            )
-            .map_err(|e| RowsError::Storage(e))?;
-        Page::new(Vec::new(), None)
+    fn unreferenced_objects(&self, _older_than: u64, _after: Option<Cursor>) -> R<Page<ObjectId>> {
+        Err(RowsError::Unimplemented("unreferenced_objects"))
     }
 
-    fn pending_deletes(&self, after: Option<Cursor>) -> R<Page<DeleteRow>> {
-        let _ = self
-            .counting
-            .query_direct(
-                "SELECT object_id FROM pending_r2_delete ORDER BY object_id",
-                &[],
-            )
-            .map_err(|e| RowsError::Storage(e))?;
-        Page::new(Vec::new(), None)
+    fn pending_deletes(&self, _after: Option<Cursor>) -> R<Page<DeleteRow>> {
+        Err(RowsError::Unimplemented("pending_deletes"))
     }
 
-    fn expired_nonces(&self, now: u64, after: Option<Cursor>) -> R<Page<Nonce>> {
-        let _ = self
-            .counting
-            .query_direct(
-                "SELECT nonce FROM nonces WHERE expires_at <= ?",
-                &[SqlParam::Integer(now as i64)],
-            )
-            .map_err(|e| RowsError::Storage(e))?;
-        Page::new(Vec::new(), None)
+    fn expired_nonces(&self, _now: u64, _after: Option<Cursor>) -> R<Page<Nonce>> {
+        Err(RowsError::Unimplemented("expired_nonces"))
     }
 
     fn apply(&mut self, effects: &[Effect]) -> R<()> {
