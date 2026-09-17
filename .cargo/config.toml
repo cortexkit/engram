@@ -34,3 +34,9 @@ gate = "test --locked"
 # --all-targets: without it test code is never linted, and a train went red on
 # a lint in a test double that every local clippy run had passed.
 lint = "clippy --workspace --all-targets --locked -- -D warnings"
+# `cargo wasm` is CI's worker-target step. `cargo lint` runs on the host, and
+# the worker crate builds engram-core WITHOUT its client feature, so a core
+# change can pass every host gate and fail only here: a merge went to origin
+# on a `staging` reference from a module the worker also compiles, and CI's
+# wasm step was the first thing to say so. Run all three before a merge.
+wasm = "clippy -p engram-worker --target wasm32-unknown-unknown --locked -- -D warnings"
