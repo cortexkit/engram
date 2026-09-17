@@ -1,10 +1,12 @@
 # Cloud Plane v2 — PageDb page maps (companion to `CLOUD_PLANE_V2.md` §5)
 
-Draft 2 (draft 1 panel: ct_…9162b96c6918, four seats; its findings and their
-folds are the changelog at the end). This section replaces the sentence "Kept unchanged: … PageDb regions"
+Draft 3 (panels: ct_…9162b96c6918 on draft 1, ct_…64418a5fa6c0 on draft 2;
+every finding and its fold is in the changelog at the end). This section replaces the sentence "Kept unchanged: … PageDb regions"
 in `CLOUD_PLANE_V2.md` §1. Region addressing is DELETED in v2; this is what
 takes its place. Everything here is client-side format; the gateway sees only
-objects in a closure and is unchanged except for the counts in §4 below.
+objects in a closure. What changes server-side is exactly: one new wire
+object type (`PageMap`, §1) in the type table and its cap, and the closure
+counts in §4. Nothing else.
 
 ## 0. Why (measured, not estimated)
 
@@ -43,8 +45,10 @@ largest store in the fleet, and the quota wall that stopped backups on
 ## 1. The shape
 
 A PageDb entry in the manifest carries ONE data reference: to its **page
-map tip**. A page map object is sealed under the `Index` role; its plaintext
-is:
+map tip**. A page map object has its own wire type, `ObjectType::PageMap`,
+with a 16 MiB cap (the edge enforces caps per declared type, so this is a
+row in `ObjectType::from_u8` / `wire_cap` and the edge's type check — the one
+server-side change). Its plaintext is:
 
 ```
 header {
@@ -70,8 +74,9 @@ every claim by `wire_len` and `wire_b3`; a digest alone cannot reconstruct a
 claim (the lesson `PAGEDB.md` already recorded for regions).
 
 Pages themselves are packed, as before regions existed, into **slabs**: sealed
-objects of exactly 256 pages (1 MiB at 4 KiB pages; the last slab of a
-capture may be short), each page addressable by `(slab, offset)`. A slab
+`ObjectType::Slab` objects (5 MiB cap) of `SLAB_PAGES = min(256, ⌊5 MiB /
+page_bytes⌋)` pages — 256 at 4 KiB and 16 KiB, 80 at 64 KiB — the last slab
+of a capture may be short; each page addressable by `(slab, offset)`. A slab
 holds pages from ONE entry and ONE capture; its plaintext is the
 concatenation of its pages, so `validate_slab` recomputes `blake3(plaintext)`
 exactly as today and a page's own digest is recomputable from
@@ -120,40 +125,74 @@ the contract everything else leans on:
    files shrink only at the tail, so a shrink is a tombstone run at the top
    plus a smaller `page_count`; a hole in the middle cannot be a SQLite file
    and is refused rather than zero-filled.
+4. **Every page read through a row is verified against the row.** A row
+   binds an index to a digest; `validate_slab` authenticates a slab's own
+   bytes and says nothing about which page a row points at. So any consumer
+   that reads page bytes for a row (restore, the post-commit audit, the
+   WholeDb oracle) checks `offset × page_bytes + page_bytes ≤ slab.raw_len`
+   (`page_map_row_out_of_range`) and `blake3(slab_plaintext[offset ×
+   page_bytes ..][.. page_bytes]) == row.page_digest`
+   (`page_digest_mismatch`) before the bytes go anywhere. A Reuse candidate
+   taken from the digest index at capture time is a row of the head's map and
+   is subject to the same check whenever it is read. An unknown
+   `format_version` is refused typed at step 1.
+
+Staging and the cache are addressed only by the published tip's `ObjRef`
+(and the objects its chain names) — never by scanning a staging directory
+for "the newest map", which would be how an unpublished attempt's output
+could be mistaken for the head's.
 
 Daily cost for `context.db` at the measured rate: ~26,000 pages → ~100 slabs
 (100 MiB) + one Patch (~3 MB with full slab refs) ≈ **103 MB/day**, against
-5.2 GB today.
+5.2 GB today. A Base is ~150 MB → ~10 `PageMap` chunks under the 16 MiB cap.
 
 ## 3. What each consumer does
 
-**Capture.** Hash every live page under one read transaction (unchanged —
-this is the 6 GB/h of reads that cannot be avoided without owner
-cooperation). Materialise the PUBLISHED head's map for this entry (§2; from
-the local cache below, else from staging or cloud map objects — never from
-slabs). For each index whose digest differs from the map's row, or lies
+**Capture.** Materialise the PUBLISHED head's map for this entry FIRST (§2;
+from the local cache below, else from map objects in staging or cloud —
+never from slabs), and from it decide the repack selection (§4) before any
+page is read. Then ONE pass over the live file under ONE pager read
+transaction (unchanged — this is the 6 GB/h of reads that cannot be avoided
+without owner cooperation) hashes every page, and copies out of the pager
+image every page that is dirty OR belongs to a selected repack slab. Nothing
+is read from the live file after the transaction ends, so a repacked page is
+the same snapshot as its digest. For each index whose digest differs from the map's row, or lies
 beyond the old `page_count`, look the digest up in the **digest index** — a
 projection `page_digest → (slab, offset)` built from the materialised map
 at the start of THIS capture and discarded at its end, never persisted across
 heads — and reuse that location if found (SQLite freelist reuse and VACUUM
 move content between indices); otherwise append the page to the current
-slab. Emit tombstones for indices ≥ the new `page_count` that had rows. Emit
+slab. A selected repack page whose snapshot digest differs from its row's is
+simply dirty and is emitted as a changed row — the repack move never carries
+a digest it did not just compute. Emit tombstones for indices ≥ the new `page_count` that had rows. Emit
 one map object (Base or Patch per §2). A reused location is valid by
 construction: it comes from a row of the head's map, the slab is therefore in
-the head's closure, and slabs are immutable.
+the head's closure, and slabs are immutable; §2 step 4 verifies it at every
+read.
 
 **Closure and admission.** The generation's closure for this entry is: the
-emitted map object (and its chunks), every map object on its chain, and every
-slab any row of the materialised NEW map names. The client computes it while
+emitted map object and its chunks, every map object on its chain AND each of
+their chunks, and every slab any row of the materialised NEW map names. The client computes it while
 the map is in memory and declares it in the signed roster exactly as chunk
 closures are declared today. The gateway verifies that every declared object
 exists, is bound, and is either uploaded or reused — it does NOT parse maps
 and cannot know that an undeclared slab is referenced. **That is the trust
 boundary**: closure completeness for PageDb is a CLIENT property, enforced by
 `assert_map_closure_declared` on the exact bytes about to be signed (test 6),
-because the failure mode of getting it wrong is a publish that succeeds and a
-restore that fails typed weeks later. Before any byte is staged, the client
-projects the whole generation's closure count across ALL entries (chunk
+because the failure mode of getting it wrong is worse than a late typed
+failure: an uploaded slab NOT in the declared closure is an Upload claim
+outside the committed set, which `CLOUD_PLANE_V2.md` §5 Commit ABANDONS to
+`DeletePending` — the bytes are destroyed promptly while the client has
+reported success. One buggy client version would time-bomb every generation
+it publishes. So the client also runs a **post-commit self-audit**: after
+`publish()`'s readback confirms LANDED, materialise the new tip from map
+objects only (the cache-rebuild cost class, no slab fetch) and assert every
+slab it names was in the declared closure. A failure is loud inside the
+publish tick, while the live database still holds the bytes and a corrective
+re-publish is possible. Test 6 is that audit, not a document. Before any byte is staged, the client
+projects the whole generation's closure count across ALL entries (for a
+PageDb entry: named slabs + chain roots + their chunks, from the map in
+memory) (chunk
 entries' counts after chunking, PageDb entries' from their maps) against the
 65,536 admission limit and refuses typed (`generation_closure_over_cap`,
 naming the entries by size) — the only fleet-level arithmetic left.
@@ -170,10 +209,22 @@ unpublished output; a cache that only ever holds the published head's map
 cannot name an unpublished slab. Keying on the tip's content digest, not
 `seq`, matters because two failed attempts from one head would share `seq`.
 
+The window between a landed `HeadCas` and the readback that confirms it (or
+a lost response reconciled on a later tick) leaves the cache holding the
+PREVIOUS head's map. A capture in that window emits a Patch whose `prev` is
+the previous tip — and its publish names the previous head as
+`expected_head`, which the `HeadCas` expected-head fence (`CLOUD_PLANE_V2.md`
+§5.4) refuses typed; the readback then adopts the true head, the cache
+misses on its key, and the next capture re-materialises. **The invariant this
+design leans on, stated once: a Patch's `prev` is the tip of the head its
+publish names as `expected_head`, and the `HeadCas` fence is what turns the
+window into a typed refusal rather than a fork.** A crash between the LANDED
+journal append and the cache write is a cache miss, nothing worse.
+
 **Restore.** Materialise the map (§2, typed failures), then write pages in
 index order, fetching each slab once (slabs are closure members, so
-`StagingSource::find` resolves them exactly as it resolves chunks today), and
-truncate the file to `page_count × page_bytes`. Header offsets 27 and 95 are
+`StagingSource::find` resolves them exactly as it resolves chunks today),
+verifying every page against its row per §2 step 4, and truncate the file to `page_count × page_bytes`. Header offsets 27 and 95 are
 masked for the WholeDb oracle as before.
 
 ## 4. Live slab count is NOT self-bounding; repack is in scope
@@ -188,22 +239,33 @@ shared 65,536 admission limit in under two years at measured churn, while
 most of each such slab is dead weight in R2. So:
 
 - **Liveness is measured every capture**, for free, from the materialised
-  map: `live_slabs` and per-slab live-page counts.
-- **Repack trigger.** When `live_slabs > 2 × ⌈page_count/256⌉`, or the
-  projected generation closure would exceed admission, the capture also
-  repacks: it selects slabs in ascending liveness order, re-reads their live
-  pages from the LIVE database (they are by definition unchanged, so the live
-  file has those bytes; no slab fetch), appends them to fresh slabs, and
-  emits the moves as ordinary Patch rows. Budget: at most as many pages as
-  this capture's dirty count, so a repack at most doubles a capture's upload
-  and amortises to zero as the trigger clears. Repack rows are
-  indistinguishable from moves; nothing downstream knows repacking exists.
-- **Bound.** With the trigger, `live_slabs ≤ 2 × ⌈page_count/256⌉ + ⌈dirty/
-  256⌉` after every capture, so a PageDb entry's closure is ≤ `2 ×
-  ⌈page_count/256⌉ + 31 + ⌈dirty/256⌉ + chunks`. `catalog::plan` refuses a
-  PageDb entry whose `2 × ⌈page_count/256⌉` alone exceeds 32,768 (a 64 GB
-  database at 4 KiB pages) with a typed reason before any capture; the
-  generation-wide projection in §3 handles the sum across entries.
+  map: `L = live_slabs`, per-slab live-page counts, and `C = ⌈page_count /
+  SLAB_PAGES⌉`.
+- **Repack rule.** While `L > 2C`, the capture selects `k = ⌈D / (SLAB_PAGES/2)⌉
+  + 2` slabs in ascending liveness order among those with fewer than
+  `SLAB_PAGES/2` live pages, where `D` is this capture's dirty page count.
+  Such slabs exist by pigeonhole: `L` slabs hold at most `C × SLAB_PAGES`
+  live pages, so if `L > 2C` more than `L − 2C` of them are under half full.
+  Their live pages are copied out of the same snapshot as the dirty pages
+  (§3) and packed into the SAME append stream, and the moves are emitted as
+  ordinary Patch rows. Moved pages per capture ≤ `k × SLAB_PAGES/2` ≈ `D +
+  SLAB_PAGES`, so a repack at most roughly doubles a capture's upload plus
+  one slab.
+- **Progress, counted.** The stream adds `⌈(D + moved) / SLAB_PAGES⌉ ≤ ⌈D /
+  SLAB_PAGES⌉ + k/2 + 1` slabs and kills `k`; with `k = ⌈D/(SLAB_PAGES/2)⌉ +
+  2` the net change is ≤ −1 per capture, for every `D` including 0 and 1. So
+  `L` strictly decreases while over, and returns to `≤ 2C` within `L − 2C`
+  captures.
+- **Bound, stated honestly.** After a capture that started with `L ≤ 2C`:
+  `L ≤ 2C + ⌈D / SLAB_PAGES⌉`. After one that started over: `L` decreased by
+  at least one. Hence `L ≤ max(2C + ⌈D_max / SLAB_PAGES⌉, L_prev − 1)` — an
+  amortised ceiling with the burst term explicit, not an invariant that holds
+  the instant a burst lands. A PageDb entry's closure is then ≤ `L + 31 roots
+  + their chunks`. `catalog::plan` refuses a PageDb entry whose `2C` alone
+  exceeds 49,152 with a typed reason before any capture — at 4 KiB pages that
+  is a 24 GiB database, at 16 KiB 96 GiB (page-size dependent, and stated
+  so) — and the generation-wide projection in §3 is the real gate for the
+  sum across entries.
 
 Compaction is therefore part of the cutover, not a later optimisation; the
 format needs nothing extra for it.
@@ -230,13 +292,18 @@ guard, the WholeDb differential oracle, slab sealing and `validate_slab`.
    exactly 1 every generation and uploaded bytes per generation ≈ dirty
    pages × page size (within slab-packing slack), asserted as an inequality
    against the region encoder's number for the same churn.
-2. **Acceptance gate.** 31 captures produce 30 Patches then a Base; at every
-   step, materialising the published tip equals a fresh full hash of the live
-   file. Hardened: between seal and publish of EVERY step, inject a lost
-   publish (slabs and map sealed, HeadCas never lands); the next capture must
-   materialise byte-exactly from the published head and its map must name no
-   unpublished slab (assert against the set of object ids the failed step
-   sealed).
+2. **Acceptance gate.** 31 captures produce 30 Patches then a Base. At every
+   step, RESTORE from the published tip into a fresh file (per-page digest
+   check on) and assert byte-equality with the live file, header offsets 27
+   and 95 masked — digest equality against the live file would not see a
+   wrong `(slab, offset)`. Three injected arms at every step: (a) HeadCas
+   never lands — the next capture materialises from the published head and
+   its map names no object the failed step sealed; (b) HeadCas LANDS and the
+   response is lost — the cache write is skipped, the next capture either
+   reconciles to the true head through the readback and re-materialises, or
+   is refused typed at the expected-head fence, and NEVER publishes a Patch
+   whose `prev` is not the head's tip; (c) a capture started inside the
+   landed-but-unconfirmed window is refused typed and re-plans.
 3. Shrink: a VACUUM that drops `page_count` yields tombstones; restore yields
    the shorter file byte-exact; a synthetic map with a middle hole is refused
    `page_map_incomplete`.
@@ -248,18 +315,25 @@ guard, the WholeDb differential oracle, slab sealing and `validate_slab`.
 5. Cache rebuild from map objects alone: with every slab in staging deleted,
    the cache rebuild succeeds and the next capture is incremental (no fetch
    phase). Cache key: the same `seq` under two different tips must not hit.
-6. Closure completeness is a CLIENT assertion: `assert_map_closure_declared`
-   on the roster bytes about to be signed; mutation: omit one slab from the
-   declaration and the assertion, not the gateway, must refuse. A second arm
-   documents the trust boundary by publishing the inconsistent declaration
-   against `MemRows` and asserting restore fails typed afterwards.
+6. Closure completeness is a CLIENT property with two controls:
+   `assert_map_closure_declared` on the roster bytes about to be signed
+   (mutation: omit one slab from the declaration and the assertion, not the
+   gateway, refuses), and the post-commit self-audit (mutation: bypass the
+   pre-sign assertion, publish the inconsistent declaration against
+   `MemRows`, and the audit must fail loudly in the same tick — the arm that
+   proves a buggy client is caught at publish, not at restore).
 7. Restore from a map whose chain is missing one patch, or whose `prev.seq`
    is not `seq − 1`, fails typed (`page_map_chain_broken`), never yields a
    file.
-8. Repack: an insert-only table over a churning neighbour for 100 captures;
-   `live_slabs` stays under `2 × ⌈page_count/256⌉ + ⌈dirty/256⌉` at every
-   step, and materialisation still equals the live file (repack rows are
-   moves). Mutation: disable the trigger and watch the bound break.
+8. Repack: an insert-only table over a churning neighbour for 100 captures,
+   including the draft-2 counterexample (constant `D = SLAB_PAGES/2` with a
+   manufactured population of slabs just under half live) and `D ∈ {0, 1}`
+   captures; assert `L` strictly decreases on every capture that starts
+   over `2C`, settles at `≤ 2C + ⌈D/SLAB_PAGES⌉`, and restore still equals
+   the live file byte-exact. Mutation: reduce `k` by one and watch the
+   strict decrease fail; source a repack page from the live file after the
+   transaction under a concurrent writer and watch the per-page digest check
+   refuse.
 
 ## 7. Decisions on draft 1's open questions (panel recommendations adopted)
 
@@ -288,3 +362,17 @@ guard, the WholeDb differential oracle, slab sealing and `validate_slab`.
 | Test 6 claimed the gateway detects an omitted slab; it verifies declared objects, not map semantics | §3 trust boundary; test 6 is a client assertion with a documented second arm |
 | Per-entry refusal did not apportion the shared 65,536 across entries | §3: generation-wide closure projection before staging, typed refusal |
 | Test 2 lacked a lost-publish arm | §6 test 2 hardened; it is the acceptance gate |
+
+Draft 2 panel (ct_…64418a5fa6c0, five seats) and folds:
+
+| finding | fold |
+|---|---|
+| Repack re-read live pages AFTER the hash pass's read transaction ended; a page rewritten in between became a move row carrying a stale digest | §3: map and repack selection first, then one pass under one snapshot copies dirty and repack pages alike; a repack page whose snapshot digest differs is emitted as dirty |
+| Nothing verified that the bytes at `(slab, offset)` hash to the row's digest; a wrong binding restored silently | §2 step 4: per-page range and digest check on every read, typed |
+| The bound was not maintained: with `D` under half a slab and slabs just under half live, one kill and one fresh slab net zero while `⌈D/256⌉` still accrues | §4: kills `k = ⌈D/(SLAB_PAGES/2)⌉ + 2` among under-half slabs (exist by pigeonhole), moved pages share the dirty stream, net ≤ −1 per capture; bound restated as an amortised ceiling with the burst term |
+| Closure omitted the chain predecessors' chunks | §3 closure names every chain object AND its chunks |
+| Map objects had no wire type; `Index` has no 16 MiB cap in the type table; "gateway unchanged" was false | `ObjectType::PageMap` (16 MiB) named as the one server change; `SLAB_PAGES` derived from `page_bytes` under the 5 MiB Slab cap |
+| 32,768 slabs is 16 GiB at 4 KiB pages, not 64 GB | §4 threshold 49,152 with the page-size dependence stated |
+| Cache-window safety rested on a fence the document never named | §3 states the invariant and cites the `HeadCas` expected-head fence |
+| An undeclared slab is ABANDONED at Commit, so one buggy client time-bombs every publish | §3 post-commit self-audit; test 6 gains the arm that proves it fires in the publish tick |
+| Test 2 compared digests, which cannot see a wrong binding, and lacked the landed-but-lost arm | §6 test 2: byte-exact restore per step, three injected arms |
