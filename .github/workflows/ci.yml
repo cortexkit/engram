@@ -120,6 +120,8 @@ jobs:
         run: npm ci --prefix engram-worker --ignore-scripts
 
       - name: Tests
+        env:
+          ENGRAM_REQUIRE_WORKER_RUNTIME: "1"
         run: cargo test --workspace --locked
 
       - name: Clippy

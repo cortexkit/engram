@@ -1,0 +1,954 @@
+//! Cloud Plane v2 Row Storage Model (`CLOUD_PLANE_V2.md` §2).
+//!
+//! One trait, two implementations:
+//! - `MemRows` (engram-core): in-memory BTreeMap state machine for test and schedule suites.
+//! - `SqlRows` (engram-worker): prepared statements chunked inside the implementation.
+//!
+//! Bounds are enforced in types (`IdSet<CAP>`, `Page<T>`), not arbitrary runtime truncation.
+
+#![allow(dead_code, unused_imports)]
+
+use std::collections::{BTreeMap, BTreeSet};
+
+pub type ObjectId = [u8; 16];
+pub type Pseudonym = [u8; 16];
+pub type EntryPseudonym = [u8; 16];
+pub type PubId = [u8; 16];
+pub type PinId = [u8; 16];
+pub type Nonce = [u8; 24];
+pub type Cursor = String;
+pub type SessionRef = [u8; 16];
+
+pub const PAGE_CAP: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowsError {
+    CapacityExceeded { cap: usize, actual: usize },
+    NotFound(String),
+    Conflict(String),
+    InvalidInput(String),
+    Storage(String),
+}
+
+impl std::fmt::Display for RowsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CapacityExceeded { cap, actual } => {
+                write!(f, "capacity exceeded: cap {cap}, actual {actual}")
+            }
+            Self::NotFound(msg) => write!(f, "not found: {msg}"),
+            Self::Conflict(msg) => write!(f, "conflict: {msg}"),
+            Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
+            Self::Storage(msg) => write!(f, "storage error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for RowsError {}
+
+pub type R<T> = Result<T, RowsError>;
+
+/// Bounded ID set: constructor refuses more than `CAP` IDs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdSet<const CAP: usize> {
+    ids: Vec<ObjectId>,
+}
+
+impl<const CAP: usize> IdSet<CAP> {
+    pub const CAP: usize = CAP;
+
+    pub fn new(ids: Vec<ObjectId>) -> R<Self> {
+        if ids.len() > CAP {
+            return Err(RowsError::CapacityExceeded {
+                cap: CAP,
+                actual: ids.len(),
+            });
+        }
+        Ok(Self { ids })
+    }
+
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    pub fn as_slice(&self) -> &[ObjectId] {
+        &self.ids
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, ObjectId> {
+        self.ids.iter()
+    }
+}
+
+impl<const CAP: usize> TryFrom<Vec<ObjectId>> for IdSet<CAP> {
+    type Error = RowsError;
+
+    fn try_from(value: Vec<ObjectId>) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+/// Bounded page: `rows.len() <= PAGE_CAP`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page<T> {
+    pub rows: Vec<T>,
+    pub next: Option<Cursor>,
+}
+
+impl<T> Page<T> {
+    pub fn new(rows: Vec<T>, next: Option<Cursor>) -> R<Self> {
+        if rows.len() > PAGE_CAP {
+            return Err(RowsError::CapacityExceeded {
+                cap: PAGE_CAP,
+                actual: rows.len(),
+            });
+        }
+        Ok(Self { rows, next })
+    }
+
+    pub fn empty() -> Self {
+        Self {
+            rows: Vec::new(),
+            next: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectState {
+    Claimed,
+    Live,
+    DeletePending,
+    ProtectedUnknown,
+    Deleted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectRow {
+    pub object_id: ObjectId,
+    pub object_type: u8,
+    pub state: ObjectState,
+    pub wire_len: u64,
+    pub wire_b3: [u8; 32],
+    pub upload_seq: u64,
+    pub refcount: u64,
+    pub unreferenced_since: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRow {
+    pub pub_id: PubId,
+    pub object_id: ObjectId,
+    pub object_type: u8,
+    pub wire_len: u64,
+    pub wire_b3: [u8; 32],
+    pub state: ObjectState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GenerationState {
+    Staged,
+    Retained,
+    Deleting(Option<Cursor>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenerationRow {
+    pub device: Pseudonym,
+    pub rank: u64,
+    pub manifest_id: ObjectId,
+    pub commit_hash: [u8; 32],
+    pub parent_manifest_id: Option<ObjectId>,
+    pub published_at: u64,
+    pub key_epoch: u32,
+    pub state: GenerationState,
+    pub retire_after: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntryState {
+    Retained,
+    Quarantined(u64),
+    Retiring(Option<Cursor>),
+    Rescuing(Option<Cursor>),
+    Retired,
+    Lost,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenerationEntryRow {
+    pub device: Pseudonym,
+    pub rank: u64,
+    pub entry_pseudonym: EntryPseudonym,
+    pub disposition: u8,
+    pub object_count: u64,
+    pub entry_state: EntryState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FloorRelease {
+    pub rank: u64,
+    pub at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetiredRow {
+    pub object_id: ObjectId,
+    pub retired_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadRow {
+    pub device: Pseudonym,
+    pub rank: u64,
+    pub manifest_id: ObjectId,
+    pub head_hash: [u8; 32],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReservationState {
+    Open,
+    Committed,
+    Expired,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReservationRow {
+    pub pub_id: PubId,
+    pub state: ReservationState,
+    pub bytes: u64,
+    pub unspent_allotment: u64,
+    pub created_at: u64,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinRow {
+    pub pin_id: PinId,
+    pub device: Pseudonym,
+    pub rank: u64,
+    pub created_at: u64,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalTail {
+    pub seq: u64,
+    pub object_id: ObjectId,
+    pub kind: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalRow {
+    pub seq: u64,
+    pub device: Pseudonym,
+    pub object_id: ObjectId,
+    pub kind: u8,
+    pub body_hash: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RateKey {
+    pub key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Registers {
+    pub used_bytes: u64,
+    pub quota_bytes: u64,
+    pub current_rank: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RosterState {
+    pub devices: Vec<Pseudonym>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionWatermark {
+    pub session_ref: SessionRef,
+    pub watermark: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupportRow {
+    pub device: Pseudonym,
+    pub rank: u64,
+    pub object_id: ObjectId,
+    pub active_entries: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedRow {
+    pub pub_id: PubId,
+    pub rank: u64,
+    pub manifest_id: ObjectId,
+    pub staged_at: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TaskKind {
+    HeadCas,
+    Retirement,
+    Rescue,
+    Reattest,
+    Deletion,
+    ExpirySweep,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskRow {
+    pub kind: TaskKind,
+    pub cursor: Option<Cursor>,
+    pub deadline: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Retention {
+    pub keep_generations: u64,
+    pub keep_days: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteRow {
+    pub object_id: ObjectId,
+    pub scheduled_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    InsertObject(ObjectRow),
+    UpdateObjectState {
+        id: ObjectId,
+        state: ObjectState,
+    },
+    UpdateObjectRefcount {
+        id: ObjectId,
+        delta: i64,
+    },
+    InsertGeneration(GenerationRow),
+    UpdateGenerationState {
+        dev: Pseudonym,
+        rank: u64,
+        state: GenerationState,
+    },
+    InsertGenerationEntry(GenerationEntryRow),
+    UpdateEntryState {
+        dev: Pseudonym,
+        rank: u64,
+        entry: EntryPseudonym,
+        state: EntryState,
+    },
+    InsertReservation(ReservationRow),
+    UpdateReservation {
+        pub_id: PubId,
+        state: ReservationState,
+        unspent: u64,
+    },
+    InsertPin(PinRow),
+    DeletePin(PinId),
+    InsertSupport(SupportRow),
+    UpdateSupportActiveEntries {
+        dev: Pseudonym,
+        rank: u64,
+        id: ObjectId,
+        delta: i64,
+    },
+    RecordNonce {
+        nonce: Nonce,
+        seen_at: u64,
+    },
+    RecordRate {
+        key: RateKey,
+        timestamp: u64,
+    },
+    UpdateRegisters(Registers),
+    InsertDelete(DeleteRow),
+    RemoveDelete(ObjectId),
+    RecordRetired(RetiredRow),
+    SetTask(TaskRow),
+    ClearTask(TaskKind),
+}
+
+/// The AccountRows trait: CP2 §2 normative interface.
+pub trait AccountRows {
+    fn object(&self, id: &ObjectId) -> R<Option<ObjectRow>>;
+    fn objects(&self, ids: &IdSet<256>) -> R<Vec<Option<ObjectRow>>>;
+    fn pending_bindings(&self, ids: &IdSet<256>) -> R<Vec<Option<PendingRow>>>;
+    fn generation(&self, dev: &Pseudonym, rank: u64) -> R<Option<GenerationRow>>;
+    fn generation_entries(
+        &self,
+        dev: &Pseudonym,
+        rank: u64,
+        after: Option<Cursor>,
+    ) -> R<Page<GenerationEntryRow>>;
+    fn latest_captured_rank(&self, dev: &Pseudonym, entry: &EntryPseudonym) -> R<Option<u64>>;
+    fn floor_release(&self, dev: &Pseudonym, entry: &EntryPseudonym) -> R<Option<FloorRelease>>;
+    fn generations_by_manifest(
+        &self,
+        manifest: &ObjectId,
+        after: Option<Cursor>,
+    ) -> R<Page<(Pseudonym, u64)>>;
+    fn object_generations(&self, id: &ObjectId, after: Option<Cursor>)
+        -> R<Page<(Pseudonym, u64)>>;
+    fn open_holds_on(&self, id: &ObjectId, after: Option<Cursor>) -> R<Page<PubId>>;
+    fn retired(&self, id: &ObjectId) -> R<Option<RetiredRow>>;
+    fn generation_count(&self, dev: &Pseudonym) -> R<u64>;
+    fn head(&self, dev: &Pseudonym) -> R<Option<HeadRow>>;
+    fn reservation(&self, pub_id: &PubId) -> R<Option<ReservationRow>>;
+    fn reservation_claims(&self, pub_id: &PubId, after: Option<Cursor>) -> R<Page<PendingRow>>;
+    fn pin(&self, pin_id: &PinId) -> R<Option<PinRow>>;
+    fn pins_on(&self, dev: &Pseudonym, rank: u64, after: Option<Cursor>) -> R<Page<PinRow>>;
+    fn nonce_seen(&self, nonce: &Nonce) -> R<bool>;
+    fn journal_tail(&self, dev: &Pseudonym) -> R<Option<JournalTail>>;
+    fn journal_record(&self, dev: &Pseudonym, seq: u64) -> R<Option<JournalRow>>;
+    fn rate_counter(&self, key: &RateKey, window: u64) -> R<u32>;
+    fn registers(&self) -> R<Registers>;
+    fn roster(&self) -> R<RosterState>;
+    fn session_reseed_unacked(&self) -> R<bool>;
+    fn session_watermark(&self, session_ref: &SessionRef) -> R<Option<SessionWatermark>>;
+    fn support(&self, dev: &Pseudonym, rank: u64, ids: &IdSet<256>) -> R<Vec<SupportRow>>;
+    fn entry_support(
+        &self,
+        dev: &Pseudonym,
+        rank: u64,
+        entry: &EntryPseudonym,
+        after: Option<Cursor>,
+    ) -> R<Page<ObjectId>>;
+    fn staged_settlement(&self, pub_id: &PubId) -> R<Option<StagedRow>>;
+    fn task(&self, kind: TaskKind) -> R<Option<TaskRow>>;
+
+    // Bounded scans: every scan paged, every page call carries an optional cursor
+    fn closure_page(&self, dev: &Pseudonym, rank: u64, after: Option<Cursor>) -> R<Page<ObjectId>>;
+    fn expired_reservations(&self, now: u64, after: Option<Cursor>) -> R<Page<ReservationRow>>;
+    fn expired_pins(&self, now: u64, after: Option<Cursor>) -> R<Page<PinRow>>;
+    fn retirement_candidates(
+        &self,
+        dev: &Pseudonym,
+        policy: &Retention,
+        now: u64,
+        after: Option<Cursor>,
+    ) -> R<Page<GenerationRow>>;
+    fn quarantined_entries(
+        &self,
+        dev: &Pseudonym,
+        rank: u64,
+        after: Option<Cursor>,
+    ) -> R<Page<GenerationEntryRow>>;
+    fn unreferenced_objects(&self, older_than: u64, after: Option<Cursor>) -> R<Page<ObjectId>>;
+    fn pending_deletes(&self, after: Option<Cursor>) -> R<Page<DeleteRow>>;
+    fn expired_nonces(&self, now: u64, after: Option<Cursor>) -> R<Page<Nonce>>;
+
+    // Atomic effect application
+    fn apply(&mut self, effects: &[Effect]) -> R<()>;
+
+    // State query methods for /state inspection
+    fn read_state_registers(&self) -> R<Option<serde_json::Value>> {
+        Ok(None)
+    }
+    fn read_state_control_chain(&self) -> R<Vec<serde_json::Value>> {
+        Ok(Vec::new())
+    }
+    fn read_state_heads(&self) -> R<Vec<serde_json::Value>> {
+        Ok(Vec::new())
+    }
+    fn read_state_quarantines(&self) -> R<Vec<serde_json::Value>> {
+        Ok(Vec::new())
+    }
+    fn read_state_pending_delete_token(
+        &self,
+        _object_id: &ObjectId,
+    ) -> R<Option<serde_json::Value>> {
+        Ok(None)
+    }
+    fn read_state_session_index(&self) -> R<Vec<serde_json::Value>> {
+        Ok(Vec::new())
+    }
+    fn read_state_session_reseed(&self) -> R<Vec<serde_json::Value>> {
+        Ok(Vec::new())
+    }
+    fn read_state_counts(&self) -> R<Option<serde_json::Value>> {
+        Ok(None)
+    }
+    fn read_state_incomplete_devices(&self) -> R<Vec<serde_json::Value>> {
+        Ok(Vec::new())
+    }
+}
+
+/// In-memory implementation of AccountRows using BTreeMaps.
+#[derive(Debug, Clone, Default)]
+pub struct MemRows {
+    pub objects: BTreeMap<ObjectId, ObjectRow>,
+    pub pending_rows: BTreeMap<ObjectId, PendingRow>,
+    pub generations: BTreeMap<(Pseudonym, u64), GenerationRow>,
+    pub generation_entries: BTreeMap<(Pseudonym, u64, EntryPseudonym), GenerationEntryRow>,
+    pub floor_releases: BTreeMap<(Pseudonym, EntryPseudonym), FloorRelease>,
+    pub manifest_generations: BTreeMap<ObjectId, BTreeSet<(Pseudonym, u64)>>,
+    pub object_gen_index: BTreeMap<ObjectId, BTreeSet<(Pseudonym, u64)>>,
+    pub open_holds: BTreeMap<ObjectId, BTreeSet<PubId>>,
+    pub retired_ids: BTreeMap<ObjectId, RetiredRow>,
+    pub heads: BTreeMap<Pseudonym, HeadRow>,
+    pub reservations: BTreeMap<PubId, ReservationRow>,
+    pub reservation_claims_map: BTreeMap<PubId, Vec<PendingRow>>,
+    pub pins: BTreeMap<PinId, PinRow>,
+    pub nonces: BTreeMap<Nonce, u64>,
+    pub journal_tails: BTreeMap<Pseudonym, JournalTail>,
+    pub journal_records: BTreeMap<(Pseudonym, u64), JournalRow>,
+    pub rate_records: BTreeMap<RateKey, Vec<u64>>,
+    pub reg: Registers,
+    pub roster_state: RosterState,
+    pub session_reseed_unacknowledged: bool,
+    pub session_watermarks: BTreeMap<SessionRef, SessionWatermark>,
+    pub support_rows: BTreeMap<(Pseudonym, u64, ObjectId), SupportRow>,
+    pub entry_supports: BTreeMap<(Pseudonym, u64, EntryPseudonym), Vec<ObjectId>>,
+    pub staged_settlements: BTreeMap<PubId, StagedRow>,
+    pub tasks: BTreeMap<TaskKind, TaskRow>,
+    pub deletes: BTreeMap<ObjectId, DeleteRow>,
+}
+
+impl MemRows {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl AccountRows for MemRows {
+    fn object(&self, id: &ObjectId) -> R<Option<ObjectRow>> {
+        Ok(self.objects.get(id).cloned())
+    }
+
+    fn objects(&self, ids: &IdSet<256>) -> R<Vec<Option<ObjectRow>>> {
+        Ok(ids.iter().map(|id| self.objects.get(id).cloned()).collect())
+    }
+
+    fn pending_bindings(&self, ids: &IdSet<256>) -> R<Vec<Option<PendingRow>>> {
+        Ok(ids
+            .iter()
+            .map(|id| self.pending_rows.get(id).cloned())
+            .collect())
+    }
+
+    fn generation(&self, dev: &Pseudonym, rank: u64) -> R<Option<GenerationRow>> {
+        Ok(self.generations.get(&(*dev, rank)).cloned())
+    }
+
+    fn generation_entries(
+        &self,
+        dev: &Pseudonym,
+        rank: u64,
+        after: Option<Cursor>,
+    ) -> R<Page<GenerationEntryRow>> {
+        let mut rows = Vec::new();
+        let prefix = (*dev, rank);
+        let mut passed = after.is_none();
+        for ((d, r, entry), entry_row) in &self.generation_entries {
+            if (*d, *r) != prefix {
+                continue;
+            }
+            let key_str = format!("{:02x?}", entry);
+            if !passed {
+                if let Some(ref cur) = after {
+                    if &key_str == cur {
+                        passed = true;
+                    }
+                }
+                continue;
+            }
+            rows.push(entry_row.clone());
+            if rows.len() == PAGE_CAP {
+                return Page::new(rows, Some(key_str));
+            }
+        }
+        Page::new(rows, None)
+    }
+
+    fn latest_captured_rank(&self, dev: &Pseudonym, entry: &EntryPseudonym) -> R<Option<u64>> {
+        let mut latest = None;
+        for (d, rank, e) in self.generation_entries.keys() {
+            if d == dev && e == entry {
+                latest = Some(latest.map_or(*rank, |prev: u64| prev.max(*rank)));
+            }
+        }
+        Ok(latest)
+    }
+
+    fn floor_release(&self, dev: &Pseudonym, entry: &EntryPseudonym) -> R<Option<FloorRelease>> {
+        Ok(self.floor_releases.get(&(*dev, *entry)).cloned())
+    }
+
+    fn generations_by_manifest(
+        &self,
+        manifest: &ObjectId,
+        _after: Option<Cursor>,
+    ) -> R<Page<(Pseudonym, u64)>> {
+        let rows = self
+            .manifest_generations
+            .get(manifest)
+            .map(|set| set.iter().copied().take(PAGE_CAP).collect())
+            .unwrap_or_default();
+        Page::new(rows, None)
+    }
+
+    fn object_generations(
+        &self,
+        id: &ObjectId,
+        _after: Option<Cursor>,
+    ) -> R<Page<(Pseudonym, u64)>> {
+        let rows = self
+            .object_gen_index
+            .get(id)
+            .map(|set| set.iter().copied().take(PAGE_CAP).collect())
+            .unwrap_or_default();
+        Page::new(rows, None)
+    }
+
+    fn open_holds_on(&self, id: &ObjectId, _after: Option<Cursor>) -> R<Page<PubId>> {
+        let rows = self
+            .open_holds
+            .get(id)
+            .map(|set| set.iter().copied().take(PAGE_CAP).collect())
+            .unwrap_or_default();
+        Page::new(rows, None)
+    }
+
+    fn retired(&self, id: &ObjectId) -> R<Option<RetiredRow>> {
+        Ok(self.retired_ids.get(id).cloned())
+    }
+
+    fn generation_count(&self, dev: &Pseudonym) -> R<u64> {
+        let count = self.generations.keys().filter(|(d, _)| d == dev).count() as u64;
+        Ok(count)
+    }
+
+    fn head(&self, dev: &Pseudonym) -> R<Option<HeadRow>> {
+        Ok(self.heads.get(dev).cloned())
+    }
+
+    fn reservation(&self, pub_id: &PubId) -> R<Option<ReservationRow>> {
+        Ok(self.reservations.get(pub_id).cloned())
+    }
+
+    fn reservation_claims(&self, pub_id: &PubId, _after: Option<Cursor>) -> R<Page<PendingRow>> {
+        let rows = self
+            .reservation_claims_map
+            .get(pub_id)
+            .cloned()
+            .unwrap_or_default();
+        Page::new(rows, None)
+    }
+
+    fn pin(&self, pin_id: &PinId) -> R<Option<PinRow>> {
+        Ok(self.pins.get(pin_id).cloned())
+    }
+
+    fn pins_on(&self, dev: &Pseudonym, rank: u64, _after: Option<Cursor>) -> R<Page<PinRow>> {
+        let rows: Vec<PinRow> = self
+            .pins
+            .values()
+            .filter(|p| p.device == *dev && p.rank == rank)
+            .take(PAGE_CAP)
+            .cloned()
+            .collect();
+        Page::new(rows, None)
+    }
+
+    fn nonce_seen(&self, nonce: &Nonce) -> R<bool> {
+        Ok(self.nonces.contains_key(nonce))
+    }
+
+    fn journal_tail(&self, dev: &Pseudonym) -> R<Option<JournalTail>> {
+        Ok(self.journal_tails.get(dev).cloned())
+    }
+
+    fn journal_record(&self, dev: &Pseudonym, seq: u64) -> R<Option<JournalRow>> {
+        Ok(self.journal_records.get(&(*dev, seq)).cloned())
+    }
+
+    fn rate_counter(&self, key: &RateKey, window: u64) -> R<u32> {
+        let now = 1_000_000_000;
+        let count = self
+            .rate_records
+            .get(key)
+            .map(|timestamps| timestamps.iter().filter(|&&ts| ts + window >= now).count())
+            .unwrap_or(0) as u32;
+        Ok(count)
+    }
+
+    fn registers(&self) -> R<Registers> {
+        Ok(self.reg.clone())
+    }
+
+    fn roster(&self) -> R<RosterState> {
+        Ok(self.roster_state.clone())
+    }
+
+    fn session_reseed_unacked(&self) -> R<bool> {
+        Ok(self.session_reseed_unacknowledged)
+    }
+
+    fn session_watermark(&self, session_ref: &SessionRef) -> R<Option<SessionWatermark>> {
+        Ok(self.session_watermarks.get(session_ref).cloned())
+    }
+
+    fn support(&self, dev: &Pseudonym, rank: u64, ids: &IdSet<256>) -> R<Vec<SupportRow>> {
+        let mut result = Vec::new();
+        for id in ids.iter() {
+            if let Some(row) = self.support_rows.get(&(*dev, rank, *id)) {
+                result.push(row.clone());
+            }
+        }
+        Ok(result)
+    }
+
+    fn entry_support(
+        &self,
+        dev: &Pseudonym,
+        rank: u64,
+        entry: &EntryPseudonym,
+        _after: Option<Cursor>,
+    ) -> R<Page<ObjectId>> {
+        let rows = self
+            .entry_supports
+            .get(&(*dev, rank, *entry))
+            .cloned()
+            .unwrap_or_default();
+        Page::new(rows, None)
+    }
+
+    fn staged_settlement(&self, pub_id: &PubId) -> R<Option<StagedRow>> {
+        Ok(self.staged_settlements.get(pub_id).cloned())
+    }
+
+    fn task(&self, kind: TaskKind) -> R<Option<TaskRow>> {
+        Ok(self.tasks.get(&kind).cloned())
+    }
+
+    fn closure_page(
+        &self,
+        _dev: &Pseudonym,
+        _rank: u64,
+        _after: Option<Cursor>,
+    ) -> R<Page<ObjectId>> {
+        Page::new(Vec::new(), None)
+    }
+
+    fn expired_reservations(&self, now: u64, _after: Option<Cursor>) -> R<Page<ReservationRow>> {
+        let rows: Vec<ReservationRow> = self
+            .reservations
+            .values()
+            .filter(|r| r.state == ReservationState::Open && r.expires_at <= now)
+            .take(PAGE_CAP)
+            .cloned()
+            .collect();
+        Page::new(rows, None)
+    }
+
+    fn expired_pins(&self, now: u64, _after: Option<Cursor>) -> R<Page<PinRow>> {
+        let rows: Vec<PinRow> = self
+            .pins
+            .values()
+            .filter(|p| p.expires_at <= now)
+            .take(PAGE_CAP)
+            .cloned()
+            .collect();
+        Page::new(rows, None)
+    }
+
+    fn retirement_candidates(
+        &self,
+        dev: &Pseudonym,
+        policy: &Retention,
+        _now: u64,
+        _after: Option<Cursor>,
+    ) -> R<Page<GenerationRow>> {
+        let mut candidates = Vec::new();
+        let gen_count = self.generation_count(dev)?;
+        if gen_count > policy.keep_generations {
+            let overage = gen_count - policy.keep_generations;
+            let mut list: Vec<&GenerationRow> = self
+                .generations
+                .values()
+                .filter(|g| g.device == *dev)
+                .collect();
+            list.sort_by_key(|g| g.rank);
+            for g in list.into_iter().take(overage as usize) {
+                candidates.push(g.clone());
+            }
+        }
+        Page::new(candidates, None)
+    }
+
+    fn quarantined_entries(
+        &self,
+        dev: &Pseudonym,
+        rank: u64,
+        _after: Option<Cursor>,
+    ) -> R<Page<GenerationEntryRow>> {
+        let rows: Vec<GenerationEntryRow> = self
+            .generation_entries
+            .values()
+            .filter(|e| {
+                e.device == *dev
+                    && e.rank == rank
+                    && matches!(e.entry_state, EntryState::Quarantined(_))
+            })
+            .take(PAGE_CAP)
+            .cloned()
+            .collect();
+        Page::new(rows, None)
+    }
+
+    fn unreferenced_objects(&self, older_than: u64, _after: Option<Cursor>) -> R<Page<ObjectId>> {
+        let rows: Vec<ObjectId> = self
+            .objects
+            .values()
+            .filter(|o| o.refcount == 0 && o.unreferenced_since.is_some_and(|ts| ts <= older_than))
+            .map(|o| o.object_id)
+            .take(PAGE_CAP)
+            .collect();
+        Page::new(rows, None)
+    }
+
+    fn pending_deletes(&self, _after: Option<Cursor>) -> R<Page<DeleteRow>> {
+        let rows: Vec<DeleteRow> = self.deletes.values().take(PAGE_CAP).cloned().collect();
+        Page::new(rows, None)
+    }
+
+    fn expired_nonces(&self, now: u64, _after: Option<Cursor>) -> R<Page<Nonce>> {
+        let rows: Vec<Nonce> = self
+            .nonces
+            .iter()
+            .filter(|(_, &seen_at)| seen_at <= now)
+            .map(|(&nonce, _)| nonce)
+            .take(PAGE_CAP)
+            .collect();
+        Page::new(rows, None)
+    }
+
+    fn apply(&mut self, effects: &[Effect]) -> R<()> {
+        for effect in effects {
+            match effect {
+                Effect::InsertObject(obj) => {
+                    self.objects.insert(obj.object_id, obj.clone());
+                }
+                Effect::UpdateObjectState { id, state } => {
+                    if let Some(obj) = self.objects.get_mut(id) {
+                        obj.state = *state;
+                    }
+                }
+                Effect::UpdateObjectRefcount { id, delta } => {
+                    if let Some(obj) = self.objects.get_mut(id) {
+                        if *delta < 0 {
+                            obj.refcount = obj.refcount.saturating_sub((-*delta) as u64);
+                        } else {
+                            obj.refcount = obj.refcount.saturating_add(*delta as u64);
+                        }
+                    }
+                }
+                Effect::InsertGeneration(gen) => {
+                    self.generations.insert((gen.device, gen.rank), gen.clone());
+                    self.manifest_generations
+                        .entry(gen.manifest_id)
+                        .or_default()
+                        .insert((gen.device, gen.rank));
+                }
+                Effect::UpdateGenerationState { dev, rank, state } => {
+                    if let Some(g) = self.generations.get_mut(&(*dev, *rank)) {
+                        g.state = state.clone();
+                    }
+                }
+                Effect::InsertGenerationEntry(entry) => {
+                    self.generation_entries.insert(
+                        (entry.device, entry.rank, entry.entry_pseudonym),
+                        entry.clone(),
+                    );
+                }
+                Effect::UpdateEntryState {
+                    dev,
+                    rank,
+                    entry,
+                    state,
+                } => {
+                    if let Some(e) = self.generation_entries.get_mut(&(*dev, *rank, *entry)) {
+                        e.entry_state = state.clone();
+                    }
+                }
+                Effect::InsertReservation(res) => {
+                    self.reservations.insert(res.pub_id, res.clone());
+                }
+                Effect::UpdateReservation {
+                    pub_id,
+                    state,
+                    unspent,
+                } => {
+                    if let Some(r) = self.reservations.get_mut(pub_id) {
+                        r.state = *state;
+                        r.unspent_allotment = *unspent;
+                    }
+                }
+                Effect::InsertPin(pin) => {
+                    self.pins.insert(pin.pin_id, pin.clone());
+                }
+                Effect::DeletePin(pin_id) => {
+                    self.pins.remove(pin_id);
+                }
+                Effect::InsertSupport(support) => {
+                    self.support_rows.insert(
+                        (support.device, support.rank, support.object_id),
+                        support.clone(),
+                    );
+                    self.object_gen_index
+                        .entry(support.object_id)
+                        .or_default()
+                        .insert((support.device, support.rank));
+                }
+                Effect::UpdateSupportActiveEntries {
+                    dev,
+                    rank,
+                    id,
+                    delta,
+                } => {
+                    if let Some(s) = self.support_rows.get_mut(&(*dev, *rank, *id)) {
+                        if *delta < 0 {
+                            s.active_entries = s.active_entries.saturating_sub((-*delta) as u64);
+                        } else {
+                            s.active_entries = s.active_entries.saturating_add(*delta as u64);
+                        }
+                    }
+                }
+                Effect::RecordNonce { nonce, seen_at } => {
+                    self.nonces.insert(*nonce, *seen_at);
+                }
+                Effect::RecordRate { key, timestamp } => {
+                    self.rate_records
+                        .entry(key.clone())
+                        .or_default()
+                        .push(*timestamp);
+                }
+                Effect::UpdateRegisters(regs) => {
+                    self.reg = regs.clone();
+                }
+                Effect::InsertDelete(del) => {
+                    self.deletes.insert(del.object_id, del.clone());
+                }
+                Effect::RemoveDelete(id) => {
+                    self.deletes.remove(id);
+                }
+                Effect::RecordRetired(ret) => {
+                    self.retired_ids.insert(ret.object_id, ret.clone());
+                }
+                Effect::SetTask(task) => {
+                    self.tasks.insert(task.kind, task.clone());
+                }
+                Effect::ClearTask(kind) => {
+                    self.tasks.remove(kind);
+                }
+            }
+        }
+        Ok(())
+    }
+}

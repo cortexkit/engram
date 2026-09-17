@@ -23,6 +23,15 @@ use reqwest::header::HeaderMap;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
 use std::fs::{self, OpenOptions};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResponseRowCounters {
+    pub rows_read: u64,
+    pub rows_written: u64,
+    pub peak_rows_materialised: u64,
+    pub residual_live_rows: u64,
+    pub instance_nonce: String,
+}
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
@@ -56,6 +65,27 @@ impl HttpResponse {
 
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.get(name).and_then(|value| value.to_str().ok())
+    }
+
+    pub fn row_counters(&self) -> Option<ResponseRowCounters> {
+        let read = self.header("x-engram-rows-read")?.parse::<u64>().ok()?;
+        let written = self.header("x-engram-rows-written")?.parse::<u64>().ok()?;
+        let peak = self
+            .header("x-engram-peak-rows-materialised")?
+            .parse::<u64>()
+            .ok()?;
+        let residual = self
+            .header("x-engram-residual-live-rows")?
+            .parse::<u64>()
+            .ok()?;
+        let nonce = self.header("x-engram-instance-nonce")?.to_string();
+        Some(ResponseRowCounters {
+            rows_read: read,
+            rows_written: written,
+            peak_rows_materialised: peak,
+            residual_live_rows: residual,
+            instance_nonce: nonce,
+        })
     }
 }
 
@@ -182,6 +212,10 @@ impl WorkerHarness {
 
     pub fn base_url(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
+    }
+
+    pub fn persist_dir(&self) -> &Path {
+        &self.persist_dir
     }
 
     /// Restarting the local runtime is the only supported way to force a cold
@@ -610,7 +644,7 @@ impl WorkerHarness {
         result.and(restart)
     }
 
-    fn spawn_worker(&mut self) -> Result<(), String> {
+    pub fn spawn_worker(&mut self) -> Result<(), String> {
         if self.worker.is_some() {
             return Err("Wrangler process is already running".into());
         }
@@ -651,6 +685,8 @@ impl WorkerHarness {
             .arg("ENGRAM_ENFORCE_ATTESTATION:0")
             .arg("--var")
             .arg(format!("WORKER_TOKEN_SEED:{}", hex(&WORKER_TOKEN_SEED)))
+            .arg("--var")
+            .arg("TEST_ROW_COUNTERS:1")
             .arg("--log-level")
             .arg("warn")
             .arg("--show-interactive-dev-session=false")
@@ -709,7 +745,7 @@ impl WorkerHarness {
         ))
     }
 
-    fn stop_worker(&mut self) {
+    pub fn stop_worker(&mut self) {
         drop(self.worker.take());
     }
 
@@ -1030,6 +1066,17 @@ impl WorkerClient {
         ))
     }
 
+    pub fn retain_test_row(&self, account_id: [u8; 16]) -> Result<HttpResponse, String> {
+        self.send(self.authorized(
+            self.http.get(format!(
+                "{}/account/{}/state?test_retain=1",
+                self.base_url,
+                hex(&account_id)
+            )),
+            false,
+        ))
+    }
+
     pub fn session_reseed_status(&self, account_id: [u8; 16]) -> Result<HttpResponse, String> {
         self.send(self.authorized(
             self.http.get(format!(
@@ -1228,7 +1275,7 @@ fn mint_account_jwt(account_id: [u8; 16]) -> String {
 // Miniflare names each SQLite file after the opaque Durable Object ID and
 // records the original `id_from_name` input inside that database. Matching the
 // stored account name scopes fault injection before any application row is read.
-fn open_account_do(
+pub fn open_account_do(
     persist_dir: &Path,
     account_id: [u8; 16],
 ) -> Result<(Connection, PathBuf), String> {
@@ -1267,6 +1314,43 @@ fn open_account_do(
     matched.ok_or_else(|| {
         format!("account Durable Object {account_name} was not found in local persistence")
     })
+}
+
+/// Parameterized fixture generator producing Miniflare object row fixtures at scale
+/// (e.g. 5k, 50k, >=250k rows). Never executed against live accounts.
+pub fn generate_scale_fixture(
+    persist_dir: &Path,
+    account_id: [u8; 16],
+    row_count: usize,
+) -> Result<usize, String> {
+    let (mut connection, _) = open_account_do(persist_dir, account_id)?;
+    let tx = connection.transaction().map_err(|e| e.to_string())?;
+    {
+        let mut stmt = tx
+            .prepare(
+                "INSERT OR REPLACE INTO objects (object_id, object_type, state, wire_bytes, wire_b3, upload_seq, pin_count)
+                 VALUES (?1, 1, 1, ?2, ?3, ?4, 0)",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let dummy_wire = vec![0u8; 1024];
+        let dummy_b3 = [0x5Au8; 32];
+        for i in 0..row_count {
+            let mut obj_id = [0u8; 16];
+            let bytes = (i as u64).to_be_bytes();
+            obj_id[8..16].copy_from_slice(&bytes);
+            let seq_bytes = (i as u64).to_be_bytes();
+            stmt.execute(params![
+                obj_id.to_vec(),
+                dummy_wire,
+                dummy_b3.to_vec(),
+                seq_bytes.to_vec()
+            ])
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(row_count)
 }
 
 fn expire_reservation_in_local_do(

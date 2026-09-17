@@ -33,9 +33,34 @@ enum SuiteFixture {
     Failed(String),
 }
 
+pub const REQUIRED_RUNTIME_ENV: &str = "ENGRAM_REQUIRE_WORKER_RUNTIME";
+
+pub fn is_required_runtime_active() -> bool {
+    std::env::var(REQUIRED_RUNTIME_ENV).is_ok_and(|val| !val.is_empty() && val != "0")
+}
+
+pub fn evaluate_runtime_entry(
+    require_env_set: bool,
+    availability: &RuntimeAvailability,
+) -> Result<(), String> {
+    if require_env_set {
+        if let RuntimeAvailability::Missing(reason) = availability {
+            return Err(reason.clone());
+        }
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let arguments = Arguments::from_args();
-    let fixture = Arc::new(match runtime_availability() {
+    let availability = runtime_availability();
+
+    if let Err(reason) = evaluate_runtime_entry(is_required_runtime_active(), &availability) {
+        eprintln!("{reason}");
+        return ExitCode::FAILURE;
+    }
+
+    let fixture = Arc::new(match availability {
         RuntimeAvailability::Missing(reason) => SuiteFixture::Missing(reason),
         RuntimeAvailability::Available(wrangler) => {
             let wrong_bytes = object_wire(RETIREMENT_ACCOUNT, RETIREMENT_OBJECT, 0x31);
@@ -56,6 +81,36 @@ fn main() -> ExitCode {
     });
 
     let trials = vec![
+        trial(
+            "required_runtime_mode_missing_exits_nonzero",
+            Arc::clone(&fixture),
+            required_runtime_mode_missing_exits_nonzero,
+        ),
+        trial(
+            "negative_trial_retaining_row_fails_residual_assertion",
+            Arc::clone(&fixture),
+            negative_trial_retaining_row_fails_residual_assertion,
+        ),
+        trial(
+            "negative_trial_forced_restart_fails_with_nonce_mismatch",
+            Arc::clone(&fixture),
+            negative_trial_forced_restart_fails_with_nonce_mismatch,
+        ),
+        trial(
+            "a1_grading_at_scale_and_size_invariance",
+            Arc::clone(&fixture),
+            a1_grading_at_scale_and_size_invariance,
+        ),
+        trial(
+            "a2a_local_row_proxy_gate_at_scale",
+            Arc::clone(&fixture),
+            a2a_local_row_proxy_gate_at_scale,
+        ),
+        trial(
+            "enumerated_op_coverage_check",
+            Arc::clone(&fixture),
+            enumerated_op_coverage_check,
+        ),
         trial(
             "narrow_restore_pin_poison_precondition_add_renew_release",
             Arc::clone(&fixture),
@@ -341,6 +396,250 @@ fn trial(name: &'static str, fixture: Arc<SuiteFixture>, scenario: Scenario) -> 
         SuiteFixture::Missing(reason) => Ok(Completion::ignored_with(reason.clone())),
         SuiteFixture::Failed(error) => Err(error.clone().into()),
     })
+}
+
+fn required_runtime_mode_missing_exits_nonzero(
+    _harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let missing = RuntimeAvailability::Missing("SKIPPED: wrangler missing".into());
+    let active_eval = evaluate_runtime_entry(true, &missing);
+    if active_eval.is_ok() {
+        return Err("required runtime mode must fail when runtime is missing".into());
+    }
+    let inactive_eval = evaluate_runtime_entry(false, &missing);
+    if inactive_eval.is_err() {
+        return Err("normal mode must proceed to ignored when runtime is missing".into());
+    }
+    Ok(())
+}
+
+fn negative_trial_retaining_row_fails_residual_assertion(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = lock_harness(harness)?;
+    let account = Account::create(&harness, 0x81)?;
+
+    let retain_resp = account.client.retain_test_row(account.id)?;
+    assert_status(&retain_resp, 200, "retain row request")?;
+    let counters_retain = retain_resp
+        .row_counters()
+        .ok_or_else(|| "missing row counters on retain request".to_string())?;
+    assert_true(
+        counters_retain.peak_rows_materialised <= 10,
+        "peak materialised stays within small band",
+    )?;
+
+    // Trailing sampler request on same instance
+    let sampler_resp = account.client.state(account.id)?;
+    assert_status(&sampler_resp, 200, "sampler request")?;
+    let counters_sampler = sampler_resp
+        .row_counters()
+        .ok_or_else(|| "missing row counters on sampler request".to_string())?;
+
+    // The negative test proves that grading goes red:
+    // the op declared residual 0, but residual is 1 != 0!
+    if counters_sampler.residual_live_rows == 0 {
+        return Err(
+            "negative trial failed: expected residual live rows > 0 for retained row".into(),
+        );
+    }
+    Ok(())
+}
+
+fn negative_trial_forced_restart_fails_with_nonce_mismatch(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let account = Account::create(&harness, 0x82)?;
+
+    let state_resp = account.client.state(account.id)?;
+    assert_status(&state_resp, 200, "graded state request")?;
+    let counters_graded = state_resp
+        .row_counters()
+        .ok_or_else(|| "missing row counters on graded request".to_string())?;
+    let nonce_graded = counters_graded.instance_nonce;
+
+    // Force DO instance restart between graded request and sampler
+    harness.restart()?;
+
+    let sampler_client = harness.client_for_account(account.id)?;
+    let sampler_resp = sampler_client.state(account.id)?;
+    assert_status(&sampler_resp, 200, "sampler after restart")?;
+    let counters_sampler = sampler_resp
+        .row_counters()
+        .ok_or_else(|| "missing row counters on sampler request".to_string())?;
+    let nonce_sampler = counters_sampler.instance_nonce;
+
+    // The A1 rule requires nonce equality; mismatch FAILS the op by name and is never scored as 0
+    if nonce_graded == nonce_sampler {
+        return Err("expected nonce mismatch after instance restart, but nonces matched".into());
+    }
+    Ok(())
+}
+
+fn a1_grading_at_scale_and_size_invariance(harness: &Mutex<WorkerHarness>) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let account_5k = Account::create(&harness, 0x83)?;
+    let account_50k = Account::create(&harness, 0x84)?;
+
+    harness.stop_worker();
+    real_worker::generate_scale_fixture(harness.persist_dir(), account_5k.id, 5000)?;
+    real_worker::generate_scale_fixture(harness.persist_dir(), account_50k.id, 50000)?;
+    harness.spawn_worker()?;
+
+    // Evaluate 5k fixture
+    let client_5k = harness.client_for_account(account_5k.id)?;
+    let resp_5k = client_5k.state(account_5k.id)?;
+    assert_status(&resp_5k, 200, "5k state request")?;
+    let counters_5k = resp_5k
+        .row_counters()
+        .ok_or_else(|| "missing 5k counters".to_string())?;
+    assert_true(
+        counters_5k.rows_read > 0,
+        "rows read must be non-zero for state request crossing CountingSql wrapper",
+    )?;
+    assert_true(
+        counters_5k.rows_read <= 256,
+        "rows read at or below page ceiling",
+    )?;
+
+    // Trailing sampler for 5k
+    let sample_5k = client_5k.state(account_5k.id)?;
+    let sample_counters_5k = sample_5k
+        .row_counters()
+        .ok_or_else(|| "missing 5k sampler counters".to_string())?;
+    assert_equal(
+        counters_5k.instance_nonce,
+        sample_counters_5k.instance_nonce,
+        "5k nonce match",
+    )?;
+    assert_equal(
+        sample_counters_5k.residual_live_rows,
+        0,
+        "5k residual must be 0",
+    )?;
+
+    // Evaluate 50k fixture
+    let client_50k = harness.client_for_account(account_50k.id)?;
+    let resp_50k = client_50k.state(account_50k.id)?;
+    assert_status(&resp_50k, 200, "50k state request")?;
+    let counters_50k = resp_50k
+        .row_counters()
+        .ok_or_else(|| "missing 50k counters".to_string())?;
+    assert_true(
+        counters_50k.rows_read > 0,
+        "rows read must be non-zero for state request crossing CountingSql wrapper",
+    )?;
+    assert_true(
+        counters_50k.rows_read <= 256,
+        "rows read at or below page ceiling",
+    )?;
+
+    // Trailing sampler for 50k
+    let sample_50k = client_50k.state(account_50k.id)?;
+    let sample_counters_50k = sample_50k
+        .row_counters()
+        .ok_or_else(|| "missing 50k sampler counters".to_string())?;
+    assert_equal(
+        counters_50k.instance_nonce,
+        sample_counters_50k.instance_nonce,
+        "50k nonce match",
+    )?;
+    assert_equal(
+        sample_counters_50k.residual_live_rows,
+        0,
+        "50k residual must be 0",
+    )?;
+
+    // Size-invariance assertion: |peak(50k) - peak(5k)| <= max(2 rows, 10% of peak(5k))
+    let diff = (counters_50k.peak_rows_materialised as i64
+        - counters_5k.peak_rows_materialised as i64)
+        .unsigned_abs();
+    let allowed = 2u64.max(counters_5k.peak_rows_materialised / 10);
+    assert_true(
+        diff <= allowed,
+        &format!("peak rows size invariance: diff {diff} <= allowed {allowed}"),
+    )?;
+    Ok(())
+}
+
+fn a2a_local_row_proxy_gate_at_scale(harness: &Mutex<WorkerHarness>) -> Result<(), String> {
+    let mut harness = lock_harness(harness)?;
+    let account_250k = Account::create(&harness, 0x85)?;
+
+    harness.stop_worker();
+    real_worker::generate_scale_fixture(harness.persist_dir(), account_250k.id, 250_000)?;
+    harness.spawn_worker()?;
+
+    let client = harness.client_for_account(account_250k.id)?;
+    let resp = client.state(account_250k.id)?;
+    assert_status(&resp, 200, ">=250k state request")?;
+    let counters = resp
+        .row_counters()
+        .ok_or_else(|| "missing 250k counters".to_string())?;
+    assert_true(
+        counters.rows_read > 0,
+        "rows read must be non-zero for state request crossing CountingSql wrapper",
+    )?;
+    assert_true(
+        counters.rows_read <= 256,
+        &format!(
+            "rows read {} at >=250k rows must be <= declared page constant 256",
+            counters.rows_read
+        ),
+    )?;
+
+    // Trailing sampler
+    let sampler = client.state(account_250k.id)?;
+    let sampler_counters = sampler
+        .row_counters()
+        .ok_or_else(|| "missing 250k sampler counters".to_string())?;
+    assert_equal(
+        counters.instance_nonce,
+        sampler_counters.instance_nonce,
+        "250k nonce match",
+    )?;
+    assert_equal(
+        sampler_counters.residual_live_rows,
+        0,
+        "250k residual must be 0",
+    )?;
+    Ok(())
+}
+
+fn enumerated_op_coverage_check(_harness: &Mutex<WorkerHarness>) -> Result<(), String> {
+    // Declared attributed operation set from A2 attribution table:
+    let attributed_ops = &[
+        ("state", true),                 // Routed through AccountRows in C13-1!
+        ("reserve", false),              // Expected-red until C13-3
+        ("claim_batch", false),          // Expected-red until C13-3
+        ("head_cas_begin", false),       // Expected-red until C13-3
+        ("head_cas_page", false),        // Expected-red until C13-3
+        ("head_cas_commit", false),      // Expected-red until C13-3
+        ("pin", false),                  // Expected-red until C13-4
+        ("retire", false),               // Expected-red until C13-4
+        ("rescue", false),               // Expected-red until C13-4
+        ("sync", false),                 // Expected-red until C13-4
+        ("retention_candidates", false), // Expected-red until C13-4
+        ("expired_reservations", false), // Expected-red until C13-4
+        ("delete_queue", false),         // Expected-red until C13-4
+        ("closure_pages", false),        // Expected-red until C13-3
+    ];
+
+    let mut unrouted = Vec::new();
+    for (op, routed) in attributed_ops {
+        if !*routed {
+            unrouted.push(*op);
+        }
+    }
+
+    if !unrouted.is_empty() {
+        return Err(format!(
+            "attributed operations not yet routed through AccountRows wrapper: {}",
+            unrouted.join(", ")
+        ));
+    }
+    Ok(())
 }
 
 fn write_once_content_binding_refuses_changed_bytes_and_accepts_identical_retry(
@@ -3522,6 +3821,14 @@ fn assert_contains(value: &str, expected: &str, label: &str) -> Result<(), Strin
         Err(format!(
             "{label}: expected `{value}` to contain `{expected}`"
         ))
+    }
+}
+
+fn assert_true(condition: bool, label: &str) -> Result<(), String> {
+    if condition {
+        Ok(())
+    } else {
+        Err(format!("assertion failed: {label}"))
     }
 }
 
