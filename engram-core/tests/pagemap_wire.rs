@@ -199,7 +199,8 @@ fn pagemap_derives_under_index_role_and_not_payload_family() {
 // wire_len = OBJECT_HEADER_LEN (43) + ct_len
 // In engram-core/src/envelope.rs:seal:
 // ct_len = PLAINTEXT_PREFIX_LEN (16) + encoded_len + pad + TAG_LEN (16)
-// With Encoding::Raw, encoded_len = raw_len, pad = 0 for PageMap:
+// With Encoding::Raw, encoded_len = raw_len. PageMap pads to its bucket like
+// every other type (see bucket_ct_len_for); at a 1 MiB boundary pad = 0, so:
 // ct_len = raw_len + 32 (exact ct_len - raw_len expansion = 32 bytes)
 // wire_len = 43 + raw_len + 32 = raw_len + 75
 //
