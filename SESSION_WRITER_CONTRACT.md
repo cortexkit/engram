@@ -1,0 +1,91 @@
+# Session Writer Contract
+
+This file is the review gate for the Cloud Plane v2 session writer. The Rust enum, HTTP decoder, and Broca harness scenario matrix must change together.
+
+## Closed `UploadError` set
+
+`engram-module/src/session/writer.rs` defines exactly these variants:
+
+```rust
+pub enum UploadError {
+    BatchFloor { retry_after_do_ms: u64 },
+    DeletePendingReuse,
+    RetiredId,
+    ObjectIdBoundDifferently,
+    ClaimSeqConflict,
+    CloudPlaneVersionMismatch,
+    Rejected(String),
+}
+```
+
+`Rejected(String)` survives for failures that are not members of the terminal set, including transport failures, malformed error responses, and unknown server codes. It is not a terminal refusal and never consumes a pending tail claim. The terminal set remains enforceable because every known terminal wire code has an explicit enum variant, the decoder matches those codes before the catch-all, and the exhaustive Broca scenario test compares this variant list with the scenario table below. Adding a server terminal code, an enum variant, or a scenario row alone therefore fails CI.
+
+`cloud_plane_version_mismatch` is a member of this closed typed set. The module-side version preflight is implemented by the cutover-tooling slice, but its wire and writer contract is fixed here.
+
+## Status and body mapping
+
+An error body is JSON with a required string field named `code`. The writer decodes status and body together; status alone is never enough to identify a typed refusal.
+
+| HTTP status | body fields | `UploadError` |
+|---|---|---|
+| `429` | `{"code":"batch_floor","retryAfterDoMs":N}` | `BatchFloor { retry_after_do_ms: N }` |
+| `409` | `{"code":"delete_pending_reuse"}` | `DeletePendingReuse` |
+| `409` | `{"code":"retired_id"}` | `RetiredId` |
+| `409` | `{"code":"object_id_bound_differently"}` | `ObjectIdBoundDifferently` |
+| `409` | `{"code":"claim_seq_conflict"}` | `ClaimSeqConflict` |
+| `426` | `{"code":"cloud_plane_version_mismatch"}` | `CloudPlaneVersionMismatch` |
+| any other status/body pair, including a known code under the wrong status | arbitrary | `Rejected(String)` |
+
+A `429` `batch_floor` body without a positive integer `retryAfterDoMs` is malformed and maps to `Rejected(String)`; there is no guessed retry delay. Each typed refusal test observes both the wire status/body and the resulting enum variant.
+
+The four v2 terminal claim variants (`DeletePendingReuse`, `RetiredId`, `ObjectIdBoundDifferently`, and `ClaimSeqConflict`) consume `PendingTailClaim` and advance `claim_seq`, forcing the next attempt to derive a fresh object id. `CloudPlaneVersionMismatch` also stops the current attempt but does not advance `claim_seq`: the client must upgrade before retrying. `BatchFloor` and `Rejected` preserve the pending attempt for retry.
+
+## Durable pending claim
+
+Before the first `SessionClaimBatch`, the writer durably installs one immutable value:
+
+```rust
+pub struct PendingTailClaim {
+    pub session_ref: [u8; 16],
+    pub claim_seq: u64,
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub object_id: [u8; 32],
+    pub wire_len: u64,
+    pub wire_b3: [u8; 32],
+    pub account_generation: u64,
+    pub key_epoch: u64,
+}
+```
+
+Ambiguous PUT and finalize retries reuse all nine fields byte-for-byte. Frames made durable after installation wait for the next claim. A key rotation invalidates the attempt through `ObjectIdBoundDifferently`; it never reseals new bytes under the old object id.
+
+## Broca scenario matrix
+
+The scenario is the owner of the named variant and must assert the status, `code` field, decoded variant, and scheduling effect. No variant may lack a scenario and no scenario may name an unlisted variant.
+
+| variant | `broca_harness` scenario | required schedule/assertion |
+|---|---|---|
+| `BatchFloor` | S1 | `429` plus retry delay preserves the pending claim and schedules retry at `retry_after_do_ms`. |
+| `Rejected` | S2 | an unknown refusal remains retryable and preserves the immutable pending claim across restart. |
+| `ClaimSeqConflict` | S3 | abort followed by retry consumes the stale pending claim, advances `claim_seq`, and reaches `Live` within the second sequence. |
+| `ObjectIdBoundDifferently` | S4 | rotation between claim and retry consumes the pending claim and derives a fresh object id before resealing. |
+| `DeletePendingReuse` | S5 | a token-bearing delete-pending id is terminal, advances `claim_seq`, and is not reused by the fold retry. |
+| `RetiredId` | S6 | a delete-confirmed id is terminal, advances `claim_seq`, and restart derives a fresh id. |
+| `CloudPlaneVersionMismatch` | S7 | `426` plus the typed code stops handoff without advancing `claim_seq` and requires an upgrade. |
+
+The deterministic schedule test additionally pins abort/retry (S3), key rotation/retry (S4), and delete-claim/delete-confirm/retry (S5/S6). The writer reaches `Live` within two `claim_seq` values whenever it is not aborted again before the refreshed expiry.
+
+## CI gate
+
+The contract and scenario matrix stay green under:
+
+```text
+cargo test --locked -p engram-module --example broca_harness
+```
+
+The deployment pairing command remains an operational check, not a hermetic CI dependency:
+
+```text
+cargo run --locked -p engram-module --example broca_harness -- --all --worker-url <dev-worker-url> --jwt-seed .dev-secrets/jwt-seed
+```
