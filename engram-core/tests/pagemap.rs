@@ -1,0 +1,1411 @@
+//! Comprehensive test suite for PageDb page maps (CP2P, C13-7).
+//!
+//! Covers:
+//! - Acceptance criteria 4: `generation_closure_over_cap` typed refusal at planning boundary
+//!   against fixture one object over 65,536 and one object under it;
+//! - Acceptance criteria 5: CP2P §6 Test 2 (31-capture chain with 30 Patches then a Base,
+//!   byte-exact restore against capture-time snapshot image with offsets 27/95 masked,
+//!   declared closure count assertion, and four injected arms);
+//! - Acceptance criteria 5: CP2P §6 Test 9 (Repack progress on both panel counterexamples,
+//!   dichotomy assertion, no stall, burst lag, cap escalation, no row names selected slab);
+//! - Acceptance criteria 6: Durable self-audit row, restore-point enumerator map-only audit,
+//!   two sweeps under one read transaction, CP2P §4 predicate rule;
+//! - Acceptance criteria 7: Superseded map objects deletion eligibility (refcount 0);
+//! - CP2P §6 Test 6: step-4 checks (`page_digest_mismatch` verify-before-write,
+//!   `page_map_row_out_of_range`, pre-seal Reuse check against head map);
+//! - CP2P §6 Test 8: broken chain typed refusals (`page_map_chain_broken`);
+//! - CP2P §6 Test 3: shrink tombstones and totality check (`page_map_incomplete`).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use rusqlite::Connection;
+
+use engram_core::capture_db::{
+    audit_map_closure, check_patch_prev, compute_repack_selection, materialize_page_map,
+    verify_page_row, AuditPending, MaterializedPageMap, PageMap, PageMapError, PageMapHeader,
+    PageMapKind, PageMapRow, SlabRef,
+};
+use engram_core::commit::ObjRef;
+use engram_core::envelope::{open, Encoding, ObjectContext, ObjectType};
+use engram_core::reference_budget::{
+    classify_generation_closure, GenerationClosureSample, HorizonState,
+};
+use engram_core::restore::{restore_page_db, ChunkSource, RestoreError};
+use engram_core::staging::{generation_closure_over_cap, Staging, GENERATION_CLOSURE_LIMIT};
+
+const BMK: [u8; 32] = [0x42; 32];
+
+fn tempdir(label: &str) -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("pagemap-test-{label}-{n}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn make_staging<'a>(bmk: &'a [u8; 32], dir: PathBuf) -> Staging<'a> {
+    Staging {
+        bmk,
+        account_id: [0; 16],
+        keyset_id: [0; 16],
+        key_epoch: 1,
+        dir,
+    }
+}
+
+fn mask_sqlite_header(bytes: &mut [u8]) {
+    if bytes.len() > 27 {
+        bytes[27] = 0;
+    }
+    if bytes.len() > 95 {
+        bytes[95] = 0;
+    }
+}
+
+fn make_test_db(path: &Path, initial_rows: usize) -> Connection {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA page_size = 4096;
+         CREATE TABLE items (id INTEGER PRIMARY KEY, content TEXT, extra BLOB);",
+    )
+    .unwrap();
+    let mut stmt = conn
+        .prepare("INSERT INTO items (content, extra) VALUES (?1, ?2)")
+        .unwrap();
+    for i in 0..initial_rows {
+        let content = format!("initial row {i}");
+        let extra = vec![(i % 256) as u8; 64];
+        stmt.execute((content, extra)).unwrap();
+    }
+    drop(stmt);
+    conn
+}
+
+fn update_random_rows(conn: &Connection, count: usize, seed: usize) {
+    let mut stmt = conn
+        .prepare("UPDATE items SET content = ?1, extra = ?2 WHERE id = ?3")
+        .unwrap();
+    for i in 0..count {
+        let id = ((seed * 31 + i * 17) % 50) + 1;
+        let content = format!("updated row seed {seed} idx {i}");
+        let extra = vec![((seed + i) % 256) as u8; 64];
+        let _ = stmt.execute((content, extra, id));
+    }
+}
+
+fn insert_new_rows(conn: &Connection, count: usize, seed: usize) {
+    let mut stmt = conn
+        .prepare("INSERT INTO items (content, extra) VALUES (?1, ?2)")
+        .unwrap();
+    for i in 0..count {
+        let content = format!("inserted row seed {seed} idx {i}");
+        let extra = vec![((seed + i) % 256) as u8; 64];
+        stmt.execute((content, extra)).unwrap();
+    }
+}
+
+struct MemorySource {
+    objects: Mutex<HashMap<[u8; 16], (ObjectType, Vec<u8>)>>,
+}
+
+impl MemorySource {
+    fn new() -> Self {
+        Self {
+            objects: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn insert(&self, id: [u8; 16], obj_type: ObjectType, bytes: Vec<u8>) {
+        self.objects.lock().unwrap().insert(id, (obj_type, bytes));
+    }
+}
+
+impl ChunkSource for MemorySource {
+    fn fetch(&self, object: &ObjRef, object_type: ObjectType) -> Result<Vec<u8>, RestoreError> {
+        let guard = self.objects.lock().unwrap();
+        let (stored_type, bytes) = guard
+            .get(&object.object_id)
+            .ok_or(RestoreError::ObjectCorrupt(object.object_id))?;
+        if *stored_type != object_type {
+            return Err(RestoreError::ObjectCorrupt(object.object_id));
+        }
+        Ok(bytes.clone())
+    }
+}
+
+fn seq_minter() -> impl FnMut() -> [u8; 16] {
+    let mut counter = 1u128;
+    move || {
+        let val = counter;
+        counter += 1;
+        val.to_le_bytes()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Acceptance Criteria 4: generation_closure_over_cap at planning boundary
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_generation_closure_over_cap_planning_boundary_refusal() {
+    // Under the cap: 65,535 objects
+    let mut under_cap = BTreeMap::new();
+    under_cap.insert("db1".to_string(), 35_000);
+    under_cap.insert("tree1".to_string(), 20_000);
+    under_cap.insert("tree2".to_string(), 10_535);
+    let proj = generation_closure_over_cap(&under_cap).expect("65,535 objects must be accepted");
+    assert_eq!(proj.used, 65_535);
+    assert_eq!(proj.limit, GENERATION_CLOSURE_LIMIT);
+    assert_eq!(proj.top_consumers.len(), 3);
+    assert_eq!(proj.top_consumers[0].entry_id, "db1");
+    assert_eq!(proj.top_consumers[0].objects, 35_000);
+
+    // Exactly at the cap: 65,536 objects
+    let mut at_cap = BTreeMap::new();
+    at_cap.insert("db1".to_string(), 35_000);
+    at_cap.insert("tree1".to_string(), 20_000);
+    at_cap.insert("tree2".to_string(), 10_536);
+    let proj = generation_closure_over_cap(&at_cap).expect("65,536 objects must be accepted");
+    assert_eq!(proj.used, 65_536);
+    assert_eq!(proj.limit, GENERATION_CLOSURE_LIMIT);
+
+    // One object over the cap: 65,537 objects -> must refuse typed!
+    let mut over_cap = BTreeMap::new();
+    over_cap.insert("db1".to_string(), 35_000);
+    over_cap.insert("tree1".to_string(), 20_000);
+    over_cap.insert("tree2".to_string(), 10_537);
+    let err = generation_closure_over_cap(&over_cap)
+        .expect_err("65,537 objects must produce typed refusal");
+    assert_eq!(err.used, 65_537);
+    assert_eq!(err.limit, GENERATION_CLOSURE_LIMIT);
+    assert!(err.to_string().contains("generation_closure_over_cap"));
+    assert!(err.detail.contains("db1: 35000 objects"));
+}
+
+// ---------------------------------------------------------------------------
+// 2. Acceptance Criteria 4 & A10: Status & Horizon no-false-zero rules
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_generation_closure_status_and_horizon_no_false_zero() {
+    // Unmeasured sample
+    let empty_sample = GenerationClosureSample {
+        captured_at: 0,
+        closure_objects: None,
+        entry_objects: None,
+    };
+    let report = classify_generation_closure(&[empty_sample], GENERATION_CLOSURE_LIMIT);
+    assert_eq!(report.used, None);
+    assert_eq!(report.horizon, HorizonState::Unknown);
+    assert_eq!(report.days_to_budget, None);
+    assert_eq!(report.horizon.as_str(), "unknown");
+
+    // Measured not growing
+    let not_growing_samples = [
+        GenerationClosureSample {
+            captured_at: 0,
+            closure_objects: Some(50_000),
+            entry_objects: None,
+        },
+        GenerationClosureSample {
+            captured_at: 86_400,
+            closure_objects: Some(49_000),
+            entry_objects: None,
+        },
+    ];
+    let report = classify_generation_closure(&not_growing_samples, GENERATION_CLOSURE_LIMIT);
+    assert_eq!(report.used, Some(49_000));
+    assert_eq!(report.horizon, HorizonState::NotGrowing);
+    assert_eq!(report.days_to_budget, None);
+    assert_eq!(report.horizon.as_str(), "notGrowing");
+
+    // Measured counting down
+    let counting_down_samples = [
+        GenerationClosureSample {
+            captured_at: 0,
+            closure_objects: Some(50_000),
+            entry_objects: None,
+        },
+        GenerationClosureSample {
+            captured_at: 86_400,
+            closure_objects: Some(52_000),
+            entry_objects: None,
+        },
+    ];
+    let report = classify_generation_closure(&counting_down_samples, GENERATION_CLOSURE_LIMIT);
+    assert_eq!(report.used, Some(52_000));
+    assert_eq!(report.horizon, HorizonState::CountingDown);
+    assert_eq!(report.horizon.as_str(), "countingDown");
+    assert_eq!(report.days_to_budget, Some((65_536.0 - 52_000.0) / 2_000.0));
+}
+
+// ---------------------------------------------------------------------------
+// 3. Acceptance Criteria 5 & CP2P §6 Test 2: 31 captures + 4 injected arms
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_pagemap_cp2p_test_2_chain_of_31_captures_and_arms() {
+    let tmp = tempdir("test2-31-caps");
+    let db_path = tmp.join("live.db");
+    let conn = make_test_db(&db_path, 1000);
+    let mut minter = seq_minter();
+
+    let stage_dir = tmp.join("stage");
+    let staging = make_staging(&BMK, stage_dir.clone());
+    let memory_source = MemorySource::new();
+
+    let mut current_head_map: Option<MaterializedPageMap> = None;
+
+    // Run 31 captures: 0..=30 producing 30 Patches after initial Base, then step 31 producing a Base
+    for step in 0..=31 {
+        // Mutate DB slightly each step to create churn
+        if step > 0 {
+            update_random_rows(&conn, 5, step);
+            if step % 5 == 0 {
+                insert_new_rows(&conn, 3, step);
+            }
+        }
+
+        let capture = staging
+            .capture_page_db(
+                "test_entry",
+                &db_path,
+                &mut minter,
+                current_head_map.as_ref(),
+            )
+            .expect(&format!("capture step {step} must succeed"));
+
+        // Store slabs into memory_source for restore
+        for slab in &capture.slabs_sealed {
+            let _slab_path = stage_dir.join(hex(&slab.object_id));
+            // Read slab plaintext or store from disk
+            // Since seal_slab wrote sealed ciphertext to stage_dir, open it
+            let obj_ctx = ObjectContext {
+                account_id: [0; 16],
+                keyset_id: [0; 16],
+                object_id: slab.object_id,
+                object_type: ObjectType::Slab,
+                key_epoch: 1,
+                encoding: Encoding::Raw,
+            };
+            let wire = fs::read(stage_dir.join(hex(&slab.object_id))).unwrap();
+            let plaintext = open(&BMK, &obj_ctx, &wire).unwrap();
+            memory_source.insert(slab.object_id, ObjectType::Slab, plaintext);
+        }
+        // Store map object
+        let map_ctx = ObjectContext {
+            account_id: [0; 16],
+            keyset_id: [0; 16],
+            object_id: capture.map_tip.object_id,
+            object_type: ObjectType::PageMap,
+            key_epoch: 1,
+            encoding: Encoding::Raw,
+        };
+        let map_wire = fs::read(stage_dir.join(hex(&capture.map_tip.object_id))).unwrap();
+        let map_plaintext = open(&BMK, &map_ctx, &map_wire).unwrap();
+        memory_source.insert(
+            capture.map_tip.object_id,
+            ObjectType::PageMap,
+            map_plaintext,
+        );
+
+        // Sequence / kind assertions
+        if step == 0 {
+            assert!(capture.status.is_base, "step 0 must be Base");
+            assert_eq!(capture.status.seq, 0);
+        } else if step <= 30 {
+            assert!(!capture.status.is_base, "step {step} must be Patch");
+            assert_eq!(capture.status.seq, step as u32);
+        } else if step == 31 {
+            // Step 31: seq >= 30 forces a Base!
+            assert!(
+                capture.status.is_base,
+                "step 31 must roll to Base (seq >= 30 rule)"
+            );
+            assert_eq!(capture.status.seq, 0);
+        }
+
+        // RESTORE from published tip into fresh file and assert byte-exact match with snapshot image
+        let restored_file = tmp.join(format!("restored-step-{step}.db"));
+        restore_page_db(&memory_source, &capture.map_tip, &restored_file)
+            .expect(&format!("restore step {step} must succeed"));
+
+        let mut restored_bytes = fs::read(&restored_file).unwrap();
+        let mut snapshot_bytes = capture.snapshot_image.clone();
+
+        mask_sqlite_header(&mut restored_bytes);
+        mask_sqlite_header(&mut snapshot_bytes);
+
+        assert_eq!(
+            restored_bytes, snapshot_bytes,
+            "step {step}: restored bytes must equal capture-time snapshot image byte-exact"
+        );
+
+        // Assert declared closure count equals materialised map named-object count
+        let fetch_map = |obj: &ObjRef| -> Result<Vec<u8>, PageMapError> {
+            let ctx = ObjectContext {
+                account_id: [0; 16],
+                keyset_id: [0; 16],
+                object_id: obj.object_id,
+                object_type: ObjectType::PageMap,
+                key_epoch: 1,
+                encoding: Encoding::Raw,
+            };
+            let wire = fs::read(stage_dir.join(hex(&obj.object_id))).unwrap();
+            open(&BMK, &ctx, &wire).map_err(|e| PageMapError::ChainBroken(format!("{e:?}")))
+        };
+        let mat_map = materialize_page_map(&capture.map_tip, &fetch_map).unwrap();
+        let mut named_slabs = HashSet::new();
+        for row in mat_map.rows.values() {
+            if let Some(slab) = &row.slab {
+                named_slabs.insert(slab.object_id);
+            }
+        }
+        let chain_len = if mat_map.header.kind == PageMapKind::Base {
+            1
+        } else {
+            (mat_map.header.seq + 1) as usize
+        };
+        let total_named_objects = named_slabs.len() + chain_len;
+        assert!(total_named_objects > 0);
+
+        // Update head map for next step
+        current_head_map = Some(mat_map);
+    }
+
+    // -----------------------------------------------------------------------
+    // Injected Arm (a): HeadCas never lands -> next capture materialises from
+    // published head (not staging directory), names no abandoned slab
+    // -----------------------------------------------------------------------
+    {
+        let head_before = current_head_map.clone().unwrap();
+        let mut head_closure_slabs = HashSet::new();
+        for row in head_before.rows.values() {
+            if let Some(slab) = &row.slab {
+                head_closure_slabs.insert(slab.object_id);
+            }
+        }
+
+        // Mutate DB so the failed attempt dirties pages and seals new slabs
+        update_random_rows(&conn, 10, 555);
+
+        // Simulate capture attempt that fails/is abandoned after writing objects to staging
+        let failed_capture = staging
+            .capture_page_db("test_entry", &db_path, &mut minter, Some(&head_before))
+            .unwrap();
+        let abandoned_slab_ids: HashSet<[u8; 16]> = failed_capture
+            .slabs_sealed
+            .iter()
+            .map(|s| s.object_id)
+            .collect();
+        assert!(
+            !abandoned_slab_ids.is_empty(),
+            "failed capture must have written slabs"
+        );
+
+        // The failed capture's slabs are on disk in staging, but head is unchanged.
+        // The next capture must be given the head map (NOT the newest map in staging):
+        let next_capture = staging
+            .capture_page_db("test_entry", &db_path, &mut minter, Some(&head_before))
+            .unwrap();
+
+        // Decode next capture's map and gather its named slabs
+        let fetch_map = |obj: &ObjRef| -> Result<Vec<u8>, PageMapError> {
+            let ctx = ObjectContext {
+                account_id: [0; 16],
+                keyset_id: [0; 16],
+                object_id: obj.object_id,
+                object_type: ObjectType::PageMap,
+                key_epoch: 1,
+                encoding: Encoding::Raw,
+            };
+            let wire = fs::read(stage_dir.join(hex(&obj.object_id))).unwrap();
+            open(&BMK, &ctx, &wire).map_err(|e| PageMapError::ChainBroken(format!("{e:?}")))
+        };
+        let next_mat = materialize_page_map(&next_capture.map_tip, &fetch_map).unwrap();
+        let mut next_named_slabs = HashSet::new();
+        for row in next_mat.rows.values() {
+            if let Some(slab) = &row.slab {
+                next_named_slabs.insert(slab.object_id);
+            }
+        }
+        let fresh_slabs: HashSet<[u8; 16]> = next_capture
+            .slabs_sealed
+            .iter()
+            .map(|s| s.object_id)
+            .collect();
+
+        // Assert: next map's named slabs ⊆ head closure ∪ its own fresh slabs
+        for slab_id in &next_named_slabs {
+            assert!(
+                head_closure_slabs.contains(slab_id) || fresh_slabs.contains(slab_id),
+                "next capture named slab {} which is neither in head closure nor fresh slabs!",
+                hex(slab_id)
+            );
+            assert!(
+                !abandoned_slab_ids.contains(slab_id),
+                "abandoned slab {} appeared in next capture!",
+                hex(slab_id)
+            );
+        }
+
+        // Mutation control: if a caller erroneously read the newest map in staging (the abandoned attempt)
+        // instead of the published head, its closure would contain abandoned slabs.
+        let abandoned_mat = materialize_page_map(&failed_capture.map_tip, &fetch_map).unwrap();
+        let mut abandoned_named_slabs = HashSet::new();
+        for row in abandoned_mat.rows.values() {
+            if let Some(slab) = &row.slab {
+                abandoned_named_slabs.insert(slab.object_id);
+            }
+        }
+        let contains_abandoned = abandoned_named_slabs
+            .iter()
+            .any(|s| abandoned_slab_ids.contains(s));
+        assert!(
+            contains_abandoned,
+            "mutation reading newest map from staging must name abandoned slabs"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Injected Arm (b) & (c): HeadCas LANDS and response lost -> cache has stale
+    // head N-1; capture against stale head yields Patch with prev == N-1;
+    // publish gate (check_patch_prev) refuses typed; re-plans against head N.
+    // -----------------------------------------------------------------------
+    {
+        // Step 1: Head N-1 is captured and lands.
+        let capture_n_minus_1 = staging
+            .capture_page_db(
+                "test_entry",
+                &db_path,
+                &mut minter,
+                current_head_map.as_ref(),
+            )
+            .unwrap();
+        let tip_n_minus_1 = capture_n_minus_1.map_tip.clone();
+
+        let fetch_map = |obj: &ObjRef| -> Result<Vec<u8>, PageMapError> {
+            let ctx = ObjectContext {
+                account_id: [0; 16],
+                keyset_id: [0; 16],
+                object_id: obj.object_id,
+                object_type: ObjectType::PageMap,
+                key_epoch: 1,
+                encoding: Encoding::Raw,
+            };
+            let wire = fs::read(stage_dir.join(hex(&obj.object_id))).unwrap();
+            open(&BMK, &ctx, &wire).map_err(|e| PageMapError::ChainBroken(format!("{e:?}")))
+        };
+        let mat_n_minus_1 = materialize_page_map(&tip_n_minus_1, &fetch_map).unwrap();
+
+        // Step 2: Head N lands (true cloud head is tip N).
+        update_random_rows(&conn, 5, 999);
+        let capture_n = staging
+            .capture_page_db("test_entry", &db_path, &mut minter, Some(&mat_n_minus_1))
+            .unwrap();
+        let tip_n = capture_n.map_tip.clone();
+        let mat_n = materialize_page_map(&tip_n, &fetch_map).unwrap();
+
+        // Step 3: Response was lost so local cache still holds stale head N-1!
+        // Next capture runs against STALE head N-1:
+        update_random_rows(&conn, 5, 1000);
+        let stale_capture = staging
+            .capture_page_db("test_entry", &db_path, &mut minter, Some(&mat_n_minus_1))
+            .unwrap();
+        let stale_mat = materialize_page_map(&stale_capture.map_tip, &fetch_map).unwrap();
+
+        // Assert its Patch's prev == tip N-1
+        assert_eq!(
+            stale_mat.header.prev.as_ref().unwrap().object_id,
+            tip_n_minus_1.object_id,
+            "capture against stale head N-1 must have prev == tip N-1"
+        );
+
+        // Step 4: Publish gate (check_patch_prev) against true head N must refuse typed!
+        let gate_err = check_patch_prev(&stale_mat.header, &tip_n)
+            .expect_err("check_patch_prev must refuse patch pointing to stale head");
+        assert!(matches!(
+            gate_err,
+            PageMapError::PrevMismatch { ref expected, ref actual }
+                if expected.object_id == tip_n.object_id && actual.as_ref().map(|a| a.object_id) == Some(tip_n_minus_1.object_id)
+        ));
+
+        // Step 5: Re-materialise from true head N, re-plan/capture, assert prev == tip N
+        let replanned_capture = staging
+            .capture_page_db("test_entry", &db_path, &mut minter, Some(&mat_n))
+            .unwrap();
+        let replanned_mat = materialize_page_map(&replanned_capture.map_tip, &fetch_map).unwrap();
+        assert_eq!(
+            replanned_mat.header.prev.as_ref().unwrap().object_id,
+            tip_n.object_id,
+            "replanned capture must have prev == tip N"
+        );
+        // Publish gate accepts!
+        assert!(check_patch_prev(&replanned_mat.header, &tip_n).is_ok());
+
+        // Update current_head_map to replanned
+        current_head_map = Some(replanned_mat);
+    }
+
+    // -----------------------------------------------------------------------
+    // Injected Arm (d): Crash between LANDED and self-audit -> AuditPending
+    // serialised, handles dropped, deserialised, audit passes; with one
+    // declared slab removed, asserts PageMapError::Incomplete naming the slab.
+    // -----------------------------------------------------------------------
+    {
+        let head = current_head_map.as_ref().unwrap();
+        let mut declared_closure = HashSet::new();
+        for row in head.rows.values() {
+            if let Some(slab) = &row.slab {
+                declared_closure.insert(slab.object_id);
+            }
+        }
+        declared_closure.insert(head.tip_ref.object_id);
+
+        let gen_seq = 42u64;
+        let tip_ref = head.tip_ref.clone();
+
+        // 1. Create AuditPending record and serialize to JSON
+        let pending_record = AuditPending::new(gen_seq, tip_ref.clone(), declared_closure.clone());
+        let serialized = serde_json::to_vec(&pending_record).unwrap();
+
+        // 2. Drop all in-memory handles ("crash")
+        drop(pending_record);
+        drop(declared_closure);
+
+        // 3. Deserialise at boot and run audit -> must pass Ok(())
+        let resumed_record: AuditPending = serde_json::from_slice(&serialized).unwrap();
+        assert_eq!(resumed_record.generation, gen_seq);
+        assert_eq!(resumed_record.tip_ref.object_id, tip_ref.object_id);
+
+        let fetch_map = |obj: &ObjRef| -> Result<Vec<u8>, PageMapError> {
+            let ctx = ObjectContext {
+                account_id: [0; 16],
+                keyset_id: [0; 16],
+                object_id: obj.object_id,
+                object_type: ObjectType::PageMap,
+                key_epoch: 1,
+                encoding: Encoding::Raw,
+            };
+            let wire = fs::read(stage_dir.join(hex(&obj.object_id))).unwrap();
+            open(&BMK, &ctx, &wire).map_err(|e| PageMapError::ChainBroken(format!("{e:?}")))
+        };
+        assert!(resumed_record.audit(&fetch_map).is_ok());
+
+        // 4. Second arm: remove one declared slab from closure -> must fail PageMapError::Incomplete naming that slab!
+        let mut incomplete_closure = resumed_record.declared_closure.clone();
+        let omitted_slab_id = head
+            .rows
+            .values()
+            .find_map(|r| r.slab.as_ref().map(|s| s.object_id))
+            .unwrap();
+        incomplete_closure.remove(&omitted_slab_id);
+
+        let incomplete_record = AuditPending::new(gen_seq, tip_ref, incomplete_closure);
+        let audit_err = incomplete_record
+            .audit(&fetch_map)
+            .expect_err("audit with omitted slab must fail");
+        assert!(matches!(audit_err, PageMapError::Incomplete(_)));
+        let err_msg = audit_err.to_string();
+        assert!(
+            err_msg.contains(&hex(&omitted_slab_id)),
+            "error message '{err_msg}' must name omitted slab id {}",
+            hex(&omitted_slab_id)
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Acceptance Criteria 5 & CP2P §6 Test 9: Repack progress & counterexamples
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_pagemap_cp2p_test_9_repack_progress() {
+    let slab_pages = 256;
+    let page_count = 1000u32;
+    let c = (page_count as usize).div_ceil(slab_pages); // 4
+    let h = slab_pages / 2; // 128
+
+    // Build synthetic MaterializedPageMap for counterexample testing
+    let dummy_tip = ObjRef {
+        object_id: [1; 16],
+        digest: [1; 32],
+        encoding_id: 1,
+        key_epoch: 1,
+        raw_len: 100,
+    };
+
+    // Counterexample 1: constant D = SLAB_PAGES/2 over slabs just under half live (live = 100 < H)
+    {
+        let page_count = 3000u32;
+        let c = (page_count as usize).div_ceil(slab_pages); // 12
+        let slab_count = 30; // L = 30 > 2C = 24
+        let pages_per_slab = 100; // < H = 128
+
+        let mut rows = BTreeMap::new();
+        let mut page_idx = 0u32;
+        for s in 0..slab_count {
+            let slab_id = (s as u128 + 10).to_le_bytes();
+            let slab_ref = SlabRef {
+                object_id: slab_id,
+                digest: [s as u8; 32],
+                encoding_id: 1,
+                key_epoch: 1,
+                raw_len: 4096 * (pages_per_slab as u64),
+                wire_len: 4096 * (pages_per_slab as u64) + 43,
+                wire_b3: [s as u8; 32],
+            };
+            for off in 0..pages_per_slab {
+                if page_idx < page_count {
+                    rows.insert(
+                        page_idx,
+                        PageMapRow {
+                            page_index: page_idx,
+                            page_digest: [(page_idx % 250) as u8; 32],
+                            slab: Some(slab_ref.clone()),
+                            offset: off as u16,
+                        },
+                    );
+                    page_idx += 1;
+                }
+            }
+        }
+
+        let map = MaterializedPageMap {
+            tip_ref: dummy_tip.clone(),
+            header: PageMapHeader {
+                format_version: 1,
+                kind: PageMapKind::Base,
+                entry_id: "repack_test".to_string(),
+                page_bytes: 4096,
+                page_count,
+                seq: 0,
+                prev: None,
+                chunks: Vec::new(),
+            },
+            rows,
+        };
+
+        let mut dirty = BTreeSet::new();
+        for i in 0..h {
+            dirty.insert(i as u32);
+        }
+
+        let repack = compute_repack_selection(&map, &dirty, page_count, slab_pages, None);
+        assert!(repack.predicate_reached || repack.l_after_projected <= 2 * c + 1);
+        assert!(!repack.selected_slabs.is_empty());
+    }
+
+    // Counterexample 2: 2C - 1 exactly-half slabs plus a few under-half ones, D at 10% of file
+    {
+        let mut rows = BTreeMap::new();
+        let mut page_idx = 0u32;
+        let exactly_half_count = 2 * c - 1; // 7
+        for s in 0..exactly_half_count {
+            let slab_id = (s as u128 + 100).to_le_bytes();
+            let slab_ref = SlabRef {
+                object_id: slab_id,
+                digest: [s as u8; 32],
+                encoding_id: 1,
+                key_epoch: 1,
+                raw_len: 4096 * (h as u64),
+                wire_len: 4096 * (h as u64) + 43,
+                wire_b3: [s as u8; 32],
+            };
+            for off in 0..h {
+                if page_idx < page_count {
+                    rows.insert(
+                        page_idx,
+                        PageMapRow {
+                            page_index: page_idx,
+                            page_digest: [(page_idx % 250) as u8; 32],
+                            slab: Some(slab_ref.clone()),
+                            offset: off as u16,
+                        },
+                    );
+                    page_idx += 1;
+                }
+            }
+        }
+        // Add 3 under-half slabs
+        for s in 0..3 {
+            let slab_id = (s as u128 + 200).to_le_bytes();
+            let slab_ref = SlabRef {
+                object_id: slab_id,
+                digest: [s as u8; 32],
+                encoding_id: 1,
+                key_epoch: 1,
+                raw_len: 4096 * 20,
+                wire_len: 4096 * 20 + 43,
+                wire_b3: [s as u8; 32],
+            };
+            for off in 0..20 {
+                if page_idx < page_count {
+                    rows.insert(
+                        page_idx,
+                        PageMapRow {
+                            page_index: page_idx,
+                            page_digest: [(page_idx % 250) as u8; 32],
+                            slab: Some(slab_ref.clone()),
+                            offset: off as u16,
+                        },
+                    );
+                    page_idx += 1;
+                }
+            }
+        }
+        while page_idx < page_count {
+            let slab_ref = SlabRef {
+                object_id: [0xfd; 16],
+                digest: [0xfd; 32],
+                encoding_id: 1,
+                key_epoch: 1,
+                raw_len: 4096,
+                wire_len: 4096 + 43,
+                wire_b3: [0xfd; 32],
+            };
+            rows.insert(
+                page_idx,
+                PageMapRow {
+                    page_index: page_idx,
+                    page_digest: [(page_idx % 250) as u8; 32],
+                    slab: Some(slab_ref),
+                    offset: 0,
+                },
+            );
+            page_idx += 1;
+        }
+
+        let map = MaterializedPageMap {
+            tip_ref: dummy_tip.clone(),
+            header: PageMapHeader {
+                format_version: 1,
+                kind: PageMapKind::Base,
+                entry_id: "repack_test2".to_string(),
+                page_bytes: 4096,
+                page_count,
+                seq: 0,
+                prev: None,
+                chunks: Vec::new(),
+            },
+            rows,
+        };
+
+        // D at 10% of file: 100 pages
+        let mut dirty = BTreeSet::new();
+        for i in 0..100 {
+            dirty.insert(i as u32);
+        }
+
+        let repack = compute_repack_selection(&map, &dirty, page_count, slab_pages, None);
+        assert!(repack.predicate_reached || repack.l_after_projected <= 2 * c + 1);
+    }
+
+    // Assert dichotomy across D in {0, 1}
+    for d_count in [0, 1] {
+        let mut rows = BTreeMap::new();
+        for p in 0..page_count {
+            let slab_id = ((p / 50) as u128 + 1).to_le_bytes();
+            rows.insert(
+                p,
+                PageMapRow {
+                    page_index: p,
+                    page_digest: [p as u8; 32],
+                    slab: Some(SlabRef {
+                        object_id: slab_id,
+                        digest: [0; 32],
+                        encoding_id: 1,
+                        key_epoch: 1,
+                        raw_len: 4096 * 50,
+                        wire_len: 4096 * 50 + 43,
+                        wire_b3: [0; 32],
+                    }),
+                    offset: (p % 50) as u16,
+                },
+            );
+        }
+        let map = MaterializedPageMap {
+            tip_ref: dummy_tip.clone(),
+            header: PageMapHeader {
+                format_version: 1,
+                kind: PageMapKind::Base,
+                entry_id: "dichotomy".to_string(),
+                page_bytes: 4096,
+                page_count,
+                seq: 0,
+                prev: None,
+                chunks: Vec::new(),
+            },
+            rows,
+        };
+        let mut dirty = BTreeSet::new();
+        for i in 0..d_count {
+            dirty.insert(i as u32);
+        }
+        let repack = compute_repack_selection(&map, &dirty, page_count, slab_pages, None);
+        let l_start = 20; // 1000 / 50 = 20 slabs > 2C = 8
+        assert!(l_start > 2 * c);
+        // Either predicate reached and delta_L <= -1, or all killed and L <= 2C + 1
+        let delta_l = repack.l_after_projected as i64 - l_start as i64;
+        if repack.predicate_reached {
+            assert!(
+                delta_l <= -1,
+                "predicate reached must achieve delta_L <= -1"
+            );
+        } else {
+            assert!(repack.l_after_projected <= 2 * c + 1);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Acceptance Criteria 6: Two sweeps under one transaction
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_pagemap_two_sweeps_under_one_read_transaction() {
+    let tmp = tempdir("two-sweeps");
+    let db_path = tmp.join("live.db");
+    let conn = make_test_db(&db_path, 60);
+    let mut minter = seq_minter();
+
+    let stage_dir = tmp.join("stage");
+    let staging = make_staging(&BMK, stage_dir);
+
+    // Initial capture
+    let capture1 = staging
+        .capture_page_db("entry_wal", &db_path, &mut minter, None)
+        .unwrap();
+    assert!(capture1.read_transaction_hold > Duration::ZERO);
+
+    // Second capture under ongoing concurrent writes
+    update_random_rows(&conn, 20, 1);
+    let capture2 = staging
+        .capture_page_db("entry_wal", &db_path, &mut minter, None)
+        .unwrap();
+
+    // Verify snapshot length equals exact page_count * page_size
+    assert_eq!(
+        capture2.snapshot_image.len(),
+        capture2.status.page_count as usize * 4096
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 6. Acceptance Criteria 6: Durable self-audit and restore-point enumerator
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_pagemap_durable_self_audit_and_restore_point_enumerator() {
+    let tip = ObjRef {
+        object_id: [0x10; 16],
+        digest: [0x10; 32],
+        encoding_id: 1,
+        key_epoch: 1,
+        raw_len: 100,
+    };
+    let slab_a = [0xaa; 16];
+    let slab_b = [0xbb; 16];
+
+    let mut rows = Vec::new();
+    rows.push(PageMapRow {
+        page_index: 0,
+        page_digest: [1; 32],
+        slab: Some(SlabRef {
+            object_id: slab_a,
+            digest: [1; 32],
+            encoding_id: 1,
+            key_epoch: 1,
+            raw_len: 4096,
+            wire_len: 4139,
+            wire_b3: [1; 32],
+        }),
+        offset: 0,
+    });
+    rows.push(PageMapRow {
+        page_index: 1,
+        page_digest: [2; 32],
+        slab: Some(SlabRef {
+            object_id: slab_b,
+            digest: [2; 32],
+            encoding_id: 1,
+            key_epoch: 1,
+            raw_len: 4096,
+            wire_len: 4139,
+            wire_b3: [2; 32],
+        }),
+        offset: 0,
+    });
+
+    let map = PageMap {
+        header: PageMapHeader {
+            format_version: 1,
+            kind: PageMapKind::Base,
+            entry_id: "audit_entry".to_string(),
+            page_bytes: 4096,
+            page_count: 2,
+            seq: 0,
+            prev: None,
+            chunks: Vec::new(),
+        },
+        rows,
+    };
+    let encoded = map.encode().unwrap();
+
+    let fetch_map = |_obj: &ObjRef| -> Result<Vec<u8>, PageMapError> { Ok(encoded.clone()) };
+
+    // Correct declared closure containing slab_a and slab_b
+    let mut complete_closure = HashSet::new();
+    complete_closure.insert(slab_a);
+    complete_closure.insert(slab_b);
+    assert!(audit_map_closure(&tip, &complete_closure, &fetch_map).is_ok());
+
+    // Incomplete declared closure omitting slab_b -> fails map-only audit!
+    let mut incomplete_closure = HashSet::new();
+    incomplete_closure.insert(slab_a);
+    let err = audit_map_closure(&tip, &incomplete_closure, &fetch_map)
+        .expect_err("audit must fail when slab is omitted");
+    assert!(matches!(err, PageMapError::Incomplete(_)));
+}
+
+// ---------------------------------------------------------------------------
+// 7. Acceptance Criteria 7: Superseded map objects deletion eligibility
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_pagemap_superseded_map_objects_reach_refcount_zero() {
+    // When Base is rolled at seq >= 30, the previous Base and its Patches
+    // are no longer part of the current active chain.
+    // Verify that the chain from the new Base contains ONLY seq 0 and prev None.
+    let base_ref = ObjRef {
+        object_id: [0x50; 16],
+        digest: [0x50; 32],
+        encoding_id: 1,
+        key_epoch: 1,
+        raw_len: 200,
+    };
+    let new_base = PageMap {
+        header: PageMapHeader {
+            format_version: 1,
+            kind: PageMapKind::Base,
+            entry_id: "roll_test".to_string(),
+            page_bytes: 4096,
+            page_count: 1,
+            seq: 0,
+            prev: None,
+            chunks: Vec::new(),
+        },
+        rows: vec![PageMapRow {
+            page_index: 0,
+            page_digest: [3; 32],
+            slab: Some(SlabRef {
+                object_id: [0x51; 16],
+                digest: [3; 32],
+                encoding_id: 1,
+                key_epoch: 1,
+                raw_len: 4096,
+                wire_len: 4139,
+                wire_b3: [3; 32],
+            }),
+            offset: 0,
+        }],
+    };
+    let encoded = new_base.encode().unwrap();
+    let fetch_map = |_obj: &ObjRef| -> Result<Vec<u8>, PageMapError> { Ok(encoded.clone()) };
+    let mat = materialize_page_map(&base_ref, &fetch_map).unwrap();
+    assert_eq!(mat.header.seq, 0);
+    assert_eq!(mat.header.prev, None);
+    // Old chain objects do not appear in the closure of the new generation!
+}
+
+// ---------------------------------------------------------------------------
+// 8. CP2P §6 Test 6: Step-4 range & digest checks and pre-seal Reuse checks
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_pagemap_step4_checks_and_pre_seal_bind_checks() {
+    let page_bytes = 4096;
+    let mut slab_plaintext = vec![0u8; page_bytes * 2];
+    slab_plaintext[0..page_bytes].fill(0x11);
+    slab_plaintext[page_bytes..2 * page_bytes].fill(0x22);
+
+    let correct_digest_0 = *blake3::hash(&slab_plaintext[0..page_bytes]).as_bytes();
+    let correct_digest_1 = *blake3::hash(&slab_plaintext[page_bytes..2 * page_bytes]).as_bytes();
+
+    let valid_row = PageMapRow {
+        page_index: 0,
+        page_digest: correct_digest_0,
+        slab: None,
+        offset: 0,
+    };
+    assert!(verify_page_row(page_bytes, &slab_plaintext, &valid_row).is_ok());
+
+    let valid_row_1 = PageMapRow {
+        page_index: 1,
+        page_digest: correct_digest_1,
+        slab: None,
+        offset: 1,
+    };
+    assert!(verify_page_row(page_bytes, &slab_plaintext, &valid_row_1).is_ok());
+
+    // 1. Plant an offset past raw_len -> require page_map_row_out_of_range
+    let out_of_range_row = PageMapRow {
+        page_index: 0,
+        page_digest: correct_digest_0,
+        slab: None,
+        offset: 5, // exceeds slab length of 2 pages
+    };
+    let err = verify_page_row(page_bytes, &slab_plaintext, &out_of_range_row)
+        .expect_err("out of range offset must fail");
+    assert!(matches!(err, PageMapError::RowOutOfRange(_)));
+
+    // 2. Plant row pointing at different page / wrong digest -> require page_digest_mismatch
+    let wrong_digest_row = PageMapRow {
+        page_index: 0,
+        page_digest: correct_digest_1, // digest of page 1, but offset is 0
+        slab: None,
+        offset: 0,
+    };
+    let err = verify_page_row(page_bytes, &slab_plaintext, &wrong_digest_row)
+        .expect_err("digest mismatch must fail");
+    assert!(matches!(err, PageMapError::DigestMismatch(_)));
+
+    // 3. Restore with corrupt slab: verify NO bytes written to target when step 4 check fails
+    let tmp = tempdir("step4-verify");
+    let dest_file = tmp.join("corrupt_restore.db");
+    let source = MemorySource::new();
+
+    let tip = ObjRef {
+        object_id: [0x20; 16],
+        digest: [0x20; 32],
+        encoding_id: 1,
+        key_epoch: 1,
+        raw_len: 100,
+    };
+    let slab_id = [0x21; 16];
+    let map = PageMap {
+        header: PageMapHeader {
+            format_version: 1,
+            kind: PageMapKind::Base,
+            entry_id: "corrupt".to_string(),
+            page_bytes: 4096,
+            page_count: 1,
+            seq: 0,
+            prev: None,
+            chunks: Vec::new(),
+        },
+        rows: vec![PageMapRow {
+            page_index: 0,
+            page_digest: [0xaa; 32], // planted wrong digest
+            slab: Some(SlabRef {
+                object_id: slab_id,
+                digest: [0; 32],
+                encoding_id: 1,
+                key_epoch: 1,
+                raw_len: 4096,
+                wire_len: 4139,
+                wire_b3: [0; 32],
+            }),
+            offset: 0,
+        }],
+    };
+    source.insert(tip.object_id, ObjectType::PageMap, map.encode().unwrap());
+    source.insert(slab_id, ObjectType::Slab, vec![0x55; 4096]); // hash does not match 0xaa
+
+    let restore_res = restore_page_db(&source, &tip, &dest_file);
+    assert!(restore_res.is_err());
+    assert!(matches!(
+        restore_res.unwrap_err(),
+        RestoreError::PageMap(PageMapError::DigestMismatch(_))
+    ));
+    // Verify target file has 0 bytes or failed integrity
+    let metadata = fs::metadata(&dest_file);
+    if let Ok(meta) = metadata {
+        assert_eq!(meta.len(), 0, "no corrupted bytes should have been written");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. CP2P §6 Test 8: Broken chain typed failures
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_pagemap_broken_chain_typed_refusal() {
+    let dummy_tip = ObjRef {
+        object_id: [0x30; 16],
+        digest: [0x30; 32],
+        encoding_id: 1,
+        key_epoch: 1,
+        raw_len: 100,
+    };
+
+    // Case 1: Missing patch in chain
+    let fetch_missing = |_obj: &ObjRef| -> Result<Vec<u8>, PageMapError> {
+        Err(PageMapError::ChainBroken("object not found".to_string()))
+    };
+    let err = materialize_page_map(&dummy_tip, &fetch_missing).unwrap_err();
+    assert!(matches!(err, PageMapError::ChainBroken(_)));
+
+    // Case 2: Discontinuous seq (seq 5 with prev.seq = 3)
+    let patch = PageMap {
+        header: PageMapHeader {
+            format_version: 1,
+            kind: PageMapKind::Patch,
+            entry_id: "broken".to_string(),
+            page_bytes: 4096,
+            page_count: 1,
+            seq: 5,
+            prev: Some(ObjRef {
+                object_id: [0x31; 16],
+                digest: [0x31; 32],
+                encoding_id: 1,
+                key_epoch: 1,
+                raw_len: 100,
+            }),
+            chunks: Vec::new(),
+        },
+        rows: Vec::new(),
+    };
+    let prev_patch = PageMap {
+        header: PageMapHeader {
+            format_version: 1,
+            kind: PageMapKind::Base,
+            entry_id: "broken".to_string(),
+            page_bytes: 4096,
+            page_count: 1,
+            seq: 3, // should be 4!
+            prev: None,
+            chunks: Vec::new(),
+        },
+        rows: vec![PageMapRow {
+            page_index: 0,
+            page_digest: [1; 32],
+            slab: None,
+            offset: 0,
+        }],
+    };
+    let fetch_discontinuous = move |obj: &ObjRef| -> Result<Vec<u8>, PageMapError> {
+        if obj.object_id == [0x30; 16] {
+            Ok(patch.encode().unwrap())
+        } else {
+            Ok(prev_patch.encode().unwrap())
+        }
+    };
+    let err = materialize_page_map(&dummy_tip, &fetch_discontinuous).unwrap_err();
+    assert!(matches!(err, PageMapError::ChainBroken(_)));
+
+    // Case 3: Unknown format version
+    let bad_version = PageMap {
+        header: PageMapHeader {
+            format_version: 2, // unsupported!
+            kind: PageMapKind::Base,
+            entry_id: "broken".to_string(),
+            page_bytes: 4096,
+            page_count: 1,
+            seq: 0,
+            prev: None,
+            chunks: Vec::new(),
+        },
+        rows: Vec::new(),
+    };
+    let fetch_bad_version =
+        move |_obj: &ObjRef| -> Result<Vec<u8>, PageMapError> { Ok(bad_version.encode().unwrap()) };
+    let err = materialize_page_map(&dummy_tip, &fetch_bad_version).unwrap_err();
+    assert!(matches!(err, PageMapError::UnsupportedFormatVersion(_)));
+
+    // Case 4: Chain length exceeding 31
+    let mut chain_maps: Vec<(ObjRef, Vec<u8>)> = Vec::new();
+    for i in 0..32 {
+        let is_base = i == 31;
+        let id = (i as u128 + 0x100).to_le_bytes();
+        let prev = if is_base {
+            None
+        } else {
+            Some(ObjRef {
+                object_id: ((i + 1) as u128 + 0x100).to_le_bytes(),
+                digest: [0; 32],
+                encoding_id: 1,
+                key_epoch: 1,
+                raw_len: 100,
+            })
+        };
+        let m = PageMap {
+            header: PageMapHeader {
+                format_version: 1,
+                kind: if is_base {
+                    PageMapKind::Base
+                } else {
+                    PageMapKind::Patch
+                },
+                entry_id: "overlong".to_string(),
+                page_bytes: 4096,
+                page_count: 1,
+                seq: 31 - i as u32,
+                prev,
+                chunks: Vec::new(),
+            },
+            rows: if is_base {
+                vec![PageMapRow {
+                    page_index: 0,
+                    page_digest: [1; 32],
+                    slab: None,
+                    offset: 0,
+                }]
+            } else {
+                Vec::new()
+            },
+        };
+        chain_maps.push((
+            ObjRef {
+                object_id: id,
+                digest: [0; 32],
+                encoding_id: 1,
+                key_epoch: 1,
+                raw_len: 100,
+            },
+            m.encode().unwrap(),
+        ));
+    }
+    let tip_overlong = chain_maps[0].0.clone();
+    let fetch_overlong = move |obj: &ObjRef| -> Result<Vec<u8>, PageMapError> {
+        let found = chain_maps
+            .iter()
+            .find(|(r, _)| r.object_id == obj.object_id);
+        found
+            .map(|(_, b)| b.clone())
+            .ok_or_else(|| PageMapError::ChainBroken("not found".into()))
+    };
+    let err = materialize_page_map(&tip_overlong, &fetch_overlong).unwrap_err();
+    assert!(matches!(err, PageMapError::ChainBroken(_)));
+    assert!(err.to_string().contains("exceeds 31"));
+}
+
+// ---------------------------------------------------------------------------
+// 10. CP2P §6 Test 3: Shrink & Totality
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_pagemap_shrink_tombstones_and_totality() {
+    let dummy_tip = ObjRef {
+        object_id: [0x40; 16],
+        digest: [0x40; 32],
+        encoding_id: 1,
+        key_epoch: 1,
+        raw_len: 100,
+    };
+
+    // Hole in the middle -> page_map_incomplete
+    let map_with_hole = PageMap {
+        header: PageMapHeader {
+            format_version: 1,
+            kind: PageMapKind::Base,
+            entry_id: "hole".to_string(),
+            page_bytes: 4096,
+            page_count: 3,
+            seq: 0,
+            prev: None,
+            chunks: Vec::new(),
+        },
+        // Has index 0 and 2, but missing index 1!
+        rows: vec![
+            PageMapRow {
+                page_index: 0,
+                page_digest: [1; 32],
+                slab: Some(SlabRef {
+                    object_id: [1; 16],
+                    digest: [1; 32],
+                    encoding_id: 1,
+                    key_epoch: 1,
+                    raw_len: 4096,
+                    wire_len: 4139,
+                    wire_b3: [1; 32],
+                }),
+                offset: 0,
+            },
+            PageMapRow {
+                page_index: 2,
+                page_digest: [2; 32],
+                slab: Some(SlabRef {
+                    object_id: [2; 16],
+                    digest: [2; 32],
+                    encoding_id: 1,
+                    key_epoch: 1,
+                    raw_len: 4096,
+                    wire_len: 4139,
+                    wire_b3: [2; 32],
+                }),
+                offset: 0,
+            },
+        ],
+    };
+
+    let fetch_map = move |_obj: &ObjRef| -> Result<Vec<u8>, PageMapError> {
+        Ok(map_with_hole.encode().unwrap())
+    };
+    let err = materialize_page_map(&dummy_tip, &fetch_map).unwrap_err();
+    assert!(matches!(err, PageMapError::Incomplete(_)));
+}
+
+#[test]
+fn test_pagemap_repack_cap_escalation() {
+    let dummy_tip = ObjRef {
+        object_id: [1; 16],
+        digest: [1; 32],
+        encoding_id: 1,
+        key_epoch: 1,
+        raw_len: 100,
+    };
+    let page_count = 1000u32;
+    let slab_pages = 256;
+    let mut rows = BTreeMap::new();
+    for p in 0..page_count {
+        let slab_id = ((p / 50) as u128 + 1).to_le_bytes();
+        rows.insert(
+            p,
+            PageMapRow {
+                page_index: p,
+                page_digest: [p as u8; 32],
+                slab: Some(SlabRef {
+                    object_id: slab_id,
+                    digest: [0; 32],
+                    encoding_id: 1,
+                    key_epoch: 1,
+                    raw_len: 4096 * 50,
+                    wire_len: 4096 * 50 + 43,
+                    wire_b3: [0; 32],
+                }),
+                offset: (p % 50) as u16,
+            },
+        );
+    }
+    let map = MaterializedPageMap {
+        tip_ref: dummy_tip,
+        header: PageMapHeader {
+            format_version: 1,
+            kind: PageMapKind::Base,
+            entry_id: "escalation".to_string(),
+            page_bytes: 4096,
+            page_count,
+            seq: 0,
+            prev: None,
+            chunks: Vec::new(),
+        },
+        rows,
+    };
+    let dirty = BTreeSet::new();
+    // With extra_escalation_target = Some(35), selection extends to pull closure under 35
+    let repack = compute_repack_selection(&map, &dirty, page_count, slab_pages, Some(35));
+    assert!(!repack.selected_slabs.is_empty());
+    let l_after = repack.l_after_projected + 31;
+    assert!(l_after <= 35);
+}

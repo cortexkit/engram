@@ -1,11 +1,10 @@
-//! Report-only occupancy accounting for the manifest reference budget
-//! (`commit::MANIFEST_REFERENCE_BUDGET`).
+//! Report-only occupancy accounting for generation closure
+//! (`staging::GENERATION_CLOSURE_LIMIT`).
 //!
-//! The budget caps how many `DataRef`s one manifest may encode. For any entry
-//! that grows, steady-state references are rate x threshold, so spare capacity
+//! For any entry that grows, steady-state objects are rate x threshold, so spare capacity
 //! is headroom in a growth RATE, not a buffer against variance: a static
 //! quantity divided by an unmodelled rate is a deadline, not a buffer. This
-//! module therefore reports occupancy as a horizon — days until the budget is
+//! module therefore reports occupancy as a horizon — days until the limit is
 //! exhausted at the measured growth rate — and never as a bare count alone.
 //!
 //! Two honesty rules shape everything below:
@@ -14,10 +13,10 @@
 //!   accounting existed has UNKNOWN occupancy, which must never render as a
 //!   measured zero, and a horizon that cannot be computed must never render
 //!   as unlimited headroom.
-//! - The samples are counts taken from the SEALED manifest body at capture
+//! - The samples are counts taken from the sealed generation closure at capture
 //!   time, not the planning-time projection. A projection presented as a
 //!   measurement is the defect this surface exists to prevent; the projection
-//!   already has its own surface (the planning-time refusal error).
+//!   already has its own surface (the capture-gating closure projection).
 
 use std::collections::BTreeMap;
 
@@ -39,7 +38,7 @@ const SECONDS_PER_DAY: f64 = 86_400.0;
 
 /// Whether the budget horizon is a countdown, a measured non-event, or
 /// genuinely not computable yet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum HorizonState {
     /// Fewer than two measured samples in the window (or a zero-length
     /// interval between them). This is NOT infinite headroom: the growth
@@ -234,6 +233,139 @@ pub fn classify(samples: &[ReferenceSample], budget: u64) -> ReferenceBudgetRepo
     }
 }
 
+/// Durable facts for one generation's closure, ordered by capture time.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GenerationClosureSample {
+    pub captured_at: u64,
+    pub closure_objects: Option<u64>,
+    pub entry_objects: Option<BTreeMap<String, u64>>,
+}
+
+/// One named consumer of the closure limit in the latest measured generation.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ClosureEntryConsumption {
+    pub entry_id: String,
+    pub objects: u64,
+    pub growth_per_day: Option<f64>,
+    pub days_to_budget: Option<f64>,
+    pub horizon: HorizonState,
+}
+
+/// The values safe to render on `backup.status.generationClosure` (C4, A10).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct GenerationClosureReport {
+    pub limit: u64,
+    pub used: Option<u64>,
+    pub spare: Option<u64>,
+    pub growth_per_day: Option<f64>,
+    pub days_to_budget: Option<f64>,
+    pub horizon: HorizonState,
+    pub sample_count: usize,
+    pub top_consumers: Vec<ClosureEntryConsumption>,
+}
+
+impl GenerationClosureReport {
+    pub fn unmeasured(limit: u64) -> Self {
+        Self {
+            limit,
+            used: None,
+            spare: None,
+            growth_per_day: None,
+            days_to_budget: None,
+            horizon: HorizonState::Unknown,
+            sample_count: 0,
+            top_consumers: Vec::new(),
+        }
+    }
+}
+
+/// Classify the generation closure occupancy of the newest measured generation.
+///
+/// Follows the same honesty rules: unmeasured occupancy renders `Unknown` (never 0),
+/// uncomputable horizon renders `Unknown` (never unlimited headroom).
+pub fn classify_generation_closure(
+    samples: &[GenerationClosureSample],
+    limit: u64,
+) -> GenerationClosureReport {
+    let measured: Vec<&GenerationClosureSample> = samples
+        .iter()
+        .filter(|sample| sample.closure_objects.is_some())
+        .collect();
+    let Some(latest) = measured.last() else {
+        return GenerationClosureReport::unmeasured(limit);
+    };
+    let used = latest
+        .closure_objects
+        .expect("filtered to measured samples");
+    let spare = limit.saturating_sub(used);
+
+    let window = &measured[measured.len().saturating_sub(RATE_WINDOW_SAMPLES)..];
+    let fleet_rate = if window.len() < 2 {
+        None
+    } else {
+        let first = window[0];
+        rate_per_day(
+            first.captured_at,
+            first.closure_objects.expect("filtered to measured samples"),
+            latest.captured_at,
+            used,
+        )
+    };
+    let (days_to_budget, horizon) = horizon_for(spare, fleet_rate);
+
+    let top_consumers = if let Some(entries) = &latest.entry_objects {
+        let proj = crate::staging::generation_closure_over_cap(entries).unwrap_or_else(|err| {
+            crate::staging::GenerationClosureProjection {
+                used: err.used,
+                limit: err.limit,
+                top_consumers: err.top_consumers,
+            }
+        });
+        proj.top_consumers
+            .into_iter()
+            .map(|consumer| {
+                let history: Vec<(u64, u64)> = window
+                    .iter()
+                    .filter_map(|sample| {
+                        sample
+                            .entry_objects
+                            .as_ref()
+                            .and_then(|e| e.get(&consumer.entry_id))
+                            .map(|count| (sample.captured_at, *count))
+                    })
+                    .collect();
+                let entry_rate = if history.len() < 2 {
+                    None
+                } else {
+                    let (first_at, first_objs) = history[0];
+                    let (last_at, last_objs) = history[history.len() - 1];
+                    rate_per_day(first_at, first_objs, last_at, last_objs)
+                };
+                let (entry_days, entry_horizon) = horizon_for(spare, entry_rate);
+                ClosureEntryConsumption {
+                    entry_id: consumer.entry_id,
+                    objects: consumer.objects,
+                    growth_per_day: entry_rate,
+                    days_to_budget: entry_days,
+                    horizon: entry_horizon,
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    GenerationClosureReport {
+        limit,
+        used: Some(used),
+        spare: Some(spare),
+        growth_per_day: fleet_rate,
+        days_to_budget,
+        horizon,
+        sample_count: measured.len(),
+        top_consumers,
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,6 +540,66 @@ mod tests {
         let report = classify(&samples, 60_000);
         assert_eq!(report.sample_count, 101);
         // Window covers days 93..=100: flat until day 99, then +10k in a day.
+        // Window covers days 93..=100: flat until day 99, then +10k in a day.
         assert_eq!(report.growth_per_day, Some(10_000.0 / 7.0));
+    }
+
+    fn closure_sample(at: u64, objects: u64) -> GenerationClosureSample {
+        GenerationClosureSample {
+            captured_at: at,
+            closure_objects: Some(objects),
+            entry_objects: None,
+        }
+    }
+
+    #[test]
+    fn generation_closure_unknown_horizon_when_unmeasured() {
+        let empty = GenerationClosureSample {
+            captured_at: 0,
+            closure_objects: None,
+            entry_objects: None,
+        };
+        let report = classify_generation_closure(&[empty], 65_536);
+        assert_eq!(report.used, None);
+        assert_eq!(report.horizon, HorizonState::Unknown);
+        assert_eq!(report.days_to_budget, None);
+        assert_eq!(report.horizon.as_str(), "unknown");
+    }
+
+    #[test]
+    fn generation_closure_not_growing_horizon() {
+        let samples = [closure_sample(0, 40_000), closure_sample(DAY, 35_000)];
+        let report = classify_generation_closure(&samples, 65_536);
+        assert_eq!(report.used, Some(35_000));
+        assert_eq!(report.horizon, HorizonState::NotGrowing);
+        assert_eq!(report.days_to_budget, None);
+        assert_eq!(report.horizon.as_str(), "notGrowing");
+    }
+
+    #[test]
+    fn generation_closure_counting_down_horizon() {
+        let samples = [closure_sample(0, 40_000), closure_sample(DAY, 50_000)];
+        let report = classify_generation_closure(&samples, 65_536);
+        assert_eq!(report.used, Some(50_000));
+        assert_eq!(report.horizon, HorizonState::CountingDown);
+        assert_eq!(report.horizon.as_str(), "countingDown");
+        assert!(report.days_to_budget.is_some());
+    }
+
+    #[test]
+    fn generation_closure_top_consumers_calls_projection() {
+        let mut entries = BTreeMap::new();
+        entries.insert("broca".to_string(), 32_000);
+        entries.insert("claustrum".to_string(), 10_000);
+        let sample = GenerationClosureSample {
+            captured_at: 0,
+            closure_objects: Some(42_000),
+            entry_objects: Some(entries),
+        };
+        let report = classify_generation_closure(&[sample], 65_536);
+        assert_eq!(report.used, Some(42_000));
+        assert_eq!(report.top_consumers.len(), 2);
+        assert_eq!(report.top_consumers[0].entry_id, "broca");
+        assert_eq!(report.top_consumers[0].objects, 32_000);
     }
 }

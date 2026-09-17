@@ -26,15 +26,6 @@ pub const CTX_ENTRIES: &str = "engram/v1/entries";
 pub const CTX_ROOT_LEAF: &str = "engram/v1/state-root/leaf";
 pub const CTX_ROOT_NODE: &str = "engram/v1/state-root/node";
 
-/// Fleet-wide cap on manifest data references selected during capture planning.
-///
-/// A whole-object reference occupies 62 canonical bytes, including its `DataRef`
-/// tag. At 60,000 references that is about 3.55 MiB of mostly incompressible
-/// identity material inside a 16 MiB manifest wire cap. Keeping the reference
-/// budget below one quarter of the wire cap leaves the rest for item metadata,
-/// non-PageDb entries, compression overhead, and fleet growth.
-pub const MANIFEST_REFERENCE_BUDGET: usize = 60_000;
-
 /// §6.0: the universal commit reference.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitRef {
