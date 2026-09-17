@@ -304,85 +304,13 @@ pub struct CaptureRoots<'a> {
     config_home: Option<&'a Path>,
 }
 
-/// The v2 fleet-wide admission limit on total closure objects per generation (CP2P §3).
-pub const GENERATION_CLOSURE_LIMIT: u64 = 65_536;
-
-/// How many top consumers `backup.status.generationClosure` and the refusal render.
-pub const GENERATION_CLOSURE_TOP_CONSUMERS: usize = 5;
-
-/// One named consumer in a generation closure projection.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ClosureConsumer {
-    pub entry_id: String,
-    pub objects: u64,
-}
-
-/// Fleet-wide projection of generation closure occupancy against the 65,536 limit.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct GenerationClosureProjection {
-    pub used: u64,
-    pub limit: u64,
-    pub top_consumers: Vec<ClosureConsumer>,
-}
-
-/// Typed refusal emitted when a generation's projected closure exceeds 65,536 objects (CP2P §3).
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("generation_closure_over_cap: projected {used} objects exceed limit {limit} ({detail})")]
-pub struct GenerationClosureOverCap {
-    pub used: u64,
-    pub limit: u64,
-    pub top_consumers: Vec<ClosureConsumer>,
-    pub detail: String,
-}
-
-/// Project the total closure count across all entries against the 65,536 limit.
-///
-/// This is the single projection function gating capture and driving
-/// `backup.status.generationClosure` (CP2P §3, C4, A10).
-pub fn generation_closure_over_cap(
-    entries: &BTreeMap<String, u64>,
-) -> Result<GenerationClosureProjection, GenerationClosureOverCap> {
-    let used: u64 = entries.values().copied().sum();
-    let limit = GENERATION_CLOSURE_LIMIT;
-    let mut ranked: Vec<ClosureConsumer> = entries
-        .iter()
-        .map(|(entry_id, &objects)| ClosureConsumer {
-            entry_id: entry_id.clone(),
-            objects,
-        })
-        .collect();
-    ranked.sort_by(|a, b| {
-        b.objects
-            .cmp(&a.objects)
-            .then_with(|| a.entry_id.cmp(&b.entry_id))
-    });
-    ranked.truncate(GENERATION_CLOSURE_TOP_CONSUMERS);
-
-    let projection = GenerationClosureProjection {
-        used,
-        limit,
-        top_consumers: ranked,
-    };
-
-    if used > limit {
-        let mut details = Vec::new();
-        for consumer in &projection.top_consumers {
-            details.push(format!(
-                "{}: {} objects",
-                consumer.entry_id, consumer.objects
-            ));
-        }
-        let detail = details.join(", ");
-        Err(GenerationClosureOverCap {
-            used,
-            limit,
-            top_consumers: projection.top_consumers,
-            detail,
-        })
-    } else {
-        Ok(projection)
-    }
-}
+// The generation closure limit, projection and typed refusal live in
+// `reference_budget` (compiled without the client feature, since the worker
+// renders the same projection); re-exported here for the capture path.
+pub use crate::reference_budget::{
+    generation_closure_over_cap, ClosureConsumer, GenerationClosureOverCap,
+    GenerationClosureProjection, GENERATION_CLOSURE_LIMIT, GENERATION_CLOSURE_TOP_CONSUMERS,
+};
 
 impl<'a> CaptureRoots<'a> {
     pub fn new(data: &'a Path, config_home: Option<&'a Path>) -> Self {
