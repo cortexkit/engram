@@ -203,6 +203,7 @@ fn run_map_chain_schedule<S: AccountRows>(rows: &mut S) {
             used_bytes: total,
             quota_bytes: 100_000,
             current_rank: 2,
+            ..Registers::default()
         }),
     ]);
     for object in [&old_base, &old_patch] {
@@ -248,13 +249,35 @@ fn run_map_chain_schedule<S: AccountRows>(rows: &mut S) {
     checkpoints.push(("delete_execute", rows.registers().unwrap().used_bytes));
 
     let before_base_confirm = rows.registers().unwrap().used_bytes;
-    rows.apply(&confirm_delete(rows, old_base.object_id, 11).unwrap())
-        .unwrap();
+    rows.apply(
+        &confirm_delete(
+            rows,
+            &rows
+                .delete_claim(&old_base.object_id)
+                .unwrap()
+                .unwrap()
+                .token,
+            11,
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let after_base_confirm = rows.registers().unwrap().used_bytes;
     assert_eq!(before_base_confirm - after_base_confirm, old_base.wire_len);
     let before_patch_confirm = after_base_confirm;
-    rows.apply(&confirm_delete(rows, old_patch.object_id, 12).unwrap())
-        .unwrap();
+    rows.apply(
+        &confirm_delete(
+            rows,
+            &rows
+                .delete_claim(&old_patch.object_id)
+                .unwrap()
+                .unwrap()
+                .token,
+            12,
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let after_patch_confirm = rows.registers().unwrap().used_bytes;
     assert_eq!(
         before_patch_confirm - after_patch_confirm,
@@ -308,6 +331,8 @@ fn run_random_reconstruction_sequences<S: AccountRows>(
     rows: &mut S,
     scenario_seed: u64,
 ) -> Vec<(u64, u64)> {
+    rows.apply(&[Effect::UpdateRegisters(Registers::default())])
+        .unwrap();
     let mut random = scenario_seed;
     let mut reconstruction = ReconstructionState::begin([]);
     let mut admitted_ids = Vec::new();
@@ -359,6 +384,7 @@ fn run_random_reconstruction_sequences<S: AccountRows>(
                     used_bytes,
                     quota_bytes: u64::MAX,
                     current_rank: 0,
+                    ..rows.registers().unwrap()
                 }),
             ])
             .unwrap();
@@ -377,8 +403,15 @@ fn run_random_reconstruction_sequences<S: AccountRows>(
             let index = random as usize % claimed.len();
             let object_id = claimed.swap_remove(index);
             let wire_len = rows.object(&object_id).unwrap().unwrap().wire_len;
-            rows.apply(&confirm_delete(rows, object_id, step + 100).unwrap())
-                .unwrap();
+            rows.apply(
+                &confirm_delete(
+                    rows,
+                    &rows.delete_claim(&object_id).unwrap().unwrap().token,
+                    step + 100,
+                )
+                .unwrap(),
+            )
+            .unwrap();
             used_bytes -= wire_len;
         } else if !claimable.is_empty() {
             let index = random as usize % claimable.len();

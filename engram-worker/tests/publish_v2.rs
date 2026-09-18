@@ -181,6 +181,7 @@ fn seed_registers<S: AccountRows>(rows: &mut S) {
         used_bytes: 0,
         quota_bytes: 1_000_000,
         current_rank: 0,
+        ..Registers::default()
     })])
     .unwrap();
 }
@@ -1032,6 +1033,7 @@ fn publish_reserve_and_claim_guards_are_pinned() {
             used_bytes: u64::MAX,
             quota_bytes: u64::MAX,
             current_rank: 0,
+            ..Registers::default()
         })])
         .unwrap();
     assert!(matches!(

@@ -98,6 +98,7 @@ fn delete_candidate(state: ObjectState, refcount: u64, unreferenced_since: Optio
             used_bytes: 10,
             quota_bytes: 100,
             current_rank: 0,
+            ..Registers::default()
         }),
     ])
     .unwrap();
@@ -164,6 +165,7 @@ fn page_map_chain_retires_and_quota_moves_only_at_delete_confirm() {
             used_bytes: total_wire,
             quota_bytes: 10_000,
             current_rank: 2,
+            ..Registers::default()
         }),
     ])
     .unwrap();
@@ -192,8 +194,10 @@ fn page_map_chain_retires_and_quota_moves_only_at_delete_confirm() {
     used_after_each_step.push(rows.registers().unwrap().used_bytes);
 
     for id in ids.iter() {
-        rows.apply(&confirm_delete(&rows, *id, 11).unwrap())
-            .unwrap();
+        rows.apply(
+            &confirm_delete(&rows, &rows.delete_claim(id).unwrap().unwrap().token, 11).unwrap(),
+        )
+        .unwrap();
     }
     used_after_each_step.push(rows.registers().unwrap().used_bytes);
     // Intent revoke also performs only external idempotent I/O.
@@ -257,6 +261,7 @@ fn quota_and_reclamation_guards_cover_independent_refusal_arms() {
             used_bytes: 9,
             quota_bytes: 100,
             current_rank: 0,
+            ..Registers::default()
         })])
         .unwrap();
     assert!(assert_quota_invariant(&wrong_quota, &IdSet::new(vec![[41; 16]]).unwrap()).is_err());
@@ -292,11 +297,27 @@ fn quota_and_reclamation_guards_cover_independent_refusal_arms() {
         .apply(&[Effect::InsertDelete(DeleteRow {
             object_id: [41; 16],
             scheduled_at: 10,
+            token: engram_core::cloud::rows::DeleteToken {
+                object_id: [41; 16],
+                wire_b3: [0; 32],
+                account_generation: 0,
+                episode_seq: 1,
+            },
         })])
         .unwrap();
-    assert!(confirm_delete(&wrong_state, [41; 16], 11).is_err());
+    assert!(confirm_delete(
+        &wrong_state,
+        &wrong_state.delete_claim(&[41; 16]).unwrap().unwrap().token,
+        11
+    )
+    .is_err());
     let missing_token = delete_candidate(ObjectState::DeletePending, 0, Some(0));
-    assert!(confirm_delete(&missing_token, [41; 16], 11).is_err());
+    assert!(confirm_delete(
+        &missing_token,
+        &wrong_state.delete_claim(&[41; 16]).unwrap().unwrap().token,
+        11
+    )
+    .is_err());
 }
 
 #[test]
@@ -313,4 +334,40 @@ fn demotion_uses_strict_pin_expiry_and_decrements_support() {
             0
         );
     }
+}
+
+#[test]
+fn delete_episodes_reject_stale_reused_and_cross_account_tokens() {
+    let mut rows = delete_candidate(ObjectState::Live, 0, Some(0));
+    rows.apply(&claim_delete(&rows, [41; 16], 10).unwrap())
+        .unwrap();
+    let first = rows.delete_claim(&[41; 16]).unwrap().unwrap().token;
+    assert_eq!(first.episode_seq, 1);
+    assert!(claim_delete(&rows, [41; 16], 10).is_err());
+    let mut forged = first.clone();
+    forged.account_generation += 1;
+    assert!(confirm_delete(&rows, &forged, 11).is_err());
+    forged = first.clone();
+    forged.wire_b3[0] ^= 1;
+    assert!(confirm_delete(&rows, &forged, 11).is_err());
+    rows.apply(&confirm_delete(&rows, &first, 11).unwrap())
+        .unwrap();
+    assert!(confirm_delete(&rows, &first, 12).is_err());
+    rows.apply(&[
+        Effect::UpdateObjectState {
+            id: [41; 16],
+            state: ObjectState::Live,
+        },
+        Effect::UpdateRegisters(Registers {
+            used_bytes: 10,
+            ..rows.registers().unwrap()
+        }),
+    ])
+    .unwrap();
+    rows.apply(&claim_delete(&rows, [41; 16], 12).unwrap())
+        .unwrap();
+    let second = rows.delete_claim(&[41; 16]).unwrap().unwrap().token;
+    assert_eq!(second.episode_seq, 2);
+    assert!(confirm_delete(&rows, &first, 13).is_err());
+    assert!(confirm_delete(&rows, &second, 13).is_ok());
 }

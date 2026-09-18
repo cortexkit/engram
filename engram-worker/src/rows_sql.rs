@@ -1093,6 +1093,8 @@ struct V2TaskSqlRow {
 
 #[derive(Debug, Clone, Deserialize)]
 struct V2RegistersSqlRow {
+    account_generation: i64,
+    delete_episode_seq: i64,
     used_bytes: i64,
     quota_bytes: i64,
     current_rank: i64,
@@ -1198,6 +1200,7 @@ struct V2DeleteSqlRow {
     #[serde(with = "serde_bytes")]
     object_id: Vec<u8>,
     scheduled_at: i64,
+    token: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1430,7 +1433,7 @@ impl<B: SqlBackend> SqlRows<B> {
             "CREATE TABLE IF NOT EXISTS v2_journal (device BLOB NOT NULL, seq INTEGER NOT NULL, object_id BLOB NOT NULL, kind INTEGER NOT NULL, body_hash BLOB NOT NULL, PRIMARY KEY(device, seq))",
             "CREATE TABLE IF NOT EXISTS v2_staged_settlements (pub_id BLOB PRIMARY KEY, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, staged_at INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_tasks (kind INTEGER PRIMARY KEY, cursor TEXT, deadline INTEGER NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS v2_registers (id INTEGER PRIMARY KEY CHECK(id = 1), used_bytes INTEGER NOT NULL, quota_bytes INTEGER NOT NULL, current_rank INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_registers (id INTEGER PRIMARY KEY CHECK(id = 1), used_bytes INTEGER NOT NULL, quota_bytes INTEGER NOT NULL, current_rank INTEGER NOT NULL, account_generation INTEGER NOT NULL, delete_episode_seq INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_generations (device BLOB NOT NULL, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, commit_hash BLOB NOT NULL, parent_manifest_id BLOB, published_at INTEGER NOT NULL, key_epoch INTEGER NOT NULL, state INTEGER NOT NULL, cursor TEXT, retire_after INTEGER, PRIMARY KEY(device, rank))",
             "CREATE INDEX IF NOT EXISTS v2_generations_manifest ON v2_generations(manifest_id, device, rank)",
             "CREATE TABLE IF NOT EXISTS v2_generation_entries (device BLOB NOT NULL, rank INTEGER NOT NULL, entry_pseudonym BLOB NOT NULL, disposition INTEGER NOT NULL, object_count INTEGER NOT NULL, entry_state INTEGER NOT NULL, state_at INTEGER, cursor TEXT, PRIMARY KEY(device, rank, entry_pseudonym))",
@@ -1446,7 +1449,7 @@ impl<B: SqlBackend> SqlRows<B> {
             "CREATE TABLE IF NOT EXISTS v2_support (device BLOB NOT NULL, rank INTEGER NOT NULL, object_id BLOB NOT NULL, active_entries INTEGER NOT NULL, PRIMARY KEY(device, rank, object_id))",
             "CREATE INDEX IF NOT EXISTS v2_support_object ON v2_support(object_id, device, rank)",
             "CREATE TABLE IF NOT EXISTS v2_entry_support (device BLOB NOT NULL, rank INTEGER NOT NULL, entry_pseudonym BLOB NOT NULL, object_id BLOB NOT NULL, PRIMARY KEY(device, rank, entry_pseudonym, object_id))",
-            "CREATE TABLE IF NOT EXISTS v2_deletes (object_id BLOB PRIMARY KEY, scheduled_at INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_deletes (object_id BLOB PRIMARY KEY, scheduled_at INTEGER NOT NULL, token TEXT NOT NULL)",
         ];
         for statement in SCHEMA {
             self.counting
@@ -1521,11 +1524,11 @@ impl<B: SqlBackend> SqlRows<B> {
             Effect::UpdateSupportActiveEntries { dev, rank, id, delta } => ("UPDATE v2_support SET active_entries=max(0,active_entries+?) WHERE device=? AND rank=? AND object_id=?", vec![SqlParam::Integer(*delta), SqlParam::Blob(dev.to_vec()), SqlParam::Integer(*rank as i64), SqlParam::Blob(id.to_vec())]),
             Effect::RecordNonce { nonce, seen_at } => ("INSERT OR REPLACE INTO v2_nonces (nonce,seen_at) VALUES (?,?)", vec![SqlParam::Blob(nonce.to_vec()), SqlParam::Integer(*seen_at as i64)]),
             Effect::RecordRate { key, timestamp } => ("INSERT INTO v2_rates (rate_key,timestamp) VALUES (?,?)", vec![SqlParam::Text(key.key.clone()), SqlParam::Integer(*timestamp as i64)]),
-            Effect::UpdateRegisters(row) => ("INSERT OR REPLACE INTO v2_registers (id,used_bytes,quota_bytes,current_rank) VALUES (1,?,?,?)", vec![SqlParam::Integer(row.used_bytes as i64), SqlParam::Integer(row.quota_bytes as i64), SqlParam::Integer(row.current_rank as i64)]),
+            Effect::UpdateRegisters(row) => ("INSERT OR REPLACE INTO v2_registers (id,used_bytes,quota_bytes,current_rank,account_generation,delete_episode_seq) VALUES (1,?,?,?,?,?)", vec![SqlParam::Integer(row.used_bytes as i64), SqlParam::Integer(row.quota_bytes as i64), SqlParam::Integer(row.current_rank as i64), SqlParam::Integer(row.account_generation as i64), SqlParam::Integer(row.delete_episode_seq as i64)]),
             Effect::UpdateRoster(_) => unreachable!("handled above"),
             Effect::SetSessionReseedUnacked(value) => ("INSERT OR REPLACE INTO v2_session_meta (id,reseed_unacked) VALUES (1,?)", vec![SqlParam::Integer(i64::from(*value))]),
             Effect::UpsertSessionWatermark(row) => ("INSERT OR REPLACE INTO v2_session_watermarks (session_ref,watermark) VALUES (?,?)", vec![SqlParam::Blob(row.session_ref.to_vec()), SqlParam::Integer(row.watermark as i64)]),
-            Effect::InsertDelete(row) => ("INSERT OR REPLACE INTO v2_deletes (object_id,scheduled_at) VALUES (?,?)", vec![SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.scheduled_at as i64)]),
+            Effect::InsertDelete(row) => ("INSERT OR REPLACE INTO v2_deletes (object_id,scheduled_at,token) VALUES (?,?,?)", vec![SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.scheduled_at as i64), SqlParam::Text(serde_json::to_string(&row.token).map_err(|e| RowsError::InvalidInput(e.to_string()))?)]),
             Effect::RemoveDelete(id) => ("DELETE FROM v2_deletes WHERE object_id=?", vec![SqlParam::Blob(id.to_vec())]),
             Effect::RecordRetired(row) => ("INSERT OR REPLACE INTO v2_retired (object_id,retired_at) VALUES (?,?)", vec![SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.retired_at as i64)]),
             Effect::SetTask(row) => ("INSERT OR REPLACE INTO v2_tasks (kind,cursor,deadline) VALUES (?,?,?)", vec![SqlParam::Integer(task_kind_code(row.kind)), row.cursor.clone().map_or(SqlParam::Null, SqlParam::Text), SqlParam::Integer(row.deadline as i64)]),
@@ -2004,13 +2007,15 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         let rows = self
             .counting
             .query_typed::<V2RegistersSqlRow>(
-                "SELECT used_bytes, quota_bytes, current_rank FROM v2_registers WHERE id = 1",
+                "SELECT used_bytes, quota_bytes, current_rank, account_generation, delete_episode_seq FROM v2_registers WHERE id = 1",
                 &[],
             )
             .map_err(RowsError::Storage)?;
         if let Some(row) = rows.first() {
             let row = row.deref();
             return Ok(Registers {
+                account_generation: row.account_generation as u64,
+                delete_episode_seq: row.delete_episode_seq as u64,
                 used_bytes: row.used_bytes as u64,
                 quota_bytes: row.quota_bytes as u64,
                 current_rank: row.current_rank as u64,
@@ -2302,11 +2307,31 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         Page::new(decoded, next)
     }
 
+    fn delete_claim(&self, id: &ObjectId) -> R<Option<DeleteRow>> {
+        let rows = self
+            .counting
+            .query_typed::<V2DeleteSqlRow>(
+                "SELECT object_id,scheduled_at,token FROM v2_deletes WHERE object_id=?",
+                &[SqlParam::Blob(id.to_vec())],
+            )
+            .map_err(RowsError::Storage)?;
+        rows.first()
+            .map(|row| {
+                Ok(DeleteRow {
+                    object_id: fixed(row.object_id.clone(), "object_id")?,
+                    scheduled_at: row.scheduled_at as u64,
+                    token: serde_json::from_str(&row.deref().token)
+                        .map_err(|e| RowsError::Storage(e.to_string()))?,
+                })
+            })
+            .transpose()
+    }
+
     fn pending_deletes(&self, after: Option<Cursor>) -> R<Page<DeleteRow>> {
         let after = cursor_blob::<16>(after)?;
         let (sql, params) = match after {
-            Some(id) => ("SELECT object_id,scheduled_at FROM v2_deletes WHERE object_id>? ORDER BY object_id LIMIT 256", vec![SqlParam::Blob(id.to_vec())]),
-            None => ("SELECT object_id,scheduled_at FROM v2_deletes ORDER BY object_id LIMIT 256", Vec::new()),
+            Some(id) => ("SELECT object_id,scheduled_at,token FROM v2_deletes WHERE object_id>? ORDER BY object_id LIMIT 256", vec![SqlParam::Blob(id.to_vec())]),
+            None => ("SELECT object_id,scheduled_at,token FROM v2_deletes ORDER BY object_id LIMIT 256", Vec::new()),
         };
         let rows = self
             .counting
@@ -2318,6 +2343,8 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 Ok(DeleteRow {
                     object_id: fixed(row.object_id.clone(), "object_id")?,
                     scheduled_at: row.scheduled_at as u64,
+                    token: serde_json::from_str(&row.deref().token)
+                        .map_err(|e| RowsError::Storage(e.to_string()))?,
                 })
             })
             .collect::<R<Vec<_>>>()?;

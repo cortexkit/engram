@@ -152,6 +152,7 @@ fn mem_rows_reservation_and_registers() {
             used_bytes: 10_000,
             quota_bytes: 100_000,
             current_rank: 5,
+            ..Registers::default()
         })])
         .unwrap();
     assert_eq!(store.registers().unwrap().used_bytes, 10_000);

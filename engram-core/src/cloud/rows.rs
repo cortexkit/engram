@@ -324,6 +324,8 @@ pub struct RateKey {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Registers {
+    pub account_generation: u64,
+    pub delete_episode_seq: u64,
     pub used_bytes: u64,
     pub quota_bytes: u64,
     pub current_rank: u64,
@@ -386,10 +388,19 @@ pub struct Retention {
     pub keep_days: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DeleteToken {
+    pub object_id: ObjectId,
+    pub wire_b3: [u8; 32],
+    pub account_generation: u64,
+    pub episode_seq: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeleteRow {
     pub object_id: ObjectId,
     pub scheduled_at: u64,
+    pub token: DeleteToken,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -555,6 +566,7 @@ pub trait AccountRows {
         after: Option<Cursor>,
     ) -> R<Page<GenerationEntryRow>>;
     fn unreferenced_objects(&self, older_than: u64, after: Option<Cursor>) -> R<Page<ObjectId>>;
+    fn delete_claim(&self, id: &ObjectId) -> R<Option<DeleteRow>>;
     fn pending_deletes(&self, after: Option<Cursor>) -> R<Page<DeleteRow>>;
     fn expired_nonces(&self, now: u64, after: Option<Cursor>) -> R<Page<Nonce>>;
 
@@ -981,6 +993,10 @@ impl AccountRows for MemRows {
             .take(PAGE_CAP)
             .collect();
         Page::new(rows, None)
+    }
+
+    fn delete_claim(&self, id: &ObjectId) -> R<Option<DeleteRow>> {
+        Ok(self.deletes.get(id).cloned())
     }
 
     fn pending_deletes(&self, _after: Option<Cursor>) -> R<Page<DeleteRow>> {

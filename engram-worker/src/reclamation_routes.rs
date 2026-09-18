@@ -24,7 +24,7 @@ enum ReclamationRequest {
         now_ms: u64,
     },
     DeleteExecute {
-        object_id: ObjectId,
+        token: engram_core::cloud::rows::DeleteToken,
         now_ms: u64,
     },
     GenerationDelete {
@@ -169,7 +169,12 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         ReclamationRequest::ReconstructionReclaim { object_id, now_ms } => {
             reclaim_after_reconstruction(rows, object_id, now_ms).map_err(reconstruction_rows_error)
         }
-        ReclamationRequest::DeleteExecute { object_id, now_ms } => {
+        ReclamationRequest::DeleteExecute { token, now_ms } => {
+            let effects = match confirm_delete(rows, &token, now_ms) {
+                Ok(effects) => effects,
+                Err(error) => return Some(typed_error(409, &error.to_string())),
+            };
+            let object_id = token.object_id;
             let account = req
                 .path()
                 .trim_matches('/')
@@ -186,7 +191,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 return Some(Err(error));
             }
             match bucket.head(&key).await {
-                Ok(None) => confirm_delete(rows, object_id, now_ms),
+                Ok(None) => Ok(effects),
                 Ok(Some(_)) => return Some(typed_error(409, "r2_delete_not_confirmed")),
                 Err(error) => return Some(Err(error)),
             }
@@ -197,8 +202,14 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Err(rows_sql::RowsError::Conflict(code)) => return Some(typed_error(409, &code)),
         Err(error) => return Some(typed_error(409, &error.to_string())),
     };
+    let delete_token = effects.iter().find_map(|effect| match effect {
+        rows_sql::Effect::InsertDelete(row) => Some(row.token.clone()),
+        _ => None,
+    });
     Some(match apply_effects(rows, account_do, effects).await {
-        Ok(()) => Response::from_json(&serde_json::json!({"applied":true})),
+        Ok(()) => {
+            Response::from_json(&serde_json::json!({"applied":true, "delete_token":delete_token}))
+        }
         Err(error) => Response::error(error.to_string(), 500),
     })
 }

@@ -142,9 +142,15 @@ pub fn claim_delete<S: AccountRows>(
     let object = rows
         .object(&object_id)?
         .ok_or_else(|| RowsError::NotFound("object".into()))?;
+    if rows.task(TaskKind::Freeze)?.is_some() {
+        return Err(RowsError::Conflict("reclamation_frozen".into()));
+    }
+    if rows.delete_claim(&object_id)?.is_some() {
+        return Err(RowsError::Conflict("delete_already_claimed".into()));
+    }
     if !matches!(
         object.state,
-        ObjectState::Live | ObjectState::ProtectedUnknown
+        ObjectState::Live | ObjectState::ProtectedUnknown | ObjectState::DeletePending
     ) || object.refcount != 0
         || object
             .unreferenced_since
@@ -160,7 +166,20 @@ pub fn claim_delete<S: AccountRows>(
             return Err(RowsError::Conflict("object_generation_pinned".into()));
         }
     }
+    let mut registers = rows.registers()?;
+    registers.delete_episode_seq = registers
+        .delete_episode_seq
+        .checked_add(1)
+        .filter(|seq| *seq <= i64::MAX as u64)
+        .ok_or_else(|| RowsError::Conflict("delete_episode_exhausted".into()))?;
+    let token = crate::cloud::rows::DeleteToken {
+        object_id,
+        wire_b3: object.wire_b3,
+        account_generation: registers.account_generation,
+        episode_seq: registers.delete_episode_seq,
+    };
     Ok(vec![
+        Effect::UpdateRegisters(registers),
         Effect::UpdateObjectState {
             id: object_id,
             state: ObjectState::DeletePending,
@@ -168,26 +187,45 @@ pub fn claim_delete<S: AccountRows>(
         Effect::InsertDelete(crate::cloud::rows::DeleteRow {
             object_id,
             scheduled_at: now_ms,
+            token,
         }),
     ])
 }
 
 pub fn confirm_delete<S: AccountRows>(
     rows: &S,
-    object_id: ObjectId,
+    token: &crate::cloud::rows::DeleteToken,
     now_ms: u64,
 ) -> Result<Vec<Effect>, RowsError> {
+    let object_id = token.object_id;
     let object = rows
         .object(&object_id)?
         .ok_or_else(|| RowsError::NotFound("object".into()))?;
     if object.state != ObjectState::DeletePending
-        || !rows
-            .pending_deletes(None)?
-            .rows
-            .iter()
-            .any(|row| row.object_id == object_id)
+        || rows
+            .delete_claim(&object_id)?
+            .is_none_or(|row| row.token != *token)
+        || object.wire_b3 != token.wire_b3
+        || rows.registers()?.account_generation != token.account_generation
     {
         return Err(RowsError::Conflict("delete_token_mismatch".into()));
+    }
+    if rows.task(TaskKind::Freeze)?.is_some() {
+        return Err(RowsError::Conflict("reclamation_frozen".into()));
+    }
+    if object.refcount != 0 || !rows.open_holds_on(&object_id, None)?.rows.is_empty() {
+        return Err(RowsError::Conflict("object_regained_protection".into()));
+    }
+    let generations = rows.object_generations(&object_id, None)?;
+    if generations.next.is_some() {
+        return Err(RowsError::Conflict(
+            "delete_protection_page_required".into(),
+        ));
+    }
+    for (device, rank) in generations.rows {
+        if !rows.pins_on(&device, rank, None)?.rows.is_empty() {
+            return Err(RowsError::Conflict("object_generation_pinned".into()));
+        }
     }
     let mut registers = rows.registers()?;
     registers.used_bytes = registers

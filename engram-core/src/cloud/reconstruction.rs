@@ -357,8 +357,7 @@ pub fn reclaim_after_reconstruction<S: AccountRows>(
         };
         after = Some(next);
     }
-    Ok(vec![Effect::InsertDelete(crate::cloud::rows::DeleteRow {
-        object_id,
-        scheduled_at: now_ms,
-    })])
+    Ok(crate::cloud::reclamation::claim_delete(
+        rows, object_id, now_ms,
+    )?)
 }
