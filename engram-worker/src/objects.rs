@@ -118,6 +118,12 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
         Ok(claims) => claims,
         Err(response) => return response,
     };
+    if !claims.is_worker_token() {
+        return Ok(Response::from_json(&serde_json::json!({
+            "code": "device_token_required"
+        }))?
+        .with_status(403));
+    }
     let account_hex = match auth::account_hex_from_sub(&claims.sub) {
         Some(hex) => hex,
         None => return Response::error("malformed account identity", 401),

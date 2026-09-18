@@ -108,6 +108,26 @@ fn main() -> ExitCode {
             device_auth_cold_backfill_does_not_hydrate_populated_objects,
         ),
         trial(
+            "restore_write_is_observed_by_renew_and_has_bidirectional_fences",
+            Arc::clone(&fixture),
+            restore_write_is_observed_by_renew_and_has_bidirectional_fences,
+        ),
+        trial(
+            "put_object_write_is_observed_by_get_and_has_bidirectional_fences",
+            Arc::clone(&fixture),
+            put_object_write_is_observed_by_get_and_has_bidirectional_fences,
+        ),
+        trial(
+            "purge_write_is_observed_by_object_absence_and_has_bidirectional_fences",
+            Arc::clone(&fixture),
+            purge_write_is_observed_by_object_absence_and_has_bidirectional_fences,
+        ),
+        trial(
+            "wrapper_write_is_observed_by_get_and_has_bidirectional_fences",
+            Arc::clone(&fixture),
+            wrapper_write_is_observed_by_get_and_has_bidirectional_fences,
+        ),
+        trial(
             "lifecycle_write_is_observed_by_state_and_has_bidirectional_fences",
             Arc::clone(&fixture),
             lifecycle_write_is_observed_by_state_and_has_bidirectional_fences,
@@ -181,6 +201,69 @@ impl V2Account {
         .map_err(|error| error.to_string())?;
         self.client
             .post_v2_bytes(self.id, "publish", wire, V2Credential::WorkerToken)
+    }
+
+    fn publish_skipped_generation(
+        &mut self,
+        rank: u64,
+        expected_manifest_id: Option<[u8; 16]>,
+    ) -> Result<[u8; 16], String> {
+        let marker = u8::try_from(rank).map_err(|_| "rank fixture overflow".to_string())?;
+        let pub_id = [marker.wrapping_add(0x90); 16];
+        let manifest_id = [marker.wrapping_add(0xa0); 16];
+        let manifest = object_wire(
+            self.id,
+            manifest_id,
+            marker.wrapping_add(0xb0),
+            ObjectType::Manifest,
+        );
+        self.reserve_and_claim(
+            pub_id,
+            now_ms().saturating_add(600_000),
+            vec![claim_for(manifest_id, ObjectType::Manifest, &manifest)],
+        )?;
+        let stored = self.client.put_object(
+            &real_worker::hex(&manifest_id),
+            &manifest,
+            1,
+            Some((pub_id, 0)),
+        )?;
+        assert_status(stored.status, 200, "generation manifest PUT")?;
+        let declaration = PublicationDeclaration {
+            entries: vec![PublicationEntry {
+                entry_pseudonym: [marker.wrapping_add(0xc0); 16],
+                disposition: PublicationDisposition::Skipped,
+                object_count: 0,
+            }],
+            closure: Vec::new(),
+            support: Vec::new(),
+        };
+        let head_hash = [marker.wrapping_add(0xd0); 32];
+        let begun = self.publish(&PublishRequest::HeadCasBegin {
+            declaration: declaration.clone(),
+            pub_id,
+            device: self.pseudonym,
+            rank,
+            manifest_id,
+            expected_manifest_id,
+            head_hash,
+        })?;
+        assert_status(begun.status, 200, "generation begin")?;
+        let paged = self.publish(&PublishRequest::HeadCasPage {
+            pub_id,
+            cursor: 0,
+            records: declaration.page(0),
+        })?;
+        assert_status(paged.status, 200, "generation declaration page")?;
+        let committed = self.publish(&PublishRequest::HeadCasCommit {
+            pub_id,
+            device: self.pseudonym,
+            rank,
+            manifest_id,
+            head_hash,
+        })?;
+        assert_status(committed.status, 200, "generation commit")?;
+        Ok(manifest_id)
     }
 
     fn reserve_and_claim(
@@ -709,6 +792,138 @@ fn device_auth_cold_backfill_does_not_hydrate_populated_objects(
     assert_status(minted.status, 200, "cold row-backed DeviceAuth")?;
     let replay = account.client.post_device_auth(account.id, request)?;
     assert_status(replay.status, 409, "cold DeviceAuth nonce replay")
+}
+
+fn restore_write_is_observed_by_renew_and_has_bidirectional_fences(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut account = V2Account::create(&harness, 0x5b, 1_000_000)?;
+    account.publish_skipped_generation(1, None)?;
+    let pin_id = [0x91; 16];
+    let set = serde_json::json!({
+        "operation": "pin_set",
+        "pin_id": pin_id,
+        "device": account.pseudonym,
+        "rank": 1,
+        "expires_at": now_ms().saturating_add(600_000),
+    });
+    let denied = account
+        .client
+        .post_v2(account.id, "restore", &set, V2Credential::AccountJwt)?;
+    assert_status(denied.status, 403, "account JWT restore denial")?;
+    let pinned = account
+        .client
+        .post_v2(account.id, "restore", &set, V2Credential::WorkerToken)?;
+    assert_status(pinned.status, 200, "restore pin set")?;
+    let renewed = account.client.post_v2(
+        account.id,
+        "restore",
+        &serde_json::json!({
+            "operation": "pin_renew",
+            "pin_id": pin_id,
+            "expires_at": now_ms().saturating_add(900_000),
+        }),
+        V2Credential::WorkerToken,
+    )?;
+    assert_status(renewed.status, 200, "pin renew observes existing pin")?;
+    let released = account.client.post_v2(
+        account.id,
+        "restore",
+        &serde_json::json!({"operation": "pin_release", "pin_id": pin_id}),
+        V2Credential::WorkerToken,
+    )?;
+    assert_status(released.status, 200, "pin release")
+}
+
+fn put_object_write_is_observed_by_get_and_has_bidirectional_fences(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut account = V2Account::create(&harness, 0x5c, 1_000_000)?;
+    let pub_id = [0x92; 16];
+    let object_id = [0x93; 16];
+    let wire = object_wire(account.id, object_id, 0x94, ObjectType::Chunk);
+    account.reserve_and_claim(
+        pub_id,
+        now_ms().saturating_add(600_000),
+        vec![claim_for(object_id, ObjectType::Chunk, &wire)],
+    )?;
+    let account_client = harness.client_for_account(account.id)?;
+    let denied =
+        account_client.put_object(&real_worker::hex(&object_id), &wire, 1, Some((pub_id, 0)))?;
+    assert_status(denied.status, 403, "account JWT object PUT denial")?;
+    let stored =
+        account
+            .client
+            .put_object(&real_worker::hex(&object_id), &wire, 1, Some((pub_id, 0)))?;
+    assert_status(stored.status, 200, "worker object PUT")?;
+    let observed = account.client.get_object(&real_worker::hex(&object_id))?;
+    assert_status(observed.status, 200, "object GET observes PUT")?;
+    assert_equal(observed.body, wire, "object GET exact bytes")
+}
+
+fn purge_write_is_observed_by_object_absence_and_has_bidirectional_fences(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut account = V2Account::create(&harness, 0x5d, 1_000_000)?;
+    let pub_id = [0x95; 16];
+    let object_id = [0x96; 16];
+    let wire = object_wire(account.id, object_id, 0x97, ObjectType::Chunk);
+    account.reserve_and_claim(
+        pub_id,
+        now_ms().saturating_add(600_000),
+        vec![claim_for(object_id, ObjectType::Chunk, &wire)],
+    )?;
+    assert_status(
+        account
+            .client
+            .put_object(&real_worker::hex(&object_id), &wire, 1, Some((pub_id, 0)))?
+            .status,
+        200,
+        "purge fixture PUT",
+    )?;
+    let requested = account.client.post_v2(
+        account.id,
+        "lifecycle",
+        &serde_json::json!({"operation": "purge_request"}),
+        V2Credential::AccountJwt,
+    )?;
+    assert_status(requested.status, 200, "account purge request")?;
+    let denied = account
+        .client
+        .delete_v2(account.id, "purge", V2Credential::AccountJwt)?;
+    assert_status(denied.status, 403, "account JWT purge execution denial")?;
+    let executed = account
+        .client
+        .delete_v2(account.id, "purge", V2Credential::WorkerToken)?;
+    assert_status(executed.status, 200, "worker purge execution")?;
+    let observed = account.client.get_object(&real_worker::hex(&object_id))?;
+    assert_status(observed.status, 404, "purge removes object bytes")
+}
+
+fn wrapper_write_is_observed_by_get_and_has_bidirectional_fences(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let account = V2Account::create(&harness, 0x5e, 1_000_000)?;
+    let locator = [0x98; 32];
+    let mut wire = vec![0x99; 96];
+    wire[..4].copy_from_slice(b"ENGW");
+    let denied = account
+        .client
+        .put_wrapper(&locator, &wire, V2Credential::WorkerToken)?;
+    assert_status(denied.status, 403, "worker token wrapper denial")?;
+    let stored = account
+        .client
+        .put_wrapper(&locator, &wire, V2Credential::AccountJwt)?;
+    assert_status(stored.status, 200, "account wrapper PUT")?;
+    let observed = account
+        .client
+        .get_wrapper(&locator, V2Credential::AccountJwt)?;
+    assert_status(observed.status, 200, "wrapper GET observes PUT")?;
+    assert_equal(observed.body, wire, "wrapper GET exact bytes")
 }
 
 fn assert_bounded(

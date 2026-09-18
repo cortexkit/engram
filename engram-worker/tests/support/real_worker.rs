@@ -1355,6 +1355,30 @@ impl WorkerClient {
         ))
     }
 
+    pub fn put_wrapper(
+        &self,
+        locator: &[u8; 32],
+        wire: &[u8],
+        credential: V2Credential,
+    ) -> Result<HttpResponse, String> {
+        let request = self
+            .http
+            .put(format!("{}/wrapper/{}", self.base_url, hex(locator)))
+            .body(wire.to_vec());
+        self.send_with_v2_credential(request, credential)
+    }
+
+    pub fn get_wrapper(
+        &self,
+        locator: &[u8; 32],
+        credential: V2Credential,
+    ) -> Result<HttpResponse, String> {
+        let request = self
+            .http
+            .get(format!("{}/wrapper/{}", self.base_url, hex(locator)));
+        self.send_with_v2_credential(request, credential)
+    }
+
     pub fn put_object(
         &self,
         object_id: &str,

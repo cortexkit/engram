@@ -334,7 +334,7 @@ mod guard_tests {
         );
         assert_eq!(
             account_route_credential_denial(CredentialProfile::AccountJwt, "purge"),
-            None
+            Some("device_token_required")
         );
     }
 
@@ -551,17 +551,16 @@ pub(crate) fn operation_credential_denial(
 
 /// Route-level deny table for the account-DO forwarding path. Publication
 /// requires a device-scoped Worker token, while Worker tokens remain refused on
-/// gc-delete because it exercises independent irreversible deletion authority. DELETE purge is admitted because it can only continue a
-/// decision already recorded by `AccountPurgeRequest`; the execution route
-/// cannot set or bypass that flag.
+/// gc-delete and DELETE purge because both exercise irreversible deletion
+/// authority. Purge execution still requires the lifecycle request recorded by
+/// an account JWT, but only a device token may continue that decision.
 ///
 /// This follows the same discriminator as the signed-operation table: admit
 /// what an unattended daemon must call on a tick, and deny what sets the bounds
 /// it operates within. The composition check is also closed: no worker-token-
 /// admitted operation sets `purging`; `AccountPurgeRequest`, `GenesisCreate`,
 /// and `DoReseed` remain denied, while gc-delete remains denied at this table.
-/// Therefore combining DELETE purge with any admitted operation cannot create
-/// account-destruction authority that the credential did not already hold.
+/// Therefore neither credential can both request and execute purge by itself.
 /// Typed alias routes also stay admitted because a forbidden operation byte on
 /// them cannot reach the generic signed-operation dispatcher.
 pub(crate) fn account_route_credential_denial(
@@ -575,7 +574,7 @@ pub(crate) fn account_route_credential_denial(
         (
             auth::CredentialProfile::AccountJwt,
             "publish" | "roster" | "restore" | "session" | "sync" | "reclamation" | "chain"
-            | "generations",
+            | "generations" | "purge",
         ) => Some("device_token_required"),
         _ => None,
     }
