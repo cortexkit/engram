@@ -128,6 +128,14 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
     if let Some(response) = crate::precheck_content_length(&req, crate::MAX_PUT_BYTES) {
         return response;
     }
+    let declared_length = match req
+        .headers()
+        .get("content-length")?
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        Some(length) => length,
+        None => return Response::error("content-length required", 411),
+    };
     let account_generation = match req
         .headers()
         .get("x-engram-generation")?
@@ -136,14 +144,11 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
         Some(generation) => generation,
         None => return Response::error("x-engram-generation required", 400),
     };
-    let pub_id = req.headers().get("x-engram-pub-id")?;
-    let attempt = req
+    let pub_id = req
         .headers()
-        .get("x-engram-attempt")?
-        .and_then(|value| value.parse::<u32>().ok());
-    if pub_id.is_some() != attempt.is_some() {
-        return Response::error("publication id and attempt must be supplied together", 400);
-    }
+        .get("x-engram-pub-id")?
+        .map(|value| parse_hex::<16>(&value))
+        .transpose()?;
     let session_ref = req
         .headers()
         .get("x-engram-session-ref")?
@@ -160,6 +165,9 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
     }
 
     let body = req.bytes().await?;
+    if body.len() as u64 != declared_length {
+        return Response::error("content-length does not match body", 400);
+    }
     let header = match engram_core::envelope::parse_header(&body) {
         Ok(header) => header,
         Err(_) => return Response::error("malformed object header", 400),
@@ -195,17 +203,15 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
     let body_len = body.len() as u64;
     let binding = serde_json::json!({
         "accountGeneration": account_generation,
-        "objectId": hex(&object_path.object_id),
+        "objectId": object_path.object_id,
         "pubId": pub_id,
-        "attempt": attempt.unwrap_or(0),
         "objectType": object_type,
         "bytes": body_len,
-        "wireB3": hex(&digest),
-        "nowDoMs": worker::Date::now().as_millis(),
-        "sessionRef": session_ref.map(|value| hex(&value)),
+        "wireB3": digest,
+        "sessionRef": session_ref,
         "claimSeq": claim_seq,
     });
-    let claim = match do_mutation(env, &account_hex, "put-claim", &binding).await? {
+    let claim = match do_mutation(env, &account_hex, "put-admit", &binding).await? {
         Ok(value) => value,
         Err((status, message)) => return Response::error(message, status),
     };
@@ -228,8 +234,7 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
         ]
         .into();
         if let Some(publication) = &pub_id {
-            metadata.insert("pub_id".to_string(), publication.clone());
-            metadata.insert("attempt".to_string(), attempt.unwrap().to_string());
+            metadata.insert("pub_id".to_string(), hex(publication));
         }
         let written = bucket(env)?
             .put(&key, body)
@@ -250,18 +255,20 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
         return Response::error("malformed claim response", 502);
     }
 
-    let mut finalize_binding = binding.clone();
-    if let serde_json::Value::Object(fields) = &mut finalize_binding {
-        fields.insert("workerRequests".to_string(), serde_json::Value::from(1u64));
-        fields.insert(
-            "r2ClassBOps".to_string(),
-            serde_json::Value::from(r2_class_b_ops),
-        );
+    if let Err(error) = crate::record_edge_meter(
+        env,
+        &account_hex,
+        crate::metering::MeterDelta {
+            worker_requests: 1,
+            r2_class_b_ops,
+            ..Default::default()
+        },
+    )
+    .await
+    {
+        console_error!("object PUT measurement skipped: {error}");
     }
-    match do_mutation(env, &account_hex, "put-finalize", &finalize_binding).await? {
-        Ok(_) => Response::ok("stored"),
-        Err((status, message)) => Response::error(message, status),
-    }
+    Response::ok("stored")
 }
 
 pub async fn get_gc_plan(

@@ -14,6 +14,8 @@ use worker::{Method, Request, Response, Result};
 
 #[path = "lifecycle_routes.rs"]
 mod lifecycle_routes;
+#[path = "object_admission_routes.rs"]
+mod object_admission_routes;
 #[path = "read_routes.rs"]
 mod read_routes;
 #[path = "reclamation_routes.rs"]
@@ -126,6 +128,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             format!("v2 row storage unavailable: {error}"),
             500,
         ));
+    }
+    if let Some(response) = object_admission_routes::dispatch(req, rows).await {
+        return Some(response);
     }
     if let Some(response) = lifecycle_routes::dispatch(req, rows, account_do).await {
         return Some(response);
