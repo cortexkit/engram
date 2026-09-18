@@ -1578,6 +1578,15 @@ fn declaration_blob_is_immutable_and_explicitly_removed_in_both_stores() {
             },
         }])
         .unwrap();
+        rows.apply(&[Effect::InsertReservation(ReservationRow {
+            pub_id,
+            state: ReservationState::Open,
+            bytes: 0,
+            unspent_allotment: 0,
+            created_at: 1,
+            expires_at: 2,
+        })])
+        .unwrap();
         rows.apply(&[Effect::UpdateReservation {
             pub_id,
             state: ReservationState::Expired,
@@ -1585,6 +1594,10 @@ fn declaration_blob_is_immutable_and_explicitly_removed_in_both_stores() {
         }])
         .unwrap();
         assert_eq!(rows.publication_declaration(&pub_id).unwrap(), None);
+        assert_eq!(
+            rows.reservation(&pub_id).unwrap().unwrap().state,
+            ReservationState::Expired
+        );
     }
     exercise(&mut MemRows::new());
     let counters = RequestCounters::new(Arc::new(InstanceGauge::new("declaration".into())));
@@ -1636,4 +1649,120 @@ fn declaration_blob_charges_each_decoded_member() {
     assert_eq!(after.rows_read - before, 301);
     assert_eq!(after.peak_rows_materialised, 301);
     assert_eq!(counters.current_live.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn declaration_blob_counters_are_independent_of_account_population() {
+    use engram_core::client_ops::{
+        PublicationDeclaration, PublicationDisposition, PublicationEntry, PublicationSupport,
+    };
+    fn measure(population: u64) -> (u64, u64, u64) {
+        let backend = Arc::new(TestSqlBackend::new());
+        let setup = RequestCounters::new(Arc::new(InstanceGauge::new("declaration-setup".into())));
+        let mut rows = SqlRows::new(CountingSql::new(Arc::clone(&backend), setup));
+        rows.prepare_publish_schema().unwrap();
+        backend.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?) INSERT INTO v2_objects (object_id,object_type,state,wire_len,wire_b3,upload_seq,refcount) SELECT CAST(printf('%016d',i) AS BLOB),1,1,1,zeroblob(32),0,0 FROM n",
+            &[SqlParam::Integer(population as i64)],
+        ).unwrap();
+        let declaration = PublicationDeclaration {
+            entries: vec![PublicationEntry {
+                entry_pseudonym: [3; 16],
+                disposition: PublicationDisposition::Captured,
+                object_count: 1,
+            }],
+            closure: vec![PublishClaim {
+                object_id: [4; 16],
+                object_type: ObjectType::PageMap as u8,
+                wire_len: 17,
+                wire_b3: [5; 32],
+            }],
+            support: vec![PublicationSupport {
+                entry_pseudonym: [3; 16],
+                object_id: [4; 16],
+            }],
+        };
+        declaration.validate().unwrap();
+        rows.apply(&[Effect::InsertPublicationDeclaration {
+            pub_id: [6; 16],
+            declaration: declaration.clone(),
+        }])
+        .unwrap();
+        let counters =
+            RequestCounters::new(Arc::new(InstanceGauge::new("declaration-read".into())));
+        let fresh = SqlRows::new(CountingSql::new(backend, counters.clone()));
+        assert_eq!(
+            fresh.publication_declaration(&[6; 16]).unwrap(),
+            Some(declaration)
+        );
+        let snapshot = counters.snapshot();
+        assert_eq!(counters.current_live.load(Ordering::SeqCst), 0);
+        (
+            snapshot.rows_read,
+            snapshot.rows_written,
+            snapshot.peak_rows_materialised,
+        )
+    }
+    assert_eq!(measure(5_000), (4, 0, 4));
+    assert_eq!(measure(50_000), (4, 0, 4));
+}
+
+#[test]
+fn declaration_expiry_cleanup_rolls_back_with_the_reservation_batch() {
+    use engram_core::client_ops::PublicationDeclaration;
+    fn exercise(rows: &mut impl AccountRows) {
+        let declaration = PublicationDeclaration {
+            entries: vec![],
+            closure: vec![],
+            support: vec![],
+        };
+        let pub_id = [7; 16];
+        let other = [8; 16];
+        rows.apply(&[
+            Effect::InsertReservation(ReservationRow {
+                pub_id,
+                state: ReservationState::Open,
+                bytes: 0,
+                unspent_allotment: 0,
+                created_at: 1,
+                expires_at: 2,
+            }),
+            Effect::InsertPublicationDeclaration {
+                pub_id,
+                declaration: declaration.clone(),
+            },
+            Effect::InsertPublicationDeclaration {
+                pub_id: other,
+                declaration: declaration.clone(),
+            },
+        ])
+        .unwrap();
+        assert!(rows
+            .apply(&[
+                Effect::UpdateReservation {
+                    pub_id,
+                    state: ReservationState::Expired,
+                    unspent: 0
+                },
+                Effect::InsertPublicationDeclaration {
+                    pub_id: other,
+                    declaration: declaration.clone()
+                },
+            ])
+            .is_err());
+        assert_eq!(
+            rows.publication_declaration(&pub_id).unwrap(),
+            Some(declaration)
+        );
+        assert_eq!(
+            rows.reservation(&pub_id).unwrap().unwrap().state,
+            ReservationState::Open
+        );
+    }
+    exercise(&mut MemRows::new());
+    let counters = RequestCounters::new(Arc::new(InstanceGauge::new(
+        "declaration-expiry-rollback".into(),
+    )));
+    let mut rows = SqlRows::new(CountingSql::new(Arc::new(TestSqlBackend::new()), counters));
+    exercise(&mut rows);
 }

@@ -1057,7 +1057,12 @@ impl AccountRows for MemRows {
                     }
                     *present = true;
                 }
-                Effect::DeletePublicationDeclaration(pub_id) => {
+                Effect::DeletePublicationDeclaration(pub_id)
+                | Effect::UpdateReservation {
+                    pub_id,
+                    state: ReservationState::Expired,
+                    ..
+                } => {
                     declarations.insert(*pub_id, false);
                 }
                 _ => {}
