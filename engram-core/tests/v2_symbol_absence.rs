@@ -63,6 +63,24 @@ fn markdown_heading(line: &str) -> Option<(usize, &str)> {
         .then(|| (level, trimmed[level + 1..].trim()))
 }
 
+fn is_exempt_heading(heading: &str) -> bool {
+    let heading = heading.to_ascii_lowercase();
+    heading.contains("changelog") || heading.contains("deleted")
+}
+
+fn markdown_contains_unexempted_symbol(source: &str, symbol: &str) -> bool {
+    let mut exempt_level = None;
+    source.lines().any(|line| {
+        if let Some((level, heading)) = markdown_heading(line) {
+            match exempt_level {
+                Some(active_level) if level > active_level => {}
+                _ => exempt_level = is_exempt_heading(heading).then_some(level),
+            }
+        }
+        exempt_level.is_none() && contains_symbol(line, symbol)
+    })
+}
+
 fn is_identifier_byte(byte: u8) -> bool {
     byte == b'_' || byte.is_ascii_alphanumeric()
 }
@@ -116,32 +134,39 @@ fn integrated_tree_contains_no_deleted_v2_symbols() {
             .extension()
             .and_then(|extension| extension.to_str())
             == Some("md");
-        let mut changelog_level = None;
-        for line in source.lines() {
-            if markdown {
-                if let Some((level, heading)) = markdown_heading(line) {
-                    if level <= changelog_level.unwrap_or(usize::MAX) {
-                        changelog_level = heading
-                            .to_ascii_lowercase()
-                            .contains("changelog")
-                            .then_some(level);
-                    }
-                }
-                if changelog_level.is_some() {
-                    continue;
-                }
-            }
-            for symbol in &symbols {
-                if contains_symbol(line, symbol) {
-                    violations.insert(format!("{}:{symbol}", relative.display()));
-                }
+        for symbol in &symbols {
+            let found = if markdown {
+                markdown_contains_unexempted_symbol(source, symbol)
+            } else {
+                source.lines().any(|line| contains_symbol(line, symbol))
+            };
+            if found {
+                violations.insert(format!("{}:{symbol}", relative.display()));
             }
         }
     }
 
     assert!(
         violations.is_empty(),
-        "deleted Cloud Plane v2 symbols remain outside changelog prose:\n{}",
+        "deleted Cloud Plane v2 symbols remain outside deletion inventories or changelog prose:\n{}",
         violations.into_iter().collect::<Vec<_>>().join("\n")
     );
+}
+
+#[test]
+fn deleted_inventory_heading_exempts_its_section() {
+    let symbol = joined(&["Gateway", "State"]);
+    let source = format!(
+        "# Design\n## What is deleted\n`{symbol}` is removed.\n### Rationale\nNo replacement.\n## Current model\nRows only.\n"
+    );
+
+    assert!(!markdown_contains_unexempted_symbol(&source, &symbol));
+}
+
+#[test]
+fn ordinary_heading_does_not_exempt_a_deleted_symbol() {
+    let symbol = joined(&["Gateway", "State"]);
+    let source = format!("# Design\n## Current model\n`{symbol}` remains.\n");
+
+    assert!(markdown_contains_unexempted_symbol(&source, &symbol));
 }
