@@ -2548,3 +2548,136 @@ fn empty_closure_publication_keeps_its_manifest_live() {
         counters,
     )));
 }
+
+#[test]
+fn abandoned_staged_publication_rolls_back_before_claim_materialization() {
+    fn exercise(rows: &mut impl AccountRows) {
+        seed_registers(rows);
+        let pub_id = [0xa1; 16];
+        let device = [0xa2; 16];
+        let manifest_id = [0xa3; 16];
+        let member_id = [0xa4; 16];
+        let orphan_id = [0xa5; 16];
+        process_publish(
+            rows,
+            PublishRequest::Reserve {
+                pub_id,
+                bytes: 30,
+                expires_at: 10,
+            },
+            1,
+        )
+        .unwrap();
+        process_publish(
+            rows,
+            PublishRequest::ClaimBatch {
+                pub_id,
+                claims: vec![
+                    PublishClaim {
+                        object_id: manifest_id,
+                        object_type: ObjectType::Manifest as u8,
+                        wire_len: 10,
+                        wire_b3: [0xa6; 32],
+                    },
+                    PublishClaim {
+                        object_id: member_id,
+                        object_type: ObjectType::PageMap as u8,
+                        wire_len: 10,
+                        wire_b3: [0xa7; 32],
+                    },
+                    PublishClaim {
+                        object_id: orphan_id,
+                        object_type: ObjectType::PageMap as u8,
+                        wire_len: 10,
+                        wire_b3: [0xa8; 32],
+                    },
+                ],
+            },
+            2,
+        )
+        .unwrap();
+        let declaration = PublicationDeclaration {
+            entries: vec![PublicationEntry {
+                entry_pseudonym: [0xa9; 16],
+                disposition: PublicationDisposition::Captured,
+                object_count: 1,
+            }],
+            closure: vec![PublishClaim {
+                object_id: member_id,
+                object_type: ObjectType::PageMap as u8,
+                wire_len: 10,
+                wire_b3: [0xa7; 32],
+            }],
+            support: vec![PublicationSupport {
+                entry_pseudonym: [0xa9; 16],
+                object_id: member_id,
+            }],
+        };
+        process_publish(
+            rows,
+            PublishRequest::HeadCasBegin {
+                declaration: declaration.clone(),
+                pub_id,
+                device,
+                rank: 1,
+                manifest_id,
+                expected_manifest_id: None,
+                head_hash: [0xaa; 32],
+            },
+            3,
+        )
+        .unwrap();
+        process_publish(
+            rows,
+            PublishRequest::HeadCasPage {
+                pub_id,
+                cursor: 0,
+                records: declaration.page(0).unwrap(),
+            },
+            4,
+        )
+        .unwrap();
+        assert_eq!(rows.object(&member_id).unwrap().unwrap().refcount, 1);
+
+        let next = expire_staged_publication_page(rows, pub_id, None, 10)
+            .unwrap()
+            .expect("entry cleanup remains");
+        assert_eq!(next, "entries:");
+        assert!(rows.generation(&device, 1).unwrap().is_some());
+        assert_eq!(rows.object(&member_id).unwrap().unwrap().refcount, 0);
+        assert_eq!(
+            expire_staged_publication_page(rows, pub_id, Some(next), 10).unwrap(),
+            None
+        );
+        assert!(rows.generation(&device, 1).unwrap().is_none());
+        assert!(rows.publication_declaration(&pub_id).unwrap().is_none());
+        assert_eq!(
+            rows.reservation(&pub_id).unwrap().unwrap().state,
+            ReservationState::Expired
+        );
+        for id in [manifest_id, member_id, orphan_id] {
+            assert_eq!(
+                rows.object(&id).unwrap().unwrap().state,
+                ObjectState::DeletePending
+            );
+            assert!(rows.open_holds_on(&id, None).unwrap().rows.is_empty());
+        }
+        assert_eq!(rows.registers().unwrap().used_bytes, 30);
+        materialize_publication_page(rows, pub_id, None, 11).unwrap();
+        for id in [manifest_id, member_id, orphan_id] {
+            assert_eq!(
+                rows.object(&id).unwrap().unwrap().state,
+                ObjectState::DeletePending
+            );
+        }
+    }
+
+    exercise(&mut MemRows::new());
+    let counters = RequestCounters::new(Arc::new(InstanceGauge::new(
+        "staged-publication-abandonment".into(),
+    )));
+    exercise(&mut SqlRows::new(CountingSql::new(
+        Arc::new(TestSqlBackend::new()),
+        counters,
+    )));
+}

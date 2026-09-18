@@ -2835,21 +2835,24 @@ pub fn materialize_publication_page<S: AccountRows>(
     let reservation = rows
         .reservation(&pub_id)?
         .ok_or_else(|| publish_conflict("reservation_missing"))?;
-    if reservation.state != ReservationState::Committed {
-        return Err(publish_conflict("publication_not_committed"));
+    if !matches!(
+        reservation.state,
+        ReservationState::Committed | ReservationState::Expired
+    ) {
+        return Err(publish_conflict("publication_not_settled"));
     }
     let page = rows.reservation_claims(&pub_id, after)?;
     let mut effects = Vec::with_capacity(page.rows.len() * 3 + 1);
     for claim in page.rows {
         effects.push(Effect::UpdateObjectState {
             id: claim.object_id,
-            state: if claim.in_closure {
+            state: if reservation.state == ReservationState::Committed && claim.in_closure {
                 ObjectState::Live
             } else {
                 ObjectState::DeletePending
             },
         });
-        if !claim.in_closure {
+        if reservation.state == ReservationState::Expired || !claim.in_closure {
             effects.push(Effect::UpdateObjectUnreferencedSince {
                 id: claim.object_id,
                 at: Some(now),
@@ -2870,4 +2873,117 @@ pub fn materialize_publication_page<S: AccountRows>(
     }
     rows.apply(&effects)?;
     Ok(page.next)
+}
+
+/// Roll back one bounded slice of an abandoned staged publication. Support is
+/// removed before entry membership and the generation row is removed last, so
+/// the open reservation holds every claimed object until rollback completes.
+pub fn expire_staged_publication_page<S: AccountRows>(
+    rows: &mut S,
+    pub_id: PubId,
+    phase_cursor: Option<Cursor>,
+    now: u64,
+) -> R<Option<Cursor>> {
+    rows.set_request_time(now);
+    let reservation = rows
+        .reservation(&pub_id)?
+        .ok_or_else(|| publish_conflict("reservation_missing"))?;
+    if reservation.state != ReservationState::Expired {
+        return Err(publish_conflict("reservation_not_expired"));
+    }
+    let staged = rows
+        .staged_settlement(&pub_id)?
+        .ok_or_else(|| publish_conflict("head_cas_not_begun"))?;
+    let (phase, after) = match phase_cursor.as_deref() {
+        None | Some("support:") => ("support", None),
+        Some(cursor) if cursor.starts_with("support:") => {
+            ("support", Some(cursor["support:".len()..].to_owned()))
+        }
+        Some("entries:") => ("entries", None),
+        Some(cursor) if cursor.starts_with("entries:") => {
+            ("entries", Some(cursor["entries:".len()..].to_owned()))
+        }
+        Some(_) => return Err(publish_invalid("invalid_expiry_cursor")),
+    };
+    let task_cursor = |cursor: &str| {
+        format!(
+            "{}|{cursor}",
+            engram_core::cloud::rows::object_cursor(&pub_id)
+        )
+    };
+
+    if phase == "support" {
+        let page = rows.closure_page(&staged.device, staged.rank, after)?;
+        let mut effects = Vec::with_capacity(page.rows.len() * 2 + 1);
+        for id in page.rows {
+            effects.push(Effect::UpdateObjectRefcount { id, delta: -1 });
+            effects.push(Effect::DeleteSupport {
+                dev: staged.device,
+                rank: staged.rank,
+                id,
+            });
+        }
+        let next = page
+            .next
+            .map(|cursor| format!("support:{cursor}"))
+            .unwrap_or_else(|| "entries:".into());
+        effects.push(Effect::SetTask(TaskRow {
+            kind: TaskKind::ExpirySweep,
+            cursor: Some(task_cursor(&next)),
+            deadline: now,
+        }));
+        rows.apply(&effects)?;
+        return Ok(Some(next));
+    }
+
+    let page = rows.generation_entries(&staged.device, staged.rank, after)?;
+    let mut effects = page
+        .rows
+        .into_iter()
+        .map(|entry| Effect::DeleteGenerationEntry {
+            dev: staged.device,
+            rank: staged.rank,
+            entry: entry.entry_pseudonym,
+        })
+        .collect::<Vec<_>>();
+    if let Some(cursor) = page.next {
+        let next = format!("entries:{cursor}");
+        effects.push(Effect::SetTask(TaskRow {
+            kind: TaskKind::ExpirySweep,
+            cursor: Some(task_cursor(&next)),
+            deadline: now,
+        }));
+        rows.apply(&effects)?;
+        return Ok(Some(next));
+    }
+
+    let mut registers = rows.registers()?;
+    registers.used_bytes = registers
+        .used_bytes
+        .checked_sub(reservation.unspent_allotment)
+        .ok_or_else(|| publish_invalid("quota accounting underflow"))?;
+    effects.extend([
+        Effect::DeleteGeneration {
+            dev: staged.device,
+            rank: staged.rank,
+        },
+        Effect::UpdateReservation {
+            pub_id,
+            state: ReservationState::Expired,
+            unspent: 0,
+        },
+        Effect::RemoveReservationHolds(pub_id),
+        Effect::ClearStagedSettlement(pub_id),
+        Effect::DeletePublicationDeclaration(pub_id),
+        Effect::ClearTask(TaskKind::HeadCas),
+        Effect::ClearTask(TaskKind::ExpirySweep),
+        Effect::SetTask(TaskRow {
+            kind: TaskKind::PublicationMaterialize,
+            cursor: Some(engram_core::cloud::rows::object_cursor(&pub_id)),
+            deadline: now,
+        }),
+        Effect::UpdateRegisters(registers),
+    ]);
+    rows.apply(&effects)?;
+    Ok(None)
 }
