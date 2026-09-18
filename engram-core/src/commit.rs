@@ -43,6 +43,10 @@ pub struct ObjRef {
     pub encoding_id: u8,
     pub key_epoch: u32,
     pub raw_len: u64,
+    /// Exact sealed-object length used by v2 claim and reuse admission.
+    pub wire_len: u64,
+    /// BLAKE3 of the complete sealed object wire.
+    pub wire_b3: [u8; 32],
 }
 
 /// §6.1a DataRef: whole object or slab slice (gate-3 finding 9).
@@ -185,6 +189,8 @@ fn enc_objref(e: &mut Enc, r: &ObjRef) {
     e.u8(r.encoding_id);
     e.u32(r.key_epoch);
     e.u64(r.raw_len);
+    e.u64(r.wire_len);
+    e.bytes_fixed(&r.wire_b3);
 }
 
 fn enc_commitref(e: &mut Enc, r: &CommitRef) {
@@ -439,6 +445,8 @@ mod decode {
             encoding_id: c.u8()?,
             key_epoch: c.u32()?,
             raw_len: c.u64()?,
+            wire_len: c.u64()?,
+            wire_b3: c.fixed()?,
         })
     }
 
@@ -968,6 +976,8 @@ mod tests {
                     encoding_id: 1,
                     key_epoch: 0,
                     raw_len: 10,
+                    wire_len: 20,
+                    wire_b3: [fill.wrapping_add(1); 32],
                 },
             }],
             symlink_target: String::new(),
@@ -1095,6 +1105,8 @@ mod tests {
                     encoding_id: 1,
                     key_epoch: 0,
                     raw_len: 100,
+                    wire_len: 110,
+                    wire_b3: [9; 32],
                 },
                 offset: 10,
                 len: 5,
@@ -1136,6 +1148,8 @@ mod decode_tests {
                                 encoding_id: 1,
                                 key_epoch: 0,
                                 raw_len: 5,
+                                wire_len: 15,
+                                wire_b3: [4; 32],
                             },
                         },
                         DataRef::Slice {
@@ -1145,6 +1159,8 @@ mod decode_tests {
                                 encoding_id: 1,
                                 key_epoch: 0,
                                 raw_len: 100,
+                                wire_len: 110,
+                                wire_b3: [6; 32],
                             },
                             offset: 10,
                             len: 5,
@@ -1186,6 +1202,8 @@ mod decode_tests {
                     encoding_id: 1,
                     key_epoch: 0,
                     raw_len: 200,
+                    wire_len: 210,
+                    wire_b3: [8; 32],
                 },
                 [0xD1; 16],
                 1,

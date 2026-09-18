@@ -771,6 +771,33 @@ const MIGRATIONS: &[Migration] = &[
             "CHECK (region_addressed_references IS NULL OR region_addressed_references >= 0);"
         ),
     },
+    Migration {
+        version: 36,
+        // Cloud Plane v2 makes reclamation and control-chain recovery server-owned.
+        // Remove their local-only journals and retain only exact publish claim
+        // batches plus the server-signed receipts needed to resume object uploads.
+        statements: r#"
+        DROP TABLE IF EXISTS gc_plan_wal;
+        DROP TABLE IF EXISTS gc_sweeps;
+        DROP TABLE IF EXISTS gc_preview_walk_consumers;
+        DROP TABLE IF EXISTS gc_preview_walk_pages;
+        DROP TABLE IF EXISTS gc_preview_walk;
+        DROP TABLE IF EXISTS gc_preview_cadence;
+        DROP TABLE IF EXISTS pending_control_appends;
+        CREATE TABLE publication_reservations (
+            pub_id BLOB PRIMARY KEY CHECK(length(pub_id) = 16),
+            bytes INTEGER NOT NULL CHECK(bytes >= 0),
+            expires_at INTEGER NOT NULL CHECK(expires_at >= 0)
+        ) STRICT;
+        CREATE TABLE publication_claim_batches (
+            pub_id BLOB NOT NULL CHECK(length(pub_id) = 16),
+            batch_seq INTEGER NOT NULL CHECK(batch_seq >= 0),
+            claims_json BLOB NOT NULL CHECK(length(claims_json) > 0),
+            reply_json BLOB NOT NULL CHECK(length(reply_json) > 0),
+            PRIMARY KEY(pub_id, batch_seq)
+        ) STRICT;
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1391,6 +1418,21 @@ pub struct WriterFoldState {
     pub barrier_count: u64,
     pub tail_bytes: u64,
     pub last_fold_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicationReservationRow {
+    pub pub_id: [u8; 16],
+    pub bytes: u64,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicationClaimBatchRow {
+    pub pub_id: [u8; 16],
+    pub batch_seq: u64,
+    pub claims_json: Vec<u8>,
+    pub reply_json: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4385,6 +4427,119 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
+    pub fn put_publication_reservation(
+        &self,
+        reservation: &PublicationReservationRow,
+    ) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO publication_reservations(pub_id,bytes,expires_at) VALUES(?1,?2,?3)",
+                params![
+                    reservation.pub_id,
+                    reservation.bytes as i64,
+                    reservation.expires_at as i64,
+                ],
+            )?;
+            let stored = conn.query_row(
+                "SELECT bytes,expires_at FROM publication_reservations WHERE pub_id=?1",
+                params![reservation.pub_id],
+                |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64)),
+            )?;
+            if stored != (reservation.bytes, reservation.expires_at) {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn publication_reservation(
+        &self,
+        pub_id: [u8; 16],
+    ) -> Result<Option<PublicationReservationRow>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT bytes,expires_at FROM publication_reservations WHERE pub_id=?1",
+                    params![pub_id],
+                    |row| {
+                        Ok(PublicationReservationRow {
+                            pub_id,
+                            bytes: row.get::<_, i64>(0)? as u64,
+                            expires_at: row.get::<_, i64>(1)? as u64,
+                        })
+                    },
+                )
+                .optional()
+            })
+            .map_err(Into::into)
+    }
+
+    pub fn put_publication_claim_batch(
+        &self,
+        batch: &PublicationClaimBatchRow,
+    ) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO publication_claim_batches(pub_id,batch_seq,claims_json,reply_json) VALUES(?1,?2,?3,?4)",
+                params![
+                    batch.pub_id,
+                    batch.batch_seq as i64,
+                    batch.claims_json,
+                    batch.reply_json,
+                ],
+            )?;
+            let stored = conn.query_row(
+                "SELECT claims_json,reply_json FROM publication_claim_batches WHERE pub_id=?1 AND batch_seq=?2",
+                params![batch.pub_id, batch.batch_seq as i64],
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )?;
+            if stored.0 != batch.claims_json || stored.1 != batch.reply_json {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn publication_claim_batches(
+        &self,
+        pub_id: [u8; 16],
+    ) -> Result<Vec<PublicationClaimBatchRow>, EngramStoreError> {
+        self.inner.with_conn(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT batch_seq,claims_json,reply_json FROM publication_claim_batches WHERE pub_id=?1 ORDER BY batch_seq",
+            )?;
+            let rows = statement.query_map(params![pub_id], |row| {
+                Ok(PublicationClaimBatchRow {
+                    pub_id,
+                    batch_seq: row.get::<_, i64>(0)? as u64,
+                    claims_json: row.get(1)?,
+                    reply_json: row.get(2)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()
+        }).map_err(Into::into)
+    }
+
+    pub fn clear_publication_claim_batches(
+        &self,
+        pub_id: [u8; 16],
+    ) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "DELETE FROM publication_claim_batches WHERE pub_id=?1",
+                params![pub_id],
+            )?;
+            conn.execute(
+                "DELETE FROM publication_reservations WHERE pub_id=?1",
+                params![pub_id],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     pub fn put_pending_tail_claim(
         &self,
         claim: &PendingTailClaimRow,
@@ -6969,6 +7124,56 @@ mod tests {
         let mut conflicting = intent;
         conflicting.record_wire = vec![14];
         assert!(s.put_enrollment_intent(&conflicting).is_err());
+    }
+
+    #[test]
+    fn v2_publication_resume_rows_are_exact_and_migration_drops_client_gc_state() {
+        let (_dir, store) = store();
+        assert_eq!(store.schema_head().unwrap(), 36);
+        let dropped = store
+            .inner
+            .with_conn(|conn| {
+                let mut statement = conn.prepare(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('gc_plan_wal','gc_sweeps','gc_preview_walk','gc_preview_walk_pages','gc_preview_cadence','gc_preview_walk_consumers','pending_control_appends') ORDER BY name",
+                )?;
+                let names = statement
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(names)
+            })
+            .unwrap();
+        assert!(dropped.is_empty());
+
+        let reservation = PublicationReservationRow {
+            pub_id: [1; 16],
+            bytes: 42,
+            expires_at: 99,
+        };
+        store.put_publication_reservation(&reservation).unwrap();
+        store.put_publication_reservation(&reservation).unwrap();
+        assert_eq!(
+            store.publication_reservation([1; 16]).unwrap(),
+            Some(reservation)
+        );
+
+        let batch = PublicationClaimBatchRow {
+            pub_id: [1; 16],
+            batch_seq: 0,
+            claims_json: br#"[{"object":"one"}]"#.to_vec(),
+            reply_json: br#"{"ok":"claimed"}"#.to_vec(),
+        };
+        store.put_publication_claim_batch(&batch).unwrap();
+        store.put_publication_claim_batch(&batch).unwrap();
+        assert_eq!(
+            store.publication_claim_batches([1; 16]).unwrap(),
+            vec![batch.clone()]
+        );
+        let mut conflicting = batch;
+        conflicting.reply_json = br#"{"ok":"different"}"#.to_vec();
+        assert!(store.put_publication_claim_batch(&conflicting).is_err());
+        store.clear_publication_claim_batches([1; 16]).unwrap();
+        assert!(store.publication_claim_batches([1; 16]).unwrap().is_empty());
+        assert!(store.publication_reservation([1; 16]).unwrap().is_none());
     }
 
     #[test]

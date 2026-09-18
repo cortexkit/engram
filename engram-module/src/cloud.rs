@@ -13,7 +13,7 @@
 //! TLS; reqwest::blocking matches the fleet convention) — callers are
 //! already on the blocking pool.
 
-use engram_core::client_ops::{self, OpContext, WireRef};
+use engram_core::client_ops::{self, OpContext};
 
 const MIN_CLOUD_PLANE_VERSION: u64 = 2;
 
@@ -482,400 +482,26 @@ pub struct WireRefOwned {
     pub encoding_id: u8,
 }
 
-impl WireRefOwned {
-    fn as_wire(&self) -> WireRef {
-        WireRef {
-            object_id: self.object_id,
-            commit_hash: self.commit_hash,
-            key_epoch: self.key_epoch,
-            encoding_id: self.encoding_id,
-        }
-    }
-}
-
-pub struct PublishArgs {
+pub struct PublishArgs<'a> {
     pub account_id: [u8; 16],
-    pub keyset_id: [u8; 16],
-    pub bmk: [u8; 32],
-    pub key_epoch: u32,
-    /// §12.4 journal-chain cursor: (next_seq, prev record object id).
     pub journal_cursor: (u64, [u8; 16]),
     pub commit_hash: [u8; 32],
     pub control_head: [u8; 32],
     pub device_seed: [u8; 32],
     pub device_pseudonym: [u8; 16],
     pub pub_id: [u8; 16],
-    pub attempt: u32,
-    pub intent_digest: [u8; 32],
-    /// (object_id, wire_len) for every upload-set object, manifest
-    /// INCLUDED (the caller orders; the manifest must be present).
-    /// Wire bytes stay on disk under `staging_dir` (content-addressed
-    /// `hex16(id)` files) and are read one-at-a-time at PUT so peak RSS
-    /// is O(largest object) rather than O(total upload bytes).
-    pub upload_set: Vec<([u8; 16], u64)>,
-    /// Directory holding staged wire files named by object id hex.
+    pub rank: u64,
+    pub declaration: client_ops::PublicationDeclaration,
+    pub store: &'a engram_store::EngramStore,
     pub staging_dir: std::path::PathBuf,
-    pub pins: Vec<[u8; 16]>,
     pub expected_head: Option<WireRefOwned>,
-    /// Commit hashes of this device's other staged-unpublished generations.
-    /// The transport layer can classify an exact readback match but cannot
-    /// reconcile it because generation state belongs to the local store.
-    pub staged_commit_hashes: Vec<[u8; 32]>,
-    /// Commit hashes retained after local generation retirement. An exact match
-    /// proves the observed head is this device's work even though no generation
-    /// row remains to adopt.
-    pub retired_commit_hashes: Vec<[u8; 32]>,
     pub new_head: WireRefOwned,
-    /// Durable upload-progress sidecar (staging dir). Confirmed PUTs are
-    /// appended (fsync'd) so a publish killed mid-upload — supervisor
-    /// teardown, credential expiry, crash — resumes WITHOUT re-transferring
-    /// banked objects' bytes. Server-side write-once makes re-PUT safe but
-    /// not free: each skipped re-PUT saves the full object transfer.
-    pub progress_path: Option<std::path::PathBuf>,
-    /// Durable signed journal records plus their object-id/nonce bindings.
-    /// Same-publication retries replay exact bytes; different publications at
-    /// one local sequence receive distinct object identities.
-    pub intent_binding_path: std::path::PathBuf,
-}
-
-/// How far the publish path will walk forward looking for a free intent
-/// sequence before refusing. A handful of unreproducible bindings is a
-/// normal history; a long run means the local cursor is far behind the
-/// server's and the mismatch wants a human rather than a probe loop.
-const MAX_INTENT_SEQ_PROBE: u64 = 16;
-const INTENT_SEQ_BOUND_DIFFERENTLY: &str = "intent seq already bound differently";
-const OBJECT_ID_HAS_ANOTHER_BINDING: &str = "object id already has another binding";
-
-#[derive(Clone, Copy)]
-enum JournalBindingRefusal {
-    IntentSequence,
-    ObjectId,
-}
-
-impl JournalBindingRefusal {
-    /// The server currently sends a bare reason while some test/deployment
-    /// adapters wrap it. Classify the stable reason at this transport boundary
-    /// so recovery code does not compare arbitrary response bodies itself.
-    fn classify(body: &str) -> Option<Self> {
-        if body.contains(INTENT_SEQ_BOUND_DIFFERENTLY) {
-            Some(Self::IntentSequence)
-        } else if body.contains(OBJECT_ID_HAS_ANOTHER_BINDING) {
-            Some(Self::ObjectId)
-        } else {
-            None
-        }
-    }
-
-    fn reason(self) -> &'static str {
-        match self {
-            Self::IntentSequence => INTENT_SEQ_BOUND_DIFFERENTLY,
-            Self::ObjectId => OBJECT_ID_HAS_ANOTHER_BINDING,
-        }
-    }
-}
-
-fn journal_refusal_diagnostic(
-    intent_seq: u64,
-    object_id: &[u8; 16],
-    refusal: JournalBindingRefusal,
-) -> String {
-    format!(
-        "object_id={} intent_seq={intent_seq} refusal=\"{}\"",
-        hex(object_id),
-        refusal.reason()
-    )
-}
-
-type JournalBindingKey = (u64, [u8; 16], u8);
-
-#[derive(Clone)]
-struct BoundJournalRecord {
-    object_id: [u8; 16],
-    nonce: [u8; 24],
-    record: engram_core::journal_records::JournalRecord,
-}
-
-/// Durable journal records keyed by sequence, publication, and record kind.
-/// A retry of one publication replays the exact signed plaintext, object id,
-/// and nonce it first sent. Another publication starting at the same local
-/// cursor gets a fresh object id instead of reusing ciphertext identity for
-/// different record bytes.
-///
-/// New lines append the publication and signed record to the legacy prefix:
-/// `<seq> <id> <nonce> <pub_id> <kind> <record_hex>`. Three-field legacy rows
-/// remain on disk but are deliberately not assigned to a publication: doing so
-/// would recreate the cross-generation collision this format prevents.
-struct IntentBinding {
-    file: std::fs::File,
-    bound: std::collections::HashMap<JournalBindingKey, BoundJournalRecord>,
-}
-
-impl IntentBinding {
-    fn open(path: &std::path::Path) -> Result<Self, CloudError> {
-        let mut bound = std::collections::HashMap::new();
-        if let Ok(text) = std::fs::read_to_string(path) {
-            for line in text.lines() {
-                let mut parts = line.split_whitespace();
-                let (Some(seq), Some(id), Some(nonce)) = (parts.next(), parts.next(), parts.next())
-                else {
-                    continue;
-                };
-                let Some(pub_id) = parts.next() else {
-                    // Legacy rows identify only a sequence. They cannot prove
-                    // which publication's signed bytes the id and nonce sealed.
-                    continue;
-                };
-                let (Some(kind), Some(record_wire)) = (parts.next(), parts.next()) else {
-                    continue;
-                };
-                if parts.next().is_some() {
-                    continue;
-                }
-                let Ok(seq) = seq.parse::<u64>() else {
-                    continue;
-                };
-                let Some(object_id) = hex_to_array(id) else {
-                    continue;
-                };
-                let Some(nonce) = hex_to_nonce(nonce) else {
-                    continue;
-                };
-                let Some(pub_id) = hex_to_array(pub_id) else {
-                    continue;
-                };
-                let Ok(kind) = kind.parse::<u8>() else {
-                    continue;
-                };
-                let Some(record_wire) = hex_decode_public(record_wire) else {
-                    continue;
-                };
-                let Some(record) =
-                    engram_core::journal_records::journal_record_from_bytes(&record_wire)
-                else {
-                    continue;
-                };
-                if record.intent_seq != seq || record.pub_id != pub_id || record.kind != kind {
-                    continue;
-                }
-                // The first durable row is the byte identity that could have
-                // reached the server. A later duplicate may be crash debris;
-                // never let it reinterpret an earlier send.
-                bound
-                    .entry((seq, pub_id, kind))
-                    .or_insert(BoundJournalRecord {
-                        object_id,
-                        nonce,
-                        record,
-                    });
-            }
-        }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .map_err(|error| {
-                CloudError::Http(format!(
-                    "open journal binding sidecar {}: {error}",
-                    path.display()
-                ))
-            })?;
-        Ok(Self { file, bound })
-    }
-
-    /// Return the exact durable record for this publication, making a fresh
-    /// byte identity durable before any request can bind its sequence.
-    fn binding_for(
-        &mut self,
-        record: engram_core::journal_records::JournalRecord,
-    ) -> Result<BoundJournalRecord, CloudError> {
-        let key = (record.intent_seq, record.pub_id, record.kind);
-        if let Some(binding) = self.bound.get(&key) {
-            return Ok(binding.clone());
-        }
-
-        let mut object_id = [0u8; 16];
-        getrandom::getrandom(&mut object_id).expect("OS CSPRNG");
-        let mut nonce = [0u8; 24];
-        getrandom::getrandom(&mut nonce).expect("OS CSPRNG");
-        let record_wire = engram_core::journal_records::journal_record_to_bytes(&record);
-
-        use std::io::Write;
-        writeln!(
-            self.file,
-            "{} {} {} {} {} {}",
-            record.intent_seq,
-            hex(&object_id),
-            hex(&nonce),
-            hex(&record.pub_id),
-            record.kind,
-            hex(&record_wire)
-        )
-        .map_err(|error| CloudError::Http(format!("write journal binding sidecar: {error}")))?;
-        self.file
-            .sync_all()
-            .map_err(|error| CloudError::Http(format!("sync journal binding sidecar: {error}")))?;
-        let binding = BoundJournalRecord {
-            object_id,
-            nonce,
-            record,
-        };
-        self.bound.insert(key, binding.clone());
-        Ok(binding)
-    }
-}
-
-struct JournalAppender<'a> {
-    target: &'a CloudTarget,
-    args: &'a PublishArgs,
-    device_key: &'a ed25519_dalek::SigningKey,
-    account_generation: u32,
-    bindings: IntentBinding,
-}
-
-impl<'a> JournalAppender<'a> {
-    fn open(
-        target: &'a CloudTarget,
-        args: &'a PublishArgs,
-        device_key: &'a ed25519_dalek::SigningKey,
-        account_generation: u32,
-    ) -> Result<Self, CloudError> {
-        Ok(Self {
-            target,
-            args,
-            device_key,
-            account_generation,
-            bindings: IntentBinding::open(&args.intent_binding_path)?,
-        })
-    }
-
-    /// Register one record at the first sequence this device can reproduce or
-    /// safely step past. INTENT and LANDED must share this exact protocol rule.
-    fn append(
-        &mut self,
-        kind: u8,
-        next_seq: &mut u64,
-        prev_object_id: [u8; 16],
-    ) -> Result<[u8; 16], CloudError> {
-        loop {
-            let candidate = engram_core::journal_records::sign_journal_record(
-                kind,
-                *next_seq,
-                self.args.device_pseudonym,
-                self.args.pub_id,
-                self.args.new_head.object_id,
-                self.args.commit_hash,
-                self.args.key_epoch,
-                prev_object_id,
-                self.device_key,
-            );
-            // Persist the signed record itself before sending. Recomputing it
-            // from a later store cursor can change its predecessor even while
-            // the sequence, object id, and nonce remain bound.
-            let binding = self.bindings.binding_for(candidate)?;
-            match self.target.put_journal_record(
-                self.args.account_id,
-                self.args.keyset_id,
-                &self.args.bmk,
-                self.device_key,
-                self.args.device_pseudonym,
-                self.args.control_head,
-                self.account_generation,
-                &binding.record,
-                (binding.object_id, binding.nonce),
-            ) {
-                Ok(()) => return Ok(binding.object_id),
-                Err(CloudError::Rejected(409, body)) => {
-                    let Some(refusal) = JournalBindingRefusal::classify(&body) else {
-                        return Err(CloudError::Rejected(409, body));
-                    };
-                    let diagnostic =
-                        journal_refusal_diagnostic(*next_seq, &binding.object_id, refusal);
-                    eprintln!("engram: journal record refused {diagnostic}");
-                    match refusal {
-                        // A different object is already indexed at this
-                        // sequence. This publication has a fresh content-bound
-                        // object id, so move to the next gapless position.
-                        JournalBindingRefusal::IntentSequence => {
-                            *next_seq = next_seq.saturating_add(1);
-                            if next_seq.saturating_sub(self.args.journal_cursor.0)
-                                > MAX_INTENT_SEQ_PROBE
-                            {
-                                return Err(CloudError::Http(format!(
-                                    "journal intent chain refused {MAX_INTENT_SEQ_PROBE} consecutive \
-                                     sequences from {}; the local cursor is far behind the server's \
-                                     and publishing cannot proceed; last refusal: {diagnostic}",
-                                    self.args.journal_cursor.0
-                                )));
-                            }
-                        }
-                        // The same object id is already bound to another
-                        // upload. Stepping would hide a failure of this
-                        // publication's byte-replay invariant, so surface it.
-                        JournalBindingRefusal::ObjectId => {
-                            return Err(CloudError::JournalRecordRefused(diagnostic));
-                        }
-                    }
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    }
-}
-
-/// Durable set of already-confirmed upload object ids for one publication
-/// attempt. Plain-text hex lines, appended and fsync'd after each confirmed
-/// PUT; unreadable or partial content degrades to an empty set (worst case:
-/// a redundant re-PUT that the server's write-once path absorbs). Keyed by
-/// (pub_id, attempt) in the filename so a fresh attempt never inherits a
-/// stale set.
-struct UploadProgress {
-    file: Option<std::fs::File>,
-    seen: std::collections::HashSet<[u8; 16]>,
-}
-
-impl UploadProgress {
-    fn open(path: Option<&std::path::Path>) -> Self {
-        let Some(path) = path else {
-            return Self {
-                file: None,
-                seen: Default::default(),
-            };
-        };
-        let mut seen = std::collections::HashSet::new();
-        if let Ok(existing) = std::fs::read_to_string(path) {
-            for line in existing.lines() {
-                if let Some(id) = hex_to_array(line.trim()) {
-                    seen.insert(id);
-                }
-            }
-        }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .ok();
-        Self { file, seen }
-    }
-
-    fn contains(&self, id: &[u8; 16]) -> bool {
-        self.seen.contains(id)
-    }
-
-    fn record(&mut self, id: &[u8; 16]) {
-        use std::io::Write;
-        if let Some(file) = self.file.as_mut() {
-            if writeln!(file, "{}", hex(id)).is_ok() {
-                let _ = file.sync_data();
-            }
-        }
-        self.seen.insert(*id);
-    }
 }
 
 /// Blocking publish entry point for the module's blocking-pool arms.
 pub fn publish_blocking(
     target: &CloudTarget,
-    args: PublishArgs,
+    args: PublishArgs<'_>,
 ) -> Result<(serde_json::Value, (u64, [u8; 16])), CloudError> {
     let device_key = ed25519_dalek::SigningKey::from_bytes(&args.device_seed);
     target.publish(&device_key, &args)
@@ -923,87 +549,6 @@ impl CloudTarget {
             404 => Ok(None),
             s => Err(CloudError::Rejected(s, error_body(resp))),
         }
-    }
-
-    /// Seal + PUT one journal record, then register it in the DO's
-    /// per-device index (design §12.4: object first, index second — an
-    /// indexed-but-missing object would poison reconstruction, while
-    /// an uploaded-but-unindexed object is a harmless orphan).
-    ///
-    /// `binding` is already durable in the sidecar. The gateway accepts a
-    /// repeated sequence only when its object id and kind match, and the object
-    /// store accepts a repeated id only when its ciphertext bytes match.
-    #[allow(clippy::too_many_arguments)]
-    fn put_journal_record(
-        &self,
-        account_id: [u8; 16],
-        keyset_id: [u8; 16],
-        bmk: &[u8; 32],
-        device_key: &ed25519_dalek::SigningKey,
-        pseudonym: [u8; 16],
-        control_head: [u8; 32],
-        account_generation: u32,
-        record: &engram_core::journal_records::JournalRecord,
-        binding: ([u8; 16], [u8; 24]),
-    ) -> Result<(), CloudError> {
-        let (object_id, nonce) = binding;
-        let ctx = engram_core::envelope::ObjectContext {
-            account_id,
-            keyset_id,
-            object_id,
-            object_type: engram_core::envelope::ObjectType::JournalIntent,
-            key_epoch: record.key_epoch,
-            encoding: engram_core::envelope::Encoding::Zstd,
-        };
-        // THE NONCE MUST BE REUSED WITH THE OBJECT ID. Sealing identical
-        // plaintext under a fresh nonce produces different ciphertext, which
-        // the write-once object store correctly refuses for the same id.
-        let wire = engram_core::envelope::seal(
-            bmk,
-            &ctx,
-            &nonce,
-            &engram_core::journal_records::journal_record_to_bytes(record),
-        )
-        .map_err(|e| CloudError::Http(format!("seal: {e:?}")))?;
-        let url = format!("{}/o/{}", self.base_url, hex(&object_id));
-        let resp = self
-            .client()
-            .put(&url)
-            .bearer_auth(self.bearer())
-            .header("x-engram-generation", account_generation.to_string())
-            .body(wire)
-            .send()
-            .map_err(|e| CloudError::Http(e.to_string()))?;
-        if resp.status().as_u16() != 200 {
-            let status = resp.status().as_u16();
-            let text = error_body(resp);
-            self.maybe_discard_stale_token(status, &text);
-            return Err(CloudError::Rejected(status, text));
-        }
-
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        let op_ctx = OpContext {
-            account_id,
-            control_head,
-            account_generation,
-            expiry_do_ms: now_ms + 120_000,
-        };
-        let mut op_nonce = [0u8; 24];
-        getrandom::getrandom(&mut op_nonce).expect("OS CSPRNG");
-        let body = client_ops::journal_intent_append(
-            device_key,
-            &op_ctx,
-            pseudonym,
-            record.intent_seq,
-            object_id,
-            record.kind,
-            op_nonce,
-        );
-        self.post_op(&account_id, body)?;
-        Ok(())
     }
 
     /// GET the account state view (heads, control head, quota).
@@ -2458,37 +2003,6 @@ impl CloudTarget {
         serde_json::from_str(&text).map_err(|error| CloudError::Http(format!("bad json: {error}")))
     }
 
-    fn put_object(
-        &self,
-        object_id: &[u8; 16],
-        wire: Vec<u8>,
-        reservation: Option<([u8; 16], u32)>,
-        account_generation: u32,
-    ) -> Result<(), CloudError> {
-        let url = format!("{}/o/{}", self.base_url, hex(object_id));
-        let mut request = self
-            .client()
-            .put(&url)
-            .bearer_auth(self.bearer())
-            .header("x-engram-generation", account_generation.to_string());
-        if let Some((pub_id, attempt)) = reservation {
-            request = request
-                .header("x-engram-pub-id", hex(&pub_id))
-                .header("x-engram-attempt", attempt.to_string());
-        }
-        let resp = request
-            .body(wire)
-            .send()
-            .map_err(|e| CloudError::Http(e.to_string()))?;
-        let status = resp.status().as_u16();
-        if status != 200 {
-            let text = error_body(resp);
-            self.maybe_discard_stale_token(status, &text);
-            return Err(CloudError::Rejected(status, text));
-        }
-        Ok(())
-    }
-
     /// Upload one claimed session tail through the same claim/finalize
     /// Worker path as ordinary objects. The claim sequence and session binding
     /// are sent together so the account DO can protect the object at birth.
@@ -2526,287 +2040,386 @@ impl CloudTarget {
         Ok(())
     }
 
-    /// Drive the §7 cloud half. Returns the DO's head-CAS response
-    /// plus the advanced journal cursor. Every step is resumable:
-    /// reserve is idempotent by (pub_id, attempt, intent), PUTs are
-    /// write-once-idempotent, Worker registration and journal indexing
-    /// are effect-idempotent, and a repeated CAS surfaces as a
-    /// nonce/precondition rejection the caller reconciles via §7's
-    /// AMBIGUOUS rules.
+    /// Drive the v2 reserve/claim/upload/staged-head-CAS publication protocol.
+    /// The encrypted staging journal owns the immutable declaration and SQLite
+    /// owns exact claim batches plus receipts, so retries never mint new
+    /// identifiers or transfer objects the worker classified as reusable.
     fn publish(
         &self,
-        device_key: &ed25519_dalek::SigningKey,
-        p: &PublishArgs,
+        _device_key: &ed25519_dalek::SigningKey,
+        p: &PublishArgs<'_>,
     ) -> Result<(serde_json::Value, (u64, [u8; 16])), CloudError> {
+        use engram_core::client_ops::{
+            PublishEnvelope, PublishRequest, PublishRouteReply, PUBLICATION_PAGE_CAP,
+        };
+
+        p.declaration
+            .validate()
+            .map_err(|error| CloudError::Http(error.into()))?;
+
+        let manifest_path = p.staging_dir.join(hex(&p.new_head.object_id));
+        let manifest_wire = std::fs::read(&manifest_path).map_err(|error| {
+            CloudError::StagingMissing(format!(
+                "staged manifest {} is missing ({error}); re-run backup.run",
+                hex(&p.new_head.object_id)
+            ))
+        })?;
+        let manifest_claim = client_ops::PublishClaim {
+            object_id: p.new_head.object_id,
+            object_type: engram_core::envelope::ObjectType::Manifest as u8,
+            wire_len: manifest_wire.len() as u64,
+            wire_b3: *blake3::hash(&manifest_wire).as_bytes(),
+        };
+        let mut claims = p.declaration.closure.clone();
+        if claims
+            .iter()
+            .any(|claim| claim.object_id == manifest_claim.object_id)
+        {
+            return Err(CloudError::Http(
+                "manifest object appears in publication closure".into(),
+            ));
+        }
+        claims.push(manifest_claim);
+
+        let post_publish = |request: PublishRequest| -> Result<PublishRouteReply, CloudError> {
+            let url = format!("{}/account/{}/publish", self.base_url, hex(&p.account_id));
+            let response = self
+                .client()
+                .post(url)
+                .bearer_auth(self.bearer())
+                .header("content-type", "application/json")
+                .body(
+                    serde_json::to_vec(&PublishEnvelope {
+                        control_head: p.control_head,
+                        request,
+                    })
+                    .map_err(|error| CloudError::Http(error.to_string()))?,
+                )
+                .send()
+                .map_err(|error| CloudError::Http(error.to_string()))?;
+            let status = response.status().as_u16();
+            if status != 200 {
+                let text = error_body(response);
+                self.maybe_discard_stale_token(status, &text);
+                return Err(CloudError::Rejected(status, text));
+            }
+            let text = response
+                .text()
+                .map_err(|error| CloudError::Http(error.to_string()))?;
+            serde_json::from_str::<PublishRouteReply>(&text)
+                .map_err(|error| CloudError::Http(format!("invalid publish response: {error}")))
+        };
+
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
+            .map_err(|error| CloudError::Http(error.to_string()))?
             .as_millis() as u64;
-        // The account generation the WHOLE publication runs under (read
-        // once; every sub-op carries it so a post-reseed fence rejects a
-        // stale-generation envelope — REQ-2A-7b).
-        let account_generation = self.current_generation(&p.account_id)?;
-        let ctx = OpContext {
-            account_id: p.account_id,
-            control_head: p.control_head,
-            account_generation,
-            expiry_do_ms: now_ms + 120_000,
+        let reservation_bytes = claims.iter().try_fold(0u64, |sum, claim| {
+            sum.checked_add(claim.wire_len)
+                .ok_or_else(|| CloudError::Http("publication byte total overflow".into()))
+        })?;
+        let reservation = match p
+            .store
+            .publication_reservation(p.pub_id)
+            .map_err(|error| CloudError::Http(error.to_string()))?
+        {
+            Some(reservation) => reservation,
+            None => {
+                let reservation = engram_store::PublicationReservationRow {
+                    pub_id: p.pub_id,
+                    bytes: reservation_bytes,
+                    expires_at: now_ms.saturating_add(60 * 60 * 1_000),
+                };
+                p.store
+                    .put_publication_reservation(&reservation)
+                    .map_err(|error| CloudError::Http(error.to_string()))?;
+                reservation
+            }
         };
-        let nonce = || {
-            let mut v = [0u8; 24];
-            getrandom::getrandom(&mut v).expect("OS CSPRNG");
-            v
+        if reservation.bytes != reservation_bytes {
+            return Err(CloudError::Http(
+                "durable reservation does not match publication declaration".into(),
+            ));
+        }
+        let reservation_token = match post_publish(PublishRequest::Reserve {
+            pub_id: p.pub_id,
+            bytes: reservation.bytes,
+            expires_at: reservation.expires_at,
+        })? {
+            PublishRouteReply::Reserved { reservation_token } => reservation_token,
+            reply => {
+                return Err(CloudError::Http(format!(
+                    "unexpected reserve response: {reply:?}"
+                )))
+            }
         };
+        if reservation_token.account_id != p.account_id
+            || reservation_token.pub_id != p.pub_id
+            || reservation_token.expires_at != reservation.expires_at
+        {
+            return Err(CloudError::Http(
+                "reservation token does not match the durable reservation".into(),
+            ));
+        }
 
-        // 1. RESERVE (admission = the only quota check). The reservation
-        // authorizes exactly this publication's upload object-ids
-        // (audit #2b) — every PUT below is checked against them.
-        let total: u64 = p.upload_set.iter().map(|(_, len)| *len).sum();
-        let upload_ids: Vec<[u8; 16]> = p.upload_set.iter().map(|(id, _)| *id).collect();
-        let body = client_ops::object_reserve(
-            device_key,
-            &ctx,
-            p.pub_id,
-            p.attempt,
-            p.intent_digest,
-            total,
-            &p.pins,
-            &upload_ids,
-            nonce(),
-        );
-        let reserve = self.post_op(&p.account_id, body)?;
-        match reserve["ok"].as_str() {
-            Some("reserved") => {}
-            Some("reservation_state") => {
-                let state = reserve["state"]
-                    .as_u64()
-                    .and_then(|state| u8::try_from(state).ok())
-                    .ok_or_else(|| {
-                        CloudError::Http(format!(
-                            "invalid object reserve response (missing u8 state): {reserve}"
-                        ))
+        let durable_batches = p
+            .store
+            .publication_claim_batches(p.pub_id)
+            .map_err(|error| CloudError::Http(error.to_string()))?
+            .into_iter()
+            .map(|batch| (batch.batch_seq, batch))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let mut uploaded_objects = 0u64;
+        let mut uploaded_bytes = 0u64;
+        let mut reused_objects = 0u64;
+        for (batch_index, batch_claims) in claims.chunks(PUBLICATION_PAGE_CAP).enumerate() {
+            let batch_seq = batch_index as u64;
+            let batch_claims = batch_claims.to_vec();
+            let claimed = if let Some(stored) = durable_batches.get(&batch_seq) {
+                let stored_claims: Vec<client_ops::PublishClaim> =
+                    serde_json::from_slice(&stored.claims_json).map_err(|error| {
+                        CloudError::Http(format!("invalid durable claim batch: {error}"))
                     })?;
-                if state != 0 {
-                    return Err(CloudError::ReservationNotOpen(state));
+                if stored_claims != batch_claims {
+                    return Err(CloudError::Http(
+                        "durable claim batch does not match publication declaration".into(),
+                    ));
+                }
+                serde_json::from_slice::<PublishRouteReply>(&stored.reply_json).map_err(
+                    |error| CloudError::Http(format!("invalid durable claim receipt: {error}")),
+                )?
+            } else {
+                let reply = post_publish(PublishRequest::ClaimBatch {
+                    pub_id: p.pub_id,
+                    batch_seq,
+                    claims: batch_claims.clone(),
+                })?;
+                let row = engram_store::PublicationClaimBatchRow {
+                    pub_id: p.pub_id,
+                    batch_seq,
+                    claims_json: serde_json::to_vec(&batch_claims)
+                        .map_err(|error| CloudError::Http(error.to_string()))?,
+                    reply_json: serde_json::to_vec(&reply)
+                        .map_err(|error| CloudError::Http(error.to_string()))?,
+                };
+                p.store
+                    .put_publication_claim_batch(&row)
+                    .map_err(|error| CloudError::Http(error.to_string()))?;
+                reply
+            };
+            let (classifications, claim_receipt) = match claimed {
+                PublishRouteReply::Claimed {
+                    classifications,
+                    claim_receipt,
+                } => (classifications, claim_receipt),
+                reply => {
+                    return Err(CloudError::Http(format!(
+                        "unexpected claim response: {reply:?}"
+                    )))
+                }
+            };
+            if claim_receipt.account_id != p.account_id
+                || claim_receipt.reservation_token_digest != reservation_token.digest()
+                || claim_receipt.batch_seq != batch_seq
+                || claim_receipt.claims_b3 != client_ops::publish_claims_digest(&batch_claims)
+                || claim_receipt.expires_at != reservation.expires_at
+                || classifications.len() != batch_claims.len()
+            {
+                return Err(CloudError::Http(
+                    "claim receipt does not match the durable claim batch".into(),
+                ));
+            }
+
+            let receipt_header = engram_core::jwt::b64url_encode(
+                &serde_json::to_vec(&claim_receipt)
+                    .map_err(|error| CloudError::Http(error.to_string()))?,
+            );
+            let batch_header = engram_core::jwt::b64url_encode(
+                &serde_json::to_vec(&batch_claims)
+                    .map_err(|error| CloudError::Http(error.to_string()))?,
+            );
+            for (claim, classification) in batch_claims.iter().zip(classifications) {
+                if classification.object_id != claim.object_id {
+                    return Err(CloudError::Http(
+                        "claim classification order does not match request".into(),
+                    ));
+                }
+                if !classification.upload {
+                    reused_objects = reused_objects.saturating_add(1);
+                    continue;
+                }
+                uploaded_objects = uploaded_objects.saturating_add(1);
+                uploaded_bytes = uploaded_bytes.saturating_add(claim.wire_len);
+                let wire = if claim.object_id == p.new_head.object_id {
+                    manifest_wire.clone()
+                } else {
+                    let path = p.staging_dir.join(hex(&claim.object_id));
+                    std::fs::read(&path).map_err(|error| {
+                        CloudError::StagingMissing(format!(
+                            "staged object {} is missing ({error}); re-run backup.run",
+                            hex(&claim.object_id)
+                        ))
+                    })?
+                };
+                if wire.len() as u64 != claim.wire_len
+                    || *blake3::hash(&wire).as_bytes() != claim.wire_b3
+                {
+                    return Err(CloudError::StagingMissing(format!(
+                        "staged object {} no longer matches its signed claim",
+                        hex(&claim.object_id)
+                    )));
+                }
+                let url = format!("{}/o/{}", self.base_url, hex(&claim.object_id));
+                let response = self
+                    .client()
+                    .put(url)
+                    .bearer_auth(self.bearer())
+                    .header("x-engram-claim-receipt", &receipt_header)
+                    .header("x-engram-claim-batch", &batch_header)
+                    .body(wire)
+                    .send()
+                    .map_err(|error| CloudError::Http(error.to_string()))?;
+                let status = response.status().as_u16();
+                if status != 200 {
+                    let text = error_body(response);
+                    self.maybe_discard_stale_token(status, &text);
+                    return Err(CloudError::Rejected(status, text));
+                }
+                let readback = self.get_object(&claim.object_id)?.ok_or_else(|| {
+                    CloudError::Http(format!(
+                        "object PUT readback did not find {}",
+                        hex(&claim.object_id)
+                    ))
+                })?;
+                if readback.len() as u64 != claim.wire_len
+                    || *blake3::hash(&readback).as_bytes() != claim.wire_b3
+                {
+                    return Err(CloudError::Equivocation(format!(
+                        "object PUT readback disagrees for {}",
+                        hex(&claim.object_id)
+                    )));
                 }
             }
-            _ => {
+        }
+
+        match post_publish(PublishRequest::HeadCasBegin {
+            declaration: p.declaration.clone(),
+            pub_id: p.pub_id,
+            device: p.device_pseudonym,
+            rank: p.rank,
+            manifest_id: p.new_head.object_id,
+            expected_manifest_id: p.expected_head.as_ref().map(|head| head.object_id),
+            head_hash: p.commit_hash,
+        })? {
+            PublishRouteReply::HeadCasBegun => {}
+            reply => {
                 return Err(CloudError::Http(format!(
-                    "unexpected object reserve response: {reserve}"
-                )));
+                    "unexpected head begin response: {reply:?}"
+                )))
             }
         }
 
-        // 2. Each PUT is claimed and Worker-registered before success.
-        // Confirmed ids land in the progress sidecar (fsync per append) so
-        // a killed publish resumes past them instead of re-transferring.
-        // Wire bytes are read from disk only for ids not already confirmed
-        // — resume stays cheap and peak memory is one object at a time.
-        let mut progress = UploadProgress::open(p.progress_path.as_deref());
-        for (object_id, _len) in &p.upload_set {
-            if progress.contains(object_id) {
-                continue;
+        let mut cursor = 0u64;
+        while cursor < p.declaration.len() as u64 {
+            let records = p
+                .declaration
+                .page(cursor)
+                .map_err(|error| CloudError::Http(error.into()))?;
+            let expected_next = cursor.saturating_add(records.len() as u64);
+            match post_publish(PublishRequest::HeadCasPage {
+                pub_id: p.pub_id,
+                cursor,
+                records,
+            })? {
+                PublishRouteReply::HeadCasPageReady { next_cursor }
+                    if next_cursor == expected_next =>
+                {
+                    cursor = next_cursor;
+                }
+                reply => {
+                    return Err(CloudError::Http(format!(
+                        "unexpected head page response at cursor {cursor}: {reply:?}"
+                    )))
+                }
             }
-            let wire_path = p.staging_dir.join(hex(object_id));
-            let wire = std::fs::read(&wire_path).map_err(|error| {
-                CloudError::StagingMissing(format!(
-                    "staged object {} is missing ({error}); re-run backup.run",
-                    hex(object_id)
-                ))
-            })?;
-            self.put_object(
-                object_id,
-                wire,
-                Some((p.pub_id, p.attempt)),
-                account_generation,
-            )?;
-            progress.record(object_id);
         }
 
-        // 3. PUB_INTENT journal record BEFORE the CAS (§12.4:
-        // reconstruction must see the intent even if we die mid-CAS).
-        let (mut next_seq, mut prev_oid) = p.journal_cursor;
-        let mut journal_appender = JournalAppender::open(self, p, device_key, account_generation)?;
-        // Both INTENT and LANDED use JournalAppender::append. The shared rule
-        // durably binds the signed record before sending and steps past only a
-        // sequence owned by another record.
-        //
-        // The seq may already be taken by an id this device cannot reproduce --
-        // for example, a record from before the binding sidecar existed.
-        // Nothing exposes the server's intent chain, so that id is unknowable
-        // and the sequence can never be satisfied locally. A duplicate record
-        // naming the same pub_id and head is redundant rather than
-        // contradictory, and stepping forward preserves the gateway's gapless
-        // sequence chain.
-        //
-        // STRING CLASSIFICATION IS DELIBERATE AT THE TRANSPORT BOUNDARY. The
-        // gateway's typed refusals reach us through `Response::error(reason,
-        // status)` as bare text, while adapters may wrap that text in JSON.
-        // There is no structured refusal shape a client-only change can decode.
-        // JournalBindingRefusal immediately converts the two stable reasons to
-        // local typed cases so recovery never branches on arbitrary body text.
-        prev_oid = journal_appender.append(
-            engram_core::journal_records::KIND_INTENT,
-            &mut next_seq,
-            prev_oid,
-        )?;
-        next_seq = next_seq.saturating_add(1);
-
-        // 4. Head CAS — finalizes the reservation atomically. The envelope
-        // freshness window is 120s but the upload phase above can run for
-        // many minutes on a large first capture, so the context is re-minted
-        // here: same control head and generation (the actual fences), fresh
-        // signing time.
-        let cas_now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        let ctx = OpContext {
-            expiry_do_ms: cas_now_ms.saturating_add(120_000),
-            ..ctx
+        let mut commit_error = match post_publish(PublishRequest::HeadCasCommit {
+            pub_id: p.pub_id,
+            device: p.device_pseudonym,
+            rank: p.rank,
+            manifest_id: p.new_head.object_id,
+            head_hash: p.commit_hash,
+        }) {
+            Ok(PublishRouteReply::HeadCasCommitted) => None,
+            Ok(reply) => Some(CloudError::Http(format!(
+                "unexpected head commit response: {reply:?}"
+            ))),
+            Err(error) => Some(error),
         };
-        let expected = p.expected_head.as_ref().map(WireRefOwned::as_wire);
-        let body = client_ops::manifest_head_cas(
-            device_key,
-            &ctx,
-            p.device_pseudonym,
-            p.pub_id,
-            p.attempt,
-            expected.as_ref(),
-            &p.new_head.as_wire(),
-            nonce(),
-        );
-        // A CAS ERROR IS NOT PROOF THAT THE CAS FAILED, so it must not
-        // short-circuit the readback below.
-        //
-        // The readback exists precisely to resolve "did it land", and a
-        // failed response is the case that most needs resolving: the
-        // gateway applies the head move and finalizes the reservation in
-        // one transaction, so a response lost after that commit — a 500,
-        // a dropped connection, a killed process — leaves the head
-        // ADVANCED while the caller believes it failed.
-        //
-        // Propagating here made that state permanent. Every later retry
-        // re-reserved the same (pub_id, attempt), got the recorded
-        // FINALIZED state back as a success, re-uploaded nothing, and
-        // died at this CAS with `reservation not admissible` — because a
-        // finalized reservation is not admissible for a second head
-        // move. Correct refusal, unreachable recovery: the publication
-        // had ALREADY LANDED and only the readback could say so.
-        //
-        // So the error is CARRIED, not raised, and surfaced below only
-        // if the readback agrees the head never moved.
-        let cas_outcome = self.post_op(&p.account_id, body);
-
-        // 5. READBACK (§7 AMBIGUOUS reconcile): the CAS response alone is
-        // not proof — READ our own head cell and classify. Besides this
-        // publication and its expected predecessor, the head may name another
-        // staged commit whose cloud success was never recorded locally.
-        let state = match self.get_state(&p.account_id) {
-            Ok(state) => state,
-            // Without a readback there is nothing to classify, so the
-            // CAS outcome is all we have. Report the CAS error when
-            // there was one: it describes the operation that matters,
-            // and the state read is only the instrument.
-            Err(state_error) => return Err(cas_outcome.err().unwrap_or(state_error)),
+        let state_url = format!("{}/account/{}/state", self.base_url, hex(&p.account_id));
+        let state_response = match self
+            .client()
+            .get(state_url)
+            .bearer_auth(self.bearer())
+            .header("x-engram-device-pseudonym", hex(&p.device_pseudonym))
+            .send()
+        {
+            Ok(response) => response,
+            Err(error) => {
+                return Err(commit_error
+                    .take()
+                    .unwrap_or_else(|| CloudError::Http(error.to_string())))
+            }
         };
-        let observed_cell = &state["heads"][hex(&p.device_pseudonym)];
-        let observed = observed_cell["commitHash"].as_str().map(str::to_string);
-        let ours = hex(&p.commit_hash);
-        let expected = p.expected_head.as_ref().map(|w| hex(&w.commit_hash));
-        // Absent cell == the all-zero "no head" the first publication's
-        // expected_head expresses.
-        let observed_norm = observed.clone().unwrap_or_else(|| hex(&[0u8; 32]));
-        let expected_norm = expected.unwrap_or_else(|| hex(&[0u8; 32]));
-
-        if observed_norm == ours {
-            // Case 1 — LANDED. Proven by readback; write the LANDED
-            // record (§12.4) and report the publication durable.
-            //
-            // Reached whether or not the CAS response arrived. The head
-            // cell is the authority: it moves only via this device and
-            // only through this operation, so observing our own commit
-            // hash there means our publication is what moved it.
-            if let Err(error) = &cas_outcome {
+        let state_status = state_response.status().as_u16();
+        if state_status != 200 {
+            let text = error_body(state_response);
+            return Err(commit_error
+                .take()
+                .unwrap_or(CloudError::Rejected(state_status, text)));
+        }
+        let state_text = state_response
+            .text()
+            .map_err(|error| CloudError::Http(format!("invalid state readback: {error}")))?;
+        let state: serde_json::Value = serde_json::from_str(&state_text)
+            .map_err(|error| CloudError::Http(format!("invalid state readback: {error}")))?;
+        let observed = state
+            .get("calling_device_head")
+            .filter(|value| !value.is_null());
+        let observed_manifest = observed
+            .and_then(|value| value.get("manifest_id"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(hex_to_array);
+        let observed_hash = observed
+            .and_then(|value| value.get("head_hash"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(hex_to_32);
+        if observed_manifest == Some(p.new_head.object_id) && observed_hash == Some(p.commit_hash) {
+            if let Some(error) = &commit_error {
                 eprintln!(
-                    "engram: head CAS reported {error:?}, but readback proves it landed; \
-                     reconciling"
+                    "engram: v2 head commit reported {error:?}, but /state readback proves it landed"
                 );
             }
-            // The readback verdict is already final. Journal registration may
-            // retry or step forward, but it cannot reclassify the head as unlanded.
-            prev_oid = journal_appender.append(
-                engram_core::journal_records::KIND_LANDED,
-                &mut next_seq,
-                prev_oid,
-            )?;
-            next_seq = next_seq.saturating_add(1);
-            Ok((
-                cas_outcome.unwrap_or_else(|_| serde_json::json!({"reconciled": "readback"})),
-                (next_seq, prev_oid),
-            ))
-        } else if observed_norm == expected_norm {
-            // Case 2 — the head did NOT move. The publication is not
-            // durable; caller must NOT mark PUBLISHED. Retryable (same
-            // pub_id/attempt reconciles).
-            //
-            // A CAS error here is the informative one — it says WHY the
-            // head did not move, where CasNotLanded says only that it
-            // did not.
-            Err(cas_outcome.err().unwrap_or(CloudError::CasNotLanded))
-        } else if let Some(staged_commit) = p
-            .staged_commit_hashes
-            .iter()
-            .find(|commit| hex(*commit) == observed_norm)
-        {
-            // A different local generation demonstrably reached this device's
-            // cloud head. Store reconciliation belongs to the caller; widening
-            // Equivocation here would erase the distinction between our own
-            // stranded publication and a genuinely foreign head.
-            Err(CloudError::ObservedStagedHead(*staged_commit))
-        } else if let Some(retired_commit) = p
-            .retired_commit_hashes
-            .iter()
-            .find(|commit| hex(*commit) == observed_norm)
-        {
-            let object_id = observed_cell["objectId"]
-                .as_str()
-                .and_then(hex_to_array)
-                .ok_or_else(|| {
-                    CloudError::Equivocation(format!(
-                        "known-retired device head {observed_norm} has no valid objectId"
-                    ))
-                })?;
-            let key_epoch = observed_cell["keyEpoch"]
-                .as_u64()
-                .and_then(|value| u32::try_from(value).ok())
-                .ok_or_else(|| {
-                    CloudError::Equivocation(format!(
-                        "known-retired device head {observed_norm} has no valid keyEpoch"
-                    ))
-                })?;
-            let encoding_id = observed_cell["encodingId"]
-                .as_u64()
-                .and_then(|value| u8::try_from(value).ok())
-                .ok_or_else(|| {
-                    CloudError::Equivocation(format!(
-                        "known-retired device head {observed_norm} has no valid encodingId"
-                    ))
-                })?;
-            Err(CloudError::ObservedRetiredHead {
-                commit_hash: *retired_commit,
-                object_id,
-                key_epoch,
-                encoding_id,
-            })
-        } else {
-            // Case 3 — no current publication, expected predecessor, or exact
-            // staged/retired commit owned by this device matches. This remains
-            // loud rollback/equivocation evidence.
-            Err(CloudError::Equivocation(format!(
-                "device head is {observed_norm}, expected our {ours} or prior {expected_norm}"
-            )))
+            return Ok((
+                serde_json::json!({
+                    "ok": "head_cas_committed",
+                    "rank": p.rank,
+                    "uploadedObjects": uploaded_objects,
+                    "uploadedBytes": uploaded_bytes,
+                    "reusedObjects": reused_objects,
+                }),
+                p.journal_cursor,
+            ));
         }
+        if observed_manifest == p.expected_head.as_ref().map(|head| head.object_id) {
+            return Err(commit_error.take().unwrap_or(CloudError::CasNotLanded));
+        }
+        Err(CloudError::Equivocation(format!(
+            "v2 head readback observed manifest {:?} and hash {:?}",
+            observed_manifest.map(|value| hex(value.as_slice())),
+            observed_hash.map(|value| hex(value.as_slice()))
+        )))
     }
 
     /// Publish the account's GENESIS record (first-enable, §2.5 cloud

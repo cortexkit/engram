@@ -57,6 +57,8 @@ impl SlabRef {
             encoding_id: self.encoding_id,
             key_epoch: self.key_epoch,
             raw_len: self.raw_len,
+            wire_len: self.wire_len,
+            wire_b3: self.wire_b3,
         }
     }
 }
@@ -1134,7 +1136,8 @@ impl Staging<'_> {
                     encoding_id: map_tip.encoding_id,
                     key_epoch: map_tip.key_epoch,
                     slice: None,
-                    wire_len: None,
+                    wire_len: Some(map_tip.wire_len),
+                    wire_b3: Some(map_tip.wire_b3),
                     staged_locally: true,
                 }],
             };
@@ -2012,7 +2015,8 @@ mod tests {
                     key_epoch: 0,
                     raw_len: chunk.raw_len,
                     slice: None,
-                    wire_len: None,
+                    wire_len: chunk.wire_len,
+                    wire_b3: chunk.wire_b3,
                 },
             );
         }

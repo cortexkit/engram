@@ -4826,6 +4826,8 @@ impl EngramState {
                 encoding_id: engram_core::envelope::Encoding::Raw as u8,
                 key_epoch,
                 raw_len: upload.len,
+                wire_len: upload.len,
+                wire_b3: upload.digest,
             });
         }
         if let Some(last) = completed.last() {
@@ -6798,7 +6800,7 @@ fn hex_to_32(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-const OBJ_REF_WIRE_BYTES: usize = 16 + 32 + 1 + 4 + 8;
+const OBJ_REF_WIRE_BYTES: usize = 16 + 32 + 1 + 4 + 8 + 8 + 32;
 
 /// Encode locally persisted archive references. The session status endpoint
 /// exposes only object ids, so the writer retains the authenticated
@@ -6817,6 +6819,8 @@ fn encode_cumulative_archive_index(
         bytes.push(reference.encoding_id);
         bytes.extend_from_slice(&reference.key_epoch.to_le_bytes());
         bytes.extend_from_slice(&reference.raw_len.to_le_bytes());
+        bytes.extend_from_slice(&reference.wire_len.to_le_bytes());
+        bytes.extend_from_slice(&reference.wire_b3);
     }
     Ok(bytes)
 }
@@ -6863,12 +6867,24 @@ fn decode_cumulative_archive_index(
                 .map_err(|_| "cumulative archive index is malformed".to_string())?,
         );
         at += 8;
+        let wire_len = u64::from_le_bytes(
+            bytes[at..at + 8]
+                .try_into()
+                .map_err(|_| "cumulative archive index is malformed".to_string())?,
+        );
+        at += 8;
+        let wire_b3 = bytes[at..at + 32]
+            .try_into()
+            .map_err(|_| "cumulative archive index is malformed".to_string())?;
+        at += 32;
         references.push(engram_core::cloud::token::ObjRef {
             object_id,
             digest,
             encoding_id,
             key_epoch,
             raw_len,
+            wire_len,
+            wire_b3,
         });
     }
     if references
@@ -6965,7 +6981,9 @@ fn prepare_header_archive_upload(
         digest: *blake3::hash(&sealed).as_bytes(),
         encoding_id: engram_core::envelope::Encoding::Raw as u8,
         key_epoch,
-        raw_len: sealed.len() as u64,
+        raw_len: archive.len() as u64,
+        wire_len: sealed.len() as u64,
+        wire_b3: *blake3::hash(&sealed).as_bytes(),
     };
     Ok((
         session::writer::TailUpload {
@@ -7003,6 +7021,8 @@ fn reconstruct_archive_index(
             encoding_id: header.encoding as u8,
             key_epoch: header.key_epoch,
             raw_len: wire.len() as u64,
+            wire_len: wire.len() as u64,
+            wire_b3: *blake3::hash(&wire).as_bytes(),
         });
     }
     references.sort_by_key(|reference| reference.object_id);
@@ -9883,7 +9903,15 @@ impl EngramState {
                 key_epoch: previous.key_epoch,
                 encoding_id: previous.encoding_id,
             });
+        let bmk_epoch0 = ks.bmk_for_epoch(0).ok_or((
+            "keystore_corrupt".into(),
+            "epoch-zero BMK required for stable entry pseudonyms".into(),
+        ))?;
+        let declaration =
+            engram_core::publish::publication_declaration(&split.entries, &bmk_epoch0)
+                .map_err(|error| ("capture_failed".into(), error.to_string()))?;
         journal.publication = Some(engram_core::staging::PublicationPlan {
+            declaration,
             upload_ids: split.upload_ids.clone(),
             pin_ids: split.pin_ids.clone(),
             expected_head: planned_expected_head,
@@ -10798,10 +10826,9 @@ impl EngramState {
         // Journals written before resume-publish persisted no cloud plan.
         // Uploading every local chunk is the safe compatibility fallback;
         // current journals reuse their immutable split and expected CAS head.
-        let (upload_ids, pin_ids, expected_head) = match &journal.publication {
+        let (declaration, expected_head) = match &journal.publication {
             Some(plan) => (
-                plan.upload_ids.clone(),
-                plan.pin_ids.clone(),
+                plan.declaration.clone(),
                 plan.expected_head.as_ref().map(|head| cloud::WireRefOwned {
                     object_id: head.object_id,
                     commit_hash: head.commit_hash,
@@ -10810,24 +10837,10 @@ impl EngramState {
                 }),
             ),
             None => {
-                let mut ids = journal
-                    .entries
-                    .values()
-                    .flatten()
-                    .flat_map(|item| item.chunks.iter().map(|chunk| chunk.object_id))
-                    .collect::<Vec<_>>();
-                ids.sort();
-                ids.dedup();
-                let expected = store
-                    .publication_head_before(generation.device_seq)
-                    .map_err(store_error)?
-                    .map(|previous| cloud::WireRefOwned {
-                        object_id: previous.object_id,
-                        commit_hash: previous.commit_hash,
-                        key_epoch: previous.key_epoch,
-                        encoding_id: previous.encoding_id,
-                    });
-                (ids, Vec::new(), expected)
+                return Err((
+                    "staging_incompatible".into(),
+                    "staged generation predates the v2 durable publication declaration; re-run backup.run".into(),
+                ));
             }
         };
 
@@ -10922,109 +10935,32 @@ impl EngramState {
             "keystore vanished during publication chain sync".into(),
         ))?;
 
-        // Lengths only — wire bytes stay on disk and are streamed one
-        // object at a time inside CloudTarget::publish at PUT time.
-        let mut upload_set = Vec::with_capacity(upload_ids.len() + 1);
-        for object_id in &upload_ids {
-            let path = staging_dir.join(hex16(object_id));
-            let len = std::fs::metadata(&path).map(|m| m.len()).map_err(|error| {
-                (
-                    "staging_missing".into(),
-                    format!(
-                        "staged object {} for generation {} is missing ({error}); re-run backup.run",
-                        hex16(object_id),
-                        generation.device_seq
-                    ),
-                )
-            })?;
-            upload_set.push((*object_id, len));
-        }
-        let manifest_path = staging_dir.join(hex16(&generation.manifest_object_id));
-        let manifest_len = std::fs::metadata(&manifest_path)
-            .map(|m| m.len())
-            .map_err(|error| {
-                (
-                    "staging_missing".into(),
-                    format!(
-                        "staged manifest for generation {} is missing ({error}); re-run backup.run",
-                        generation.device_seq
-                    ),
-                )
-            })?;
-        upload_set.push((generation.manifest_object_id, manifest_len));
-
-        let intent = complete_intent(
-            &upload_set,
-            &pin_ids,
-            generation.manifest_object_id,
-            generation.commit_hash,
-            generation.key_epoch,
-            &expected_head,
-        )
-        .digest();
-        // Measure the complete publication upload set, not only objects that
-        // this retry transferred after its progress sidecar was opened. The
-        // latter would make a resumed expensive generation look artificially
-        // cheap to the saturation alarm.
-        let upload_lengths = upload_set
-            .iter()
-            .map(|(_, wire_len)| (*wire_len, false))
-            .collect::<Vec<_>>();
-        let uploaded_bytes = engram_core::saturation::sum_declared_upload_lengths(&upload_lengths);
-        // The generation's declared upload set, not a count of successful PUT
-        // callbacks: on resume, the progress sidecar records objects an earlier
-        // attempt already transferred and the loop skips them, but they remain
-        // part of this generation's per-object publication cost.
-        let uploaded_objects = upload_set.len() as u64;
         let journal_cursor = store.journal_cursor().map_err(store_error)?;
-        // CloudTarget owns only transport classification. Give it the exact
-        // staged-unpublished commit set, while retaining the rows here so an
-        // observed match can be reconciled through the local store.
+        // Keep local staged rows until reading the v2 head confirms whether
+        // this exact publication succeeded or was superseded. Retire stale
+        // plans only after that confirmation.
         let staged_generations = store.list_unpublished_generations().map_err(store_error)?;
-        let staged_commit_hashes = staged_generations
-            .iter()
-            .filter(|row| row.device_seq != generation.device_seq)
-            .map(|row| row.commit_hash)
-            .collect();
-        let retired_commit_hashes = store
-            .retired_generation_commit_hashes()
-            .map_err(store_error)?;
-        let bmk = ks.bmk_for_epoch(generation.key_epoch).ok_or((
-            "keystore_corrupt".into(),
-            format!("generation {} BMK is unavailable", generation.device_seq),
-        ))?;
         let result = cloud::publish_blocking(
             &target,
             cloud::PublishArgs {
                 account_id: ks.account_id,
-                keyset_id: ks.keyset_id,
-                bmk,
-                key_epoch: generation.key_epoch,
                 journal_cursor,
                 commit_hash: generation.commit_hash,
                 control_head: ks.control_head,
                 device_seed: ks.device_seed,
                 device_pseudonym: ks.device_pseudonym,
                 pub_id: generation.pub_id,
-                attempt: 0,
-                intent_digest: intent,
-                upload_set,
+                rank: generation.device_seq,
+                declaration,
+                store,
                 staging_dir: staging_dir.clone(),
-                pins: pin_ids,
                 expected_head,
-                staged_commit_hashes,
-                retired_commit_hashes,
                 new_head: cloud::WireRefOwned {
                     object_id: generation.manifest_object_id,
                     commit_hash: generation.commit_hash,
                     key_epoch: generation.key_epoch,
                     encoding_id: 1,
                 },
-                progress_path: Some(upload_progress_path(kf, &generation.pub_id, 0)),
-                // Survives the staging dir, unlike the upload sidecar: the
-                // binding is what a LATER attempt needs, and an attempt can
-                // begin after the directory has been swept.
-                intent_binding_path: journal_binding_path(&kf.data_dir(), &ks.device_pseudonym),
             },
         );
 
@@ -11169,6 +11105,20 @@ impl EngramState {
                 ));
             }
         };
+        let uploaded_bytes = response
+            .get("uploadedBytes")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or((
+                "cloud_publish_failed".into(),
+                "v2 publish reply omitted uploadedBytes".into(),
+            ))?;
+        let uploaded_objects = response
+            .get("uploadedObjects")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or((
+                "cloud_publish_failed".into(),
+                "v2 publish reply omitted uploadedObjects".into(),
+            ))?;
         store
             .complete_publication(
                 generation.device_seq,
@@ -11177,6 +11127,9 @@ impl EngramState {
                 advanced_cursor.0,
                 advanced_cursor.1,
             )
+            .map_err(store_error)?;
+        store
+            .clear_publication_claim_batches(generation.pub_id)
             .map_err(store_error)?;
         // A successful publish proves the dedup plan was sound, so clear the
         // consecutive-self-heal count; any degraded state lifts and the next
@@ -17323,7 +17276,8 @@ mod tests {
                         offset: index * 4096,
                         len: 4096,
                     }),
-                    wire_len: None,
+                    wire_len: Some(8192),
+                    wire_b3: Some([10; 32]),
                 },
             );
         }
@@ -23633,43 +23587,40 @@ mod tests {
         std::fs::read_to_string(journal_binding_path(path, pseudonym)).unwrap()
     }
 
-    fn direct_journal_publish_args(
+    fn direct_journal_publish_args<'a>(
         path: &std::path::Path,
         keystore: &keystore::Keystore,
+        store: &'a engram_store::EngramStore,
         pub_id: [u8; 16],
         manifest_object_id: [u8; 16],
         commit_hash: [u8; 32],
         journal_cursor: (u64, [u8; 16]),
-    ) -> cloud::PublishArgs {
+    ) -> cloud::PublishArgs<'a> {
         let staging_dir = path.join("direct-journal-staging");
         std::fs::create_dir_all(&staging_dir).unwrap();
         cloud::PublishArgs {
             account_id: keystore.account_id,
-            keyset_id: keystore.keyset_id,
-            bmk: keystore.bmk_for_epoch(0).unwrap(),
-            key_epoch: 0,
             journal_cursor,
             commit_hash,
             control_head: keystore.control_head,
             device_seed: keystore.device_seed,
             device_pseudonym: keystore.device_pseudonym,
             pub_id,
-            attempt: 0,
-            intent_digest: commit_hash,
-            upload_set: Vec::new(),
+            rank: 1,
+            declaration: engram_core::client_ops::PublicationDeclaration {
+                entries: vec![],
+                closure: vec![],
+                support: vec![],
+            },
+            store,
             staging_dir,
-            pins: Vec::new(),
             expected_head: None,
-            staged_commit_hashes: Vec::new(),
-            retired_commit_hashes: Vec::new(),
             new_head: cloud::WireRefOwned {
                 object_id: manifest_object_id,
                 commit_hash,
                 key_epoch: 0,
                 encoding_id: 1,
             },
-            progress_path: None,
-            intent_binding_path: journal_binding_path(path, &keystore.device_pseudonym),
         }
     }
 
@@ -23996,6 +23947,7 @@ mod tests {
             direct_journal_publish_args(
                 &path,
                 &keystore,
+                state.store.as_ref().unwrap(),
                 [0x31; 16],
                 [0x41; 16],
                 commit_hash,
@@ -24035,6 +23987,7 @@ mod tests {
             direct_journal_publish_args(
                 &path,
                 &keystore,
+                state.store.as_ref().unwrap(),
                 pub_id,
                 manifest_id,
                 commit_hash,
@@ -24054,6 +24007,7 @@ mod tests {
             direct_journal_publish_args(
                 &path,
                 &keystore,
+                state.store.as_ref().unwrap(),
                 pub_id,
                 manifest_id,
                 commit_hash,
@@ -24094,6 +24048,7 @@ mod tests {
             direct_journal_publish_args(
                 &path,
                 &keystore,
+                state.store.as_ref().unwrap(),
                 [0x33; 16],
                 [0x43; 16],
                 [0x53; 32],
@@ -24110,6 +24065,7 @@ mod tests {
             direct_journal_publish_args(
                 &path,
                 &keystore,
+                state.store.as_ref().unwrap(),
                 [0x34; 16],
                 [0x44; 16],
                 [0x54; 32],
@@ -24167,6 +24123,7 @@ mod tests {
             direct_journal_publish_args(
                 &path,
                 &keystore,
+                state.store.as_ref().unwrap(),
                 [0x35; 16],
                 [0x45; 16],
                 commit_hash,
@@ -24205,6 +24162,7 @@ mod tests {
             direct_journal_publish_args(
                 &path,
                 &keystore,
+                state.store.as_ref().unwrap(),
                 pub_id,
                 manifest_id,
                 commit_hash,
@@ -24221,6 +24179,7 @@ mod tests {
             direct_journal_publish_args(
                 &path,
                 &keystore,
+                state.store.as_ref().unwrap(),
                 pub_id,
                 manifest_id,
                 commit_hash,
@@ -25833,6 +25792,11 @@ mod tests {
             module_id: "fleet".into(),
             complete: true,
             publication: Some(engram_core::staging::PublicationPlan {
+                declaration: engram_core::client_ops::PublicationDeclaration {
+                    entries: vec![],
+                    closure: vec![],
+                    support: vec![],
+                },
                 upload_ids: vec![],
                 pin_ids: vec![],
                 expected_head: Some(engram_core::staging::StagedCommitRef {
@@ -27826,6 +27790,8 @@ mod tests {
             encoding_id: engram_core::envelope::Encoding::Zstd as u8,
             key_epoch: 0,
             raw_len: 9,
+            wire_len: 9,
+            wire_b3: *blake3::hash(b"old epoch").as_bytes(),
         };
 
         assert!(matches!(
@@ -27855,6 +27821,8 @@ mod tests {
                         encoding_id: 1,
                         key_epoch: 0,
                         raw_len: 1,
+                        wire_len: 1,
+                        wire_b3: [0; 32],
                     },
                 }],
                 symlink_target: String::new(),
@@ -28215,6 +28183,8 @@ mod tests {
                 };
                 let wire = engram_core::envelope::seal(&bmk, &ctx, &[index as u8; 24], &plaintext)
                     .unwrap();
+                let wire_len = wire.len() as u64;
+                let wire_b3 = *blake3::hash(&wire).as_bytes();
                 ref_wires.push((*id, wire));
                 data.push(DataRef::Whole {
                     obj: ObjRef {
@@ -28223,6 +28193,8 @@ mod tests {
                         encoding_id: Encoding::Raw as u8,
                         key_epoch: epoch,
                         raw_len,
+                        wire_len,
+                        wire_b3,
                     },
                 });
             }

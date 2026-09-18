@@ -46,6 +46,10 @@ pub struct ChunkRef {
     /// can report unknown instead of inventing a zero.
     #[serde(default)]
     pub wire_len: Option<u64>,
+    /// BLAKE3 of the complete sealed object wire. New captures always set it;
+    /// absent legacy rows are not admissible for v2 publication.
+    #[serde(default)]
+    pub wire_b3: Option<[u8; 32]>,
     /// True when this object's sealed ciphertext was written to the staging
     /// dir; false when a dedup-map hit names an already-published remote object.
     #[serde(default = "default_staged_locally")]
@@ -138,6 +142,7 @@ pub struct StagedCommitRef {
 /// Immutable cloud inputs chosen when the signed generation is built.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PublicationPlan {
+    pub declaration: crate::client_ops::PublicationDeclaration,
     pub upload_ids: Vec<[u8; 16]>,
     pub pin_ids: Vec<[u8; 16]>,
     pub expected_head: Option<StagedCommitRef>,
@@ -465,6 +470,8 @@ impl Staging<'_> {
             &fresh_nonce(),
             plaintext,
         )?;
+        let wire_len = wire.len() as u64;
+        let wire_b3 = *blake3::hash(&wire).as_bytes();
         let mut file = fs::File::create(self.dir.join(hex(&object_id)))?;
         file.write_all(&wire)?;
         Ok(crate::commit::ObjRef {
@@ -473,6 +480,8 @@ impl Staging<'_> {
             encoding_id: Encoding::Raw as u8,
             key_epoch: self.key_epoch,
             raw_len: plaintext.len() as u64,
+            wire_len,
+            wire_b3,
         })
     }
 
@@ -822,6 +831,7 @@ impl Staging<'_> {
                         key_epoch: row.key_epoch,
                         slice: None,
                         wire_len: row.wire_len,
+                        wire_b3: row.wire_b3,
                         staged_locally: false,
                     });
                 }
@@ -835,6 +845,7 @@ impl Staging<'_> {
             piece,
         )?;
         let wire_len = wire.len() as u64;
+        let wire_b3 = *blake3::hash(&wire).as_bytes();
         let f = self.dir.join(hex(&object_id));
         let mut fh = fs::File::create(&f)?;
         fh.write_all(&wire)?;
@@ -846,6 +857,7 @@ impl Staging<'_> {
             key_epoch: self.key_epoch,
             slice: None,
             wire_len: Some(wire_len),
+            wire_b3: Some(wire_b3),
             staged_locally: true,
         })
     }
@@ -2677,7 +2689,8 @@ mod dedup_skip_tests {
                 key_epoch: 0,
                 raw_len: chunks[0].raw_len,
                 slice: None,
-                wire_len: None,
+                wire_len: chunks[0].wire_len,
+                wire_b3: chunks[0].wire_b3,
             },
         );
 
@@ -2759,7 +2772,8 @@ mod dedup_skip_tests {
                     key_epoch: 0,
                     raw_len: c.raw_len,
                     slice: None,
-                    wire_len: None,
+                    wire_len: c.wire_len,
+                    wire_b3: c.wire_b3,
                 },
             );
             expected.insert(c.digest, id);
@@ -2868,7 +2882,8 @@ mod dedup_skip_tests {
                 key_epoch: 0,
                 raw_len: chunks[0].raw_len,
                 slice: None,
-                wire_len: None,
+                wire_len: chunks[0].wire_len,
+                wire_b3: chunks[0].wire_b3,
             },
         );
 

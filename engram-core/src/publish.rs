@@ -12,10 +12,15 @@
 
 use ed25519_dalek::SigningKey;
 
+use crate::client_ops::{
+    PublicationDeclaration, PublicationDisposition, PublicationEntry, PublicationSupport,
+    PublishClaim,
+};
 use crate::commit::{
     CommitHeader, CommitRef, DataRef, Entry, Item, ItemKind, ObjRef, SignedCommit,
 };
 use crate::dedup::DedupMap;
+use crate::envelope::ObjectType;
 use crate::staging::Journal;
 
 pub const CTX_INTENT: &str = "engram/v1/intent";
@@ -72,6 +77,12 @@ pub fn journal_to_entries(
                                     encoding_id: reference.encoding_id,
                                     key_epoch: reference.key_epoch,
                                     raw_len: reference.raw_len,
+                                    wire_len: reference
+                                        .wire_len
+                                        .expect("v2 staged reference has a sealed wire length"),
+                                    wire_b3: reference
+                                        .wire_b3
+                                        .expect("v2 staged reference has a sealed wire digest"),
                                 };
                                 match reference.slice {
                                     Some(slice) => DataRef::Slice {
@@ -97,6 +108,12 @@ pub fn journal_to_entries(
                                             reference.key_epoch
                                         },
                                         raw_len: reference.raw_len,
+                                        wire_len: reference
+                                            .wire_len
+                                            .expect("v2 staged reference has a sealed wire length"),
+                                        wire_b3: reference
+                                            .wire_b3
+                                            .expect("v2 staged reference has a sealed wire digest"),
                                     },
                                 }
                             }
@@ -177,6 +194,68 @@ impl PublicationIntent {
         h.update(&bytes);
         *h.finalize().as_bytes()
     }
+}
+
+/// Build the immutable v2 publication declaration from the resolved entries.
+/// Object support is per logical entry, while duplicate object references are
+/// collapsed in the closure and retained as distinct support edges.
+pub fn publication_declaration(
+    entries: &[Entry],
+    bmk_epoch0: &[u8; 32],
+) -> Result<PublicationDeclaration, &'static str> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let pseudonym_key = crate::account::derive_entry_pseudonym_key(bmk_epoch0);
+    let mut declared_entries = Vec::with_capacity(entries.len());
+    let mut closure = BTreeMap::<[u8; 16], PublishClaim>::new();
+    let mut support = Vec::new();
+
+    for entry in entries {
+        let entry_pseudonym = crate::account::entry_pseudonym(&pseudonym_key, &entry.entry_id);
+        let mut supported_objects = BTreeSet::new();
+        for item in &entry.items {
+            for data in &item.data {
+                let (reference, object_type) = match data {
+                    DataRef::Whole { obj } => (obj, ObjectType::Chunk),
+                    DataRef::Slice { slab, .. } => (slab, ObjectType::Slab),
+                };
+                let claim = PublishClaim {
+                    object_id: reference.object_id,
+                    object_type: object_type as u8,
+                    wire_len: reference.wire_len,
+                    wire_b3: reference.wire_b3,
+                };
+                if closure
+                    .insert(reference.object_id, claim.clone())
+                    .is_some_and(|existing| existing != claim)
+                {
+                    return Err("publication_object_binding_conflict");
+                }
+                supported_objects.insert(reference.object_id);
+            }
+        }
+        declared_entries.push(PublicationEntry {
+            entry_pseudonym,
+            disposition: PublicationDisposition::Captured,
+            object_count: supported_objects.len() as u64,
+        });
+        support.extend(
+            supported_objects
+                .into_iter()
+                .map(|object_id| PublicationSupport {
+                    entry_pseudonym,
+                    object_id,
+                }),
+        );
+    }
+
+    let declaration = PublicationDeclaration {
+        entries: declared_entries,
+        closure: closure.into_values().collect(),
+        support,
+    };
+    declaration.validate()?;
+    Ok(declaration)
 }
 
 /// Build the signed commit + intent for a STAGED journal. The dedup
@@ -276,7 +355,8 @@ mod tests {
                     encoding_id: 1,
                     key_epoch: 0,
                     slice: None,
-                    wire_len: None,
+                    wire_len: Some(4139),
+                    wire_b3: Some([4; 32]),
                     staged_locally: true,
                 }],
             }],
@@ -312,6 +392,22 @@ mod tests {
             checkpoint_anchors: vec![],
             header_archives: vec![],
         }
+    }
+
+    #[test]
+    fn publication_declaration_binds_wire_objects_per_entry() {
+        let split = journal_to_entries(&journal(), &DedupMap::default(), 0, 123);
+        let declaration = publication_declaration(&split.entries, &[0x42; 32]).unwrap();
+        assert_eq!(declaration.entries.len(), 1);
+        assert_eq!(declaration.entries[0].object_count, 1);
+        assert_eq!(declaration.closure.len(), 1);
+        assert_eq!(declaration.closure[0].wire_len, 4139);
+        assert_eq!(declaration.closure[0].wire_b3, [4; 32]);
+        assert_eq!(declaration.support.len(), 1);
+        assert_eq!(
+            declaration.support[0].entry_pseudonym,
+            declaration.entries[0].entry_pseudonym
+        );
     }
 
     #[test]
@@ -351,7 +447,8 @@ mod tests {
                 key_epoch: 0,
                 raw_len: 10,
                 slice: None,
-                wire_len: None,
+                wire_len: Some(4139),
+                wire_b3: Some([5; 32]),
             },
         );
         let (commit, split, intent) = build_publication(

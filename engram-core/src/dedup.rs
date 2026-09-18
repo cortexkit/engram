@@ -112,6 +112,10 @@ pub struct MapRow {
     /// saturation accounting until the object is observed again.
     #[serde(default)]
     pub wire_len: Option<u64>,
+    /// BLAKE3 of the complete sealed object wire. Missing legacy rows are not
+    /// eligible for v2 Reuse claims.
+    #[serde(default)]
+    pub wire_b3: Option<[u8; 32]>,
 }
 
 /// Slab retirement is intentionally absent. A future compactor must first
@@ -179,7 +183,8 @@ impl DedupMap {
                             key_epoch: obj.key_epoch,
                             raw_len: obj.raw_len,
                             slice: None,
-                            wire_len: None,
+                            wire_len: Some(obj.wire_len),
+                            wire_b3: Some(obj.wire_b3),
                         });
                     }
                     // A manifest Slice carries the slab digest, not the page
@@ -212,14 +217,18 @@ impl DedupMap {
     }
 
     pub fn to_objref(&self, digest: &[u8; 32]) -> Option<ObjRef> {
-        self.lookup(digest).and_then(|r| {
-            r.slice.is_none().then_some(ObjRef {
-                object_id: r.object_id,
-                digest: *digest,
-                encoding_id: r.encoding_id,
-                key_epoch: r.key_epoch,
-                raw_len: r.raw_len,
-            })
+        let row = self.lookup(digest)?;
+        if row.slice.is_some() {
+            return None;
+        }
+        Some(ObjRef {
+            object_id: row.object_id,
+            digest: *digest,
+            encoding_id: row.encoding_id,
+            key_epoch: row.key_epoch,
+            raw_len: row.raw_len,
+            wire_len: row.wire_len?,
+            wire_b3: row.wire_b3?,
         })
     }
 
@@ -228,6 +237,8 @@ impl DedupMap {
     pub fn to_slice(&self, digest: &[u8; 32]) -> Option<(ObjRef, u64, u64, Option<u64>)> {
         let row = self.lookup(digest)?;
         let slice = row.slice.as_ref()?;
+        let wire_len = row.wire_len?;
+        let wire_b3 = row.wire_b3?;
         slice
             .offset
             .checked_add(slice.len)
@@ -239,10 +250,12 @@ impl DedupMap {
                 encoding_id: row.encoding_id,
                 key_epoch: row.key_epoch,
                 raw_len: row.raw_len,
+                wire_len,
+                wire_b3,
             },
             slice.offset,
             slice.len,
-            row.wire_len,
+            Some(wire_len),
         ))
     }
 
@@ -495,7 +508,8 @@ impl DedupMap {
                                 offset: page_offset,
                                 len: page_size as u64,
                             }),
-                            wire_len: None,
+                            wire_len: Some(slab.wire_len),
+                            wire_b3: Some(slab.wire_b3),
                         });
                     }
                 }
@@ -579,7 +593,8 @@ mod tests {
             key_epoch: 0,
             raw_len: 100,
             slice: None,
-            wire_len: None,
+            wire_len: Some(110),
+            wire_b3: Some([fill.wrapping_add(1); 32]),
         }
     }
 
@@ -670,6 +685,8 @@ mod tests {
             encoding_id: 1,
             key_epoch: 2,
             raw_len: slab_bytes.len() as u64,
+            wire_len: slab_bytes.len() as u64,
+            wire_b3: [0; 32],
         };
         let entries = vec![Entry {
             entry_id: "mod/db".into(),
@@ -727,6 +744,8 @@ mod tests {
             encoding_id: 1,
             key_epoch: 2,
             raw_len: slab_bytes.len() as u64,
+            wire_len: slab_bytes.len() as u64,
+            wire_b3: [0; 32],
         };
         let entries = vec![Entry {
             entry_id: "mod/db".into(),
@@ -905,6 +924,8 @@ mod tests {
             encoding_id: 1,
             key_epoch: epoch,
             raw_len: 10,
+            wire_len: 10,
+            wire_b3: [0; 32],
         };
         let entry = |o: ObjRef| Entry {
             entry_id: "e".into(),

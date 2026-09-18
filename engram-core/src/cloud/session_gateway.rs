@@ -1651,6 +1651,8 @@ fn decode_fold_marker(c: &mut Cursor<'_>) -> Result<FoldMarker, SessionError> {
         encoding_id: c.u8()?,
         key_epoch: c.u32()?,
         raw_len: c.u64()?,
+        wire_len: c.u64()?,
+        wire_b3: c.fixed()?,
     };
     let count = c.u32()? as usize;
     if count == 0 || count > MAX_CUMULATIVE_ARCHIVES {
@@ -1664,6 +1666,8 @@ fn decode_fold_marker(c: &mut Cursor<'_>) -> Result<FoldMarker, SessionError> {
             encoding_id: c.u8()?,
             key_epoch: c.u32()?,
             raw_len: c.u64()?,
+            wire_len: c.u64()?,
+            wire_b3: c.fixed()?,
         });
     }
     let marker = FoldMarker {
@@ -2429,6 +2433,8 @@ mod tests {
                 encoding_id: Encoding::Raw as u8,
                 key_epoch: 1,
                 raw_len: 123,
+                wire_len: 123,
+                wire_b3: [0; 32],
             },
             vec![ObjRef {
                 object_id: archive_id,
@@ -2436,6 +2442,8 @@ mod tests {
                 encoding_id: Encoding::Raw as u8,
                 key_epoch: 1,
                 raw_len: 123,
+                wire_len: 123,
+                wire_b3: [0; 32],
             }],
         )
         .unwrap();
