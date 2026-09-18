@@ -1314,15 +1314,10 @@ fn chain_cold_read_does_not_hydrate_populated_objects(
     )?;
     let chain = account.client.get_chain(account.id, 0)?;
     assert_status(&chain, 200, "cold narrow chain read")?;
-    assert_equal(
-        chain.header("x-engram-gc-alert"),
-        Some("true"),
-        "chain GC-alert header",
-    )?;
-    assert_equal(
-        chain.header("x-engram-quarantine-count"),
-        Some("2"),
-        "chain quarantine-count header",
+    assert_true(
+        chain.header("x-engram-gc-alert").is_none()
+            && chain.header("x-engram-quarantine-count").is_none(),
+        "v2 chain omits v1 object-quarantine headers",
     )?;
 
     let length_bytes: [u8; 4] = chain
@@ -3940,7 +3935,7 @@ fn v2_chain_pages_observe_control_writes_and_refuse_account_jwt(
     let body = first.bytes().map_err(|error| error.to_string())?;
     let mut frames = Vec::new();
     for wire in expected {
-        frames.extend_from_slice(&(wire.len() as u32).to_be_bytes());
+        frames.extend_from_slice(&(wire.len() as u32).to_le_bytes());
         frames.extend_from_slice(&wire);
     }
     assert_equal(body.as_ref(), frames.as_slice(), "persisted control frames")?;

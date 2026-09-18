@@ -104,7 +104,7 @@ fn serve<B: rows_sql::SqlBackend + 'static>(
             };
             let mut bytes = Vec::new();
             for row in page.rows {
-                bytes.extend_from_slice(&(row.wire.len() as u32).to_be_bytes());
+                bytes.extend_from_slice(&(row.wire.len() as u32).to_le_bytes());
                 bytes.extend_from_slice(&row.wire);
             }
             let mut response = Response::from_bytes(bytes)?;
