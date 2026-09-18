@@ -22,6 +22,8 @@ mod reclamation_routes;
 mod restore_routes;
 #[path = "roster_routes.rs"]
 mod roster_routes;
+#[path = "session_routes.rs"]
+mod session_routes;
 #[path = "sync_routes.rs"]
 mod sync_routes;
 
@@ -67,6 +69,51 @@ async fn apply_effects<B: rows_sql::SqlBackend + 'static>(
     }
 }
 
+async fn apply_session_claim<B: rows_sql::SqlBackend + 'static>(
+    rows: &rows_sql::SqlRows<B>,
+    account_do: &EngramAccountDo,
+    claim: rows_sql::ObjectRow,
+    now: u64,
+) -> std::result::Result<(), rows_sql::RowsError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let outcome = Rc::new(RefCell::new(None));
+        let transaction_outcome = Rc::clone(&outcome);
+        let mut write_rows = rows.fork();
+        let transaction = account_do
+            .state
+            .storage()
+            .transaction(move |_txn| async move {
+                let result = rows_sql::session_claim(&write_rows, claim, now)
+                    .and_then(|effects| write_rows.apply(&effects));
+                let refused = result.is_err();
+                *transaction_outcome.borrow_mut() = Some(result);
+                if refused {
+                    Err(worker::Error::RustError("session claim refused".into()))
+                } else {
+                    Ok(())
+                }
+            })
+            .await;
+        let captured = outcome.borrow_mut().take();
+        captured.unwrap_or_else(|| {
+            Err(rows_sql::RowsError::Storage(
+                transaction
+                    .err()
+                    .map(|error| error.to_string())
+                    .unwrap_or_else(|| "session claim transaction produced no outcome".into()),
+            ))
+        })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = account_do;
+        let mut write_rows = rows.fork();
+        let effects = rows_sql::session_claim(&write_rows, claim, now)?;
+        write_rows.apply(&effects)
+    }
+}
+
 /// Dispatch v2 routes while keeping every state row read behind `CountingSql`.
 pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     req: &mut Request,
@@ -87,6 +134,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         return Some(response);
     }
     if let Some(response) = restore_routes::dispatch(req, rows, account_do).await {
+        return Some(response);
+    }
+    if let Some(response) = session_routes::dispatch(req, rows, account_do).await {
         return Some(response);
     }
     if let Some(response) = read_routes::dispatch(req, rows) {

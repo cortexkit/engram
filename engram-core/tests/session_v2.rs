@@ -255,3 +255,52 @@ fn repeated_reattestation_does_not_duplicate_support_or_pin_effects() {
     assert_eq!(rows.object(&object_id).unwrap().unwrap().refcount, 1);
     assert_eq!(rows.pins_on(&device, 1, None).unwrap().rows.len(), 1);
 }
+
+#[test]
+fn concurrent_session_claims_share_one_account_quota_transaction() {
+    use engram_core::cloud::rows::{
+        session_claim, AccountRows, Effect, MemRows, ObjectRow, ObjectState, Registers,
+        SessionProvenance,
+    };
+
+    fn claim(session: u8, object: u8) -> ObjectRow {
+        ObjectRow {
+            object_id: [object; 16],
+            object_type: engram_core::envelope::ObjectType::Token as u8,
+            state: ObjectState::Claimed,
+            wire_len: 6,
+            wire_b3: [object; 32],
+            upload_seq: 0,
+            refcount: 0,
+            unreferenced_since: None,
+            session_provenance: Some(SessionProvenance {
+                session_ref: [session; 16],
+                claim_seq: 1,
+                first_seq: 0,
+                last_seq: 0,
+                account_generation: 1,
+                key_epoch: 0,
+            }),
+            claim_expiry: Some(100),
+        }
+    }
+
+    let mut rows = MemRows::new();
+    rows.apply(&[Effect::UpdateRegisters(Registers {
+        account_generation: 1,
+        quota_bytes: 10,
+        ..Registers::default()
+    })])
+    .unwrap();
+    let first = session_claim(&rows, claim(1, 11), 1).unwrap();
+    rows.apply(&first).unwrap();
+    assert_eq!(
+        session_claim(&rows, claim(2, 12), 1),
+        Err(engram_core::cloud::rows::RowsError::Conflict(
+            "quota_exceeded".into()
+        ))
+    );
+    assert_eq!(rows.registers().unwrap().used_bytes, 6);
+    assert!(rows.object(&[11; 16]).unwrap().is_some());
+    assert!(rows.object(&[12; 16]).unwrap().is_none());
+}

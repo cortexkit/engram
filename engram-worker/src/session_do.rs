@@ -13,26 +13,26 @@ use serde::Deserialize;
 use std::cell::RefCell;
 use worker::*;
 
-enum CacheState {
+enum SessionCacheState {
     Cold,
     Hydrating,
     Ready(Box<SessionGateway>),
     CheckedOut,
 }
 
-fn checkout_cached_gateway(cache: &RefCell<CacheState>) -> Result<Option<SessionGateway>> {
-    let previous = std::mem::replace(&mut *cache.borrow_mut(), CacheState::CheckedOut);
+fn checkout_cached_gateway(cache: &RefCell<SessionCacheState>) -> Result<Option<SessionGateway>> {
+    let previous = std::mem::replace(&mut *cache.borrow_mut(), SessionCacheState::CheckedOut);
     match previous {
-        CacheState::Ready(gateway) => Ok(Some(*gateway)),
-        CacheState::Cold => {
-            *cache.borrow_mut() = CacheState::Hydrating;
+        SessionCacheState::Ready(gateway) => Ok(Some(*gateway)),
+        SessionCacheState::Cold => {
+            *cache.borrow_mut() = SessionCacheState::Hydrating;
             Ok(None)
         }
-        CacheState::Hydrating | CacheState::CheckedOut => {
+        SessionCacheState::Hydrating | SessionCacheState::CheckedOut => {
             // There is no checkout epoch in the session DO. A stranded
             // CheckedOut is still recoverable: re-entry refuses this request
             // and resets to Cold, so the following request hydrates afresh.
-            *cache.borrow_mut() = CacheState::Cold;
+            *cache.borrow_mut() = SessionCacheState::Cold;
             Err(Error::RustError(
                 "session cache re-entry during checkout".into(),
             ))
@@ -198,7 +198,7 @@ struct ClaimPush {
 pub struct EngramSessionDo {
     state: State,
     env: Env,
-    cache: RefCell<CacheState>,
+    cache: RefCell<SessionCacheState>,
 }
 
 impl DurableObject for EngramSessionDo {
@@ -206,13 +206,14 @@ impl DurableObject for EngramSessionDo {
         Self {
             state,
             env,
-            cache: RefCell::new(CacheState::Cold),
+            cache: RefCell::new(SessionCacheState::Cold),
         }
     }
 
     async fn fetch(&self, mut req: Request) -> Result<Response> {
         let path = req.path();
         match (req.method(), path.as_str()) {
+            (Method::Post, p) if p.ends_with("/rows-op") => self.handle_rows_op(&mut req).await,
             (Method::Post, p) if p.ends_with("/op") => {
                 let body = req.bytes().await?;
                 self.handle_op(&body).await
@@ -252,11 +253,11 @@ impl DurableObject for EngramSessionDo {
 
 impl EngramSessionDo {
     fn drop_cache(&self) {
-        *self.cache.borrow_mut() = CacheState::Cold;
+        *self.cache.borrow_mut() = SessionCacheState::Cold;
     }
 
     fn ready_gateway(&self, gateway: SessionGateway) {
-        *self.cache.borrow_mut() = CacheState::Ready(Box::new(gateway));
+        *self.cache.borrow_mut() = SessionCacheState::Ready(Box::new(gateway));
     }
 
     async fn checkout_gateway(&self) -> Result<SessionGateway> {
@@ -278,6 +279,53 @@ impl EngramSessionDo {
                     "session hydrate failed: {error:?}"
                 )))
             }
+        }
+    }
+
+    async fn handle_rows_op(&self, req: &mut Request) -> Result<Response> {
+        use crate::session_sql_state::{
+            process_session_request, SessionRequest, SessionRows, SessionRowsError, SqlSessionRows,
+        };
+
+        let request = match req.json::<SessionRequest>().await {
+            Ok(request) => request,
+            Err(_) => return Response::error("malformed_session_request", 400),
+        };
+        let now = Date::now().as_millis();
+        let sql = self.state.storage().sql();
+        let outcome = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let transaction_outcome = std::rc::Rc::clone(&outcome);
+        let transaction = self
+            .state
+            .storage()
+            .transaction(move |_txn| async move {
+                let result = (|| {
+                    let mut rows = SqlSessionRows::new(&sql)?;
+                    let effects = process_session_request(&rows, request, now)?;
+                    rows.apply(&effects)
+                })();
+                let refused = result.is_err();
+                *transaction_outcome.borrow_mut() = Some(result);
+                if refused {
+                    Err(Error::RustError("session row transaction refused".into()))
+                } else {
+                    Ok(())
+                }
+            })
+            .await;
+        let result = outcome.borrow_mut().take().unwrap_or_else(|| {
+            Err(SessionRowsError::Storage(
+                transaction
+                    .err()
+                    .map(|error| error.to_string())
+                    .unwrap_or_else(|| "session row transaction produced no outcome".into()),
+            ))
+        });
+        match result {
+            Ok(()) => Response::from_json(&serde_json::json!({"applied": true})),
+            Err(SessionRowsError::NotFound(code)) => Response::error(code, 404),
+            Err(SessionRowsError::Conflict(code)) => Response::error(code, 409),
+            Err(SessionRowsError::Storage(message)) => Response::error(message, 500),
         }
     }
 
@@ -555,7 +603,7 @@ fn hex(bytes: &[u8]) -> String {
 mod tests {
     use super::{
         checkout_cached_gateway, execute_delivery_alarm, execute_read_status, execute_read_token,
-        CacheState, DeliveryAlarmBackend, DeliveryAlarmOutcome, ReadStatusGateway,
+        DeliveryAlarmBackend, DeliveryAlarmOutcome, ReadStatusGateway, SessionCacheState,
     };
     use crate::session_sql_state::DeliveryBatch;
     use engram_core::cloud::session_gateway::{
@@ -611,7 +659,7 @@ mod tests {
     }
 
     struct TestDeliveryBackend {
-        cache: RefCell<CacheState>,
+        cache: RefCell<SessionCacheState>,
         durable: RefCell<SessionState>,
         hydrations: Cell<u64>,
         projection_reads: Cell<u64>,
@@ -629,7 +677,7 @@ mod tests {
                 hydration.settlement_outbox.insert(1, settlement(1));
             }
             Self {
-                cache: RefCell::new(CacheState::Cold),
+                cache: RefCell::new(SessionCacheState::Cold),
                 durable: RefCell::new(SessionState::from_hydration(hydration)),
                 hydrations: Cell::new(0),
                 projection_reads: Cell::new(0),
@@ -705,7 +753,7 @@ mod tests {
         }
 
         fn ready_delivery_gateway(&self, gateway: SessionGateway) {
-            *self.cache.borrow_mut() = CacheState::Ready(Box::new(gateway));
+            *self.cache.borrow_mut() = SessionCacheState::Ready(Box::new(gateway));
         }
     }
 
@@ -758,11 +806,11 @@ mod tests {
         assert_eq!(backend.hydrations.get(), 0);
         assert_eq!(backend.alarm_deletes.get(), 1);
         assert_eq!(backend.alarm_schedules.get(), 0);
-        assert!(matches!(*backend.cache.borrow(), CacheState::Cold));
+        assert!(matches!(*backend.cache.borrow(), SessionCacheState::Cold));
     }
 
     struct TestSessionGateway {
-        cache: RefCell<CacheState>,
+        cache: RefCell<SessionCacheState>,
         durable: RefCell<SessionState>,
         hydrations: Cell<u64>,
     }
@@ -770,18 +818,18 @@ mod tests {
     impl TestSessionGateway {
         fn new() -> Self {
             Self {
-                cache: RefCell::new(CacheState::Cold),
+                cache: RefCell::new(SessionCacheState::Cold),
                 durable: RefCell::new(SessionState::default()),
                 hydrations: Cell::new(0),
             }
         }
 
         fn is_cold(&self) -> bool {
-            matches!(*self.cache.borrow(), CacheState::Cold)
+            matches!(*self.cache.borrow(), SessionCacheState::Cold)
         }
 
         fn is_ready(&self) -> bool {
-            matches!(*self.cache.borrow(), CacheState::Ready(_))
+            matches!(*self.cache.borrow(), SessionCacheState::Ready(_))
         }
 
         async fn mutate_claim_seq(&self, claim_seq: u64) -> Result<()> {
@@ -806,7 +854,7 @@ mod tests {
             match SessionGateway::load(self.durable.borrow().clone()) {
                 Ok(gateway) => Ok(gateway),
                 Err(error) => {
-                    *self.cache.borrow_mut() = CacheState::Cold;
+                    *self.cache.borrow_mut() = SessionCacheState::Cold;
                     Err(Error::RustError(format!(
                         "session hydrate failed: {error:?}"
                     )))
@@ -815,7 +863,7 @@ mod tests {
         }
 
         fn ready_status_gateway(&self, gateway: SessionGateway) {
-            *self.cache.borrow_mut() = CacheState::Ready(Box::new(gateway));
+            *self.cache.borrow_mut() = SessionCacheState::Ready(Box::new(gateway));
         }
     }
 
@@ -879,7 +927,7 @@ mod tests {
     #[test]
     fn status_handler_reentry_refuses_then_self_heals_from_cold() {
         let backend = TestSessionGateway::new();
-        *backend.cache.borrow_mut() = CacheState::CheckedOut;
+        *backend.cache.borrow_mut() = SessionCacheState::CheckedOut;
 
         let error = futures_executor::block_on(execute_read_status(&backend)).unwrap_err();
         assert!(format!("{error:?}").contains("session cache re-entry during checkout"));
@@ -934,7 +982,7 @@ mod tests {
     #[test]
     fn token_handler_reentry_refuses_then_self_heals_from_cold() {
         let backend = TestSessionGateway::new();
-        *backend.cache.borrow_mut() = CacheState::CheckedOut;
+        *backend.cache.borrow_mut() = SessionCacheState::CheckedOut;
 
         let error = futures_executor::block_on(execute_read_token(&backend)).unwrap_err();
         assert!(format!("{error:?}").contains("session cache re-entry during checkout"));
