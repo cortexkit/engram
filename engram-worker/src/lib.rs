@@ -36,11 +36,10 @@ use crate::metering::MeterDelta;
 
 mod account_do;
 mod auth;
-mod metering;
+pub mod metering;
 mod objects;
 mod session_do;
 mod session_sql_state;
-mod sql_state;
 mod wrapper_routes;
 
 pub use account_do::EngramAccountDo;
@@ -308,125 +307,56 @@ mod guard_tests {
 
     #[test]
     fn purge_execution_accepts_worker_tokens_while_lifecycle_authority_stays_denied() {
-        let segments = ["account", "0123456789abcdef0123456789abcdef", "purge"];
+        let account = "0123456789abcdef0123456789abcdef";
         assert_eq!(
-            classify_edge_route(&Method::Delete, &segments),
+            classify_edge_route(&Method::Delete, &["a", account, "purge"]),
             EdgeRoute::AccountDo {
-                account_id: "0123456789abcdef0123456789abcdef",
+                account_id: account,
                 route: "purge",
                 trailing_segment: None,
             }
         );
         assert_eq!(
             account_route_credential_denial(CredentialProfile::WorkerToken, "purge"),
-            None,
-            "the unattended daemon must be able to continue an authorized purge"
+            None
         );
         assert_eq!(
-            operation_credential_denial(CredentialProfile::WorkerToken, 12),
-            Some("worker_token_forbidden"),
-            "DoReseed lifecycle authority must remain worker-token-refused"
-        );
-        assert_eq!(
-            operation_credential_denial(CredentialProfile::WorkerToken, 13),
-            Some("worker_token_forbidden"),
-            "AccountPurgeRequest remains the denied authority that sets the purge flag"
-        );
-        assert_eq!(
-            account_route_credential_denial(CredentialProfile::WorkerToken, "gc-delete"),
+            account_route_credential_denial(CredentialProfile::WorkerToken, "lifecycle"),
             Some("worker_token_forbidden")
         );
         assert_eq!(
-            account_route_credential_denial(CredentialProfile::AccountJwt, "gc-delete"),
+            account_route_credential_denial(CredentialProfile::AccountJwt, "purge"),
             None
         );
-        assert_eq!(
-            account_route_credential_denial(CredentialProfile::AccountJwt, "publish"),
-            Some("device_token_required")
-        );
-        assert_eq!(
-            account_route_credential_denial(CredentialProfile::WorkerToken, "publish"),
-            None
-        );
-
-        let segments = [
-            "account",
-            "0123456789abcdef0123456789abcdef",
-            "session-reseed-status",
-        ];
-        assert_eq!(
-            classify_edge_route(&Method::Get, &segments),
-            EdgeRoute::AccountDo {
-                account_id: "0123456789abcdef0123456789abcdef",
-                route: "session-reseed-status",
-                trailing_segment: None,
-            }
-        );
-        for route in [
-            "op",
-            "authorize-session-op",
-            "session-register",
-            "session-retire",
-            "put-abort",
-            "gc-plan-preimage",
-            "manifest-retire-preimage",
-            "state",
-            "session-reseed-status",
-            "chain",
-            "registry-projection",
-            "purge",
-        ] {
-            assert_eq!(
-                account_route_credential_denial(CredentialProfile::WorkerToken, route),
-                None,
-                "worker token must stay admitted on {route}"
-            );
-        }
     }
 
     #[test]
-    fn parameterized_account_routes_preserve_their_validated_trailing_segment() {
-        const ACCOUNT: &str = "0123456789abcdef0123456789abcdef";
-        const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-
-        for (method, route) in [
-            (Method::Get, "gc-plan-status"),
-            (Method::Put, "gc-plan-preimage"),
-            (Method::Put, "manifest-retire-preimage"),
-        ] {
-            let segments = ["account", ACCOUNT, route, DIGEST];
-            assert_eq!(
-                classify_edge_route(&method, &segments),
-                EdgeRoute::AccountDo {
-                    account_id: ACCOUNT,
-                    route,
-                    trailing_segment: Some(DIGEST),
-                },
-                "{route} must carry the digest selected by route classification"
-            );
-            assert_eq!(
-                account_do_url(ACCOUNT, route, Some(DIGEST), ""),
-                format!("https://do/account/{ACCOUNT}/{route}/{DIGEST}"),
-                "{route} must forward the classified digest to the Durable Object"
-            );
-        }
+    fn legacy_parameterized_account_routes_are_not_public() {
+        let account = "0123456789abcdef0123456789abcdef";
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            classify_edge_route(
+                &Method::Get,
+                &["account", account, "gc-plan-status", digest],
+            ),
+            EdgeRoute::NotFound
+        );
     }
 
     #[test]
-    fn account_routes_without_a_trailing_parameter_keep_their_exact_path() {
-        const ACCOUNT: &str = "0123456789abcdef0123456789abcdef";
-        let segments = ["account", ACCOUNT, "state"];
+    fn v2_account_routes_without_a_trailing_parameter_keep_their_exact_path() {
+        let account = "0123456789abcdef0123456789abcdef";
         assert_eq!(
-            classify_edge_route(&Method::Get, &segments),
+            classify_edge_route(&Method::Get, &["a", account, "state"]),
             EdgeRoute::AccountDo {
-                account_id: ACCOUNT,
+                account_id: account,
                 route: "state",
                 trailing_segment: None,
             }
         );
         assert_eq!(
-            account_do_url(ACCOUNT, "state", None, "?detail=1"),
-            format!("https://do/account/{ACCOUNT}/state?detail=1")
+            account_do_url(account, "state", None, ""),
+            "https://do/a/0123456789abcdef0123456789abcdef/state"
         );
     }
 
@@ -465,15 +395,15 @@ mod guard_tests {
 
     #[test]
     fn device_auth_is_a_dedicated_bearerless_route() {
-        let segments = ["account", "0123456789abcdef0123456789abcdef", "device-auth"];
+        let account = "0123456789abcdef0123456789abcdef";
         assert_eq!(
-            classify_edge_route(&Method::Post, &segments),
+            classify_edge_route(&Method::Post, &["a", account, "auth"]),
             EdgeRoute::DeviceAuth {
-                account_id: "0123456789abcdef0123456789abcdef"
+                account_id: account,
             }
         );
         assert_eq!(
-            classify_edge_route(&Method::Get, &segments),
+            classify_edge_route(&Method::Post, &["a", account, "auth", "extra"]),
             EdgeRoute::NotFound
         );
     }
@@ -495,15 +425,6 @@ enum EdgeRoute<'a> {
     DeviceAuth {
         account_id: &'a str,
     },
-    SessionDo {
-        account_id: &'a str,
-        session_ref: &'a str,
-        route: &'a str,
-    },
-    GcPlan {
-        account_id: &'a str,
-        digest: &'a str,
-    },
     NotFound,
 }
 
@@ -520,7 +441,8 @@ fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRout
         }
         (
             Method::Post,
-            ["a", account_id, route @ ("lifecycle" | "roster" | "publish" | "restore" | "session")],
+            ["a", account_id, route @ ("lifecycle" | "roster" | "publish" | "restore" | "session" | "sync"
+            | "reclamation")],
         ) => EdgeRoute::AccountDo {
             account_id,
             route,
@@ -536,80 +458,6 @@ fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRout
         (Method::Get, ["o", object_id]) => EdgeRoute::GetObject(object_id),
         (Method::Put, ["wrapper", locator]) => EdgeRoute::PutWrapper(locator),
         (Method::Get, ["wrapper", locator]) => EdgeRoute::GetWrapper(locator),
-        (Method::Post, ["account", account_id, "device-auth"]) => {
-            EdgeRoute::DeviceAuth { account_id }
-        }
-        (
-            Method::Post,
-            ["account", account_id, route @ ("op"
-            | "publish"
-            | "sync"
-            | "reclamation"
-            | "authorize-session-op"
-            | "session-register"
-            | "session-retire"
-            | "put-abort"
-            | "gc-delete")],
-        ) => EdgeRoute::AccountDo {
-            account_id,
-            route,
-            trailing_segment: None,
-        },
-        (
-            Method::Get,
-            ["account", account_id, route @ ("state"
-            | "sync-challenge"
-            | "session-reseed-status"
-            | "inventory"
-            | "gc-snapshot"
-            | "gc-preview"
-            | "chain"
-            | "registry-projection"
-            | "generations")],
-        ) => EdgeRoute::AccountDo {
-            account_id,
-            route,
-            trailing_segment: None,
-        },
-        (Method::Get, ["account", account_id, "gc-plan-status", digest]) => EdgeRoute::AccountDo {
-            account_id,
-            route: "gc-plan-status",
-            trailing_segment: Some(digest),
-        },
-        (Method::Put, ["account", account_id, "gc-plan-preimage", digest]) => {
-            EdgeRoute::AccountDo {
-                account_id,
-                route: "gc-plan-preimage",
-                trailing_segment: Some(digest),
-            }
-        }
-        (Method::Put, ["account", account_id, "manifest-retire-preimage", digest]) => {
-            EdgeRoute::AccountDo {
-                account_id,
-                route: "manifest-retire-preimage",
-                trailing_segment: Some(digest),
-            }
-        }
-        (Method::Delete, ["account", account_id, "purge"]) => EdgeRoute::AccountDo {
-            account_id,
-            route: "purge",
-            trailing_segment: None,
-        },
-        (Method::Get, ["account", account_id, "gc-plan", digest]) => {
-            EdgeRoute::GcPlan { account_id, digest }
-        }
-        (Method::Post, ["session", account_id, session_ref, "op"]) => EdgeRoute::SessionDo {
-            account_id,
-            session_ref,
-            route: "op",
-        },
-        (Method::Get, ["session", account_id, session_ref, route @ ("status" | "token")]) => {
-            EdgeRoute::SessionDo {
-                account_id,
-                session_ref,
-                route,
-            }
-        }
         _ => EdgeRoute::NotFound,
     }
 }
@@ -639,14 +487,6 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             trailing_segment,
         } => forward_to_account_do(req, &env, account_id, route, trailing_segment).await,
         EdgeRoute::DeviceAuth { account_id } => forward_device_auth(req, &env, account_id).await,
-        EdgeRoute::SessionDo {
-            account_id,
-            session_ref,
-            route,
-        } => forward_to_session_do(req, &env, account_id, session_ref, route).await,
-        EdgeRoute::GcPlan { account_id, digest } => {
-            objects::get_gc_plan(req, &env, account_id, digest).await
-        }
         EdgeRoute::NotFound => Response::error("not found", 404),
     }
 }
@@ -726,7 +566,8 @@ pub(crate) fn account_route_credential_denial(
         }
         (
             auth::CredentialProfile::AccountJwt,
-            "publish" | "roster" | "restore" | "session" | "chain" | "generations",
+            "publish" | "roster" | "restore" | "session" | "sync" | "reclamation" | "chain"
+            | "generations",
         ) => Some("device_token_required"),
         _ => None,
     }
@@ -770,8 +611,8 @@ fn account_do_url(
     query: &str,
 ) -> String {
     match trailing_segment {
-        Some(segment) => format!("https://do/account/{account_id}/{route}/{segment}{query}"),
-        None => format!("https://do/account/{account_id}/{route}{query}"),
+        Some(segment) => format!("https://do/a/{account_id}/{route}/{segment}{query}"),
+        None => format!("https://do/a/{account_id}/{route}{query}"),
     }
 }
 
@@ -943,50 +784,13 @@ async fn forward_to_account_do(
     stub.fetch_with_request(forwarded).await
 }
 
-async fn forward_to_session_do(
-    req: Request,
-    env: &Env,
-    account_id: &str,
-    session_ref: &str,
-    _route: &str,
-) -> Result<Response> {
-    let claims = match auth::verify_request_jwt(&req, env).await {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
-    let account_hex = match auth::account_hex_from_sub(&claims.sub) {
-        Some(hex) => hex,
-        None => return Response::error("malformed account identity", 401),
-    };
-    if account_hex != account_id {
-        return Response::error("account mismatch", 403);
-    }
-    if session_ref.len() != 32 || !session_ref.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Response::error("malformed session reference", 400);
-    }
-    let ns = env.durable_object("ENGRAM_SESSION")?;
-    let name = format!("{account_id}:{session_ref}");
-    let stub = ns.id_from_name(&name)?.get_stub()?;
-    let response = stub.fetch_with_request(req).await?;
-    if let Err(error) = record_edge_meter(
-        env,
-        account_id,
-        MeterDelta {
-            worker_requests: 1,
-            ..Default::default()
-        },
-    )
-    .await
-    {
-        console_error!("session edge measurement skipped: {error}");
-    }
-    Ok(response)
-}
-
 /// Forward the bearer-less device-auth edge route after cheap structural
 /// checks. The account DO remains the authority for the signature, roster,
 /// nonce, generation, and global lifecycle fences.
 async fn forward_device_auth(mut req: Request, env: &Env, account_id: &str) -> Result<Response> {
+    if req.headers().get("authorization")?.is_some() {
+        return Response::error("device-auth is bearer-less", 403);
+    }
     if let Some(response) = precheck_content_length(&req, 4096) {
         return response;
     }

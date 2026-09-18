@@ -271,54 +271,6 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
     Response::ok("stored")
 }
 
-pub async fn get_gc_plan(
-    req: Request,
-    env: &Env,
-    account_id: &str,
-    plan_digest: &str,
-) -> Result<Response> {
-    let claims = match auth::verify_request_jwt(&req, env).await {
-        Ok(claims) => claims,
-        Err(response) => return response,
-    };
-    let account_hex = match auth::account_hex_from_sub(&claims.sub) {
-        Some(hex) => hex,
-        None => return Response::error("malformed account identity", 401),
-    };
-    if account_hex != account_id {
-        return Response::error("account mismatch", 403);
-    }
-    if plan_digest.len() != 64 || !plan_digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Response::error("plan digest must be 64 hex chars", 400);
-    }
-    let key = format!("{account_id}/gc-plan/{plan_digest}");
-    match bucket(env)?.get(&key).execute().await? {
-        Some(object) => {
-            let body = object
-                .body()
-                .ok_or_else(|| Error::RustError("GC plan object has no body".into()))?
-                .bytes()
-                .await?;
-            if let Err(error) = crate::record_edge_meter(
-                env,
-                &account_hex,
-                crate::metering::MeterDelta {
-                    r2_class_b_ops: 1,
-                    worker_requests: 1,
-                    egress_bytes: body.len() as u64,
-                    ..Default::default()
-                },
-            )
-            .await
-            {
-                console_error!("GC plan GET measurement skipped: {error}");
-            }
-            Response::from_bytes(body)
-        }
-        None => Response::error("not found", 404),
-    }
-}
-
 pub async fn get_object(req: Request, env: &Env, object_id: &str) -> Result<Response> {
     let claims = match auth::verify_request_jwt(&req, env).await {
         Ok(claims) => claims,

@@ -32,6 +32,8 @@ mod roster_routes;
 mod session_routes;
 #[path = "sync_routes.rs"]
 mod sync_routes;
+#[path = "wrapper_row_routes.rs"]
+mod wrapper_row_routes;
 
 async fn apply_effects<B: rows_sql::SqlBackend + 'static>(
     rows: &rows_sql::SqlRows<B>,
@@ -152,6 +154,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         return Some(response);
     }
     if let Some(response) = purge_routes::dispatch(req, rows, account_do).await {
+        return Some(response);
+    }
+    if let Some(response) = wrapper_row_routes::dispatch(req, rows, account_do).await {
         return Some(response);
     }
     if let Some(response) = read_routes::dispatch(req, rows) {
@@ -301,31 +306,58 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     if req.method() != Method::Get || !path.ends_with("/state") {
         return None;
     }
-    if account_do.rebuilding() {
-        return Some(account_do.rebuilding_response());
-    }
-
+    let registers = match rows.registers() {
+        Ok(registers) => registers,
+        Err(error) => return Some(Response::error(error.to_string(), 500)),
+    };
+    let roster = match rows.roster() {
+        Ok(roster) => roster,
+        Err(error) => return Some(Response::error(error.to_string(), 500)),
+    };
     let calling_device = req
         .headers()
         .get(crate::DEVICE_PSEUDONYM_HEADER)
         .ok()
         .flatten()
         .and_then(|value| hex_to_array::<16>(&value));
-    let sql = account_do.state.storage().sql();
-
-    match sql_state::read_account_state_with(&sql, rows.counting()) {
-        Ok(view) if view.reseed_inventory_pending => {
-            account_do.cache.mark_reconstructing();
-            let _ = account_do.state.storage().set_alarm(1000i64).await;
-            Some(account_do.rebuilding_response())
-        }
-        Ok(view) => {
-            let payload = account_state_payload(&view, calling_device);
-            Some(Response::from_json(&payload))
-        }
-        Err(error) => Some(Response::error(
-            format!("read account state failed: {error}"),
-            500,
-        )),
-    }
+    let calling_head = match calling_device {
+        Some(device) => match rows.head(&device) {
+            Ok(head) => head.map(|head| {
+                serde_json::json!({
+                    "device": hex(&head.device),
+                    "rank": head.rank,
+                    "manifest_id": hex(&head.manifest_id),
+                    "head_hash": hex(&head.head_hash),
+                })
+            }),
+            Err(error) => return Some(Response::error(error.to_string(), 500)),
+        },
+        None => None,
+    };
+    let state_counts = match rows.read_state_counts() {
+        Ok(Some(counts)) => counts,
+        Ok(None) => return Some(Response::error("state_counts_unavailable", 500)),
+        Err(error) => return Some(Response::error(error.to_string(), 500)),
+    };
+    let control_head = rows
+        .control_head()
+        .map(|head| hex(&head))
+        .unwrap_or_default();
+    let session_reseed_unacked = rows.session_reseed_unacked().unwrap_or(true);
+    let payload = serde_json::json!({
+        "account_generation": registers.account_generation,
+        "used_bytes": registers.used_bytes,
+        "quota_bytes": registers.quota_bytes,
+        "current_rank": registers.current_rank,
+        "purging": registers.purging,
+        "retention_keep_generations": registers.retention_keep_generations,
+        "retention_keep_days": registers.retention_keep_days,
+        "control_head": control_head,
+        "roster": roster.devices.iter().map(|device| hex(device)).collect::<Vec<_>>(),
+        "calling_device_head": calling_head,
+        "session_reseed_unacked": session_reseed_unacked,
+        "pending_deletion": state_counts["pending_deletion"],
+        "migration_pending_count": state_counts["migration_pending_count"],
+    });
+    Some(Response::from_json(&payload))
 }

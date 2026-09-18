@@ -410,6 +410,13 @@ pub struct SessionWatermark {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrapperRow {
+    pub locator: [u8; 32],
+    pub wire_b3: [u8; 32],
+    pub wire_len: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SupportRow {
     pub device: Pseudonym,
     pub rank: u64,
@@ -569,6 +576,7 @@ pub enum Effect {
     InsertChain(ChainRow),
     UpdateRoster(RosterState),
     SetSessionReseedUnacked(bool),
+    UpsertWrapper(WrapperRow),
     UpsertSessionWatermark(SessionWatermark),
     InsertDelete(DeleteRow),
     RemoveDelete(ObjectId),
@@ -622,6 +630,9 @@ pub trait AccountRows {
     fn control_head(&self) -> R<[u8; 32]>;
     fn roster(&self) -> R<RosterState>;
     fn session_reseed_unacked(&self) -> R<bool>;
+    fn wrapper(&self, _locator: &[u8; 32]) -> R<Option<WrapperRow>> {
+        Err(RowsError::Unimplemented("wrapper"))
+    }
     fn session_watermark(&self, session_ref: &SessionRef) -> R<Option<SessionWatermark>>;
     fn support(&self, dev: &Pseudonym, rank: u64, ids: &IdSet<256>) -> R<Vec<SupportRow>>;
     fn entry_support(
@@ -728,6 +739,7 @@ pub struct MemRows {
     pub control_head: [u8; 32],
     pub roster_state: RosterState,
     pub session_reseed_unacknowledged: bool,
+    pub wrappers: BTreeMap<[u8; 32], WrapperRow>,
     pub session_watermarks: BTreeMap<SessionRef, SessionWatermark>,
     pub support_rows: BTreeMap<(Pseudonym, u64, ObjectId), SupportRow>,
     pub entry_supports: BTreeMap<(Pseudonym, u64, EntryPseudonym), Vec<ObjectId>>,
@@ -994,6 +1006,10 @@ impl AccountRows for MemRows {
         Ok(self.session_reseed_unacknowledged)
     }
 
+    fn wrapper(&self, locator: &[u8; 32]) -> R<Option<WrapperRow>> {
+        Ok(self.wrappers.get(locator).cloned())
+    }
+
     fn session_watermark(&self, session_ref: &SessionRef) -> R<Option<SessionWatermark>> {
         Ok(self.session_watermarks.get(session_ref).cloned())
     }
@@ -1164,6 +1180,17 @@ impl AccountRows for MemRows {
             .take(PAGE_CAP)
             .collect();
         Page::new(rows, None)
+    }
+
+    fn read_state_counts(&self) -> R<Option<serde_json::Value>> {
+        Ok(Some(serde_json::json!({
+            "pending_deletion": self
+                .objects
+                .values()
+                .filter(|row| row.state == ObjectState::DeletePending)
+                .count(),
+            "migration_pending_count": 0,
+        })))
     }
 
     fn apply(&mut self, effects: &[Effect]) -> R<()> {
@@ -1440,6 +1467,9 @@ impl AccountRows for MemRows {
                 }
                 Effect::UpdateRoster(roster) => {
                     self.roster_state = roster.clone();
+                }
+                Effect::UpsertWrapper(row) => {
+                    self.wrappers.insert(row.locator, row.clone());
                 }
                 Effect::SetSessionReseedUnacked(value) => {
                     self.session_reseed_unacknowledged = *value;

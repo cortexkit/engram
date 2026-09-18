@@ -88,6 +88,27 @@ pub async fn put_wrapper(mut req: Request, env: &Env, locator: &str) -> Result<R
         }
     }
 
+    let locator_bytes = hex_to_32(locator).expect("validated wrapper locator");
+    let namespace = env.durable_object("ENGRAM_ACCOUNT")?;
+    let stub = namespace.id_from_name(&account_hex)?.get_stub()?;
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post);
+    init.with_body(Some(
+        serde_json::to_string(&serde_json::json!({
+            "locator": locator_bytes,
+            "wire_b3": *digest.as_bytes(),
+            "wire_len": body.len(),
+        }))?
+        .into(),
+    ));
+    let binding_request =
+        Request::new_with_init(&format!("https://do/a/{account_hex}/wrapper-bind"), &init)?;
+    let mut binding_response = stub.fetch_with_request(binding_request).await?;
+    if binding_response.status_code() != 200 {
+        let status = binding_response.status_code();
+        return Response::error(binding_response.text().await.unwrap_or_default(), status);
+    }
+
     let bucket = env.bucket("ENGRAM_OBJECTS")?;
     let k = key(&account_hex, locator);
     if let Some(existing) = bucket.head(&k).await? {

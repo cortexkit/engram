@@ -225,8 +225,12 @@ fn publish_effects_cover_pending_holds_heads_journal_and_staged_state() {
     };
     let staged = StagedRow {
         pub_id,
+        device,
         rank: 7,
         manifest_id: [0x35; 16],
+        head_hash: [0x36; 32],
+        parent_manifest_id: None,
+        cursor: 0,
         staged_at: 100,
     };
 

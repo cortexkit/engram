@@ -933,6 +933,12 @@ pub struct WorkerClient {
     nonce_counter: u64,
 }
 
+pub enum V2Credential {
+    AccountJwt,
+    WorkerToken,
+    None,
+}
+
 impl WorkerClient {
     fn new(base_url: String, account_jwt: String) -> Result<Self, String> {
         let http = Client::builder()
@@ -947,6 +953,73 @@ impl WorkerClient {
             worker_token: None,
             nonce_counter: 0,
         })
+    }
+
+    pub fn post_v2(
+        &self,
+        account_id: [u8; 16],
+        route: &str,
+        body: &serde_json::Value,
+        credential: V2Credential,
+    ) -> Result<HttpResponse, String> {
+        let request = self
+            .http
+            .post(format!(
+                "{}/a/{}/{}",
+                self.base_url,
+                hex(&account_id),
+                route.trim_start_matches('/')
+            ))
+            .header("content-type", "application/json")
+            .body(body.to_string());
+        self.send_with_v2_credential(request, credential)
+    }
+
+    pub fn delete_v2(
+        &self,
+        account_id: [u8; 16],
+        route: &str,
+        credential: V2Credential,
+    ) -> Result<HttpResponse, String> {
+        let request = self.http.delete(format!(
+            "{}/a/{}/{}",
+            self.base_url,
+            hex(&account_id),
+            route.trim_start_matches('/')
+        ));
+        self.send_with_v2_credential(request, credential)
+    }
+
+    pub fn get_v2(
+        &self,
+        account_id: [u8; 16],
+        route: &str,
+        credential: V2Credential,
+    ) -> Result<HttpResponse, String> {
+        let request = self.http.get(format!(
+            "{}/a/{}/{}",
+            self.base_url,
+            hex(&account_id),
+            route.trim_start_matches('/')
+        ));
+        self.send_with_v2_credential(request, credential)
+    }
+
+    fn send_with_v2_credential(
+        &self,
+        request: RequestBuilder,
+        credential: V2Credential,
+    ) -> Result<HttpResponse, String> {
+        let request = match credential {
+            V2Credential::AccountJwt => request.bearer_auth(&self.account_jwt),
+            V2Credential::WorkerToken => request.bearer_auth(
+                self.worker_token
+                    .as_deref()
+                    .ok_or_else(|| "worker token has not been minted".to_string())?,
+            ),
+            V2Credential::None => request,
+        };
+        self.send(request)
     }
 
     pub fn mint_worker_token(
@@ -998,11 +1071,7 @@ impl WorkerClient {
     ) -> Result<HttpResponse, String> {
         self.send(
             self.http
-                .post(format!(
-                    "{}/account/{}/device-auth",
-                    self.base_url,
-                    hex(&account_id)
-                ))
+                .post(format!("{}/a/{}/auth", self.base_url, hex(&account_id)))
                 .body(body),
         )
     }

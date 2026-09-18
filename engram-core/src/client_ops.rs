@@ -1003,133 +1003,81 @@ pub fn migration_exclude(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cloud::gateway::{
-        Gateway, GatewayHydration, GatewayOk, GatewayState, PutClaimOk, UploadBinding,
-    };
     use crate::control::{record_to_bytes, sign_record, RecordBody};
-    use crate::envelope::ObjectType;
+    use crate::signed_req::{req_from_bytes, Operation};
 
     fn key(seed: u8) -> SigningKey {
         SigningKey::from_bytes(&[seed; 32])
     }
 
-    /// The end-to-end client↔gateway proof: every builder's bytes are
-    /// accepted by the real gateway through publication and restore-pin
-    /// release; Worker claim/finalize is exercised at its pure boundary.
-    #[test]
-    fn full_lifecycle_through_builders() {
-        let d = key(1);
-        let recovery = key(9);
-        let genesis = sign_record(
-            [0; 32],
-            0,
-            &d,
-            RecordBody::Genesis {
-                account_id: [0xAA; 16],
-                keyset_id: [0xBB; 16],
-                device_pseudonym: [0x01; 16],
-                recovery_authority_pubkey: recovery.verifying_key().to_bytes(),
-                bmk_commitment: [0; 32],
-                wrapper_locator: [0xCC; 32],
-                ts: 1,
-            },
-        );
+    fn split(wire: &[u8]) -> (crate::signed_req::SignedReq, &[u8]) {
+        let request_len = u32::from_le_bytes(wire[..4].try_into().unwrap()) as usize;
+        let signed = req_from_bytes(&wire[4..4 + request_len]).unwrap();
+        (signed, &wire[4 + request_len..])
+    }
 
-        let state = GatewayState::from_hydration(GatewayHydration {
-            quota_bytes: 1 << 30,
-            ..Default::default()
-        });
-        let mut gw = Gateway::load(state).unwrap();
-        let mut ctx = OpContext {
-            account_id: [0xAA; 16],
+    #[test]
+    fn legacy_builders_keep_their_signed_operation_and_body_framing() {
+        let device = key(1);
+        let recovery = key(9);
+        let context = OpContext {
+            account_id: [0xaa; 16],
             control_head: [0; 32],
             account_generation: 0,
             expiry_do_ms: 120_000,
         };
-        let mut nonce_n = 0u8;
-        let mut nonce = || {
-            nonce_n += 1;
-            [nonce_n; 24]
-        };
-
-        // Genesis.
-        let body = genesis_create(&d, &ctx, record_to_bytes(&genesis), nonce());
-        let GatewayOk::GenesisCreated { head } = gw.process(&body, 100).unwrap() else {
-            panic!("genesis");
-        };
-        ctx.control_head = head;
-
-        // Roster add (device 2) through the control-append builder.
-        let d2 = key(2);
-        let add = sign_record(
-            head,
-            1,
-            &d,
-            RecordBody::RosterAdd {
-                new_pubkey: d2.verifying_key().to_bytes(),
-                device_pseudonym: [0x02; 16],
-                ts: 2,
+        let genesis = sign_record(
+            [0; 32],
+            0,
+            &device,
+            RecordBody::Genesis {
+                account_id: context.account_id,
+                keyset_id: [0xbb; 16],
+                device_pseudonym: [1; 16],
+                recovery_authority_pubkey: recovery.verifying_key().to_bytes(),
+                bmk_commitment: [0; 32],
+                wrapper_locator: [0xcc; 32],
+                ts: 1,
             },
         );
-        let body = control_append(&d, &ctx, record_to_bytes(&add), nonce());
-        let GatewayOk::ControlAppended { head, .. } = gw.process(&body, 100).unwrap() else {
-            panic!("append");
-        };
-        ctx.control_head = head;
+        let genesis_body = record_to_bytes(&genesis);
+        let wire = genesis_create(&device, &context, genesis_body.clone(), [1; 24]);
+        let (signed, body) = split(&wire);
+        assert_eq!(signed.operation, Operation::GenesisCreate);
+        assert_eq!(body, genesis_body);
 
-        // Reserve → Worker claim/finalize → head CAS.
-        let body = object_reserve(
-            &d,
-            &ctx,
+        let reserve = object_reserve(
+            &device,
+            &context,
             [0x10; 16],
             0,
             [0x77; 32],
             4096,
             &[],
             &[[0x20; 16]],
-            nonce(),
+            [2; 24],
         );
-        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::Reserved);
-        let binding = UploadBinding {
-            pub_id: Some([0x10; 16]),
-            attempt: 0,
-            object_type: ObjectType::Manifest as u8,
-            bytes: 4096,
-            wire_b3: [3; 32],
-        };
-        assert_eq!(
-            gw.put_claim(0, [0x20; 16], binding.clone(), 100).unwrap(),
-            PutClaimOk::Claimed
-        );
-        gw.put_finalize(0, [0x20; 16], &binding, 100).unwrap();
-        let new_head = WireRef {
+        assert_eq!(split(&reserve).0.operation, Operation::ObjectReserve);
+        let head = WireRef {
             object_id: [0x20; 16],
             commit_hash: [0x21; 32],
             key_epoch: 0,
             encoding_id: 1,
         };
-        let body = manifest_head_cas(
-            &d,
-            &ctx,
-            [0x01; 16],
-            [0x10; 16],
-            0,
-            None,
-            &new_head,
-            nonce(),
+        let cas = manifest_head_cas(
+            &device, &context, [1; 16], [0x10; 16], 0, None, &head, [3; 24],
         );
-        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::HeadCasOk);
-
-        let pin_id = [0x44; 16];
-        let body = restore_pin_set(&d, &ctx, pin_id, 3_600_000, &[[0x20; 16]], nonce());
-        assert!(matches!(
-            gw.process(&body, 100),
-            Ok(GatewayOk::PinSet { .. })
-        ));
-        let body = restore_pin_release(&d, &ctx, pin_id, nonce());
-        assert!(matches!(
-            gw.process(&body, 100),
-            Ok(GatewayOk::PinReleased { .. })
-        ));
+        assert_eq!(split(&cas).0.operation, Operation::ManifestHeadCas);
+        let set = restore_pin_set(
+            &device,
+            &context,
+            [0x44; 16],
+            3_600_000,
+            &[[0x20; 16]],
+            [4; 24],
+        );
+        assert_eq!(split(&set).0.operation, Operation::RestorePin);
+        let release = restore_pin_release(&device, &context, [0x44; 16], [5; 24]);
+        assert_eq!(split(&release).0.operation, Operation::RestorePinRelease);
     }
 }

@@ -636,18 +636,6 @@ impl<B: SqlBackend> CountingSql<B> {
     }
 }
 
-impl<B: SqlBackend> crate::sql_state::StateReadSql for CountingSql<B> {
-    fn rows<T: serde::de::DeserializeOwned>(
-        &self,
-        sql: &str,
-        params: &[SqlParam],
-    ) -> worker::Result<Vec<T>> {
-        self.query_typed(sql, params)
-            .map(|rows| rows.into_iter().map(Tracked::into_inner).collect())
-            .map_err(|error| worker::Error::RustError(format!("statement `{sql}` failed: {error}")))
-    }
-}
-
 pub const PUBLISH_BATCH_CAP: usize = 256;
 pub const PUBLISH_RESERVE_ROWS_READ_MAX: u64 = 3;
 pub const PUBLISH_RESERVE_ROWS_WRITTEN_MAX: u64 = 2;
@@ -988,7 +976,10 @@ pub fn process_publish<S: AccountRows>(
                 }),
                 Effect::SetTask(TaskRow {
                     kind: TaskKind::HeadCas,
-                    cursor: Some("0".into()),
+                    cursor: Some(format!(
+                        "{}|0",
+                        engram_core::cloud::rows::object_cursor(&pub_id)
+                    )),
                     deadline: reservation.expires_at,
                 }),
             ]);
@@ -1124,7 +1115,11 @@ pub fn process_publish<S: AccountRows>(
             effects.push(Effect::SetStagedSettlement(staged.clone()));
             effects.push(Effect::SetTask(TaskRow {
                 kind: TaskKind::HeadCas,
-                cursor: Some(staged.cursor.to_string()),
+                cursor: Some(format!(
+                    "{}|{}",
+                    engram_core::cloud::rows::object_cursor(&pub_id),
+                    staged.cursor
+                )),
                 deadline: reservation.expires_at,
             }));
             rows.apply(&effects)?;
@@ -1331,6 +1326,11 @@ struct V2TaskSqlRow {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+struct V2StateCountsSqlRow {
+    pending_deletion: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct V2RegistersSqlRow {
     account_generation: i64,
     delete_episode_seq: i64,
@@ -1449,6 +1449,15 @@ struct V2DeleteSqlRow {
 struct V2NonceSqlRow {
     #[serde(with = "serde_bytes")]
     nonce: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct V2WrapperSqlRow {
+    #[serde(with = "serde_bytes")]
+    locator: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    wire_b3: Vec<u8>,
+    wire_len: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1698,6 +1707,7 @@ impl<B: SqlBackend> SqlRows<B> {
             "CREATE TABLE IF NOT EXISTS v2_rates (rate_key TEXT NOT NULL, timestamp INTEGER NOT NULL)",
             "CREATE INDEX IF NOT EXISTS v2_rates_key_time ON v2_rates(rate_key, timestamp)",
             "CREATE TABLE IF NOT EXISTS v2_control_meta (id INTEGER PRIMARY KEY CHECK(id = 1), control_head BLOB NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_wrappers (locator BLOB PRIMARY KEY, wire_b3 BLOB NOT NULL, wire_len INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_control_chain (seq INTEGER PRIMARY KEY, wire BLOB NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_roster (device BLOB PRIMARY KEY)",
             "CREATE TABLE IF NOT EXISTS v2_session_meta (id INTEGER PRIMARY KEY CHECK(id = 1), reseed_unacked INTEGER NOT NULL)",
@@ -1813,6 +1823,14 @@ impl<B: SqlBackend> SqlRows<B> {
             Effect::RecordRate { key, timestamp } => ("INSERT INTO v2_rates (rate_key,timestamp) VALUES (?,?)", vec![SqlParam::Text(key.key.clone()), SqlParam::Integer(*timestamp as i64)]),
             Effect::UpdateRegisters(row) => ("INSERT OR REPLACE INTO v2_registers (id,used_bytes,quota_bytes,current_rank,account_generation,delete_episode_seq,purging,retention_keep_generations,retention_keep_days) VALUES (1,?,?,?,?,?,?,?,?)", vec![SqlParam::Integer(row.used_bytes as i64), SqlParam::Integer(row.quota_bytes as i64), SqlParam::Integer(row.current_rank as i64), SqlParam::Integer(row.account_generation as i64), SqlParam::Integer(row.delete_episode_seq as i64), SqlParam::Integer(i64::from(row.purging)), SqlParam::Integer(row.retention_keep_generations as i64), SqlParam::Integer(row.retention_keep_days as i64)]),
             Effect::SetControlHead(head) => ("INSERT OR REPLACE INTO v2_control_meta (id,control_head) VALUES (1,?)", vec![SqlParam::Blob(head.to_vec())]),
+            Effect::UpsertWrapper(row) => (
+                "INSERT OR REPLACE INTO v2_wrappers(locator,wire_b3,wire_len) VALUES(?,?,?)",
+                vec![
+                    SqlParam::Blob(row.locator.to_vec()),
+                    SqlParam::Blob(row.wire_b3.to_vec()),
+                    SqlParam::Integer(row.wire_len as i64),
+                ],
+            ),
             Effect::InsertChain(row) => ("INSERT OR REPLACE INTO v2_control_chain (seq,wire) VALUES (?,?)", vec![SqlParam::Integer(row.seq as i64), SqlParam::Blob(row.wire.clone())]),
             Effect::UpdateRoster(_) => unreachable!("handled above"),
             Effect::SetSessionReseedUnacked(value) => ("INSERT OR REPLACE INTO v2_session_meta (id,reseed_unacked) VALUES (1,?)", vec![SqlParam::Integer(i64::from(*value))]),
@@ -2333,6 +2351,21 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         u32::try_from(count).map_err(|_| RowsError::InvalidInput("rate count overflow".into()))
     }
 
+    fn read_state_counts(&self) -> R<Option<serde_json::Value>> {
+        let rows = self
+            .counting
+            .query_typed::<V2StateCountsSqlRow>(
+                "SELECT COUNT(*) AS pending_deletion FROM v2_objects WHERE state=2",
+                &[],
+            )
+            .map_err(RowsError::Storage)?;
+        let count = rows.first().map(|row| row.pending_deletion).unwrap_or(0);
+        Ok(Some(serde_json::json!({
+            "pending_deletion": count,
+            "migration_pending_count": 0,
+        })))
+    }
+
     fn registers(&self) -> R<Registers> {
         let rows = self
             .counting
@@ -2382,6 +2415,26 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 .map(|row| fixed(row.device.clone(), "device"))
                 .collect::<R<Vec<_>>>()?,
         })
+    }
+
+    fn wrapper(&self, locator: &[u8; 32]) -> R<Option<WrapperRow>> {
+        let rows = self
+            .counting
+            .query_typed::<V2WrapperSqlRow>(
+                "SELECT locator,wire_b3,wire_len FROM v2_wrappers WHERE locator=?",
+                &[SqlParam::Blob(locator.to_vec())],
+            )
+            .map_err(RowsError::Storage)?;
+        rows.first()
+            .map(|row| {
+                let row = row.deref();
+                Ok(WrapperRow {
+                    locator: fixed(row.locator.clone(), "wrapper locator")?,
+                    wire_b3: fixed(row.wire_b3.clone(), "wrapper digest")?,
+                    wire_len: row.wire_len as u64,
+                })
+            })
+            .transpose()
     }
 
     fn session_reseed_unacked(&self) -> R<bool> {

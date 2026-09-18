@@ -6,14 +6,6 @@
 mod metering;
 #[path = "../src/rows_sql.rs"]
 pub mod rows_sql;
-#[allow(dead_code)]
-#[path = "../src/sql_state.rs"]
-mod sql_state;
-
-mod account_do {
-    pub use crate::rows_sql;
-}
-
 use rows_sql::*;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -158,7 +150,7 @@ fn test_with_binding_absent_retain_route_returns_404_and_retained_count_unchange
             retained_rows.push(Tracked::new(vec![0xAA], token));
             (200, true)
         } else {
-            // Falls through to dispatch_v1 which 404s unknown test routes
+            // No enabled v2 route handles this request, so the unmatched-route response is 404.
             (404, false)
         };
 
@@ -412,13 +404,11 @@ fn missing_row_read_increment_fails() {
     let gauge = Arc::new(InstanceGauge::new("tamper-nonce".to_string()));
     let counters = RequestCounters::new(gauge);
     let backend = Arc::new(MockSqlBackend::with_rows(vec![vec![1], vec![2]]));
-
-    // Normal execution: 2 rows read
+    // Normal execution: 2 rows read.
     let counting = CountingSql::new(Arc::clone(&backend), counters);
     let _ = counting.query_direct("SELECT 1", &[]).unwrap();
     assert_eq!(counting.counters().rows_read.load(Ordering::SeqCst), 2);
 
-    // If a mutant skipped incrementing rows_read, rows_read would be 0
     let unincremented_rows_read: u64 = 0;
     assert_ne!(
         counting.counters().rows_read.load(Ordering::SeqCst),
@@ -428,57 +418,25 @@ fn missing_row_read_increment_fails() {
 }
 
 #[test]
-fn test_read_account_state_with_propagates_query_failure_and_parse_error() {
-    let backend1 = Arc::new(MockSqlBackend::new());
-    *backend1.fail_matching_query.lock().unwrap() = Some("registers WHERE id=1".to_string());
-    let gauge1 = Arc::new(InstanceGauge::new("test-fail-reg-query".to_string()));
-    let counters1 = RequestCounters::new(gauge1);
-    let counting1 = CountingSql::new(Arc::clone(&backend1), counters1);
+fn state_counts_use_the_v2_spelling_and_explicit_migration_zero() {
+    use engram_core::cloud::rows::{AccountRows, Effect, MemRows, ObjectRow, ObjectState};
 
-    let route_result = match sql_state::read_account_state_with(&(), &counting1) {
-        Ok(view) => (200, format!("quotaBytes={}", view.quota_bytes)),
-        Err(error) => (500, format!("read account state failed: {error}")),
-    };
-
-    assert_eq!(
-        route_result.0, 500,
-        "route must answer 500 when register query fails, not 200 with zeros"
-    );
-    assert!(
-        route_result.1.contains("FROM registers WHERE id=1"),
-        "route 500 error body must contain the failed statement, got: {}",
-        route_result.1
-    );
-    assert!(
-        !route_result.1.contains("quotaBytes=0"),
-        "must not render healthy empty account zeros on query failure"
-    );
-
-    let backend2 = Arc::new(MockSqlBackend::new());
-    let corrupt_reg_json = serde_json::json!({
-        "account_generation": 1,
-        "quota_bytes": "corrupt_non_numeric_quota",
-        "used_bytes": "5000",
-        "current_plan": null,
-        "reseed_inventory_pending": 0,
-        "session_index_incomplete": 0,
-        "session_roots_attested": "[]",
-        "session_roots_attest_info": "[]",
-        "unresolved_authorizations": "[]",
-        "retention_n": 1,
-        "retention_migration_pending": 0,
-        "migration_pending_devices": "[]",
-        "registry_incomplete": "[]"
-    });
-    *backend2.rows.lock().unwrap() = vec![serde_json::to_vec(&corrupt_reg_json).unwrap()];
-    let gauge2 = Arc::new(InstanceGauge::new("test-corrupt-quota".to_string()));
-    let counters2 = RequestCounters::new(gauge2);
-    let counting2 = CountingSql::new(Arc::clone(&backend2), counters2);
-
-    let parse_err = sql_state::read_account_state_with(&(), &counting2)
-        .expect_err("read_account_state_with must reject a non-numeric quota");
-    assert!(
-        parse_err.to_string().contains("state quota"),
-        "error message must name the corrupt quota, got: {parse_err}"
-    );
+    let mut rows = MemRows::new();
+    rows.apply(&[Effect::InsertObject(ObjectRow {
+        object_id: [1; 16],
+        object_type: engram_core::envelope::ObjectType::Chunk as u8,
+        state: ObjectState::DeletePending,
+        wire_len: 1,
+        wire_b3: [2; 32],
+        upload_seq: 0,
+        refcount: 0,
+        unreferenced_since: Some(1),
+        session_provenance: None,
+        claim_expiry: None,
+    })])
+    .unwrap();
+    let counts = rows.read_state_counts().unwrap().unwrap();
+    assert_eq!(counts["pending_deletion"], 1);
+    assert_eq!(counts["migration_pending_count"], 0);
+    assert!(counts.get("pendingDeletion").is_none());
 }

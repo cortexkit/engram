@@ -7,14 +7,9 @@
 //! migration; after that move, handlers call the pure decisions retained in `gateway.rs` and never
 //! hydrate an account-wide `Gateway`.
 //!
-//! `GatewayState` and `Gateway::load` cannot be removed while the non-publish v1 routes still
-//! compile. Their deletion is therefore part of the terminal row-backed cutover, together with
-//! these remaining production consumers: `engram-worker/src/sql_state.rs::load`,
-//! `engram-worker/src/sql_state.rs::migrate_v2`,
-//! `engram-worker/src/sql_state.rs::migrate_v3_schema`,
-//! `engram-worker/src/account_do.rs::EngramAccountDo::checkout_wide_gateway`,
-//! `engram-worker/src/account_do.rs::EngramAccountDo::load_wide_state`, and the non-publish arms of
-//! `engram-worker/src/account_do.rs::EngramAccountDo::handle_explicit_wide_op`.
+//! Once account state is accessed through keyed rows, the account-wide snapshot, its loader, and
+//! schema-hydration paths are removed. The v2 worker dispatches capability-specific route enums and
+//! reads only the keyed rows each operation declares.
 //!
 //! ## Sync
 //!
@@ -119,10 +114,9 @@
 //! | `Gateway::put_claim_with_session` | moved to `engram-core/src/cloud/session_v2.rs` |
 //! | `Gateway::abort_session_claim` | moved to `engram-core/src/cloud/session_v2.rs` |
 //!
-//! `Gateway::load` and `GatewayState` are deleted at the terminal step described above.  Generic
-//! dispatch (`Gateway::process` and `Gateway::process_with_seed`) is deleted with the final v1 route;
-//! it is not moved because v2 capabilities are separate route enums rather than one operation-byte
-//! multiplexer.
+//! After account state moves to keyed rows, the account-wide loader and snapshot are removed.
+//! Generic operation-byte dispatch is removed with the final v1 route rather than moved because v2
+//! capabilities use separate route enums.
 
 use engram_core::cloud::gateway::{
     is_closure_member_type, is_publication_object_type, verify_head_cas_fences,
@@ -299,122 +293,18 @@ fn publish_client_builder_uses_the_closed_named_operation_set() {
             wire_b3: [0x93; 32],
         }],
     };
-    let body =
-        engram_core::client_ops::publish_request(&engram_core::client_ops::PublishEnvelope {
-            control_head: [0x94; 32],
-            request,
-        })
-        .unwrap();
-    let decoded: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(decoded["control_head"], serde_json::json!(vec![0x94; 32]));
-    assert_eq!(decoded["op"], "claim_batch");
+    let envelope = engram_core::client_ops::PublishEnvelope {
+        control_head: [0x94; 32],
+        request: request.clone(),
+    };
+    let body = engram_core::client_ops::publish_request(&envelope).unwrap();
     assert_eq!(
-        decoded["claims"][0]["object_type"],
-        ObjectType::PageMap as u8
-    );
-}
-
-#[test]
-fn reservation_pin_path_refuses_a_non_closure_member_type() {
-    use ed25519_dalek::SigningKey;
-    use engram_core::cloud::gateway::{Gateway, GatewayHydration, GatewayOk, GatewayState};
-    use engram_core::control::{
-        bmk_commitment, record_hash, record_to_bytes, sign_record, RecordBody,
-    };
-
-    let device = SigningKey::from_bytes(&[0x51; 32]);
-    let genesis = sign_record(
-        [0; 32],
-        0,
-        &device,
-        RecordBody::Genesis {
-            account_id: [0x52; 16],
-            keyset_id: [0x53; 16],
-            device_pseudonym: [0x54; 16],
-            recovery_authority_pubkey: SigningKey::from_bytes(&[0x55; 32])
-                .verifying_key()
-                .to_bytes(),
-            bmk_commitment: bmk_commitment(&[0x53; 16], 0, &[0x56; 32]),
-            wrapper_locator: [0x57; 32],
-            ts: 1,
-        },
-    );
-    let mut gateway = Gateway::load(GatewayState::from_hydration(GatewayHydration {
-        quota_bytes: 1 << 30,
-        ..Default::default()
-    }))
-    .unwrap();
-    let genesis_context = engram_core::client_ops::OpContext {
-        account_id: [0x52; 16],
-        control_head: [0; 32],
-        account_generation: 0,
-        expiry_do_ms: 10_000,
-    };
-    let genesis_wire = engram_core::client_ops::genesis_create(
-        &device,
-        &genesis_context,
-        record_to_bytes(&genesis),
-        [0x58; 24],
-    );
-    assert!(matches!(
-        gateway.process(&genesis_wire, 100),
-        Ok(GatewayOk::GenesisCreated { .. })
-    ));
-
-    let control_head = record_hash(&genesis);
-    let context = engram_core::client_ops::OpContext {
-        account_id: [0x52; 16],
-        control_head,
-        account_generation: 0,
-        expiry_do_ms: 10_000,
-    };
-    let archive_id = [0x59; 16];
-    let first_pub = [0x5a; 16];
-    let reserve_archive = engram_core::client_ops::object_reserve(
-        &device,
-        &context,
-        first_pub,
-        0,
-        [0x5b; 32],
-        128,
-        &[],
-        &[archive_id],
-        [0x5c; 24],
+        serde_json::from_slice::<engram_core::client_ops::PublishEnvelope>(&body).unwrap(),
+        envelope
     );
     assert_eq!(
-        gateway.process(&reserve_archive, 101),
-        Ok(GatewayOk::Reserved)
-    );
-    let archive_binding = UploadBinding {
-        pub_id: Some(first_pub),
-        attempt: 0,
-        object_type: ObjectType::HeaderArchive as u8,
-        bytes: 128,
-        wire_b3: [0x5d; 32],
-    };
-    gateway
-        .put_claim(0, archive_id, archive_binding.clone(), 102)
-        .unwrap();
-    gateway
-        .put_finalize(0, archive_id, &archive_binding, 103)
-        .unwrap();
-
-    let reserve_with_bad_pin = engram_core::client_ops::object_reserve(
-        &device,
-        &context,
-        [0x5e; 16],
-        0,
-        [0x5f; 32],
-        1,
-        &[archive_id],
-        &[],
-        [0x60; 24],
-    );
-    assert_eq!(
-        gateway.process(&reserve_with_bad_pin, 104),
-        Err(GatewayError::Precondition(
-            "reuse pin is not a closure-member type"
-        ))
+        request.signed_operation(),
+        engram_core::signed_req::Operation::ObjectReserve
     );
 }
 

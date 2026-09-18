@@ -145,6 +145,97 @@ fn page_map(id: u8, wire_len: u64) -> ObjectRow {
     }
 }
 
+fn publish_generation<S: AccountRows>(
+    rows: &mut S,
+    pub_id: [u8; 16],
+    device: [u8; 16],
+    rank: u64,
+    manifest_id: [u8; 16],
+    head_hash: [u8; 32],
+    expected: Option<[u8; 16]>,
+    entry: [u8; 16],
+    closure: &[ObjectRow],
+) {
+    let declaration = PublicationDeclaration {
+        entries: vec![PublicationEntry {
+            entry_pseudonym: entry,
+            disposition: PublicationDisposition::Captured,
+            object_count: closure.len() as u64,
+        }],
+        closure: closure
+            .iter()
+            .map(|row| PublishClaim {
+                object_id: row.object_id,
+                object_type: row.object_type,
+                wire_len: row.wire_len,
+                wire_b3: row.wire_b3,
+            })
+            .collect(),
+        support: closure
+            .iter()
+            .map(|row| PublicationSupport {
+                entry_pseudonym: entry,
+                object_id: row.object_id,
+            })
+            .collect(),
+    };
+    let mut claims = declaration.closure.clone();
+    claims.push(PublishClaim {
+        object_id: manifest_id,
+        object_type: engram_core::envelope::ObjectType::Manifest as u8,
+        wire_len: 0,
+        wire_b3: head_hash,
+    });
+    let reserved_bytes = claims.iter().map(|claim| claim.wire_len).sum();
+    process_publish(
+        rows,
+        PublishRequest::Reserve {
+            pub_id,
+            bytes: reserved_bytes,
+            expires_at: 1_000,
+        },
+        rank,
+    )
+    .unwrap();
+    process_publish(rows, PublishRequest::ClaimBatch { pub_id, claims }, rank).unwrap();
+    process_publish(
+        rows,
+        PublishRequest::HeadCasBegin {
+            pub_id,
+            device,
+            expected_manifest_id: expected,
+            rank,
+            manifest_id,
+            head_hash,
+            declaration: declaration.clone(),
+        },
+        rank,
+    )
+    .unwrap();
+    process_publish(
+        rows,
+        PublishRequest::HeadCasPage {
+            pub_id,
+            cursor: 0,
+            records: declaration.page(0).unwrap(),
+        },
+        rank,
+    )
+    .unwrap();
+    process_publish(
+        rows,
+        PublishRequest::HeadCasCommit {
+            pub_id,
+            device,
+            rank,
+            manifest_id,
+            head_hash,
+        },
+        rank,
+    )
+    .unwrap();
+}
+
 fn run_map_chain_schedule<S: AccountRows>(rows: &mut S) {
     let device = [1; 16];
     let old_entry = [2; 16];
@@ -157,92 +248,33 @@ fn run_map_chain_schedule<S: AccountRows>(rows: &mut S) {
     let old_ids = [old_base.object_id, old_patch.object_id];
     let old_wire_bytes = old_base.wire_len + old_patch.wire_len;
     let total = old_wire_bytes + new_base.wire_len;
-    let mut setup = objects
-        .iter()
-        .cloned()
-        .map(Effect::InsertObject)
-        .collect::<Vec<_>>();
-    for id in [20, 22] {
-        let mut manifest = page_map(id, 0);
-        manifest.object_type = engram_core::envelope::ObjectType::Manifest as u8;
-        manifest.refcount = 0;
-        setup.push(Effect::InsertObject(manifest));
-    }
-    setup.extend([
-        Effect::InsertGeneration(GenerationRow {
-            device,
-            rank: 1,
-            manifest_id: [20; 16],
-            commit_hash: [21; 32],
-            parent_manifest_id: None,
-            published_at: 1,
-            key_epoch: 1,
-            state: GenerationState::Retained,
-            retire_after: Some(2),
-        }),
-        Effect::InsertGenerationEntry(GenerationEntryRow {
-            device,
-            rank: 1,
-            entry_pseudonym: old_entry,
-            disposition: 0,
-            object_count: 2,
-            entry_state: EntryState::Retained,
-        }),
-        Effect::InsertGeneration(GenerationRow {
-            device,
-            rank: 2,
-            manifest_id: [22; 16],
-            commit_hash: [23; 32],
-            parent_manifest_id: Some([20; 16]),
-            published_at: 2,
-            key_epoch: 1,
-            state: GenerationState::Retained,
-            retire_after: None,
-        }),
-        Effect::InsertGenerationEntry(GenerationEntryRow {
-            device,
-            rank: 2,
-            entry_pseudonym: new_entry,
-            disposition: 0,
-            object_count: 1,
-            entry_state: EntryState::Retained,
-        }),
-        Effect::UpdateRegisters(Registers {
-            used_bytes: total,
-            quota_bytes: 100_000,
-            current_rank: 2,
-            ..Registers::default()
-        }),
-    ]);
-    for object in [&old_base, &old_patch] {
-        setup.push(Effect::InsertSupport(SupportRow {
-            device,
-            rank: 1,
-            object_id: object.object_id,
-            active_entries: 1,
-        }));
-        setup.push(Effect::InsertEntrySupport {
-            dev: device,
-            rank: 1,
-            entry: old_entry,
-            id: object.object_id,
-        });
-    }
-    setup.extend([
-        Effect::InsertSupport(SupportRow {
-            device,
-            rank: 2,
-            object_id: new_base.object_id,
-            active_entries: 1,
-        }),
-        Effect::InsertEntrySupport {
-            dev: device,
-            rank: 2,
-            entry: new_entry,
-            id: new_base.object_id,
-        },
-    ]);
-    rows.apply(&setup).unwrap();
+    rows.apply(&[Effect::UpdateRegisters(Registers {
+        quota_bytes: 100_000,
+        ..Registers::default()
+    })])
+    .unwrap();
+    publish_generation(
+        rows,
+        [0x31; 16],
+        device,
+        1,
+        [20; 16],
+        [21; 32],
+        None,
+        old_entry,
+        &[old_base.clone(), old_patch.clone()],
+    );
+    publish_generation(
+        rows,
+        [0x32; 16],
+        device,
+        2,
+        [22; 16],
+        [23; 32],
+        Some([20; 16]),
+        new_entry,
+        &[new_base.clone()],
+    );
     assert_quota_invariant(rows, &ids).unwrap();
 
     let mut checkpoints = vec![("new_base", rows.registers().unwrap().used_bytes)];
@@ -265,7 +297,7 @@ fn run_map_chain_schedule<S: AccountRows>(rows: &mut S) {
                 .unwrap()
                 .unwrap()
                 .token,
-            11,
+            200_011,
         )
         .unwrap(),
     )
@@ -281,7 +313,7 @@ fn run_map_chain_schedule<S: AccountRows>(rows: &mut S) {
                 .unwrap()
                 .unwrap()
                 .token,
-            12,
+            200_012,
         )
         .unwrap(),
     )
