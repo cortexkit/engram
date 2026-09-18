@@ -328,7 +328,7 @@ impl V2Account {
         rank: u64,
         expected_manifest_id: Option<[u8; 16]>,
         marker: u8,
-    ) -> Result<([u8; 16], [u8; 16], [u8; 16]), String> {
+    ) -> Result<([u8; 16], [u8; 16]), String> {
         let pub_id = [marker; 16];
         let manifest_id = [marker.wrapping_add(1); 16];
         let object_id = [marker.wrapping_add(2); 16];
@@ -408,7 +408,7 @@ impl V2Account {
             200,
             "captured generation commit",
         )?;
-        Ok((manifest_id, entry, object_id))
+        Ok((entry, object_id))
     }
 
     fn reserve_and_claim(
@@ -1109,7 +1109,7 @@ fn reclamation_write_is_observed_by_delete_claim(
 ) -> Result<(), String> {
     let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
     let mut account = V2Account::create(&harness, 0x64, 1_000_000)?;
-    let (_, entry, object_id) = account.publish_captured_generation(1, None, 0xa6)?;
+    let (entry, object_id) = account.publish_captured_generation(1, None, 0xa6)?;
     let now = now_ms().saturating_add(400_000);
     let demote = serde_json::json!({
         "operation": "demote",
@@ -1145,7 +1145,7 @@ fn reclamation_write_is_observed_by_delete_claim(
 
 fn populate_v2_entries(account: &mut V2Account, total: usize) -> Result<(), String> {
     const GENERATIONS: usize = 13;
-    if total < GENERATIONS || total > GENERATIONS * 4_096 {
+    if !(GENERATIONS..=GENERATIONS * 4_096).contains(&total) {
         return Err("scale fixture is outside the thirteen-generation envelope".into());
     }
     let base = total / GENERATIONS;
