@@ -888,7 +888,7 @@ impl TailUploader for CloudTailUploader {
             .map_err(|error| UploadError::Rejected(format!("tail sealing failed: {error:?}")))?;
         self.target
             .put_session_tail(self.account_id, self.account_generation, upload)
-            .map_err(|error| upload_cloud_error(error, false))
+            .map_err(upload_cloud_error)
     }
 }
 
@@ -1039,17 +1039,17 @@ impl TokenCasPublisher for CloudTokenCasPublisher<'_> {
                 let wire = engram_core::cloud::session_gateway::request_wire(&req, &handle, body);
                 self.target
                     .session_op(self.account_id, self.session_ref, wire)
-                    .map_err(|error| upload_cloud_error(error, true))?;
+                    .map_err(upload_cloud_error)?;
                 Ok(())
             },
         )
     }
 }
 
-fn upload_cloud_error(error: crate::cloud::CloudError, batch_floor: bool) -> UploadError {
+fn upload_cloud_error(error: crate::cloud::CloudError) -> UploadError {
     match &error {
         crate::cloud::CloudError::Rejected(status, body) => {
-            UploadError::from_status_body(*status, body, batch_floor)
+            UploadError::from_status_body(*status, body)
         }
         _ => UploadError::Rejected(format!("{error:?}")),
     }

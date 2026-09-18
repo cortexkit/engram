@@ -109,13 +109,13 @@ pub enum UploadError {
 }
 
 impl UploadError {
-    pub fn from_status_body(status: u16, body: &str, batch_floor: bool) -> Self {
+    pub fn from_status_body(status: u16, body: &str) -> Self {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
             return Self::Rejected(body.to_owned());
         };
         let code = value.get("code").and_then(serde_json::Value::as_str);
         match (status, code) {
-            (429, Some("batch_floor")) if batch_floor => value
+            (429, Some("batch_floor")) => value
                 .get("retryAfterDoMs")
                 .and_then(serde_json::Value::as_u64)
                 .filter(|retry| *retry > 0)

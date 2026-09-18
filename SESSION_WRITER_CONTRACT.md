@@ -50,7 +50,7 @@ pub struct PendingTailClaim {
     pub claim_seq: u64,
     pub first_seq: u64,
     pub last_seq: u64,
-    pub object_id: [u8; 32],
+    pub object_id: [u8; 16],
     pub wire_len: u64,
     pub wire_b3: [u8; 32],
     pub account_generation: u64,
