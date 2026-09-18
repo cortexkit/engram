@@ -1912,7 +1912,7 @@ dependencies = [
 
 [[package]]
 name = "subc-core"
-version = "0.18.4"
+version = "0.18.5"
 dependencies = [
  "base64",
  "cortexkit-log",
