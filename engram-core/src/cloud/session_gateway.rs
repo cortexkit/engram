@@ -528,25 +528,25 @@ pub mod state {
     }
 
     #[derive(Debug, Clone, Default, PartialEq, Eq)]
-    pub struct GatewayState {
+    pub struct SessionState {
         pub(super) snapshot: Hydration,
         pub(super) dirty: DirtySet,
     }
 
-    impl std::ops::Deref for GatewayState {
+    impl std::ops::Deref for SessionState {
         type Target = Hydration;
         fn deref(&self) -> &Self::Target {
             &self.snapshot
         }
     }
 
-    impl std::ops::DerefMut for GatewayState {
+    impl std::ops::DerefMut for SessionState {
         fn deref_mut(&mut self) -> &mut Self::Target {
             &mut self.snapshot
         }
     }
 
-    impl GatewayState {
+    impl SessionState {
         pub fn from_hydration(snapshot: Hydration) -> Self {
             Self {
                 snapshot,
@@ -609,18 +609,18 @@ pub mod state {
     }
 }
 
-pub use state::{DirtySet, GatewayState, HeaderDelta, Hydration, PreparedDrain};
-pub type SessionGatewayState = GatewayState;
+pub use state::{DirtySet, HeaderDelta, Hydration, PreparedDrain, SessionState};
+pub type SessionSessionState = SessionState;
 pub type SessionHydration = Hydration;
 
 pub struct SessionGateway {
-    state: GatewayState,
+    state: SessionState,
 }
 
 pub type Gateway = SessionGateway;
 
 impl SessionGateway {
-    pub fn load(state: GatewayState) -> Result<Self, SessionError> {
+    pub fn load(state: SessionState) -> Result<Self, SessionError> {
         if state.header_interval.len() > HEADER_INTERVAL_LIMIT
             || state.header_archives.len() > MAX_CUMULATIVE_ARCHIVES
             || state.settlement_outbox.len() + state.retirement_outbox.len() > OUTBOX_MAX
@@ -711,7 +711,7 @@ impl SessionGateway {
 
     pub fn fresh() -> Self {
         Self {
-            state: GatewayState::from_hydration(Hydration::default()),
+            state: SessionState::from_hydration(Hydration::default()),
         }
     }
 
@@ -727,7 +727,7 @@ impl SessionGateway {
         self.state.clear_dirty();
     }
 
-    pub fn state(&self) -> &GatewayState {
+    pub fn state(&self) -> &SessionState {
         &self.state
     }
 
@@ -2163,7 +2163,7 @@ mod tests {
         // Model the replay-protection tombstone outliving the idempotency row.
         let mut hydration = gateway.snapshot();
         hydration.execution_ledger.remove(&authorization_seq);
-        gateway = SessionGateway::load(GatewayState::from_hydration(hydration)).unwrap();
+        gateway = SessionGateway::load(SessionState::from_hydration(hydration)).unwrap();
         assert_eq!(
             gateway.execute(&req, &op_body, &handle, &device.verifying_key(), 0),
             Err(SessionError::HandleBurned)
@@ -2233,7 +2233,7 @@ mod tests {
             sealed.snapshot.settlement_outbox[&1].protected_union.len(),
             2 * MAX_PROTECTED_UNION
         );
-        SessionGateway::load(GatewayState::from_hydration(sealed.snapshot)).unwrap();
+        SessionGateway::load(SessionState::from_hydration(sealed.snapshot)).unwrap();
     }
 
     #[test]
@@ -2346,7 +2346,7 @@ mod tests {
         );
         assert_eq!(gateway.outbox().len(), 1);
         assert!(gateway.snapshot().burned_handles.contains_key(&[5; 16]));
-        SessionGateway::load(GatewayState::from_hydration(gateway.snapshot())).unwrap();
+        SessionGateway::load(SessionState::from_hydration(gateway.snapshot())).unwrap();
     }
 
     fn fold_request(
@@ -2478,7 +2478,7 @@ mod tests {
         assert_eq!(header_delta.interval_appended_from, None);
         assert!(header_delta.interval_replaced);
         assert_eq!(header_delta.archives_added, BTreeSet::from([archive_id]));
-        SessionGateway::load(GatewayState::from_hydration(snapshot)).unwrap();
+        SessionGateway::load(SessionState::from_hydration(snapshot)).unwrap();
     }
 
     #[test]

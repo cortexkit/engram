@@ -6,8 +6,8 @@
 //! transaction is committing.
 
 use engram_core::cloud::session_gateway::{
-    AcquireLedgerRow, BurnedHandle, DirtySet, ExecutionLedgerRow, GatewayState, HeaderDelta,
-    Hydration, PreparedDrain, SessionGateway, SessionRegisters, SessionRetiredOutboxEntry,
+    AcquireLedgerRow, BurnedHandle, DirtySet, ExecutionLedgerRow, HeaderDelta, Hydration,
+    PreparedDrain, SessionGateway, SessionRegisters, SessionRetiredOutboxEntry, SessionState,
     SettlementOutboxEntry,
 };
 use serde::{Deserialize, Serialize};
@@ -466,14 +466,14 @@ pub fn load_delivery_batch(state: &State) -> Result<DeliveryBatch> {
     })
 }
 
-pub async fn load(state: &State) -> Result<GatewayState> {
+pub async fn load(state: &State) -> Result<SessionState> {
     let sql = state.storage().sql();
     ensure_schema(&sql)?;
     let marker: Vec<MarkerRow> = sql
         .exec("SELECT version FROM schema_marker LIMIT 1", None)?
         .to_array()?;
     if marker.is_empty() {
-        return Ok(GatewayState::from_hydration(Hydration::default()));
+        return Ok(SessionState::from_hydration(Hydration::default()));
     }
     if marker[0].version != SCHEMA_VERSION {
         return Err(err("session DO schema version mismatch"));
@@ -610,9 +610,9 @@ pub async fn load(state: &State) -> Result<GatewayState> {
         .into_iter()
         .map(|row| u64be(&row.payload))
         .collect::<Result<VecDeque<_>>>()?;
-    SessionGateway::load(GatewayState::from_hydration(view.clone()))
+    SessionGateway::load(SessionState::from_hydration(view.clone()))
         .map_err(|e| err(format!("session hydrate failed: {e:?}")))?;
-    Ok(GatewayState::from_hydration(view))
+    Ok(SessionState::from_hydration(view))
 }
 
 pub async fn persist(state: &State, gateway: &mut SessionGateway) -> Result<()> {
@@ -839,7 +839,7 @@ fn emit_retirement(sql: &SqlStorage, row: &SessionRetiredOutboxEntry) -> Result<
 mod tests {
     use super::*;
     use engram_core::cloud::session_gateway::{
-        GatewayState, HeaderDelta, PreparedDrain, SessionGateway,
+        HeaderDelta, PreparedDrain, SessionGateway, SessionState,
     };
     use engram_core::cloud::token::{AncestryHeader, TokenBody, TokenHints, TOKEN_FMT};
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -979,7 +979,7 @@ mod tests {
             ..Default::default()
         };
         let mut gateway =
-            SessionGateway::load(GatewayState::from_hydration(initial.clone())).unwrap();
+            SessionGateway::load(SessionState::from_hydration(initial.clone())).unwrap();
         gateway.renew(holder, 1, 200).unwrap();
         (initial, gateway.prepared_drain())
     }
@@ -1244,7 +1244,7 @@ mod tests {
             reloaded.registers.expiry_do_ms,
             drain.snapshot.registers.expiry_do_ms
         );
-        SessionGateway::load(GatewayState::from_hydration(reloaded)).unwrap();
+        SessionGateway::load(SessionState::from_hydration(reloaded)).unwrap();
     }
 
     #[test]
@@ -1356,7 +1356,7 @@ mod tests {
 
         let cold = delta_tables.hydrate();
         assert_eq!(cold, view, "cold hydration changed persisted header bytes");
-        let reloaded = SessionGateway::load(GatewayState::from_hydration(cold.clone())).unwrap();
+        let reloaded = SessionGateway::load(SessionState::from_hydration(cold.clone())).unwrap();
         assert_eq!(reloaded.snapshot(), cold);
     }
 

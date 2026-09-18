@@ -559,7 +559,7 @@ mod tests {
     };
     use crate::session_sql_state::DeliveryBatch;
     use engram_core::cloud::session_gateway::{
-        GatewayState, Hydration, SessionGateway, SessionRetiredOutboxEntry, SettlementOutboxEntry,
+        Hydration, SessionGateway, SessionRetiredOutboxEntry, SessionState, SettlementOutboxEntry,
     };
     use std::cell::{Cell, RefCell};
     use worker::{Error, Result};
@@ -612,7 +612,7 @@ mod tests {
 
     struct TestDeliveryBackend {
         cache: RefCell<CacheState>,
-        durable: RefCell<GatewayState>,
+        durable: RefCell<SessionState>,
         hydrations: Cell<u64>,
         projection_reads: Cell<u64>,
         alarm_deletes: Cell<u64>,
@@ -630,7 +630,7 @@ mod tests {
             }
             Self {
                 cache: RefCell::new(CacheState::Cold),
-                durable: RefCell::new(GatewayState::from_hydration(hydration)),
+                durable: RefCell::new(SessionState::from_hydration(hydration)),
                 hydrations: Cell::new(0),
                 projection_reads: Cell::new(0),
                 alarm_deletes: Cell::new(0),
@@ -687,7 +687,7 @@ mod tests {
 
         async fn persist_delivery_gateway(&self, gateway: &mut SessionGateway) -> Result<()> {
             self.durable
-                .replace(GatewayState::from_hydration(gateway.snapshot()));
+                .replace(SessionState::from_hydration(gateway.snapshot()));
             gateway.drain_committed();
             Ok(())
         }
@@ -763,7 +763,7 @@ mod tests {
 
     struct TestSessionGateway {
         cache: RefCell<CacheState>,
-        durable: RefCell<GatewayState>,
+        durable: RefCell<SessionState>,
         hydrations: Cell<u64>,
     }
 
@@ -771,7 +771,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 cache: RefCell::new(CacheState::Cold),
-                durable: RefCell::new(GatewayState::default()),
+                durable: RefCell::new(SessionState::default()),
                 hydrations: Cell::new(0),
             }
         }
@@ -790,7 +790,7 @@ mod tests {
                 .note_claim_seq(claim_seq)
                 .map_err(|error| Error::RustError(format!("claim mutation failed: {error:?}")))?;
             self.durable
-                .replace(GatewayState::from_hydration(gateway.snapshot()));
+                .replace(SessionState::from_hydration(gateway.snapshot()));
             gateway.drain_committed();
             self.ready_status_gateway(gateway);
             Ok(())

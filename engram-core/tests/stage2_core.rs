@@ -4,7 +4,7 @@
 use ed25519_dalek::SigningKey;
 use engram_core::cloud::explore::{explore, Delivery, Schedule};
 use engram_core::cloud::session_gateway::{
-    GatewayState, SessionError, SessionGateway, SessionHandle, SessionResult, TokenCasRequest,
+    SessionError, SessionGateway, SessionHandle, SessionResult, SessionState, TokenCasRequest,
     OP_CLASS_LEASE_RENEW, OP_CLASS_TOKEN_CAS,
 };
 use engram_core::cloud::session_lease::{
@@ -880,7 +880,7 @@ fn gateway_interval_overflow_requires_fold_and_binds_archive_union() {
         fx.gateway.snapshot().registers.cumulative_archive_index,
         vec![[0xF1; 16]]
     );
-    let reloaded = SessionGateway::load(GatewayState::from_hydration(fx.gateway.snapshot()))
+    let reloaded = SessionGateway::load(SessionState::from_hydration(fx.gateway.snapshot()))
         .expect("archive of prior headers and live fold header reload");
     assert_eq!(reloaded.snapshot().header_archives[&[0xF1; 16]].len(), 64);
     assert_eq!(reloaded.snapshot().header_interval.len(), 1);
@@ -996,7 +996,7 @@ fn gateway_retirement_matrix_and_handle_checks_are_fail_closed() {
     expired.registers.retired = false;
     expired.registers.holder = HOLDER;
     expired.registers.expiry_do_ms = 1_000;
-    let mut gateway = SessionGateway::load(GatewayState::from_hydration(expired)).unwrap();
+    let mut gateway = SessionGateway::load(SessionState::from_hydration(expired)).unwrap();
     let (op, _) = fx.signed_token(1, [0x91; 16], [0; 32]);
     let req = sign_req(
         &fx.device,
