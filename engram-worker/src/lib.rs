@@ -511,6 +511,13 @@ fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRout
     match (method, segments) {
         (Method::Get, ["health"]) => EdgeRoute::Health,
         (Method::Get, [".well-known", "jwks.json"]) => EdgeRoute::Jwks,
+        (Method::Get, ["a", account_id, route @ ("state" | "chain" | "generations")]) => {
+            EdgeRoute::AccountDo {
+                account_id,
+                route,
+                trailing_segment: None,
+            }
+        }
         (Method::Put, ["o", object_id]) => EdgeRoute::PutObject(object_id),
         (Method::Get, ["o", object_id]) => EdgeRoute::GetObject(object_id),
         (Method::Put, ["wrapper", locator]) => EdgeRoute::PutWrapper(locator),
@@ -543,7 +550,8 @@ fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRout
             | "gc-snapshot"
             | "gc-preview"
             | "chain"
-            | "registry-projection")],
+            | "registry-projection"
+            | "generations")],
         ) => EdgeRoute::AccountDo {
             account_id,
             route,
@@ -700,7 +708,9 @@ pub(crate) fn account_route_credential_denial(
 ) -> Option<&'static str> {
     match (profile, route) {
         (auth::CredentialProfile::WorkerToken, "gc-delete") => Some("worker_token_forbidden"),
-        (auth::CredentialProfile::AccountJwt, "publish") => Some("device_token_required"),
+        (auth::CredentialProfile::AccountJwt, "publish" | "chain" | "generations") => {
+            Some("device_token_required")
+        }
         _ => None,
     }
 }

@@ -1358,7 +1358,7 @@ fn hex_cursor(bytes: &[u8]) -> String {
 fn cursor_blob<const N: usize>(cursor: Option<Cursor>) -> R<Option<[u8; N]>> {
     cursor
         .map(|value| {
-            if value.len() != N * 2 {
+            if value.len() != N * 2 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                 return Err(RowsError::InvalidInput("cursor has wrong length".into()));
             }
             let mut bytes = [0u8; N];
@@ -1539,6 +1539,85 @@ impl<B: SqlBackend> SqlRows<B> {
 }
 
 impl<B: SqlBackend> AccountRows for SqlRows<B> {
+    fn chain_page(&self, from: u64, after: Option<Cursor>) -> R<Page<ChainRow>> {
+        const MAX_CHAIN_WIRE: usize = 1024 * 1024;
+        #[derive(Deserialize)]
+        struct StoredChainRow {
+            #[serde(with = "serde_bytes")]
+            seq: Vec<u8>,
+            #[serde(with = "serde_bytes")]
+            wire: Vec<u8>,
+        }
+        let start =
+            match after {
+                Some(cursor) => {
+                    let (seq, hash) = decode_chain_cursor(&cursor)?;
+                    let previous = self.counting.query_typed::<StoredChainRow>(
+                    "SELECT seq,substr(wire,1,1048577) AS wire FROM control_chain WHERE seq=?",
+                    &[SqlParam::Blob(seq.to_be_bytes().to_vec())],
+                ).map_err(RowsError::Storage)?;
+                    let valid = previous.first().is_some_and(|row| {
+                        row.wire.len() <= MAX_CHAIN_WIRE
+                            && blake3::hash(&row.wire).as_bytes() == &hash
+                    });
+                    if seq < from || !valid {
+                        return Err(RowsError::InvalidInput("invalid_chain_cursor".into()));
+                    }
+                    match seq.checked_add(1) {
+                        Some(next) => next,
+                        None => return Ok(Page::empty()),
+                    }
+                }
+                None => from,
+            };
+        let stored = self.counting.query_typed::<StoredChainRow>(
+            "SELECT seq,substr(wire,1,1048577) AS wire FROM control_chain WHERE seq>=? ORDER BY seq LIMIT ?",
+            &[SqlParam::Blob(start.to_be_bytes().to_vec()), SqlParam::Integer(CHAIN_PAGE_RECORDS as i64)],
+        ).map_err(RowsError::Storage)?;
+        let rows = stored
+            .iter()
+            .map(|row| {
+                if row.wire.len() > MAX_CHAIN_WIRE {
+                    return Err(RowsError::Storage("control_record_too_large".into()));
+                }
+                Ok(ChainRow {
+                    seq: u64::from_be_bytes(fixed(row.seq.clone(), "chain_seq")?),
+                    wire: row.wire.clone(),
+                })
+            })
+            .collect::<R<Vec<_>>>()?;
+        let next = (rows.len() == CHAIN_PAGE_RECORDS)
+            .then(|| chain_cursor(rows.last().expect("full page")));
+        Page::new(rows, next)
+    }
+
+    fn generations_page(&self, after: Option<Cursor>) -> R<Page<GenerationRow>> {
+        let after = after.as_deref().map(decode_generation_cursor).transpose()?;
+        let (predicate, mut params) = match after {
+            Some((device, rank)) => {
+                let rank = i64::try_from(rank)
+                    .map_err(|_| RowsError::InvalidInput("invalid_generation_cursor".into()))?;
+                (
+                    "WHERE state<>0 AND (device,rank)>(?,?)",
+                    vec![SqlParam::Blob(device.to_vec()), SqlParam::Integer(rank)],
+                )
+            }
+            None => ("WHERE state<>0", Vec::new()),
+        };
+        params.push(SqlParam::Integer(GENERATIONS_PAGE_ROWS as i64));
+        let stored = self.counting.query_typed::<V2GenerationSqlRow>(
+            &format!("SELECT device,rank,manifest_id,commit_hash,parent_manifest_id,published_at,key_epoch,state,cursor,retire_after FROM v2_generations {predicate} ORDER BY device,rank LIMIT ?"),
+            &params,
+        ).map_err(RowsError::Storage)?;
+        let rows = stored
+            .iter()
+            .map(|row| decode_generation_row(row))
+            .collect::<R<Vec<_>>>()?;
+        let next = (rows.len() == GENERATIONS_PAGE_ROWS)
+            .then(|| generation_cursor(rows.last().expect("full page")));
+        Page::new(rows, next)
+    }
+
     fn object(&self, id: &ObjectId) -> R<Option<ObjectRow>> {
         let rows = self
             .counting

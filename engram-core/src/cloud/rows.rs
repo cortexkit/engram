@@ -20,6 +20,34 @@ pub type Cursor = String;
 pub type SessionRef = [u8; 16];
 
 pub const PAGE_CAP: usize = 256;
+pub const CHAIN_PAGE_RECORDS: usize = 16;
+pub const GENERATIONS_PAGE_ROWS: usize = PAGE_CAP;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainRow {
+    pub seq: u64,
+    pub wire: Vec<u8>,
+}
+
+/// Identify the page's last record by sequence and wire hash. Readers verify
+/// both against stored data before accepting a continuation cursor.
+pub fn chain_cursor(row: &ChainRow) -> Cursor {
+    format!("{:016x}{}", row.seq, blake3::hash(&row.wire).to_hex())
+}
+
+pub fn decode_chain_cursor(cursor: &str) -> R<(u64, [u8; 32])> {
+    if cursor.len() != 80 || !cursor.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(RowsError::InvalidInput("invalid_chain_cursor".into()));
+    }
+    let seq = u64::from_str_radix(&cursor[..16], 16)
+        .map_err(|_| RowsError::InvalidInput("invalid_chain_cursor".into()))?;
+    let mut hash = [0; 32];
+    for (index, byte) in hash.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&cursor[16 + index * 2..18 + index * 2], 16)
+            .map_err(|_| RowsError::InvalidInput("invalid_chain_cursor".into()))?;
+    }
+    Ok((seq, hash))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowsError {
@@ -49,6 +77,29 @@ impl std::fmt::Display for RowsError {
 impl std::error::Error for RowsError {}
 
 pub type R<T> = Result<T, RowsError>;
+
+pub fn generation_cursor(row: &GenerationRow) -> Cursor {
+    let device: String = row
+        .device
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{device}{:016x}", row.rank)
+}
+
+pub fn decode_generation_cursor(cursor: &str) -> R<(Pseudonym, u64)> {
+    if cursor.len() != 48 || !cursor.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(RowsError::InvalidInput("invalid_generation_cursor".into()));
+    }
+    let mut device = [0; 16];
+    for (index, byte) in device.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&cursor[index * 2..index * 2 + 2], 16)
+            .map_err(|_| RowsError::InvalidInput("invalid_generation_cursor".into()))?;
+    }
+    let rank = u64::from_str_radix(&cursor[32..], 16)
+        .map_err(|_| RowsError::InvalidInput("invalid_generation_cursor".into()))?;
+    Ok((device, rank))
+}
 
 /// Bounded ID set: constructor refuses more than `CAP` IDs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -433,6 +484,12 @@ pub enum Effect {
 
 /// The AccountRows trait: CP2 §2 normative interface.
 pub trait AccountRows {
+    fn chain_page(&self, _from: u64, _after: Option<Cursor>) -> R<Page<ChainRow>> {
+        Err(RowsError::Unimplemented("chain_page"))
+    }
+    fn generations_page(&self, _after: Option<Cursor>) -> R<Page<GenerationRow>> {
+        Err(RowsError::Unimplemented("generations_page"))
+    }
     fn object(&self, id: &ObjectId) -> R<Option<ObjectRow>>;
     fn objects(&self, ids: &IdSet<256>) -> R<Vec<Option<ObjectRow>>>;
     fn pending_bindings(&self, ids: &IdSet<256>) -> R<Vec<Option<PendingRow>>>;
@@ -540,6 +597,7 @@ pub trait AccountRows {
 /// In-memory implementation of AccountRows using BTreeMaps.
 #[derive(Debug, Clone, Default)]
 pub struct MemRows {
+    pub control_chain: BTreeMap<u64, Vec<u8>>,
     pub objects: BTreeMap<ObjectId, ObjectRow>,
     pub pending_rows: BTreeMap<ObjectId, PendingRow>,
     pub generations: BTreeMap<(Pseudonym, u64), GenerationRow>,
@@ -577,6 +635,54 @@ impl MemRows {
 }
 
 impl AccountRows for MemRows {
+    fn chain_page(&self, from: u64, after: Option<Cursor>) -> R<Page<ChainRow>> {
+        let start = match after {
+            Some(cursor) => {
+                let (seq, hash) = decode_chain_cursor(&cursor)?;
+                let wire = self
+                    .control_chain
+                    .get(&seq)
+                    .ok_or_else(|| RowsError::InvalidInput("invalid_chain_cursor".into()))?;
+                if seq < from || blake3::hash(wire).as_bytes() != &hash {
+                    return Err(RowsError::InvalidInput("invalid_chain_cursor".into()));
+                }
+                match seq.checked_add(1) {
+                    Some(next) => next,
+                    None => return Ok(Page::empty()),
+                }
+            }
+            None => from,
+        };
+        let rows: Vec<_> = self
+            .control_chain
+            .range(start..)
+            .take(CHAIN_PAGE_RECORDS)
+            .map(|(&seq, wire)| ChainRow {
+                seq,
+                wire: wire.clone(),
+            })
+            .collect();
+        let next = (rows.len() == CHAIN_PAGE_RECORDS)
+            .then(|| chain_cursor(rows.last().expect("full page")));
+        Page::new(rows, next)
+    }
+
+    fn generations_page(&self, after: Option<Cursor>) -> R<Page<GenerationRow>> {
+        let after = after.as_deref().map(decode_generation_cursor).transpose()?;
+        let rows: Vec<_> = self
+            .generations
+            .iter()
+            .filter(|(key, row)| {
+                row.state != GenerationState::Staged && after.is_none_or(|after| **key > after)
+            })
+            .take(GENERATIONS_PAGE_ROWS)
+            .map(|(_, row)| row.clone())
+            .collect();
+        let next = (rows.len() == GENERATIONS_PAGE_ROWS)
+            .then(|| generation_cursor(rows.last().expect("full page")));
+        Page::new(rows, next)
+    }
+
     fn object(&self, id: &ObjectId) -> R<Option<ObjectRow>> {
         Ok(self.objects.get(id).cloned())
     }
@@ -1132,5 +1238,67 @@ impl AccountRows for MemRows {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod paged_read_tests {
+    use super::*;
+
+    #[test]
+    fn chain_page_at_bound_continues_and_past_end_finishes() {
+        let mut rows = MemRows::default();
+        for seq in 0..CHAIN_PAGE_RECORDS as u64 {
+            rows.control_chain.insert(seq, seq.to_be_bytes().to_vec());
+        }
+        let page = rows.chain_page(0, None).unwrap();
+        assert_eq!(page.rows.len(), CHAIN_PAGE_RECORDS);
+        assert!(page.next.is_some());
+        let end = rows.chain_page(0, page.next).unwrap();
+        assert!(end.rows.is_empty());
+        assert!(end.next.is_none());
+    }
+
+    #[test]
+    fn chain_page_refuses_forged_or_cross_range_cursor() {
+        let mut rows = MemRows::default();
+        rows.control_chain.insert(0, vec![1, 2, 3]);
+        let authentic = chain_cursor(&ChainRow {
+            seq: 0,
+            wire: vec![1, 2, 3],
+        });
+        let forged = chain_cursor(&ChainRow {
+            seq: 0,
+            wire: vec![4],
+        });
+        assert!(rows.chain_page(0, Some(forged)).is_err());
+        assert!(rows.chain_page(1, Some(authentic)).is_err());
+        assert!(decode_chain_cursor(&"é".repeat(40)).is_err());
+    }
+
+    #[test]
+    fn generations_page_preserves_device_rank_cursor_and_finishes() {
+        let mut rows = MemRows::default();
+        for rank in 0..GENERATIONS_PAGE_ROWS as u64 {
+            rows.apply(&[Effect::InsertGeneration(GenerationRow {
+                device: [1; 16],
+                rank,
+                manifest_id: [2; 16],
+                commit_hash: [3; 32],
+                parent_manifest_id: None,
+                published_at: 4,
+                key_epoch: 0,
+                state: GenerationState::Retained,
+                retire_after: None,
+            })])
+            .unwrap();
+        }
+        let page = rows.generations_page(None).unwrap();
+        assert_eq!(page.rows.len(), GENERATIONS_PAGE_ROWS);
+        assert!(page.next.is_some());
+        let end = rows.generations_page(page.next).unwrap();
+        assert!(end.rows.is_empty());
+        assert!(end.next.is_none());
+        assert!(rows.generations_page(Some("bad".into())).is_err());
     }
 }

@@ -82,6 +82,11 @@ fn main() -> ExitCode {
 
     let trials = vec![
         trial(
+            "v2_chain_pages_observe_control_writes_and_refuse_account_jwt",
+            Arc::clone(&fixture),
+            v2_chain_pages_observe_control_writes_and_refuse_account_jwt,
+        ),
+        trial(
             "required_runtime_mode_missing_exits_nonzero",
             Arc::clone(&fixture),
             required_runtime_mode_missing_exits_nonzero,
@@ -3857,4 +3862,114 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+fn v2_chain_pages_observe_control_writes_and_refuse_account_jwt(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    use engram_core::cloud::rows::CHAIN_PAGE_RECORDS;
+    let harness = lock_harness(harness)?;
+    let mut account = Account::create(&harness, 0xA4)?;
+    let account_only = harness.client_for_account(account.id)?;
+    let denied = account_only.get_chain(account.id, 0)?;
+    assert_status(&denied, 403, "chain refuses account JWT")?;
+    assert_equal(
+        denied.json()?["code"].as_str(),
+        Some("device_token_required"),
+        "credential refusal",
+    )?;
+    let mut expected = vec![account.genesis_bytes.clone()];
+    for seq in 1..CHAIN_PAGE_RECORDS as u64 {
+        let key = SigningKey::from_bytes(&[seq as u8; 32]);
+        let record = sign_record(
+            account.control_head,
+            seq,
+            &account.device,
+            RecordBody::RosterAdd {
+                new_pubkey: key.verifying_key().to_bytes(),
+                device_pseudonym: [seq as u8; 16],
+                ts: seq + 1,
+            },
+        );
+        let wire = record_to_bytes(&record);
+        let nonce = account.client.next_nonce();
+        let request = engram_core::client_ops::control_append(
+            &account.device,
+            &account.op_context(),
+            wire.clone(),
+            nonce,
+        );
+        let response = account.client.post_signed_operation(account.id, request)?;
+        assert_status(&response, 200, "control append")?;
+        account.control_head = record_hash(&record);
+        expected.push(wire);
+    }
+    let nonce = account.client.next_nonce();
+    let mint = engram_core::client_ops::device_auth(
+        &account.device,
+        &account.op_context(),
+        "engram-worker",
+        900,
+        [0xA4; 16],
+        nonce,
+    );
+    let minted = account.client.post_device_auth(account.id, mint)?;
+    assert_status(&minted, 200, "mint for paged read")?;
+    let token = minted.json()?["token"]
+        .as_str()
+        .ok_or("missing minted token")?
+        .to_owned();
+    let http = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .build()
+        .map_err(|error| error.to_string())?;
+    let url = format!("{}/a/{}/chain", harness.base_url(), hex(&account.id));
+    let first = http
+        .get(&url)
+        .bearer_auth(&token)
+        .send()
+        .map_err(|error| error.to_string())?;
+    assert_equal(first.status().as_u16(), 200, "v2 chain read")?;
+    let cursor = first
+        .headers()
+        .get("x-engram-next-cursor")
+        .ok_or("full page missing cursor")?
+        .to_str()
+        .map_err(|error| error.to_string())?
+        .to_owned();
+    let body = first.bytes().map_err(|error| error.to_string())?;
+    let mut frames = Vec::new();
+    for wire in expected {
+        frames.extend_from_slice(&(wire.len() as u32).to_be_bytes());
+        frames.extend_from_slice(&wire);
+    }
+    assert_equal(body.as_ref(), frames.as_slice(), "persisted control frames")?;
+    let end = http
+        .get(&url)
+        .query(&[("cursor", &cursor)])
+        .bearer_auth(&token)
+        .send()
+        .map_err(|error| error.to_string())?;
+    assert_equal(end.status().as_u16(), 200, "chain past end")?;
+    assert_true(
+        end.headers().get("x-engram-next-cursor").is_none(),
+        "past end has no continuation",
+    )?;
+    assert_true(
+        end.bytes().map_err(|error| error.to_string())?.is_empty(),
+        "past end has no frames",
+    )?;
+    let forged = format!("{}{}", &cursor[..16], "0".repeat(64));
+    let refusal = http
+        .get(&url)
+        .query(&[("cursor", &forged)])
+        .bearer_auth(&token)
+        .send()
+        .map_err(|error| error.to_string())?;
+    assert_equal(
+        refusal.status().as_u16(),
+        400,
+        "forged chain continuation refused",
+    )?;
+    Ok(())
 }
