@@ -236,6 +236,11 @@ fn exercise_page_map_publish<S: AccountRows>(rows: &mut S) -> Vec<PublishReply> 
         process_publish(
             rows,
             PublishRequest::HeadCasBegin {
+                declaration: engram_core::client_ops::PublicationDeclaration {
+                    entries: vec![],
+                    closure: vec![],
+                    support: vec![],
+                },
                 pub_id,
                 device,
                 rank: 1,
@@ -543,6 +548,11 @@ fn publish_closure_refusal_message_is_pinned() {
     process_publish(
         &mut rows,
         PublishRequest::HeadCasBegin {
+            declaration: engram_core::client_ops::PublicationDeclaration {
+                entries: vec![],
+                closure: vec![],
+                support: vec![],
+            },
             pub_id,
             device: [0x44; 16],
             rank: 1,
@@ -831,6 +841,11 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
         &publish_token,
         control_head,
         &PublishRequest::HeadCasBegin {
+            declaration: engram_core::client_ops::PublicationDeclaration {
+                entries: vec![],
+                closure: vec![],
+                support: vec![],
+            },
             pub_id: v2_pub,
             device: pseudonym,
             rank: 1,
@@ -902,6 +917,11 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
         &publish_token,
         control_head,
         &PublishRequest::HeadCasBegin {
+            declaration: engram_core::client_ops::PublicationDeclaration {
+                entries: vec![],
+                closure: vec![],
+                support: vec![],
+            },
             pub_id: mismatched_pub,
             device: [0x7e; 16],
             rank: 1,
@@ -1225,6 +1245,11 @@ fn publish_head_and_journal_guards_are_pinned() {
             process_publish(
                 &mut guarded,
                 PublishRequest::HeadCasBegin {
+                    declaration: engram_core::client_ops::PublicationDeclaration {
+                        entries: vec![],
+                        closure: vec![],
+                        support: vec![]
+                    },
                     pub_id: [30; 16],
                     device: [31; 16],
                     rank: 1,
@@ -1253,6 +1278,11 @@ fn publish_head_and_journal_guards_are_pinned() {
         process_publish(
             &mut rows,
             PublishRequest::HeadCasBegin {
+                declaration: engram_core::client_ops::PublicationDeclaration {
+                    entries: vec![],
+                    closure: vec![],
+                    support: vec![]
+                },
                 pub_id: [1; 16],
                 device: [2; 16],
                 rank: 2,
@@ -1267,6 +1297,11 @@ fn publish_head_and_journal_guards_are_pinned() {
     process_publish(
         &mut rows,
         PublishRequest::HeadCasBegin {
+            declaration: engram_core::client_ops::PublicationDeclaration {
+                entries: vec![],
+                closure: vec![],
+                support: vec![],
+            },
             pub_id: [1; 16],
             device: [2; 16],
             rank: 2,
@@ -1980,4 +2015,139 @@ fn signed_publish_framing_is_verified_against_current_rows() {
         100,
         "publish_nonce_replayed",
     );
+}
+
+#[test]
+fn begin_stores_the_complete_declaration_and_refuses_manifest_support() {
+    use engram_core::client_ops::{
+        PublicationDeclaration, PublicationDisposition, PublicationEntry, PublicationSupport,
+    };
+    fn exercise(rows: &mut impl AccountRows) {
+        seed_registers(rows);
+        let pub_id = [0xb1; 16];
+        process_publish(
+            rows,
+            PublishRequest::Reserve {
+                pub_id,
+                bytes: 100,
+                expires_at: 300,
+            },
+            1,
+        )
+        .unwrap();
+        let declaration = PublicationDeclaration {
+            entries: vec![PublicationEntry {
+                entry_pseudonym: [0xb2; 16],
+                disposition: PublicationDisposition::Skipped("offline".into()),
+                object_count: 0,
+            }],
+            closure: vec![],
+            support: vec![],
+        };
+        let request = PublishRequest::HeadCasBegin {
+            pub_id,
+            declaration: declaration.clone(),
+            device: [0xb3; 16],
+            rank: 1,
+            manifest_id: [0xb4; 16],
+            expected_manifest_id: None,
+            head_hash: [0xb5; 32],
+        };
+        process_publish(rows, request.clone(), 2).unwrap();
+        assert_eq!(
+            rows.publication_declaration(&pub_id).unwrap(),
+            Some(declaration)
+        );
+        assert_eq!(
+            process_publish(rows, request, 3),
+            Err(RowsError::Conflict("publication_declaration_exists".into()))
+        );
+        let invalid_pub = [0xb6; 16];
+        process_publish(
+            rows,
+            PublishRequest::Reserve {
+                pub_id: invalid_pub,
+                bytes: 100,
+                expires_at: 300,
+            },
+            1,
+        )
+        .unwrap();
+        let manifest = [0xb7; 16];
+        for (id, object_type) in [
+            (manifest, ObjectType::PageMap),
+            ([0xb8; 16], ObjectType::Manifest),
+        ] {
+            let invalid = PublicationDeclaration {
+                entries: vec![PublicationEntry {
+                    entry_pseudonym: [0xb2; 16],
+                    disposition: PublicationDisposition::Captured,
+                    object_count: 1,
+                }],
+                closure: vec![PublishClaim {
+                    object_id: id,
+                    object_type: object_type as u8,
+                    wire_len: 1,
+                    wire_b3: [0; 32],
+                }],
+                support: vec![PublicationSupport {
+                    entry_pseudonym: [0xb2; 16],
+                    object_id: id,
+                }],
+            };
+            assert_eq!(
+                process_publish(
+                    rows,
+                    PublishRequest::HeadCasBegin {
+                        pub_id: invalid_pub,
+                        declaration: invalid,
+                        device: [0xb3; 16],
+                        rank: 1,
+                        manifest_id: manifest,
+                        expected_manifest_id: None,
+                        head_hash: [0xb5; 32]
+                    },
+                    2
+                ),
+                Err(RowsError::InvalidInput(
+                    "publication_manifest_in_closure".into()
+                ))
+            );
+        }
+        let invalid_count = PublicationDeclaration {
+            entries: vec![PublicationEntry {
+                entry_pseudonym: [0xb2; 16],
+                disposition: PublicationDisposition::Skipped("offline".into()),
+                object_count: 1,
+            }],
+            closure: vec![],
+            support: vec![],
+        };
+        assert_eq!(
+            process_publish(
+                rows,
+                PublishRequest::HeadCasBegin {
+                    pub_id: invalid_pub,
+                    declaration: invalid_count,
+                    device: [0xb3; 16],
+                    rank: 1,
+                    manifest_id: manifest,
+                    expected_manifest_id: None,
+                    head_hash: [0xb5; 32]
+                },
+                2
+            ),
+            Err(RowsError::InvalidInput(
+                "publication_entry_count_mismatch".into()
+            ))
+        );
+        assert_eq!(rows.publication_declaration(&invalid_pub).unwrap(), None);
+        assert_eq!(rows.staged_settlement(&invalid_pub).unwrap(), None);
+    }
+    exercise(&mut MemRows::new());
+    let counters = RequestCounters::new(Arc::new(InstanceGauge::new("begin-declaration".into())));
+    exercise(&mut SqlRows::new(CountingSql::new(
+        Arc::new(TestSqlBackend::new()),
+        counters,
+    )));
 }

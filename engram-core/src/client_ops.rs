@@ -202,6 +202,7 @@ pub enum PublishRequest {
         claims: Vec<PublishClaim>,
     },
     HeadCasBegin {
+        declaration: PublicationDeclaration,
         pub_id: [u8; 16],
         device: [u8; 16],
         rank: u64,

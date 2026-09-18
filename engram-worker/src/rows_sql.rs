@@ -894,6 +894,7 @@ pub fn process_publish<S: AccountRows>(
             Ok(PublishReply::Claimed { classifications })
         }
         PublishRequest::HeadCasBegin {
+            declaration,
             pub_id,
             device,
             rank,
@@ -910,7 +911,18 @@ pub fn process_publish<S: AccountRows>(
             if rows.head(&device)?.map(|head| head.manifest_id) != expected_manifest_id {
                 return Err(publish_conflict("head_cas_mismatch"));
             }
+            declaration.validate().map_err(publish_invalid)?;
+            if declaration.closure.iter().any(|member| {
+                member.object_id == manifest_id
+                    || member.object_type == engram_core::envelope::ObjectType::Manifest as u8
+            }) {
+                return Err(publish_invalid("publication_manifest_in_closure"));
+            }
             rows.apply(&[
+                Effect::InsertPublicationDeclaration {
+                    pub_id,
+                    declaration,
+                },
                 Effect::SetStagedSettlement(StagedRow {
                     pub_id,
                     rank,
