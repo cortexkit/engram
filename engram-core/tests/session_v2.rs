@@ -3,7 +3,7 @@ use engram_core::cloud::reconstruction::{
     reclaim_after_reconstruction, unfreeze_reconstruction, DeleteIntent, ReconstructionError,
     ReconstructionState, SurvivingPayload,
 };
-use engram_core::cloud::rows::{AccountRows, MemRows, ObjectState, TaskKind};
+use engram_core::cloud::rows::{AccountRows, Effect, MemRows, ObjectState, TaskKind};
 
 #[test]
 fn do_loss_replays_intent_freezes_reattests_and_restored_pin_refuses_reclaim() {
@@ -11,6 +11,11 @@ fn do_loss_replays_intent_freezes_reattests_and_restored_pin_refuses_reclaim() {
     let object_id = [2; 16];
     let wire_b3 = [3; 32];
     let mut state = ReconstructionState::begin([device]);
+    assert!(state.frozen());
+    assert_eq!(
+        state.unfreeze(),
+        Err(ReconstructionError::ReattestationIncomplete)
+    );
     state.replay_intent(DeleteIntent {
         object_id,
         wire_b3,
@@ -28,6 +33,10 @@ fn do_loss_replays_intent_freezes_reattests_and_restored_pin_refuses_reclaim() {
         ObjectState::DeletePending
     );
     assert_eq!(state.used_bytes(), 4096);
+    assert_eq!(
+        state.object(&object_id).unwrap().state,
+        ObjectState::DeletePending
+    );
     assert_eq!(
         state.reclaim_after_rebuild(object_id),
         Err(ReconstructionError::ReclamationFrozen)
@@ -113,4 +122,110 @@ fn surviving_payload_with_mismatched_intent_is_refused() {
         }),
         Err(ReconstructionError::IntentBindingMismatch)
     );
+}
+
+#[test]
+fn reconstructed_payload_admission_is_exactly_idempotent() {
+    let object_id = [20; 16];
+    let intent = DeleteIntent {
+        object_id,
+        wire_b3: [21; 32],
+        episode_seq: 1,
+    };
+    let payload = SurvivingPayload {
+        object_id,
+        object_type: 9,
+        wire_len: 17,
+        wire_b3: intent.wire_b3,
+    };
+    let mut rows = MemRows::new();
+    rows.apply(&admit_reconstructed_payload(&rows, payload.clone(), Some(&intent), 1).unwrap())
+        .unwrap();
+    assert!(
+        admit_reconstructed_payload(&rows, payload.clone(), Some(&intent), 2)
+            .unwrap()
+            .is_empty()
+    );
+
+    for mismatched in [
+        SurvivingPayload {
+            object_type: 8,
+            ..payload.clone()
+        },
+        SurvivingPayload {
+            wire_len: 18,
+            ..payload.clone()
+        },
+        SurvivingPayload {
+            wire_b3: [22; 32],
+            ..payload.clone()
+        },
+    ] {
+        assert_eq!(
+            admit_reconstructed_payload(&rows, mismatched, Some(&intent), 2),
+            Err(ReconstructionError::IntentBindingMismatch)
+        );
+    }
+
+    let other_payload = SurvivingPayload {
+        object_id: [23; 16],
+        object_type: 9,
+        wire_len: 1,
+        wire_b3: [24; 32],
+    };
+    assert_eq!(
+        admit_reconstructed_payload(&rows, other_payload, Some(&intent), 2),
+        Err(ReconstructionError::IntentBindingMismatch)
+    );
+}
+
+#[test]
+fn repeated_reattestation_does_not_duplicate_support_or_pin_effects() {
+    let device = [25; 16];
+    let object_id = [26; 16];
+    let intent = DeleteIntent {
+        object_id,
+        wire_b3: [27; 32],
+        episode_seq: 1,
+    };
+    let mut rows = MemRows::new();
+    rows.apply(&begin_reconstruction(vec![device], 1).unwrap())
+        .unwrap();
+    rows.apply(
+        &admit_reconstructed_payload(
+            &rows,
+            SurvivingPayload {
+                object_id,
+                object_type: 9,
+                wire_len: 10,
+                wire_b3: intent.wire_b3,
+            },
+            Some(&intent),
+            2,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    rows.apply(
+        &reattest_with_restored_pin(&rows, device, 1, [28; 16], object_id, [29; 16], 3, 100)
+            .unwrap(),
+    )
+    .unwrap();
+    rows.apply(&begin_reconstruction(vec![device], 4).unwrap())
+        .unwrap();
+    let repeated =
+        reattest_with_restored_pin(&rows, device, 1, [28; 16], object_id, [29; 16], 5, 100)
+            .unwrap();
+    assert!(repeated.iter().all(|effect| !matches!(
+        effect,
+        Effect::InsertGeneration(_)
+            | Effect::InsertGenerationEntry(_)
+            | Effect::InsertSupport(_)
+            | Effect::InsertEntrySupport { .. }
+            | Effect::UpdateObjectRefcount { .. }
+            | Effect::InsertPin(_)
+    )));
+    rows.apply(&repeated).unwrap();
+    assert_eq!(rows.object(&object_id).unwrap().unwrap().refcount, 1);
+    assert_eq!(rows.pins_on(&device, 1, None).unwrap().rows.len(), 1);
 }
