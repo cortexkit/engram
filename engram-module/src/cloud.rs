@@ -15,6 +15,9 @@
 
 use engram_core::client_ops::{self, OpContext, WireRef};
 
+pub const CLOUD_PLANE_VERSION_MISMATCH: &str = "cloud_plane_version_mismatch";
+const MIN_CLOUD_PLANE_VERSION: u64 = 2;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionReseedStatus {
@@ -242,6 +245,31 @@ impl CloudTarget {
             credentials: creds.clone(),
         });
         Ok(token)
+    }
+
+    /// Refuse a pre-v2 Worker before the device-auth mint or any publication
+    /// mutation. `/health` is deliberately unauthenticated, so this check does
+    /// not need to mutate cloud state merely to learn whether mutation is safe.
+    pub fn ensure_cloud_plane_version(&self) -> Result<u64, CloudError> {
+        let response = self
+            .client()
+            .get(format!("{}/health", self.base_url))
+            .send()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(CloudError::Rejected(status, error_body(response)));
+        }
+        let body = response
+            .text()
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .ok_or(CloudError::CloudPlaneVersionMismatch { found: None })?;
+        let found = body.get("version").and_then(serde_json::Value::as_u64);
+        match found {
+            Some(version) if version >= MIN_CLOUD_PLANE_VERSION => Ok(version),
+            found => Err(CloudError::CloudPlaneVersionMismatch { found }),
+        }
     }
 
     pub fn discard_worker_token(&self) {
@@ -2167,6 +2195,11 @@ impl Drop for CloudRestorePin {
 
 #[derive(Debug)]
 pub enum CloudError {
+    /// The unauthenticated health preflight reported an older cloud plane (or
+    /// no parseable version, which is how the pre-v2 plaintext health reply
+    /// presents). This variant is intentionally distinct from the DO-side
+    /// pre-cutover marker refusal.
+    CloudPlaneVersionMismatch { found: Option<u64> },
     // Payloads surface through Debug formatting in the module's typed
     // route errors. Publication additionally classifies Rejected pin failures
     // and ReservationNotOpen as an unpublishable staged plan.
