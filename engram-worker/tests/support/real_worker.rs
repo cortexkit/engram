@@ -1202,14 +1202,13 @@ impl WorkerClient {
     }
 
     pub fn state(&self, account_id: [u8; 16]) -> Result<HttpResponse, String> {
-        self.send(self.authorized(
-            self.http.get(format!(
-                "{}/account/{}/state",
-                self.base_url,
-                hex(&account_id)
-            )),
-            false,
-        ))
+        self.send(
+            self.authorized(
+                self.http
+                    .get(format!("{}/a/{}/state", self.base_url, hex(&account_id))),
+                false,
+            ),
+        )
     }
 
     pub fn retain_test_row(&self, account_id: [u8; 16]) -> Result<HttpResponse, String> {
