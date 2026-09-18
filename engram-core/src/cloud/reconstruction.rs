@@ -6,16 +6,20 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::cloud::rows::{ObjectId, ObjectState, Pseudonym};
+use crate::cloud::rows::{
+    AccountRows, Effect, EntryPseudonym, EntryState, GenerationEntryRow, GenerationRow,
+    GenerationState, IdSet, ObjectId, ObjectRow, ObjectState, PinId, PinRow, Pseudonym,
+    RosterState, RowsError, SupportRow, TaskKind, TaskRow,
+};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeleteIntent {
     pub object_id: ObjectId,
     pub wire_b3: [u8; 32],
     pub episode_seq: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SurvivingPayload {
     pub object_id: ObjectId,
     pub object_type: u8,
@@ -36,6 +40,13 @@ pub enum ReconstructionError {
     RestoredPin,
     ReattestationIncomplete,
     UnknownObject,
+    Rows(RowsError),
+}
+
+impl From<RowsError> for ReconstructionError {
+    fn from(error: RowsError) -> Self {
+        Self::Rows(error)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -139,4 +150,215 @@ impl ReconstructionState {
     pub fn frozen(&self) -> bool {
         self.frozen
     }
+}
+
+pub fn begin_reconstruction(
+    required_devices: Vec<Pseudonym>,
+    now_ms: u64,
+) -> Result<Vec<Effect>, ReconstructionError> {
+    let remaining = serde_json::to_string(&required_devices)
+        .map_err(|error| RowsError::InvalidInput(error.to_string()))?;
+    Ok(vec![
+        Effect::UpdateRoster(RosterState {
+            devices: required_devices,
+        }),
+        Effect::SetTask(TaskRow {
+            kind: TaskKind::Freeze,
+            cursor: None,
+            deadline: now_ms,
+        }),
+        Effect::SetTask(TaskRow {
+            kind: TaskKind::Reconstruction,
+            cursor: Some(remaining),
+            deadline: now_ms,
+        }),
+    ])
+}
+
+pub fn admit_reconstructed_payload<S: AccountRows>(
+    rows: &S,
+    payload: SurvivingPayload,
+    intent: Option<&DeleteIntent>,
+    now_ms: u64,
+) -> Result<Vec<Effect>, ReconstructionError> {
+    if let Some(existing) = rows.object(&payload.object_id)? {
+        if existing.object_type == payload.object_type
+            && existing.wire_len == payload.wire_len
+            && existing.wire_b3 == payload.wire_b3
+        {
+            return Ok(Vec::new());
+        }
+        return Err(ReconstructionError::IntentBindingMismatch);
+    }
+    let state = match intent {
+        Some(intent)
+            if intent.object_id == payload.object_id && intent.wire_b3 == payload.wire_b3 =>
+        {
+            ObjectState::DeletePending
+        }
+        Some(_) => return Err(ReconstructionError::IntentBindingMismatch),
+        None => ObjectState::ProtectedUnknown,
+    };
+    let mut registers = rows.registers()?;
+    registers.used_bytes = registers
+        .used_bytes
+        .checked_add(payload.wire_len)
+        .ok_or_else(|| RowsError::InvalidInput("reconstruction quota overflow".into()))?;
+    Ok(vec![
+        Effect::InsertObject(ObjectRow {
+            object_id: payload.object_id,
+            object_type: payload.object_type,
+            state,
+            wire_len: payload.wire_len,
+            wire_b3: payload.wire_b3,
+            upload_seq: intent.map_or(0, |row| row.episode_seq),
+            refcount: 0,
+            unreferenced_since: Some(now_ms),
+        }),
+        Effect::UpdateRegisters(registers),
+    ])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn reattest_with_restored_pin<S: AccountRows>(
+    rows: &S,
+    device: Pseudonym,
+    rank: u64,
+    entry: EntryPseudonym,
+    object_id: ObjectId,
+    pin_id: PinId,
+    now_ms: u64,
+    expires_at: u64,
+) -> Result<Vec<Effect>, ReconstructionError> {
+    if rows.task(TaskKind::Freeze)?.is_none() {
+        return Err(ReconstructionError::ReclamationFrozen);
+    }
+    rows.object(&object_id)?
+        .ok_or(ReconstructionError::UnknownObject)?;
+    let mut effects = Vec::new();
+    if rows.generation(&device, rank)?.is_none() {
+        effects.push(Effect::InsertGeneration(GenerationRow {
+            device,
+            rank,
+            manifest_id: object_id,
+            commit_hash: [0; 32],
+            parent_manifest_id: None,
+            published_at: now_ms,
+            key_epoch: 0,
+            state: GenerationState::Retained,
+            retire_after: None,
+        }));
+    }
+    let entries = rows.generation_entries(&device, rank, None)?;
+    if !entries.rows.iter().any(|row| row.entry_pseudonym == entry) {
+        effects.push(Effect::InsertGenerationEntry(GenerationEntryRow {
+            device,
+            rank,
+            entry_pseudonym: entry,
+            disposition: 0,
+            object_count: 1,
+            entry_state: EntryState::Retained,
+        }));
+    }
+    let ids = IdSet::new(vec![object_id])?;
+    let support = rows.support(&device, rank, &ids)?.into_iter().next();
+    if support.is_none() {
+        effects.push(Effect::InsertSupport(SupportRow {
+            device,
+            rank,
+            object_id,
+            active_entries: 1,
+        }));
+        effects.push(Effect::UpdateObjectRefcount {
+            id: object_id,
+            delta: 1,
+        });
+    }
+    if !rows
+        .entry_support(&device, rank, &entry, None)?
+        .rows
+        .contains(&object_id)
+    {
+        effects.push(Effect::InsertEntrySupport {
+            dev: device,
+            rank,
+            entry,
+            id: object_id,
+        });
+    }
+    if rows.pin(&pin_id)?.is_none() {
+        effects.push(Effect::InsertPin(PinRow {
+            pin_id,
+            device,
+            rank,
+            created_at: now_ms,
+            expires_at,
+        }));
+    }
+
+    let task = rows
+        .task(TaskKind::Reconstruction)?
+        .ok_or(ReconstructionError::ReattestationIncomplete)?;
+    let mut remaining = task
+        .cursor
+        .as_deref()
+        .map(serde_json::from_str::<Vec<Pseudonym>>)
+        .transpose()
+        .map_err(|error| RowsError::InvalidInput(error.to_string()))?
+        .unwrap_or_default();
+    remaining.retain(|candidate| *candidate != device);
+    if remaining.is_empty() {
+        effects.push(Effect::ClearTask(TaskKind::Reconstruction));
+    } else {
+        effects.push(Effect::SetTask(TaskRow {
+            kind: TaskKind::Reconstruction,
+            cursor: Some(
+                serde_json::to_string(&remaining)
+                    .map_err(|error| RowsError::InvalidInput(error.to_string()))?,
+            ),
+            deadline: task.deadline,
+        }));
+    }
+    Ok(effects)
+}
+
+pub fn unfreeze_reconstruction<S: AccountRows>(
+    rows: &S,
+) -> Result<Vec<Effect>, ReconstructionError> {
+    if rows.task(TaskKind::Reconstruction)?.is_some() {
+        return Err(ReconstructionError::ReattestationIncomplete);
+    }
+    if rows.task(TaskKind::Freeze)?.is_none() {
+        return Ok(Vec::new());
+    }
+    Ok(vec![Effect::ClearTask(TaskKind::Freeze)])
+}
+
+pub fn reclaim_after_reconstruction<S: AccountRows>(
+    rows: &S,
+    object_id: ObjectId,
+    now_ms: u64,
+) -> Result<Vec<Effect>, ReconstructionError> {
+    if rows.task(TaskKind::Freeze)?.is_some() {
+        return Err(ReconstructionError::ReclamationFrozen);
+    }
+    rows.object(&object_id)?
+        .ok_or(ReconstructionError::UnknownObject)?;
+    let mut after = None;
+    loop {
+        let page = rows.object_generations(&object_id, after)?;
+        for (device, rank) in page.rows {
+            if !rows.pins_on(&device, rank, None)?.rows.is_empty() {
+                return Err(ReconstructionError::RestoredPin);
+            }
+        }
+        let Some(next) = page.next else {
+            break;
+        };
+        after = Some(next);
+    }
+    Ok(vec![Effect::InsertDelete(crate::cloud::rows::DeleteRow {
+        object_id,
+        scheduled_at: now_ms,
+    })])
 }

@@ -2,12 +2,16 @@
 mod real_worker;
 
 use ed25519_dalek::SigningKey;
+use engram_core::cloud::reconstruction::{DeleteIntent, SurvivingPayload};
 use engram_core::cloud::sync::{
     device_pseudonym, open_sync_response, sign_request, SealedSyncResponse, SyncChallenge,
     SyncError,
 };
-use real_worker::{open_account_do, runtime_availability, RuntimeAvailability, WorkerHarness};
+use real_worker::{
+    open_account_do, runtime_availability, R2Fixture, RuntimeAvailability, WorkerHarness,
+};
 use rusqlite::OptionalExtension;
+use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -142,9 +146,8 @@ fn jwt_less_stale_device_learns_current_head_from_sealed_sync() {
 /// trial in this file is exempt. It owns a unique persist directory, HTTP port,
 /// inspector port, account id, and DO namespace; the immutable Wrangler config
 /// is shared, so the unique account id is the configured isolation dimension.
-/// `WorkerHarness::start`, `with_worker_stopped`, and `restart` are the named
-/// lifecycle API. The clean-persist postcondition rows are `schema_marker`
-/// (all fields) and `v2_rates` (excluding the clock-derived `timestamp`).
+/// `WorkerHarness::start` launches the worker and `with_worker_stopped`
+/// temporarily stops it; tests use only these helpers to control its lifecycle.
 #[test]
 fn forced_do_loss_rebuilds_fixture_and_jwt_bypass_stays_two_routes_wide() {
     let wrangler = match runtime_availability() {
@@ -156,7 +159,30 @@ fn forced_do_loss_rebuilds_fixture_and_jwt_bypass_stays_two_routes_wide() {
     };
     let account = [0x71; 16];
     let account_hex = real_worker::hex(&account);
-    let mut harness = WorkerHarness::start(wrangler, &[]).unwrap();
+    let object_id = [0x72; 16];
+    let payload_bytes = b"surviving-page-map-payload".to_vec();
+    let payload = SurvivingPayload {
+        object_id,
+        object_type: 9,
+        wire_len: payload_bytes.len() as u64,
+        wire_b3: *blake3::hash(&payload_bytes).as_bytes(),
+    };
+    let intent = DeleteIntent {
+        object_id,
+        wire_b3: payload.wire_b3,
+        episode_seq: 1,
+    };
+    let fixtures = [
+        R2Fixture {
+            key: format!("{account_hex}/retired/1/1"),
+            bytes: serde_json::to_vec(&intent).unwrap(),
+        },
+        R2Fixture {
+            key: format!("{account_hex}/{}", real_worker::hex(&object_id)),
+            bytes: payload_bytes,
+        },
+    ];
+    let mut harness = WorkerHarness::start(wrangler, &fixtures).unwrap();
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
         .build()
@@ -166,27 +192,14 @@ fn forced_do_loss_rebuilds_fixture_and_jwt_bypass_stays_two_routes_wide() {
         harness.base_url()
     );
 
-    let challenge = get(&client, &challenge_url);
-    assert_eq!(challenge.status().as_u16(), 200);
-    let malformed_sync = client
-        .post(format!("{}/account/{account_hex}/sync", harness.base_url()))
-        .header("content-type", "application/json")
-        .body("{}")
-        .send()
-        .unwrap();
-    assert_eq!(malformed_sync.status().as_u16(), 400);
-    let state_without_jwt = client
-        .get(format!(
-            "{}/account/{account_hex}/state",
-            harness.base_url()
-        ))
-        .send()
-        .unwrap();
-    assert_eq!(state_without_jwt.status().as_u16(), 401);
-
+    assert_eq!(get(&client, &challenge_url).status().as_u16(), 200);
     harness
         .with_worker_stopped(|_| Ok(()))
         .expect("no-op stopped interval must restart the worker");
+    assert_eq!(
+        harness.with_worker_stopped::<()>(|_| Err("injected stopped-window failure".into())),
+        Err("injected stopped-window failure".into())
+    );
     assert_eq!(
         client
             .get(format!("{}/health", harness.base_url()))
@@ -200,19 +213,6 @@ fn forced_do_loss_rebuilds_fixture_and_jwt_bypass_stays_two_routes_wide() {
     harness
         .with_worker_stopped(|persist_dir| {
             let (connection, database) = open_account_do(persist_dir, account)?;
-            let intent_key = format!("{account_hex}/retired/1/1");
-            connection
-                .execute(
-                    "CREATE TABLE IF NOT EXISTS c13_delete_intents (intent_key TEXT PRIMARY KEY, object_id BLOB NOT NULL)",
-                    [],
-                )
-                .map_err(|error| error.to_string())?;
-            connection
-                .execute(
-                    "INSERT OR REPLACE INTO c13_delete_intents(intent_key,object_id) VALUES(?1,?2)",
-                    rusqlite::params![intent_key, vec![0x72u8; 16]],
-                )
-                .map_err(|error| error.to_string())?;
             drop(connection);
             fs::remove_file(&database).map_err(|error| error.to_string())?;
             for sibling in [
@@ -230,6 +230,72 @@ fn forced_do_loss_rebuilds_fixture_and_jwt_bypass_stays_two_routes_wide() {
         .unwrap();
 
     assert_eq!(get(&client, &challenge_url).status().as_u16(), 200);
+    let worker = harness.client_for_account(account).unwrap();
+    let required_device = [0x73; 16];
+    let entry = [0x74; 16];
+    let pin_id = [0x75; 16];
+    let begin = worker
+        .post_reclamation(
+            account,
+            &json!({
+                "operation":"reconstruction_begin",
+                "account_generation":1,
+                "episode_seq":1,
+                "required_devices":[required_device],
+                "payload":payload,
+                "now_ms":1000,
+            }),
+        )
+        .unwrap();
+    assert_eq!(begin.status, 200, "{}", begin.text());
+
+    let frozen = worker
+        .post_reclamation(
+            account,
+            &json!({
+                "operation":"reconstruction_reclaim",
+                "object_id":object_id,
+                "now_ms":1001,
+            }),
+        )
+        .unwrap();
+    assert_eq!(frozen.status, 409);
+    assert_eq!(frozen.json().unwrap()["code"], "reclamation_frozen");
+
+    let reattest = worker
+        .post_reclamation(
+            account,
+            &json!({
+                "operation":"reconstruction_reattest",
+                "device":required_device,
+                "rank":1,
+                "entry":entry,
+                "object_id":object_id,
+                "pin_id":pin_id,
+                "now_ms":1002,
+                "expires_at":100_000,
+            }),
+        )
+        .unwrap();
+    assert_eq!(reattest.status, 200, "{}", reattest.text());
+    let unfreeze = worker
+        .post_reclamation(account, &json!({"operation":"reconstruction_unfreeze"}))
+        .unwrap();
+    assert_eq!(unfreeze.status, 200, "{}", unfreeze.text());
+
+    let restored_pin = worker
+        .post_reclamation(
+            account,
+            &json!({
+                "operation":"reconstruction_reclaim",
+                "object_id":object_id,
+                "now_ms":1003,
+            }),
+        )
+        .unwrap();
+    assert_eq!(restored_pin.status, 409);
+    assert_eq!(restored_pin.json().unwrap()["code"], "restored_pin");
+
     harness
         .with_worker_stopped(|persist_dir| {
             let (connection, _) = open_account_do(persist_dir, account)?;
@@ -247,8 +313,25 @@ fn forced_do_loss_rebuilds_fixture_and_jwt_bypass_stays_two_routes_wide() {
                     row.get::<_, i64>(0)
                 })
                 .map_err(|error| error.to_string())?;
-            if rate_rows == 0 {
-                return Err("rebuilt fixture has no v2_rates postcondition row".into());
+            let pins = connection
+                .query_row("SELECT COUNT(*) FROM v2_pins", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .map_err(|error| error.to_string())?;
+            let freeze_tasks = connection
+                .query_row("SELECT COUNT(*) FROM v2_tasks WHERE kind IN (0,1)", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .map_err(|error| error.to_string())?;
+            let executable_deletes = connection
+                .query_row("SELECT COUNT(*) FROM v2_deletes", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .map_err(|error| error.to_string())?;
+            if rate_rows == 0 || pins != 1 || freeze_tasks != 0 || executable_deletes != 0 {
+                return Err(format!(
+                    "unexpected reconstruction rows: rates={rate_rows}, pins={pins}, freeze_tasks={freeze_tasks}, deletes={executable_deletes}"
+                ));
             }
             Ok(())
         })

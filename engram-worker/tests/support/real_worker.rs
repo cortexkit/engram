@@ -1021,6 +1021,25 @@ impl WorkerClient {
         )
     }
 
+    pub fn post_reclamation(
+        &self,
+        account_id: [u8; 16],
+        body: &serde_json::Value,
+    ) -> Result<HttpResponse, String> {
+        self.send(
+            self.authorized(
+                self.http.post(format!(
+                    "{}/account/{}/reclamation",
+                    self.base_url,
+                    hex(&account_id)
+                )),
+                true,
+            )
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(body).map_err(|error| error.to_string())?),
+        )
+    }
+
     pub fn post_account_signed_operation(
         &self,
         account_id: [u8; 16],
