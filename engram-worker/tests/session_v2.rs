@@ -3,6 +3,10 @@ use engram_worker_harness as real_worker;
 use ed25519_dalek::SigningKey;
 use real_worker::{runtime_availability, RuntimeAvailability, V2Credential, WorkerHarness};
 
+fn hex16(value: [u8; 16]) -> String {
+    value.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 fn start() -> Option<(WorkerHarness, [u8; 16], SigningKey, [u8; 32])> {
     let RuntimeAvailability::Available(wrangler) = runtime_availability() else {
         return None;
@@ -127,4 +131,96 @@ fn two_session_claims_compete_in_one_account_quota_transaction() {
     assert_eq!(second.status, 409, "{}", second.text());
     let state = client.state(account).unwrap().json().unwrap();
     assert_eq!(state["used_bytes"], 6);
+}
+
+#[test]
+fn repeat_acquire_is_idempotent_and_lost_response_retry_converges() {
+    let Some((harness, account, device, control_head)) = start() else {
+        return;
+    };
+    let mut client = harness.client_for_account(account).unwrap();
+    client
+        .mint_worker_token(account, &device, control_head, 1)
+        .unwrap();
+    let request = serde_json::json!({
+        "operation": "lease_acquire",
+        "session_ref": vec![0xA1u8; 16],
+        "acquire_id": vec![0xA2u8; 16],
+        "holder": vec![0xA3u8; 16],
+        "expires_at": 2_000_000_000_000u64,
+        "force": false,
+    });
+
+    let first = client
+        .post_v2(account, "session", &request, V2Credential::WorkerToken)
+        .unwrap();
+    assert_eq!(first.status, 200, "{}", first.text());
+    let first_status: serde_json::Value = first.json().unwrap();
+    assert_eq!(first_status["term"], 1);
+    // Discarding the first response models a transport cut after the session DO
+    // committed. The retry presents the same acquire id and must observe one term.
+    let retry = client
+        .post_v2(account, "session", &request, V2Credential::WorkerToken)
+        .unwrap();
+    assert_eq!(retry.status, 200, "{}", retry.text());
+    let retry_status: serde_json::Value = retry.json().unwrap();
+    assert_eq!(retry_status["term"], 1);
+    assert_eq!(retry_status["currentAcquireId"], hex16([0xA2u8; 16]));
+}
+
+#[test]
+fn force_acquire_retires_old_term_and_old_holder_renew_is_refused_by_name() {
+    let Some((harness, account, device, control_head)) = start() else {
+        return;
+    };
+    let mut client = harness.client_for_account(account).unwrap();
+    client
+        .mint_worker_token(account, &device, control_head, 1)
+        .unwrap();
+    let session_ref = [0xB1u8; 16];
+    let first = serde_json::json!({
+        "operation": "lease_acquire",
+        "session_ref": session_ref,
+        "acquire_id": vec![0xB2u8; 16],
+        "holder": vec![0xB3u8; 16],
+        "expires_at": 2_000_000_000_000u64,
+        "force": false,
+    });
+    let acquired = client
+        .post_v2(account, "session", &first, V2Credential::WorkerToken)
+        .unwrap();
+    assert_eq!(acquired.status, 200, "{}", acquired.text());
+
+    let takeover = serde_json::json!({
+        "operation": "lease_acquire",
+        "session_ref": session_ref,
+        "acquire_id": vec![0xB4u8; 16],
+        "holder": vec![0xB5u8; 16],
+        "expires_at": 2_000_000_100_000u64,
+        "force": true,
+    });
+    let taken = client
+        .post_v2(account, "session", &takeover, V2Credential::WorkerToken)
+        .unwrap();
+    assert_eq!(taken.status, 200, "{}", taken.text());
+    let taken_status: serde_json::Value = taken.json().unwrap();
+    assert_eq!(taken_status["term"], 2);
+    assert_eq!(taken_status["holder"], hex16([0xB5u8; 16]));
+
+    let old_renew = serde_json::json!({
+        "operation": "lease_renew",
+        "session_ref": session_ref,
+        "holder": vec![0xB3u8; 16],
+        "term": 1,
+        "expires_at": 2_000_000_200_000u64,
+    });
+    let refused = client
+        .post_v2(account, "session", &old_renew, V2Credential::WorkerToken)
+        .unwrap();
+    assert_eq!(refused.status, 409);
+    assert!(
+        refused.text().contains("lease_mismatch"),
+        "{}",
+        refused.text()
+    );
 }

@@ -1000,6 +1000,18 @@ fn put_object_write_is_observed_by_get_and_has_bidirectional_fences(
         Some("claim_receipt_invalid"),
         "forged receipt status code",
     )?;
+    let cross_domain = account.client.put_object_with_domain(
+        &real_worker::hex(&object_id),
+        &wire,
+        Some((&receipt, &claims)),
+        Some("session"),
+    )?;
+    assert_status(cross_domain.status, 403, "cross-domain receipt forgery")?;
+    assert_equal(
+        cross_domain.json()?["code"].as_str(),
+        Some("claim_receipt_domain_mismatch"),
+        "cross-domain receipt status code",
+    )?;
 
     let expiring_id = [0x95; 16];
     let expiring_wire = object_wire(account.id, expiring_id, 0x96, ObjectType::Chunk);

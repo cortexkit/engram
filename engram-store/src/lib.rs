@@ -773,9 +773,9 @@ const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 36,
-        // Cloud Plane v2 makes reclamation and control-chain recovery server-owned.
-        // Remove their local-only journals and retain only exact publish claim
-        // batches plus the server-signed receipts needed to resume object uploads.
+        // Cloud Plane v2 makes reclamation server-owned and removes the generic
+        // control-append journal. Keep only operation-specific recovery witnesses,
+        // exact publish receipts, and session protection roots.
         statements: r#"
         DROP TABLE IF EXISTS gc_plan_wal;
         DROP TABLE IF EXISTS gc_sweeps;
@@ -784,7 +784,9 @@ const MIGRATIONS: &[Migration] = &[
         DROP TABLE IF EXISTS gc_preview_walk;
         DROP TABLE IF EXISTS gc_preview_cadence;
         DROP TABLE IF EXISTS pending_control_appends;
-        CREATE TABLE publication_reservations (
+         ALTER TABLE pending_recovery_confirm ADD COLUMN reset_record BLOB;
+         ALTER TABLE pending_recovery_confirm ADD COLUMN rekey_record BLOB;
+         CREATE TABLE publication_reservations (
             pub_id BLOB PRIMARY KEY CHECK(length(pub_id) = 16),
             bytes INTEGER NOT NULL CHECK(bytes >= 0),
             expires_at INTEGER NOT NULL CHECK(expires_at >= 0)
@@ -795,6 +797,12 @@ const MIGRATIONS: &[Migration] = &[
             claims_json BLOB NOT NULL CHECK(length(claims_json) > 0),
             reply_json BLOB NOT NULL CHECK(length(reply_json) > 0),
             PRIMARY KEY(pub_id, batch_seq)
+        ) STRICT;
+        CREATE TABLE session_protected_unions (
+            session_ref BLOB PRIMARY KEY CHECK(length(session_ref) = 16),
+            token_object_id BLOB NOT NULL CHECK(length(token_object_id) = 16),
+            token_seq INTEGER NOT NULL CHECK(token_seq >= 0),
+            roots BLOB NOT NULL CHECK(length(roots) % 16 = 0)
         ) STRICT;
         "#,
     },
@@ -1240,6 +1248,8 @@ pub struct PendingRecoveryConfirm {
     /// migration 18 have no seed, so retries report pending confirmation without
     /// fabricating a code that was never journaled.
     pub derivation_seed: Option<[u8; 32]>,
+    pub reset_record: Option<Vec<u8>>,
+    pub rekey_record: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1291,72 +1301,6 @@ pub struct RotationWalRow {
     pub state: RotationWalState,
 }
 
-/// Durable local plan ordering. Bytes remain immutable for the lifetime of a
-/// digest; only this state column advances.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GcPlanWalState {
-    Prepared,
-    PreimageStored,
-    RecordCommitted,
-    Applied,
-    Orphaned,
-    Abandoned,
-}
-
-impl GcPlanWalState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Prepared => "PREPARED",
-            Self::PreimageStored => "PREIMAGE_STORED",
-            Self::RecordCommitted => "RECORD_COMMITTED",
-            Self::Applied => "APPLIED",
-            Self::Orphaned => "ORPHANED",
-            Self::Abandoned => "ABANDONED",
-        }
-    }
-
-    fn parse(value: &str) -> Option<Self> {
-        Some(match value {
-            "PREPARED" => Self::Prepared,
-            "PREIMAGE_STORED" => Self::PreimageStored,
-            "RECORD_COMMITTED" => Self::RecordCommitted,
-            "APPLIED" => Self::Applied,
-            "ORPHANED" => Self::Orphaned,
-            "ABANDONED" => Self::Abandoned,
-            _ => return None,
-        })
-    }
-
-    fn can_advance(self, next: Self) -> bool {
-        matches!(
-            (self, next),
-            (Self::Prepared, Self::PreimageStored)
-                | (Self::PreimageStored, Self::RecordCommitted)
-                | (Self::PreimageStored, Self::Abandoned)
-                | (Self::RecordCommitted, Self::Applied)
-                | (Self::RecordCommitted, Self::Orphaned)
-        )
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GcPlanWalRow {
-    pub plan_digest: [u8; 32],
-    pub phase: u8,
-    pub plan_body: Vec<u8>,
-    pub control_record: Vec<u8>,
-    pub state: GcPlanWalState,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GcSweepRow {
-    pub phase: u8,
-    pub plan_digest: [u8; 32],
-    pub wal_digest: [u8; 32],
-    /// Unix timestamp in seconds because the column is written with SQLite's `unixepoch()`.
-    pub completed_at: i64,
-}
-
 /// Logical capture I/O measured without adding reads to the capture path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CaptureAttemptCost {
@@ -1395,23 +1339,6 @@ pub struct CaptureAttemptRow {
     pub phase_at: Option<u64>,
 }
 
-/// Durable position and diagnostic counters for one lease-free GC inventory walk.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GcPreviewWalkRow {
-    /// Stable entrypoint identity, so one entrypoint can resume across invocations.
-    pub owner: String,
-    pub sweep_epoch: u64,
-    pub snapshot_digest: [u8; 32],
-    /// The boundary to request next. `None` means the terminal page is durable.
-    pub next_cursor: Option<[u8; 16]>,
-    pub previous_page_digest: [u8; 32],
-    pub pages_fetched: u64,
-    pub rows_fetched: u64,
-    /// Network-walk time only; time parked between scheduler ticks is excluded.
-    pub elapsed_ms: u64,
-    pub updated_at_ms: u64,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriterFoldState {
     pub session_ref: [u8; 16],
@@ -1433,6 +1360,14 @@ pub struct PublicationClaimBatchRow {
     pub batch_seq: u64,
     pub claims_json: Vec<u8>,
     pub reply_json: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionProtectedUnionRow {
+    pub session_ref: [u8; 16],
+    pub token_object_id: [u8; 16],
+    pub token_seq: u64,
+    pub roots: Vec<[u8; 16]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3182,407 +3117,6 @@ impl EngramStore {
         Ok(())
     }
 
-    pub fn record_gc_sweep(
-        &self,
-        phase: u8,
-        plan_digest: [u8; 32],
-        wal_digest: [u8; 32],
-    ) -> Result<(), EngramStoreError> {
-        if !matches!(phase, 1 | 2) {
-            return Err(EngramStoreError::InvalidData(
-                "invalid GC sweep phase".into(),
-            ));
-        }
-        self.inner.with_conn_fenced(|conn| {
-            conn.execute(
-                "INSERT INTO gc_sweeps(phase,plan_digest,wal_digest,completed_at) VALUES(?1,?2,?3,unixepoch())",
-                params![phase as i64, plan_digest, wal_digest],
-            )?;
-            Ok(())
-        })?;
-        Ok(())
-    }
-
-    pub fn latest_gc_sweep(&self, phase: u8) -> Result<Option<GcSweepRow>, EngramStoreError> {
-        let row = self.inner.with_conn(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT phase,plan_digest,wal_digest,completed_at FROM gc_sweeps WHERE phase=?1 ORDER BY id DESC LIMIT 1",
-                    params![phase as i64],
-                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?, row.get::<_, Vec<u8>>(2)?, row.get::<_, i64>(3)?)),
-                )
-                .ok())
-        })?;
-        row.map(|(phase, plan, wal, completed_at)| {
-            let plan_digest: [u8; 32] = plan
-                .try_into()
-                .map_err(|_| EngramStoreError::InvalidData("invalid sweep plan digest".into()))?;
-            let wal_digest: [u8; 32] = wal
-                .try_into()
-                .map_err(|_| EngramStoreError::InvalidData("invalid sweep WAL digest".into()))?;
-            Ok(GcSweepRow {
-                phase: u8::try_from(phase)
-                    .map_err(|_| EngramStoreError::InvalidData("invalid sweep phase".into()))?,
-                plan_digest,
-                wal_digest,
-                completed_at,
-            })
-        })
-        .transpose()
-    }
-
-    /// Read the active inventory position without materializing its accumulated pages.
-    pub fn gc_preview_walk(&self) -> Result<Option<GcPreviewWalkRow>, EngramStoreError> {
-        let raw = self.inner.with_conn(|conn| {
-            conn.query_row(
-                "SELECT sweep_epoch,snapshot_digest,next_cursor,previous_page_digest,
-                            pages_fetched,rows_fetched,elapsed_ms,updated_at_ms,owner
-                     FROM gc_preview_walk WHERE id=1",
-                [],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, Vec<u8>>(1)?,
-                        row.get::<_, Option<Vec<u8>>>(2)?,
-                        row.get::<_, Vec<u8>>(3)?,
-                        row.get::<_, i64>(4)?,
-                        row.get::<_, i64>(5)?,
-                        row.get::<_, i64>(6)?,
-                        row.get::<_, i64>(7)?,
-                        row.get::<_, String>(8)?,
-                    ))
-                },
-            )
-            .optional()
-        })?;
-        raw.map(
-            |(
-                sweep_epoch,
-                snapshot_digest,
-                next_cursor,
-                previous_page_digest,
-                pages_fetched,
-                rows_fetched,
-                elapsed_ms,
-                updated_at_ms,
-                owner,
-            )| {
-                let nonnegative = |value: i64, label: &str| {
-                    u64::try_from(value).map_err(|_| {
-                        EngramStoreError::InvalidData(format!(
-                            "GC preview {label} must be non-negative"
-                        ))
-                    })
-                };
-                if owner.is_empty() {
-                    return Err(EngramStoreError::InvalidData(
-                        "GC preview owner must not be empty".into(),
-                    ));
-                }
-                Ok(GcPreviewWalkRow {
-                    owner,
-                    sweep_epoch: nonnegative(sweep_epoch, "sweep epoch")?,
-                    snapshot_digest: snapshot_digest.try_into().map_err(|_| {
-                        EngramStoreError::InvalidData(
-                            "GC preview snapshot digest must be 32 bytes".into(),
-                        )
-                    })?,
-                    next_cursor: next_cursor
-                        .map(|value| {
-                            value.try_into().map_err(|_| {
-                                EngramStoreError::InvalidData(
-                                    "GC preview cursor must be 16 bytes".into(),
-                                )
-                            })
-                        })
-                        .transpose()?,
-                    previous_page_digest: previous_page_digest.try_into().map_err(|_| {
-                        EngramStoreError::InvalidData(
-                            "GC preview page digest must be 32 bytes".into(),
-                        )
-                    })?,
-                    pages_fetched: nonnegative(pages_fetched, "page count")?,
-                    rows_fetched: nonnegative(rows_fetched, "row count")?,
-                    elapsed_ms: nonnegative(elapsed_ms, "elapsed time")?,
-                    updated_at_ms: nonnegative(updated_at_ms, "update time")?,
-                })
-            },
-        )
-        .transpose()
-    }
-
-    /// Append one verified page and its next boundary atomically. Page one may only
-    /// create an empty walk; later pages must advance the same owned snapshot by one.
-    pub fn append_gc_preview_page(
-        &self,
-        row: &GcPreviewWalkRow,
-        page_json: &[u8],
-        completed_at_ms: Option<u64>,
-    ) -> Result<(), EngramStoreError> {
-        if row.owner.is_empty() {
-            return Err(EngramStoreError::InvalidData(
-                "GC preview owner must not be empty".into(),
-            ));
-        }
-        if row.pages_fetched == 0 || page_json.is_empty() {
-            return Err(EngramStoreError::InvalidData(
-                "GC preview append needs a numbered page payload".into(),
-            ));
-        }
-        if completed_at_ms.is_some() != row.next_cursor.is_none() {
-            return Err(EngramStoreError::InvalidData(
-                "GC preview completion must match a terminal cursor".into(),
-            ));
-        }
-        let sqlite_u64 = |value: u64, label: &str| {
-            i64::try_from(value).map_err(|_| {
-                EngramStoreError::InvalidData(format!(
-                    "GC preview {label} exceeds SQLite's integer range"
-                ))
-            })
-        };
-        let sweep_epoch = sqlite_u64(row.sweep_epoch, "sweep epoch")?;
-        let pages_fetched = sqlite_u64(row.pages_fetched, "page count")?;
-        let rows_fetched = sqlite_u64(row.rows_fetched, "row count")?;
-        let elapsed_ms = sqlite_u64(row.elapsed_ms, "elapsed time")?;
-        let updated_at_ms = sqlite_u64(row.updated_at_ms, "update time")?;
-        let completed_at_ms = completed_at_ms
-            .map(|value| sqlite_u64(value, "completion time"))
-            .transpose()?;
-        let busy_holder = self.inner.with_conn_fenced(|conn| {
-            if pages_fetched == 1 {
-                let holder = conn
-                    .query_row(
-                        "SELECT owner FROM gc_preview_walk WHERE id=1",
-                        [],
-                        |stored| stored.get::<_, String>(0),
-                    )
-                    .optional()?;
-                if holder.is_some() {
-                    return Ok(holder);
-                }
-            } else {
-                let prior = conn
-                    .query_row(
-                        "SELECT sweep_epoch,snapshot_digest,pages_fetched,next_cursor,owner
-                         FROM gc_preview_walk WHERE id=1",
-                        [],
-                        |stored| {
-                            Ok((
-                                stored.get::<_, i64>(0)?,
-                                stored.get::<_, Vec<u8>>(1)?,
-                                stored.get::<_, i64>(2)?,
-                                stored.get::<_, Option<Vec<u8>>>(3)?,
-                                stored.get::<_, String>(4)?,
-                            ))
-                        },
-                    )
-                    .optional()?;
-                let Some((prior_epoch, prior_digest, prior_pages, prior_cursor, prior_owner)) =
-                    prior
-                else {
-                    return Err(rusqlite::Error::InvalidQuery);
-                };
-                if prior_owner != row.owner {
-                    return Ok(Some(prior_owner));
-                }
-                if prior_epoch != sweep_epoch
-                    || prior_digest != row.snapshot_digest
-                    || prior_pages.checked_add(1) != Some(pages_fetched)
-                    || prior_cursor.is_none()
-                {
-                    return Err(rusqlite::Error::InvalidQuery);
-                }
-            }
-            conn.execute(
-                "INSERT INTO gc_preview_walk_pages(page_number,page_json) VALUES(?1,?2)",
-                params![pages_fetched, page_json],
-            )?;
-            conn.execute(
-                "INSERT INTO gc_preview_walk(
-                    id,sweep_epoch,snapshot_digest,next_cursor,previous_page_digest,
-                    pages_fetched,rows_fetched,elapsed_ms,updated_at_ms,owner
-                 ) VALUES(1,?1,?2,?3,?4,?5,?6,?7,?8,?9)
-                 ON CONFLICT(id) DO UPDATE SET
-                    sweep_epoch=excluded.sweep_epoch,
-                    snapshot_digest=excluded.snapshot_digest,
-                    next_cursor=excluded.next_cursor,
-                    previous_page_digest=excluded.previous_page_digest,
-                    pages_fetched=excluded.pages_fetched,
-                    rows_fetched=excluded.rows_fetched,
-                    elapsed_ms=excluded.elapsed_ms,
-                    updated_at_ms=excluded.updated_at_ms,
-                    owner=excluded.owner",
-                params![
-                    sweep_epoch,
-                    row.snapshot_digest,
-                    row.next_cursor,
-                    row.previous_page_digest,
-                    pages_fetched,
-                    rows_fetched,
-                    elapsed_ms,
-                    updated_at_ms,
-                    row.owner,
-                ],
-            )?;
-            if let Some(completed_at_ms) = completed_at_ms {
-                conn.execute(
-                    "INSERT INTO gc_preview_cadence(id,completed_at_ms) VALUES(1,?1)
-                     ON CONFLICT(id) DO UPDATE SET completed_at_ms=excluded.completed_at_ms",
-                    params![completed_at_ms],
-                )?;
-            }
-            Ok(None)
-        })?;
-        if let Some(holder) = busy_holder {
-            return Err(EngramStoreError::GcPreviewWalkBusy { holder });
-        }
-        Ok(())
-    }
-
-    /// Serialized pages of the active walk, in digest-chain order.
-    pub fn gc_preview_page_blobs(&self) -> Result<Vec<Vec<u8>>, EngramStoreError> {
-        self.inner
-            .with_conn(|conn| {
-                let mut statement = conn.prepare(
-                    "SELECT page_json FROM gc_preview_walk_pages ORDER BY page_number ASC",
-                )?;
-                let rows = statement
-                    .query_map([], |row| row.get::<_, Vec<u8>>(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(rows)
-            })
-            .map_err(Into::into)
-    }
-
-    /// Delete a walk and return its banked page count. The holder may always discard
-    /// its own state; another caller may discard only a terminal or stale walk.
-    pub fn clear_gc_preview_walk(
-        &self,
-        requester: &str,
-        now_ms: u64,
-        stale_after_ms: u64,
-    ) -> Result<u64, EngramStoreError> {
-        if requester.is_empty() {
-            return Err(EngramStoreError::InvalidData(
-                "GC preview discard requester must not be empty".into(),
-            ));
-        }
-        let sqlite_u64 = |value: u64, label: &str| {
-            i64::try_from(value).map_err(|_| {
-                EngramStoreError::InvalidData(format!(
-                    "GC preview {label} exceeds SQLite's integer range"
-                ))
-            })
-        };
-        let now_ms = sqlite_u64(now_ms, "discard time")?;
-        let stale_after_ms = sqlite_u64(stale_after_ms, "stale interval")?;
-        let (busy_holder, discarded_pages) = self.inner.with_conn_fenced(|conn| {
-            let prior = conn
-                .query_row(
-                    "SELECT owner,next_cursor,updated_at_ms FROM gc_preview_walk WHERE id=1",
-                    [],
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, Option<Vec<u8>>>(1)?,
-                            row.get::<_, i64>(2)?,
-                        ))
-                    },
-                )
-                .optional()?;
-            if let Some((holder, next_cursor, updated_at_ms)) = prior {
-                let age_ms = now_ms.saturating_sub(updated_at_ms);
-                if holder != requester && next_cursor.is_some() && age_ms < stale_after_ms {
-                    return Ok((Some(holder), 0));
-                }
-            }
-            let discarded_pages =
-                conn.query_row("SELECT COUNT(*) FROM gc_preview_walk_pages", [], |row| {
-                    row.get::<_, i64>(0)
-                })?;
-            conn.execute("DELETE FROM gc_preview_walk_pages", [])?;
-            conn.execute("DELETE FROM gc_preview_walk", [])?;
-            conn.execute("DELETE FROM gc_preview_walk_consumers", [])?;
-            Ok((None, discarded_pages))
-        })?;
-        if let Some(holder) = busy_holder {
-            return Err(EngramStoreError::GcPreviewWalkBusy { holder });
-        }
-        u64::try_from(discarded_pages).map_err(|_| {
-            EngramStoreError::InvalidData("GC preview page count must be non-negative".into())
-        })
-    }
-
-    pub fn add_gc_preview_walk_consumer(&self, consumer: &str) -> Result<(), EngramStoreError> {
-        if consumer.is_empty() {
-            return Err(EngramStoreError::InvalidData(
-                "GC preview consumer must not be empty".into(),
-            ));
-        }
-        self.inner.with_conn_fenced(|conn| {
-            conn.execute(
-                "INSERT OR IGNORE INTO gc_preview_walk_consumers(consumer) VALUES(?1)",
-                params![consumer],
-            )?;
-            Ok(())
-        })?;
-        Ok(())
-    }
-
-    pub fn remove_gc_preview_walk_consumer(&self, consumer: &str) -> Result<(), EngramStoreError> {
-        if consumer.is_empty() {
-            return Err(EngramStoreError::InvalidData(
-                "GC preview consumer must not be empty".into(),
-            ));
-        }
-        self.inner.with_conn_fenced(|conn| {
-            conn.execute(
-                "DELETE FROM gc_preview_walk_consumers WHERE consumer=?1",
-                params![consumer],
-            )?;
-            Ok(())
-        })?;
-        Ok(())
-    }
-
-    pub fn has_gc_preview_walk_consumer(&self, consumer: &str) -> Result<bool, EngramStoreError> {
-        if consumer.is_empty() {
-            return Err(EngramStoreError::InvalidData(
-                "GC preview consumer must not be empty".into(),
-            ));
-        }
-        self.inner
-            .with_conn(|conn| {
-                conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM gc_preview_walk_consumers WHERE consumer=?1)",
-                    params![consumer],
-                    |row| row.get(0),
-                )
-            })
-            .map_err(Into::into)
-    }
-
-    pub fn latest_gc_preview_completed_ms(&self) -> Result<Option<u64>, EngramStoreError> {
-        let value = self.inner.with_conn(|conn| {
-            conn.query_row(
-                "SELECT completed_at_ms FROM gc_preview_cadence WHERE id=1",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()
-        })?;
-        value
-            .map(|value| {
-                u64::try_from(value).map_err(|_| {
-                    EngramStoreError::InvalidData(
-                        "GC preview completion time must be non-negative".into(),
-                    )
-                })
-            })
-            .transpose()
-    }
-
     // ---- restore journal (§9) -------------------------------------------
 
     /// Record an entry's restore state. States only advance through the
@@ -3831,205 +3365,6 @@ impl EngramStore {
             Ok(())
         })?;
         Ok(())
-    }
-
-    /// Record a signed control record BEFORE it is appended to the server's
-    /// chain. Must be durable before the append, not after: everything this
-    /// row protects against is a failure that happens once the append is
-    /// already in flight.
-    pub fn put_pending_control_append(
-        &self,
-        seq: u64,
-        control_record: &[u8],
-    ) -> Result<(), EngramStoreError> {
-        if control_record.is_empty() {
-            return Err(EngramStoreError::InvalidData(
-                "pending control append needs a record".into(),
-            ));
-        }
-        let seq = i64::try_from(seq).map_err(|_| {
-            EngramStoreError::InvalidData("control sequence exceeds SQLite's integer range".into())
-        })?;
-        self.inner.with_conn_fenced(|conn| {
-            conn.execute(
-                "INSERT OR REPLACE INTO pending_control_appends
-                 (seq, control_record, created_at) VALUES (?1, ?2, unixepoch())",
-                params![seq, control_record],
-            )?;
-            Ok(())
-        })?;
-        Ok(())
-    }
-
-    /// Every unconfirmed append, oldest position first. Ordered because the
-    /// caller folds record hashes along the chain and each record's hash is
-    /// the next one's parent.
-    pub fn pending_control_appends(&self) -> Result<Vec<(u64, Vec<u8>)>, EngramStoreError> {
-        let rows = self.inner.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT seq, control_record FROM pending_control_appends ORDER BY seq ASC",
-            )?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((row.get::<_, i64>(0)? as u64, row.get::<_, Vec<u8>>(1)?))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
-        })?;
-        Ok(rows)
-    }
-
-    /// Clear appends up to and including `through_seq`. Called once a chain
-    /// sync has proven what the server actually holds, which is the only
-    /// evidence that settles whether an append landed.
-    pub fn clear_pending_control_appends(&self, through_seq: u64) -> Result<(), EngramStoreError> {
-        self.clear_pending_control_appends_preserving_from(through_seq, None)
-    }
-
-    /// Settle covered positions while retaining `preserve_from_seq` and every
-    /// later witness. Recovery confirmation uses this to keep RECOVERY_RESET and
-    /// its follow-up ROSTER_REKEY durable until the operator explicitly confirms.
-    pub fn clear_pending_control_appends_preserving_from(
-        &self,
-        through_seq: u64,
-        preserve_from_seq: Option<u64>,
-    ) -> Result<(), EngramStoreError> {
-        // SQLite integers are signed, so a bound above `i64::MAX` would wrap
-        // negative and silently match nothing. Saturating keeps an out-of-range
-        // bound meaning "everything", which is the caller's intent.
-        let bound = i64::try_from(through_seq).unwrap_or(i64::MAX);
-        let preserve = preserve_from_seq.map(|seq| i64::try_from(seq).unwrap_or(i64::MAX));
-        self.inner.with_conn_fenced(|conn| {
-            conn.execute(
-                "DELETE FROM pending_control_appends
-                 WHERE seq <= ?1 AND (?2 IS NULL OR seq < ?2)",
-                params![bound, preserve],
-            )?;
-            Ok(())
-        })?;
-        Ok(())
-    }
-
-    pub fn put_gc_plan_wal(&self, row: &GcPlanWalRow) -> Result<(), EngramStoreError> {
-        if !matches!(row.phase, 1 | 2) {
-            return Err(EngramStoreError::InvalidData(
-                "GC WAL phase must be Q or D".into(),
-            ));
-        }
-        self.inner.with_conn_fenced(|conn| {
-            conn.execute(
-                "INSERT OR IGNORE INTO gc_plan_wal
-                 (plan_digest, phase, plan_body, control_record, state, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, unixepoch())",
-                params![
-                    row.plan_digest,
-                    row.phase,
-                    row.plan_body,
-                    row.control_record,
-                    row.state.as_str(),
-                ],
-            )?;
-            Ok(())
-        })?;
-        let stored = self.gc_plan_wal(row.plan_digest)?;
-        match stored {
-            Some(existing)
-                if existing.phase == row.phase
-                    && existing.plan_body == row.plan_body
-                    && existing.control_record == row.control_record
-                    && existing.state == row.state =>
-            {
-                Ok(())
-            }
-            Some(_) => Err(EngramStoreError::InvalidData(
-                "GC WAL digest is already bound to different bytes or state".into(),
-            )),
-            None => Err(EngramStoreError::InvalidData(
-                "GC WAL insert disappeared".into(),
-            )),
-        }
-    }
-
-    pub fn advance_gc_plan_wal(
-        &self,
-        digest: [u8; 32],
-        next: GcPlanWalState,
-    ) -> Result<(), EngramStoreError> {
-        let current = self
-            .gc_plan_wal(digest)?
-            .ok_or_else(|| EngramStoreError::InvalidData("unknown GC WAL digest".into()))?;
-        if !current.state.can_advance(next) {
-            return Err(EngramStoreError::InvalidData(format!(
-                "invalid GC WAL transition {} -> {}",
-                current.state.as_str(),
-                next.as_str()
-            )));
-        }
-        self.inner.with_conn_fenced(|conn| {
-            conn.execute(
-                "UPDATE gc_plan_wal SET state = ?2, updated_at = unixepoch()
-                 WHERE plan_digest = ?1 AND state = ?3",
-                params![digest, next.as_str(), current.state.as_str()],
-            )?;
-            Ok(())
-        })?;
-        Ok(())
-    }
-
-    pub fn gc_plan_wal(&self, digest: [u8; 32]) -> Result<Option<GcPlanWalRow>, EngramStoreError> {
-        let raw = self.inner.with_conn(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT phase, plan_body, control_record, state
-                     FROM gc_plan_wal WHERE plan_digest = ?1",
-                    params![digest],
-                    |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, Vec<u8>>(1)?,
-                            row.get::<_, Vec<u8>>(2)?,
-                            row.get::<_, String>(3)?,
-                        ))
-                    },
-                )
-                .ok())
-        })?;
-        raw.map(|(phase, plan_body, control_record, state)| {
-            let phase = u8::try_from(phase)
-                .map_err(|_| EngramStoreError::InvalidData("invalid GC WAL phase".into()))?;
-            let state = GcPlanWalState::parse(&state)
-                .ok_or_else(|| EngramStoreError::InvalidData("invalid GC WAL state".into()))?;
-            Ok(GcPlanWalRow {
-                plan_digest: digest,
-                phase,
-                plan_body,
-                control_record,
-                state,
-            })
-        })
-        .transpose()
-    }
-
-    pub fn gc_plan_wal_rows(&self) -> Result<Vec<GcPlanWalRow>, EngramStoreError> {
-        let digests = self.inner.with_conn(|conn| {
-            let mut statement = conn
-                .prepare("SELECT plan_digest FROM gc_plan_wal ORDER BY updated_at, plan_digest")?;
-            let rows = statement
-                .query_map([], |row| row.get::<_, Vec<u8>>(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
-        })?;
-        digests
-            .into_iter()
-            .map(|digest| {
-                let digest: [u8; 32] = digest
-                    .try_into()
-                    .map_err(|_| EngramStoreError::InvalidData("invalid GC WAL digest".into()))?;
-                self.gc_plan_wal(digest)?.ok_or_else(|| {
-                    EngramStoreError::InvalidData("GC WAL row disappeared during read".into())
-                })
-            })
-            .collect()
     }
 
     pub fn lease_states(&self) -> Result<Vec<LeaseRow>, EngramStoreError> {
@@ -4538,6 +3873,85 @@ impl EngramStore {
             Ok(())
         })?;
         Ok(())
+    }
+
+    pub fn put_session_protected_union(
+        &self,
+        session_ref: [u8; 16],
+        token_object_id: [u8; 16],
+        token_seq: u64,
+        roots: &[[u8; 16]],
+    ) -> Result<(), EngramStoreError> {
+        let mut roots = roots.to_vec();
+        roots.sort_unstable();
+        roots.dedup();
+        let roots_wire: Vec<u8> = roots.iter().flatten().copied().collect();
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO session_protected_unions(session_ref,token_object_id,token_seq,roots)
+                 VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(session_ref) DO UPDATE SET
+                   token_object_id=excluded.token_object_id,
+                   token_seq=excluded.token_seq,
+                   roots=excluded.roots
+                 WHERE excluded.token_seq > session_protected_unions.token_seq
+                    OR (excluded.token_seq = session_protected_unions.token_seq
+                        AND excluded.token_object_id = session_protected_unions.token_object_id
+                        AND excluded.roots = session_protected_unions.roots)",
+                params![session_ref, token_object_id, token_seq as i64, roots_wire],
+            )?;
+            Ok(())
+        })?;
+        let observed = self.session_protected_union(session_ref)?;
+        if observed.as_ref().is_none_or(|row| {
+            row.token_object_id != token_object_id
+                || row.token_seq != token_seq
+                || row.roots != roots
+        }) {
+            return Err(EngramStoreError::Db(rusqlite::Error::InvalidQuery));
+        }
+        Ok(())
+    }
+
+    pub fn session_protected_union(
+        &self,
+        session_ref: [u8; 16],
+    ) -> Result<Option<SessionProtectedUnionRow>, EngramStoreError> {
+        let raw = self.inner.with_conn(|conn| {
+            conn.query_row(
+                "SELECT token_object_id,token_seq,roots FROM session_protected_unions WHERE session_ref=?1",
+                params![session_ref],
+                |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                    ))
+                },
+            )
+            .optional()
+        })?;
+        raw.map(|(token_object_id, token_seq, roots_wire)| {
+            if roots_wire.len() % 16 != 0 {
+                return Err(EngramStoreError::Db(rusqlite::Error::InvalidQuery));
+            }
+            let roots = roots_wire
+                .chunks_exact(16)
+                .map(|root| {
+                    let mut value = [0u8; 16];
+                    value.copy_from_slice(root);
+                    value
+                })
+                .collect();
+            Ok(SessionProtectedUnionRow {
+                session_ref,
+                token_object_id: fixed_bytes(token_object_id, "session protected union object")?,
+                token_seq: u64::try_from(token_seq)
+                    .map_err(|_| EngramStoreError::Db(rusqlite::Error::InvalidQuery))?,
+                roots,
+            })
+        })
+        .transpose()
     }
 
     pub fn put_pending_tail_claim(
@@ -5346,19 +4760,56 @@ impl EngramStore {
         self.inner.with_conn_fenced(|conn| {
             conn.execute(
                 "INSERT INTO pending_recovery_confirm
-                 (id,account_id,code_hash,key_epoch,derivation_seed,created_at)
-                 VALUES(1,?1,?2,?3,?4,unixepoch())
+                 (id,account_id,code_hash,key_epoch,derivation_seed,reset_record,rekey_record,created_at)
+                 VALUES(1,?1,?2,?3,?4,?5,?6,unixepoch())
                  ON CONFLICT(id) DO UPDATE SET
                  account_id=excluded.account_id,code_hash=excluded.code_hash,
                  key_epoch=excluded.key_epoch,derivation_seed=excluded.derivation_seed,
+                 reset_record=excluded.reset_record,rekey_record=excluded.rekey_record,
                  created_at=excluded.created_at",
                 params![
                     row.account_id,
                     row.code_hash,
                     i64::from(row.key_epoch),
                     row.derivation_seed,
+                    row.reset_record,
+                    row.rekey_record,
                 ],
             )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn put_pending_recovery_rekey_record(&self, record: &[u8]) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            let current = conn
+                .query_row(
+                    "SELECT rekey_record FROM pending_recovery_confirm WHERE id=1",
+                    [],
+                    |row| row.get::<_, Option<Vec<u8>>>(0),
+                )
+                .optional()?;
+            match current {
+                None => return Err(rusqlite::Error::QueryReturnedNoRows),
+                Some(Some(stored)) if stored != record => {
+                    return Err(rusqlite::Error::InvalidQuery)
+                }
+                Some(Some(_)) => return Ok(()),
+                Some(None) => {}
+            }
+            conn.execute(
+                "UPDATE pending_recovery_confirm SET rekey_record=?1 WHERE id=1",
+                params![record],
+            )?;
+            let stored: Vec<u8> = conn.query_row(
+                "SELECT rekey_record FROM pending_recovery_confirm WHERE id=1",
+                [],
+                |row| row.get(0),
+            )?;
+            if stored != record {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
             Ok(())
         })?;
         Ok(())
@@ -5369,8 +4820,8 @@ impl EngramStore {
     ) -> Result<Option<PendingRecoveryConfirm>, EngramStoreError> {
         let raw = self.inner.with_conn(|conn| {
             conn.query_row(
-                "SELECT account_id,code_hash,key_epoch,derivation_seed
-                 FROM pending_recovery_confirm WHERE id=1",
+                "SELECT account_id,code_hash,key_epoch,derivation_seed,reset_record,rekey_record
+                  FROM pending_recovery_confirm WHERE id=1",
                 [],
                 |row| {
                     Ok((
@@ -5378,24 +4829,30 @@ impl EngramStore {
                         row.get::<_, Vec<u8>>(1)?,
                         row.get::<_, i64>(2)?,
                         row.get::<_, Option<Vec<u8>>>(3)?,
+                        row.get::<_, Option<Vec<u8>>>(4)?,
+                        row.get::<_, Option<Vec<u8>>>(5)?,
                     ))
                 },
             )
             .optional()
         })?;
-        raw.map(|(account_id, code_hash, key_epoch, derivation_seed)| {
-            let key_epoch = u32::try_from(key_epoch).map_err(|_| {
-                EngramStoreError::InvalidData("invalid recovery confirmation epoch".into())
-            })?;
-            Ok(PendingRecoveryConfirm {
-                account_id: fixed_bytes(account_id, "recovery confirmation account")?,
-                code_hash: fixed_bytes(code_hash, "recovery confirmation code hash")?,
-                key_epoch,
-                derivation_seed: derivation_seed
-                    .map(|seed| fixed_bytes(seed, "recovery confirmation derivation seed"))
-                    .transpose()?,
-            })
-        })
+        raw.map(
+            |(account_id, code_hash, key_epoch, derivation_seed, reset_record, rekey_record)| {
+                let key_epoch = u32::try_from(key_epoch).map_err(|_| {
+                    EngramStoreError::InvalidData("invalid recovery confirmation epoch".into())
+                })?;
+                Ok(PendingRecoveryConfirm {
+                    account_id: fixed_bytes(account_id, "recovery confirmation account")?,
+                    code_hash: fixed_bytes(code_hash, "recovery confirmation code hash")?,
+                    key_epoch,
+                    derivation_seed: derivation_seed
+                        .map(|seed| fixed_bytes(seed, "recovery confirmation derivation seed"))
+                        .transpose()?,
+                    reset_record,
+                    rekey_record,
+                })
+            },
+        )
         .transpose()
     }
 
@@ -5407,16 +4864,9 @@ impl EngramStore {
         Ok(())
     }
 
-    /// Explicit recovery confirmation settles its marker and exact control
-    /// witnesses together. A crash may observe both or neither, never a marker
-    /// whose only resume evidence was already deleted.
-    pub fn complete_recovery_confirmation(&self, through_seq: u64) -> Result<(), EngramStoreError> {
-        let bound = i64::try_from(through_seq).unwrap_or(i64::MAX);
+    /// Explicit recovery confirmation clears the dedicated exact-record witness.
+    pub fn complete_recovery_confirmation(&self) -> Result<(), EngramStoreError> {
         self.inner.with_conn_fenced(|conn| {
-            conn.execute(
-                "DELETE FROM pending_control_appends WHERE seq <= ?1",
-                params![bound],
-            )?;
             conn.execute("DELETE FROM pending_recovery_confirm WHERE id=1", [])?;
             Ok(())
         })?;
@@ -6590,227 +6040,6 @@ mod tests {
             detail_blob: None,
         });
         assert!(bad.is_err());
-    }
-
-    #[test]
-    fn gc_preview_walk_pages_resume_atomically_and_keep_completion_cadence() {
-        let (_dir, s) = store();
-        let first = GcPreviewWalkRow {
-            owner: "scheduler".into(),
-            sweep_epoch: 7,
-            snapshot_digest: [0xA7; 32],
-            next_cursor: Some([1; 16]),
-            previous_page_digest: [0xB1; 32],
-            pages_fetched: 1,
-            rows_fetched: 2,
-            elapsed_ms: 40,
-            updated_at_ms: 1_000,
-        };
-        s.append_gc_preview_page(&first, br#"[{"page":1}]"#, None)
-            .unwrap();
-        s.add_gc_preview_walk_consumer("retention migration")
-            .unwrap();
-        assert!(s
-            .has_gc_preview_walk_consumer("retention migration")
-            .unwrap());
-        s.remove_gc_preview_walk_consumer("retention migration")
-            .unwrap();
-        assert!(!s
-            .has_gc_preview_walk_consumer("retention migration")
-            .unwrap());
-        s.add_gc_preview_walk_consumer("retention migration")
-            .unwrap();
-        assert_eq!(s.gc_preview_walk().unwrap(), Some(first.clone()));
-
-        let terminal = GcPreviewWalkRow {
-            next_cursor: None,
-            previous_page_digest: [0xB2; 32],
-            pages_fetched: 2,
-            rows_fetched: 3,
-            elapsed_ms: 75,
-            updated_at_ms: 1_100,
-            ..first
-        };
-        s.append_gc_preview_page(&terminal, br#"[{"page":2}]"#, Some(1_100))
-            .unwrap();
-        assert_eq!(s.gc_preview_walk().unwrap(), Some(terminal));
-        assert_eq!(
-            s.gc_preview_page_blobs().unwrap(),
-            vec![br#"[{"page":1}]"#.to_vec(), br#"[{"page":2}]"#.to_vec()]
-        );
-        assert_eq!(s.latest_gc_preview_completed_ms().unwrap(), Some(1_100));
-
-        assert_eq!(s.clear_gc_preview_walk("gc.run", 1_100, 1_000).unwrap(), 2);
-        assert_eq!(s.gc_preview_walk().unwrap(), None);
-        assert!(s.gc_preview_page_blobs().unwrap().is_empty());
-        assert!(!s
-            .has_gc_preview_walk_consumer("retention migration")
-            .unwrap());
-        assert_eq!(s.latest_gc_preview_completed_ms().unwrap(), Some(1_100));
-    }
-
-    #[test]
-    fn a_second_gc_preview_page_one_is_busy_and_preserves_banked_pages() {
-        let (_dir, s) = store();
-        s.append_gc_preview_page(
-            &GcPreviewWalkRow {
-                owner: "scheduler".into(),
-                sweep_epoch: 1,
-                snapshot_digest: [1; 32],
-                next_cursor: Some([1; 16]),
-                previous_page_digest: [2; 32],
-                pages_fetched: 1,
-                rows_fetched: 1,
-                elapsed_ms: 10,
-                updated_at_ms: 100,
-            },
-            b"old",
-            None,
-        )
-        .unwrap();
-        let fresh = GcPreviewWalkRow {
-            owner: "gc.run".into(),
-            sweep_epoch: 2,
-            snapshot_digest: [3; 32],
-            next_cursor: Some([4; 16]),
-            previous_page_digest: [5; 32],
-            pages_fetched: 1,
-            rows_fetched: 2,
-            elapsed_ms: 20,
-            updated_at_ms: 101,
-        };
-        let error = s
-            .append_gc_preview_page(&fresh, b"fresh", None)
-            .unwrap_err();
-
-        assert!(matches!(
-            error,
-            EngramStoreError::GcPreviewWalkBusy { ref holder } if holder == "scheduler"
-        ));
-        assert_eq!(s.gc_preview_walk().unwrap().unwrap().owner, "scheduler");
-        assert_eq!(s.gc_preview_page_blobs().unwrap(), vec![b"old".to_vec()]);
-    }
-
-    #[test]
-    fn a_different_owner_cannot_append_to_an_active_gc_preview_walk() {
-        let (_dir, s) = store();
-        let first = GcPreviewWalkRow {
-            owner: "scheduler".into(),
-            sweep_epoch: 7,
-            snapshot_digest: [0xA7; 32],
-            next_cursor: Some([1; 16]),
-            previous_page_digest: [0xB1; 32],
-            pages_fetched: 1,
-            rows_fetched: 1,
-            elapsed_ms: 10,
-            updated_at_ms: 100,
-        };
-        s.append_gc_preview_page(&first, b"first", None).unwrap();
-        let intruder = GcPreviewWalkRow {
-            owner: "gc.run".into(),
-            next_cursor: Some([2; 16]),
-            previous_page_digest: [0xB2; 32],
-            pages_fetched: 2,
-            rows_fetched: 2,
-            elapsed_ms: 20,
-            updated_at_ms: 200,
-            ..first
-        };
-
-        let error = s
-            .append_gc_preview_page(&intruder, b"intruder", None)
-            .unwrap_err();
-
-        assert!(matches!(
-            error,
-            EngramStoreError::GcPreviewWalkBusy { ref holder } if holder == "scheduler"
-        ));
-        assert_eq!(s.gc_preview_page_blobs().unwrap(), vec![b"first".to_vec()]);
-        assert_eq!(s.gc_preview_walk().unwrap().unwrap().owner, "scheduler");
-    }
-
-    #[test]
-    fn gc_plan_wal_preserves_exact_bytes_and_enforces_order() {
-        let (_dir, s) = store();
-        let row = GcPlanWalRow {
-            plan_digest: [0xD1; 32],
-            phase: 1,
-            plan_body: vec![0, 1, 2, 3],
-            control_record: vec![9, 8, 7],
-            state: GcPlanWalState::Prepared,
-        };
-        s.put_gc_plan_wal(&row).unwrap();
-        s.put_gc_plan_wal(&row).unwrap();
-        assert_eq!(s.gc_plan_wal(row.plan_digest).unwrap(), Some(row.clone()));
-        assert!(s
-            .advance_gc_plan_wal(row.plan_digest, GcPlanWalState::Applied)
-            .is_err());
-        s.advance_gc_plan_wal(row.plan_digest, GcPlanWalState::PreimageStored)
-            .unwrap();
-        s.advance_gc_plan_wal(row.plan_digest, GcPlanWalState::Abandoned)
-            .unwrap();
-        assert_eq!(
-            s.gc_plan_wal(row.plan_digest).unwrap().unwrap().state,
-            GcPlanWalState::Abandoned
-        );
-        let changed = GcPlanWalRow {
-            plan_body: vec![4],
-            ..row
-        };
-        assert!(s.put_gc_plan_wal(&changed).is_err());
-    }
-
-    #[test]
-    fn gc_plan_wal_crash_cuts_cover_every_terminal_recovery_path() {
-        let (_dir, s) = store();
-        let make = |digest: u8| GcPlanWalRow {
-            plan_digest: [digest; 32],
-            phase: if digest.is_multiple_of(2) { 1 } else { 2 },
-            plan_body: vec![digest, 0xAA, 0x55],
-            control_record: vec![0xCC, digest],
-            state: GcPlanWalState::Prepared,
-        };
-        // Crash after each durable state transition: restart observes the
-        // same immutable bytes and can continue the only legal next edge.
-        let applied = make(1);
-        s.put_gc_plan_wal(&applied).unwrap();
-        for state in [
-            GcPlanWalState::PreimageStored,
-            GcPlanWalState::RecordCommitted,
-            GcPlanWalState::Applied,
-        ] {
-            s.advance_gc_plan_wal(applied.plan_digest, state).unwrap();
-            let loaded = s.gc_plan_wal(applied.plan_digest).unwrap().unwrap();
-            assert_eq!(loaded.plan_body, applied.plan_body);
-            assert_eq!(loaded.control_record, applied.control_record);
-            assert_eq!(loaded.state, state);
-        }
-
-        // Append-ack loss with the record absent is terminally abandoned;
-        // an exact chain-present recovery is represented by the committed
-        // edge, while a definitive submit rejection is ORPHANED.
-        let abandoned = make(2);
-        s.put_gc_plan_wal(&abandoned).unwrap();
-        s.advance_gc_plan_wal(abandoned.plan_digest, GcPlanWalState::PreimageStored)
-            .unwrap();
-        s.advance_gc_plan_wal(abandoned.plan_digest, GcPlanWalState::Abandoned)
-            .unwrap();
-
-        let orphaned = make(3);
-        s.put_gc_plan_wal(&orphaned).unwrap();
-        s.advance_gc_plan_wal(orphaned.plan_digest, GcPlanWalState::PreimageStored)
-            .unwrap();
-        s.advance_gc_plan_wal(orphaned.plan_digest, GcPlanWalState::RecordCommitted)
-            .unwrap();
-        s.advance_gc_plan_wal(orphaned.plan_digest, GcPlanWalState::Orphaned)
-            .unwrap();
-        assert_eq!(
-            s.gc_plan_wal(orphaned.plan_digest).unwrap().unwrap().state,
-            GcPlanWalState::Orphaned
-        );
-        assert!(s
-            .advance_gc_plan_wal(orphaned.plan_digest, GcPlanWalState::Prepared)
-            .is_err());
     }
 
     #[test]

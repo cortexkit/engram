@@ -85,7 +85,9 @@ fn typed_upload_error(status: u16, code: &str) -> Result<Response> {
 }
 
 pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<Response> {
-    use engram_core::client_ops::{publish_claims_digest, ClaimReceipt, PublishClaim};
+    use engram_core::client_ops::{
+        publish_claims_digest, ClaimReceipt, PublishClaim, ReceiptDomain,
+    };
     use futures_util::StreamExt;
 
     let credentials = match auth::verify_request_jwt(&req, env).await {
@@ -110,6 +112,12 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
         return response;
     }
 
+    let expected_domain = match req.headers().get(crate::CLAIM_DOMAIN_HEADER)?.as_deref() {
+        Some("publish") => ReceiptDomain::Publish,
+        Some("session") => ReceiptDomain::Session,
+        Some(_) => return typed_upload_error(400, "claim_domain_invalid"),
+        None => return typed_upload_error(400, "claim_domain_required"),
+    };
     let receipt = match req.headers().get(crate::CLAIM_RECEIPT_HEADER)? {
         Some(value) => engram_core::jwt::b64url_decode(&value)
             .and_then(|wire| serde_json::from_slice::<ClaimReceipt>(&wire).ok()),
@@ -131,6 +139,9 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
     }
 
     let receipt_key = crate::receipt_key(env)?;
+    if receipt.domain != expected_domain {
+        return typed_upload_error(403, "claim_receipt_domain_mismatch");
+    }
     if !receipt.verify(&receipt_key)
         || receipt.account_id != account_id
         || receipt.claims_b3 != publish_claims_digest(&claim_batch)

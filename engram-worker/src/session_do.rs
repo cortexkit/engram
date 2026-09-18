@@ -1,7 +1,7 @@
 //! Row-backed SESSION Durable Object.
 
 use crate::session_sql_state::{
-    process_session_request, SessionRequest, SessionRows, SqlSessionRows,
+    lease_status, process_session_request, SessionRequest, SessionRows, SqlSessionRows,
 };
 use worker::*;
 
@@ -24,6 +24,10 @@ impl DurableObject for EngramSessionDo {
             Ok(request) => request,
             Err(_) => return Response::error("malformed_session_request", 400),
         };
+        let roots_device = match &request {
+            SessionRequest::LeaseRead { device } => *device,
+            _ => None,
+        };
         let now = Date::now().as_millis();
         let sql = self.state.storage().sql();
         let transaction = self
@@ -39,7 +43,14 @@ impl DurableObject for EngramSessionDo {
             })
             .await;
         match transaction {
-            Ok(()) => Response::from_json(&serde_json::json!({"applied": true})),
+            Ok(()) => {
+                let sql = self.state.storage().sql();
+                let rows = SqlSessionRows::new(&sql)
+                    .map_err(|error| Error::RustError(error.to_string()))?;
+                let status = lease_status(&rows, now, roots_device)
+                    .map_err(|error| Error::RustError(error.to_string()))?;
+                Response::from_json(&status)
+            }
             Err(error) => Response::error(error.to_string(), 409),
         }
     }

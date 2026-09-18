@@ -42,8 +42,16 @@ pub struct ReservationToken {
 }
 
 /// Server-authenticated authority for one exact publication claim batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptDomain {
+    Publish,
+    Session,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimReceipt {
+    pub domain: ReceiptDomain,
     pub account_id: [u8; 16],
     pub account_generation: u64,
     pub reservation_token_digest: [u8; 32],
@@ -99,6 +107,7 @@ fn reservation_payload(
 }
 
 fn claim_receipt_payload(
+    domain: ReceiptDomain,
     account_id: &[u8; 16],
     account_generation: u64,
     reservation_token_digest: &[u8; 32],
@@ -106,8 +115,13 @@ fn claim_receipt_payload(
     claims_b3: &[u8; 32],
     expires_at: u64,
 ) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(CLAIM_RECEIPT_DOMAIN.len() + 104);
+    let mut payload = Vec::with_capacity(CLAIM_RECEIPT_DOMAIN.len() + 112);
     payload.extend_from_slice(CLAIM_RECEIPT_DOMAIN);
+    payload.extend_from_slice(match domain {
+        ReceiptDomain::Publish => b"publish",
+        ReceiptDomain::Session => b"session",
+    });
+    payload.push(0);
     payload.extend_from_slice(account_id);
     payload.extend_from_slice(&account_generation.to_be_bytes());
     payload.extend_from_slice(reservation_token_digest);
@@ -170,6 +184,7 @@ impl ReservationToken {
 impl ClaimReceipt {
     pub fn sign(
         key: &[u8; 32],
+        domain: ReceiptDomain,
         account_id: [u8; 16],
         account_generation: u64,
         reservation_token_digest: [u8; 32],
@@ -178,6 +193,7 @@ impl ClaimReceipt {
         expires_at: u64,
     ) -> Self {
         let payload = claim_receipt_payload(
+            domain,
             &account_id,
             account_generation,
             &reservation_token_digest,
@@ -187,6 +203,7 @@ impl ClaimReceipt {
         );
         let mac = *blake3::keyed_hash(key, &payload).as_bytes();
         Self {
+            domain,
             account_id,
             account_generation,
             reservation_token_digest,
@@ -199,6 +216,7 @@ impl ClaimReceipt {
 
     pub fn verify(&self, key: &[u8; 32]) -> bool {
         let payload = claim_receipt_payload(
+            self.domain,
             &self.account_id,
             self.account_generation,
             &self.reservation_token_digest,
@@ -1228,6 +1246,7 @@ mod tests {
         }];
         let receipt = ClaimReceipt::sign(
             &key,
+            ReceiptDomain::Publish,
             reservation.account_id,
             reservation.account_generation,
             reservation.digest(),
@@ -1242,6 +1261,9 @@ mod tests {
         let mut forged_receipt = receipt.clone();
         forged_receipt.batch_seq += 1;
         assert!(!forged_receipt.verify(&key));
+        let mut cross_domain = receipt;
+        cross_domain.domain = ReceiptDomain::Session;
+        assert!(!cross_domain.verify(&key));
     }
 
     #[test]

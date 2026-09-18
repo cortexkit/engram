@@ -1418,6 +1418,23 @@ impl WorkerClient {
             &[engram_core::client_ops::PublishClaim],
         )>,
     ) -> Result<HttpResponse, String> {
+        let domain = authority.map(|(receipt, _)| match receipt.domain {
+            engram_core::client_ops::ReceiptDomain::Publish => "publish",
+            engram_core::client_ops::ReceiptDomain::Session => "session",
+        });
+        self.put_object_with_domain(object_id, wire, authority, domain)
+    }
+
+    pub fn put_object_with_domain(
+        &self,
+        object_id: &str,
+        wire: &[u8],
+        authority: Option<(
+            &engram_core::client_ops::ClaimReceipt,
+            &[engram_core::client_ops::PublishClaim],
+        )>,
+        domain: Option<&str>,
+    ) -> Result<HttpResponse, String> {
         let mut request = self.authorized(
             self.http.put(format!("{}/o/{object_id}", self.base_url)),
             false,
@@ -1426,6 +1443,7 @@ impl WorkerClient {
             let receipt = serde_json::to_vec(receipt).map_err(|error| error.to_string())?;
             let claims = serde_json::to_vec(claims).map_err(|error| error.to_string())?;
             request = request
+                .header("x-engram-claim-domain", domain.unwrap_or("publish"))
                 .header(
                     "x-engram-claim-receipt",
                     engram_core::jwt::b64url_encode(&receipt),

@@ -179,6 +179,7 @@ fn publish_response<B: rows_sql::SqlBackend + 'static>(
             );
             let receipt = ClaimReceipt::sign(
                 &key,
+                engram_core::client_ops::ReceiptDomain::Publish,
                 account_id,
                 generation,
                 reservation_token.digest(),

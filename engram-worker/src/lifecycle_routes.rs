@@ -24,7 +24,7 @@ enum LifecycleRequest {
     },
     RetentionPolicySet {
         keep_generations: u64,
-        keep_days: u64,
+        keep_days: Option<u32>,
     },
     ReleaseEntryFloor {
         device: [u8; 16],
@@ -146,6 +146,12 @@ fn lifecycle_effects(
             keep_generations,
             keep_days,
         } => {
+            if keep_generations == 0 {
+                return Err(RowsError::InvalidInput("keep_generations_zero".into()));
+            }
+            if keep_days == Some(0) {
+                return Err(RowsError::InvalidInput("keep_days_zero".into()));
+            }
             registers.retention_keep_generations = keep_generations;
             registers.retention_keep_days = keep_days;
             Ok(vec![Effect::UpdateRegisters(registers)])
@@ -217,7 +223,7 @@ mod tests {
             &rows,
             LifecycleRequest::RetentionPolicySet {
                 keep_generations: 3,
-                keep_days: 7,
+                keep_days: Some(7),
             },
         )
         .unwrap();

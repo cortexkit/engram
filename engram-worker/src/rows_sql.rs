@@ -1354,7 +1354,7 @@ struct V2RegistersSqlRow {
     current_rank: i64,
     purging: i64,
     retention_keep_generations: i64,
-    retention_keep_days: i64,
+    retention_keep_days: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1711,7 +1711,7 @@ impl<B: SqlBackend> SqlRows<B> {
             "CREATE TABLE IF NOT EXISTS v2_publication_declarations (pub_id BLOB PRIMARY KEY, declaration TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_staged_settlements (pub_id BLOB PRIMARY KEY, device BLOB NOT NULL, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, head_hash BLOB NOT NULL, parent_manifest_id BLOB, cursor INTEGER NOT NULL, staged_at INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_tasks (kind INTEGER PRIMARY KEY, cursor TEXT, deadline INTEGER NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS v2_registers (id INTEGER PRIMARY KEY CHECK(id = 1), used_bytes INTEGER NOT NULL, quota_bytes INTEGER NOT NULL, current_rank INTEGER NOT NULL, account_generation INTEGER NOT NULL, delete_episode_seq INTEGER NOT NULL, purging INTEGER NOT NULL, retention_keep_generations INTEGER NOT NULL, retention_keep_days INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_registers (id INTEGER PRIMARY KEY CHECK(id = 1), used_bytes INTEGER NOT NULL, quota_bytes INTEGER NOT NULL, current_rank INTEGER NOT NULL, account_generation INTEGER NOT NULL, delete_episode_seq INTEGER NOT NULL, purging INTEGER NOT NULL, retention_keep_generations INTEGER NOT NULL, retention_keep_days INTEGER)",
             "CREATE TABLE IF NOT EXISTS v2_generations (device BLOB NOT NULL, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, commit_hash BLOB NOT NULL, parent_manifest_id BLOB, published_at INTEGER NOT NULL, key_epoch INTEGER NOT NULL, state INTEGER NOT NULL, cursor TEXT, retire_after INTEGER, PRIMARY KEY(device, rank))",
             "CREATE INDEX IF NOT EXISTS v2_generations_manifest ON v2_generations(manifest_id, device, rank)",
             "CREATE TABLE IF NOT EXISTS v2_generation_entries (device BLOB NOT NULL, rank INTEGER NOT NULL, entry_pseudonym BLOB NOT NULL, disposition INTEGER NOT NULL, object_count INTEGER NOT NULL, entry_state INTEGER NOT NULL, state_at INTEGER, cursor TEXT, PRIMARY KEY(device, rank, entry_pseudonym))",
@@ -1836,7 +1836,7 @@ impl<B: SqlBackend> SqlRows<B> {
             Effect::UpdateSupportActiveEntries { dev, rank, id, delta } => ("UPDATE v2_support SET active_entries=max(0,active_entries+?) WHERE device=? AND rank=? AND object_id=?", vec![SqlParam::Integer(*delta), SqlParam::Blob(dev.to_vec()), SqlParam::Integer(*rank as i64), SqlParam::Blob(id.to_vec())]),
             Effect::RecordNonce { nonce, seen_at } => ("INSERT OR REPLACE INTO v2_nonces (nonce,seen_at) VALUES (?,?)", vec![SqlParam::Blob(nonce.to_vec()), SqlParam::Integer(*seen_at as i64)]),
             Effect::RecordRate { key, timestamp } => ("INSERT INTO v2_rates (rate_key,timestamp) VALUES (?,?)", vec![SqlParam::Text(key.key.clone()), SqlParam::Integer(*timestamp as i64)]),
-            Effect::UpdateRegisters(row) => ("INSERT OR REPLACE INTO v2_registers (id,used_bytes,quota_bytes,current_rank,account_generation,delete_episode_seq,purging,retention_keep_generations,retention_keep_days) VALUES (1,?,?,?,?,?,?,?,?)", vec![SqlParam::Integer(row.used_bytes as i64), SqlParam::Integer(row.quota_bytes as i64), SqlParam::Integer(row.current_rank as i64), SqlParam::Integer(row.account_generation as i64), SqlParam::Integer(row.delete_episode_seq as i64), SqlParam::Integer(i64::from(row.purging)), SqlParam::Integer(row.retention_keep_generations as i64), SqlParam::Integer(row.retention_keep_days as i64)]),
+            Effect::UpdateRegisters(row) => ("INSERT OR REPLACE INTO v2_registers (id,used_bytes,quota_bytes,current_rank,account_generation,delete_episode_seq,purging,retention_keep_generations,retention_keep_days) VALUES (1,?,?,?,?,?,?,?,?)", vec![SqlParam::Integer(row.used_bytes as i64), SqlParam::Integer(row.quota_bytes as i64), SqlParam::Integer(row.current_rank as i64), SqlParam::Integer(row.account_generation as i64), SqlParam::Integer(row.delete_episode_seq as i64), SqlParam::Integer(i64::from(row.purging)), SqlParam::Integer(row.retention_keep_generations as i64), row.retention_keep_days.map_or(SqlParam::Null, |days| SqlParam::Integer(i64::from(days)))]),
             Effect::SetControlHead(head) => ("INSERT OR REPLACE INTO v2_control_meta (id,control_head) VALUES (1,?)", vec![SqlParam::Blob(head.to_vec())]),
             Effect::UpsertWrapper(row) => (
                 "INSERT OR REPLACE INTO v2_wrappers(locator,wire_b3,wire_len) VALUES(?,?,?)",
@@ -2399,7 +2399,11 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 current_rank: row.current_rank as u64,
                 purging: row.purging != 0,
                 retention_keep_generations: row.retention_keep_generations as u64,
-                retention_keep_days: row.retention_keep_days as u64,
+                retention_keep_days: row
+                    .retention_keep_days
+                    .map(u32::try_from)
+                    .transpose()
+                    .map_err(|_| RowsError::Storage("retention_keep_days exceeds u32".into()))?,
             });
         }
         Ok(Registers::default())

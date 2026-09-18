@@ -61,6 +61,7 @@ pub(crate) const MAX_PUT_BYTES: u64 = 16 * 1024 * 1024 + 64;
 pub(crate) const MAX_EDGE_UPLOAD_MS: u64 = 180_000;
 pub(crate) const CLAIM_RECEIPT_HEADER: &str = "x-engram-claim-receipt";
 pub(crate) const CLAIM_BATCH_HEADER: &str = "x-engram-claim-batch";
+pub(crate) const CLAIM_DOMAIN_HEADER: &str = "x-engram-claim-domain";
 
 fn receipt_key_from_hex(value: &str) -> Option<[u8; 32]> {
     let value = value.trim();

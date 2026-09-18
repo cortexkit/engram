@@ -36,6 +36,7 @@ fn stale_jwt_less_device_learns_current_head_only_from_sealed_sync() {
         &request,
         now_ms,
         &SyncStateView {
+            account_generation: 1,
             current_head,
             chain_tail: vec![vec![0x61], vec![0x62]],
         },
@@ -179,6 +180,7 @@ fn challenge_is_bound_to_the_intended_device_key() {
             &request,
             100,
             &SyncStateView {
+                account_generation: 1,
                 current_head: [7; 32],
                 chain_tail: Vec::new(),
             },

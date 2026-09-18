@@ -133,6 +133,10 @@ async fn sync<B: rows_sql::SqlBackend + 'static>(
     if !roster.contains(&device_pseudonym(&request.device_public)) {
         return typed_error(403, "device_not_enrolled");
     }
+    let account_generation = match rows.registers() {
+        Ok(registers) => registers.account_generation,
+        Err(error) => return Response::error(error.to_string(), 500),
+    };
     let current_head = match rows.control_head() {
         Ok(head) => head,
         Err(error) => return Response::error(error.to_string(), 500),
@@ -148,6 +152,7 @@ async fn sync<B: rows_sql::SqlBackend + 'static>(
         &request,
         Date::now().as_millis(),
         &SyncStateView {
+            account_generation,
             current_head,
             chain_tail: vec![current_head.to_vec()],
         },

@@ -25,13 +25,6 @@ pub fn cloud_plane_version_mismatch_code() -> String {
     code
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionReseedStatus {
-    pub generation: u32,
-    pub session_index_incomplete: bool,
-}
-
 #[derive(Debug, Clone)]
 struct TokenState {
     token: String,
@@ -50,6 +43,7 @@ struct MintCreds {
     account_id: [u8; 16],
     control_head: [u8; 32],
     account_generation: u32,
+    device_pseudonym: [u8; 16],
 }
 
 #[derive(Clone)]
@@ -124,39 +118,32 @@ impl CloudTarget {
             .filter(|state| state.exp_unix > now)
             .filter(|state| credentials_match(state))
             .map(|state| state.token.clone())
-            .unwrap_or_else(|| self.jwt.clone())
+            .unwrap_or_default()
     }
 
-    /// Mint with a control head the keystore does not yet hold: the head this
-    /// device's own unconfirmed appends would have produced.
-    ///
-    /// Separate from `ensure_worker_token` because it is a PROBE. Success
-    /// proves the append landed and the server is at that head, so caching
-    /// the credentials under it is correct and the authenticated chain sync
-    /// that follows will persist the same value. Failure costs one refused
-    /// request and changes nothing.
+    /// Mint with the control head authenticated by the sealed `/sync` reply.
+    /// The keystore is updated only after the paged chain read verifies that
+    /// same head, so a failed mint or chain fetch leaves durable state intact.
     ///
     /// Takes the head explicitly rather than a modified keystore because
     /// `Keystore` is deliberately not `Clone` — it zeroizes its secrets on
     /// drop, and duplicating them to vary one non-secret field would trade a
     /// real protection for a convenience.
-    pub fn mint_with_projected_head(
+    pub fn mint_with_synced_head(
         &self,
         keystore: &crate::keystore::Keystore,
-        projected_head: [u8; 32],
+        synced_head: [u8; 32],
     ) -> Result<String, CloudError> {
         let creds = MintCreds {
             device_seed: keystore.device_seed,
             account_id: keystore.account_id,
-            control_head: projected_head,
+            control_head: synced_head,
             account_generation: keystore.account_generation,
+            device_pseudonym: keystore.device_pseudonym,
         };
         let token = self.mint_worker_token(&creds)?;
-        // Only on success. `bearer()` re-mints from these credentials whenever
-        // a token ages out, so storing an unproven head would make every later
-        // refresh sign under that head too — turning one refused probe into a
-        // device that can no longer mint any token, which is the failure this
-        // path exists to end.
+        // Only cache credentials after the possession proof succeeds; bearer
+        // refreshes must never sign against an unverified head.
         *self.mint_creds.lock().expect("mint creds mutex") = Some(creds);
         Ok(token)
     }
@@ -176,6 +163,7 @@ impl CloudTarget {
             // a hardcoded 0 would fail-closed break minting (and with it
             // unattended publish) after the account's first reseed.
             account_generation: keystore.account_generation,
+            device_pseudonym: keystore.device_pseudonym,
         };
         *self.mint_creds.lock().expect("mint creds mutex") = Some(creds.clone());
         let now = now_ms() / 1_000;
@@ -216,11 +204,7 @@ impl CloudTarget {
             idempotency,
             Self::nonce(),
         );
-        let url = format!(
-            "{}/account/{}/device-auth",
-            self.base_url,
-            hex(&creds.account_id)
-        );
+        let url = format!("{}/account/{}/auth", self.base_url, hex(&creds.account_id));
         let response = self
             .client()
             .post(url)
@@ -233,11 +217,11 @@ impl CloudTarget {
         }
         let text = response.text().unwrap_or_default();
         let value: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|error| CloudError::Http(format!("bad device-auth response: {error}")))?;
+            .map_err(|error| CloudError::Http(format!("bad auth response: {error}")))?;
         let token = value["token"]
             .as_str()
             .or_else(|| value["workerToken"].as_str())
-            .ok_or_else(|| CloudError::Http("device-auth response has no token".into()))?
+            .ok_or_else(|| CloudError::Http("auth response has no token".into()))?
             .to_string();
         let exp_unix = token
             .split('.')
@@ -254,7 +238,80 @@ impl CloudTarget {
         Ok(token)
     }
 
-    /// Refuse a pre-v2 Worker before the device-auth mint or any publication
+    /// Complete the unauthenticated challenge flow and open the sealed current
+    /// control head for this enrolled device. No account JWT or worker token is
+    /// sent on either request.
+    pub fn sync_state(
+        &self,
+        keystore: &crate::keystore::Keystore,
+    ) -> Result<engram_core::cloud::sync::SyncStateView, CloudError> {
+        self.sync_state_for_device(keystore.account_id, keystore.device_seed)
+    }
+
+    fn sync_state_for_device(
+        &self,
+        account_id: [u8; 16],
+        device_seed: [u8; 32],
+    ) -> Result<engram_core::cloud::sync::SyncStateView, CloudError> {
+        use engram_core::cloud::sync::{
+            open_sync_response, sign_request, SealedSyncResponse, SyncChallenge,
+        };
+        use x25519_dalek::{PublicKey, StaticSecret};
+
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
+        let device_public = signing_key.verifying_key().to_bytes();
+        let challenge_url = format!(
+            "{}/account/{}/sync-challenge",
+            self.base_url,
+            hex(&account_id)
+        );
+        let challenge_response = self
+            .client()
+            .get(challenge_url)
+            .header("x-engram-device-key", hex(&device_public))
+            .send()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let status = challenge_response.status().as_u16();
+        if status != 200 {
+            return Err(CloudError::Rejected(status, error_body(challenge_response)));
+        }
+        let challenge_text = challenge_response
+            .text()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let challenge: SyncChallenge = serde_json::from_str(&challenge_text)
+            .map_err(|error| CloudError::Http(format!("bad sync challenge: {error}")))?;
+
+        let mut ephemeral_secret = [0u8; 32];
+        getrandom::getrandom(&mut ephemeral_secret)
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let ephemeral_public = PublicKey::from(&StaticSecret::from(ephemeral_secret)).to_bytes();
+        let request = sign_request(&signing_key, challenge, now_ms(), ephemeral_public);
+        let sync_url = format!("{}/account/{}/sync", self.base_url, hex(&account_id));
+        let response = self
+            .client()
+            .post(sync_url)
+            .header("content-type", "application/json")
+            .body(
+                serde_json::to_vec(&request)
+                    .map_err(|error| CloudError::Http(error.to_string()))?,
+            )
+            .send()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(CloudError::Rejected(status, error_body(response)));
+        }
+        let response_text = response
+            .text()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let sealed: SealedSyncResponse = serde_json::from_str(&response_text)
+            .map_err(|error| CloudError::Http(format!("bad sync response: {error}")))?;
+        open_sync_response(&account_id, ephemeral_secret, &sealed).map_err(|error| {
+            CloudError::Http(format!("sync response verification failed: {error:?}"))
+        })
+    }
+
+    /// Refuse a pre-v2 Worker before the auth mint or any publication
     /// mutation. `/health` is deliberately unauthenticated, so this check does
     /// not need to mutate cloud state merely to learn whether mutation is safe.
     pub fn ensure_cloud_plane_version(&self) -> Result<u64, CloudError> {
@@ -304,147 +361,6 @@ impl CloudTarget {
     }
 }
 
-#[derive(Debug, serde::Deserialize)]
-pub struct GcStatus {
-    // `quarantines` is deliberately UNTYPED, and that is skew tolerance rather
-    // than laziness. The Worker deploys ahead of the module, so every additive
-    // or narrowing change to a quarantine entry reaches a module built before
-    // it. Held as Value, an unknown or newly-null field cannot fail
-    // deserialization; typed for readability, each one becomes a breaking
-    // deploy that takes out every backup.status call on the account.
-    //
-    // Proven necessary rather than assumed: making planDigest optional
-    // (edf4306) turned it null for pending deletes, which a typed
-    // `plan_digest: String` would have refused. `quarantines_tolerate_an_
-    // unknown_entry_shape` reddens on exactly the tidy-up that would break
-    // this, because a comment nobody reads protects nothing.
-    #[serde(rename = "gcAlert")]
-    pub gc_alert: bool,
-    pub quarantines: Vec<serde_json::Value>,
-    #[serde(rename = "pendingR2Deletes")]
-    pub pending_r2_deletes: u64,
-    #[serde(default, rename = "retentionN")]
-    pub retention_n: u8,
-    #[serde(default, rename = "retentionMigrationPending")]
-    pub retention_migration_pending: bool,
-    #[serde(default, rename = "registryIncomplete")]
-    pub registry_incomplete: Vec<String>,
-    #[serde(default, rename = "retirementDeletesPending")]
-    pub retirement_deletes_pending: u64,
-    #[serde(default, rename = "retirementEligible")]
-    pub retirement_eligible: u64,
-    #[serde(default, rename = "retirementQuarantined")]
-    pub retirement_quarantined: u64,
-}
-
-#[derive(Debug, Clone, serde::Deserialize)]
-#[allow(dead_code)]
-pub struct RegistryProjectionEntry {
-    pub device: String,
-    pub rank: u64,
-    #[serde(rename = "manifestId")]
-    pub manifest_id: String,
-    #[serde(rename = "parentManifest")]
-    pub parent_manifest: String,
-    pub state: String,
-    #[serde(rename = "closureBytes")]
-    pub closure_bytes: u64,
-    #[serde(rename = "registeredAtMs")]
-    pub registered_at_ms: u64,
-    #[serde(rename = "quarantinedAtMs")]
-    pub quarantined_at_ms: Option<u64>,
-    #[serde(rename = "qPlanDigest")]
-    pub q_plan_digest: Option<String>,
-    #[serde(rename = "deleteCompletion")]
-    pub delete_completion: Option<u32>,
-    #[serde(rename = "registryGeneration")]
-    pub registry_generation: u64,
-}
-
-#[derive(Debug, Clone, serde::Deserialize)]
-pub struct RegistryProjectionPage {
-    pub entries: Vec<RegistryProjectionEntry>,
-    #[serde(rename = "nextRank")]
-    pub next_rank: Option<u64>,
-}
-
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
-pub struct GcSnapshotHead {
-    #[serde(rename = "objectId")]
-    pub object_id: String,
-    #[serde(rename = "commitHash")]
-    pub commit_hash: String,
-    #[serde(rename = "keyEpoch")]
-    pub key_epoch: u32,
-    #[serde(rename = "encodingId")]
-    pub encoding_id: u8,
-}
-
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
-pub struct GcSnapshotRow {
-    #[serde(rename = "objectId")]
-    pub object_id: String,
-    #[serde(rename = "type")]
-    pub object_type: u8,
-    pub state: String,
-    #[serde(rename = "wireBytes")]
-    pub wire_bytes: u64,
-    #[serde(rename = "uploadSeq")]
-    pub upload_seq: u64,
-    #[serde(rename = "gcProtected")]
-    pub gc_protected: bool,
-    #[serde(rename = "qPlanDigest")]
-    pub q_plan_digest: Option<String>,
-    #[serde(rename = "quarantinedAtMs")]
-    pub quarantined_at_ms: Option<u64>,
-    #[serde(rename = "deleteNotBefore")]
-    pub delete_not_before_ms: Option<u64>,
-}
-
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
-pub struct GcSnapshotPage {
-    #[serde(rename = "pinGeneration")]
-    pub pin_generation: u64,
-    #[serde(rename = "gcProtectionGeneration")]
-    pub gc_protection_generation: u64,
-    #[serde(rename = "sessionProtectionGeneration", default)]
-    pub session_protection_generation: u64,
-    #[serde(rename = "sweepEpoch")]
-    pub sweep_epoch: u64,
-    #[serde(rename = "inventoryCutoff")]
-    pub inventory_cutoff: u64,
-    #[serde(rename = "serverNowMs")]
-    pub server_now_ms: u64,
-    pub heads: std::collections::BTreeMap<String, GcSnapshotHead>,
-    pub rows: Vec<GcSnapshotRow>,
-    #[serde(rename = "nextCursor")]
-    pub next_cursor: Option<String>,
-    pub terminal: bool,
-    #[serde(rename = "totalCount")]
-    pub total_count: u64,
-    #[serde(rename = "pageDigest")]
-    pub page_digest: String,
-    #[serde(rename = "snapshotDigest")]
-    pub snapshot_digest: String,
-}
-
-pub fn verify_gc_page_digest(previous: [u8; 32], page: &GcSnapshotPage) -> bool {
-    let mut material = Vec::new();
-    material.extend_from_slice(b"engram/gc-snapshot-page");
-    material.extend_from_slice(&previous);
-    for row in &page.rows {
-        let Some(object_id) = hex_to_array(&row.object_id) else {
-            return false;
-        };
-        material.extend_from_slice(&object_id);
-        material.push(row.object_type);
-        material.extend_from_slice(&row.wire_bytes.to_le_bytes());
-        material.extend_from_slice(&row.upload_seq.to_le_bytes());
-        material.push(u8::from(row.gc_protected));
-    }
-    hex(blake3::hash(&material).as_bytes()) == page.page_digest
-}
-
 const RESTORE_PIN_TTL_MS: u64 = 60 * 60 * 1000;
 const RESTORE_PIN_RENEW_AFTER_MS: u64 = RESTORE_PIN_TTL_MS * 2 / 3;
 
@@ -461,10 +377,9 @@ fn restore_pin_renew_due(last: Option<std::time::Instant>, now: std::time::Insta
 pub struct CloudRestorePin {
     target: CloudTarget,
     account_id: [u8; 16],
-    device_seed: [u8; 32],
-    control_head: [u8; 32],
+    device: [u8; 16],
+    rank: u64,
     pin_id: [u8; 16],
-    object_ids: Vec<[u8; 16]>,
     /// Monotonic renewal bookkeeping; wall-clock rollback must not delay
     /// renewal of an active restore pin.
     last_renewed: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
@@ -477,9 +392,6 @@ pub struct CloudRestorePin {
 #[derive(Clone)]
 pub struct WireRefOwned {
     pub object_id: [u8; 16],
-    pub commit_hash: [u8; 32],
-    pub key_epoch: u32,
-    pub encoding_id: u8,
 }
 
 pub struct PublishArgs<'a> {
@@ -510,14 +422,14 @@ pub fn publish_blocking(
 impl CloudTarget {
     /// PUT the recovery wrapper at its locator. Repeating the same bytes is
     /// idempotent, while conflicting bytes at that locator are refused. This
-    /// route accepts a minted worker token; bootstrap callers without one still
-    /// fall back to the JWT.
+    /// bootstrap route uses the account JWT explicitly; `bearer()` never falls
+    /// back to that credential for normal device operations.
     pub fn put_wrapper(&self, locator: &[u8; 32], wire: &[u8]) -> Result<(), CloudError> {
         let url = format!("{}/wrapper/{}", self.base_url, hex(locator));
         let mut req = self
             .client()
             .put(&url)
-            .bearer_auth(self.bearer())
+            .bearer_auth(&self.jwt)
             .body(wire.to_vec());
         if let Some(att) = &self.attestation {
             req = req.header("x-engram-enable-attestation", att);
@@ -537,7 +449,7 @@ impl CloudTarget {
         let resp = self
             .client()
             .get(&url)
-            .bearer_auth(self.bearer())
+            .bearer_auth(&self.jwt)
             .send()
             .map_err(|e| CloudError::Http(e.to_string()))?;
         match resp.status().as_u16() {
@@ -552,21 +464,31 @@ impl CloudTarget {
     }
 
     /// GET the account state view (heads, control head, quota).
-    /// The account's current generation from /state (bumped by
-    /// DO_RESEED). Every signed op must carry it — a stale generation
-    /// is rejected by the executor fence (REQ-2A-7b). Absent field ⇒ 0
-    /// (a fresh account before any reseed).
+    /// The account generation reported by the v2 `/state` family. Missing or
+    /// out-of-range data is a protocol error rather than a fabricated zero.
     pub fn current_generation(&self, account_id: &[u8; 16]) -> Result<u32, CloudError> {
         let state = self.get_state(account_id)?;
-        Ok(state["generation"].as_u64().unwrap_or(0) as u32)
+        state
+            .get("account_generation")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or_else(|| {
+                CloudError::Http("state response has no valid account_generation".into())
+            })
     }
 
     pub fn get_state(&self, account_id: &[u8; 16]) -> Result<serde_json::Value, CloudError> {
         let url = format!("{}/account/{}/state", self.base_url, hex(account_id));
-        let resp = self
-            .client()
-            .get(&url)
-            .bearer_auth(self.bearer())
+        let mut request = self.client().get(&url).bearer_auth(self.bearer());
+        let pseudonym = self
+            .mint_creds
+            .lock()
+            .map_err(|_| CloudError::Http("worker mint credential cache poisoned".into()))?
+            .as_ref()
+            .map(|creds| creds.device_pseudonym)
+            .ok_or_else(|| CloudError::Http("/state requires minted device credentials".into()))?;
+        request = request.header("x-engram-device-pseudonym", hex(&pseudonym));
+        let resp = request
             .send()
             .map_err(|e| CloudError::Http(e.to_string()))?;
         let status = resp.status().as_u16();
@@ -575,220 +497,10 @@ impl CloudTarget {
             self.maybe_discard_stale_token(status, &text);
             return Err(CloudError::Rejected(status, text));
         }
-        let text = resp.text().unwrap_or_default();
+        let text = resp
+            .text()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
         serde_json::from_str(&text).map_err(|e| CloudError::Http(format!("bad json: {e}")))
-    }
-
-    pub fn gc_status(&self) -> Result<GcStatus, CloudError> {
-        let account = self.jwt_account_id()?;
-        let value = self.get_state(&account)?;
-        serde_json::from_value(value)
-            .map_err(|error| CloudError::Http(format!("bad GC status: {error}")))
-    }
-
-    /// Read the authenticated, bounded registry projection used by the
-    /// retention sweeper. This endpoint deliberately does not expose generic
-    /// GC inventory candidates; the account DO remains the execution-time
-    /// authority for every selected entry.
-    pub fn registry_projection(
-        &self,
-        account_id: [u8; 16],
-        device: [u8; 16],
-        after_rank: Option<u64>,
-        limit: usize,
-    ) -> Result<RegistryProjectionPage, CloudError> {
-        let mut url = format!(
-            "{}/account/{}/registry-projection?device={}",
-            self.base_url,
-            hex(&account_id),
-            hex(&device)
-        );
-        if let Some(after) = after_rank {
-            url.push_str(&format!("&after={after}"));
-        }
-        url.push_str(&format!("&limit={}", limit.max(1)));
-        let response = self
-            .client()
-            .get(url)
-            .bearer_auth(self.bearer())
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            let text = error_body(response);
-            self.maybe_discard_stale_token(status, &text);
-            return Err(CloudError::Rejected(status, text));
-        }
-        let text = response.text().unwrap_or_default();
-        serde_json::from_str(&text)
-            .map_err(|error| CloudError::Http(format!("bad registry projection: {error}")))
-    }
-
-    pub fn gc_snapshot(
-        &self,
-        account_id: [u8; 16],
-        lease_id: [u8; 16],
-        cursor: Option<[u8; 16]>,
-        previous_page_digest: [u8; 32],
-    ) -> Result<GcSnapshotPage, CloudError> {
-        self.gc_snapshot_request(account_id, Some(lease_id), cursor, previous_page_digest)
-    }
-
-    pub fn gc_preview(
-        &self,
-        account_id: [u8; 16],
-        cursor: Option<[u8; 16]>,
-        previous_page_digest: [u8; 32],
-    ) -> Result<GcSnapshotPage, CloudError> {
-        self.gc_snapshot_request(account_id, None, cursor, previous_page_digest)
-    }
-
-    fn gc_snapshot_request(
-        &self,
-        account_id: [u8; 16],
-        lease_id: Option<[u8; 16]>,
-        cursor: Option<[u8; 16]>,
-        previous_page_digest: [u8; 32],
-    ) -> Result<GcSnapshotPage, CloudError> {
-        let mut url = format!(
-            "{}/account/{}/{}?previousDigest={}",
-            self.base_url,
-            hex(&account_id),
-            if lease_id.is_some() {
-                "gc-snapshot"
-            } else {
-                "gc-preview"
-            },
-            hex(&previous_page_digest),
-        );
-        if let Some(lease_id) = lease_id {
-            url.push_str(&format!("&lease={}", hex(&lease_id)));
-        }
-        if let Some(cursor) = cursor {
-            url.push_str(&format!("&cursor={}", hex(&cursor)));
-        }
-        let response = self
-            .client()
-            .get(url)
-            .bearer_auth(self.bearer())
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
-        }
-        let text = response.text().unwrap_or_default();
-        serde_json::from_str(&text)
-            .map_err(|error| CloudError::Http(format!("bad GC snapshot: {error}")))
-    }
-
-    pub fn gc_plan_status(
-        &self,
-        account_id: [u8; 16],
-        digest: [u8; 32],
-    ) -> Result<serde_json::Value, CloudError> {
-        let url = format!(
-            "{}/account/{}/gc-plan-status/{}",
-            self.base_url,
-            hex(&account_id),
-            hex(&digest)
-        );
-        let response = self
-            .client()
-            .get(url)
-            .bearer_auth(self.bearer())
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
-        }
-        let text = response.text().unwrap_or_default();
-        serde_json::from_str(&text)
-            .map_err(|error| CloudError::Http(format!("bad GC plan status: {error}")))
-    }
-
-    pub fn gc_plan_preimage(
-        &self,
-        account_id: [u8; 16],
-        digest: [u8; 32],
-        body: &[u8],
-    ) -> Result<(), CloudError> {
-        let url = format!(
-            "{}/account/{}/gc-plan-preimage/{}",
-            self.base_url,
-            hex(&account_id),
-            hex(&digest)
-        );
-        let response = self
-            .client()
-            .put(url)
-            .bearer_auth(self.bearer())
-            .body(body.to_vec())
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
-        }
-        Ok(())
-    }
-
-    #[allow(dead_code)]
-    pub fn manifest_retire_preimage(
-        &self,
-        account_id: [u8; 16],
-        digest: [u8; 32],
-        body: &[u8],
-    ) -> Result<(), CloudError> {
-        let url = format!(
-            "{}/account/{}/manifest-retire-preimage/{}",
-            self.base_url,
-            hex(&account_id),
-            hex(&digest)
-        );
-        let response = self
-            .client()
-            .put(url)
-            .bearer_auth(self.bearer())
-            .body(body.to_vec())
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
-        }
-        Ok(())
-    }
-
-    pub fn gc_delete_drain(&self, account_id: [u8; 16]) -> Result<serde_json::Value, CloudError> {
-        let url = format!("{}/account/{}/gc-delete", self.base_url, hex(&account_id));
-        let response = self
-            .client()
-            .post(url)
-            .bearer_auth(&self.jwt)
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
-        }
-        let text = response.text().unwrap_or_default();
-        serde_json::from_str(&text)
-            .map_err(|error| CloudError::Http(format!("bad GC delete response: {error}")))
-    }
-
-    fn gc_context(
-        &self,
-        account_id: [u8; 16],
-        control_head: [u8; 32],
-    ) -> Result<OpContext, CloudError> {
-        Ok(OpContext {
-            account_id,
-            control_head,
-            account_generation: self.current_generation(&account_id)?,
-            expiry_do_ms: now_ms().saturating_add(120_000),
-        })
     }
 
     fn nonce() -> [u8; 24] {
@@ -797,384 +509,183 @@ impl CloudTarget {
         nonce
     }
 
-    pub fn gc_lease_acquire(
-        &self,
-        account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
-        lease_id: [u8; 16],
-    ) -> Result<(u64, u64), CloudError> {
-        let context = self.gc_context(account_id, control_head)?;
-        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-        let body = client_ops::lease_acquire(&key, &context, lease_id, Self::nonce());
-        let response = self.post_op(&account_id, body)?;
-        Ok((
-            response["sweepEpoch"]
-                .as_u64()
-                .ok_or_else(|| CloudError::Http("lease response has no sweep epoch".into()))?,
-            response["inventoryCutoff"]
-                .as_u64()
-                .ok_or_else(|| CloudError::Http("lease response has no inventory cutoff".into()))?,
-        ))
-    }
-
-    pub fn gc_lease_renew(
-        &self,
-        account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
-        lease_id: [u8; 16],
-    ) -> Result<(), CloudError> {
-        let context = self.gc_context(account_id, control_head)?;
-        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-        self.post_op(
-            &account_id,
-            client_ops::lease_renew(&key, &context, lease_id, Self::nonce()),
-        )?;
-        Ok(())
-    }
-
-    pub fn gc_lease_release(
-        &self,
-        account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
-        lease_id: [u8; 16],
-    ) -> Result<(), CloudError> {
-        let context = self.gc_context(account_id, control_head)?;
-        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-        self.post_op(
-            &account_id,
-            client_ops::lease_release(&key, &context, lease_id, Self::nonce()),
-        )?;
-        Ok(())
-    }
-
-    /// Append a signed record to the account's control chain.
-    ///
-    /// PRECONDITION OF USING THIS FUNCTION: the caller MUST reconcile its
-    /// persisted control head — `sync_chain` — before returning from the
-    /// enclosing operation, ON EVERY PATH INCLUDING ERROR PATHS, and
-    /// including the path where this call itself reports failure. A lost
-    /// response is indistinguishable from a refusal and the record may be
-    /// durable either way, so any outcome other than a proven-not-applied is
-    /// a possible mutation.
-    ///
-    /// The reason is that this is not an ordinary fallible call. It mutates
-    /// durable server state, and signed requests bind the control head by
-    /// EQUALITY, so a caller that returns holding the pre-append head can no
-    /// longer mint a worker token — while `sync_chain`, the only way to learn
-    /// the new head, is itself bearer-gated. That is a fence whose recovery
-    /// path is gated by the fence: no module-side code can escape it, and
-    /// only a fresh account JWT can. It took production dark on 2026-07-26
-    /// when a retirement submit was refused after this call had succeeded.
-    ///
-    /// Reconcile before the branch rather than inside an error arm, so that
-    /// adding a further outcome cannot forget to do it.
-    pub fn gc_append_control_record(
-        &self,
-        account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
-        record_wire: Vec<u8>,
-    ) -> Result<serde_json::Value, CloudError> {
-        let context = self.gc_context(account_id, control_head)?;
-        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-        self.post_op(
-            &account_id,
-            client_ops::control_append(&key, &context, record_wire, Self::nonce()),
-        )
-    }
-
-    pub fn gc_plan_submit(
-        &self,
-        account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
-        plan: &engram_core::cloud::gateway::GcPlan,
-    ) -> Result<serde_json::Value, CloudError> {
-        let context = self.gc_context(account_id, control_head)?;
-        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-        self.post_op(
-            &account_id,
-            client_ops::gc_plan(&key, &context, plan, Self::nonce())
-                .map_err(|error| CloudError::Http(format!("invalid GC plan: {error:?}")))?,
-        )
-    }
-
-    #[allow(dead_code, clippy::too_many_arguments)]
-    pub fn manifest_retire_submit(
-        &self,
-        account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
-        phase: u8,
-        lease_id: [u8; 16],
-        sweep_epoch: u64,
-        inventory_cutoff: u64,
-        chain_seq: u64,
-        chain_parent: [u8; 32],
-        q_plan_digest: [u8; 32],
-        candidates: &[engram_core::client_ops::RetireClaimCandidate],
-    ) -> Result<serde_json::Value, CloudError> {
-        let context = self.gc_context(account_id, control_head)?;
-        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-        let body = engram_core::client_ops::manifest_retire(
-            &key,
-            &context,
-            phase,
-            lease_id,
-            sweep_epoch,
-            inventory_cutoff,
-            chain_seq,
-            chain_parent,
-            q_plan_digest,
-            candidates,
-            Self::nonce(),
-        )
-        .map_err(|error| CloudError::Http(format!("invalid retirement claim: {error:?}")))?;
-        self.post_op(&account_id, body)
-    }
-
-    #[allow(dead_code)]
-    pub fn manifest_rescue(
-        &self,
-        account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
-        device: [u8; 16],
-        rank: u64,
-        manifest_id: [u8; 16],
-    ) -> Result<serde_json::Value, CloudError> {
-        let context = self.gc_context(account_id, control_head)?;
-        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-        self.post_op(
-            &account_id,
-            engram_core::client_ops::manifest_rescue(
-                &key,
-                &context,
-                device,
-                rank,
-                manifest_id,
-                Self::nonce(),
-            ),
-        )
-    }
-
-    #[allow(dead_code)]
     pub fn retention_set(
         &self,
         account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
-        retention_n: u8,
+        _device_seed: [u8; 32],
+        _control_head: [u8; 32],
+        keep_last_n: u64,
     ) -> Result<serde_json::Value, CloudError> {
-        let context = self.gc_context(account_id, control_head)?;
-        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-        self.post_op(
-            &account_id,
-            engram_core::client_ops::retention_policy_set(
-                &key,
-                &context,
-                retention_n,
-                Self::nonce(),
-            ),
-        )
-    }
-
-    pub fn register_historical(
-        &self,
-        account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
-        device: [u8; 16],
-        entries: &[engram_core::client_ops::HistoricalEntry],
-    ) -> Result<serde_json::Value, CloudError> {
-        let context = self.gc_context(account_id, control_head)?;
-        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-        self.post_op(
-            &account_id,
-            engram_core::client_ops::register_historical(
-                &key,
-                &context,
-                device,
-                entries,
-                Self::nonce(),
-            ),
-        )
-    }
-
-    pub fn registration_complete(
-        &self,
-        account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
-        device: [u8; 16],
-    ) -> Result<serde_json::Value, CloudError> {
-        let context = self.gc_context(account_id, control_head)?;
-        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-        self.post_op(
-            &account_id,
-            engram_core::client_ops::registration_complete(&key, &context, device, Self::nonce()),
-        )
-    }
-
-    #[allow(dead_code)]
-    pub fn migration_exclude(
-        &self,
-        account_id: [u8; 16],
-        recovery_seed: [u8; 32],
-        control_head: [u8; 32],
-        device: [u8; 16],
-    ) -> Result<serde_json::Value, CloudError> {
-        let context = self.gc_context(account_id, control_head)?;
-        let key = ed25519_dalek::SigningKey::from_bytes(&recovery_seed);
-        self.post_op(
-            &account_id,
-            engram_core::client_ops::migration_exclude(&key, &context, device, Self::nonce()),
-        )
-    }
-
-    fn jwt_account_id(&self) -> Result<[u8; 16], CloudError> {
-        let credential = self
-            .token
-            .lock()
-            .expect("worker token mutex")
-            .as_ref()
-            .map(|state| state.token.clone())
-            .unwrap_or_else(|| self.jwt.clone());
-        let payload = credential
-            .split('.')
-            .nth(1)
-            .ok_or_else(|| CloudError::Http("JWT payload missing".into()))?;
-        let decoded = base64url_decode(payload)
-            .ok_or_else(|| CloudError::Http("JWT payload malformed".into()))?;
-        let value: serde_json::Value = serde_json::from_slice(&decoded)
-            .map_err(|error| CloudError::Http(format!("JWT payload: {error}")))?;
-        let subject = value["sub"]
-            .as_str()
-            .ok_or_else(|| CloudError::Http("JWT subject missing".into()))?;
-        // Prod subs are CKCRED account ULIDs; the dev fixture minted hex.
-        // Both decode to the same 16 account-id bytes.
-        if let Some(bytes) = engram_core::ulid::decode(subject) {
-            return Ok(bytes);
+        if keep_last_n == 0 {
+            return Err(CloudError::Http(
+                "retention policy requires keepLastN >= 1".into(),
+            ));
         }
-        hex_to_array(subject)
-            .ok_or_else(|| CloudError::Http("JWT subject is not an account id".into()))
+        let body = serde_json::to_vec(&serde_json::json!({
+            "operation": "retention_policy_set",
+            "keep_generations": keep_last_n,
+            "keep_days": null,
+        }))
+        .map_err(|error| CloudError::Http(error.to_string()))?;
+        let mutation = self.post_family_with_account_jwt(&account_id, "lifecycle", body, None);
+        let state = self.get_state(&account_id);
+        match state {
+            Ok(state)
+                if state
+                    .get("retention_keep_generations")
+                    .and_then(serde_json::Value::as_u64)
+                    == Some(keep_last_n)
+                    && state
+                        .get("retention_keep_days")
+                        .is_some_and(serde_json::Value::is_null) =>
+            {
+                Ok(serde_json::json!({ "applied": true }))
+            }
+            Ok(_) if mutation.is_ok() => Err(CloudError::Http(
+                "retention policy mutation was not confirmed by /state".into(),
+            )),
+            Ok(_) => Err(mutation.unwrap_err()),
+            Err(readback) => match mutation {
+                Ok(_) => Err(readback),
+                Err(error) => Err(CloudError::Http(format!(
+                    "retention policy failed ({error:?}) and /state readback failed ({readback:?})"
+                ))),
+            },
+        }
     }
 
-    /// GET the control chain from a seq (length-prefixed wire records;
-    /// the caller re-verifies every record — zero server trust).
+    /// Read every bounded `/chain` page, following only the opaque cursor the
+    /// worker returns. Each record remains length-prefixed and is re-verified by
+    /// the caller before any control root is persisted.
     pub fn get_chain(
         &self,
         account_id: &[u8; 16],
         from_seq: u64,
     ) -> Result<Vec<Vec<u8>>, CloudError> {
-        let url = format!(
-            "{}/account/{}/chain?from={from_seq}",
-            self.base_url,
-            hex(account_id)
-        );
-        let resp = self
-            .client()
-            .get(&url)
-            .bearer_auth(self.bearer())
-            .send()
-            .map_err(|e| CloudError::Http(e.to_string()))?;
-        let status = resp.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(resp)));
-        }
-        if resp
-            .headers()
-            .get("x-engram-gc-alert")
-            .is_some_and(|value| value == "true")
-        {
-            let count = resp
-                .headers()
-                .get("x-engram-quarantine-count")
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or("unknown");
-            eprintln!(
-                "engram GC alert: {count} quarantined object(s); run backup.status for details"
-            );
-        }
-        let body = resp.bytes().map_err(|e| CloudError::Http(e.to_string()))?;
+        let mut cursor: Option<String> = None;
         let mut records = Vec::new();
-        let mut at = 0usize;
-        while at + 4 <= body.len() {
-            let len = u32::from_le_bytes(body[at..at + 4].try_into().unwrap()) as usize;
-            at += 4;
-            if at + len > body.len() {
-                return Err(CloudError::Http("truncated chain response".into()));
+        loop {
+            let mut url = format!(
+                "{}/account/{}/chain?from={from_seq}",
+                self.base_url,
+                hex(account_id)
+            );
+            if let Some(value) = &cursor {
+                url.push_str("&cursor=");
+                url.push_str(value);
             }
-            records.push(body[at..at + len].to_vec());
-            at += len;
+            let response = self
+                .client()
+                .get(url)
+                .bearer_auth(self.bearer())
+                .send()
+                .map_err(|error| CloudError::Http(error.to_string()))?;
+            let status = response.status().as_u16();
+            if status != 200 {
+                return Err(CloudError::Rejected(status, error_body(response)));
+            }
+            let next = response
+                .headers()
+                .get("x-engram-next-cursor")
+                .map(|value| {
+                    value
+                        .to_str()
+                        .map(str::to_owned)
+                        .map_err(|_| CloudError::Http("invalid chain cursor header".into()))
+                })
+                .transpose()?;
+            if next.is_some() && next == cursor {
+                return Err(CloudError::Http("chain cursor did not advance".into()));
+            }
+            let body = response
+                .bytes()
+                .map_err(|error| CloudError::Http(error.to_string()))?;
+            let mut at = 0usize;
+            while at + 4 <= body.len() {
+                let len = u32::from_le_bytes(
+                    body[at..at + 4]
+                        .try_into()
+                        .map_err(|_| CloudError::Http("malformed chain length".into()))?,
+                ) as usize;
+                at += 4;
+                let end = at
+                    .checked_add(len)
+                    .filter(|end| *end <= body.len())
+                    .ok_or_else(|| CloudError::Http("truncated chain response".into()))?;
+                records.push(body[at..end].to_vec());
+                at = end;
+            }
+            if at != body.len() {
+                return Err(CloudError::Http("trailing bytes in chain response".into()));
+            }
+            match next {
+                Some(next) => cursor = Some(next),
+                None => return Ok(records),
+            }
         }
-        if at != body.len() {
-            return Err(CloudError::Http("trailing bytes in chain response".into()));
-        }
-        Ok(records)
     }
 
-    /// Append one control record (the RECOVERY_RESET path signs the
-    /// envelope with the recovery-authority key — the gateway's typed
-    /// bootstrap exception).
-    /// Submit the terminal account purge request.  The caller has already
-    /// checked the human confirmation phrase; the signed wire uses the
-    /// gateway's fixed internal body.
     pub fn purge_request(
         &self,
         account_id: [u8; 16],
-        signer: &ed25519_dalek::SigningKey,
-        control_head: [u8; 32],
+        _signer: &ed25519_dalek::SigningKey,
     ) -> Result<serde_json::Value, CloudError> {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| CloudError::Http(e.to_string()))?
-            .as_millis() as u64;
-        let ctx = OpContext {
-            account_id,
-            control_head,
-            account_generation: self.current_generation(&account_id)?,
-            expiry_do_ms: now_ms.saturating_add(120_000),
-        };
-        let mut nonce = [0u8; 24];
-        getrandom::getrandom(&mut nonce).map_err(|e| CloudError::Http(e.to_string()))?;
-        self.post_op_with_account_jwt(
-            &account_id,
-            client_ops::account_purge_request(signer, &ctx, nonce),
-        )
+        let body = serde_json::to_vec(&serde_json::json!({
+            "operation": "purge_request",
+        }))
+        .map_err(|error| CloudError::Http(error.to_string()))?;
+        let mutation = self.post_family_with_account_jwt(&account_id, "lifecycle", body, None);
+        let state = self.get_state(&account_id);
+        match state {
+            Ok(state)
+                if state.get("purging").and_then(serde_json::Value::as_bool) == Some(true) =>
+            {
+                Ok(serde_json::json!({ "applied": true }))
+            }
+            Ok(_) if mutation.is_ok() => Err(CloudError::Http(
+                "purge request was not confirmed by /state".into(),
+            )),
+            Ok(_) => Err(mutation.unwrap_err()),
+            Err(readback) => match mutation {
+                Ok(_) => Err(readback),
+                Err(error) => Err(CloudError::Http(format!(
+                    "purge request failed ({error:?}) and /state readback failed ({readback:?})"
+                ))),
+            },
+        }
     }
 
-    /// Set the account's data quota (arm-(a) bridge primitive). Like
-    /// purge, this is worker-token-refused, so it rides the account JWT
-    /// (an interactive admin capability, not an unattended one). The
-    /// gateway enforces the monotonic floor (a lower below current
-    /// `used_bytes` is refused).
     pub fn quota_adjust(
         &self,
         account_id: [u8; 16],
-        signer: &ed25519_dalek::SigningKey,
-        control_head: [u8; 32],
+        _signer: &ed25519_dalek::SigningKey,
         new_quota_bytes: u64,
     ) -> Result<serde_json::Value, CloudError> {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| CloudError::Http(e.to_string()))?
-            .as_millis() as u64;
-        let ctx = OpContext {
-            account_id,
-            control_head,
-            account_generation: self.current_generation(&account_id)?,
-            expiry_do_ms: now_ms.saturating_add(120_000),
-        };
-        let mut nonce = [0u8; 24];
-        getrandom::getrandom(&mut nonce).map_err(|e| CloudError::Http(e.to_string()))?;
-        self.post_op_with_account_jwt(
-            &account_id,
-            client_ops::quota_adjust(signer, &ctx, new_quota_bytes, nonce),
-        )
+        let body = serde_json::to_vec(&serde_json::json!({
+            "operation": "quota_set",
+            "quota_bytes": new_quota_bytes,
+        }))
+        .map_err(|error| CloudError::Http(error.to_string()))?;
+        let mutation = self.post_family_with_account_jwt(&account_id, "lifecycle", body, None);
+        let state = self.get_state(&account_id);
+        match state {
+            Ok(state)
+                if state.get("quota_bytes").and_then(serde_json::Value::as_u64)
+                    == Some(new_quota_bytes) =>
+            {
+                Ok(serde_json::json!({ "applied": true }))
+            }
+            Ok(_) if mutation.is_ok() => Err(CloudError::Http(
+                "quota mutation was not confirmed by /state".into(),
+            )),
+            Ok(_) => Err(mutation.unwrap_err()),
+            Err(readback) => match mutation {
+                Ok(_) => Err(readback),
+                Err(error) => Err(CloudError::Http(format!(
+                    "quota mutation failed ({error:?}) and /state readback failed ({readback:?})"
+                ))),
+            },
+        }
     }
 
     /// Start or resume the Worker-side deletion job.  The current Worker
@@ -1263,155 +774,155 @@ impl CloudTarget {
         let mut v = [0u8; 24];
         getrandom::getrandom(&mut v).expect("OS CSPRNG");
         let body = client_ops::control_append(signer, &ctx, record_wire, v);
-        self.post_op(&account_id, body)
+        self.post_family(&account_id, "roster", body)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn restore_pin_op(
         &self,
         account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
-        pin_id: [u8; 16],
-        ttl_ms: u64,
-        object_ids: &[[u8; 16]],
-        renew: bool,
+        request: &serde_json::Value,
     ) -> Result<(), CloudError> {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        let context = OpContext {
-            account_id,
-            control_head,
-            account_generation: self.current_generation(&account_id)?,
-            expiry_do_ms: now_ms + 120_000,
-        };
-        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-        let mut nonce = [0u8; 24];
-        getrandom::getrandom(&mut nonce).expect("OS CSPRNG");
-        let body = if renew {
-            client_ops::restore_pin_renew(&key, &context, pin_id, ttl_ms, object_ids, nonce)
-        } else {
-            client_ops::restore_pin_set(&key, &context, pin_id, ttl_ms, object_ids, nonce)
-        };
-        self.post_op(&account_id, body)?;
+        let pseudonym = self
+            .mint_creds
+            .lock()
+            .map_err(|_| CloudError::Http("worker mint credential cache poisoned".into()))?
+            .as_ref()
+            .map(|creds| creds.device_pseudonym)
+            .ok_or_else(|| {
+                CloudError::Http("/restore requires minted device credentials".into())
+            })?;
+        let wire =
+            serde_json::to_vec(request).map_err(|error| CloudError::Http(error.to_string()))?;
+        let response = self
+            .client()
+            .post(format!(
+                "{}/account/{}/restore",
+                self.base_url,
+                hex(&account_id)
+            ))
+            .bearer_auth(self.bearer())
+            .header("content-type", "application/json")
+            .header("x-engram-device-pseudonym", hex(&pseudonym))
+            .body(wire)
+            .send()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(CloudError::Rejected(status, error_body(response)));
+        }
         Ok(())
     }
 
     pub fn restore_pin_set(
         &self,
         account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
         pin_id: [u8; 16],
-        ttl_ms: u64,
-        object_ids: &[[u8; 16]],
+        device: [u8; 16],
+        rank: u64,
+        expires_at: u64,
     ) -> Result<(), CloudError> {
         self.restore_pin_op(
             account_id,
-            device_seed,
-            control_head,
-            pin_id,
-            ttl_ms,
-            object_ids,
-            false,
+            &serde_json::json!({
+                "operation": "pin_set",
+                "pin_id": pin_id,
+                "device": device,
+                "rank": rank,
+                "expires_at": expires_at,
+            }),
         )
     }
 
     pub fn restore_pin_renew(
         &self,
         account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
         pin_id: [u8; 16],
-        ttl_ms: u64,
-        object_ids: &[[u8; 16]],
+        expires_at: u64,
     ) -> Result<(), CloudError> {
         self.restore_pin_op(
             account_id,
-            device_seed,
-            control_head,
-            pin_id,
-            ttl_ms,
-            object_ids,
-            true,
+            &serde_json::json!({
+                "operation": "pin_renew",
+                "pin_id": pin_id,
+                "expires_at": expires_at,
+            }),
         )
     }
 
     pub fn restore_pin_release(
         &self,
         account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
         pin_id: [u8; 16],
     ) -> Result<(), CloudError> {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        let context = OpContext {
+        self.restore_pin_op(
             account_id,
-            control_head,
-            account_generation: self.current_generation(&account_id)?,
-            expiry_do_ms: now_ms + 120_000,
-        };
-        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-        let mut nonce = [0u8; 24];
-        getrandom::getrandom(&mut nonce).expect("OS CSPRNG");
-        let body = client_ops::restore_pin_release(&key, &context, pin_id, nonce);
-        self.post_op(&account_id, body)?;
-        Ok(())
-    }
-
-    pub fn gc_unquarantine(
-        &self,
-        account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
-        object_ids: &[[u8; 16]],
-    ) -> Result<(), CloudError> {
-        self.gc_unquarantine_head(account_id, device_seed, control_head, object_ids)
-            .map(|_| ())
-    }
-
-    pub fn gc_unquarantine_head(
-        &self,
-        account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
-        object_ids: &[[u8; 16]],
-    ) -> Result<[u8; 32], CloudError> {
-        let context = self.gc_context(account_id, control_head)?;
-        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-        let response = self.post_op(
-            &account_id,
-            client_ops::gc_unquarantine(&key, &context, object_ids, Self::nonce()),
-        )?;
-        response["head"]
-            .as_str()
-            .and_then(hex_to_32)
-            .ok_or_else(|| CloudError::Http("rescue response has no current head".into()))
+            &serde_json::json!({
+                "operation": "pin_release",
+                "pin_id": pin_id,
+            }),
+        )
     }
 
     pub fn session_roots_attest(
         &self,
         account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
-        roots: Vec<u8>,
+        session_ref: [u8; 16],
+        device: [u8; 16],
+        roots: Vec<[u8; 16]>,
     ) -> Result<serde_json::Value, CloudError> {
-        let context = OpContext {
+        if roots.is_empty() {
+            return Err(CloudError::Http(
+                "session roots attest refuses an empty protection set".into(),
+            ));
+        }
+        self.session_request(
             account_id,
-            control_head,
-            account_generation: self.current_generation(&account_id)?,
-            expiry_do_ms: now_ms().saturating_add(120_000),
-        };
-        let key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-        self.post_op(
-            &account_id,
-            client_ops::session_roots_attest(&key, &context, roots, Self::nonce()),
+            &serde_json::json!({
+                "operation": "session_roots_attest",
+                "session_ref": session_ref,
+                "device": device,
+                "roots": roots,
+            }),
         )
+    }
+
+    pub fn session_request(
+        &self,
+        account_id: [u8; 16],
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, CloudError> {
+        let pseudonym = self
+            .mint_creds
+            .lock()
+            .map_err(|_| CloudError::Http("worker mint credential cache poisoned".into()))?
+            .as_ref()
+            .map(|creds| creds.device_pseudonym)
+            .ok_or_else(|| {
+                CloudError::Http("/session requires minted device credentials".into())
+            })?;
+        let wire = serde_json::to_vec(body).map_err(|error| CloudError::Http(error.to_string()))?;
+        let response = self
+            .client()
+            .post(format!(
+                "{}/account/{}/session",
+                self.base_url,
+                hex(&account_id)
+            ))
+            .bearer_auth(self.bearer())
+            .header("content-type", "application/json")
+            .header("x-engram-device-pseudonym", hex(&pseudonym))
+            .body(wire)
+            .send()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(CloudError::Rejected(status, error_body(response)));
+        }
+        let text = response
+            .text()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        serde_json::from_str(&text)
+            .map_err(|error| CloudError::Http(format!("bad session response: {error}")))
     }
 
     pub fn session_register(
@@ -1509,40 +1020,6 @@ impl CloudTarget {
             .map_err(|error| CloudError::Http(format!("bad session response: {error}")))
     }
 
-    pub fn session_reseed_status(
-        &self,
-        account_id: [u8; 16],
-    ) -> Result<SessionReseedStatus, CloudError> {
-        let url = format!(
-            "{}/account/{}/session-reseed-status",
-            self.base_url,
-            hex(&account_id)
-        );
-        let response = self
-            .client()
-            .get(url)
-            .bearer_auth(self.bearer())
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status == 404 {
-            // The module can roll out before the separately deployed Worker.
-            // An unknown narrow route means the reseed fence is UNKNOWN, not
-            // clear: fall back to /state or an empty-root device could skip its
-            // required attestation and leave account-wide GC frozen.
-            let state = self.account_state(account_id)?;
-            return serde_json::from_value(state).map_err(|error| {
-                CloudError::Http(format!("bad fallback session reseed status: {error}"))
-            });
-        }
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
-        }
-        let text = response.text().unwrap_or_default();
-        serde_json::from_str(&text)
-            .map_err(|error| CloudError::Http(format!("bad session reseed status: {error}")))
-    }
-
     #[allow(dead_code)]
     pub fn account_state(&self, account_id: [u8; 16]) -> Result<serde_json::Value, CloudError> {
         let url = format!("{}/account/{}/state", self.base_url, hex(&account_id));
@@ -1566,16 +1043,36 @@ impl CloudTarget {
         account_id: [u8; 16],
         session_ref: [u8; 16],
     ) -> Result<serde_json::Value, CloudError> {
-        self.session_read(account_id, session_ref, "status")
+        self.session_request(
+            account_id,
+            &serde_json::json!({
+                "operation": "lease_read",
+                "session_ref": session_ref,
+            }),
+        )
     }
 
-    #[allow(dead_code)]
     pub fn session_token(
         &self,
         account_id: [u8; 16],
         session_ref: [u8; 16],
     ) -> Result<serde_json::Value, CloudError> {
-        self.session_read(account_id, session_ref, "token")
+        let status = self.session_status(account_id, session_ref)?;
+        let Some(object_id) = status
+            .get("currentObjectId")
+            .and_then(serde_json::Value::as_str)
+            .and_then(hex_to_array)
+        else {
+            return Ok(serde_json::json!({ "current": null }));
+        };
+        let wire = self
+            .get_object(&object_id)?
+            .ok_or_else(|| CloudError::Http("session token head object is absent".into()))?;
+        let blob =
+            engram_core::cloud::token::TokenBlob::from_wire(object_id, wire).map_err(|error| {
+                CloudError::Http(format!("session token blob is malformed: {error:?}"))
+            })?;
+        Ok(serde_json::json!({ "current": hex(&blob.encoded()) }))
     }
 
     #[allow(dead_code)]
@@ -1629,60 +1126,37 @@ impl CloudTarget {
     }
 }
 
-/// Blocking genesis publication (first cloud contact).
 pub fn publish_genesis_blocking(
     target: &CloudTarget,
     account_id: [u8; 16],
     device_seed: [u8; 32],
     genesis_wire: Vec<u8>,
+    quota_bytes: u64,
 ) -> Result<serde_json::Value, CloudError> {
     let device_key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
-    target.publish_genesis(account_id, &device_key, genesis_wire)
+    target.publish_genesis(account_id, &device_key, genesis_wire, quota_bytes)
 }
 
 impl CloudRestorePin {
-    pub fn acquire_manifest(
+    pub fn acquire_generation(
         target: CloudTarget,
         account_id: [u8; 16],
-        device_seed: [u8; 32],
-        control_head: [u8; 32],
-        manifest_id: [u8; 16],
+        device: [u8; 16],
+        rank: u64,
     ) -> Result<Self, CloudError> {
         let mut pin_id = [0u8; 16];
         getrandom::getrandom(&mut pin_id).expect("OS CSPRNG");
         let pin = Self {
             target,
             account_id,
-            device_seed,
-            control_head,
+            device,
+            rank,
             pin_id,
-            object_ids: vec![manifest_id],
             last_renewed: std::sync::Arc::new(std::sync::Mutex::new(None)),
             released: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         pin.set(false)?;
         Ok(pin)
-    }
-
-    /// Replace the manifest-only pin with the resolved payload closure.
-    /// The release is attempted only after the closure pin is durable,
-    /// so every payload remains protected across the handoff.
-    pub fn extend_to_closure(
-        &mut self,
-        object_ids: &std::collections::BTreeSet<[u8; 16]>,
-    ) -> Result<(), CloudError> {
-        let old_pin_id = self.pin_id;
-        let mut replacement = self.clone();
-        getrandom::getrandom(&mut replacement.pin_id).expect("OS CSPRNG");
-        replacement.object_ids = object_ids.iter().copied().collect();
-        replacement.last_renewed = std::sync::Arc::new(std::sync::Mutex::new(None));
-        replacement.released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        replacement.set(false)?;
-        self.release_id(old_pin_id)?;
-        self.released
-            .store(true, std::sync::atomic::Ordering::Release);
-        *self = replacement;
-        Ok(())
     }
 
     pub fn ensure_valid(&self) -> Result<(), CloudError> {
@@ -1700,23 +1174,17 @@ impl CloudRestorePin {
     }
 
     fn set(&self, renew: bool) -> Result<(), CloudError> {
+        let expires_at = now_ms().saturating_add(RESTORE_PIN_TTL_MS);
         if renew {
-            self.target.restore_pin_renew(
-                self.account_id,
-                self.device_seed,
-                self.control_head,
-                self.pin_id,
-                RESTORE_PIN_TTL_MS,
-                &self.object_ids,
-            )?;
+            self.target
+                .restore_pin_renew(self.account_id, self.pin_id, expires_at)?;
         } else {
             self.target.restore_pin_set(
                 self.account_id,
-                self.device_seed,
-                self.control_head,
                 self.pin_id,
-                RESTORE_PIN_TTL_MS,
-                &self.object_ids,
+                self.device,
+                self.rank,
+                expires_at,
             )?;
         }
         *self.last_renewed.lock().expect("restore pin mutex") = Some(std::time::Instant::now());
@@ -1724,12 +1192,7 @@ impl CloudRestorePin {
     }
 
     fn release_id(&self, pin_id: [u8; 16]) -> Result<(), CloudError> {
-        self.target.restore_pin_release(
-            self.account_id,
-            self.device_seed,
-            self.control_head,
-            pin_id,
-        )
+        self.target.restore_pin_release(self.account_id, pin_id)
     }
 }
 
@@ -1752,43 +1215,19 @@ pub enum CloudError {
     /// presents). This variant is intentionally distinct from the DO-side
     /// pre-cutover marker refusal.
     CloudPlaneVersionMismatch { found: Option<u64> },
-    // Payloads surface through Debug formatting in the module's typed
-    // route errors. Publication additionally classifies Rejected pin failures
-    // and ReservationNotOpen as an unpublishable staged plan.
+    // Payloads surface through Debug formatting in the module's typed errors.
     #[allow(dead_code)]
     Http(String),
     /// Typed server rejection: (status, body).
     Rejected(u16, #[allow(dead_code)] String),
-    /// A journal object-id binding refusal with the object and intent sequence
-    /// added at the call site where both are known.
-    JournalRecordRefused(#[allow(dead_code)] String),
-    /// The idempotent reserve call succeeded, but reported a recorded state
-    /// other than the sole open state (0). Uploading under that reservation is
-    /// impossible, so the caller must discard and re-plan the staged generation.
-    ReservationNotOpen(u8),
     /// §7 AMBIGUOUS case 2: the CAS returned success but the readback
     /// shows our head did NOT move to the published commit (still at the
     /// expected/prior value). The publication is NOT durable; never
     /// mark PUBLISHED. Retryable on the same pub_id/attempt.
     CasNotLanded,
-    /// Readback found an exact commit belonging to another local
-    /// staged-unpublished generation. The cloud layer has no store access, so
-    /// its caller must atomically adopt that generation and retire plans made
-    /// against the superseded head.
-    ObservedStagedHead([u8; 32]),
-    /// Readback found an exact commit retained by a local retirement tombstone.
-    /// The caller records the complete observed head cell and retires every
-    /// staged plan made against the superseded predecessor.
-    ObservedRetiredHead {
-        commit_hash: [u8; 32],
-        object_id: [u8; 16],
-        key_epoch: u32,
-        encoding_id: u8,
-    },
     /// §2 rollback/equivocation EVIDENCE: the readback shows our device
     /// head at a value that is neither the commit we published, the head we
-    /// expected, nor an exact staged or retired commit from this device. Surface it
-    /// loudly and never silently continue. (§7 AMBIGUOUS case 3.)
+    /// expected. Surface it loudly and never silently continue.
     Equivocation(#[allow(dead_code)] String),
     /// A staged wire file could not be read at PUT time (deleted under
     /// us, swept, or never written). Caller maps this to the typed
@@ -1841,18 +1280,6 @@ fn hex_to_array(s: &str) -> Option<[u8; 16]> {
         return None;
     }
     let mut result = [0u8; 16];
-    for (index, byte) in result.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&s[index * 2..index * 2 + 2], 16).ok()?;
-    }
-    Some(result)
-}
-
-/// A 24-byte AEAD nonce from hex, for the journal-intent binding sidecar.
-fn hex_to_nonce(s: &str) -> Option<[u8; 24]> {
-    if s.len() != 48 {
-        return None;
-    }
-    let mut result = [0u8; 24];
     for (index, byte) in result.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&s[index * 2..index * 2 + 2], 16).ok()?;
     }
@@ -1924,70 +1351,40 @@ impl CloudTarget {
             .clone()
     }
 
-    fn post_op(
+    fn post_family(
         &self,
         account_id: &[u8; 16],
+        family: &str,
         body: Vec<u8>,
     ) -> Result<serde_json::Value, CloudError> {
-        // The attestation rides ONLY the bootstrap ops that present it
-        // explicitly; its ~5 min TTL would 401 ordinary ops hours later.
-        self.post_op_with_attestation(account_id, body, None)
-    }
-
-    fn post_op_with_account_jwt(
-        &self,
-        account_id: &[u8; 16],
-        body: Vec<u8>,
-    ) -> Result<serde_json::Value, CloudError> {
-        let url = format!("{}/account/{}/op", self.base_url, hex(account_id));
+        let url = format!("{}/account/{}/{family}", self.base_url, hex(account_id));
         let response = self
             .client()
             .post(url)
-            .bearer_auth(&self.jwt)
+            .bearer_auth(self.bearer())
             .body(body)
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
         let status = response.status().as_u16();
         if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
-        }
-        let text = response.text().unwrap_or_default();
-        serde_json::from_str(&text).map_err(|error| CloudError::Http(format!("bad json: {error}")))
-    }
-
-    fn post_op_with_attestation(
-        &self,
-        account_id: &[u8; 16],
-        body: Vec<u8>,
-        attestation: Option<&str>,
-    ) -> Result<serde_json::Value, CloudError> {
-        let url = format!("{}/account/{}/op", self.base_url, hex(account_id));
-        let mut req = self
-            .client()
-            .post(&url)
-            .bearer_auth(self.bearer())
-            .body(body);
-        if let Some(att) = attestation {
-            req = req.header("x-engram-enable-attestation", att);
-        }
-        let resp = req.send().map_err(|e| CloudError::Http(e.to_string()))?;
-        let status = resp.status().as_u16();
-        if status != 200 {
-            let text = error_body(resp);
+            let text = error_body(response);
             self.maybe_discard_stale_token(status, &text);
             return Err(CloudError::Rejected(status, text));
         }
-        let text = resp.text().unwrap_or_default();
-        serde_json::from_str(&text).map_err(|e| CloudError::Http(format!("bad json: {e}")))
+        let text = response
+            .text()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        serde_json::from_str(&text).map_err(|error| CloudError::Http(format!("bad json: {error}")))
     }
 
-    fn post_op_with_attestation_jwt(
+    fn post_family_with_account_jwt(
         &self,
         account_id: &[u8; 16],
+        family: &str,
         body: Vec<u8>,
         attestation: Option<&str>,
     ) -> Result<serde_json::Value, CloudError> {
-        let url = format!("{}/account/{}/op", self.base_url, hex(account_id));
+        let url = format!("{}/account/{}/{family}", self.base_url, hex(account_id));
         let mut request = self.client().post(url).bearer_auth(&self.jwt).body(body);
         if let Some(attestation) = attestation {
             request = request.header("x-engram-enable-attestation", attestation);
@@ -1999,13 +1396,12 @@ impl CloudTarget {
         if status != 200 {
             return Err(CloudError::Rejected(status, error_body(response)));
         }
-        let text = response.text().unwrap_or_default();
+        let text = response
+            .text()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
         serde_json::from_str(&text).map_err(|error| CloudError::Http(format!("bad json: {error}")))
     }
 
-    /// Upload one claimed session tail through the same claim/finalize
-    /// Worker path as ordinary objects. The claim sequence and session binding
-    /// are sent together so the account DO can protect the object at birth.
     pub fn put_session_tail(
         &self,
         account_id: [u8; 16],
@@ -2016,27 +1412,104 @@ impl CloudTarget {
             object_id,
             session_ref,
             claim_seq,
+            first_seq,
+            last_seq,
             bytes,
-            ..
         } = upload;
-        let url = format!("{}/o/{}", self.base_url, hex(&object_id));
-        let response = self
-            .client()
-            .put(url)
-            .bearer_auth(self.bearer())
-            .header("x-engram-generation", account_generation.to_string())
-            .header("x-engram-session-ref", hex(&session_ref))
-            .header("x-engram-claim-seq", claim_seq.to_string())
-            .body(bytes)
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        if response.status().as_u16() != 200 {
-            return Err(CloudError::Rejected(
-                response.status().as_u16(),
-                error_body(response),
+        let wire_b3 = *blake3::hash(&bytes).as_bytes();
+        let expires_at = now_ms().saturating_add(10 * 60 * 1000);
+        let claim = engram_core::client_ops::PublishClaim {
+            object_id,
+            object_type: engram_core::envelope::ObjectType::Slab as u8,
+            wire_len: bytes.len() as u64,
+            wire_b3,
+        };
+        let response = self.session_request(
+            account_id,
+            &serde_json::json!({
+                "operation": "session_claim_batch",
+                "claim": {
+                    "object_id": object_id,
+                    "object_type": claim.object_type,
+                    "state": "Claimed",
+                    "wire_len": claim.wire_len,
+                    "wire_b3": claim.wire_b3,
+                    "upload_seq": claim_seq,
+                    "refcount": 0,
+                    "unreferenced_since": null,
+                    "session_provenance": {
+                        "session_ref": session_ref,
+                        "claim_seq": claim_seq,
+                        "first_seq": first_seq,
+                        "last_seq": last_seq,
+                        "account_generation": account_generation,
+                        "key_epoch": engram_core::envelope::parse_header(&bytes)
+                            .map_err(|_| CloudError::Http("session tail envelope is malformed".into()))?
+                            .key_epoch,
+                    },
+                    "claim_expiry": expires_at,
+                },
+            }),
+        );
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                let readback = self.get_object(&object_id)?;
+                if readback.as_deref().is_some_and(|wire| {
+                    wire.len() == bytes.len() && blake3::hash(wire).as_bytes() == &wire_b3
+                }) {
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
+        let receipt: engram_core::client_ops::ClaimReceipt =
+            serde_json::from_value(response.get("claim_receipt").cloned().ok_or_else(|| {
+                CloudError::Http("session claim reply omitted claim_receipt".into())
+            })?)
+            .map_err(|error| {
+                CloudError::Http(format!("session claim receipt is malformed: {error}"))
+            })?;
+        if receipt.domain != engram_core::client_ops::ReceiptDomain::Session
+            || receipt.account_id != account_id
+            || receipt.account_generation != u64::from(account_generation)
+            || receipt.batch_seq != claim_seq
+            || receipt.claims_b3 != engram_core::client_ops::publish_claims_digest(&[claim.clone()])
+        {
+            return Err(CloudError::Http(
+                "session claim receipt does not match the requested tail".into(),
             ));
         }
-        let _ = account_id;
+        let receipt_header = engram_core::jwt::b64url_encode(
+            &serde_json::to_vec(&receipt).map_err(|error| CloudError::Http(error.to_string()))?,
+        );
+        let claim_batch = [claim];
+        let batch_header = engram_core::jwt::b64url_encode(
+            &serde_json::to_vec(&claim_batch)
+                .map_err(|error| CloudError::Http(error.to_string()))?,
+        );
+        let response = self
+            .client()
+            .put(format!("{}/o/{}", self.base_url, hex(&object_id)))
+            .bearer_auth(self.bearer())
+            .header("x-engram-claim-receipt", receipt_header)
+            .header("x-engram-claim-domain", "session")
+            .header("x-engram-claim-batch", batch_header)
+            .body(bytes.clone())
+            .send()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(CloudError::Rejected(status, error_body(response)));
+        }
+        let observed = self
+            .get_object(&object_id)?
+            .ok_or_else(|| CloudError::Http("session tail PUT readback was absent".into()))?;
+        if observed.len() != bytes.len() || blake3::hash(&observed).as_bytes() != &wire_b3 {
+            return Err(CloudError::Equivocation(
+                "session tail PUT readback changed the immutable wire binding".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -2275,6 +1748,7 @@ impl CloudTarget {
                     .put(url)
                     .bearer_auth(self.bearer())
                     .header("x-engram-claim-receipt", &receipt_header)
+                    .header("x-engram-claim-domain", "publish")
                     .header("x-engram-claim-batch", &batch_header)
                     .body(wire)
                     .send()
@@ -2422,37 +1896,77 @@ impl CloudTarget {
         )))
     }
 
-    /// Publish the account's GENESIS record (first-enable, §2.5 cloud
-    /// half). Idempotent server-side per REQ-2A-8's spirit: an empty
-    /// account accepts exactly one.
+    /// Publish the account's genesis record through the human-authorized v2
+    /// lifecycle family, then classify the result with the sealed sync read.
     pub fn publish_genesis(
         &self,
         account_id: [u8; 16],
         device_key: &ed25519_dalek::SigningKey,
         genesis_wire: Vec<u8>,
+        quota_bytes: u64,
     ) -> Result<serde_json::Value, CloudError> {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        let ctx = OpContext {
-            account_id,
-            control_head: [0; 32],
-            // Genesis runs on an EMPTY account before any reseed exists,
-            // so generation 0 is correct here (not a placeholder).
-            account_generation: 0,
-            expiry_do_ms: now_ms + 120_000,
+        if quota_bytes == 0 {
+            return Err(CloudError::Http(
+                "genesis quota_bytes must be positive".into(),
+            ));
+        }
+        let record = engram_core::control::record_from_bytes(&genesis_wire)
+            .ok_or_else(|| CloudError::Http("genesis control record is malformed".into()))?;
+        if record.seq != 0 || record.parent != [0; 32] {
+            return Err(CloudError::Http(
+                "genesis control record has a non-genesis sequence or parent".into(),
+            ));
+        }
+        let device = match record.body {
+            engram_core::control::RecordBody::Genesis {
+                account_id: named_account,
+                device_pseudonym,
+                ..
+            } if named_account == account_id => device_pseudonym,
+            _ => {
+                return Err(CloudError::Http(
+                    "genesis control record names a different account".into(),
+                ))
+            }
         };
-        let mut v = [0u8; 24];
-        getrandom::getrandom(&mut v).expect("OS CSPRNG");
-        let body = client_ops::genesis_create(device_key, &ctx, genesis_wire, v);
-        self.post_op_with_attestation_jwt(&account_id, body, self.attestation.as_deref())
+        let control_head = *blake3::hash(&genesis_wire).as_bytes();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "operation": "genesis_create",
+            "account_generation": 0,
+            "quota_bytes": quota_bytes,
+            "control_head": control_head,
+            "control_record": genesis_wire,
+            "device": device,
+        }))
+        .map_err(|error| CloudError::Http(error.to_string()))?;
+        let mutation = self.post_family_with_account_jwt(
+            &account_id,
+            "lifecycle",
+            body,
+            self.attestation.as_deref(),
+        );
+        let readback = self.sync_state_for_device(account_id, device_key.to_bytes());
+        match readback {
+            Ok(state) if state.current_head == control_head => {
+                Ok(serde_json::json!({ "applied": true }))
+            }
+            Ok(_) if mutation.is_ok() => Err(CloudError::Http(
+                "genesis lifecycle mutation was not confirmed by sealed sync".into(),
+            )),
+            Ok(_) => Err(mutation.unwrap_err()),
+            Err(readback) => match mutation {
+                Ok(_) => Err(readback),
+                Err(error) => Err(CloudError::Http(format!(
+                    "genesis mutation failed ({error:?}) and sealed sync readback failed ({readback:?})"
+                ))),
+            },
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{error_body, GcStatus};
+    use super::error_body;
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
@@ -2520,61 +2034,6 @@ mod tests {
         );
     }
 
-    /// The Worker deploys BEFORE the module, so a quarantine entry always
-    /// reaches a module built before the shape it carries. This asserts the
-    /// tolerance that makes that safe, and it is written to fail on the change
-    /// that would remove it: typing `quarantines` for readability makes an
-    /// unknown field or a null a hard deserialization error, and every
-    /// backup.status call on the account starts failing on the next Worker
-    /// deploy.
-    ///
-    /// The entry below carries all three hazards at once -- a field this build
-    /// has never heard of, a field that was a string and is now null, and a
-    /// field that vanished -- because a test pinning only one of them licenses
-    /// the other two.
-    #[test]
-    fn quarantines_tolerate_an_unknown_entry_shape() {
-        let wire = serde_json::json!({
-            "gcAlert": true,
-            "pendingR2Deletes": 1,
-            "quarantines": [{
-                "objectId": "0c86dec4362b50d7452cf7a053cdf9cf",
-                "objectType": 0,
-                "planDigest": serde_json::Value::Null,
-                "lifecycle": "pending_deletion",
-                "deleteToken": "9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a",
-                "aFieldThisBuildHasNeverHeardOf": {"nested": [1, 2, 3]}
-            }]
-        });
-
-        let status: GcStatus = serde_json::from_value(wire)
-            .expect("an unknown quarantine shape must not break parsing");
-
-        assert_eq!(
-            status.quarantines.len(),
-            1,
-            "the entry must survive parsing"
-        );
-        let entry = &status.quarantines[0];
-        assert!(
-            entry["planDigest"].is_null(),
-            "a null digest must round-trip as null rather than being coerced"
-        );
-        assert_eq!(
-            entry["aFieldThisBuildHasNeverHeardOf"]["nested"][2],
-            serde_json::json!(3),
-            "an unknown field must survive intact, since backup.status forwards \
-             these entries verbatim to an operator who may understand them \
-             better than this build does"
-        );
-        // Control: the typed fields beside it must still parse, or this test
-        // would also pass against a GcStatus that parsed nothing at all.
-        assert!(status.gc_alert, "control: typed fields still deserialize");
-        assert_eq!(
-            status.pending_r2_deletes, 1,
-            "control: typed fields still deserialize"
-        );
-    }
     use super::{restore_pin_renew_due, RESTORE_PIN_RENEW_AFTER_MS};
     use std::time::{Duration, Instant};
 

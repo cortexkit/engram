@@ -395,7 +395,7 @@ pub struct Registers {
     pub current_rank: u64,
     pub purging: bool,
     pub retention_keep_generations: u64,
-    pub retention_keep_days: u64,
+    pub retention_keep_days: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

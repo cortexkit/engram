@@ -11,8 +11,15 @@ enum SessionRouteRequest {
     },
     LeaseAcquire {
         session_ref: [u8; 16],
+        acquire_id: [u8; 16],
         holder: [u8; 16],
         expires_at: u64,
+        force: bool,
+    },
+    LeaseRead {
+        session_ref: [u8; 16],
+        #[serde(default)]
+        device: Option<[u8; 16]>,
     },
     LeaseRenew {
         session_ref: [u8; 16],
@@ -27,6 +34,7 @@ enum SessionRouteRequest {
     },
     TokenHeadCas {
         session_ref: [u8; 16],
+        object_id: [u8; 16],
         holder: [u8; 16],
         term: u64,
         expected_seq: Option<u64>,
@@ -53,12 +61,23 @@ impl SessionRouteRequest {
             Self::SessionClaimBatch { .. } => None,
             Self::LeaseAcquire {
                 session_ref,
+                acquire_id,
                 holder,
                 expires_at,
+                force,
             } => Some((
                 session_ref,
-                SessionRequest::LeaseAcquire { holder, expires_at },
+                SessionRequest::LeaseAcquire {
+                    acquire_id,
+                    holder,
+                    expires_at,
+                    force,
+                },
             )),
+            Self::LeaseRead {
+                session_ref,
+                device,
+            } => Some((session_ref, SessionRequest::LeaseRead { device })),
             Self::LeaseRenew {
                 session_ref,
                 holder,
@@ -79,6 +98,7 @@ impl SessionRouteRequest {
             } => Some((session_ref, SessionRequest::LeaseRelease { holder, term })),
             Self::TokenHeadCas {
                 session_ref,
+                object_id,
                 holder,
                 term,
                 expected_seq,
@@ -89,6 +109,7 @@ impl SessionRouteRequest {
             } => Some((
                 session_ref,
                 SessionRequest::TokenHeadCas {
+                    object_id,
                     holder,
                     term,
                     expected_seq,
@@ -137,9 +158,63 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     };
     let request = match request {
         SessionRouteRequest::SessionClaimBatch { claim } => {
+            let account = req
+                .path()
+                .trim_matches('/')
+                .split('/')
+                .nth(1)
+                .and_then(hex_to_array::<16>);
+            let receipt_input = account
+                .zip(claim.session_provenance.clone())
+                .zip(claim.claim_expiry)
+                .and_then(|((account_id, provenance), expires_at)| {
+                    engram_core::envelope::ObjectType::from_u8(claim.object_type).map(
+                        |object_type| {
+                            let publish_claim = engram_core::client_ops::PublishClaim {
+                                object_id: claim.object_id,
+                                object_type: object_type as u8,
+                                wire_len: claim.wire_len,
+                                wire_b3: claim.wire_b3,
+                            };
+                            (account_id, provenance, expires_at, publish_claim)
+                        },
+                    )
+                });
+            let Some((account_id, provenance, expires_at, publish_claim)) = receipt_input else {
+                return Some(typed_error(400, "session_claim_binding_invalid"));
+            };
             return Some(
                 match apply_session_claim(rows, account_do, claim, rows.request_time()).await {
-                    Ok(()) => Response::from_json(&serde_json::json!({"applied": true})),
+                    Ok(()) => {
+                        let generation = match rows.registers() {
+                            Ok(registers) => registers.account_generation,
+                            Err(error) => return Some(Response::error(error.to_string(), 500)),
+                        };
+                        let mut digest_input = Vec::with_capacity(48);
+                        digest_input.extend_from_slice(b"engram/v2/session-receipt");
+                        digest_input.extend_from_slice(&provenance.session_ref);
+                        digest_input.extend_from_slice(&provenance.claim_seq.to_be_bytes());
+                        let session_digest = *blake3::hash(&digest_input).as_bytes();
+                        let claims = [publish_claim];
+                        let receipt_key = match crate::receipt_key(&account_do.env) {
+                            Ok(key) => key,
+                            Err(error) => return Some(Err(error)),
+                        };
+                        let receipt = engram_core::client_ops::ClaimReceipt::sign(
+                            &receipt_key,
+                            engram_core::client_ops::ReceiptDomain::Session,
+                            account_id,
+                            generation,
+                            session_digest,
+                            provenance.claim_seq,
+                            engram_core::client_ops::publish_claims_digest(&claims),
+                            expires_at,
+                        );
+                        Response::from_json(&serde_json::json!({
+                            "applied": true,
+                            "claim_receipt": receipt,
+                        }))
+                    }
                     Err(RowsError::Conflict(code) | RowsError::InvalidInput(code)) => {
                         typed_error(409, &code)
                     }

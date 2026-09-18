@@ -215,45 +215,6 @@ pub fn record_hash(r: &ControlRecord) -> [u8; 32] {
     record_digest(&encode_record(&r.parent, r.seq, &r.signer_pubkey, &r.body))
 }
 
-/// The head the chain would carry if every record in `pending` had landed,
-/// given a device that currently believes the head is `known_head` at
-/// `known_seq`.
-///
-/// A device that appends a record and then fails before learning the result is
-/// refused on every signed request, and the read that would teach it the new
-/// head needs a credential it can no longer mint. But it SIGNED those records,
-/// so it holds every input their hashes are taken over and can derive the head
-/// they produce without asking anyone.
-///
-/// The result is a CANDIDATE to present, never a root to adopt. If the appends
-/// landed, the server accepts it and the ordinary authenticated sync follows;
-/// if they did not, the request is refused exactly as it is today and the
-/// device has lost nothing. Adopting it locally instead would let a device
-/// promote its own guess to verified state, which is the one thing the descent
-/// proof in the chain sync exists to prevent.
-///
-/// Returns `None` unless the pending records form an unbroken chain from
-/// `known_seq` onward, each record's parent matching its predecessor's hash.
-/// A gap means some other writer's record sits in between, and its bytes are
-/// unknown here, so the fold would produce a confident wrong answer -- worse
-/// than no answer.
-pub fn projected_head(
-    known_head: &[u8; 32],
-    known_seq: u64,
-    pending: &[ControlRecord],
-) -> Option<[u8; 32]> {
-    let mut head = *known_head;
-    let mut expect_seq = known_seq.checked_add(1)?;
-    for record in pending {
-        if record.seq != expect_seq || record.parent != head {
-            return None;
-        }
-        head = record_hash(record);
-        expect_seq = expect_seq.checked_add(1)?;
-    }
-    (!pending.is_empty()).then_some(head)
-}
-
 /// Record wire form: canonical bytes || 64-byte signature.
 pub fn record_to_bytes(r: &ControlRecord) -> Vec<u8> {
     let mut w = encode_record(&r.parent, r.seq, &r.signer_pubkey, &r.body);
@@ -1252,78 +1213,6 @@ mod tests {
         assert_ne!(bmk_commitment(&keyset, 0, &[0x43; 32]), committed);
         assert_ne!(bmk_commitment(&keyset, 1, &real_bmk), committed);
         assert_ne!(bmk_commitment(&[0xBC; 16], 0, &real_bmk), committed);
-    }
-
-    /// The projection must equal what the server would actually hold, and it
-    /// must refuse rather than guess when the pending set cannot account for
-    /// the whole gap.
-    ///
-    /// Both arms run against one fixture with a single variable, so passing
-    /// the refusal arm cannot be explained by the fold being broken in
-    /// general: arm one proves it computes the RIGHT head, arm two proves it
-    /// declines when a record it did not author sits in between.
-    #[test]
-    fn a_projected_head_matches_the_server_and_refuses_across_a_foreign_record() {
-        let device = key(1);
-        let recovery = key(2);
-        let g = genesis(&device, &recovery);
-        let head0 = record_hash(&g);
-
-        let mine = sign_record(
-            head0,
-            1,
-            &device,
-            RecordBody::GcPlan {
-                plan_digest: [0x11; 32],
-                sweep_epoch: 5,
-                ts: 100,
-            },
-        );
-        let head1 = record_hash(&mine);
-
-        // Arm 1: the device authored seq 1 and never learned the outcome. The
-        // projection must equal the hash the server computes for that same
-        // record, since that is the value a stale-head mint would present.
-        assert_eq!(
-            projected_head(&head0, 0, std::slice::from_ref(&mine)),
-            Some(head1),
-            "the projection must equal the head the appended record produces"
-        );
-
-        // Arm 2: another writer landed seq 1 and this device's record is seq 2
-        // built on it. The device's known head is still seq 0, so the fold
-        // cannot bridge the gap: the foreign record's bytes are not held here
-        // and its hash cannot be derived from anything local.
-        let foreign = sign_record(
-            head0,
-            1,
-            &key(3),
-            RecordBody::GcPlan {
-                plan_digest: [0x22; 32],
-                sweep_epoch: 6,
-                ts: 200,
-            },
-        );
-        let after_foreign = sign_record(
-            record_hash(&foreign),
-            2,
-            &device,
-            RecordBody::GcPlan {
-                plan_digest: [0x33; 32],
-                sweep_epoch: 7,
-                ts: 300,
-            },
-        );
-        assert_eq!(
-            projected_head(&head0, 0, std::slice::from_ref(&after_foreign)),
-            None,
-            "a gap the pending set cannot account for must refuse, not guess"
-        );
-
-        // An empty pending set is not a projection: with nothing appended the
-        // known head already IS the head, and returning it would make callers
-        // retry the request that just failed.
-        assert_eq!(projected_head(&head0, 0, &[]), None);
     }
 }
 
