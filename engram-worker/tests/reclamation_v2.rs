@@ -145,8 +145,7 @@ fn page_map(id: u8, wire_len: u64) -> ObjectRow {
     }
 }
 
-fn publish_generation<S: AccountRows>(
-    rows: &mut S,
+struct PublicationFixture<'a> {
     pub_id: [u8; 16],
     device: [u8; 16],
     rank: u64,
@@ -154,8 +153,20 @@ fn publish_generation<S: AccountRows>(
     head_hash: [u8; 32],
     expected: Option<[u8; 16]>,
     entry: [u8; 16],
-    closure: &[ObjectRow],
-) {
+    closure: &'a [ObjectRow],
+}
+
+fn publish_generation<S: AccountRows>(rows: &mut S, fixture: PublicationFixture<'_>) {
+    let PublicationFixture {
+        pub_id,
+        device,
+        rank,
+        manifest_id,
+        head_hash,
+        expected,
+        entry,
+        closure,
+    } = fixture;
     let declaration = PublicationDeclaration {
         entries: vec![PublicationEntry {
             entry_pseudonym: entry,
@@ -255,25 +266,29 @@ fn run_map_chain_schedule<S: AccountRows>(rows: &mut S) {
     .unwrap();
     publish_generation(
         rows,
-        [0x31; 16],
-        device,
-        1,
-        [20; 16],
-        [21; 32],
-        None,
-        old_entry,
-        &[old_base.clone(), old_patch.clone()],
+        PublicationFixture {
+            pub_id: [0x31; 16],
+            device,
+            rank: 1,
+            manifest_id: [20; 16],
+            head_hash: [21; 32],
+            expected: None,
+            entry: old_entry,
+            closure: &[old_base.clone(), old_patch.clone()],
+        },
     );
     publish_generation(
         rows,
-        [0x32; 16],
-        device,
-        2,
-        [22; 16],
-        [23; 32],
-        Some([20; 16]),
-        new_entry,
-        &[new_base.clone()],
+        PublicationFixture {
+            pub_id: [0x32; 16],
+            device,
+            rank: 2,
+            manifest_id: [22; 16],
+            head_hash: [23; 32],
+            expected: Some([20; 16]),
+            entry: new_entry,
+            closure: std::slice::from_ref(&new_base),
+        },
     );
     assert_quota_invariant(rows, &ids).unwrap();
 

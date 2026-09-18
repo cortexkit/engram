@@ -6,19 +6,17 @@ use worker::{Method, Request, Response, Result};
 #[derive(Debug, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 enum RestoreRequest {
-    PinSet {
+    #[serde(rename = "pin_set")]
+    Set {
         pin_id: [u8; 16],
         device: [u8; 16],
         rank: u64,
         expires_at: u64,
     },
-    PinRenew {
-        pin_id: [u8; 16],
-        expires_at: u64,
-    },
-    PinRelease {
-        pin_id: [u8; 16],
-    },
+    #[serde(rename = "pin_renew")]
+    Renew { pin_id: [u8; 16], expires_at: u64 },
+    #[serde(rename = "pin_release")]
+    Release { pin_id: [u8; 16] },
 }
 
 pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
@@ -61,7 +59,7 @@ fn restore_effects(
     request: RestoreRequest,
 ) -> std::result::Result<Vec<Effect>, RowsError> {
     match request {
-        RestoreRequest::PinSet {
+        RestoreRequest::Set {
             pin_id,
             device,
             rank,
@@ -89,7 +87,7 @@ fn restore_effects(
                 expires_at,
             })])
         }
-        RestoreRequest::PinRenew { pin_id, expires_at } => {
+        RestoreRequest::Renew { pin_id, expires_at } => {
             if expires_at <= rows.request_time() {
                 return Err(RowsError::InvalidInput("pin_expired".into()));
             }
@@ -102,7 +100,7 @@ fn restore_effects(
             pin.expires_at = expires_at;
             Ok(vec![Effect::InsertPin(pin)])
         }
-        RestoreRequest::PinRelease { pin_id } => {
+        RestoreRequest::Release { pin_id } => {
             rows.pin(&pin_id)?
                 .ok_or_else(|| RowsError::NotFound("pin".into()))?;
             Ok(vec![Effect::DeletePin(pin_id)])
@@ -137,7 +135,7 @@ mod tests {
         .unwrap();
         let effects = restore_effects(
             &rows,
-            RestoreRequest::PinSet {
+            RestoreRequest::Set {
                 pin_id: [4; 16],
                 device: [1; 16],
                 rank: 1,
@@ -148,7 +146,7 @@ mod tests {
         rows.apply(&effects).unwrap();
         let effects = restore_effects(
             &rows,
-            RestoreRequest::PinRenew {
+            RestoreRequest::Renew {
                 pin_id: [4; 16],
                 expires_at: 30,
             },
@@ -156,8 +154,7 @@ mod tests {
         .unwrap();
         rows.apply(&effects).unwrap();
         assert_eq!(rows.pin(&[4; 16]).unwrap().unwrap().expires_at, 30);
-        let effects =
-            restore_effects(&rows, RestoreRequest::PinRelease { pin_id: [4; 16] }).unwrap();
+        let effects = restore_effects(&rows, RestoreRequest::Release { pin_id: [4; 16] }).unwrap();
         rows.apply(&effects).unwrap();
         assert!(rows.pin(&[4; 16]).unwrap().is_none());
     }
