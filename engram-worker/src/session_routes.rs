@@ -158,14 +158,24 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     let session_name = format!("{account}:{}", hex(&session_ref));
     let namespace = match account_do.env.durable_object("ENGRAM_SESSION") {
         Ok(namespace) => namespace,
-        Err(error) => return Some(Err(error)),
+        Err(error) => {
+            return Some(Response::error(
+                format!("session namespace unavailable: {error}"),
+                500,
+            ));
+        }
     };
     let stub = match namespace
         .id_from_name(&session_name)
         .and_then(|id| id.get_stub())
     {
         Ok(stub) => stub,
-        Err(error) => return Some(Err(error)),
+        Err(error) => {
+            return Some(Response::error(
+                format!("session stub unavailable: {error}"),
+                500,
+            ));
+        }
     };
     let mut init = RequestInit::new();
     init.with_method(Method::Post);
@@ -176,9 +186,17 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     init.with_body(Some(body.into()));
     let forwarded = match Request::new_with_init("https://do/session/rows-op", &init) {
         Ok(request) => request,
-        Err(error) => return Some(Err(error)),
+        Err(error) => {
+            return Some(Response::error(
+                format!("session request construction failed: {error}"),
+                500,
+            ));
+        }
     };
-    Some(stub.fetch_with_request(forwarded).await)
+    Some(match stub.fetch_with_request(forwarded).await {
+        Ok(response) => Ok(response),
+        Err(error) => Response::error(format!("session authority failed: {error}"), 500),
+    })
 }
 
 fn hex(bytes: &[u8]) -> String {

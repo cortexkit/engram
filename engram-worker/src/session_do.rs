@@ -1,7 +1,7 @@
 //! Row-backed SESSION Durable Object.
 
 use crate::session_sql_state::{
-    process_session_request, SessionRequest, SessionRows, SessionRowsError, SqlSessionRows,
+    process_session_request, SessionRequest, SessionRows, SqlSessionRows,
 };
 use worker::*;
 
@@ -26,39 +26,21 @@ impl DurableObject for EngramSessionDo {
         };
         let now = Date::now().as_millis();
         let sql = self.state.storage().sql();
-        let outcome = std::rc::Rc::new(std::cell::RefCell::new(None));
-        let transaction_outcome = std::rc::Rc::clone(&outcome);
         let transaction = self
             .state
             .storage()
             .transaction(move |_txn| async move {
-                let result = (|| {
-                    let mut rows = SqlSessionRows::new(&sql)?;
-                    let effects = process_session_request(&rows, request, now)?;
-                    rows.apply(&effects)
-                })();
-                let refused = result.is_err();
-                *transaction_outcome.borrow_mut() = Some(result);
-                if refused {
-                    Err(Error::RustError("session row transaction refused".into()))
-                } else {
-                    Ok(())
-                }
+                let mut rows = SqlSessionRows::new(&sql)
+                    .map_err(|error| Error::RustError(error.to_string()))?;
+                let effects = process_session_request(&rows, request, now)
+                    .map_err(|error| Error::RustError(error.to_string()))?;
+                rows.apply(&effects)
+                    .map_err(|error| Error::RustError(error.to_string()))
             })
             .await;
-        let result = outcome.borrow_mut().take().unwrap_or_else(|| {
-            Err(SessionRowsError::Storage(
-                transaction
-                    .err()
-                    .map(|error| error.to_string())
-                    .unwrap_or_else(|| "session row transaction produced no outcome".into()),
-            ))
-        });
-        match result {
+        match transaction {
             Ok(()) => Response::from_json(&serde_json::json!({"applied": true})),
-            Err(SessionRowsError::NotFound(code)) => Response::error(code, 404),
-            Err(SessionRowsError::Conflict(code)) => Response::error(code, 409),
-            Err(SessionRowsError::Storage(message)) => Response::error(message, 500),
+            Err(error) => Response::error(error.to_string(), 409),
         }
     }
 
