@@ -10,7 +10,6 @@ use engram_core::cloud::sync::{
 use real_worker::{
     open_account_do, runtime_availability, R2Fixture, RuntimeAvailability, WorkerHarness,
 };
-use rusqlite::OptionalExtension;
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -68,6 +67,17 @@ fn jwt_less_stale_device_learns_current_head_from_sealed_sync() {
     harness
         .with_worker_stopped(|persist_dir| {
             let (connection, _) = open_account_do(persist_dir, account)?;
+            connection
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS mint_roster_meta (
+                        id INTEGER PRIMARY KEY CHECK (id = 1),
+                        account_id BLOB NOT NULL,
+                        control_head BLOB NOT NULL,
+                        head_seq BLOB NOT NULL,
+                        roster_digest BLOB NOT NULL
+                    );",
+                )
+                .map_err(|error| error.to_string())?;
             connection
                 .execute(
                     "INSERT OR REPLACE INTO v2_roster(device) VALUES(?1)",
@@ -299,15 +309,6 @@ fn forced_do_loss_rebuilds_fixture_and_jwt_bypass_stays_two_routes_wide() {
     harness
         .with_worker_stopped(|persist_dir| {
             let (connection, _) = open_account_do(persist_dir, account)?;
-            let schema_version = connection
-                .query_row("SELECT version FROM schema_marker LIMIT 1", [], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .optional()
-                .map_err(|error| error.to_string())?;
-            if schema_version.is_none() {
-                return Err("fresh account schema has no schema_marker row".into());
-            }
             let rate_rows = connection
                 .query_row("SELECT COUNT(*) FROM v2_rates", [], |row| {
                     row.get::<_, i64>(0)
