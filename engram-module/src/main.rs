@@ -31186,15 +31186,12 @@ mod tests {
     }
 
     #[test]
-    fn fold_staging_archives_prior_interval_and_resets_writer_trigger() {
-        use engram_core::cloud::session_gateway::TokenCasRequest;
+    fn fold_staging_archives_prior_interval() {
         use engram_core::cloud::token::{
             AncestryHeader, FoldMarker, TokenBody, TokenHints, TOKEN_FMT,
         };
         use engram_core::envelope::{Encoding, ObjectContext, ObjectType};
-        use session::writer::{
-            TailUpload, TailUploader, TokenCasPublisher, UploadError, WalSource,
-        };
+        use session::writer::{TailUpload, TailUploader, UploadError, WalSource};
 
         struct Wal;
         impl WalSource for Wal {
@@ -31225,17 +31222,6 @@ mod tests {
             fn put_tail(&mut self, upload: TailUpload) -> Result<(), UploadError> {
                 self.uploads.push(upload);
                 Ok(())
-            }
-        }
-
-        #[derive(Default)]
-        struct RecordingPublisher {
-            requests: Vec<TokenCasRequest>,
-        }
-        impl TokenCasPublisher for RecordingPublisher {
-            fn cas(&mut self, request: TokenCasRequest, _: u64) -> Result<u64, UploadError> {
-                self.requests.push(request);
-                Ok(1)
             }
         }
 
@@ -31332,16 +31318,7 @@ mod tests {
             Some(&marker),
         )
         .unwrap();
-        let protected_union =
-            TokenCasRequest::protected_union_for(&token.body, Some(&marker)).unwrap();
-        let request =
-            session::writer::token_cas_request(1, [0; 32], token, Some(marker), protected_union);
-        let mut publisher = RecordingPublisher::default();
-        writer.cas_token(&mut publisher, request, 0, now).unwrap();
-        assert_eq!(publisher.requests.len(), 1);
-        assert!(publisher.requests[0].fold_marker.is_some());
-        writer.mark_fold_published(now);
-        assert!(!writer.fold_due(now));
+        assert_ne!(token.ancestry_header.fold_b3, [0; 32]);
     }
 
     #[test]

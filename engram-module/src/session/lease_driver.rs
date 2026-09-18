@@ -922,7 +922,7 @@ where
     F: FnOnce() -> Result<serde_json::Value, crate::cloud::CloudError>,
 {
     let ambiguous = matches!(&error, crate::cloud::CloudError::Http(_));
-    let original = upload_cloud_error(error, false);
+    let original = upload_cloud_error(error);
     if !ambiguous {
         return original;
     }
@@ -1453,13 +1453,10 @@ mod tests {
                     .map_err(|error| UploadError::Rejected(format!("{error:?}")))
             },
             |_| {
-                Err(upload_cloud_error(
-                    crate::cloud::CloudError::Rejected(
-                        429,
-                        serde_json::json!({"error":"batch_floor","retryAfterDoMs":321}).to_string(),
-                    ),
-                    true,
-                ))
+                Err(upload_cloud_error(crate::cloud::CloudError::Rejected(
+                    429,
+                    serde_json::json!({"code":"batch_floor","retryAfterDoMs":321}).to_string(),
+                )))
             },
         );
 
@@ -1665,10 +1662,7 @@ mod tests {
             },
         );
 
-        assert_eq!(
-            error,
-            UploadError::Rejected("Rejected(409, \"typed refusal\")".into())
-        );
+        assert_eq!(error, UploadError::Rejected("typed refusal".into()));
         assert_eq!(reads.get(), 0, "typed refusals must not trigger readback");
         assert_eq!(
             store
