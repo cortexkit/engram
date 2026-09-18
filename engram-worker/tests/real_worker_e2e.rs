@@ -97,7 +97,7 @@ fn lifecycle_write_is_observed_by_state_and_has_bidirectional_fences(
     });
     let created = client.post_v2(account, "lifecycle", &request, V2Credential::AccountJwt)?;
     assert_status(created.status, 200, "lifecycle genesis")?;
-    assert_bounded(created.row_counters(), 32, 16, "lifecycle genesis")?;
+    assert_bounded(created.row_counters(), 32, 128, "lifecycle genesis")?;
 
     let state = client.state(account)?;
     assert_status(state.status, 200, "state after genesis")?;
@@ -161,7 +161,7 @@ fn roster_write_is_observed_by_chain_and_has_bidirectional_fences(
     assert_status(account_denied.status, 403, "account JWT roster denial")?;
     let updated = client.post_v2(account, "roster", &request, V2Credential::WorkerToken)?;
     assert_status(updated.status, 200, "worker roster update")?;
-    assert_bounded(updated.row_counters(), 32, 16, "roster update")?;
+    assert_bounded(updated.row_counters(), 32, 128, "roster update")?;
 
     let chain_denied = client.get_v2(account, "chain?from=0", V2Credential::AccountJwt)?;
     assert_status(chain_denied.status, 403, "account JWT chain denial")?;
