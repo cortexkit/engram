@@ -317,6 +317,14 @@ mod guard_tests {
             }
         );
         assert_eq!(
+            classify_edge_route(&Method::Post, &["a", account, "lifecycle"]),
+            EdgeRoute::AccountDo {
+                account_id: account,
+                route: "lifecycle",
+                trailing_segment: None,
+            }
+        );
+        assert_eq!(
             account_route_credential_denial(CredentialProfile::WorkerToken, "purge"),
             None
         );
