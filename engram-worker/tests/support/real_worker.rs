@@ -990,6 +990,49 @@ impl WorkerClient {
         self.worker_token.as_deref()
     }
 
+    pub fn post_v2_bytes(
+        &self,
+        account_id: [u8; 16],
+        route: &str,
+        body: Vec<u8>,
+        credential: V2Credential,
+    ) -> Result<HttpResponse, String> {
+        let request = self
+            .http
+            .post(format!(
+                "{}/a/{}/{}",
+                self.base_url,
+                hex(&account_id),
+                route.trim_start_matches('/')
+            ))
+            .header("content-type", "application/octet-stream")
+            .body(body);
+        self.send_with_v2_credential(request, credential)
+    }
+
+    pub fn post_v2_with_header(
+        &self,
+        account_id: [u8; 16],
+        route: &str,
+        body: &serde_json::Value,
+        credential: V2Credential,
+        name: &str,
+        value: &str,
+    ) -> Result<HttpResponse, String> {
+        let request = self
+            .http
+            .post(format!(
+                "{}/a/{}/{}",
+                self.base_url,
+                hex(&account_id),
+                route.trim_start_matches('/')
+            ))
+            .header("content-type", "application/json")
+            .header(name, value)
+            .body(body.to_string());
+        self.send_with_v2_credential(request, credential)
+    }
+
     pub fn post_v2(
         &self,
         account_id: [u8; 16],

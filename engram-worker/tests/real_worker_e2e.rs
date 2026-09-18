@@ -3,8 +3,14 @@
 mod real_worker;
 
 use ed25519_dalek::SigningKey;
+use engram_core::client_ops::{
+    PublicationDeclaration, PublicationDisposition, PublicationEntry, PublicationRecord,
+    PublicationSupport, PublishClaim, PublishRequest,
+};
+use engram_core::envelope::{self, Encoding, ObjectContext, ObjectType};
 use libtest_mimic::{Arguments, Failed, Trial};
 use real_worker::{runtime_availability, RuntimeAvailability, V2Credential, WorkerHarness};
+use std::collections::BTreeSet;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
@@ -52,6 +58,31 @@ fn main() -> ExitCode {
     });
     let trials = vec![
         trial(
+            "required_runtime_mode_missing_exits_nonzero",
+            Arc::clone(&fixture),
+            required_runtime_mode_missing_exits_nonzero,
+        ),
+        trial(
+            "negative_trial_retaining_row_fails_residual_assertion",
+            Arc::clone(&fixture),
+            negative_trial_retaining_row_fails_residual_assertion,
+        ),
+        trial(
+            "negative_trial_forced_restart_fails_with_nonce_mismatch",
+            Arc::clone(&fixture),
+            negative_trial_forced_restart_fails_with_nonce_mismatch,
+        ),
+        trial(
+            "write_once_content_binding_refuses_changed_bytes_and_accepts_identical_retry",
+            Arc::clone(&fixture),
+            write_once_content_binding_refuses_changed_bytes_and_accepts_identical_retry,
+        ),
+        trial(
+            "canonical_object_ids_refuse_uppercase_and_lowercase_round_trip_exact_bytes",
+            Arc::clone(&fixture),
+            canonical_object_ids_refuse_uppercase_and_lowercase_round_trip_exact_bytes,
+        ),
+        trial(
             "lifecycle_write_is_observed_by_state_and_has_bidirectional_fences",
             Arc::clone(&fixture),
             lifecycle_write_is_observed_by_state_and_has_bidirectional_fences,
@@ -74,6 +105,110 @@ fn trial(name: &'static str, fixture: Arc<SuiteFixture>, scenario: Scenario) -> 
         ))),
         SuiteFixture::Failed(reason) => Err(Failed::from(reason.clone())),
     })
+}
+
+struct V2Account {
+    id: [u8; 16],
+    device: SigningKey,
+    pseudonym: [u8; 16],
+    control_head: [u8; 32],
+    client: real_worker::WorkerClient,
+}
+
+impl V2Account {
+    fn create(harness: &WorkerHarness, marker: u8, quota_bytes: u64) -> Result<Self, String> {
+        let id = [marker; 16];
+        let device = SigningKey::from_bytes(&[marker.wrapping_add(1); 32]);
+        let pseudonym =
+            engram_core::cloud::sync::device_pseudonym(&device.verifying_key().to_bytes());
+        let record = vec![marker.wrapping_add(2); 24];
+        let control_head = *blake3::hash(&record).as_bytes();
+        let mut client = harness.client_for_account(id)?;
+        let created = client.post_v2(
+            id,
+            "lifecycle",
+            &serde_json::json!({
+                "operation": "genesis_create",
+                "account_generation": 1,
+                "quota_bytes": quota_bytes,
+                "control_head": control_head,
+                "control_record": record,
+                "device": pseudonym,
+            }),
+            V2Credential::AccountJwt,
+        )?;
+        assert_status(created.status, 200, "v2 account genesis")?;
+        client.mint_worker_token(id, &device, control_head, 1)?;
+        Ok(Self {
+            id,
+            device,
+            pseudonym,
+            control_head,
+            client,
+        })
+    }
+
+    fn publish(&mut self, request: &PublishRequest) -> Result<real_worker::HttpResponse, String> {
+        let wire = serde_json::to_vec(&engram_core::client_ops::PublishEnvelope {
+            control_head: self.control_head,
+            request: request.clone(),
+        })
+        .map_err(|error| error.to_string())?;
+        self.client
+            .post_v2_bytes(self.id, "publish", wire, V2Credential::WorkerToken)
+    }
+
+    fn reserve_and_claim(
+        &mut self,
+        pub_id: [u8; 16],
+        expires_at: u64,
+        claims: Vec<PublishClaim>,
+    ) -> Result<(), String> {
+        let bytes = claims.iter().map(|claim| claim.wire_len).sum();
+        let reserve = self.publish(&PublishRequest::Reserve {
+            pub_id,
+            bytes,
+            expires_at,
+        })?;
+        assert_status(reserve.status, 200, "v2 reserve")?;
+        let claim = self.publish(&PublishRequest::ClaimBatch { pub_id, claims })?;
+        assert_status(claim.status, 200, "v2 claim batch")
+    }
+}
+
+fn claim_for(object_id: [u8; 16], object_type: ObjectType, wire: &[u8]) -> PublishClaim {
+    PublishClaim {
+        object_id,
+        object_type: object_type as u8,
+        wire_len: wire.len() as u64,
+        wire_b3: *blake3::hash(wire).as_bytes(),
+    }
+}
+
+fn object_wire(
+    account_id: [u8; 16],
+    object_id: [u8; 16],
+    marker: u8,
+    object_type: ObjectType,
+) -> Vec<u8> {
+    let context = ObjectContext {
+        account_id,
+        keyset_id: [0xB2; 16],
+        key_epoch: 0,
+        object_type,
+        object_id,
+        encoding: Encoding::Raw,
+    };
+    envelope::seal(&[0x42; 32], &context, &[marker; 24], &[marker; 96])
+        .expect("fixed real-Worker envelope seals")
+}
+
+fn now_ms() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("wall clock after epoch")
+        .as_millis() as u64
 }
 
 fn lifecycle_write_is_observed_by_state_and_has_bidirectional_fences(
@@ -176,6 +311,151 @@ fn roster_write_is_observed_by_chain_and_has_bidirectional_fences(
         return Err("retired v1 GC headers appeared on /chain".into());
     }
     Ok(())
+}
+
+fn required_runtime_mode_missing_exits_nonzero(
+    _harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let missing = RuntimeAvailability::Missing("SKIPPED: wrangler missing".into());
+    if evaluate_runtime_entry(true, &missing).is_ok() {
+        return Err("required runtime mode must fail when runtime is missing".into());
+    }
+    if evaluate_runtime_entry(false, &missing).is_err() {
+        return Err("normal mode must permit an ignored runtime trial".into());
+    }
+    Ok(())
+}
+
+fn negative_trial_retaining_row_fails_residual_assertion(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let account = V2Account::create(&harness, 0x51, 1_000_000)?;
+    let retained = account.client.post_v2(
+        account.id,
+        "test-retain-row",
+        &serde_json::json!({}),
+        V2Credential::AccountJwt,
+    )?;
+    assert_status(retained.status, 200, "retain-row negative control")?;
+    let sampler = account.client.state(account.id)?;
+    let counters = sampler
+        .row_counters()
+        .ok_or_else(|| "retain-row sampler omitted counters".to_string())?;
+    if counters.residual_live_rows == 0 {
+        return Err("negative control failed to retain a materialised row".into());
+    }
+    Ok(())
+}
+
+fn negative_trial_forced_restart_fails_with_nonce_mismatch(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let account = V2Account::create(&harness, 0x52, 1_000_000)?;
+    let graded = account.client.state(account.id)?;
+    let before = graded
+        .row_counters()
+        .ok_or_else(|| "graded request omitted counters".to_string())?;
+    harness.restart()?;
+    let sampler = harness.client_for_account(account.id)?.state(account.id)?;
+    let after = sampler
+        .row_counters()
+        .ok_or_else(|| "restart sampler omitted counters".to_string())?;
+    if before.instance_nonce == after.instance_nonce {
+        return Err("restart negative control did not change the instance nonce".into());
+    }
+    Ok(())
+}
+
+fn write_once_content_binding_refuses_changed_bytes_and_accepts_identical_retry(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut account = V2Account::create(&harness, 0x53, 1_000_000)?;
+    let object_id = [0x21; 16];
+    let pub_id = [0x31; 16];
+    let original = object_wire(account.id, object_id, 0x41, ObjectType::Chunk);
+    let changed = object_wire(account.id, object_id, 0x42, ObjectType::Chunk);
+    assert_equal(
+        original.len(),
+        changed.len(),
+        "equal-length R2 control wires",
+    )?;
+    account.reserve_and_claim(
+        pub_id,
+        now_ms().saturating_add(600_000),
+        vec![claim_for(object_id, ObjectType::Chunk, &original)],
+    )?;
+    let first = account.client.put_object(
+        &real_worker::hex(&object_id),
+        &original,
+        1,
+        Some((pub_id, 0)),
+    )?;
+    assert_status(
+        first.status,
+        200,
+        &format!("initial object PUT: {}", first.text()),
+    )?;
+    let conflict = account.client.put_object(
+        &real_worker::hex(&object_id),
+        &changed,
+        1,
+        Some((pub_id, 0)),
+    )?;
+    assert_status(conflict.status, 409, "changed-byte retry")?;
+    let identical = account.client.put_object(
+        &real_worker::hex(&object_id),
+        &original,
+        1,
+        Some((pub_id, 0)),
+    )?;
+    assert_status(identical.status, 200, "identical-byte retry")?;
+    let after = account.client.get_object(&real_worker::hex(&object_id))?;
+    assert_status(after.status, 200, "object GET after retries")?;
+    assert_equal(after.body, original, "write-once bytes remain unchanged")
+}
+
+fn canonical_object_ids_refuse_uppercase_and_lowercase_round_trip_exact_bytes(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut account = V2Account::create(&harness, 0x54, 1_000_000)?;
+    let object_id = [0xAB; 16];
+    let pub_id = [0x32; 16];
+    let wire = object_wire(account.id, object_id, 0x51, ObjectType::Chunk);
+    account.reserve_and_claim(
+        pub_id,
+        now_ms().saturating_add(600_000),
+        vec![claim_for(object_id, ObjectType::Chunk, &wire)],
+    )?;
+    let lowercase = real_worker::hex(&object_id);
+    let uppercase = lowercase.to_ascii_uppercase();
+    assert_status(
+        account
+            .client
+            .put_object(&uppercase, &wire, 1, Some((pub_id, 0)))?
+            .status,
+        400,
+        "uppercase object PUT",
+    )?;
+    assert_status(
+        account.client.get_object(&uppercase)?.status,
+        400,
+        "uppercase object GET",
+    )?;
+    let stored = account
+        .client
+        .put_object(&lowercase, &wire, 1, Some((pub_id, 0)))?;
+    assert_status(
+        stored.status,
+        200,
+        &format!("lowercase object PUT: {}", stored.text()),
+    )?;
+    let read = account.client.get_object(&lowercase)?;
+    assert_status(read.status, 200, "lowercase object GET")?;
+    assert_equal(read.body, wire, "lowercase exact-byte round trip")
 }
 
 fn assert_bounded(

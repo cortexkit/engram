@@ -450,7 +450,7 @@ fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRout
         (
             Method::Post,
             ["a", account_id, route @ ("lifecycle" | "roster" | "publish" | "restore" | "session" | "sync"
-            | "reclamation")],
+            | "reclamation" | "test-retain-row")],
         ) => EdgeRoute::AccountDo {
             account_id,
             route,
