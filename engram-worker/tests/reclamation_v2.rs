@@ -1,0 +1,423 @@
+mod sql_state {
+    use super::rows_sql::SqlParam;
+
+    #[allow(dead_code)]
+    pub trait StateReadSql {
+        fn rows<T: serde::de::DeserializeOwned>(
+            &self,
+            sql: &str,
+            params: &[SqlParam],
+        ) -> worker::Result<Vec<T>>;
+    }
+}
+
+#[path = "../src/rows_sql.rs"]
+mod rows_sql;
+
+use engram_core::cloud::reclamation::{
+    assert_quota_invariant, claim_delete, confirm_delete, delete_generation, demote_entry,
+    quota_observation, PAGE_MAP_OBJECT_TYPE,
+};
+use engram_core::cloud::reconstruction::{DeleteIntent, ReconstructionState, SurvivingPayload};
+use rows_sql::*;
+use std::sync::{Arc, Mutex};
+
+struct C9SqlEnvironment {
+    connection: Mutex<rusqlite::Connection>,
+}
+
+impl C9SqlEnvironment {
+    fn new() -> Self {
+        Self {
+            connection: Mutex::new(rusqlite::Connection::open_in_memory().unwrap()),
+        }
+    }
+}
+
+fn sql_value(value: &SqlParam) -> rusqlite::types::Value {
+    match value {
+        SqlParam::Integer(value) => (*value).into(),
+        SqlParam::Float(value) => (*value).into(),
+        SqlParam::Text(value) => value.clone().into(),
+        SqlParam::Blob(value) => value.clone().into(),
+        SqlParam::Boolean(value) => i64::from(*value).into(),
+        SqlParam::Null => rusqlite::types::Value::Null,
+    }
+}
+
+impl SqlBackend for C9SqlEnvironment {
+    fn begin_atomic(&self) -> Result<(), String> {
+        self.connection
+            .lock()
+            .unwrap()
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|error| error.to_string())
+    }
+
+    fn commit_atomic(&self) -> Result<(), String> {
+        self.connection
+            .lock()
+            .unwrap()
+            .execute_batch("COMMIT")
+            .map_err(|error| error.to_string())
+    }
+
+    fn rollback_atomic(&self) -> Result<(), String> {
+        self.connection
+            .lock()
+            .unwrap()
+            .execute_batch("ROLLBACK")
+            .map_err(|error| error.to_string())
+    }
+
+    fn execute(&self, sql: &str, params: &[SqlParam]) -> Result<u64, String> {
+        self.connection
+            .lock()
+            .unwrap()
+            .execute(
+                sql,
+                rusqlite::params_from_iter(params.iter().map(sql_value)),
+            )
+            .map(|count| count as u64)
+            .map_err(|error| error.to_string())
+    }
+
+    fn query_rows(&self, sql: &str, params: &[SqlParam]) -> Result<Vec<Vec<u8>>, String> {
+        let connection = self.connection.lock().unwrap();
+        let mut statement = connection.prepare(sql).map_err(|error| error.to_string())?;
+        let names = statement
+            .column_names()
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>();
+        let rows = statement
+            .query_map(
+                rusqlite::params_from_iter(params.iter().map(sql_value)),
+                |row| {
+                    let mut object = serde_json::Map::new();
+                    for (index, name) in names.iter().enumerate() {
+                        let value = match row.get_ref(index)? {
+                            rusqlite::types::ValueRef::Null => serde_json::Value::Null,
+                            rusqlite::types::ValueRef::Integer(value) => value.into(),
+                            rusqlite::types::ValueRef::Real(value) => serde_json::json!(value),
+                            rusqlite::types::ValueRef::Text(value) => {
+                                String::from_utf8_lossy(value).into_owned().into()
+                            }
+                            rusqlite::types::ValueRef::Blob(value) => serde_json::json!(value),
+                        };
+                        object.insert(name.clone(), value);
+                    }
+                    Ok(serde_json::to_vec(&object).unwrap())
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())
+    }
+
+    fn query_typed<T: for<'de> serde::Deserialize<'de>>(
+        &self,
+        sql: &str,
+        params: &[SqlParam],
+    ) -> Result<(Vec<T>, usize), String> {
+        let raw = self.query_rows(sql, params)?;
+        let count = raw.len();
+        let decoded = raw
+            .iter()
+            .map(|row| serde_json::from_slice(row).map_err(|error| error.to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((decoded, count))
+    }
+}
+
+fn page_map(id: u8, wire_len: u64) -> ObjectRow {
+    ObjectRow {
+        object_id: [id; 16],
+        object_type: PAGE_MAP_OBJECT_TYPE,
+        state: ObjectState::Live,
+        wire_len,
+        wire_b3: [id; 32],
+        upload_seq: u64::from(id),
+        refcount: 1,
+        unreferenced_since: Some(0),
+    }
+}
+
+fn run_map_chain_schedule<S: AccountRows>(rows: &mut S) {
+    let device = [1; 16];
+    let old_entry = [2; 16];
+    let new_entry = [3; 16];
+    let old_base = page_map(10, 101);
+    let old_patch = page_map(11, 47);
+    let new_base = page_map(12, 53);
+    let objects = [old_base.clone(), old_patch.clone(), new_base.clone()];
+    let ids = IdSet::new(objects.iter().map(|row| row.object_id).collect()).unwrap();
+    let old_ids = [old_base.object_id, old_patch.object_id];
+    let old_wire_bytes = old_base.wire_len + old_patch.wire_len;
+    let total = old_wire_bytes + new_base.wire_len;
+    let mut setup = objects
+        .iter()
+        .cloned()
+        .map(Effect::InsertObject)
+        .collect::<Vec<_>>();
+    setup.extend([
+        Effect::InsertGeneration(GenerationRow {
+            device,
+            rank: 1,
+            manifest_id: [20; 16],
+            commit_hash: [21; 32],
+            parent_manifest_id: None,
+            published_at: 1,
+            key_epoch: 1,
+            state: GenerationState::Retained,
+            retire_after: Some(2),
+        }),
+        Effect::InsertGenerationEntry(GenerationEntryRow {
+            device,
+            rank: 1,
+            entry_pseudonym: old_entry,
+            disposition: 0,
+            object_count: 2,
+            entry_state: EntryState::Retained,
+        }),
+        Effect::InsertGeneration(GenerationRow {
+            device,
+            rank: 2,
+            manifest_id: [22; 16],
+            commit_hash: [23; 32],
+            parent_manifest_id: Some([20; 16]),
+            published_at: 2,
+            key_epoch: 1,
+            state: GenerationState::Retained,
+            retire_after: None,
+        }),
+        Effect::InsertGenerationEntry(GenerationEntryRow {
+            device,
+            rank: 2,
+            entry_pseudonym: new_entry,
+            disposition: 0,
+            object_count: 1,
+            entry_state: EntryState::Retained,
+        }),
+        Effect::UpdateRegisters(Registers {
+            used_bytes: total,
+            quota_bytes: 100_000,
+            current_rank: 2,
+        }),
+    ]);
+    for object in [&old_base, &old_patch] {
+        setup.push(Effect::InsertSupport(SupportRow {
+            device,
+            rank: 1,
+            object_id: object.object_id,
+            active_entries: 1,
+        }));
+        setup.push(Effect::InsertEntrySupport {
+            dev: device,
+            rank: 1,
+            entry: old_entry,
+            id: object.object_id,
+        });
+    }
+    setup.extend([
+        Effect::InsertSupport(SupportRow {
+            device,
+            rank: 2,
+            object_id: new_base.object_id,
+            active_entries: 1,
+        }),
+        Effect::InsertEntrySupport {
+            dev: device,
+            rank: 2,
+            entry: new_entry,
+            id: new_base.object_id,
+        },
+    ]);
+    rows.apply(&setup).unwrap();
+    assert_quota_invariant(rows, &ids).unwrap();
+
+    let mut checkpoints = vec![("new_base", rows.registers().unwrap().used_bytes)];
+    let effects = demote_entry(rows, device, 1, old_entry, 10).unwrap();
+    rows.apply(&effects).unwrap();
+    checkpoints.push(("quarantine", rows.registers().unwrap().used_bytes));
+    for id in old_ids {
+        let effects = claim_delete(rows, id, 10).unwrap();
+        rows.apply(&effects).unwrap();
+        checkpoints.push(("delete_claim", rows.registers().unwrap().used_bytes));
+    }
+    checkpoints.push(("delete_execute", rows.registers().unwrap().used_bytes));
+
+    let before_base_confirm = rows.registers().unwrap().used_bytes;
+    rows.apply(&confirm_delete(rows, old_base.object_id, 11).unwrap())
+        .unwrap();
+    let after_base_confirm = rows.registers().unwrap().used_bytes;
+    assert_eq!(before_base_confirm - after_base_confirm, old_base.wire_len);
+    let before_patch_confirm = after_base_confirm;
+    rows.apply(&confirm_delete(rows, old_patch.object_id, 12).unwrap())
+        .unwrap();
+    let after_patch_confirm = rows.registers().unwrap().used_bytes;
+    assert_eq!(
+        before_patch_confirm - after_patch_confirm,
+        old_patch.wire_len
+    );
+    checkpoints.push(("delete_confirm", after_patch_confirm));
+    checkpoints.push(("intent_revoke", rows.registers().unwrap().used_bytes));
+
+    rows.apply(&[
+        Effect::UpdateEntryState {
+            dev: device,
+            rank: 1,
+            entry: old_entry,
+            state: EntryState::Retired,
+        },
+        Effect::UpdateGenerationState {
+            dev: device,
+            rank: 1,
+            state: GenerationState::Deleting(None),
+        },
+    ])
+    .unwrap();
+    let effects = delete_generation(rows, device, 1).unwrap();
+    rows.apply(&effects).unwrap();
+    checkpoints.push(("generation_delete", rows.registers().unwrap().used_bytes));
+
+    assert!(checkpoints[..5].iter().all(|(_, used)| *used == total));
+    assert!(checkpoints[5..]
+        .iter()
+        .all(|(_, used)| *used == new_base.wire_len));
+    assert_eq!(after_patch_confirm, total - old_wire_bytes);
+    assert_eq!(rows.registers().unwrap().used_bytes, new_base.wire_len);
+    assert_eq!(
+        rows.object(&old_base.object_id).unwrap().unwrap().refcount,
+        0
+    );
+    assert_eq!(
+        rows.object(&old_patch.object_id).unwrap().unwrap().refcount,
+        0
+    );
+    assert_eq!(
+        rows.object(&new_base.object_id).unwrap().unwrap().state,
+        ObjectState::Live
+    );
+    assert!(rows.generation(&device, 1).unwrap().is_none());
+    assert!(rows.generation(&device, 2).unwrap().is_some());
+    assert_quota_invariant(rows, &ids).unwrap();
+}
+
+fn run_random_reconstruction_sequences<S: AccountRows>(
+    rows: &mut S,
+    scenario_seed: u64,
+) -> Vec<(u64, u64)> {
+    let mut random = scenario_seed;
+    let mut reconstruction = ReconstructionState::begin([]);
+    let mut admitted_ids = Vec::new();
+    let mut claimable = Vec::new();
+    let mut claimed = Vec::new();
+    let mut admitted_bytes = 0u64;
+    let mut used_bytes = 0u64;
+    let mut trace = Vec::new();
+
+    for step in 0..96u64 {
+        random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let action = random % 3;
+        if admitted_ids.len() < 32 && (action == 0 || claimable.is_empty() && claimed.is_empty()) {
+            let ordinal = admitted_ids.len() as u64;
+            let mut object_id = [0u8; 16];
+            object_id[..8].copy_from_slice(&scenario_seed.to_be_bytes());
+            object_id[8..].copy_from_slice(&ordinal.to_be_bytes());
+            let wire_len = 1 + (random.rotate_left(17) % 4096);
+            let wire_b3 = [ordinal as u8; 32];
+            if random & 4 != 0 {
+                reconstruction.replay_intent(DeleteIntent {
+                    object_id,
+                    wire_b3,
+                    episode_seq: ordinal + 1,
+                });
+            }
+            let state = reconstruction
+                .admit_payload(SurvivingPayload {
+                    object_id,
+                    object_type: PAGE_MAP_OBJECT_TYPE,
+                    wire_len,
+                    wire_b3,
+                })
+                .unwrap();
+            admitted_bytes += wire_len;
+            used_bytes += wire_len;
+            rows.apply(&[
+                Effect::InsertObject(ObjectRow {
+                    object_id,
+                    object_type: PAGE_MAP_OBJECT_TYPE,
+                    state,
+                    wire_len,
+                    wire_b3,
+                    upload_seq: ordinal,
+                    refcount: 0,
+                    unreferenced_since: Some(step),
+                }),
+                Effect::UpdateRegisters(Registers {
+                    used_bytes,
+                    quota_bytes: u64::MAX,
+                    current_rank: 0,
+                }),
+            ])
+            .unwrap();
+            if state == ObjectState::ProtectedUnknown {
+                claimable.push(object_id);
+            }
+            admitted_ids.push(object_id);
+            assert_eq!(reconstruction.used_bytes(), admitted_bytes);
+        } else if action == 1 && !claimable.is_empty() {
+            let index = random as usize % claimable.len();
+            let object_id = claimable.swap_remove(index);
+            rows.apply(&claim_delete(rows, object_id, step + 100).unwrap())
+                .unwrap();
+            claimed.push(object_id);
+        } else if !claimed.is_empty() {
+            let index = random as usize % claimed.len();
+            let object_id = claimed.swap_remove(index);
+            let wire_len = rows.object(&object_id).unwrap().unwrap().wire_len;
+            rows.apply(&confirm_delete(rows, object_id, step + 100).unwrap())
+                .unwrap();
+            used_bytes -= wire_len;
+        } else if !claimable.is_empty() {
+            let index = random as usize % claimable.len();
+            let object_id = claimable.swap_remove(index);
+            rows.apply(&claim_delete(rows, object_id, step + 100).unwrap())
+                .unwrap();
+            claimed.push(object_id);
+        }
+
+        let ids = IdSet::new(admitted_ids.clone()).unwrap();
+        assert_quota_invariant(rows, &ids).unwrap();
+        let observation = quota_observation(rows, &ids).unwrap();
+        assert_eq!(observation.used_bytes, used_bytes);
+        trace.push((observation.used_bytes, observation.invariant_bytes));
+    }
+    trace
+}
+
+#[test]
+fn c9_shared_property_suite_runs_memrows_and_sqlrows() {
+    let mut mem = MemRows::new();
+    run_map_chain_schedule(&mut mem);
+    let backend = Arc::new(C9SqlEnvironment::new());
+    let counters = RequestCounters::new(Arc::new(InstanceGauge::new("c9-sqlrows".into())));
+    let mut sql = SqlRows::new(CountingSql::new(backend, counters));
+    run_map_chain_schedule(&mut sql);
+
+    for seed in [0x5eed_u64, 0xc10d, 0x51a7, 0xdead_beef] {
+        let mut mem = MemRows::new();
+        let mem_trace = run_random_reconstruction_sequences(&mut mem, seed);
+
+        let backend = Arc::new(C9SqlEnvironment::new());
+        let counters =
+            RequestCounters::new(Arc::new(InstanceGauge::new(format!("c9-random-{seed:x}"))));
+        let mut sql = SqlRows::new(CountingSql::new(backend, counters));
+        let sql_trace = run_random_reconstruction_sequences(&mut sql, seed);
+        assert_eq!(
+            sql_trace, mem_trace,
+            "row backends diverged for seed {seed:#x}"
+        );
+    }
+}

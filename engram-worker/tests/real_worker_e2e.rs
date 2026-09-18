@@ -619,22 +619,19 @@ fn enumerated_op_coverage_check(_harness: &Mutex<WorkerHarness>) -> Result<(), S
         ("head_cas_page", true),
         ("head_cas_commit", true),
         ("pin", false),
-        ("retire", false),
+        ("retire", true),
         ("rescue", false),
-        ("sync", false),
+        ("sync", true),
         ("retention_candidates", false),
         ("expired_reservations", false),
-        ("delete_queue", false),
+        ("delete_queue", true),
         ("closure_pages", false),
     ];
     let expected_unrouted = BTreeSet::from([
         "pin",
-        "retire",
         "rescue",
-        "sync",
         "retention_candidates",
         "expired_reservations",
-        "delete_queue",
         "closure_pages",
     ]);
     let unrouted = attributed_ops

@@ -1,0 +1,316 @@
+use engram_core::cloud::reclamation::{
+    assert_quota_invariant, claim_delete, confirm_delete, delete_generation, demote_entry,
+    next_phase, SchedulerPhase, PAGE_MAP_OBJECT_TYPE,
+};
+use engram_core::cloud::rows::{
+    AccountRows, DeleteRow, Effect, EntryState, GenerationEntryRow, GenerationRow, GenerationState,
+    IdSet, MemRows, ObjectRow, ObjectState, PinRow, Registers, SupportRow,
+};
+
+fn object(id: u8, wire_len: u64) -> ObjectRow {
+    ObjectRow {
+        object_id: [id; 16],
+        object_type: PAGE_MAP_OBJECT_TYPE,
+        state: ObjectState::Live,
+        wire_len,
+        wire_b3: [id; 32],
+        upload_seq: u64::from(id),
+        refcount: 1,
+        unreferenced_since: Some(0),
+    }
+}
+
+fn retained_entry_rows(pin_expires_at: Option<u64>) -> MemRows {
+    let device = [31; 16];
+    let entry = [32; 16];
+    let object_id = [33; 16];
+    let mut rows = MemRows::new();
+    let mut effects = vec![
+        Effect::InsertObject(ObjectRow {
+            object_id,
+            object_type: PAGE_MAP_OBJECT_TYPE,
+            state: ObjectState::Live,
+            wire_len: 10,
+            wire_b3: [34; 32],
+            upload_seq: 1,
+            refcount: 1,
+            unreferenced_since: None,
+        }),
+        Effect::InsertGeneration(GenerationRow {
+            device,
+            rank: 1,
+            manifest_id: [35; 16],
+            commit_hash: [36; 32],
+            parent_manifest_id: None,
+            published_at: 1,
+            key_epoch: 1,
+            state: GenerationState::Retained,
+            retire_after: Some(2),
+        }),
+        Effect::InsertGenerationEntry(GenerationEntryRow {
+            device,
+            rank: 1,
+            entry_pseudonym: entry,
+            disposition: 0,
+            object_count: 1,
+            entry_state: EntryState::Retained,
+        }),
+        Effect::InsertSupport(SupportRow {
+            device,
+            rank: 1,
+            object_id,
+            active_entries: 1,
+        }),
+        Effect::InsertEntrySupport {
+            dev: device,
+            rank: 1,
+            entry,
+            id: object_id,
+        },
+    ];
+    if let Some(expires_at) = pin_expires_at {
+        effects.push(Effect::InsertPin(PinRow {
+            pin_id: [37; 16],
+            device,
+            rank: 1,
+            created_at: 0,
+            expires_at,
+        }));
+    }
+    rows.apply(&effects).unwrap();
+    rows
+}
+
+fn delete_candidate(state: ObjectState, refcount: u64, unreferenced_since: Option<u64>) -> MemRows {
+    let mut rows = MemRows::new();
+    rows.apply(&[
+        Effect::InsertObject(ObjectRow {
+            object_id: [41; 16],
+            object_type: PAGE_MAP_OBJECT_TYPE,
+            state,
+            wire_len: 10,
+            wire_b3: [42; 32],
+            upload_seq: 1,
+            refcount,
+            unreferenced_since,
+        }),
+        Effect::UpdateRegisters(Registers {
+            used_bytes: 10,
+            quota_bytes: 100,
+            current_rank: 0,
+        }),
+    ])
+    .unwrap();
+    rows
+}
+
+#[test]
+fn page_map_chain_retires_and_quota_moves_only_at_delete_confirm() {
+    let device = [1; 16];
+    let entry = [2; 16];
+    let base = object(10, 101);
+    let patch_one = object(11, 47);
+    let patch_two = object(12, 53);
+    let ids = IdSet::new(vec![
+        base.object_id,
+        patch_one.object_id,
+        patch_two.object_id,
+    ])
+    .unwrap();
+    let total_wire = base.wire_len + patch_one.wire_len + patch_two.wire_len;
+    let mut rows = MemRows::new();
+    rows.apply(&[
+        Effect::InsertObject(base.clone()),
+        Effect::InsertObject(patch_one.clone()),
+        Effect::InsertObject(patch_two.clone()),
+        Effect::InsertGeneration(GenerationRow {
+            device,
+            rank: 1,
+            manifest_id: [20; 16],
+            commit_hash: [21; 32],
+            parent_manifest_id: None,
+            published_at: 1,
+            key_epoch: 1,
+            state: GenerationState::Retained,
+            retire_after: Some(2),
+        }),
+        Effect::InsertGenerationEntry(GenerationEntryRow {
+            device,
+            rank: 1,
+            entry_pseudonym: entry,
+            disposition: 0,
+            object_count: 3,
+            entry_state: EntryState::Retained,
+        }),
+        Effect::InsertSupport(SupportRow {
+            device,
+            rank: 1,
+            object_id: base.object_id,
+            active_entries: 1,
+        }),
+        Effect::InsertSupport(SupportRow {
+            device,
+            rank: 1,
+            object_id: patch_one.object_id,
+            active_entries: 1,
+        }),
+        Effect::InsertSupport(SupportRow {
+            device,
+            rank: 1,
+            object_id: patch_two.object_id,
+            active_entries: 1,
+        }),
+        Effect::UpdateRegisters(Registers {
+            used_bytes: total_wire,
+            quota_bytes: 10_000,
+            current_rank: 2,
+        }),
+    ])
+    .unwrap();
+    rows.entry_supports
+        .insert((device, 1, entry), ids.as_slice().to_vec());
+
+    let mut used_after_each_step = Vec::new();
+    rows.apply(&demote_entry(&rows, device, 1, entry, 10).unwrap())
+        .unwrap();
+    used_after_each_step.push(rows.registers().unwrap().used_bytes);
+    for id in ids.iter() {
+        assert_eq!(rows.object(id).unwrap().unwrap().refcount, 0);
+        assert_eq!(
+            rows.support(&device, 1, &IdSet::new(vec![*id]).unwrap())
+                .unwrap()[0]
+                .active_entries,
+            0
+        );
+    }
+
+    for id in ids.iter() {
+        rows.apply(&claim_delete(&rows, *id, 10).unwrap()).unwrap();
+    }
+    used_after_each_step.push(rows.registers().unwrap().used_bytes);
+    // R2 delete execution is external I/O and deliberately has no row/quota effect.
+    used_after_each_step.push(rows.registers().unwrap().used_bytes);
+
+    for id in ids.iter() {
+        rows.apply(&confirm_delete(&rows, *id, 11).unwrap())
+            .unwrap();
+    }
+    used_after_each_step.push(rows.registers().unwrap().used_bytes);
+    // Intent revoke also performs only external idempotent I/O.
+    used_after_each_step.push(rows.registers().unwrap().used_bytes);
+
+    rows.apply(&[
+        Effect::UpdateEntryState {
+            dev: device,
+            rank: 1,
+            entry,
+            state: EntryState::Retired,
+        },
+        Effect::UpdateGenerationState {
+            dev: device,
+            rank: 1,
+            state: GenerationState::Deleting(None),
+        },
+    ])
+    .unwrap();
+    rows.apply(&delete_generation(&rows, device, 1).unwrap())
+        .unwrap();
+    used_after_each_step.push(rows.registers().unwrap().used_bytes);
+
+    assert_eq!(
+        used_after_each_step,
+        vec![total_wire, total_wire, total_wire, 0, 0, 0]
+    );
+    assert_eq!(rows.generation(&device, 1).unwrap(), None);
+    for id in ids.iter() {
+        assert_eq!(
+            rows.object(id).unwrap().unwrap().state,
+            ObjectState::Deleted
+        );
+    }
+    assert_quota_invariant(&rows, &ids).unwrap();
+
+    let mut phase = Some(SchedulerPhase::RetentionDemotion);
+    let mut ordered = Vec::new();
+    while let Some(current) = phase {
+        ordered.push(current);
+        phase = next_phase(current);
+    }
+    assert_eq!(
+        ordered,
+        vec![
+            SchedulerPhase::RetentionDemotion,
+            SchedulerPhase::DeleteClaim,
+            SchedulerPhase::DeleteExecute,
+            SchedulerPhase::DeleteConfirm,
+            SchedulerPhase::IntentRevoke,
+            SchedulerPhase::GenerationDeletion,
+        ]
+    );
+}
+
+#[test]
+fn quota_and_reclamation_guards_cover_independent_refusal_arms() {
+    let mut wrong_quota = delete_candidate(ObjectState::Live, 0, Some(0));
+    wrong_quota
+        .apply(&[Effect::UpdateRegisters(Registers {
+            used_bytes: 9,
+            quota_bytes: 100,
+            current_rank: 0,
+        })])
+        .unwrap();
+    assert!(assert_quota_invariant(&wrong_quota, &IdSet::new(vec![[41; 16]]).unwrap()).is_err());
+
+    assert!(claim_delete(
+        &delete_candidate(ObjectState::Claimed, 0, Some(0)),
+        [41; 16],
+        10
+    )
+    .is_err());
+    assert!(claim_delete(
+        &delete_candidate(ObjectState::Live, 1, Some(0)),
+        [41; 16],
+        10
+    )
+    .is_err());
+    assert!(claim_delete(&delete_candidate(ObjectState::Live, 0, None), [41; 16], 10).is_err());
+    assert!(claim_delete(
+        &delete_candidate(ObjectState::Live, 0, Some(11)),
+        [41; 16],
+        10
+    )
+    .is_err());
+    assert!(claim_delete(
+        &delete_candidate(ObjectState::Live, 0, Some(9)),
+        [41; 16],
+        10
+    )
+    .is_ok());
+
+    let mut wrong_state = delete_candidate(ObjectState::Live, 0, Some(0));
+    wrong_state
+        .apply(&[Effect::InsertDelete(DeleteRow {
+            object_id: [41; 16],
+            scheduled_at: 10,
+        })])
+        .unwrap();
+    assert!(confirm_delete(&wrong_state, [41; 16], 11).is_err());
+    let missing_token = delete_candidate(ObjectState::DeletePending, 0, Some(0));
+    assert!(confirm_delete(&missing_token, [41; 16], 11).is_err());
+}
+
+#[test]
+fn demotion_uses_strict_pin_expiry_and_decrements_support() {
+    assert!(demote_entry(&retained_entry_rows(Some(11)), [31; 16], 1, [32; 16], 10).is_err());
+    for expires_at in [9, 10] {
+        let mut rows = retained_entry_rows(Some(expires_at));
+        rows.apply(&demote_entry(&rows, [31; 16], 1, [32; 16], 10).unwrap())
+            .unwrap();
+        assert_eq!(
+            rows.support(&[31; 16], 1, &IdSet::new(vec![[33; 16]]).unwrap())
+                .unwrap()[0]
+                .active_entries,
+            0
+        );
+    }
+}

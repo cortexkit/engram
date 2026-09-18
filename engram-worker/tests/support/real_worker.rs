@@ -227,6 +227,28 @@ impl WorkerHarness {
         self.spawn_worker()
     }
 
+    #[allow(dead_code)]
+    pub fn with_worker_stopped<T>(
+        &mut self,
+        action: impl FnOnce(&Path) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.stop_worker();
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| action(&self.persist_dir)));
+        let restart = self.spawn_worker();
+        match outcome {
+            Ok(Ok(value)) => restart.map(|()| value),
+            Ok(Err(error)) => {
+                let _ = restart;
+                Err(error)
+            }
+            Err(payload) => {
+                let _ = restart;
+                std::panic::resume_unwind(payload)
+            }
+        }
+    }
+
     fn with_restore_pin_sql<T>(
         &mut self,
         account_id: [u8; 16],
@@ -997,6 +1019,26 @@ impl WorkerClient {
                 false,
             )
             .body(body),
+        )
+    }
+
+    #[allow(dead_code)]
+    pub fn post_reclamation(
+        &self,
+        account_id: [u8; 16],
+        body: &serde_json::Value,
+    ) -> Result<HttpResponse, String> {
+        self.send(
+            self.authorized(
+                self.http.post(format!(
+                    "{}/account/{}/reclamation",
+                    self.base_url,
+                    hex(&account_id)
+                )),
+                true,
+            )
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(body).map_err(|error| error.to_string())?),
         )
     }
 

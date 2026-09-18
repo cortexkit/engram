@@ -859,6 +859,13 @@ pub struct CloudTailUploader {
 }
 
 impl TailUploader for CloudTailUploader {
+    fn claim_context(&self) -> (u64, u64) {
+        (
+            u64::from(self.account_generation),
+            u64::from(self.key_epoch),
+        )
+    }
+
     fn put_tail(&mut self, mut upload: TailUpload) -> Result<(), UploadError> {
         let context = engram_core::envelope::ObjectContext {
             account_id: self.account_id,
@@ -881,7 +888,7 @@ impl TailUploader for CloudTailUploader {
             .map_err(|error| UploadError::Rejected(format!("tail sealing failed: {error:?}")))?;
         self.target
             .put_session_tail(self.account_id, self.account_generation, upload)
-            .map_err(|error| upload_cloud_error(error, false))
+            .map_err(upload_cloud_error)
     }
 }
 
@@ -915,7 +922,7 @@ where
     F: FnOnce() -> Result<serde_json::Value, crate::cloud::CloudError>,
 {
     let ambiguous = matches!(&error, crate::cloud::CloudError::Http(_));
-    let original = upload_cloud_error(error, false);
+    let original = upload_cloud_error(error);
     if !ambiguous {
         return original;
     }
@@ -1032,32 +1039,20 @@ impl TokenCasPublisher for CloudTokenCasPublisher<'_> {
                 let wire = engram_core::cloud::session_gateway::request_wire(&req, &handle, body);
                 self.target
                     .session_op(self.account_id, self.session_ref, wire)
-                    .map_err(|error| upload_cloud_error(error, true))?;
+                    .map_err(upload_cloud_error)?;
                 Ok(())
             },
         )
     }
 }
 
-fn upload_cloud_error(error: crate::cloud::CloudError, batch_floor: bool) -> UploadError {
-    if let crate::cloud::CloudError::Rejected(429, body) = &error {
-        if batch_floor {
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
-                if let Some(retry) = value
-                    .get("retryAfterDoMs")
-                    .and_then(serde_json::Value::as_u64)
-                {
-                    return UploadError::BatchFloor {
-                        retry_after_do_ms: retry,
-                    };
-                }
-            }
-            return UploadError::BatchFloor {
-                retry_after_do_ms: 1_000,
-            };
+fn upload_cloud_error(error: crate::cloud::CloudError) -> UploadError {
+    match &error {
+        crate::cloud::CloudError::Rejected(status, body) => {
+            UploadError::from_status_body(*status, body)
         }
+        _ => UploadError::Rejected(format!("{error:?}")),
     }
-    UploadError::Rejected(format!("{error:?}"))
 }
 
 fn cloud_transport_error(error: crate::cloud::CloudError) -> TransportError {
@@ -1458,13 +1453,10 @@ mod tests {
                     .map_err(|error| UploadError::Rejected(format!("{error:?}")))
             },
             |_| {
-                Err(upload_cloud_error(
-                    crate::cloud::CloudError::Rejected(
-                        429,
-                        serde_json::json!({"error":"batch_floor","retryAfterDoMs":321}).to_string(),
-                    ),
-                    true,
-                ))
+                Err(upload_cloud_error(crate::cloud::CloudError::Rejected(
+                    429,
+                    serde_json::json!({"code":"batch_floor","retryAfterDoMs":321}).to_string(),
+                )))
             },
         );
 
@@ -1670,10 +1662,7 @@ mod tests {
             },
         );
 
-        assert_eq!(
-            error,
-            UploadError::Rejected("Rejected(409, \"typed refusal\")".into())
-        );
+        assert_eq!(error, UploadError::Rejected("typed refusal".into()));
         assert_eq!(reads.get(), 0, "typed refusals must not trigger readback");
         assert_eq!(
             store

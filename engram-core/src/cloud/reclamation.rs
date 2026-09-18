@@ -1,0 +1,266 @@
+//! Row-backed Cloud Plane v2 retention and reclamation decisions.
+//!
+//! Every function returns one atomic effect batch. The worker owns R2 I/O,
+//! while this module owns the row predicates and quota transitions.
+
+use crate::cloud::rows::{
+    AccountRows, Effect, EntryPseudonym, EntryState, GenerationState, IdSet, ObjectId, ObjectState,
+    Pseudonym, RetiredRow, RowsError, TaskKind, TaskRow,
+};
+
+pub const PAGE_MAP_OBJECT_TYPE: u8 = 9;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchedulerPhase {
+    RetentionDemotion,
+    DeleteClaim,
+    DeleteExecute,
+    DeleteConfirm,
+    IntentRevoke,
+    GenerationDeletion,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuotaObservation {
+    pub used_bytes: u64,
+    pub invariant_bytes: u64,
+}
+
+pub fn quota_observation<S: AccountRows>(
+    rows: &S,
+    admitted_ids: &IdSet<256>,
+) -> Result<QuotaObservation, RowsError> {
+    let object_bytes = rows
+        .objects(admitted_ids)?
+        .into_iter()
+        .flatten()
+        .filter(|row| {
+            matches!(
+                row.state,
+                ObjectState::Claimed
+                    | ObjectState::Live
+                    | ObjectState::DeletePending
+                    | ObjectState::ProtectedUnknown
+            )
+        })
+        .try_fold(0u64, |total, row| total.checked_add(row.wire_len))
+        .ok_or_else(|| RowsError::InvalidInput("quota invariant overflow".into()))?;
+    let registers = rows.registers()?;
+    Ok(QuotaObservation {
+        used_bytes: registers.used_bytes,
+        invariant_bytes: object_bytes,
+    })
+}
+
+pub fn assert_quota_invariant<S: AccountRows>(
+    rows: &S,
+    admitted_ids: &IdSet<256>,
+) -> Result<(), RowsError> {
+    let observation = quota_observation(rows, admitted_ids)?;
+    if observation.used_bytes != observation.invariant_bytes {
+        return Err(RowsError::Conflict(format!(
+            "used_bytes {} does not equal counted object bytes {}",
+            observation.used_bytes, observation.invariant_bytes
+        )));
+    }
+    Ok(())
+}
+
+pub fn demote_entry<S: AccountRows>(
+    rows: &S,
+    device: Pseudonym,
+    rank: u64,
+    entry: EntryPseudonym,
+    now_ms: u64,
+) -> Result<Vec<Effect>, RowsError> {
+    let generation = rows
+        .generation(&device, rank)?
+        .ok_or_else(|| RowsError::NotFound("generation".into()))?;
+    if generation.state != GenerationState::Retained {
+        return Err(RowsError::Conflict("generation is not retained".into()));
+    }
+    if rows
+        .pins_on(&device, rank, None)?
+        .rows
+        .into_iter()
+        .any(|pin| pin.expires_at > now_ms)
+    {
+        return Err(RowsError::Conflict("generation_pinned".into()));
+    }
+    let entry_row = rows
+        .generation_entries(&device, rank, None)?
+        .rows
+        .into_iter()
+        .find(|row| row.entry_pseudonym == entry)
+        .ok_or_else(|| RowsError::NotFound("generation entry".into()))?;
+    if entry_row.entry_state != EntryState::Retained {
+        return Err(RowsError::Conflict("entry is not retained".into()));
+    }
+
+    let mut effects = vec![Effect::UpdateEntryState {
+        dev: device,
+        rank,
+        entry,
+        state: EntryState::Quarantined(now_ms),
+    }];
+    for object_id in rows.entry_support(&device, rank, &entry, None)?.rows {
+        let support = rows
+            .support(&device, rank, &IdSet::new(vec![object_id])?)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| RowsError::Conflict("entry support has no support row".into()))?;
+        if support.active_entries == 0 {
+            return Err(RowsError::Conflict(
+                "support refcount is already zero".into(),
+            ));
+        }
+        effects.push(Effect::UpdateSupportActiveEntries {
+            dev: device,
+            rank,
+            id: object_id,
+            delta: -1,
+        });
+        if support.active_entries == 1 {
+            effects.push(Effect::UpdateObjectRefcount {
+                id: object_id,
+                delta: -1,
+            });
+            effects.push(Effect::UpdateObjectUnreferencedSince {
+                id: object_id,
+                at: Some(now_ms),
+            });
+        }
+    }
+    Ok(effects)
+}
+
+pub fn claim_delete<S: AccountRows>(
+    rows: &S,
+    object_id: ObjectId,
+    now_ms: u64,
+) -> Result<Vec<Effect>, RowsError> {
+    let object = rows
+        .object(&object_id)?
+        .ok_or_else(|| RowsError::NotFound("object".into()))?;
+    if !matches!(
+        object.state,
+        ObjectState::Live | ObjectState::ProtectedUnknown
+    ) || object.refcount != 0
+        || object
+            .unreferenced_since
+            .is_none_or(|unreferenced| unreferenced > now_ms)
+    {
+        return Err(RowsError::Conflict("object_not_delete_candidate".into()));
+    }
+    if !rows.open_holds_on(&object_id, None)?.rows.is_empty() {
+        return Err(RowsError::Conflict("object_has_open_hold".into()));
+    }
+    for (device, rank) in rows.object_generations(&object_id, None)?.rows {
+        if !rows.pins_on(&device, rank, None)?.rows.is_empty() {
+            return Err(RowsError::Conflict("object_generation_pinned".into()));
+        }
+    }
+    Ok(vec![
+        Effect::UpdateObjectState {
+            id: object_id,
+            state: ObjectState::DeletePending,
+        },
+        Effect::InsertDelete(crate::cloud::rows::DeleteRow {
+            object_id,
+            scheduled_at: now_ms,
+        }),
+    ])
+}
+
+pub fn confirm_delete<S: AccountRows>(
+    rows: &S,
+    object_id: ObjectId,
+    now_ms: u64,
+) -> Result<Vec<Effect>, RowsError> {
+    let object = rows
+        .object(&object_id)?
+        .ok_or_else(|| RowsError::NotFound("object".into()))?;
+    if object.state != ObjectState::DeletePending
+        || !rows
+            .pending_deletes(None)?
+            .rows
+            .iter()
+            .any(|row| row.object_id == object_id)
+    {
+        return Err(RowsError::Conflict("delete_token_mismatch".into()));
+    }
+    let mut registers = rows.registers()?;
+    registers.used_bytes = registers
+        .used_bytes
+        .checked_sub(object.wire_len)
+        .ok_or_else(|| RowsError::Conflict("used_bytes_underflow".into()))?;
+    Ok(vec![
+        Effect::UpdateObjectState {
+            id: object_id,
+            state: ObjectState::Deleted,
+        },
+        Effect::UpdateRegisters(registers),
+        Effect::RemoveDelete(object_id),
+        Effect::RecordRetired(RetiredRow {
+            object_id,
+            retired_at: now_ms,
+        }),
+    ])
+}
+
+pub fn delete_generation<S: AccountRows>(
+    rows: &S,
+    device: Pseudonym,
+    rank: u64,
+) -> Result<Vec<Effect>, RowsError> {
+    let generation = rows
+        .generation(&device, rank)?
+        .ok_or_else(|| RowsError::NotFound("generation".into()))?;
+    if !matches!(generation.state, GenerationState::Deleting(_)) {
+        return Err(RowsError::Conflict("generation_not_deleting".into()));
+    }
+    let entries = rows.generation_entries(&device, rank, None)?.rows;
+    if entries
+        .iter()
+        .any(|entry| !matches!(entry.entry_state, EntryState::Retired | EntryState::Lost))
+    {
+        return Err(RowsError::Conflict("generation_has_live_entries".into()));
+    }
+    let mut effects = entries
+        .into_iter()
+        .map(|entry| Effect::DeleteGenerationEntry {
+            dev: device,
+            rank,
+            entry: entry.entry_pseudonym,
+        })
+        .collect::<Vec<_>>();
+    effects.push(Effect::DeleteGeneration { dev: device, rank });
+    Ok(effects)
+}
+
+pub fn schedule_phase(phase: SchedulerPhase, now_ms: u64) -> TaskRow {
+    TaskRow {
+        kind: match phase {
+            SchedulerPhase::RetentionDemotion => TaskKind::Demotion,
+            SchedulerPhase::DeleteClaim => TaskKind::DeleteClaim,
+            SchedulerPhase::DeleteExecute | SchedulerPhase::DeleteConfirm => {
+                TaskKind::DeleteExecute
+            }
+            SchedulerPhase::IntentRevoke => TaskKind::IntentRevoke,
+            SchedulerPhase::GenerationDeletion => TaskKind::GenerationGc,
+        },
+        cursor: None,
+        deadline: now_ms,
+    }
+}
+
+pub fn next_phase(phase: SchedulerPhase) -> Option<SchedulerPhase> {
+    match phase {
+        SchedulerPhase::RetentionDemotion => Some(SchedulerPhase::DeleteClaim),
+        SchedulerPhase::DeleteClaim => Some(SchedulerPhase::DeleteExecute),
+        SchedulerPhase::DeleteExecute => Some(SchedulerPhase::DeleteConfirm),
+        SchedulerPhase::DeleteConfirm => Some(SchedulerPhase::IntentRevoke),
+        SchedulerPhase::IntentRevoke => Some(SchedulerPhase::GenerationDeletion),
+        SchedulerPhase::GenerationDeletion => None,
+    }
+}

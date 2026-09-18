@@ -12,6 +12,53 @@ use rows_sql::AccountRows;
 use std::{cell::RefCell, rc::Rc};
 use worker::{Method, Request, Response, Result};
 
+#[path = "reclamation_routes.rs"]
+mod reclamation_routes;
+#[path = "sync_routes.rs"]
+mod sync_routes;
+
+async fn apply_effects<B: rows_sql::SqlBackend + 'static>(
+    rows: &rows_sql::SqlRows<B>,
+    account_do: &EngramAccountDo,
+    effects: Vec<rows_sql::Effect>,
+) -> std::result::Result<(), rows_sql::RowsError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let outcome = Rc::new(RefCell::new(None));
+        let transaction_outcome = Rc::clone(&outcome);
+        let mut write_rows = rows.fork();
+        let transaction = account_do
+            .state
+            .storage()
+            .transaction(move |_txn| async move {
+                let result = write_rows.apply(&effects);
+                let refused = result.is_err();
+                *transaction_outcome.borrow_mut() = Some(result);
+                if refused {
+                    Err(worker::Error::RustError("row effect batch refused".into()))
+                } else {
+                    Ok(())
+                }
+            })
+            .await;
+        let captured = outcome.borrow_mut().take();
+        captured.unwrap_or_else(|| {
+            Err(rows_sql::RowsError::Storage(
+                transaction
+                    .err()
+                    .map(|error| error.to_string())
+                    .unwrap_or_else(|| "row transaction produced no outcome".into()),
+            ))
+        })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = account_do;
+        let mut write_rows = rows.fork();
+        write_rows.apply(&effects)
+    }
+}
+
 /// Dispatch v2 routes while keeping every state row read behind `CountingSql`.
 pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     req: &mut Request,
@@ -19,6 +66,12 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     account_do: &EngramAccountDo,
 ) -> Option<Result<Response>> {
     let path = req.path();
+    if let Some(response) = sync_routes::dispatch(req, rows, account_do).await {
+        return Some(response);
+    }
+    if let Some(response) = reclamation_routes::dispatch(req, rows, account_do).await {
+        return Some(response);
+    }
     if req.method() == Method::Post && path.ends_with("/publish") {
         if let Err(error) = rows.prepare_publish_schema() {
             return Some(Response::error(

@@ -36,7 +36,7 @@ pub struct BarrierResult {
     pub queued_increments: usize,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TailUpload {
     pub object_id: [u8; 16],
     pub session_ref: [u8; 16],
@@ -100,11 +100,97 @@ impl WalSource for StoreWalSource<'_> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UploadError {
     BatchFloor { retry_after_do_ms: u64 },
+    DeletePendingReuse,
+    RetiredId,
+    ObjectIdBoundDifferently,
+    ClaimSeqConflict,
+    CloudPlaneVersionMismatch,
     Rejected(String),
+}
+
+impl UploadError {
+    pub fn from_status_body(status: u16, body: &str) -> Self {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+            return Self::Rejected(body.to_owned());
+        };
+        let code = value.get("code").and_then(serde_json::Value::as_str);
+        match (status, code) {
+            (429, Some("batch_floor")) => value
+                .get("retryAfterDoMs")
+                .and_then(serde_json::Value::as_u64)
+                .filter(|retry| *retry > 0)
+                .map(|retry_after_do_ms| Self::BatchFloor { retry_after_do_ms })
+                .unwrap_or_else(|| Self::Rejected(body.to_owned())),
+            (409, Some("delete_pending_reuse")) => Self::DeletePendingReuse,
+            (409, Some("retired_id")) => Self::RetiredId,
+            (409, Some("object_id_bound_differently")) => Self::ObjectIdBoundDifferently,
+            (409, Some("claim_seq_conflict")) => Self::ClaimSeqConflict,
+            (426, Some("cloud_plane_version_mismatch")) => Self::CloudPlaneVersionMismatch,
+            _ => Self::Rejected(body.to_owned()),
+        }
+    }
+
+    pub fn consumes_pending_claim(&self) -> bool {
+        matches!(
+            self,
+            Self::DeletePendingReuse
+                | Self::RetiredId
+                | Self::ObjectIdBoundDifferently
+                | Self::ClaimSeqConflict
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingTailClaim {
+    pub session_ref: [u8; 16],
+    pub claim_seq: u64,
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub object_id: [u8; 16],
+    pub wire_len: u64,
+    pub wire_b3: [u8; 32],
+    pub account_generation: u64,
+    pub key_epoch: u64,
+}
+
+impl From<engram_store::PendingTailClaimRow> for PendingTailClaim {
+    fn from(row: engram_store::PendingTailClaimRow) -> Self {
+        Self {
+            session_ref: row.session_ref,
+            claim_seq: row.claim_seq,
+            first_seq: row.first_seq,
+            last_seq: row.last_seq,
+            object_id: row.object_id,
+            wire_len: row.wire_len,
+            wire_b3: row.wire_b3,
+            account_generation: row.account_generation,
+            key_epoch: row.key_epoch,
+        }
+    }
+}
+
+impl From<&PendingTailClaim> for engram_store::PendingTailClaimRow {
+    fn from(claim: &PendingTailClaim) -> Self {
+        Self {
+            session_ref: claim.session_ref,
+            claim_seq: claim.claim_seq,
+            first_seq: claim.first_seq,
+            last_seq: claim.last_seq,
+            object_id: claim.object_id,
+            wire_len: claim.wire_len,
+            wire_b3: claim.wire_b3,
+            account_generation: claim.account_generation,
+            key_epoch: claim.key_epoch,
+        }
+    }
 }
 
 pub trait TailUploader {
     fn put_tail(&mut self, upload: TailUpload) -> Result<(), UploadError>;
+    fn claim_context(&self) -> (u64, u64) {
+        (0, 0)
+    }
     /// Finalize the account-issued claim after the object PUT. The default
     /// keeps simple local transports source-compatible; cloud transports
     /// override it with the claim/finalize route.
@@ -150,6 +236,7 @@ pub struct WriterLoop<W, U> {
     last_fold_unix_ms: u64,
     debounce: Duration,
     retry_after: Option<Instant>,
+    pending_tail: Option<PendingTailClaim>,
 }
 
 impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
@@ -218,7 +305,51 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
             last_fold_unix_ms: fold_state.last_fold_unix_ms,
             debounce: Duration::from_millis(250),
             retry_after: None,
+            pending_tail: None,
         }
+    }
+
+    pub fn load_pending_tail_claim(
+        store: &engram_store::EngramStore,
+        session_ref: [u8; 16],
+    ) -> Result<Option<PendingTailClaim>, engram_store::EngramStoreError> {
+        store
+            .pending_tail_claim(session_ref)
+            .map(|claim| claim.map(Into::into))
+    }
+
+    pub fn restore_pending_tail_claim(
+        &mut self,
+        claim: PendingTailClaim,
+    ) -> Result<(), WriterError> {
+        if claim.session_ref != self.session_ref || claim.claim_seq != self.next_claim_seq {
+            return Err(WriterError::Wal(
+                "pending tail claim does not match writer position".into(),
+            ));
+        }
+        self.pending_tail = Some(claim);
+        Ok(())
+    }
+
+    pub fn persist_pending_tail_claim(
+        &self,
+        store: &engram_store::EngramStore,
+    ) -> Result<(), engram_store::EngramStoreError> {
+        if let Some(claim) = &self.pending_tail {
+            store.put_pending_tail_claim(&claim.into())?;
+        }
+        Ok(())
+    }
+
+    pub fn clear_persisted_tail_claim(
+        &self,
+        store: &engram_store::EngramStore,
+    ) -> Result<(), engram_store::EngramStoreError> {
+        store.clear_pending_tail_claim(self.session_ref)
+    }
+
+    pub fn pending_tail_claim(&self) -> Option<&PendingTailClaim> {
+        self.pending_tail.as_ref()
     }
 
     pub fn next_claim_seq(&self) -> u64 {
@@ -341,76 +472,120 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
         })
     }
 
-    /// Upload only fsynced data. Each tail is packed and sent before reading
-    /// the next one, so an offline backlog cannot be materialized in memory.
-    pub fn upload_after_barrier(&mut self, now: Instant) -> Result<usize, WriterError> {
+    /// Upload only fsynced data. The immutable claim is committed before the
+    /// uploader can perform network I/O, so a crash retry cannot absorb newer
+    /// WAL frames or reseal under a rotated key.
+    pub fn upload_after_barrier(
+        &mut self,
+        store: &engram_store::EngramStore,
+        now: Instant,
+    ) -> Result<usize, WriterError> {
         if self.retry_after.is_some_and(|until| now < until) {
             return Ok(0);
         }
+        if self.pending_tail.is_none() {
+            self.pending_tail = Self::load_pending_tail_claim(store, self.session_ref)
+                .map_err(|error| WriterError::Wal(error.to_string()))?;
+        }
+
         let mut uploaded = 0;
         while self.next_upload_seq <= self.durable_watermark {
-            // Pack forward seq-by-seq under the tail byte budget. One
-            // oversized read covering a long idle backlog would exceed the
-            // slab seal cap and wedge the session permanently.
-            let mut increment = self
-                .wal
-                .read_sealed(self.next_upload_seq, self.next_upload_seq)
-                .map_err(|e| WriterError::Wal(e.to_string()))?;
-            let mut through = self.next_upload_seq;
-            while through < self.durable_watermark {
-                let next = self
-                    .wal
-                    .read_sealed(through + 1, through + 1)
-                    .map_err(|e| WriterError::Wal(e.to_string()))?;
-                if increment.bytes.len() + next.bytes.len() > TAIL_BYTE_BUDGET {
-                    break;
+            let (account_generation, key_epoch) = self.uploader.claim_context();
+            let claim = if let Some(claim) = self.pending_tail.clone() {
+                if claim.account_generation != account_generation || claim.key_epoch != key_epoch {
+                    store
+                        .clear_pending_tail_claim(self.session_ref)
+                        .map_err(|error| WriterError::Wal(error.to_string()))?;
+                    self.pending_tail = None;
+                    self.next_claim_seq = self.next_claim_seq.saturating_add(1);
+                    return Err(WriterError::Upload(UploadError::ObjectIdBoundDifferently));
                 }
-                increment.bytes.extend_from_slice(&next.bytes);
-                increment.last_seq = next.last_seq;
-                through = next.last_seq;
-            }
-
-            let claim_seq = self.next_claim_seq;
-            let completed = CompletedTail {
-                object_id: tail_object_id(self.session_ref, claim_seq, &increment),
-                session_ref: self.session_ref,
-                claim_seq,
-                first_seq: increment.first_seq,
-                last_seq: increment.last_seq,
-                len: increment.bytes.len() as u64,
-                digest: *blake3::hash(&increment.bytes).as_bytes(),
+                claim
+            } else {
+                // Pack forward seq-by-seq under the tail byte budget. Once this
+                // boundary is durable, later fsynced frames wait for the next claim.
+                let mut increment = self
+                    .wal
+                    .read_sealed(self.next_upload_seq, self.next_upload_seq)
+                    .map_err(|error| WriterError::Wal(error.to_string()))?;
+                let mut through = self.next_upload_seq;
+                while through < self.durable_watermark {
+                    let next = self
+                        .wal
+                        .read_sealed(through + 1, through + 1)
+                        .map_err(|error| WriterError::Wal(error.to_string()))?;
+                    if increment.bytes.len() + next.bytes.len() > TAIL_BYTE_BUDGET {
+                        break;
+                    }
+                    increment.bytes.extend_from_slice(&next.bytes);
+                    increment.last_seq = next.last_seq;
+                    through = next.last_seq;
+                }
+                let claim = PendingTailClaim {
+                    session_ref: self.session_ref,
+                    claim_seq: self.next_claim_seq,
+                    first_seq: increment.first_seq,
+                    last_seq: increment.last_seq,
+                    object_id: tail_object_id(self.session_ref, self.next_claim_seq, &increment),
+                    wire_len: increment.bytes.len() as u64,
+                    wire_b3: *blake3::hash(&increment.bytes).as_bytes(),
+                    account_generation,
+                    key_epoch,
+                };
+                store
+                    .put_pending_tail_claim(&(&claim).into())
+                    .map_err(|error| WriterError::Wal(error.to_string()))?;
+                self.pending_tail = Some(claim.clone());
+                claim
             };
-            let tail_len = completed.len;
+
+            let increment = self
+                .wal
+                .read_sealed(claim.first_seq, claim.last_seq)
+                .map_err(|error| WriterError::Wal(error.to_string()))?;
+            if increment.bytes.len() as u64 != claim.wire_len
+                || *blake3::hash(&increment.bytes).as_bytes() != claim.wire_b3
+            {
+                return Err(WriterError::Wal(
+                    "pending tail claim no longer matches durable WAL bytes".into(),
+                ));
+            }
+            let completed = CompletedTail {
+                object_id: claim.object_id,
+                session_ref: claim.session_ref,
+                claim_seq: claim.claim_seq,
+                first_seq: claim.first_seq,
+                last_seq: claim.last_seq,
+                len: claim.wire_len,
+                digest: claim.wire_b3,
+            };
             let upload = TailUpload {
-                object_id: completed.object_id,
-                session_ref: completed.session_ref,
-                claim_seq: completed.claim_seq,
-                first_seq: completed.first_seq,
-                last_seq: completed.last_seq,
+                object_id: claim.object_id,
+                session_ref: claim.session_ref,
+                claim_seq: claim.claim_seq,
+                first_seq: claim.first_seq,
+                last_seq: claim.last_seq,
                 bytes: increment.bytes,
             };
-            match self.uploader.put_tail(upload) {
-                Ok(()) => match self.uploader.finalize_tail(self.session_ref, claim_seq) {
-                    Ok(()) => {
-                        self.next_upload_seq = completed.last_seq.saturating_add(1);
-                        self.completed_uploads.push(completed);
-                        self.next_claim_seq = self.next_claim_seq.saturating_add(1);
-                        self.tail_bytes_since_fold =
-                            self.tail_bytes_since_fold.saturating_add(tail_len);
-                        uploaded += 1;
-                        self.retry_after = None;
-                    }
-                    Err(UploadError::BatchFloor { retry_after_do_ms }) => {
-                        self.debounce = (self.debounce * 2).min(Duration::from_secs(30));
-                        self.retry_after = Some(now + Duration::from_millis(retry_after_do_ms));
-                        return if uploaded == 0 {
-                            Err(WriterError::Backpressure(retry_after_do_ms))
-                        } else {
-                            Ok(uploaded)
-                        };
-                    }
-                    Err(error) => return Err(WriterError::Upload(error)),
-                },
+
+            let result = self.uploader.put_tail(upload).and_then(|()| {
+                self.uploader
+                    .finalize_tail(self.session_ref, claim.claim_seq)
+            });
+            match result {
+                Ok(()) => {
+                    store
+                        .clear_pending_tail_claim(self.session_ref)
+                        .map_err(|error| WriterError::Wal(error.to_string()))?;
+                    self.pending_tail = None;
+                    self.next_upload_seq = completed.last_seq.saturating_add(1);
+                    self.next_claim_seq = self.next_claim_seq.saturating_add(1);
+                    self.tail_bytes_since_fold =
+                        self.tail_bytes_since_fold.saturating_add(completed.len);
+                    self.completed_uploads.push(completed);
+                    self.retry_after = None;
+                    uploaded += 1;
+                }
                 Err(UploadError::BatchFloor { retry_after_do_ms }) => {
                     self.debounce = (self.debounce * 2).min(Duration::from_secs(30));
                     self.retry_after = Some(now + Duration::from_millis(retry_after_do_ms));
@@ -419,6 +594,14 @@ impl<W: WalSource, U: TailUploader> WriterLoop<W, U> {
                     } else {
                         Ok(uploaded)
                     };
+                }
+                Err(error) if error.consumes_pending_claim() => {
+                    store
+                        .clear_pending_tail_claim(self.session_ref)
+                        .map_err(|store_error| WriterError::Wal(store_error.to_string()))?;
+                    self.pending_tail = None;
+                    self.next_claim_seq = self.next_claim_seq.saturating_add(1);
+                    return Err(WriterError::Upload(error));
                 }
                 Err(error) => return Err(WriterError::Upload(error)),
             }
@@ -706,13 +889,15 @@ mod tests {
         }
     }
     fn test_store() -> (std::path::PathBuf, engram_store::EngramStore) {
+        static NEXT_STORE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let unique = format!(
-            "writer-{}-{}",
+            "writer-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT_STORE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
         let dir = std::env::temp_dir().join(format!("engram-{unique}"));
         std::fs::create_dir_all(&dir).unwrap();
@@ -806,7 +991,7 @@ mod tests {
         );
         writer.barrier().unwrap();
         writer.persist_watermark(&store).unwrap();
-        assert_eq!(writer.upload_after_barrier(now).unwrap(), 1);
+        assert_eq!(writer.upload_after_barrier(&store, now).unwrap(), 1);
         let first = writer.take_completed_uploads().pop().unwrap();
         writer
             .cas_token(
@@ -847,7 +1032,7 @@ mod tests {
         );
         assert_eq!(restarted.next_claim_seq(), 2);
         restarted.barrier().unwrap();
-        assert_eq!(restarted.upload_after_barrier(now).unwrap(), 1);
+        assert_eq!(restarted.upload_after_barrier(&store, now).unwrap(), 1);
         let second = restarted.take_completed_uploads().pop().unwrap();
         restarted
             .cas_token(
@@ -877,6 +1062,7 @@ mod tests {
 
     #[test]
     fn uploader_is_after_watermark_and_floor_retries_from_the_same_sequence() {
+        let (_dir, store) = test_store();
         let now = Instant::now();
         let mut writer = WriterLoop::new(
             [1; 16],
@@ -889,7 +1075,7 @@ mod tests {
         );
         writer.barrier().unwrap();
         assert!(matches!(
-            writer.upload_after_barrier(now),
+            writer.upload_after_barrier(&store, now),
             Err(WriterError::Backpressure(20))
         ));
         assert_eq!(writer.uploaded_through(), 0);
@@ -898,6 +1084,7 @@ mod tests {
     }
     #[test]
     fn batch_floor_mid_backlog_retries_only_the_unuploaded_tail() {
+        let (_dir, store) = test_store();
         let now = Instant::now();
         let mut writer = WriterLoop::new(
             [3; 16],
@@ -914,12 +1101,12 @@ mod tests {
         );
         writer.barrier().unwrap();
 
-        assert_eq!(writer.upload_after_barrier(now).unwrap(), 1);
+        assert_eq!(writer.upload_after_barrier(&store, now).unwrap(), 1);
         assert_eq!(writer.uploaded_through(), 1);
         assert_eq!(writer.take_completed_uploads().len(), 1);
         assert_eq!(
             writer
-                .upload_after_barrier(now + Duration::from_millis(20))
+                .upload_after_barrier(&store, now + Duration::from_millis(20))
                 .unwrap(),
             2
         );
@@ -946,10 +1133,18 @@ mod tests {
         }
 
         fn read_sealed(&self, from: u64, through: u64) -> Result<SealedIncrement, Self::Error> {
-            assert_eq!(from, through);
-            let bytes = self.records[(from - 1) as usize].clone();
+            let bytes = self.records[(from - 1) as usize..through as usize]
+                .iter()
+                .flatten()
+                .copied()
+                .collect::<Vec<_>>();
             let mut meter = self.meter.lock().unwrap();
-            meter.outstanding.entry(from).or_insert(bytes.len());
+            for seq in from..=through {
+                meter
+                    .outstanding
+                    .entry(seq)
+                    .or_insert(self.records[(seq - 1) as usize].len());
+            }
             let outstanding_bytes = meter.outstanding.values().sum();
             meter.max_outstanding_bytes = meter.max_outstanding_bytes.max(outstanding_bytes);
             Ok(SealedIncrement {
@@ -998,6 +1193,7 @@ mod tests {
 
     #[test]
     fn writer_streams_large_backlog_without_prebuffering_or_changing_tail_layout() {
+        let (_dir, store) = test_store();
         let sizes = [
             1024 * 1024,
             768 * 1024,
@@ -1032,7 +1228,10 @@ mod tests {
         );
 
         writer.barrier().unwrap();
-        assert_eq!(writer.upload_after_barrier(now).unwrap(), expected.len());
+        assert_eq!(
+            writer.upload_after_barrier(&store, now).unwrap(),
+            expected.len()
+        );
         assert_eq!(*tails.lock().unwrap(), expected);
         let completed = writer.take_completed_uploads();
         assert_eq!(

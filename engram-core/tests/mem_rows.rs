@@ -1,9 +1,6 @@
 //! Unit and property tests for `MemRows` and `AccountRows` storage trait (`CLOUD_PLANE_V2.md` §2).
 
-#[path = "../src/cloud/rows.rs"]
-mod rows;
-
-use rows::*;
+use engram_core::cloud::rows::*;
 
 #[test]
 fn idset_bounds_and_capacity() {

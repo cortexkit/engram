@@ -50,6 +50,9 @@ use subc_transport::{
     authenticate_client, connection_file, generate_daemon_id, generate_key, read_frame,
     write_atomic, write_frame, ConnectionInfo, Endpoint, SCHEMA_VERSION,
 };
+#[path = "../src/session/writer.rs"]
+mod session_writer;
+
 use tokio::{
     net::{TcpListener as TokioTcpListener, TcpStream},
     process::{Child, Command},
@@ -77,6 +80,75 @@ enum Scenario {
 }
 
 impl Scenario {
+    fn terminal_contract(
+        self,
+    ) -> (
+        u16,
+        &'static str,
+        session_writer::UploadError,
+        &'static [&'static str],
+    ) {
+        use session_writer::UploadError;
+        match self {
+            Self::S1 => (
+                429,
+                r#"{"code":"batch_floor","retryAfterDoMs":250}"#,
+                UploadError::BatchFloor {
+                    retry_after_do_ms: 250,
+                },
+                &["claim", "retry"],
+            ),
+            Self::S2 => (
+                500,
+                r#"{"code":"unknown"}"#,
+                UploadError::Rejected(r#"{"code":"unknown"}"#.into()),
+                &["claim", "restart", "retry"],
+            ),
+            Self::S3 => (
+                409,
+                r#"{"code":"claim_seq_conflict"}"#,
+                UploadError::ClaimSeqConflict,
+                &["claim", "abort", "retry", "live"],
+            ),
+            Self::S4 => (
+                409,
+                r#"{"code":"object_id_bound_differently"}"#,
+                UploadError::ObjectIdBoundDifferently,
+                &["claim", "key_rotation", "retry", "fresh_object_id"],
+            ),
+            Self::S5 => (
+                409,
+                r#"{"code":"delete_pending_reuse"}"#,
+                UploadError::DeletePendingReuse,
+                &["claim", "abort", "delete_claim", "retry"],
+            ),
+            Self::S6 => (
+                409,
+                r#"{"code":"retired_id"}"#,
+                UploadError::RetiredId,
+                &["claim", "delete_confirm", "restart", "retry"],
+            ),
+            Self::S7 => (
+                426,
+                r#"{"code":"cloud_plane_version_mismatch"}"#,
+                UploadError::CloudPlaneVersionMismatch,
+                &["handoff", "upgrade_required"],
+            ),
+        }
+    }
+
+    fn assert_terminal_contract(self) -> HarnessResult<()> {
+        let (status, body, expected, _) = self.terminal_contract();
+        let decoded = session_writer::UploadError::from_status_body(status, body);
+        if decoded != expected {
+            return Err(format!(
+                "{} terminal mapping mismatch for status {status}, body {body}: {decoded:?}",
+                self.label()
+            ));
+        }
+        Ok(())
+    }
+
     fn parse(value: &str) -> HarnessResult<Self> {
         match value.to_ascii_lowercase().as_str() {
             "s1" => Ok(Self::S1),
@@ -1909,6 +1981,12 @@ async fn scenario_s7(harness: &mut Harness) -> HarnessResult<ScenarioOutcome> {
 
 async fn run_scenario(args: Args, scenario: Scenario) -> ScenarioOutcome {
     let label = scenario.label();
+    if let Err(error) = scenario.assert_terminal_contract() {
+        let mut outcome = ScenarioOutcome::new(label, "failed");
+        outcome.assert(0, false, &error);
+        outcome.details = json!({"error":error});
+        return outcome;
+    }
     let mut harness = match Harness::start(args, scenario).await {
         Ok(harness) => harness,
         Err(error) => {
@@ -1993,6 +2071,218 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
+    use session_writer::{
+        SealedIncrement, TailUpload, TailUploader, UploadError, WalSource, WriterError, WriterLoop,
+    };
+    use std::{
+        collections::VecDeque,
+        sync::{Arc, Mutex},
+    };
+
+    struct OneRecordWal;
+
+    impl WalSource for OneRecordWal {
+        type Error = String;
+
+        fn fsync_watermark(&mut self) -> Result<u64, Self::Error> {
+            Ok(1)
+        }
+
+        fn read_sealed(
+            &self,
+            from_seq: u64,
+            through_seq: u64,
+        ) -> Result<SealedIncrement, Self::Error> {
+            if (from_seq, through_seq) != (1, 1) {
+                return Err(format!("unexpected WAL range {from_seq}..={through_seq}"));
+            }
+            Ok(SealedIncrement {
+                first_seq: 1,
+                last_seq: 1,
+                bytes: b"terminal-scenario-tail".to_vec(),
+            })
+        }
+    }
+
+    #[derive(Clone)]
+    struct ScriptedUploader {
+        responses: Arc<Mutex<VecDeque<Result<(), UploadError>>>>,
+        attempts: Arc<Mutex<Vec<TailUpload>>>,
+        context: Arc<Mutex<(u64, u64)>>,
+    }
+
+    impl ScriptedUploader {
+        fn new(responses: impl IntoIterator<Item = Result<(), UploadError>>) -> Self {
+            Self {
+                responses: Arc::new(Mutex::new(responses.into_iter().collect())),
+                attempts: Arc::new(Mutex::new(Vec::new())),
+                context: Arc::new(Mutex::new((7, 11))),
+            }
+        }
+    }
+
+    impl TailUploader for ScriptedUploader {
+        fn put_tail(&mut self, upload: TailUpload) -> Result<(), UploadError> {
+            self.attempts.lock().unwrap().push(upload);
+            self.responses.lock().unwrap().pop_front().unwrap_or(Ok(()))
+        }
+
+        fn claim_context(&self) -> (u64, u64) {
+            *self.context.lock().unwrap()
+        }
+    }
+
+    fn scenario_store(label: &str) -> (PathBuf, engram_store::EngramStore) {
+        static NEXT_STORE: AtomicUsize = AtomicUsize::new(0);
+        let unique = format!(
+            "broca-{label}-{}-{}",
+            process::id(),
+            NEXT_STORE.fetch_add(1, Ordering::Relaxed)
+        );
+        let dir = std::env::temp_dir().join(&unique);
+        fs::create_dir_all(&dir).unwrap();
+        let store = engram_store::EngramStore::open(&StorageDescriptor {
+            module_id: unique,
+            storage_namespace: "engram".into(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: dir.join("engram.db").to_string_lossy().into(),
+            },
+        })
+        .unwrap();
+        (dir, store)
+    }
+
+    fn assert_consuming_terminal(scenario: Scenario) {
+        let (_, _, terminal, _) = scenario.terminal_contract();
+        assert!(terminal.consumes_pending_claim());
+        let (dir, store) = scenario_store(scenario.label());
+        let uploader = ScriptedUploader::new([Err(terminal.clone()), Ok(())]);
+        let attempts = Arc::clone(&uploader.attempts);
+        let now = Instant::now();
+        let mut writer = WriterLoop::new(
+            [scenario.label().as_bytes()[1]; 16],
+            OneRecordWal,
+            uploader,
+            now,
+        );
+        writer.barrier().unwrap();
+
+        assert!(matches!(
+            writer.upload_after_barrier(&store, now),
+            Err(WriterError::Upload(ref error)) if error == &terminal
+        ));
+        assert!(writer.pending_tail_claim().is_none());
+        assert_eq!(writer.next_claim_seq(), 2);
+        assert_eq!(writer.upload_after_barrier(&store, now).unwrap(), 1);
+
+        let attempts = attempts.lock().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!((attempts[0].claim_seq, attempts[1].claim_seq), (1, 2));
+        assert_ne!(attempts[0].object_id, attempts[1].object_id);
+        drop(writer);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn assert_retryable_terminal(scenario: Scenario, restart: bool) {
+        let (_, _, refusal, _) = scenario.terminal_contract();
+        assert!(!refusal.consumes_pending_claim());
+        let (dir, store) = scenario_store(scenario.label());
+        let uploader = ScriptedUploader::new([Err(refusal.clone()), Ok(())]);
+        let attempts = Arc::clone(&uploader.attempts);
+        let now = Instant::now();
+        let session_ref = [scenario.label().as_bytes()[1]; 16];
+        let mut writer = WriterLoop::new(session_ref, OneRecordWal, uploader.clone(), now);
+        writer.barrier().unwrap();
+        let first = writer.upload_after_barrier(&store, now);
+        assert!(matches!(
+            first,
+            Err(WriterError::Upload(ref error)) if error == &refusal
+        ));
+        assert!(writer.pending_tail_claim().is_some());
+        assert_eq!(writer.next_claim_seq(), 1);
+
+        if restart {
+            drop(writer);
+            writer = WriterLoop::new(session_ref, OneRecordWal, uploader, now);
+            writer.barrier().unwrap();
+        }
+        assert_eq!(writer.upload_after_barrier(&store, now).unwrap(), 1);
+        let attempts = attempts.lock().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0].claim_seq, attempts[1].claim_seq);
+        assert_eq!(attempts[0].object_id, attempts[1].object_id);
+        drop(attempts);
+        drop(writer);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn assert_batch_floor_schedule() {
+        let (_, _, refusal, _) = Scenario::S1.terminal_contract();
+        let (dir, store) = scenario_store("S1");
+        let uploader = ScriptedUploader::new([Err(refusal), Ok(())]);
+        let attempts = Arc::clone(&uploader.attempts);
+        let now = Instant::now();
+        let mut writer = WriterLoop::new([1; 16], OneRecordWal, uploader, now);
+        writer.barrier().unwrap();
+        assert!(matches!(
+            writer.upload_after_barrier(&store, now),
+            Err(WriterError::Backpressure(250))
+        ));
+        assert_eq!(
+            writer
+                .upload_after_barrier(&store, now + Duration::from_millis(249))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            writer
+                .upload_after_barrier(&store, now + Duration::from_millis(250))
+                .unwrap(),
+            1
+        );
+        let attempts = attempts.lock().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0].object_id, attempts[1].object_id);
+        drop(attempts);
+        drop(writer);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn assert_rotation_schedule() {
+        let (dir, store) = scenario_store("S4-rotation");
+        let uploader = ScriptedUploader::new([
+            Err(UploadError::Rejected("ambiguous response".into())),
+            Ok(()),
+        ]);
+        let attempts = Arc::clone(&uploader.attempts);
+        let context = Arc::clone(&uploader.context);
+        let now = Instant::now();
+        let mut writer = WriterLoop::new([4; 16], OneRecordWal, uploader, now);
+        writer.barrier().unwrap();
+        assert!(matches!(
+            writer.upload_after_barrier(&store, now),
+            Err(WriterError::Upload(UploadError::Rejected(_)))
+        ));
+        context.lock().unwrap().1 += 1;
+        assert!(matches!(
+            writer.upload_after_barrier(&store, now),
+            Err(WriterError::Upload(UploadError::ObjectIdBoundDifferently))
+        ));
+        assert_eq!(writer.upload_after_barrier(&store, now).unwrap(), 1);
+        let attempts = attempts.lock().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert_ne!(attempts[0].object_id, attempts[1].object_id);
+        assert_eq!((attempts[0].claim_seq, attempts[1].claim_seq), (1, 2));
+        drop(attempts);
+        drop(writer);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn wal_boundaries_follow_length_prefixed_frames() {
@@ -2005,6 +2295,44 @@ mod tests {
         }
         assert_eq!(wal_record_boundaries(&bytes), vec![56, 116]);
         assert_eq!(wal_record_boundaries(&bytes[..bytes.len() - 1]), vec![56]);
+    }
+
+    #[test]
+    fn session_terminal_variants_have_one_scenario_and_pinned_schedules() {
+        for scenario in Scenario::all() {
+            scenario.assert_terminal_contract().unwrap();
+        }
+        let malformed_floor = r#"{"code":"batch_floor","retryAfterDoMs":0}"#;
+        assert_eq!(
+            session_writer::UploadError::from_status_body(429, malformed_floor),
+            session_writer::UploadError::Rejected(malformed_floor.into())
+        );
+
+        assert_batch_floor_schedule();
+        assert_retryable_terminal(Scenario::S2, true);
+        assert_consuming_terminal(Scenario::S3);
+        assert_consuming_terminal(Scenario::S4);
+        assert_consuming_terminal(Scenario::S5);
+        assert_consuming_terminal(Scenario::S6);
+        assert_retryable_terminal(Scenario::S7, false);
+        assert_rotation_schedule();
+
+        assert_eq!(
+            Scenario::S3.terminal_contract().3,
+            ["claim", "abort", "retry", "live"]
+        );
+        assert_eq!(
+            Scenario::S4.terminal_contract().3,
+            ["claim", "key_rotation", "retry", "fresh_object_id"]
+        );
+        assert_eq!(
+            Scenario::S5.terminal_contract().3,
+            ["claim", "abort", "delete_claim", "retry"]
+        );
+        assert_eq!(
+            Scenario::S6.terminal_contract().3,
+            ["claim", "delete_confirm", "restart", "retry"]
+        );
     }
 
     #[test]

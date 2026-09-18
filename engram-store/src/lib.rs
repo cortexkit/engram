@@ -731,6 +731,25 @@ const MIGRATIONS: &[Migration] = &[
         UPDATE generations SET published_at = created_at WHERE published = 1;
         "#,
     },
+    Migration {
+        version: 34,
+        // One immutable upload attempt survives ambiguous PUT/finalize outcomes.
+        // A terminal typed refusal clears the row before the writer advances the
+        // claim sequence; retryable failures leave every binding field intact.
+        statements: r#"
+        CREATE TABLE pending_tail_claims (
+            session_ref BLOB PRIMARY KEY CHECK(length(session_ref) = 16),
+            claim_seq INTEGER NOT NULL CHECK(claim_seq >= 0),
+            first_seq INTEGER NOT NULL CHECK(first_seq >= 0),
+            last_seq INTEGER NOT NULL CHECK(last_seq >= first_seq),
+            object_id BLOB NOT NULL CHECK(length(object_id) = 16),
+            wire_len INTEGER NOT NULL CHECK(wire_len >= 0),
+            wire_b3 BLOB NOT NULL CHECK(length(wire_b3) = 32),
+            account_generation INTEGER NOT NULL CHECK(account_generation >= 0),
+            key_epoch INTEGER NOT NULL CHECK(key_epoch >= 0)
+        ) STRICT;
+        "#,
+    },
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1341,6 +1360,19 @@ pub struct WriterFoldState {
     pub barrier_count: u64,
     pub tail_bytes: u64,
     pub last_fold_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingTailClaimRow {
+    pub session_ref: [u8; 16],
+    pub claim_seq: u64,
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub object_id: [u8; 16],
+    pub wire_len: u64,
+    pub wire_b3: [u8; 32],
+    pub account_generation: u64,
+    pub key_epoch: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4269,6 +4301,75 @@ impl EngramStore {
             .map_err(Into::into)
     }
 
+    pub fn put_pending_tail_claim(
+        &self,
+        claim: &PendingTailClaimRow,
+    ) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "INSERT INTO pending_tail_claims(session_ref,claim_seq,first_seq,last_seq,object_id,wire_len,wire_b3,account_generation,key_epoch)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+                 ON CONFLICT(session_ref) DO UPDATE SET
+                   claim_seq=excluded.claim_seq,first_seq=excluded.first_seq,last_seq=excluded.last_seq,
+                   object_id=excluded.object_id,wire_len=excluded.wire_len,wire_b3=excluded.wire_b3,
+                   account_generation=excluded.account_generation,key_epoch=excluded.key_epoch",
+                params![
+                    claim.session_ref,
+                    claim.claim_seq as i64,
+                    claim.first_seq as i64,
+                    claim.last_seq as i64,
+                    claim.object_id,
+                    claim.wire_len as i64,
+                    claim.wire_b3,
+                    claim.account_generation as i64,
+                    claim.key_epoch as i64,
+                ],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn pending_tail_claim(
+        &self,
+        session_ref: [u8; 16],
+    ) -> Result<Option<PendingTailClaimRow>, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT claim_seq,first_seq,last_seq,object_id,wire_len,wire_b3,account_generation,key_epoch
+                     FROM pending_tail_claims WHERE session_ref=?1",
+                    params![session_ref],
+                    |row| {
+                        Ok(PendingTailClaimRow {
+                            session_ref,
+                            claim_seq: row.get::<_, i64>(0)? as u64,
+                            first_seq: row.get::<_, i64>(1)? as u64,
+                            last_seq: row.get::<_, i64>(2)? as u64,
+                            object_id: fixed_bytes(row.get(3)?, "pending tail object id")?,
+                            wire_len: row.get::<_, i64>(4)? as u64,
+                            wire_b3: fixed_bytes(row.get(5)?, "pending tail digest")?,
+                            account_generation: row.get::<_, i64>(6)? as u64,
+                            key_epoch: row.get::<_, i64>(7)? as u64,
+                        })
+                    },
+                )
+                .optional()
+            })
+            .map_err(Into::into)
+    }
+
+    pub fn clear_pending_tail_claim(&self, session_ref: [u8; 16]) -> Result<(), EngramStoreError> {
+        self.inner.with_conn_fenced(|conn| {
+            conn.execute(
+                "DELETE FROM pending_tail_claims WHERE session_ref=?1",
+                params![session_ref],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     /// The full archive references are local-only state because the session
     /// status endpoint intentionally exposes archive ids without digests.
     pub fn put_writer_cumulative_archive_index(
@@ -6669,6 +6770,45 @@ mod tests {
         assert_eq!(
             s.writer_cumulative_archive_index(session_ref).unwrap(),
             Some(vec![4, 5, 6])
+        );
+    }
+
+    #[test]
+    fn pending_tail_claim_survives_reopen_until_explicit_clear() {
+        let (dir, store) = store();
+        let claim = PendingTailClaimRow {
+            session_ref: [0x41; 16],
+            claim_seq: 9,
+            first_seq: 11,
+            last_seq: 14,
+            object_id: [0x42; 16],
+            wire_len: 8192,
+            wire_b3: [0x43; 32],
+            account_generation: 7,
+            key_epoch: 3,
+        };
+        store.put_pending_tail_claim(&claim).unwrap();
+        drop(store);
+
+        let descriptor = StorageDescriptor {
+            module_id: "engram-test".to_string(),
+            storage_namespace: "engram".to_string(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: dir.join("store.db").to_string_lossy().to_string(),
+            },
+        };
+        let reopened = EngramStore::open(&descriptor).unwrap();
+        assert_eq!(
+            reopened.pending_tail_claim(claim.session_ref).unwrap(),
+            Some(claim.clone())
+        );
+        reopened
+            .clear_pending_tail_claim(claim.session_ref)
+            .unwrap();
+        assert_eq!(
+            reopened.pending_tail_claim(claim.session_ref).unwrap(),
+            None
         );
     }
 

@@ -6,10 +6,7 @@
 
 #![allow(dead_code, unused_imports, clippy::redundant_closure)]
 
-#[path = "../../engram-core/src/cloud/rows.rs"]
-pub mod rows;
-
-pub use rows::*;
+pub use engram_core::cloud::rows::*;
 
 use serde::{Deserialize, Serialize};
 use std::ops::Deref;
@@ -1102,6 +1099,114 @@ struct V2RegistersSqlRow {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+struct V2GenerationSqlRow {
+    #[serde(with = "serde_bytes")]
+    device: Vec<u8>,
+    rank: i64,
+    #[serde(with = "serde_bytes")]
+    manifest_id: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    commit_hash: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    parent_manifest_id: Option<Vec<u8>>,
+    published_at: i64,
+    key_epoch: i64,
+    state: i64,
+    cursor: Option<String>,
+    retire_after: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct V2GenerationEntrySqlRow {
+    #[serde(with = "serde_bytes")]
+    device: Vec<u8>,
+    rank: i64,
+    #[serde(with = "serde_bytes")]
+    entry_pseudonym: Vec<u8>,
+    disposition: i64,
+    object_count: i64,
+    entry_state: i64,
+    state_at: Option<i64>,
+    cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct V2FloorReleaseSqlRow {
+    rank: i64,
+    at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct V2PairSqlRow {
+    #[serde(with = "serde_bytes")]
+    device: Vec<u8>,
+    rank: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct V2PinSqlRow {
+    #[serde(with = "serde_bytes")]
+    pin_id: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    device: Vec<u8>,
+    rank: i64,
+    created_at: i64,
+    expires_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct V2CountSqlRow {
+    count: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct V2RosterSqlRow {
+    #[serde(with = "serde_bytes")]
+    device: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct V2BoolSqlRow {
+    value: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct V2SessionWatermarkSqlRow {
+    #[serde(with = "serde_bytes")]
+    session_ref: Vec<u8>,
+    watermark: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct V2SupportSqlRow {
+    #[serde(with = "serde_bytes")]
+    device: Vec<u8>,
+    rank: i64,
+    #[serde(with = "serde_bytes")]
+    object_id: Vec<u8>,
+    active_entries: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct V2ObjectIdSqlRow {
+    #[serde(with = "serde_bytes")]
+    object_id: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct V2DeleteSqlRow {
+    #[serde(with = "serde_bytes")]
+    object_id: Vec<u8>,
+    scheduled_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct V2NonceSqlRow {
+    #[serde(with = "serde_bytes")]
+    nonce: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct ControlHeadSqlRow {
     #[serde(with = "serde_bytes")]
     control_head: Vec<u8>,
@@ -1160,12 +1265,128 @@ pub(crate) const fn hold_kind_code(value: ReservationHoldKind) -> i64 {
 
 pub(crate) const fn task_kind_code(value: TaskKind) -> i64 {
     match value {
-        TaskKind::HeadCas => 0,
-        TaskKind::Retirement => 1,
+        TaskKind::Reconstruction => 0,
+        TaskKind::Freeze => 1,
         TaskKind::Rescue => 2,
-        TaskKind::Reattest => 3,
-        TaskKind::Deletion => 4,
-        TaskKind::ExpirySweep => 5,
+        TaskKind::Retirement => 3,
+        TaskKind::ExpirySweep => 4,
+        TaskKind::Demotion => 5,
+        TaskKind::DeleteClaim => 6,
+        TaskKind::DeleteExecute => 7,
+        TaskKind::IntentRevoke => 8,
+        TaskKind::GenerationGc => 9,
+        TaskKind::ReattestAbort => 10,
+        TaskKind::HeadCas => 11,
+        TaskKind::Reattest => 12,
+    }
+}
+
+fn generation_state(value: i64, cursor: Option<String>) -> R<GenerationState> {
+    match value {
+        0 => Ok(GenerationState::Staged),
+        1 => Ok(GenerationState::Retained),
+        2 => Ok(GenerationState::Deleting(cursor)),
+        _ => Err(RowsError::InvalidInput("unknown generation state".into())),
+    }
+}
+
+fn generation_state_columns(value: &GenerationState) -> (i64, SqlParam) {
+    match value {
+        GenerationState::Staged => (0, SqlParam::Null),
+        GenerationState::Retained => (1, SqlParam::Null),
+        GenerationState::Deleting(cursor) => {
+            (2, cursor.clone().map_or(SqlParam::Null, SqlParam::Text))
+        }
+    }
+}
+
+fn entry_state(value: i64, state_at: Option<i64>, cursor: Option<String>) -> R<EntryState> {
+    match value {
+        0 => Ok(EntryState::Retained),
+        1 => Ok(EntryState::Quarantined(state_at.unwrap_or_default() as u64)),
+        2 => Ok(EntryState::Retiring(cursor)),
+        3 => Ok(EntryState::Rescuing(cursor)),
+        4 => Ok(EntryState::Retired),
+        5 => Ok(EntryState::Lost),
+        _ => Err(RowsError::InvalidInput("unknown entry state".into())),
+    }
+}
+
+fn decode_generation_row(row: &V2GenerationSqlRow) -> R<GenerationRow> {
+    Ok(GenerationRow {
+        device: fixed(row.device.clone(), "device")?,
+        rank: row.rank as u64,
+        manifest_id: fixed(row.manifest_id.clone(), "manifest_id")?,
+        commit_hash: fixed(row.commit_hash.clone(), "commit_hash")?,
+        parent_manifest_id: row
+            .parent_manifest_id
+            .clone()
+            .map(|value| fixed(value, "parent_manifest_id"))
+            .transpose()?,
+        published_at: row.published_at as u64,
+        key_epoch: row.key_epoch as u32,
+        state: generation_state(row.state, row.cursor.clone())?,
+        retire_after: row.retire_after.map(|value| value as u64),
+    })
+}
+
+fn decode_generation_entry_row(row: &V2GenerationEntrySqlRow) -> R<GenerationEntryRow> {
+    Ok(GenerationEntryRow {
+        device: fixed(row.device.clone(), "device")?,
+        rank: row.rank as u64,
+        entry_pseudonym: fixed(row.entry_pseudonym.clone(), "entry_pseudonym")?,
+        disposition: row.disposition as u8,
+        object_count: row.object_count as u64,
+        entry_state: entry_state(row.entry_state, row.state_at, row.cursor.clone())?,
+    })
+}
+
+fn decode_pin_row(row: &V2PinSqlRow) -> R<PinRow> {
+    Ok(PinRow {
+        pin_id: fixed(row.pin_id.clone(), "pin_id")?,
+        device: fixed(row.device.clone(), "device")?,
+        rank: row.rank as u64,
+        created_at: row.created_at as u64,
+        expires_at: row.expires_at as u64,
+    })
+}
+
+fn hex_cursor(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn cursor_blob<const N: usize>(cursor: Option<Cursor>) -> R<Option<[u8; N]>> {
+    cursor
+        .map(|value| {
+            if value.len() != N * 2 {
+                return Err(RowsError::InvalidInput("cursor has wrong length".into()));
+            }
+            let mut bytes = [0u8; N];
+            for (index, byte) in bytes.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
+                    .map_err(|_| RowsError::InvalidInput("cursor is not hexadecimal".into()))?;
+            }
+            Ok(bytes)
+        })
+        .transpose()
+}
+
+fn entry_state_columns(value: &EntryState) -> (i64, SqlParam, SqlParam) {
+    match value {
+        EntryState::Retained => (0, SqlParam::Null, SqlParam::Null),
+        EntryState::Quarantined(at) => (1, SqlParam::Integer(*at as i64), SqlParam::Null),
+        EntryState::Retiring(cursor) => (
+            2,
+            SqlParam::Null,
+            cursor.clone().map_or(SqlParam::Null, SqlParam::Text),
+        ),
+        EntryState::Rescuing(cursor) => (
+            3,
+            SqlParam::Null,
+            cursor.clone().map_or(SqlParam::Null, SqlParam::Text),
+        ),
+        EntryState::Retired => (4, SqlParam::Null, SqlParam::Null),
+        EntryState::Lost => (5, SqlParam::Null, SqlParam::Null),
     }
 }
 
@@ -1210,6 +1431,22 @@ impl<B: SqlBackend> SqlRows<B> {
             "CREATE TABLE IF NOT EXISTS v2_staged_settlements (pub_id BLOB PRIMARY KEY, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, staged_at INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_tasks (kind INTEGER PRIMARY KEY, cursor TEXT, deadline INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_registers (id INTEGER PRIMARY KEY CHECK(id = 1), used_bytes INTEGER NOT NULL, quota_bytes INTEGER NOT NULL, current_rank INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_generations (device BLOB NOT NULL, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, commit_hash BLOB NOT NULL, parent_manifest_id BLOB, published_at INTEGER NOT NULL, key_epoch INTEGER NOT NULL, state INTEGER NOT NULL, cursor TEXT, retire_after INTEGER, PRIMARY KEY(device, rank))",
+            "CREATE INDEX IF NOT EXISTS v2_generations_manifest ON v2_generations(manifest_id, device, rank)",
+            "CREATE TABLE IF NOT EXISTS v2_generation_entries (device BLOB NOT NULL, rank INTEGER NOT NULL, entry_pseudonym BLOB NOT NULL, disposition INTEGER NOT NULL, object_count INTEGER NOT NULL, entry_state INTEGER NOT NULL, state_at INTEGER, cursor TEXT, PRIMARY KEY(device, rank, entry_pseudonym))",
+            "CREATE TABLE IF NOT EXISTS v2_floor_releases (device BLOB NOT NULL, entry_pseudonym BLOB NOT NULL, rank INTEGER NOT NULL, released_at INTEGER NOT NULL, PRIMARY KEY(device, entry_pseudonym))",
+            "CREATE TABLE IF NOT EXISTS v2_pins (pin_id BLOB PRIMARY KEY, device BLOB NOT NULL, rank INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)",
+            "CREATE INDEX IF NOT EXISTS v2_pins_generation ON v2_pins(device, rank, pin_id)",
+            "CREATE TABLE IF NOT EXISTS v2_nonces (nonce BLOB PRIMARY KEY, seen_at INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_rates (rate_key TEXT NOT NULL, timestamp INTEGER NOT NULL)",
+            "CREATE INDEX IF NOT EXISTS v2_rates_key_time ON v2_rates(rate_key, timestamp)",
+            "CREATE TABLE IF NOT EXISTS v2_roster (device BLOB PRIMARY KEY)",
+            "CREATE TABLE IF NOT EXISTS v2_session_meta (id INTEGER PRIMARY KEY CHECK(id = 1), reseed_unacked INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_session_watermarks (session_ref BLOB PRIMARY KEY, watermark INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_support (device BLOB NOT NULL, rank INTEGER NOT NULL, object_id BLOB NOT NULL, active_entries INTEGER NOT NULL, PRIMARY KEY(device, rank, object_id))",
+            "CREATE INDEX IF NOT EXISTS v2_support_object ON v2_support(object_id, device, rank)",
+            "CREATE TABLE IF NOT EXISTS v2_entry_support (device BLOB NOT NULL, rank INTEGER NOT NULL, entry_pseudonym BLOB NOT NULL, object_id BLOB NOT NULL, PRIMARY KEY(device, rank, entry_pseudonym, object_id))",
+            "CREATE TABLE IF NOT EXISTS v2_deletes (object_id BLOB PRIMARY KEY, scheduled_at INTEGER NOT NULL)",
         ];
         for statement in SCHEMA {
             self.counting
@@ -1220,137 +1457,79 @@ impl<B: SqlBackend> SqlRows<B> {
     }
 
     fn apply_publish_effect(&self, effect: &Effect) -> R<()> {
+        if let Effect::UpdateRoster(roster) = effect {
+            self.counting
+                .exec_direct("DELETE FROM v2_roster", &[])
+                .map_err(RowsError::Storage)?;
+            for device in &roster.devices {
+                self.counting
+                    .exec_direct(
+                        "INSERT INTO v2_roster (device) VALUES (?)",
+                        &[SqlParam::Blob(device.to_vec())],
+                    )
+                    .map_err(RowsError::Storage)?;
+            }
+            return Ok(());
+        }
         let (sql, params) = match effect {
             Effect::InsertObject(row) => (
-                "INSERT OR REPLACE INTO v2_objects (object_id, object_type, state, wire_len, wire_b3, upload_seq, refcount, unreferenced_since) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                vec![
-                    SqlParam::Blob(row.object_id.to_vec()),
-                    SqlParam::Integer(row.object_type as i64),
-                    SqlParam::Integer(object_state_code(row.state)),
-                    SqlParam::Integer(row.wire_len as i64),
-                    SqlParam::Blob(row.wire_b3.to_vec()),
-                    SqlParam::Integer(row.upload_seq as i64),
-                    SqlParam::Integer(row.refcount as i64),
-                    row.unreferenced_since.map_or(SqlParam::Null, |value| SqlParam::Integer(value as i64)),
-                ],
+                "INSERT OR REPLACE INTO v2_objects (object_id,object_type,state,wire_len,wire_b3,upload_seq,refcount,unreferenced_since) VALUES (?,?,?,?,?,?,?,?)",
+                vec![SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.object_type as i64), SqlParam::Integer(object_state_code(row.state)), SqlParam::Integer(row.wire_len as i64), SqlParam::Blob(row.wire_b3.to_vec()), SqlParam::Integer(row.upload_seq as i64), SqlParam::Integer(row.refcount as i64), row.unreferenced_since.map_or(SqlParam::Null, |value| SqlParam::Integer(value as i64))],
             ),
             Effect::InsertPending(row) => (
-                "INSERT OR REPLACE INTO v2_pending (pub_id, object_id, object_type, wire_len, wire_b3, state) VALUES (?, ?, ?, ?, ?, ?)",
-                vec![
-                    SqlParam::Blob(row.pub_id.to_vec()),
-                    SqlParam::Blob(row.object_id.to_vec()),
-                    SqlParam::Integer(row.object_type as i64),
-                    SqlParam::Integer(row.wire_len as i64),
-                    SqlParam::Blob(row.wire_b3.to_vec()),
-                    SqlParam::Integer(object_state_code(row.state)),
-                ],
+                "INSERT OR REPLACE INTO v2_pending (pub_id,object_id,object_type,wire_len,wire_b3,state) VALUES (?,?,?,?,?,?)",
+                vec![SqlParam::Blob(row.pub_id.to_vec()), SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.object_type as i64), SqlParam::Integer(row.wire_len as i64), SqlParam::Blob(row.wire_b3.to_vec()), SqlParam::Integer(object_state_code(row.state))],
             ),
-            Effect::RemovePending(object_id) => (
-                "DELETE FROM v2_pending WHERE object_id = ?",
-                vec![SqlParam::Blob(object_id.to_vec())],
+            Effect::RemovePending(id) => ("DELETE FROM v2_pending WHERE object_id=?", vec![SqlParam::Blob(id.to_vec())]),
+            Effect::InsertReservationHold(row) => (
+                "INSERT OR REPLACE INTO v2_reservation_holds (pub_id,object_id,kind) VALUES (?,?,?)",
+                vec![SqlParam::Blob(row.pub_id.to_vec()), SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(hold_kind_code(row.kind))],
             ),
-            Effect::InsertReservationHold(hold) => (
-                "INSERT OR REPLACE INTO v2_reservation_holds (pub_id, object_id, kind) VALUES (?, ?, ?)",
-                vec![
-                    SqlParam::Blob(hold.pub_id.to_vec()),
-                    SqlParam::Blob(hold.object_id.to_vec()),
-                    SqlParam::Integer(hold_kind_code(hold.kind)),
-                ],
-            ),
-            Effect::RemoveReservationHolds(pub_id) => (
-                "DELETE FROM v2_reservation_holds WHERE pub_id = ?",
-                vec![SqlParam::Blob(pub_id.to_vec())],
-            ),
-            Effect::UpdateObjectState { id, state } => (
-                "UPDATE v2_objects SET state = ? WHERE object_id = ?",
-                vec![
-                    SqlParam::Integer(object_state_code(*state)),
-                    SqlParam::Blob(id.to_vec()),
-                ],
-            ),
-            Effect::UpdateObjectRefcount { id, delta } => (
-                "UPDATE v2_objects SET refcount = max(0, refcount + ?) WHERE object_id = ?",
-                vec![SqlParam::Integer(*delta), SqlParam::Blob(id.to_vec())],
-            ),
-            Effect::InsertReservation(row) => (
-                "INSERT OR REPLACE INTO v2_reservations (pub_id, state, bytes, unspent_allotment, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
-                vec![
-                    SqlParam::Blob(row.pub_id.to_vec()),
-                    SqlParam::Integer(reservation_state_code(row.state)),
-                    SqlParam::Integer(row.bytes as i64),
-                    SqlParam::Integer(row.unspent_allotment as i64),
-                    SqlParam::Integer(row.created_at as i64),
-                    SqlParam::Integer(row.expires_at as i64),
-                ],
-            ),
-            Effect::UpdateReservation {
-                pub_id,
-                state,
-                unspent,
-            } => (
-                "UPDATE v2_reservations SET state = ?, unspent_allotment = ? WHERE pub_id = ?",
-                vec![
-                    SqlParam::Integer(reservation_state_code(*state)),
-                    SqlParam::Integer(*unspent as i64),
-                    SqlParam::Blob(pub_id.to_vec()),
-                ],
-            ),
-            Effect::UpsertHead(row) => (
-                "INSERT OR REPLACE INTO v2_heads (device, rank, manifest_id, head_hash) VALUES (?, ?, ?, ?)",
-                vec![
-                    SqlParam::Blob(row.device.to_vec()),
-                    SqlParam::Integer(row.rank as i64),
-                    SqlParam::Blob(row.manifest_id.to_vec()),
-                    SqlParam::Blob(row.head_hash.to_vec()),
-                ],
-            ),
-            Effect::InsertJournal(row) => (
-                "INSERT OR REPLACE INTO v2_journal (device, seq, object_id, kind, body_hash) VALUES (?, ?, ?, ?, ?)",
-                vec![
-                    SqlParam::Blob(row.device.to_vec()),
-                    SqlParam::Integer(row.seq as i64),
-                    SqlParam::Blob(row.object_id.to_vec()),
-                    SqlParam::Integer(row.kind as i64),
-                    SqlParam::Blob(row.body_hash.to_vec()),
-                ],
-            ),
-            Effect::SetStagedSettlement(row) => (
-                "INSERT OR REPLACE INTO v2_staged_settlements (pub_id, rank, manifest_id, staged_at) VALUES (?, ?, ?, ?)",
-                vec![
-                    SqlParam::Blob(row.pub_id.to_vec()),
-                    SqlParam::Integer(row.rank as i64),
-                    SqlParam::Blob(row.manifest_id.to_vec()),
-                    SqlParam::Integer(row.staged_at as i64),
-                ],
-            ),
-            Effect::ClearStagedSettlement(pub_id) => (
-                "DELETE FROM v2_staged_settlements WHERE pub_id = ?",
-                vec![SqlParam::Blob(pub_id.to_vec())],
-            ),
-            Effect::UpdateRegisters(row) => (
-                "INSERT OR REPLACE INTO v2_registers (id, used_bytes, quota_bytes, current_rank) VALUES (1, ?, ?, ?)",
-                vec![
-                    SqlParam::Integer(row.used_bytes as i64),
-                    SqlParam::Integer(row.quota_bytes as i64),
-                    SqlParam::Integer(row.current_rank as i64),
-                ],
-            ),
-            Effect::SetTask(row) => (
-                "INSERT OR REPLACE INTO v2_tasks (kind, cursor, deadline) VALUES (?, ?, ?)",
-                vec![
-                    SqlParam::Integer(task_kind_code(row.kind)),
-                    row.cursor.clone().map_or(SqlParam::Null, SqlParam::Text),
-                    SqlParam::Integer(row.deadline as i64),
-                ],
-            ),
-            Effect::ClearTask(kind) => (
-                "DELETE FROM v2_tasks WHERE kind = ?",
-                vec![SqlParam::Integer(task_kind_code(*kind))],
-            ),
-            _ => (
-                "UPDATE v2_registers SET used_bytes = used_bytes WHERE id = 1",
-                Vec::new(),
-            ),
+            Effect::RemoveReservationHolds(id) => ("DELETE FROM v2_reservation_holds WHERE pub_id=?", vec![SqlParam::Blob(id.to_vec())]),
+            Effect::UpdateObjectState { id, state } => ("UPDATE v2_objects SET state=? WHERE object_id=?", vec![SqlParam::Integer(object_state_code(*state)), SqlParam::Blob(id.to_vec())]),
+            Effect::UpdateObjectRefcount { id, delta } => ("UPDATE v2_objects SET refcount=max(0,refcount+?) WHERE object_id=?", vec![SqlParam::Integer(*delta), SqlParam::Blob(id.to_vec())]),
+            Effect::UpdateObjectUnreferencedSince { id, at } => ("UPDATE v2_objects SET unreferenced_since=? WHERE object_id=?", vec![at.map_or(SqlParam::Null, |value| SqlParam::Integer(value as i64)), SqlParam::Blob(id.to_vec())]),
+            Effect::InsertGeneration(row) => {
+                let (state, cursor) = generation_state_columns(&row.state);
+                ("INSERT OR REPLACE INTO v2_generations (device,rank,manifest_id,commit_hash,parent_manifest_id,published_at,key_epoch,state,cursor,retire_after) VALUES (?,?,?,?,?,?,?,?,?,?)", vec![SqlParam::Blob(row.device.to_vec()), SqlParam::Integer(row.rank as i64), SqlParam::Blob(row.manifest_id.to_vec()), SqlParam::Blob(row.commit_hash.to_vec()), row.parent_manifest_id.map_or(SqlParam::Null, |id| SqlParam::Blob(id.to_vec())), SqlParam::Integer(row.published_at as i64), SqlParam::Integer(row.key_epoch as i64), SqlParam::Integer(state), cursor, row.retire_after.map_or(SqlParam::Null, |value| SqlParam::Integer(value as i64))])
+            }
+            Effect::UpdateGenerationState { dev, rank, state } => {
+                let (state, cursor) = generation_state_columns(state);
+                ("UPDATE v2_generations SET state=?,cursor=? WHERE device=? AND rank=?", vec![SqlParam::Integer(state), cursor, SqlParam::Blob(dev.to_vec()), SqlParam::Integer(*rank as i64)])
+            }
+            Effect::DeleteGeneration { dev, rank } => ("DELETE FROM v2_generations WHERE device=? AND rank=?", vec![SqlParam::Blob(dev.to_vec()), SqlParam::Integer(*rank as i64)]),
+            Effect::InsertGenerationEntry(row) => {
+                let (state, state_at, cursor) = entry_state_columns(&row.entry_state);
+                ("INSERT OR REPLACE INTO v2_generation_entries (device,rank,entry_pseudonym,disposition,object_count,entry_state,state_at,cursor) VALUES (?,?,?,?,?,?,?,?)", vec![SqlParam::Blob(row.device.to_vec()), SqlParam::Integer(row.rank as i64), SqlParam::Blob(row.entry_pseudonym.to_vec()), SqlParam::Integer(row.disposition as i64), SqlParam::Integer(row.object_count as i64), SqlParam::Integer(state), state_at, cursor])
+            }
+            Effect::UpdateEntryState { dev, rank, entry, state } => {
+                let (state, state_at, cursor) = entry_state_columns(state);
+                ("UPDATE v2_generation_entries SET entry_state=?,state_at=?,cursor=? WHERE device=? AND rank=? AND entry_pseudonym=?", vec![SqlParam::Integer(state), state_at, cursor, SqlParam::Blob(dev.to_vec()), SqlParam::Integer(*rank as i64), SqlParam::Blob(entry.to_vec())])
+            }
+            Effect::DeleteGenerationEntry { dev, rank, entry } => ("DELETE FROM v2_generation_entries WHERE device=? AND rank=? AND entry_pseudonym=?", vec![SqlParam::Blob(dev.to_vec()), SqlParam::Integer(*rank as i64), SqlParam::Blob(entry.to_vec())]),
+            Effect::SetFloorRelease { dev, entry, release } => ("INSERT OR REPLACE INTO v2_floor_releases (device,entry_pseudonym,rank,released_at) VALUES (?,?,?,?)", vec![SqlParam::Blob(dev.to_vec()), SqlParam::Blob(entry.to_vec()), SqlParam::Integer(release.rank as i64), SqlParam::Integer(release.at as i64)]),
+            Effect::InsertReservation(row) => ("INSERT OR REPLACE INTO v2_reservations (pub_id,state,bytes,unspent_allotment,created_at,expires_at) VALUES (?,?,?,?,?,?)", vec![SqlParam::Blob(row.pub_id.to_vec()), SqlParam::Integer(reservation_state_code(row.state)), SqlParam::Integer(row.bytes as i64), SqlParam::Integer(row.unspent_allotment as i64), SqlParam::Integer(row.created_at as i64), SqlParam::Integer(row.expires_at as i64)]),
+            Effect::UpdateReservation { pub_id, state, unspent } => ("UPDATE v2_reservations SET state=?,unspent_allotment=? WHERE pub_id=?", vec![SqlParam::Integer(reservation_state_code(*state)), SqlParam::Integer(*unspent as i64), SqlParam::Blob(pub_id.to_vec())]),
+            Effect::UpsertHead(row) => ("INSERT OR REPLACE INTO v2_heads (device,rank,manifest_id,head_hash) VALUES (?,?,?,?)", vec![SqlParam::Blob(row.device.to_vec()), SqlParam::Integer(row.rank as i64), SqlParam::Blob(row.manifest_id.to_vec()), SqlParam::Blob(row.head_hash.to_vec())]),
+            Effect::InsertJournal(row) => ("INSERT OR REPLACE INTO v2_journal (device,seq,object_id,kind,body_hash) VALUES (?,?,?,?,?)", vec![SqlParam::Blob(row.device.to_vec()), SqlParam::Integer(row.seq as i64), SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.kind as i64), SqlParam::Blob(row.body_hash.to_vec())]),
+            Effect::SetStagedSettlement(row) => ("INSERT OR REPLACE INTO v2_staged_settlements (pub_id,rank,manifest_id,staged_at) VALUES (?,?,?,?)", vec![SqlParam::Blob(row.pub_id.to_vec()), SqlParam::Integer(row.rank as i64), SqlParam::Blob(row.manifest_id.to_vec()), SqlParam::Integer(row.staged_at as i64)]),
+            Effect::ClearStagedSettlement(id) => ("DELETE FROM v2_staged_settlements WHERE pub_id=?", vec![SqlParam::Blob(id.to_vec())]),
+            Effect::InsertPin(row) => ("INSERT OR REPLACE INTO v2_pins (pin_id,device,rank,created_at,expires_at) VALUES (?,?,?,?,?)", vec![SqlParam::Blob(row.pin_id.to_vec()), SqlParam::Blob(row.device.to_vec()), SqlParam::Integer(row.rank as i64), SqlParam::Integer(row.created_at as i64), SqlParam::Integer(row.expires_at as i64)]),
+            Effect::DeletePin(id) => ("DELETE FROM v2_pins WHERE pin_id=?", vec![SqlParam::Blob(id.to_vec())]),
+            Effect::InsertSupport(row) => ("INSERT OR REPLACE INTO v2_support (device,rank,object_id,active_entries) VALUES (?,?,?,?)", vec![SqlParam::Blob(row.device.to_vec()), SqlParam::Integer(row.rank as i64), SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.active_entries as i64)]),
+            Effect::InsertEntrySupport { dev, rank, entry, id } => ("INSERT OR REPLACE INTO v2_entry_support (device,rank,entry_pseudonym,object_id) VALUES (?,?,?,?)", vec![SqlParam::Blob(dev.to_vec()), SqlParam::Integer(*rank as i64), SqlParam::Blob(entry.to_vec()), SqlParam::Blob(id.to_vec())]),
+            Effect::UpdateSupportActiveEntries { dev, rank, id, delta } => ("UPDATE v2_support SET active_entries=max(0,active_entries+?) WHERE device=? AND rank=? AND object_id=?", vec![SqlParam::Integer(*delta), SqlParam::Blob(dev.to_vec()), SqlParam::Integer(*rank as i64), SqlParam::Blob(id.to_vec())]),
+            Effect::RecordNonce { nonce, seen_at } => ("INSERT OR REPLACE INTO v2_nonces (nonce,seen_at) VALUES (?,?)", vec![SqlParam::Blob(nonce.to_vec()), SqlParam::Integer(*seen_at as i64)]),
+            Effect::RecordRate { key, timestamp } => ("INSERT INTO v2_rates (rate_key,timestamp) VALUES (?,?)", vec![SqlParam::Text(key.key.clone()), SqlParam::Integer(*timestamp as i64)]),
+            Effect::UpdateRegisters(row) => ("INSERT OR REPLACE INTO v2_registers (id,used_bytes,quota_bytes,current_rank) VALUES (1,?,?,?)", vec![SqlParam::Integer(row.used_bytes as i64), SqlParam::Integer(row.quota_bytes as i64), SqlParam::Integer(row.current_rank as i64)]),
+            Effect::UpdateRoster(_) => unreachable!("handled above"),
+            Effect::SetSessionReseedUnacked(value) => ("INSERT OR REPLACE INTO v2_session_meta (id,reseed_unacked) VALUES (1,?)", vec![SqlParam::Integer(i64::from(*value))]),
+            Effect::UpsertSessionWatermark(row) => ("INSERT OR REPLACE INTO v2_session_watermarks (session_ref,watermark) VALUES (?,?)", vec![SqlParam::Blob(row.session_ref.to_vec()), SqlParam::Integer(row.watermark as i64)]),
+            Effect::InsertDelete(row) => ("INSERT OR REPLACE INTO v2_deletes (object_id,scheduled_at) VALUES (?,?)", vec![SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.scheduled_at as i64)]),
+            Effect::RemoveDelete(id) => ("DELETE FROM v2_deletes WHERE object_id=?", vec![SqlParam::Blob(id.to_vec())]),
+            Effect::RecordRetired(row) => ("INSERT OR REPLACE INTO v2_retired (object_id,retired_at) VALUES (?,?)", vec![SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.retired_at as i64)]),
+            Effect::SetTask(row) => ("INSERT OR REPLACE INTO v2_tasks (kind,cursor,deadline) VALUES (?,?,?)", vec![SqlParam::Integer(task_kind_code(row.kind)), row.cursor.clone().map_or(SqlParam::Null, SqlParam::Text), SqlParam::Integer(row.deadline as i64)]),
+            Effect::ClearTask(kind) => ("DELETE FROM v2_tasks WHERE kind=?", vec![SqlParam::Integer(task_kind_code(*kind))]),
         };
         self.counting
             .exec_direct(sql, &params)
@@ -1415,41 +1594,122 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
             .collect()
     }
 
-    fn generation(&self, _dev: &Pseudonym, _rank: u64) -> R<Option<GenerationRow>> {
-        Err(RowsError::Unimplemented("generation"))
+    fn generation(&self, dev: &Pseudonym, rank: u64) -> R<Option<GenerationRow>> {
+        let rows = self
+            .counting
+            .query_typed::<V2GenerationSqlRow>(
+                "SELECT device,rank,manifest_id,commit_hash,parent_manifest_id,published_at,key_epoch,state,cursor,retire_after FROM v2_generations WHERE device=? AND rank=?",
+                &[SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64)],
+            )
+            .map_err(RowsError::Storage)?;
+        rows.first()
+            .map(|row| decode_generation_row(row))
+            .transpose()
     }
 
     fn generation_entries(
         &self,
-        _dev: &Pseudonym,
-        _rank: u64,
-        _after: Option<Cursor>,
+        dev: &Pseudonym,
+        rank: u64,
+        after: Option<Cursor>,
     ) -> R<Page<GenerationEntryRow>> {
-        Err(RowsError::Unimplemented("generation_entries"))
+        let after = cursor_blob::<16>(after)?;
+        let (sql, params) = match after {
+            Some(after) => (
+                "SELECT device,rank,entry_pseudonym,disposition,object_count,entry_state,state_at,cursor FROM v2_generation_entries WHERE device=? AND rank=? AND entry_pseudonym>? ORDER BY entry_pseudonym LIMIT 256",
+                vec![SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64), SqlParam::Blob(after.to_vec())],
+            ),
+            None => (
+                "SELECT device,rank,entry_pseudonym,disposition,object_count,entry_state,state_at,cursor FROM v2_generation_entries WHERE device=? AND rank=? ORDER BY entry_pseudonym LIMIT 256",
+                vec![SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64)],
+            ),
+        };
+        let rows = self
+            .counting
+            .query_typed::<V2GenerationEntrySqlRow>(sql, &params)
+            .map_err(RowsError::Storage)?;
+        let decoded = rows
+            .iter()
+            .map(|row| decode_generation_entry_row(row))
+            .collect::<R<Vec<_>>>()?;
+        let next = (decoded.len() == PAGE_CAP)
+            .then(|| hex_cursor(&decoded.last().expect("full page").entry_pseudonym));
+        Page::new(decoded, next)
     }
 
-    fn latest_captured_rank(&self, _dev: &Pseudonym, _entry: &EntryPseudonym) -> R<Option<u64>> {
-        Err(RowsError::Unimplemented("latest_captured_rank"))
+    fn latest_captured_rank(&self, dev: &Pseudonym, entry: &EntryPseudonym) -> R<Option<u64>> {
+        let rows = self
+            .counting
+            .query_typed::<V2CountSqlRow>(
+                "SELECT MAX(rank) AS count FROM v2_generation_entries WHERE device=? AND entry_pseudonym=? AND disposition=0 AND entry_state<>5",
+                &[SqlParam::Blob(dev.to_vec()), SqlParam::Blob(entry.to_vec())],
+            )
+            .map_err(RowsError::Storage)?;
+        Ok(rows
+            .first()
+            .and_then(|row| row.count)
+            .filter(|value| *value >= 0)
+            .map(|value| value as u64))
     }
 
-    fn floor_release(&self, _dev: &Pseudonym, _entry: &EntryPseudonym) -> R<Option<FloorRelease>> {
-        Err(RowsError::Unimplemented("floor_release"))
+    fn floor_release(&self, dev: &Pseudonym, entry: &EntryPseudonym) -> R<Option<FloorRelease>> {
+        let rows = self
+            .counting
+            .query_typed::<V2FloorReleaseSqlRow>(
+                "SELECT rank,released_at AS at FROM v2_floor_releases WHERE device=? AND entry_pseudonym=?",
+                &[SqlParam::Blob(dev.to_vec()), SqlParam::Blob(entry.to_vec())],
+            )
+            .map_err(RowsError::Storage)?;
+        Ok(rows.first().map(|row| FloorRelease {
+            rank: row.rank as u64,
+            at: row.at as u64,
+        }))
     }
 
     fn generations_by_manifest(
         &self,
-        _manifest: &ObjectId,
-        _after: Option<Cursor>,
+        manifest: &ObjectId,
+        after: Option<Cursor>,
     ) -> R<Page<(Pseudonym, u64)>> {
-        Err(RowsError::Unimplemented("generations_by_manifest"))
+        let after = cursor_blob::<16>(after)?;
+        let (sql, params) = match after {
+            Some(device) => ("SELECT device,rank FROM v2_generations WHERE manifest_id=? AND device>? ORDER BY device,rank LIMIT 256", vec![SqlParam::Blob(manifest.to_vec()), SqlParam::Blob(device.to_vec())]),
+            None => ("SELECT device,rank FROM v2_generations WHERE manifest_id=? ORDER BY device,rank LIMIT 256", vec![SqlParam::Blob(manifest.to_vec())]),
+        };
+        let rows = self
+            .counting
+            .query_typed::<V2PairSqlRow>(sql, &params)
+            .map_err(RowsError::Storage)?;
+        let decoded = rows
+            .iter()
+            .map(|row| Ok((fixed(row.device.clone(), "device")?, row.rank as u64)))
+            .collect::<R<Vec<_>>>()?;
+        let next =
+            (decoded.len() == PAGE_CAP).then(|| hex_cursor(&decoded.last().expect("full page").0));
+        Page::new(decoded, next)
     }
 
     fn object_generations(
         &self,
-        _id: &ObjectId,
-        _after: Option<Cursor>,
+        id: &ObjectId,
+        after: Option<Cursor>,
     ) -> R<Page<(Pseudonym, u64)>> {
-        Err(RowsError::Unimplemented("object_generations"))
+        let after = cursor_blob::<16>(after)?;
+        let (sql, params) = match after {
+            Some(device) => ("SELECT device,rank FROM v2_support WHERE object_id=? AND device>? ORDER BY device,rank LIMIT 256", vec![SqlParam::Blob(id.to_vec()), SqlParam::Blob(device.to_vec())]),
+            None => ("SELECT device,rank FROM v2_support WHERE object_id=? ORDER BY device,rank LIMIT 256", vec![SqlParam::Blob(id.to_vec())]),
+        };
+        let rows = self
+            .counting
+            .query_typed::<V2PairSqlRow>(sql, &params)
+            .map_err(RowsError::Storage)?;
+        let decoded = rows
+            .iter()
+            .map(|row| Ok((fixed(row.device.clone(), "device")?, row.rank as u64)))
+            .collect::<R<Vec<_>>>()?;
+        let next =
+            (decoded.len() == PAGE_CAP).then(|| hex_cursor(&decoded.last().expect("full page").0));
+        Page::new(decoded, next)
     }
 
     fn open_holds_on(&self, id: &ObjectId, _after: Option<Cursor>) -> R<Page<PubId>> {
@@ -1485,8 +1745,15 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         }))
     }
 
-    fn generation_count(&self, _dev: &Pseudonym) -> R<u64> {
-        Err(RowsError::Unimplemented("generation_count"))
+    fn generation_count(&self, dev: &Pseudonym) -> R<u64> {
+        let rows = self
+            .counting
+            .query_typed::<V2CountSqlRow>(
+                "SELECT COUNT(*) AS count FROM v2_generations WHERE device=?",
+                &[SqlParam::Blob(dev.to_vec())],
+            )
+            .map_err(RowsError::Storage)?;
+        Ok(rows.first().and_then(|row| row.count).unwrap_or(0) as u64)
     }
 
     fn head(&self, dev: &Pseudonym) -> R<Option<HeadRow>> {
@@ -1558,16 +1825,45 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         Page::new(decoded, None)
     }
 
-    fn pin(&self, _pin_id: &PinId) -> R<Option<PinRow>> {
-        Err(RowsError::Unimplemented("pin"))
+    fn pin(&self, pin_id: &PinId) -> R<Option<PinRow>> {
+        let rows = self
+            .counting
+            .query_typed::<V2PinSqlRow>(
+                "SELECT pin_id,device,rank,created_at,expires_at FROM v2_pins WHERE pin_id=?",
+                &[SqlParam::Blob(pin_id.to_vec())],
+            )
+            .map_err(RowsError::Storage)?;
+        rows.first().map(|row| decode_pin_row(row)).transpose()
     }
 
-    fn pins_on(&self, _dev: &Pseudonym, _rank: u64, _after: Option<Cursor>) -> R<Page<PinRow>> {
-        Err(RowsError::Unimplemented("pins_on"))
+    fn pins_on(&self, dev: &Pseudonym, rank: u64, after: Option<Cursor>) -> R<Page<PinRow>> {
+        let after = cursor_blob::<16>(after)?;
+        let (sql, params) = match after {
+            Some(pin_id) => ("SELECT pin_id,device,rank,created_at,expires_at FROM v2_pins WHERE device=? AND rank=? AND pin_id>? ORDER BY pin_id LIMIT 256", vec![SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64), SqlParam::Blob(pin_id.to_vec())]),
+            None => ("SELECT pin_id,device,rank,created_at,expires_at FROM v2_pins WHERE device=? AND rank=? ORDER BY pin_id LIMIT 256", vec![SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64)]),
+        };
+        let rows = self
+            .counting
+            .query_typed::<V2PinSqlRow>(sql, &params)
+            .map_err(RowsError::Storage)?;
+        let decoded = rows
+            .iter()
+            .map(|row| decode_pin_row(row))
+            .collect::<R<Vec<_>>>()?;
+        let next = (decoded.len() == PAGE_CAP)
+            .then(|| hex_cursor(&decoded.last().expect("full page").pin_id));
+        Page::new(decoded, next)
     }
 
-    fn nonce_seen(&self, _nonce: &Nonce) -> R<bool> {
-        Err(RowsError::Unimplemented("nonce_seen"))
+    fn nonce_seen(&self, nonce: &Nonce) -> R<bool> {
+        let rows = self
+            .counting
+            .query_typed::<V2CountSqlRow>(
+                "SELECT COUNT(*) AS count FROM v2_nonces WHERE nonce=?",
+                &[SqlParam::Blob(nonce.to_vec())],
+            )
+            .map_err(RowsError::Storage)?;
+        Ok(rows.first().and_then(|row| row.count).unwrap_or(0) != 0)
     }
 
     fn journal_tail(&self, dev: &Pseudonym) -> R<Option<JournalTail>> {
@@ -1610,8 +1906,19 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         Ok(None)
     }
 
-    fn rate_counter(&self, _key: &RateKey, _window: u64) -> R<u32> {
-        Err(RowsError::Unimplemented("rate_counter"))
+    fn rate_counter(&self, key: &RateKey, window: u64) -> R<u32> {
+        let rows = self
+            .counting
+            .query_typed::<V2CountSqlRow>(
+                "SELECT COUNT(*) AS count FROM v2_rates WHERE rate_key=? AND timestamp>=?",
+                &[
+                    SqlParam::Text(key.key.clone()),
+                    SqlParam::Integer(window as i64),
+                ],
+            )
+            .map_err(RowsError::Storage)?;
+        let count = rows.first().and_then(|row| row.count).unwrap_or(0);
+        u32::try_from(count).map_err(|_| RowsError::InvalidInput("rate count overflow".into()))
     }
 
     fn registers(&self) -> R<Registers> {
@@ -1648,29 +1955,92 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
     }
 
     fn roster(&self) -> R<RosterState> {
-        Err(RowsError::Unimplemented("roster"))
+        let rows = self
+            .counting
+            .query_typed::<V2RosterSqlRow>("SELECT device FROM v2_roster ORDER BY device", &[])
+            .map_err(RowsError::Storage)?;
+        Ok(RosterState {
+            devices: rows
+                .iter()
+                .map(|row| fixed(row.device.clone(), "device"))
+                .collect::<R<Vec<_>>>()?,
+        })
     }
 
     fn session_reseed_unacked(&self) -> R<bool> {
-        Err(RowsError::Unimplemented("session_reseed_unacked"))
+        let rows = self
+            .counting
+            .query_typed::<V2BoolSqlRow>(
+                "SELECT reseed_unacked AS value FROM v2_session_meta WHERE id=1",
+                &[],
+            )
+            .map_err(RowsError::Storage)?;
+        Ok(rows.first().is_some_and(|row| row.deref().value != 0))
     }
 
-    fn session_watermark(&self, _session_ref: &SessionRef) -> R<Option<SessionWatermark>> {
-        Err(RowsError::Unimplemented("session_watermark"))
+    fn session_watermark(&self, session_ref: &SessionRef) -> R<Option<SessionWatermark>> {
+        let rows = self
+            .counting
+            .query_typed::<V2SessionWatermarkSqlRow>(
+                "SELECT session_ref,watermark FROM v2_session_watermarks WHERE session_ref=?",
+                &[SqlParam::Blob(session_ref.to_vec())],
+            )
+            .map_err(RowsError::Storage)?;
+        rows.first()
+            .map(|row| {
+                Ok(SessionWatermark {
+                    session_ref: fixed(row.session_ref.clone(), "session_ref")?,
+                    watermark: row.watermark as u64,
+                })
+            })
+            .transpose()
     }
 
-    fn support(&self, _dev: &Pseudonym, _rank: u64, _ids: &IdSet<256>) -> R<Vec<SupportRow>> {
-        Err(RowsError::Unimplemented("support"))
+    fn support(&self, dev: &Pseudonym, rank: u64, ids: &IdSet<256>) -> R<Vec<SupportRow>> {
+        let mut decoded = Vec::new();
+        for id in ids.iter() {
+            let rows = self
+                .counting
+                .query_typed::<V2SupportSqlRow>(
+                    "SELECT device,rank,object_id,active_entries FROM v2_support WHERE device=? AND rank=? AND object_id=?",
+                    &[SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64), SqlParam::Blob(id.to_vec())],
+                )
+                .map_err(RowsError::Storage)?;
+            if let Some(row) = rows.first() {
+                decoded.push(SupportRow {
+                    device: fixed(row.device.clone(), "device")?,
+                    rank: row.rank as u64,
+                    object_id: fixed(row.object_id.clone(), "object_id")?,
+                    active_entries: row.active_entries as u64,
+                });
+            }
+        }
+        Ok(decoded)
     }
 
     fn entry_support(
         &self,
-        _dev: &Pseudonym,
-        _rank: u64,
-        _entry: &EntryPseudonym,
-        _after: Option<Cursor>,
+        dev: &Pseudonym,
+        rank: u64,
+        entry: &EntryPseudonym,
+        after: Option<Cursor>,
     ) -> R<Page<ObjectId>> {
-        Err(RowsError::Unimplemented("entry_support"))
+        let after = cursor_blob::<16>(after)?;
+        let (sql, params) = match after {
+            Some(id) => ("SELECT object_id FROM v2_entry_support WHERE device=? AND rank=? AND entry_pseudonym=? AND object_id>? ORDER BY object_id LIMIT 256", vec![SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64), SqlParam::Blob(entry.to_vec()), SqlParam::Blob(id.to_vec())]),
+            None => ("SELECT object_id FROM v2_entry_support WHERE device=? AND rank=? AND entry_pseudonym=? ORDER BY object_id LIMIT 256", vec![SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64), SqlParam::Blob(entry.to_vec())]),
+        };
+        let rows = self
+            .counting
+            .query_typed::<V2ObjectIdSqlRow>(sql, &params)
+            .map_err(RowsError::Storage)?;
+        let decoded = rows
+            .iter()
+            .map(|row| fixed(row.object_id.clone(), "object_id"))
+            .collect::<R<Vec<_>>>()?;
+        let next =
+            (decoded.len() == PAGE_CAP).then(|| hex_cursor(decoded.last().expect("full page")));
+        Page::new(decoded, next)
     }
 
     fn staged_settlement(&self, pub_id: &PubId) -> R<Option<StagedRow>> {
@@ -1712,52 +2082,197 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         Ok(None)
     }
 
-    fn closure_page(
-        &self,
-        _dev: &Pseudonym,
-        _rank: u64,
-        _after: Option<Cursor>,
-    ) -> R<Page<ObjectId>> {
-        Err(RowsError::Unimplemented("closure_page"))
+    fn closure_page(&self, dev: &Pseudonym, rank: u64, after: Option<Cursor>) -> R<Page<ObjectId>> {
+        let after = cursor_blob::<16>(after)?;
+        let (sql, params) = match after {
+            Some(id) => ("SELECT object_id FROM v2_support WHERE device=? AND rank=? AND object_id>? ORDER BY object_id LIMIT 256", vec![SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64), SqlParam::Blob(id.to_vec())]),
+            None => ("SELECT object_id FROM v2_support WHERE device=? AND rank=? ORDER BY object_id LIMIT 256", vec![SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64)]),
+        };
+        let rows = self
+            .counting
+            .query_typed::<V2ObjectIdSqlRow>(sql, &params)
+            .map_err(RowsError::Storage)?;
+        let decoded = rows
+            .iter()
+            .map(|row| fixed(row.object_id.clone(), "object_id"))
+            .collect::<R<Vec<_>>>()?;
+        let next =
+            (decoded.len() == PAGE_CAP).then(|| hex_cursor(decoded.last().expect("full page")));
+        Page::new(decoded, next)
     }
 
-    fn expired_reservations(&self, _now: u64, _after: Option<Cursor>) -> R<Page<ReservationRow>> {
-        Err(RowsError::Unimplemented("expired_reservations"))
+    fn expired_reservations(&self, now: u64, after: Option<Cursor>) -> R<Page<ReservationRow>> {
+        let after = cursor_blob::<16>(after)?;
+        let (sql, params) = match after {
+            Some(id) => ("SELECT pub_id,state,bytes,unspent_allotment,created_at,expires_at FROM v2_reservations WHERE state=0 AND expires_at<=? AND pub_id>? ORDER BY pub_id LIMIT 256", vec![SqlParam::Integer(now as i64), SqlParam::Blob(id.to_vec())]),
+            None => ("SELECT pub_id,state,bytes,unspent_allotment,created_at,expires_at FROM v2_reservations WHERE state=0 AND expires_at<=? ORDER BY pub_id LIMIT 256", vec![SqlParam::Integer(now as i64)]),
+        };
+        let rows = self
+            .counting
+            .query_typed::<V2ReservationSqlRow>(sql, &params)
+            .map_err(RowsError::Storage)?;
+        let decoded = rows
+            .iter()
+            .map(|row| {
+                Ok(ReservationRow {
+                    pub_id: fixed(row.pub_id.clone(), "pub_id")?,
+                    state: reservation_state(row.state)?,
+                    bytes: row.bytes as u64,
+                    unspent_allotment: row.unspent_allotment as u64,
+                    created_at: row.created_at as u64,
+                    expires_at: row.expires_at as u64,
+                })
+            })
+            .collect::<R<Vec<_>>>()?;
+        let next = (decoded.len() == PAGE_CAP)
+            .then(|| hex_cursor(&decoded.last().expect("full page").pub_id));
+        Page::new(decoded, next)
     }
 
-    fn expired_pins(&self, _now: u64, _after: Option<Cursor>) -> R<Page<PinRow>> {
-        Err(RowsError::Unimplemented("expired_pins"))
+    fn expired_pins(&self, now: u64, after: Option<Cursor>) -> R<Page<PinRow>> {
+        let after = cursor_blob::<16>(after)?;
+        let (sql, params) = match after {
+            Some(id) => ("SELECT pin_id,device,rank,created_at,expires_at FROM v2_pins WHERE expires_at<=? AND pin_id>? ORDER BY pin_id LIMIT 256", vec![SqlParam::Integer(now as i64), SqlParam::Blob(id.to_vec())]),
+            None => ("SELECT pin_id,device,rank,created_at,expires_at FROM v2_pins WHERE expires_at<=? ORDER BY pin_id LIMIT 256", vec![SqlParam::Integer(now as i64)]),
+        };
+        let rows = self
+            .counting
+            .query_typed::<V2PinSqlRow>(sql, &params)
+            .map_err(RowsError::Storage)?;
+        let decoded = rows
+            .iter()
+            .map(|row| decode_pin_row(row))
+            .collect::<R<Vec<_>>>()?;
+        let next = (decoded.len() == PAGE_CAP)
+            .then(|| hex_cursor(&decoded.last().expect("full page").pin_id));
+        Page::new(decoded, next)
     }
 
     fn retirement_candidates(
         &self,
-        _dev: &Pseudonym,
-        _policy: &Retention,
-        _now: u64,
-        _after: Option<Cursor>,
+        dev: &Pseudonym,
+        policy: &Retention,
+        now: u64,
+        after: Option<Cursor>,
     ) -> R<Page<GenerationRow>> {
-        Err(RowsError::Unimplemented("retirement_candidates"))
+        let after_rank = after
+            .map(|value| {
+                value
+                    .parse::<u64>()
+                    .map_err(|_| RowsError::InvalidInput("rank cursor is not an integer".into()))
+            })
+            .transpose()?
+            .unwrap_or(0);
+        let head_rank = self.head(dev)?.map_or(0, |head| head.rank);
+        let rank_cutoff = head_rank
+            .saturating_add(1)
+            .saturating_sub(policy.keep_generations);
+        let rows = self.counting.query_typed::<V2GenerationSqlRow>(
+            "SELECT device,rank,manifest_id,commit_hash,parent_manifest_id,published_at,key_epoch,state,cursor,retire_after FROM v2_generations WHERE device=? AND state=1 AND rank>? AND rank<? AND (retire_after IS NULL OR retire_after<=?) ORDER BY rank LIMIT 256",
+            &[SqlParam::Blob(dev.to_vec()), SqlParam::Integer(after_rank as i64), SqlParam::Integer(rank_cutoff as i64), SqlParam::Integer(now as i64)],
+        ).map_err(RowsError::Storage)?;
+        let decoded = rows
+            .iter()
+            .map(|row| decode_generation_row(row))
+            .collect::<R<Vec<_>>>()?;
+        let next = (decoded.len() == PAGE_CAP)
+            .then(|| decoded.last().expect("full page").rank.to_string());
+        Page::new(decoded, next)
     }
 
     fn quarantined_entries(
         &self,
-        _dev: &Pseudonym,
-        _rank: u64,
-        _after: Option<Cursor>,
+        dev: &Pseudonym,
+        rank: u64,
+        after: Option<Cursor>,
     ) -> R<Page<GenerationEntryRow>> {
-        Err(RowsError::Unimplemented("quarantined_entries"))
+        let after = cursor_blob::<16>(after)?;
+        let (sql, params) = match after {
+            Some(entry) => ("SELECT device,rank,entry_pseudonym,disposition,object_count,entry_state,state_at,cursor FROM v2_generation_entries WHERE device=? AND rank=? AND entry_state=1 AND entry_pseudonym>? ORDER BY entry_pseudonym LIMIT 256", vec![SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64), SqlParam::Blob(entry.to_vec())]),
+            None => ("SELECT device,rank,entry_pseudonym,disposition,object_count,entry_state,state_at,cursor FROM v2_generation_entries WHERE device=? AND rank=? AND entry_state=1 ORDER BY entry_pseudonym LIMIT 256", vec![SqlParam::Blob(dev.to_vec()), SqlParam::Integer(rank as i64)]),
+        };
+        let rows = self
+            .counting
+            .query_typed::<V2GenerationEntrySqlRow>(sql, &params)
+            .map_err(RowsError::Storage)?;
+        let decoded = rows
+            .iter()
+            .map(|row| decode_generation_entry_row(row))
+            .collect::<R<Vec<_>>>()?;
+        let next = (decoded.len() == PAGE_CAP)
+            .then(|| hex_cursor(&decoded.last().expect("full page").entry_pseudonym));
+        Page::new(decoded, next)
     }
 
-    fn unreferenced_objects(&self, _older_than: u64, _after: Option<Cursor>) -> R<Page<ObjectId>> {
-        Err(RowsError::Unimplemented("unreferenced_objects"))
+    fn unreferenced_objects(&self, older_than: u64, after: Option<Cursor>) -> R<Page<ObjectId>> {
+        let after = cursor_blob::<16>(after)?;
+        let (sql, params) = match after {
+            Some(id) => ("SELECT object_id FROM v2_objects WHERE state IN (1,3) AND refcount=0 AND unreferenced_since<=? AND object_id>? ORDER BY object_id LIMIT 256", vec![SqlParam::Integer(older_than as i64), SqlParam::Blob(id.to_vec())]),
+            None => ("SELECT object_id FROM v2_objects WHERE state IN (1,3) AND refcount=0 AND unreferenced_since<=? ORDER BY object_id LIMIT 256", vec![SqlParam::Integer(older_than as i64)]),
+        };
+        let rows = self
+            .counting
+            .query_typed::<V2ObjectIdSqlRow>(sql, &params)
+            .map_err(RowsError::Storage)?;
+        let decoded = rows
+            .iter()
+            .map(|row| fixed(row.object_id.clone(), "object_id"))
+            .collect::<R<Vec<_>>>()?;
+        let next =
+            (decoded.len() == PAGE_CAP).then(|| hex_cursor(decoded.last().expect("full page")));
+        Page::new(decoded, next)
     }
 
-    fn pending_deletes(&self, _after: Option<Cursor>) -> R<Page<DeleteRow>> {
-        Err(RowsError::Unimplemented("pending_deletes"))
+    fn pending_deletes(&self, after: Option<Cursor>) -> R<Page<DeleteRow>> {
+        let after = cursor_blob::<16>(after)?;
+        let (sql, params) = match after {
+            Some(id) => ("SELECT object_id,scheduled_at FROM v2_deletes WHERE object_id>? ORDER BY object_id LIMIT 256", vec![SqlParam::Blob(id.to_vec())]),
+            None => ("SELECT object_id,scheduled_at FROM v2_deletes ORDER BY object_id LIMIT 256", Vec::new()),
+        };
+        let rows = self
+            .counting
+            .query_typed::<V2DeleteSqlRow>(sql, &params)
+            .map_err(RowsError::Storage)?;
+        let decoded = rows
+            .iter()
+            .map(|row| {
+                Ok(DeleteRow {
+                    object_id: fixed(row.object_id.clone(), "object_id")?,
+                    scheduled_at: row.scheduled_at as u64,
+                })
+            })
+            .collect::<R<Vec<_>>>()?;
+        let next = (decoded.len() == PAGE_CAP)
+            .then(|| hex_cursor(&decoded.last().expect("full page").object_id));
+        Page::new(decoded, next)
     }
 
-    fn expired_nonces(&self, _now: u64, _after: Option<Cursor>) -> R<Page<Nonce>> {
-        Err(RowsError::Unimplemented("expired_nonces"))
+    fn expired_nonces(&self, now: u64, after: Option<Cursor>) -> R<Page<Nonce>> {
+        let after = cursor_blob::<24>(after)?;
+        let (sql, params) = match after {
+            Some(nonce) => (
+                "SELECT nonce FROM v2_nonces WHERE seen_at<=? AND nonce>? ORDER BY nonce LIMIT 256",
+                vec![
+                    SqlParam::Integer(now as i64),
+                    SqlParam::Blob(nonce.to_vec()),
+                ],
+            ),
+            None => (
+                "SELECT nonce FROM v2_nonces WHERE seen_at<=? ORDER BY nonce LIMIT 256",
+                vec![SqlParam::Integer(now as i64)],
+            ),
+        };
+        let rows = self
+            .counting
+            .query_typed::<V2NonceSqlRow>(sql, &params)
+            .map_err(RowsError::Storage)?;
+        let decoded = rows
+            .iter()
+            .map(|row| fixed(row.nonce.clone(), "nonce"))
+            .collect::<R<Vec<_>>>()?;
+        let next =
+            (decoded.len() == PAGE_CAP).then(|| hex_cursor(decoded.last().expect("full page")));
+        Page::new(decoded, next)
     }
 
     fn apply(&mut self, effects: &[Effect]) -> R<()> {
