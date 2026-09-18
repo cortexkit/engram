@@ -313,6 +313,14 @@ retained generations' entry rows under the new key in one `ReattestEntries`
 operation so per-entry windows keep continuity. `K_entry` is inside the
 recovery wrapper, so a recovered device derives the same pseudonyms.
 
+**Implementation rulings (cutover).** `K_entry = HKDF(bmk_epoch0,
+info = "engram/entry-pseudonym/v1")`, derived on demand and never stored;
+`entry_pseudonym = blake3::keyed_hash(K_entry, entry_id)`. Reuse claims need
+the sealed binding, so `ObjRef` in the manifest carries `wire_len` and
+`wire_b3` recorded at seal; the dedup map rebuilt from a published manifest
+therefore forms Reuse claims with no object fetch. The flat-closure `all`
+knob is not built until a policy surface exists to set it.
+
 ## 5. Publish: reserve, authenticated claims, one settlement
 
 1. `Reserve { pub_id, intent_digest, bytes, upload_count }` → reservation row
