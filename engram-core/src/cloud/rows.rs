@@ -206,6 +206,7 @@ pub struct ObjectRow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingRow {
+    pub in_closure: bool,
     pub pub_id: PubId,
     pub object_id: ObjectId,
     pub object_type: u8,
@@ -302,6 +303,41 @@ pub struct ReservationRow {
     pub unspent_allotment: u64,
     pub created_at: u64,
     pub expires_at: u64,
+}
+
+/// Use the caller-provided request time so a delayed expiration alarm cannot
+/// extend a publication's lifetime. This function never reads the system clock.
+pub fn publication_at(mut row: ReservationRow, now: u64) -> ReservationRow {
+    if row.state == ReservationState::Open && row.expires_at <= now {
+        row.state = ReservationState::Expired;
+    }
+    row
+}
+
+/// Publication visibility is determined by one committed reservation cell.
+/// A verified membership bit lives on the keyed pending binding, so reads never
+/// scan the declaration or depend on when physical cleanup happens to run.
+pub fn effective_state(
+    object: &ObjectRow,
+    binding: Option<&PendingRow>,
+    publication: Option<&ReservationRow>,
+) -> R<ObjectState> {
+    if !matches!(object.state, ObjectState::Claimed | ObjectState::Live) {
+        return Ok(object.state);
+    }
+    let Some(binding) = binding else {
+        return Ok(object.state);
+    };
+    let publication =
+        publication.ok_or_else(|| RowsError::NotFound("publication_missing".into()))?;
+    if binding.pub_id != publication.pub_id || binding.object_id != object.object_id {
+        return Err(RowsError::Conflict("publication_binding_mismatch".into()));
+    }
+    Ok(match publication.state {
+        ReservationState::Open => ObjectState::Claimed,
+        ReservationState::Committed if binding.in_closure => ObjectState::Live,
+        ReservationState::Committed | ReservationState::Expired => ObjectState::DeletePending,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -512,6 +548,8 @@ pub enum Effect {
 
 /// The AccountRows trait: CP2 §2 normative interface.
 pub trait AccountRows {
+    fn set_request_time(&mut self, now: u64);
+    fn request_time(&self) -> u64;
     fn chain_page(&self, _from: u64, _after: Option<Cursor>) -> R<Page<ChainRow>> {
         Err(RowsError::Unimplemented("chain_page"))
     }
@@ -635,6 +673,7 @@ pub trait AccountRows {
 /// In-memory implementation of AccountRows using BTreeMaps.
 #[derive(Debug, Clone, Default)]
 pub struct MemRows {
+    pub request_now: u64,
     pub control_chain: BTreeMap<u64, Vec<u8>>,
     pub objects: BTreeMap<ObjectId, ObjectRow>,
     pub pending_rows: BTreeMap<ObjectId, PendingRow>,
@@ -674,6 +713,12 @@ impl MemRows {
 }
 
 impl AccountRows for MemRows {
+    fn set_request_time(&mut self, now: u64) {
+        self.request_now = now;
+    }
+    fn request_time(&self) -> u64 {
+        self.request_now
+    }
     fn chain_page(&self, from: u64, after: Option<Cursor>) -> R<Page<ChainRow>> {
         let start = match after {
             Some(cursor) => {
@@ -723,11 +768,20 @@ impl AccountRows for MemRows {
     }
 
     fn object(&self, id: &ObjectId) -> R<Option<ObjectRow>> {
-        Ok(self.objects.get(id).cloned())
+        let Some(mut object) = self.objects.get(id).cloned() else {
+            return Ok(None);
+        };
+        let binding = self.pending_rows.get(id);
+        let publication = binding
+            .map(|binding| self.reservation(&binding.pub_id))
+            .transpose()?
+            .flatten();
+        object.state = effective_state(&object, binding, publication.as_ref())?;
+        Ok(Some(object))
     }
 
     fn objects(&self, ids: &IdSet<256>) -> R<Vec<Option<ObjectRow>>> {
-        Ok(ids.iter().map(|id| self.objects.get(id).cloned()).collect())
+        ids.iter().map(|id| self.object(id)).collect()
     }
 
     fn pending_bindings(&self, ids: &IdSet<256>) -> R<Vec<Option<PendingRow>>> {
@@ -834,7 +888,11 @@ impl AccountRows for MemRows {
     }
 
     fn reservation(&self, pub_id: &PubId) -> R<Option<ReservationRow>> {
-        Ok(self.reservations.get(pub_id).cloned())
+        Ok(self
+            .reservations
+            .get(pub_id)
+            .cloned()
+            .map(|row| publication_at(row, self.request_now)))
     }
 
     fn reservation_claims(&self, pub_id: &PubId, _after: Option<Cursor>) -> R<Page<PendingRow>> {

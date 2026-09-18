@@ -348,6 +348,7 @@ fn sql_effect_batch_rolls_back_when_the_last_effect_fails() {
                 claim_expiry: None,
             }),
             Effect::InsertPending(PendingRow {
+                in_closure: false,
                 pub_id: [0x93; 16],
                 object_id,
                 object_type: ObjectType::PageMap as u8,
@@ -2150,4 +2151,226 @@ fn begin_stores_the_complete_declaration_and_refuses_manifest_support() {
         Arc::new(TestSqlBackend::new()),
         counters,
     )));
+}
+
+#[test]
+fn publication_visibility_waits_for_commit_and_ignores_materialization() {
+    fn exercise(rows: &mut impl AccountRows) {
+        seed_registers(rows);
+        let pub_id = [0xc1; 16];
+        let other = [0xc2; 16];
+        let claim = PublishClaim {
+            object_id: [0xc3; 16],
+            object_type: ObjectType::PageMap as u8,
+            wire_len: 10,
+            wire_b3: [0xc4; 32],
+        };
+        let orphan = PublishClaim {
+            object_id: [0xc5; 16],
+            ..claim.clone()
+        };
+        process_publish(
+            rows,
+            PublishRequest::Reserve {
+                pub_id,
+                bytes: 20,
+                expires_at: 100,
+            },
+            1,
+        )
+        .unwrap();
+        process_publish(
+            rows,
+            PublishRequest::Reserve {
+                pub_id: other,
+                bytes: 10,
+                expires_at: 100,
+            },
+            1,
+        )
+        .unwrap();
+        process_publish(
+            rows,
+            PublishRequest::ClaimBatch {
+                pub_id,
+                claims: vec![claim.clone(), orphan.clone()],
+            },
+            2,
+        )
+        .unwrap();
+        let mut binding = rows
+            .pending_bindings(&IdSet::new(vec![claim.object_id]).unwrap())
+            .unwrap()
+            .pop()
+            .unwrap()
+            .unwrap();
+        binding.in_closure = true;
+        rows.apply(&[Effect::InsertPending(binding)]).unwrap();
+        assert_eq!(
+            rows.object(&claim.object_id).unwrap().unwrap().state,
+            ObjectState::Claimed
+        );
+        assert_eq!(
+            process_publish(
+                rows,
+                PublishRequest::ClaimBatch {
+                    pub_id: other,
+                    claims: vec![claim.clone()]
+                },
+                3
+            ),
+            Err(RowsError::Conflict("upload_not_yet_live".into()))
+        );
+        rows.apply(&[Effect::UpdateReservation {
+            pub_id,
+            state: ReservationState::Committed,
+            unspent: 0,
+        }])
+        .unwrap();
+        let before = rows.object(&claim.object_id).unwrap().unwrap();
+        assert_eq!(before.state, ObjectState::Live);
+        assert_eq!(
+            rows.object(&orphan.object_id).unwrap().unwrap().state,
+            ObjectState::DeletePending
+        );
+        assert_eq!(
+            rows.objects(&IdSet::new(vec![claim.object_id]).unwrap())
+                .unwrap(),
+            vec![Some(before.clone())]
+        );
+        rows.apply(&[
+            Effect::UpdateObjectState {
+                id: claim.object_id,
+                state: ObjectState::Live,
+            },
+            Effect::RemovePending(claim.object_id),
+        ])
+        .unwrap();
+        assert_eq!(rows.object(&claim.object_id).unwrap(), Some(before));
+        assert!(
+            matches!(process_publish(rows, PublishRequest::ClaimBatch { pub_id: other, claims: vec![claim] }, 4), Ok(PublishReply::Claimed { classifications }) if !classifications[0].upload)
+        );
+    }
+    exercise(&mut MemRows::new());
+    let counters = RequestCounters::new(Arc::new(InstanceGauge::new(
+        "publication-visibility".into(),
+    )));
+    exercise(&mut SqlRows::new(CountingSql::new(
+        Arc::new(TestSqlBackend::new()),
+        counters,
+    )));
+}
+
+#[test]
+fn publication_deadline_is_visible_without_an_alarm_transition() {
+    fn exercise(rows: &mut impl AccountRows) {
+        seed_registers(rows);
+        let pub_id = [0xd1; 16];
+        let other = [0xd2; 16];
+        let claim = PublishClaim {
+            object_id: [0xd3; 16],
+            object_type: ObjectType::PageMap as u8,
+            wire_len: 10,
+            wire_b3: [0xd4; 32],
+        };
+        process_publish(
+            rows,
+            PublishRequest::Reserve {
+                pub_id,
+                bytes: 10,
+                expires_at: 10,
+            },
+            1,
+        )
+        .unwrap();
+        process_publish(
+            rows,
+            PublishRequest::Reserve {
+                pub_id: other,
+                bytes: 10,
+                expires_at: 100,
+            },
+            1,
+        )
+        .unwrap();
+        process_publish(
+            rows,
+            PublishRequest::ClaimBatch {
+                pub_id,
+                claims: vec![claim.clone()],
+            },
+            2,
+        )
+        .unwrap();
+        rows.apply(&[Effect::SetStagedSettlement(StagedRow {
+            pub_id,
+            rank: 1,
+            manifest_id: [0xd5; 16],
+            staged_at: 3,
+        })])
+        .unwrap();
+        rows.set_request_time(9);
+        assert_eq!(
+            rows.object(&claim.object_id).unwrap().unwrap().state,
+            ObjectState::Claimed
+        );
+        rows.set_request_time(10);
+        let expired = rows.object(&claim.object_id).unwrap().unwrap();
+        assert_eq!(expired.state, ObjectState::DeletePending);
+        assert_eq!(
+            rows.objects(&IdSet::new(vec![claim.object_id]).unwrap())
+                .unwrap(),
+            vec![Some(expired)]
+        );
+        assert_eq!(
+            process_publish(
+                rows,
+                PublishRequest::ClaimBatch {
+                    pub_id: other,
+                    claims: vec![claim]
+                },
+                10
+            ),
+            Err(RowsError::Conflict("delete_pending_reuse".into()))
+        );
+        assert_eq!(
+            process_publish(
+                rows,
+                PublishRequest::HeadCasCommit {
+                    pub_id,
+                    device: [0xd6; 16],
+                    rank: 1,
+                    manifest_id: [0xd5; 16],
+                    head_hash: [0xd7; 32]
+                },
+                10
+            ),
+            Err(RowsError::Conflict("reservation_expired".into()))
+        );
+    }
+    let mut memory = MemRows::new();
+    exercise(&mut memory);
+    assert_eq!(
+        memory.reservations[&[0xd1; 16]].state,
+        ReservationState::Open
+    );
+    assert_eq!(memory.objects[&[0xd3; 16]].state, ObjectState::Claimed);
+    let backend = Arc::new(TestSqlBackend::new());
+    let counters =
+        RequestCounters::new(Arc::new(InstanceGauge::new("publication-deadline".into())));
+    exercise(&mut SqlRows::new(CountingSql::new(
+        Arc::clone(&backend),
+        counters,
+    )));
+    let stored: i64 = backend
+        .connection
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT state FROM v2_reservations WHERE pub_id=?",
+            [[0xd1u8; 16].to_vec()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, 0);
 }

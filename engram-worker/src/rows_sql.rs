@@ -753,6 +753,7 @@ pub fn process_publish<S: AccountRows>(
     request: PublishRequest,
     now: u64,
 ) -> R<PublishReply> {
+    rows.set_request_time(now);
     match request {
         PublishRequest::Reserve {
             pub_id,
@@ -842,6 +843,15 @@ pub fn process_publish<S: AccountRows>(
                 }) {
                     return Err(publish_conflict("delete_pending_reuse"));
                 }
+                if object
+                    .as_ref()
+                    .is_some_and(|row| row.state == ObjectState::Claimed)
+                    && existing_pending
+                        .as_ref()
+                        .is_some_and(|binding| binding.pub_id != pub_id)
+                {
+                    return Err(publish_conflict("upload_not_yet_live"));
+                }
                 if object.is_some() || existing_pending.is_some() {
                     return Err(publish_conflict("object_id_bound_differently"));
                 }
@@ -849,6 +859,7 @@ pub fn process_publish<S: AccountRows>(
                     .checked_add(claim.wire_len)
                     .ok_or_else(|| publish_invalid("claim byte total overflow"))?;
                 let pending_row = PendingRow {
+                    in_closure: false,
                     pub_id,
                     object_id: claim.object_id,
                     object_type: claim.object_type,
@@ -944,6 +955,12 @@ pub fn process_publish<S: AccountRows>(
             let staged = rows
                 .staged_settlement(&pub_id)?
                 .ok_or_else(|| publish_conflict("head_cas_not_begun"))?;
+            let reservation = rows
+                .reservation(&pub_id)?
+                .ok_or_else(|| publish_conflict("reservation_missing"))?;
+            if reservation.state != ReservationState::Open {
+                return Err(publish_conflict("reservation_expired"));
+            }
             let ids = IdSet::<PUBLISH_BATCH_CAP>::new(object_ids)?;
             let objects = rows.objects(&ids)?;
             let pending = rows.pending_bindings(&ids)?;
@@ -967,10 +984,10 @@ pub fn process_publish<S: AccountRows>(
                     {
                         return Err(publish_conflict("upload_unverified"));
                     }
-                    effects.push(Effect::UpdateObjectState {
-                        id: *object_id,
-                        state: ObjectState::Live,
-                    });
+                    let mut binding =
+                        pending.ok_or_else(|| publish_conflict("upload_unverified"))?;
+                    binding.in_closure = true;
+                    effects.push(Effect::InsertPending(binding));
                 }
             }
             rows.apply(&effects)?;
@@ -1002,7 +1019,9 @@ pub fn process_publish<S: AccountRows>(
                     let object = rows
                         .object(&claim.object_id)?
                         .ok_or_else(|| publish_conflict("upload_unverified"))?;
-                    if object.state != ObjectState::Live {
+                    if object.state != ObjectState::Live
+                        && !(object.state == ObjectState::Claimed && claim.in_closure)
+                    {
                         return Err(publish_conflict("upload_unverified"));
                     }
                 }
@@ -1017,12 +1036,7 @@ pub fn process_publish<S: AccountRows>(
                 .checked_sub(reservation.unspent_allotment)
                 .ok_or_else(|| publish_invalid("quota accounting underflow"))?;
             registers.current_rank = registers.current_rank.max(rank);
-            let claims = rows.reservation_claims(&pub_id, None)?;
-            let mut effects = claims
-                .rows
-                .iter()
-                .map(|claim| Effect::RemovePending(claim.object_id))
-                .collect::<Vec<_>>();
+            let mut effects = Vec::new();
             effects.extend([
                 Effect::UpdateReservation {
                     pub_id,
@@ -1094,6 +1108,7 @@ struct V2ObjectSqlRow {
 
 #[derive(Debug, Clone, Deserialize)]
 struct V2PendingSqlRow {
+    in_closure: i64,
     #[serde(with = "serde_bytes")]
     pub_id: Vec<u8>,
     #[serde(with = "serde_bytes")]
@@ -1471,12 +1486,21 @@ fn entry_state_columns(value: &EntryState) -> (i64, SqlParam, SqlParam) {
 
 /// SqlRows implementation of AccountRows trait holding CountingSql.
 pub struct SqlRows<B: SqlBackend> {
+    request_now: u64,
     counting: CountingSql<B>,
 }
 
 impl<B: SqlBackend> SqlRows<B> {
     pub fn new(counting: CountingSql<B>) -> Self {
-        Self { counting }
+        Self {
+            counting,
+            request_now: 0,
+        }
+    }
+
+    pub fn with_request_time(mut self, now: u64) -> Self {
+        self.request_now = now;
+        self
     }
 
     pub fn counting(&self) -> &CountingSql<B> {
@@ -1485,6 +1509,7 @@ impl<B: SqlBackend> SqlRows<B> {
 
     pub fn fork(&self) -> Self {
         Self {
+            request_now: self.request_now,
             counting: CountingSql::new(
                 Arc::clone(&self.counting.backend),
                 self.counting.counters.clone(),
@@ -1499,7 +1524,7 @@ impl<B: SqlBackend> SqlRows<B> {
     fn ensure_publish_schema(&self) -> R<()> {
         const SCHEMA: &[&str] = &[
             "CREATE TABLE IF NOT EXISTS v2_objects (object_id BLOB PRIMARY KEY, object_type INTEGER NOT NULL, state INTEGER NOT NULL, wire_len INTEGER NOT NULL, wire_b3 BLOB NOT NULL, upload_seq INTEGER NOT NULL, refcount INTEGER NOT NULL, unreferenced_since INTEGER, session_provenance TEXT, claim_expiry INTEGER)",
-            "CREATE TABLE IF NOT EXISTS v2_pending (object_id BLOB PRIMARY KEY, pub_id BLOB NOT NULL, object_type INTEGER NOT NULL, wire_len INTEGER NOT NULL, wire_b3 BLOB NOT NULL, state INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_pending (object_id BLOB PRIMARY KEY, pub_id BLOB NOT NULL, object_type INTEGER NOT NULL, wire_len INTEGER NOT NULL, wire_b3 BLOB NOT NULL, state INTEGER NOT NULL, in_closure INTEGER NOT NULL)",
             "CREATE INDEX IF NOT EXISTS v2_pending_pub_id ON v2_pending(pub_id, object_id)",
             "CREATE TABLE IF NOT EXISTS v2_reservation_holds (pub_id BLOB NOT NULL, object_id BLOB NOT NULL, kind INTEGER NOT NULL, PRIMARY KEY(pub_id, object_id))",
             "CREATE TABLE IF NOT EXISTS v2_retired (object_id BLOB PRIMARY KEY, retired_at INTEGER NOT NULL)",
@@ -1570,8 +1595,8 @@ impl<B: SqlBackend> SqlRows<B> {
                 vec![SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.object_type as i64), SqlParam::Integer(object_state_code(row.state)), SqlParam::Integer(row.wire_len as i64), SqlParam::Blob(row.wire_b3.to_vec()), SqlParam::Integer(row.upload_seq as i64), SqlParam::Integer(row.refcount as i64), row.unreferenced_since.map_or(SqlParam::Null, |value| SqlParam::Integer(value as i64)), row.session_provenance.as_ref().map(|v| serde_json::to_string(v).map(SqlParam::Text)).transpose().map_err(|e| RowsError::Storage(e.to_string()))?.unwrap_or(SqlParam::Null), row.claim_expiry.map_or(SqlParam::Null, |v| SqlParam::Integer(v as i64))],
             ),
             Effect::InsertPending(row) => (
-                "INSERT OR REPLACE INTO v2_pending (pub_id,object_id,object_type,wire_len,wire_b3,state) VALUES (?,?,?,?,?,?)",
-                vec![SqlParam::Blob(row.pub_id.to_vec()), SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.object_type as i64), SqlParam::Integer(row.wire_len as i64), SqlParam::Blob(row.wire_b3.to_vec()), SqlParam::Integer(object_state_code(row.state))],
+                "INSERT OR REPLACE INTO v2_pending (pub_id,object_id,object_type,wire_len,wire_b3,state,in_closure) VALUES (?,?,?,?,?,?,?)",
+                vec![SqlParam::Blob(row.pub_id.to_vec()), SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.object_type as i64), SqlParam::Integer(row.wire_len as i64), SqlParam::Blob(row.wire_b3.to_vec()), SqlParam::Integer(object_state_code(row.state)), SqlParam::Integer(i64::from(row.in_closure))],
             ),
             Effect::RemovePending(id) => ("DELETE FROM v2_pending WHERE object_id=?", vec![SqlParam::Blob(id.to_vec())]),
             Effect::InsertReservationHold(row) => (
@@ -1641,6 +1666,12 @@ impl<B: SqlBackend> SqlRows<B> {
 }
 
 impl<B: SqlBackend> AccountRows for SqlRows<B> {
+    fn set_request_time(&mut self, now: u64) {
+        self.request_now = now;
+    }
+    fn request_time(&self) -> u64 {
+        self.request_now
+    }
     fn chain_page(&self, from: u64, after: Option<Cursor>) -> R<Page<ChainRow>> {
         const MAX_CHAIN_WIRE: usize = 1024 * 1024;
         #[derive(Deserialize)]
@@ -1730,7 +1761,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
             .map_err(RowsError::Storage)?;
         if let Some(row) = rows.first() {
             let row = row.deref();
-            return Ok(Some(ObjectRow {
+            let mut object = ObjectRow {
                 object_id: fixed(row.object_id.clone(), "object_id")?,
                 object_type: row.object_type as u8,
                 state: object_state(row.state)?,
@@ -1746,7 +1777,19 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                     .transpose()
                     .map_err(|e| RowsError::Storage(e.to_string()))?,
                 claim_expiry: row.claim_expiry.map(|value| value as u64),
-            }));
+            };
+            let binding = self
+                .pending_bindings(&IdSet::new(vec![*id])?)?
+                .into_iter()
+                .next()
+                .flatten();
+            let publication = binding
+                .as_ref()
+                .map(|binding| self.reservation(&binding.pub_id))
+                .transpose()?
+                .flatten();
+            object.state = effective_state(&object, binding.as_ref(), publication.as_ref())?;
+            return Ok(Some(object));
         }
         Ok(None)
     }
@@ -1761,13 +1804,14 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 let rows = self
                     .counting
                     .query_typed::<V2PendingSqlRow>(
-                        "SELECT pub_id, object_id, object_type, wire_len, wire_b3, state FROM v2_pending WHERE object_id = ?",
+                        "SELECT pub_id, object_id, object_type, wire_len, wire_b3, state, in_closure FROM v2_pending WHERE object_id = ?",
                         &[SqlParam::Blob(id.to_vec())],
                     )
                     .map_err(RowsError::Storage)?;
                 if let Some(row) = rows.first() {
                     let row = row.deref();
                     Ok(Some(PendingRow {
+                        in_closure: row.in_closure != 0,
                         pub_id: fixed(row.pub_id.clone(), "pub_id")?,
                         object_id: fixed(row.object_id.clone(), "object_id")?,
                         object_type: row.object_type as u8,
@@ -1974,14 +2018,17 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
             .map_err(RowsError::Storage)?;
         if let Some(row) = rows.first() {
             let row = row.deref();
-            return Ok(Some(ReservationRow {
-                pub_id: fixed(row.pub_id.clone(), "pub_id")?,
-                state: reservation_state(row.state)?,
-                bytes: row.bytes as u64,
-                unspent_allotment: row.unspent_allotment as u64,
-                created_at: row.created_at as u64,
-                expires_at: row.expires_at as u64,
-            }));
+            return Ok(Some(publication_at(
+                ReservationRow {
+                    pub_id: fixed(row.pub_id.clone(), "pub_id")?,
+                    state: reservation_state(row.state)?,
+                    bytes: row.bytes as u64,
+                    unspent_allotment: row.unspent_allotment as u64,
+                    created_at: row.created_at as u64,
+                    expires_at: row.expires_at as u64,
+                },
+                self.request_now,
+            )));
         }
         Ok(None)
     }
@@ -1990,7 +2037,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         let rows = self
             .counting
             .query_typed::<V2PendingSqlRow>(
-                "SELECT pub_id, object_id, object_type, wire_len, wire_b3, state FROM v2_pending WHERE pub_id = ? ORDER BY object_id LIMIT 256",
+                "SELECT pub_id, object_id, object_type, wire_len, wire_b3, state, in_closure FROM v2_pending WHERE pub_id = ? ORDER BY object_id LIMIT 256",
                 &[SqlParam::Blob(pub_id.to_vec())],
             )
             .map_err(RowsError::Storage)?;
@@ -2001,6 +2048,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
             .into_iter()
             .map(|row| {
                 Ok(PendingRow {
+                    in_closure: row.in_closure != 0,
                     pub_id: fixed(row.pub_id.clone(), "pub_id")?,
                     object_id: fixed(row.object_id.clone(), "object_id")?,
                     object_type: row.object_type as u8,
@@ -2481,8 +2529,8 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
     fn unreferenced_objects(&self, older_than: u64, after: Option<Cursor>) -> R<Page<ObjectId>> {
         let after = cursor_blob::<16>(after)?;
         let (sql, params) = match after {
-            Some(id) => ("SELECT object_id FROM v2_objects WHERE state IN (1,3) AND refcount=0 AND unreferenced_since<=? AND object_id>? ORDER BY object_id LIMIT 256", vec![SqlParam::Integer(older_than as i64), SqlParam::Blob(id.to_vec())]),
-            None => ("SELECT object_id FROM v2_objects WHERE state IN (1,3) AND refcount=0 AND unreferenced_since<=? ORDER BY object_id LIMIT 256", vec![SqlParam::Integer(older_than as i64)]),
+            Some(id) => ("SELECT object_id FROM v2_objects WHERE state IN (0,1,3) AND refcount=0 AND unreferenced_since<=? AND object_id>? ORDER BY object_id LIMIT 256", vec![SqlParam::Integer(older_than as i64), SqlParam::Blob(id.to_vec())]),
+            None => ("SELECT object_id FROM v2_objects WHERE state IN (0,1,3) AND refcount=0 AND unreferenced_since<=? ORDER BY object_id LIMIT 256", vec![SqlParam::Integer(older_than as i64)]),
         };
         let rows = self
             .counting

@@ -137,7 +137,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 }
             }
         }
-        let now = Date::now().as_millis();
+        let now = rows.request_time();
         #[cfg(target_arch = "wasm32")]
         let result = {
             let outcome = Rc::new(RefCell::new(None));

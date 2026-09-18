@@ -608,6 +608,7 @@ impl DurableObject for EngramAccountDo {
     }
 
     async fn fetch(&self, mut req: Request) -> Result<Response> {
+        let request_now = Date::now().as_millis();
         let counters = rows_sql::RequestCounters::new(Arc::clone(&self.instance_gauge));
 
         #[cfg(target_arch = "wasm32")]
@@ -615,14 +616,14 @@ impl DurableObject for EngramAccountDo {
         #[cfg(target_arch = "wasm32")]
         let counting_sql = rows_sql::CountingSql::new(sql, counters.clone());
         #[cfg(target_arch = "wasm32")]
-        let rows = rows_sql::SqlRows::new(counting_sql);
+        let rows = rows_sql::SqlRows::new(counting_sql).with_request_time(request_now);
 
         #[cfg(not(target_arch = "wasm32"))]
         let mock = Arc::new(rows_sql::MockSqlBackend::new());
         #[cfg(not(target_arch = "wasm32"))]
         let counting_sql = rows_sql::CountingSql::new(mock, counters.clone());
         #[cfg(not(target_arch = "wasm32"))]
-        let rows = rows_sql::SqlRows::new(counting_sql);
+        let rows = rows_sql::SqlRows::new(counting_sql).with_request_time(request_now);
 
         // Check TEST_ROW_COUNTERS binding: test-only routes are ONLY active when binding is set!
         let test_binding_active = self.env.var(rows_sql::TEST_ROW_COUNTERS_BINDING).is_ok();

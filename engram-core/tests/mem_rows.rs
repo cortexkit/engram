@@ -215,6 +215,7 @@ fn publish_effects_cover_pending_holds_heads_journal_and_staged_state() {
     let object_id = [0x32; 16];
     let device = [0x33; 16];
     let pending = PendingRow {
+        in_closure: false,
         pub_id,
         object_id,
         object_type: 9,
