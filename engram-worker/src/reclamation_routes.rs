@@ -172,6 +172,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         ReclamationRequest::DeleteExecute { token, now_ms } => {
             let effects = match confirm_delete(rows, &token, now_ms) {
                 Ok(effects) => effects,
+                Err(rows_sql::RowsError::Conflict(code)) => return Some(typed_error(409, &code)),
                 Err(error) => return Some(typed_error(409, &error.to_string())),
             };
             let object_id = token.object_id;

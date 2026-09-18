@@ -391,6 +391,8 @@ fn session_reclaim_respects_episode_boundary_and_shared_quota() {
     claim.session_provenance = Some(SessionProvenance {
         session_ref: [1; 16],
         claim_seq: 1,
+        first_seq: 1,
+        last_seq: 2,
         account_generation: 0,
         key_epoch: 1,
     });

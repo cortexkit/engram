@@ -184,6 +184,8 @@ pub enum ObjectState {
 pub struct SessionProvenance {
     pub session_ref: SessionRef,
     pub claim_seq: u64,
+    pub first_seq: u64,
+    pub last_seq: u64,
     pub account_generation: u64,
     pub key_epoch: u64,
 }
@@ -1329,8 +1331,10 @@ mod paged_read_tests {
     }
 }
 
-/// Decide a session receipt inside the account transaction so quota is shared
-/// by all session writers rather than independently admitted by session DOs.
+/// Compute the row changes that admit a session object's upload claim.
+/// The caller must read and apply these changes in one account transaction:
+/// checking quota separately in each session's Durable Object could let two
+/// writers spend the same remaining account capacity.
 pub fn session_claim<S: AccountRows>(
     rows: &S,
     mut claim: ObjectRow,
