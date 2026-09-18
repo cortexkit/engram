@@ -1092,33 +1092,62 @@ fn stale_roster_projection_rebuilds_before_rekeyed_device_auth(
     let rotated = SigningKey::from_bytes(&[0x6a; 32]);
     let rotated_pseudonym =
         engram_core::cloud::sync::device_pseudonym(&rotated.verifying_key().to_bytes());
-    let record = engram_core::control::sign_record(
+    let added = engram_core::control::sign_record(
         account.control_head,
         1,
         &account.device,
-        engram_core::control::RecordBody::RosterRekey {
-            old_pubkey: account.device.verifying_key().to_bytes(),
+        engram_core::control::RecordBody::RosterAdd {
             new_pubkey: rotated.verifying_key().to_bytes(),
             device_pseudonym: rotated_pseudonym,
             ts: 2,
         },
     );
-    let new_head = engram_core::control::record_hash(&record);
-    let record = engram_core::control::record_to_bytes(&record);
-    let changed = account.client.post_v2(
+    let added_head = engram_core::control::record_hash(&added);
+    let added_response = account.client.post_v2(
         account.id,
         "roster",
         &serde_json::json!({
             "operation": "control_head_cas",
             "expected_head": account.control_head,
-            "new_head": new_head,
+            "new_head": added_head,
             "seq": 1,
-            "record": record,
+            "record": engram_core::control::record_to_bytes(&added),
+            "devices": [account.pseudonym, rotated_pseudonym],
+        }),
+        V2Credential::WorkerToken,
+    )?;
+    assert_status(added_response.status, 200, "v2 roster add before rekey")?;
+    account
+        .client
+        .mint_worker_token(account.id, &account.device, added_head, 1)?;
+
+    let removed = engram_core::control::sign_record(
+        added_head,
+        2,
+        &account.device,
+        engram_core::control::RecordBody::RosterRevoke {
+            revoked_pubkey: account.device.verifying_key().to_bytes(),
+            reason_class: 1,
+            ts: 3,
+        },
+    );
+    let new_head = engram_core::control::record_hash(&removed);
+    let changed = account.client.post_v2(
+        account.id,
+        "roster",
+        &serde_json::json!({
+            "operation": "control_head_cas",
+            "expected_head": added_head,
+            "new_head": new_head,
+            "seq": 2,
+            "record": engram_core::control::record_to_bytes(&removed),
             "devices": [rotated_pseudonym],
         }),
         V2Credential::WorkerToken,
     )?;
-    assert_status(changed.status, 200, "v2 roster rekey")?;
+    if changed.status != 200 {
+        return Err(format!("v2 roster rekey: {}", changed.text()));
+    }
 
     let old = account.device.clone();
     let retired_request = device_auth_request(&mut account, &old, new_head, 0x5b);
