@@ -592,3 +592,110 @@ fn publication_declaration_accepts_each_admission_boundary() {
     assert_eq!(declaration.support.len(), 1_048_576);
     assert_eq!(declaration.validate(), Ok(()));
 }
+
+#[test]
+fn publication_pages_bind_exact_order_length_and_cursor() {
+    use engram_core::client_ops::{
+        PublicationDeclaration, PublicationDisposition, PublicationEntry, PublicationRecord,
+        PublicationSupport, PublishClaim,
+    };
+    let mut declaration = PublicationDeclaration {
+        entries: vec![PublicationEntry {
+            entry_pseudonym: [1; 16],
+            disposition: PublicationDisposition::Captured,
+            object_count: 256,
+        }],
+        closure: vec![],
+        support: vec![],
+    };
+    for id in 0..256u128 {
+        declaration.closure.push(PublishClaim {
+            object_id: id.to_le_bytes(),
+            object_type: 0,
+            wire_len: 12,
+            wire_b3: [2; 32],
+        });
+        declaration.support.push(PublicationSupport {
+            entry_pseudonym: [1; 16],
+            object_id: id.to_le_bytes(),
+        });
+    }
+    assert_eq!(declaration.validate(), Ok(()));
+    assert_eq!(declaration.len(), 513);
+    assert!(!declaration.is_empty());
+    let first = declaration.page(0).unwrap();
+    assert_eq!(first.len(), 256);
+    assert!(matches!(first[0], PublicationRecord::Entry(_)));
+    assert!(matches!(first[255], PublicationRecord::Object(_)));
+    assert_eq!(declaration.verify_page(0, &first), Ok(()));
+    let second = declaration.page(256).unwrap();
+    assert_eq!(second.len(), 256);
+    assert!(matches!(second[0], PublicationRecord::Object(_)));
+    assert!(matches!(second[1], PublicationRecord::Support(_)));
+    assert_eq!(declaration.verify_page(256, &second), Ok(()));
+    let last = declaration.page(512).unwrap();
+    assert_eq!(
+        last,
+        vec![PublicationRecord::Support(PublicationSupport {
+            entry_pseudonym: [1; 16],
+            object_id: 255u128.to_le_bytes()
+        })]
+    );
+    assert_eq!(declaration.verify_page(512, &last), Ok(()));
+    assert!(declaration.page(513).unwrap().is_empty());
+    assert_eq!(
+        declaration.verify_page(513, &[]),
+        Err("publication_page_mismatch")
+    );
+    assert_eq!(declaration.page(514), Err("invalid_publication_cursor"));
+    assert_eq!(
+        declaration.page(u64::MAX),
+        Err("invalid_publication_cursor")
+    );
+    assert_eq!(
+        declaration.verify_page(1, &first),
+        Err("publication_page_mismatch")
+    );
+    assert_eq!(
+        declaration.verify_page(0, &first[..255]),
+        Err("publication_page_mismatch")
+    );
+    let mut long = first.clone();
+    long.push(second[0].clone());
+    assert_eq!(
+        declaration.verify_page(0, &long),
+        Err("publication_page_mismatch")
+    );
+    let mut substitute = first.clone();
+    substitute[1] = second[0].clone();
+    assert_eq!(
+        declaration.verify_page(0, &substitute),
+        Err("publication_page_mismatch")
+    );
+    for sparse in [
+        PublicationDeclaration {
+            entries: declaration.entries.clone(),
+            closure: vec![],
+            support: vec![],
+        },
+        PublicationDeclaration {
+            entries: vec![],
+            closure: declaration.closure.clone(),
+            support: vec![],
+        },
+        PublicationDeclaration {
+            entries: vec![],
+            closure: vec![],
+            support: declaration.support.clone(),
+        },
+    ] {
+        assert!(!sparse.is_empty());
+    }
+    let empty = PublicationDeclaration {
+        entries: vec![],
+        closure: vec![],
+        support: vec![],
+    };
+    assert!(empty.is_empty());
+    assert_eq!(empty.len(), 0);
+}

@@ -34,6 +34,7 @@ pub struct PublishClaim {
 pub const PUBLICATION_ENTRY_CAP: usize = 4_096;
 pub const PUBLICATION_OBJECT_CAP: usize = 65_536;
 pub const PUBLICATION_SUPPORT_CAP: usize = 1 << 20;
+pub const PUBLICATION_PAGE_CAP: usize = 256;
 
 /// Capture metadata for one pseudonymous entry. Membership is declared separately
 /// so a page of support edges has a bound independent of an entry's object count.
@@ -67,7 +68,65 @@ pub struct PublicationDeclaration {
     pub support: Vec<PublicationSupport>,
 }
 
+/// Ordered row input carried by a settlement page. Entries precede objects,
+/// and objects precede support edges, so every edge's endpoints already exist
+/// when its page is installed under the staged generation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "row", rename_all = "snake_case")]
+pub enum PublicationRecord {
+    Entry(PublicationEntry),
+    Object(PublishClaim),
+    Support(PublicationSupport),
+}
+
 impl PublicationDeclaration {
+    pub fn len(&self) -> usize {
+        self.entries.len() + self.closure.len() + self.support.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.closure.is_empty() && self.support.is_empty()
+    }
+
+    /// Read the exact next slice without expanding the entire declaration into
+    /// a second record vector. The cursor counts records, not just object ids:
+    /// a high-multiplicity support graph therefore requires additional pages.
+    pub fn page(&self, cursor: u64) -> Result<Vec<PublicationRecord>, &'static str> {
+        let start = usize::try_from(cursor).map_err(|_| "invalid_publication_cursor")?;
+        if start > self.len() {
+            return Err("invalid_publication_cursor");
+        }
+        let end = start.saturating_add(PUBLICATION_PAGE_CAP).min(self.len());
+        Ok((start..end)
+            .map(|index| {
+                if index < self.entries.len() {
+                    PublicationRecord::Entry(self.entries[index].clone())
+                } else if index < self.entries.len() + self.closure.len() {
+                    PublicationRecord::Object(self.closure[index - self.entries.len()].clone())
+                } else {
+                    PublicationRecord::Support(
+                        self.support[index - self.entries.len() - self.closure.len()].clone(),
+                    )
+                }
+            })
+            .collect())
+    }
+
+    /// Require exactly the declaration's records at the requested cursor, with
+    /// no changes, omissions, or additions. To prevent skipping pages, the
+    /// caller must also atomically compare this cursor with stored progress.
+    pub fn verify_page(
+        &self,
+        cursor: u64,
+        records: &[PublicationRecord],
+    ) -> Result<(), &'static str> {
+        let expected = self.page(cursor)?;
+        if expected.is_empty() || expected != records {
+            return Err("publication_page_mismatch");
+        }
+        Ok(())
+    }
+
     /// Validate cardinalities and the membership graph before accepting Begin.
     /// Duplicate edges cannot inflate multiplicity, and every declared count must
     /// agree with the immutable graph used later for retirement and rescue.
