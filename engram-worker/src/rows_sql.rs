@@ -1437,6 +1437,12 @@ struct V2SessionWatermarkSqlRow {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+struct V2SessionRootSqlRow {
+    #[serde(with = "serde_bytes")]
+    object_id: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct V2SupportSqlRow {
     #[serde(with = "serde_bytes")]
     device: Vec<u8>,
@@ -1727,6 +1733,8 @@ impl<B: SqlBackend> SqlRows<B> {
             "CREATE TABLE IF NOT EXISTS v2_roster (device BLOB PRIMARY KEY)",
             "CREATE TABLE IF NOT EXISTS v2_session_meta (id INTEGER PRIMARY KEY CHECK(id = 1), reseed_unacked INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_session_watermarks (session_ref BLOB PRIMARY KEY, watermark INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_session_roots (session_ref BLOB NOT NULL, device BLOB NOT NULL, object_id BLOB NOT NULL, PRIMARY KEY(session_ref,device,object_id))",
+            "CREATE INDEX IF NOT EXISTS v2_session_roots_object ON v2_session_roots(object_id)",
             "CREATE TABLE IF NOT EXISTS v2_support (device BLOB NOT NULL, rank INTEGER NOT NULL, object_id BLOB NOT NULL, active_entries INTEGER NOT NULL, PRIMARY KEY(device, rank, object_id))",
             "CREATE INDEX IF NOT EXISTS v2_support_object ON v2_support(object_id, device, rank)",
             "CREATE TABLE IF NOT EXISTS v2_entry_support (device BLOB NOT NULL, rank INTEGER NOT NULL, entry_pseudonym BLOB NOT NULL, object_id BLOB NOT NULL, PRIMARY KEY(device, rank, entry_pseudonym, object_id))",
@@ -1850,6 +1858,8 @@ impl<B: SqlBackend> SqlRows<B> {
             Effect::UpdateRoster(_) => unreachable!("handled above"),
             Effect::SetSessionReseedUnacked(value) => ("INSERT OR REPLACE INTO v2_session_meta (id,reseed_unacked) VALUES (1,?)", vec![SqlParam::Integer(i64::from(*value))]),
             Effect::UpsertSessionWatermark(row) => ("INSERT OR REPLACE INTO v2_session_watermarks (session_ref,watermark) VALUES (?,?)", vec![SqlParam::Blob(row.session_ref.to_vec()), SqlParam::Integer(row.watermark as i64)]),
+            Effect::RemoveSessionRoot { session_ref, device, object_id } => ("DELETE FROM v2_session_roots WHERE session_ref=? AND device=? AND object_id=?", vec![SqlParam::Blob(session_ref.to_vec()), SqlParam::Blob(device.to_vec()), SqlParam::Blob(object_id.to_vec())]),
+            Effect::InsertSessionRoot { session_ref, device, object_id } => ("INSERT OR IGNORE INTO v2_session_roots(session_ref,device,object_id) VALUES(?,?,?)", vec![SqlParam::Blob(session_ref.to_vec()), SqlParam::Blob(device.to_vec()), SqlParam::Blob(object_id.to_vec())]),
             Effect::InsertDelete(row) => ("INSERT OR REPLACE INTO v2_deletes (object_id,scheduled_at,token) VALUES (?,?,?)", vec![SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.scheduled_at as i64), SqlParam::Text(serde_json::to_string(&row.token).map_err(|e| RowsError::InvalidInput(e.to_string()))?)]),
             Effect::RemoveDelete(id) => ("DELETE FROM v2_deletes WHERE object_id=?", vec![SqlParam::Blob(id.to_vec())]),
             Effect::RecordRetired(row) => ("INSERT OR REPLACE INTO v2_retired (object_id,retired_at) VALUES (?,?)", vec![SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.retired_at as i64)]),
@@ -2483,6 +2493,46 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 })
             })
             .transpose()
+    }
+
+    fn session_roots(
+        &self,
+        session_ref: &SessionRef,
+        device: &Pseudonym,
+    ) -> R<Option<SessionRootsRow>> {
+        let rows = self
+            .counting
+            .query_typed::<V2SessionRootSqlRow>(
+                "SELECT object_id FROM v2_session_roots WHERE session_ref=? AND device=? ORDER BY object_id",
+                &[
+                    SqlParam::Blob(session_ref.to_vec()),
+                    SqlParam::Blob(device.to_vec()),
+                ],
+            )
+            .map_err(RowsError::Storage)?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let roots = rows
+            .into_iter()
+            .map(|row| fixed(row.deref().object_id.clone(), "session root object_id"))
+            .collect::<R<Vec<_>>>()?;
+        Ok(Some(SessionRootsRow {
+            session_ref: *session_ref,
+            device: *device,
+            roots,
+        }))
+    }
+
+    fn session_root_protected(&self, object_id: &ObjectId) -> R<bool> {
+        let rows = self
+            .counting
+            .query_typed::<V2SessionRootSqlRow>(
+                "SELECT object_id FROM v2_session_roots WHERE object_id=? LIMIT 1",
+                &[SqlParam::Blob(object_id.to_vec())],
+            )
+            .map_err(RowsError::Storage)?;
+        Ok(!rows.is_empty())
     }
 
     fn support(&self, dev: &Pseudonym, rank: u64, ids: &IdSet<256>) -> R<Vec<SupportRow>> {

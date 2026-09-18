@@ -222,6 +222,81 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 },
             );
         }
+        SessionRouteRequest::SessionRootsAttest {
+            session_ref,
+            device,
+            mut roots,
+        } => {
+            roots.sort_unstable();
+            roots.dedup();
+            if roots.is_empty() {
+                return Some(typed_error(409, "session_roots_empty"));
+            }
+            let path = req.path();
+            let account = path.trim_matches('/').split('/').nth(1).unwrap_or_default();
+            let bucket = match account_do.env.bucket("ENGRAM_OBJECTS") {
+                Ok(bucket) => bucket,
+                Err(error) => return Some(Err(error)),
+            };
+            let mut materialize = Vec::new();
+            for object_id in &roots {
+                let object = match rows.object(object_id) {
+                    Ok(Some(object)) => object,
+                    Ok(None) => return Some(typed_error(409, "session_root_object_missing")),
+                    Err(error) => return Some(Response::error(error.to_string(), 500)),
+                };
+                if object
+                    .session_provenance
+                    .as_ref()
+                    .is_none_or(|provenance| provenance.session_ref != session_ref)
+                {
+                    return Some(typed_error(409, "session_root_provenance_mismatch"));
+                }
+                let key = crate::objects::object_key(account, object_id);
+                match bucket.head(&key).await {
+                    Ok(Some(_)) => materialize.push(*object_id),
+                    Ok(None) => return Some(typed_error(409, "session_root_bytes_missing")),
+                    Err(error) => return Some(Err(error)),
+                }
+            }
+            let previous = match rows.session_roots(&session_ref, &device) {
+                Ok(previous) => previous.map_or_else(Vec::new, |row| row.roots),
+                Err(error) => return Some(Response::error(error.to_string(), 500)),
+            };
+            let mut effects = Vec::with_capacity(materialize.len().saturating_mul(2));
+            for object_id in materialize {
+                effects.push(rows_sql::Effect::UpdateObjectState {
+                    id: object_id,
+                    state: rows_sql::ObjectState::Live,
+                });
+                effects.push(rows_sql::Effect::UpdateObjectUnreferencedSince {
+                    id: object_id,
+                    at: Some(rows.request_time()),
+                });
+            }
+            for object_id in roots.iter().filter(|root| !previous.contains(root)) {
+                effects.push(rows_sql::Effect::InsertSessionRoot {
+                    session_ref,
+                    device,
+                    object_id: *object_id,
+                });
+            }
+            for object_id in previous.iter().filter(|root| !roots.contains(root)) {
+                effects.push(rows_sql::Effect::RemoveSessionRoot {
+                    session_ref,
+                    device,
+                    object_id: *object_id,
+                });
+            }
+            if let Err(error) = super::apply_effects(rows, account_do, effects).await {
+                return Some(Response::error(error.to_string(), 500));
+            }
+            SessionRouteRequest::SessionRootsAttest {
+                session_ref,
+                device,
+                roots,
+            }
+        }
         request => request,
     };
 

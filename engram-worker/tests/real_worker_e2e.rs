@@ -1096,11 +1096,10 @@ fn stale_roster_projection_rebuilds_before_rekeyed_device_auth(
         account.control_head,
         1,
         &account.device,
-        engram_core::control::RecordBody::RecoveryReset {
-            new_device_pubkey: rotated.verifying_key().to_bytes(),
+        engram_core::control::RecordBody::RosterRekey {
+            old_pubkey: account.device.verifying_key().to_bytes(),
+            new_pubkey: rotated.verifying_key().to_bytes(),
             device_pseudonym: rotated_pseudonym,
-            recovery_authority_pubkey: [0x6B; 32],
-            wrapper_epoch: 1,
             ts: 2,
         },
     );

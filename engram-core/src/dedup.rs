@@ -653,7 +653,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_row_without_slice_remains_a_whole_chunk() {
+    fn legacy_row_without_wire_binding_is_not_reusable() {
         let legacy = serde_json::json!({
             "rows": {
                 hexd(&[7; 32]): {
@@ -667,7 +667,10 @@ mod tests {
         let map: DedupMap = serde_json::from_value(legacy).unwrap();
         let row = map.lookup(&[7; 32]).unwrap();
         assert!(row.slice.is_none());
-        assert_eq!(map.to_objref(&[7; 32]).unwrap().object_id, [9; 16]);
+        assert!(
+            map.to_objref(&[7; 32]).is_none(),
+            "v2 reuse requires the authenticated wire binding carried by ObjRef"
+        );
         assert!(
             map.to_slice(&[7; 32]).is_none(),
             "PageDb must not reinterpret a legacy Chunk as a slab interior"

@@ -410,6 +410,13 @@ pub struct SessionWatermark {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRootsRow {
+    pub session_ref: SessionRef,
+    pub device: Pseudonym,
+    pub roots: Vec<ObjectId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WrapperRow {
     pub locator: [u8; 32],
     pub wire_b3: [u8; 32],
@@ -578,6 +585,16 @@ pub enum Effect {
     SetSessionReseedUnacked(bool),
     UpsertWrapper(WrapperRow),
     UpsertSessionWatermark(SessionWatermark),
+    RemoveSessionRoot {
+        session_ref: SessionRef,
+        device: Pseudonym,
+        object_id: ObjectId,
+    },
+    InsertSessionRoot {
+        session_ref: SessionRef,
+        device: Pseudonym,
+        object_id: ObjectId,
+    },
     InsertDelete(DeleteRow),
     RemoveDelete(ObjectId),
     RecordRetired(RetiredRow),
@@ -634,6 +651,16 @@ pub trait AccountRows {
         Err(RowsError::Unimplemented("wrapper"))
     }
     fn session_watermark(&self, session_ref: &SessionRef) -> R<Option<SessionWatermark>>;
+    fn session_roots(
+        &self,
+        _session_ref: &SessionRef,
+        _device: &Pseudonym,
+    ) -> R<Option<SessionRootsRow>> {
+        Err(RowsError::Unimplemented("session_roots"))
+    }
+    fn session_root_protected(&self, _object_id: &ObjectId) -> R<bool> {
+        Err(RowsError::Unimplemented("session_root_protected"))
+    }
     fn support(&self, dev: &Pseudonym, rank: u64, ids: &IdSet<256>) -> R<Vec<SupportRow>>;
     fn entry_support(
         &self,
@@ -741,6 +768,7 @@ pub struct MemRows {
     pub session_reseed_unacknowledged: bool,
     pub wrappers: BTreeMap<[u8; 32], WrapperRow>,
     pub session_watermarks: BTreeMap<SessionRef, SessionWatermark>,
+    pub session_roots_rows: BTreeMap<(SessionRef, Pseudonym), SessionRootsRow>,
     pub support_rows: BTreeMap<(Pseudonym, u64, ObjectId), SupportRow>,
     pub entry_supports: BTreeMap<(Pseudonym, u64, EntryPseudonym), Vec<ObjectId>>,
     pub publication_declarations: BTreeMap<PubId, crate::client_ops::PublicationDeclaration>,
@@ -1012,6 +1040,24 @@ impl AccountRows for MemRows {
 
     fn session_watermark(&self, session_ref: &SessionRef) -> R<Option<SessionWatermark>> {
         Ok(self.session_watermarks.get(session_ref).cloned())
+    }
+
+    fn session_roots(
+        &self,
+        session_ref: &SessionRef,
+        device: &Pseudonym,
+    ) -> R<Option<SessionRootsRow>> {
+        Ok(self
+            .session_roots_rows
+            .get(&(*session_ref, *device))
+            .cloned())
+    }
+
+    fn session_root_protected(&self, object_id: &ObjectId) -> R<bool> {
+        Ok(self
+            .session_roots_rows
+            .values()
+            .any(|row| row.roots.contains(object_id)))
     }
 
     fn support(&self, dev: &Pseudonym, rank: u64, ids: &IdSet<256>) -> R<Vec<SupportRow>> {
@@ -1477,6 +1523,40 @@ impl AccountRows for MemRows {
                 Effect::UpsertSessionWatermark(watermark) => {
                     self.session_watermarks
                         .insert(watermark.session_ref, watermark.clone());
+                }
+                Effect::RemoveSessionRoot {
+                    session_ref,
+                    device,
+                    object_id,
+                } => {
+                    if let Some(row) = self.session_roots_rows.get_mut(&(*session_ref, *device)) {
+                        row.roots.retain(|root| root != object_id);
+                    }
+                    if self
+                        .session_roots_rows
+                        .get(&(*session_ref, *device))
+                        .is_some_and(|row| row.roots.is_empty())
+                    {
+                        self.session_roots_rows.remove(&(*session_ref, *device));
+                    }
+                }
+                Effect::InsertSessionRoot {
+                    session_ref,
+                    device,
+                    object_id,
+                } => {
+                    let row = self
+                        .session_roots_rows
+                        .entry((*session_ref, *device))
+                        .or_insert_with(|| SessionRootsRow {
+                            session_ref: *session_ref,
+                            device: *device,
+                            roots: vec![],
+                        });
+                    if !row.roots.contains(object_id) {
+                        row.roots.push(*object_id);
+                        row.roots.sort_unstable();
+                    }
                 }
                 Effect::InsertDelete(del) => {
                     self.deletes.insert(del.object_id, del.clone());

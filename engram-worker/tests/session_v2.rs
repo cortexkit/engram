@@ -87,7 +87,7 @@ fn session_claim_write_is_observed_by_state_and_account_jwt_is_refused() {
             "wire_b3": wire_b3,
             "upload_seq": 0,
             "refcount": 0,
-            "unreferenced_since": null,
+            "unreferenced_since": 0,
             "session_provenance": {
                 "session_ref": session_ref,
                 "claim_seq": 1,
@@ -152,8 +152,133 @@ fn session_claim_write_is_observed_by_state_and_account_jwt_is_refused() {
         cross_domain.json().unwrap()["code"],
         "claim_receipt_domain_mismatch"
     );
+    let device_pseudonym =
+        engram_core::cloud::sync::device_pseudonym(&device.verifying_key().to_bytes());
+    let attested = worker
+        .post_v2(
+            account,
+            "session",
+            &serde_json::json!({
+                "operation": "session_roots_attest",
+                "session_ref": session_ref,
+                "device": device_pseudonym,
+                "roots": [object_id],
+            }),
+            V2Credential::WorkerToken,
+        )
+        .unwrap();
+    assert_eq!(attested.status, 200, "{}", attested.text());
+    let protected = worker
+        .post_v2(
+            account,
+            "reclamation",
+            &serde_json::json!({
+                "operation": "delete_claim",
+                "object_id": object_id,
+                "now_ms": 2_000_000_000_001u64,
+            }),
+            V2Credential::WorkerToken,
+        )
+        .unwrap();
+    assert_eq!(protected.status, 409, "{}", protected.text());
+    assert_eq!(protected.json().unwrap()["code"], "session_root_protected");
+
+    let replacement_id = [0x94u8; 16];
+    let replacement_wire = engram_core::envelope::seal(
+        &[0x90; 32],
+        &engram_core::envelope::ObjectContext {
+            account_id: account,
+            keyset_id: [0x91; 16],
+            key_epoch: 0,
+            object_type: engram_core::envelope::ObjectType::Token,
+            object_id: replacement_id,
+            encoding: engram_core::envelope::Encoding::Raw,
+        },
+        &[0x95; 24],
+        b"replacement-session-token",
+    )
+    .unwrap();
+    let replacement_claim = serde_json::json!({
+        "operation": "session_claim_batch",
+        "claim": {
+            "object_id": replacement_id,
+            "object_type": engram_core::envelope::ObjectType::Token as u8,
+            "state": "Claimed",
+            "wire_len": replacement_wire.len(),
+            "wire_b3": *blake3::hash(&replacement_wire).as_bytes(),
+            "upload_seq": 0,
+            "refcount": 0,
+            "unreferenced_since": 0,
+            "session_provenance": {
+                "session_ref": session_ref,
+                "claim_seq": 2,
+                "first_seq": 1,
+                "last_seq": 1,
+                "account_generation": 1,
+                "key_epoch": 0
+            },
+            "claim_expiry": 2_000_000_000_000u64
+        }
+    });
+    let replacement = worker
+        .post_v2(
+            account,
+            "session",
+            &replacement_claim,
+            V2Credential::WorkerToken,
+        )
+        .unwrap();
+    assert_eq!(replacement.status, 200, "{}", replacement.text());
+    let replacement_receipt: engram_core::client_ops::ClaimReceipt =
+        serde_json::from_value(replacement.json().unwrap()["claim_receipt"].clone()).unwrap();
+    let replacement_claims = vec![engram_core::client_ops::PublishClaim {
+        object_id: replacement_id,
+        object_type: engram_core::envelope::ObjectType::Token as u8,
+        wire_len: replacement_wire.len() as u64,
+        wire_b3: *blake3::hash(&replacement_wire).as_bytes(),
+    }];
+    let uploaded = worker
+        .put_object_with_domain(
+            &hex16(replacement_id),
+            &replacement_wire,
+            Some((&replacement_receipt, &replacement_claims)),
+            Some("session"),
+        )
+        .unwrap();
+    assert_eq!(uploaded.status, 200, "{}", uploaded.text());
+    let replaced = worker
+        .post_v2(
+            account,
+            "session",
+            &serde_json::json!({
+                "operation": "session_roots_attest",
+                "session_ref": session_ref,
+                "device": device_pseudonym,
+                "roots": [replacement_id],
+            }),
+            V2Credential::WorkerToken,
+        )
+        .unwrap();
+    assert_eq!(replaced.status, 200, "{}", replaced.text());
+    let released = worker
+        .post_v2(
+            account,
+            "reclamation",
+            &serde_json::json!({
+                "operation": "delete_claim",
+                "object_id": object_id,
+                "now_ms": 2_000_000_000_001u64,
+            }),
+            V2Credential::WorkerToken,
+        )
+        .unwrap();
+    assert_eq!(released.status, 200, "{}", released.text());
+
     let state = account_client.state(account).unwrap().json().unwrap();
-    assert_eq!(state["used_bytes"], wire.len());
+    assert_eq!(
+        state["used_bytes"],
+        wire.len().saturating_add(replacement_wire.len())
+    );
 }
 
 #[test]
