@@ -28,6 +28,9 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     let result = prepare_auth(rows, account_do, account, &body);
     let (token, nonce, now) = match result {
         Ok(result) => result,
+        Err(RowsError::Conflict(code)) if code == "device_not_enrolled" => {
+            return Some(typed_error(403, &code));
+        }
         Err(RowsError::Conflict(code) | RowsError::InvalidInput(code)) => {
             return Some(typed_error(409, &code));
         }

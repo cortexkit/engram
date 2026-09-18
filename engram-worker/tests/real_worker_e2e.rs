@@ -93,6 +93,21 @@ fn main() -> ExitCode {
             edge_forwards_the_enable_attestation_header_to_the_account_do,
         ),
         trial(
+            "auth_nonce_write_is_observed_by_replay_and_bearers_are_refused",
+            Arc::clone(&fixture),
+            auth_nonce_write_is_observed_by_replay_and_bearers_are_refused,
+        ),
+        trial(
+            "stale_roster_projection_rebuilds_before_rekeyed_device_auth",
+            Arc::clone(&fixture),
+            stale_roster_projection_rebuilds_before_rekeyed_device_auth,
+        ),
+        trial(
+            "device_auth_cold_backfill_does_not_hydrate_populated_objects",
+            Arc::clone(&fixture),
+            device_auth_cold_backfill_does_not_hydrate_populated_objects,
+        ),
+        trial(
             "lifecycle_write_is_observed_by_state_and_has_bidirectional_fences",
             Arc::clone(&fixture),
             lifecycle_write_is_observed_by_state_and_has_bidirectional_fences,
@@ -572,6 +587,128 @@ fn edge_forwards_the_enable_attestation_header_to_the_account_do(
     assert_status(refused.status, 401, "forwarded malformed attestation")?;
     let control = client.post_v2(account, "lifecycle", &request, V2Credential::AccountJwt)?;
     assert_status(control.status, 200, "same genesis without attestation")
+}
+
+fn device_auth_request(
+    account: &mut V2Account,
+    device: &SigningKey,
+    control_head: [u8; 32],
+    marker: u8,
+) -> Vec<u8> {
+    let context = engram_core::client_ops::OpContext {
+        account_id: account.id,
+        control_head,
+        account_generation: 1,
+        expiry_do_ms: now_ms().saturating_add(120_000),
+    };
+    engram_core::client_ops::device_auth(
+        device,
+        &context,
+        "engram-worker",
+        900,
+        [marker; 16],
+        account.client.next_nonce(),
+    )
+}
+
+fn auth_nonce_write_is_observed_by_replay_and_bearers_are_refused(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut account = V2Account::create(&harness, 0x58, 1_000_000)?;
+    let device = account.device.clone();
+    let control_head = account.control_head;
+    let request = device_auth_request(&mut account, &device, control_head, 0x59);
+    let bearer_refused = account.client.post_v2_bytes(
+        account.id,
+        "auth",
+        request.clone(),
+        V2Credential::AccountJwt,
+    )?;
+    assert_status(
+        bearer_refused.status,
+        403,
+        "account JWT on bearer-less auth",
+    )?;
+    let minted = account
+        .client
+        .post_device_auth(account.id, request.clone())?;
+    assert_status(minted.status, 200, "bearer-less DeviceAuth")?;
+    let replay = account.client.post_device_auth(account.id, request)?;
+    assert_status(replay.status, 409, "DeviceAuth nonce replay observes write")
+}
+
+fn stale_roster_projection_rebuilds_before_rekeyed_device_auth(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut account = V2Account::create(&harness, 0x59, 1_000_000)?;
+    let rotated = SigningKey::from_bytes(&[0x6a; 32]);
+    let rotated_pseudonym =
+        engram_core::cloud::sync::device_pseudonym(&rotated.verifying_key().to_bytes());
+    let record = b"v2-roster-rekey".to_vec();
+    let new_head = *blake3::hash(&record).as_bytes();
+    let changed = account.client.post_v2(
+        account.id,
+        "roster",
+        &serde_json::json!({
+            "operation": "control_head_cas",
+            "expected_head": account.control_head,
+            "new_head": new_head,
+            "seq": 1,
+            "record": record,
+            "devices": [rotated_pseudonym],
+        }),
+        V2Credential::WorkerToken,
+    )?;
+    assert_status(changed.status, 200, "v2 roster rekey")?;
+
+    let old = account.device.clone();
+    let retired_request = device_auth_request(&mut account, &old, new_head, 0x5b);
+    let retired = account
+        .client
+        .post_device_auth(account.id, retired_request)?;
+    assert_status(retired.status, 403, "retired device auth")?;
+    let rotated_request = device_auth_request(&mut account, &rotated, new_head, 0x5c);
+    let accepted = account
+        .client
+        .post_device_auth(account.id, rotated_request.clone())?;
+    assert_status(accepted.status, 200, "rekeyed device auth")?;
+    let replay = account
+        .client
+        .post_device_auth(account.id, rotated_request)?;
+    assert_status(replay.status, 409, "rekeyed auth durable nonce")
+}
+
+fn device_auth_cold_backfill_does_not_hydrate_populated_objects(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut account = V2Account::create(&harness, 0x5a, 1_000_000)?;
+    let pub_id = [0x81; 16];
+    let object_id = [0x82; 16];
+    let wire = object_wire(account.id, object_id, 0x83, ObjectType::Chunk);
+    account.reserve_and_claim(
+        pub_id,
+        now_ms().saturating_add(600_000),
+        vec![claim_for(object_id, ObjectType::Chunk, &wire)],
+    )?;
+    let stored =
+        account
+            .client
+            .put_object(&real_worker::hex(&object_id), &wire, 1, Some((pub_id, 0)))?;
+    assert_status(stored.status, 200, "populated object before auth restart")?;
+    harness.restart()?;
+
+    let device = account.device.clone();
+    let control_head = account.control_head;
+    let request = device_auth_request(&mut account, &device, control_head, 0x84);
+    let minted = account
+        .client
+        .post_device_auth(account.id, request.clone())?;
+    assert_status(minted.status, 200, "cold row-backed DeviceAuth")?;
+    let replay = account.client.post_device_auth(account.id, request)?;
+    assert_status(replay.status, 409, "cold DeviceAuth nonce replay")
 }
 
 fn assert_bounded(
