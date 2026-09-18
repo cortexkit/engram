@@ -212,7 +212,8 @@ pub enum PublishRequest {
     },
     HeadCasPage {
         pub_id: [u8; 16],
-        object_ids: Vec<[u8; 16]>,
+        cursor: u64,
+        records: Vec<PublicationRecord>,
     },
     HeadCasCommit {
         pub_id: [u8; 16],

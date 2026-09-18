@@ -101,6 +101,22 @@ pub fn decode_generation_cursor(cursor: &str) -> R<(Pseudonym, u64)> {
     Ok((device, rank))
 }
 
+pub fn object_cursor(id: &ObjectId) -> Cursor {
+    id.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub fn decode_object_cursor(cursor: &str) -> R<ObjectId> {
+    if cursor.len() != 32 || !cursor.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(RowsError::InvalidInput("invalid_object_cursor".into()));
+    }
+    let mut id = [0; 16];
+    for (index, byte) in id.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&cursor[index * 2..index * 2 + 2], 16)
+            .map_err(|_| RowsError::InvalidInput("invalid_object_cursor".into()))?;
+    }
+    Ok(id)
+}
+
 /// Bounded ID set: constructor refuses more than `CAP` IDs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdSet<const CAP: usize> {
@@ -401,8 +417,12 @@ pub struct SupportRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagedRow {
     pub pub_id: PubId,
+    pub device: Pseudonym,
     pub rank: u64,
     pub manifest_id: ObjectId,
+    pub head_hash: [u8; 32],
+    pub parent_manifest_id: Option<ObjectId>,
+    pub cursor: u64,
     pub staged_at: u64,
 }
 
@@ -420,6 +440,7 @@ pub enum TaskKind {
     GenerationGc,
     ReattestAbort,
     HeadCas,
+    PublicationMaterialize,
     Reattest,
 }
 
@@ -515,6 +536,11 @@ pub enum Effect {
     InsertPin(PinRow),
     DeletePin(PinId),
     InsertSupport(SupportRow),
+    DeleteSupport {
+        dev: Pseudonym,
+        rank: u64,
+        id: ObjectId,
+    },
     InsertEntrySupport {
         dev: Pseudonym,
         rank: u64,
@@ -895,13 +921,19 @@ impl AccountRows for MemRows {
             .map(|row| publication_at(row, self.request_now)))
     }
 
-    fn reservation_claims(&self, pub_id: &PubId, _after: Option<Cursor>) -> R<Page<PendingRow>> {
-        let rows = self
+    fn reservation_claims(&self, pub_id: &PubId, after: Option<Cursor>) -> R<Page<PendingRow>> {
+        let after = after.as_deref().map(decode_object_cursor).transpose()?;
+        let mut rows = self
             .reservation_claims_map
             .get(pub_id)
             .cloned()
             .unwrap_or_default();
-        Page::new(rows, None)
+        rows.sort_by_key(|row| row.object_id);
+        rows.retain(|row| after.is_none_or(|cursor| row.object_id > cursor));
+        rows.truncate(PAGE_CAP);
+        let next = (rows.len() == PAGE_CAP)
+            .then(|| object_cursor(&rows.last().expect("full page").object_id));
+        Page::new(rows, next)
     }
 
     fn pin(&self, pin_id: &PinId) -> R<Option<PinRow>> {
@@ -1016,13 +1048,20 @@ impl AccountRows for MemRows {
         Ok(self.tasks.get(&kind).cloned())
     }
 
-    fn closure_page(
-        &self,
-        _dev: &Pseudonym,
-        _rank: u64,
-        _after: Option<Cursor>,
-    ) -> R<Page<ObjectId>> {
-        Page::new(Vec::new(), None)
+    fn closure_page(&self, dev: &Pseudonym, rank: u64, after: Option<Cursor>) -> R<Page<ObjectId>> {
+        let after = after.as_deref().map(decode_object_cursor).transpose()?;
+        let mut rows = self
+            .support_rows
+            .keys()
+            .filter(|(row_dev, row_rank, id)| {
+                row_dev == dev && *row_rank == rank && after.is_none_or(|cursor| *id > cursor)
+            })
+            .map(|(_, _, id)| *id)
+            .take(PAGE_CAP)
+            .collect::<Vec<_>>();
+        rows.sort_unstable();
+        let next = (rows.len() == PAGE_CAP).then(|| object_cursor(rows.last().expect("full page")));
+        Page::new(rows, next)
     }
 
     fn expired_reservations(&self, now: u64, _after: Option<Cursor>) -> R<Page<ReservationRow>> {
@@ -1219,6 +1258,10 @@ impl AccountRows for MemRows {
                         .entry(gen.manifest_id)
                         .or_default()
                         .insert((gen.device, gen.rank));
+                    self.object_gen_index
+                        .entry(gen.manifest_id)
+                        .or_default()
+                        .insert((gen.device, gen.rank));
                 }
                 Effect::UpdateGenerationState { dev, rank, state } => {
                     if let Some(g) = self.generations.get_mut(&(*dev, *rank)) {
@@ -1233,6 +1276,12 @@ impl AccountRows for MemRows {
                             rows.remove(&(*dev, *rank));
                             if rows.is_empty() {
                                 self.manifest_generations.remove(&generation.manifest_id);
+                            }
+                        }
+                        if let Some(rows) = self.object_gen_index.get_mut(&generation.manifest_id) {
+                            rows.remove(&(*dev, *rank));
+                            if rows.is_empty() {
+                                self.object_gen_index.remove(&generation.manifest_id);
                             }
                         }
                     }
@@ -1327,6 +1376,15 @@ impl AccountRows for MemRows {
                         .entry(support.object_id)
                         .or_default()
                         .insert((support.device, support.rank));
+                }
+                Effect::DeleteSupport { dev, rank, id } => {
+                    self.support_rows.remove(&(*dev, *rank, *id));
+                    if let Some(rows) = self.object_gen_index.get_mut(id) {
+                        rows.remove(&(*dev, *rank));
+                        if rows.is_empty() {
+                            self.object_gen_index.remove(id);
+                        }
+                    }
                 }
                 Effect::InsertEntrySupport {
                     dev,

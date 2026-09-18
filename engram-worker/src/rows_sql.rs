@@ -659,7 +659,10 @@ pub const PUBLISH_JOURNAL_ROWS_READ_MAX: u64 = 3;
 pub const PUBLISH_JOURNAL_ROWS_WRITTEN_MAX: u64 = 1;
 pub const PUBLISH_RESIDUAL_ROWS: u64 = 0;
 
-pub use engram_core::client_ops::{PublishClaim, PublishEnvelope, PublishRequest};
+pub use engram_core::client_ops::{
+    PublicationDeclaration, PublicationDisposition, PublicationEntry, PublicationRecord,
+    PublicationSupport, PublishClaim, PublishEnvelope, PublishRequest,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimClassification {
@@ -675,7 +678,9 @@ pub enum PublishReply {
         classifications: Vec<ClaimClassification>,
     },
     HeadCasBegun,
-    HeadCasPageReady,
+    HeadCasPageReady {
+        next_cursor: u64,
+    },
     HeadCasCommitted,
     JournalAppended,
 }
@@ -911,7 +916,7 @@ pub fn process_publish<S: AccountRows>(
             rank,
             manifest_id,
             expected_manifest_id,
-            head_hash: _,
+            head_hash,
         } => {
             let reservation = rows
                 .reservation(&pub_id)?
@@ -929,69 +934,203 @@ pub fn process_publish<S: AccountRows>(
             }) {
                 return Err(publish_invalid("publication_manifest_in_closure"));
             }
-            rows.apply(&[
+            if rows.publication_declaration(&pub_id)?.is_some() {
+                return Err(publish_conflict("publication_declaration_exists"));
+            }
+            if rows.generation(&device, rank)?.is_some() {
+                return Err(publish_conflict("generation_already_exists"));
+            }
+            let manifest = rows
+                .object(&manifest_id)?
+                .ok_or_else(|| publish_conflict("upload_unverified"))?;
+            if manifest.object_type != engram_core::envelope::ObjectType::Manifest as u8
+                || !matches!(manifest.state, ObjectState::Claimed | ObjectState::Live)
+            {
+                return Err(publish_conflict("manifest_unverified"));
+            }
+            let manifest_binding = rows
+                .pending_bindings(&IdSet::new(vec![manifest_id])?)?
+                .pop()
+                .flatten();
+            let mut effects = Vec::new();
+            if manifest.state == ObjectState::Claimed {
+                let mut binding = manifest_binding
+                    .filter(|binding| binding.pub_id == pub_id)
+                    .ok_or_else(|| publish_conflict("upload_unverified"))?;
+                binding.in_closure = true;
+                effects.push(Effect::InsertPending(binding));
+            }
+            effects.extend([
                 Effect::InsertPublicationDeclaration {
                     pub_id,
                     declaration,
                 },
-                Effect::SetStagedSettlement(StagedRow {
-                    pub_id,
+                Effect::InsertGeneration(GenerationRow {
+                    device,
                     rank,
                     manifest_id,
+                    commit_hash: head_hash,
+                    parent_manifest_id: expected_manifest_id,
+                    published_at: now,
+                    key_epoch: 0,
+                    state: GenerationState::Staged,
+                    retire_after: None,
+                }),
+                Effect::SetStagedSettlement(StagedRow {
+                    pub_id,
+                    device,
+                    rank,
+                    manifest_id,
+                    head_hash,
+                    parent_manifest_id: expected_manifest_id,
+                    cursor: 0,
                     staged_at: now,
                 }),
                 Effect::SetTask(TaskRow {
                     kind: TaskKind::HeadCas,
-                    cursor: None,
+                    cursor: Some("0".into()),
                     deadline: reservation.expires_at,
                 }),
-            ])?;
+            ]);
+            rows.apply(&effects)?;
             Ok(PublishReply::HeadCasBegun)
         }
-        PublishRequest::HeadCasPage { pub_id, object_ids } => {
-            if object_ids.is_empty() || object_ids.len() > PUBLISH_BATCH_CAP {
-                return Err(publish_invalid("head page must contain 1..=256 objects"));
+        PublishRequest::HeadCasPage {
+            pub_id,
+            cursor,
+            records,
+        } => {
+            if records.is_empty() || records.len() > PUBLISH_BATCH_CAP {
+                return Err(publish_invalid("head page must contain 1..=256 records"));
             }
-            let staged = rows
+            let mut staged = rows
                 .staged_settlement(&pub_id)?
                 .ok_or_else(|| publish_conflict("head_cas_not_begun"))?;
+            if staged.cursor != cursor {
+                return Err(publish_conflict("publication_cursor_mismatch"));
+            }
             let reservation = rows
                 .reservation(&pub_id)?
                 .ok_or_else(|| publish_conflict("reservation_missing"))?;
-            if reservation.state != ReservationState::Open {
+            if reservation.state != ReservationState::Open || reservation.expires_at <= now {
                 return Err(publish_conflict("reservation_expired"));
             }
-            let ids = IdSet::<PUBLISH_BATCH_CAP>::new(object_ids)?;
+            let declaration = rows
+                .publication_declaration(&pub_id)?
+                .ok_or_else(|| publish_conflict("publication_declaration_missing"))?;
+            declaration
+                .verify_page(cursor, &records)
+                .map_err(publish_conflict)?;
+
+            let object_claims = records
+                .iter()
+                .filter_map(|record| match record {
+                    engram_core::client_ops::PublicationRecord::Object(claim) => {
+                        Some(claim.clone())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let ids = IdSet::<PUBLISH_BATCH_CAP>::new(
+                object_claims.iter().map(|claim| claim.object_id).collect(),
+            )?;
             let objects = rows.objects(&ids)?;
             let pending = rows.pending_bindings(&ids)?;
-            let mut effects = Vec::new();
-            for ((object_id, object), pending) in ids.iter().zip(objects).zip(pending) {
+            for ((claim, object), binding) in object_claims.iter().zip(objects).zip(pending) {
                 let object = object.ok_or_else(|| publish_conflict("upload_unverified"))?;
-                let is_manifest = *object_id == staged.manifest_id
-                    && object.object_type == engram_core::envelope::ObjectType::Manifest as u8;
-                if !is_manifest
-                    && !engram_core::cloud::gateway::is_closure_member_type(object.object_type)
-                {
+                if !engram_core::cloud::gateway::is_closure_member_type(object.object_type) {
                     return Err(publish_invalid("not a closure-member type"));
                 }
-                if object.state != ObjectState::Claimed && object.state != ObjectState::Live {
+                if object.object_type != claim.object_type
+                    || object.wire_len != claim.wire_len
+                    || object.wire_b3 != claim.wire_b3
+                    || !matches!(object.state, ObjectState::Claimed | ObjectState::Live)
+                {
                     return Err(publish_conflict("upload_unverified"));
                 }
-                if object.state == ObjectState::Claimed {
-                    if pending
+                if object.state == ObjectState::Claimed
+                    && binding
                         .as_ref()
                         .is_none_or(|binding| binding.pub_id != pub_id)
-                    {
-                        return Err(publish_conflict("upload_unverified"));
-                    }
-                    let mut binding =
-                        pending.ok_or_else(|| publish_conflict("upload_unverified"))?;
-                    binding.in_closure = true;
-                    effects.push(Effect::InsertPending(binding));
+                {
+                    return Err(publish_conflict("upload_unverified"));
                 }
             }
+
+            let record_count = records.len() as u64;
+            let mut object_index = 0usize;
+            let mut effects = Vec::new();
+            for record in records {
+                match record {
+                    engram_core::client_ops::PublicationRecord::Entry(entry) => {
+                        let disposition = match entry.disposition {
+                            engram_core::client_ops::PublicationDisposition::Captured => 0,
+                            engram_core::client_ops::PublicationDisposition::Skipped(_) => 1,
+                            engram_core::client_ops::PublicationDisposition::Excluded(_) => 2,
+                        };
+                        effects.push(Effect::InsertGenerationEntry(GenerationEntryRow {
+                            device: staged.device,
+                            rank: staged.rank,
+                            entry_pseudonym: entry.entry_pseudonym,
+                            disposition,
+                            object_count: entry.object_count,
+                            entry_state: EntryState::Retained,
+                        }));
+                    }
+                    engram_core::client_ops::PublicationRecord::Object(claim) => {
+                        let object = &object_claims[object_index];
+                        debug_assert_eq!(object.object_id, claim.object_id);
+                        object_index += 1;
+                        if let Some(mut binding) = rows
+                            .pending_bindings(&IdSet::new(vec![claim.object_id])?)?
+                            .pop()
+                            .flatten()
+                        {
+                            binding.in_closure = true;
+                            effects.push(Effect::InsertPending(binding));
+                        }
+                        effects.push(Effect::InsertSupport(SupportRow {
+                            device: staged.device,
+                            rank: staged.rank,
+                            object_id: claim.object_id,
+                            active_entries: 0,
+                        }));
+                        effects.push(Effect::UpdateObjectRefcount {
+                            id: claim.object_id,
+                            delta: 1,
+                        });
+                        effects.push(Effect::UpdateObjectUnreferencedSince {
+                            id: claim.object_id,
+                            at: None,
+                        });
+                    }
+                    engram_core::client_ops::PublicationRecord::Support(edge) => {
+                        effects.push(Effect::InsertEntrySupport {
+                            dev: staged.device,
+                            rank: staged.rank,
+                            entry: edge.entry_pseudonym,
+                            id: edge.object_id,
+                        });
+                        effects.push(Effect::UpdateSupportActiveEntries {
+                            dev: staged.device,
+                            rank: staged.rank,
+                            id: edge.object_id,
+                            delta: 1,
+                        });
+                    }
+                }
+            }
+            staged.cursor = cursor + record_count;
+            effects.push(Effect::SetStagedSettlement(staged.clone()));
+            effects.push(Effect::SetTask(TaskRow {
+                kind: TaskKind::HeadCas,
+                cursor: Some(staged.cursor.to_string()),
+                deadline: reservation.expires_at,
+            }));
             rows.apply(&effects)?;
-            Ok(PublishReply::HeadCasPageReady)
+            Ok(PublishReply::HeadCasPageReady {
+                next_cursor: staged.cursor,
+            })
         }
         PublishRequest::HeadCasCommit {
             pub_id,
@@ -1003,7 +1142,11 @@ pub fn process_publish<S: AccountRows>(
             let staged = rows
                 .staged_settlement(&pub_id)?
                 .ok_or_else(|| publish_conflict("head_cas_not_begun"))?;
-            if staged.rank != rank || staged.manifest_id != manifest_id {
+            if staged.device != device
+                || staged.rank != rank
+                || staged.manifest_id != manifest_id
+                || staged.head_hash != head_hash
+            {
                 return Err(publish_conflict("head_cas_staging_mismatch"));
             }
             let reservation = rows
@@ -1012,23 +1155,12 @@ pub fn process_publish<S: AccountRows>(
             if reservation.state != ReservationState::Open || reservation.expires_at <= now {
                 return Err(publish_conflict("reservation_expired"));
             }
-            let mut cursor = None;
-            loop {
-                let page = rows.reservation_claims(&pub_id, cursor)?;
-                for claim in &page.rows {
-                    let object = rows
-                        .object(&claim.object_id)?
-                        .ok_or_else(|| publish_conflict("upload_unverified"))?;
-                    if object.state != ObjectState::Live
-                        && !(object.state == ObjectState::Claimed && claim.in_closure)
-                    {
-                        return Err(publish_conflict("upload_unverified"));
-                    }
-                }
-                cursor = page.next;
-                if cursor.is_none() {
-                    break;
-                }
+            let declaration_len = rows
+                .publication_declaration(&pub_id)?
+                .ok_or_else(|| publish_conflict("publication_declaration_missing"))?
+                .len() as u64;
+            if staged.cursor != declaration_len {
+                return Err(publish_conflict("publication_incomplete"));
             }
             let mut registers = rows.registers()?;
             registers.used_bytes = registers
@@ -1036,12 +1168,16 @@ pub fn process_publish<S: AccountRows>(
                 .checked_sub(reservation.unspent_allotment)
                 .ok_or_else(|| publish_invalid("quota accounting underflow"))?;
             registers.current_rank = registers.current_rank.max(rank);
-            let mut effects = Vec::new();
-            effects.extend([
+            rows.apply(&[
                 Effect::UpdateReservation {
                     pub_id,
                     state: ReservationState::Committed,
                     unspent: 0,
+                },
+                Effect::UpdateGenerationState {
+                    dev: device,
+                    rank,
+                    state: GenerationState::Retained,
                 },
                 Effect::UpsertHead(HeadRow {
                     device,
@@ -1052,9 +1188,14 @@ pub fn process_publish<S: AccountRows>(
                 Effect::RemoveReservationHolds(pub_id),
                 Effect::ClearStagedSettlement(pub_id),
                 Effect::ClearTask(TaskKind::HeadCas),
+                Effect::DeletePublicationDeclaration(pub_id),
+                Effect::SetTask(TaskRow {
+                    kind: TaskKind::PublicationMaterialize,
+                    cursor: Some(engram_core::cloud::rows::object_cursor(&pub_id)),
+                    deadline: now,
+                }),
                 Effect::UpdateRegisters(registers),
-            ]);
-            rows.apply(&effects)?;
+            ])?;
             Ok(PublishReply::HeadCasCommitted)
         }
         PublishRequest::JournalAppend {
@@ -1169,9 +1310,16 @@ struct V2JournalSqlRow {
 struct V2StagedSqlRow {
     #[serde(with = "serde_bytes")]
     pub_id: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    device: Vec<u8>,
     rank: i64,
     #[serde(with = "serde_bytes")]
     manifest_id: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    head_hash: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    parent_manifest_id: Option<Vec<u8>>,
+    cursor: i64,
     staged_at: i64,
 }
 
@@ -1371,7 +1519,8 @@ pub(crate) const fn task_kind_code(value: TaskKind) -> i64 {
         TaskKind::GenerationGc => 9,
         TaskKind::ReattestAbort => 10,
         TaskKind::HeadCas => 11,
-        TaskKind::Reattest => 12,
+        TaskKind::PublicationMaterialize => 12,
+        TaskKind::Reattest => 13,
     }
 }
 
@@ -1533,7 +1682,7 @@ impl<B: SqlBackend> SqlRows<B> {
             "CREATE TABLE IF NOT EXISTS v2_heads (device BLOB PRIMARY KEY, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, head_hash BLOB NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_journal (device BLOB NOT NULL, seq INTEGER NOT NULL, object_id BLOB NOT NULL, kind INTEGER NOT NULL, body_hash BLOB NOT NULL, PRIMARY KEY(device, seq))",
             "CREATE TABLE IF NOT EXISTS v2_publication_declarations (pub_id BLOB PRIMARY KEY, declaration TEXT NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS v2_staged_settlements (pub_id BLOB PRIMARY KEY, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, staged_at INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_staged_settlements (pub_id BLOB PRIMARY KEY, device BLOB NOT NULL, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, head_hash BLOB NOT NULL, parent_manifest_id BLOB, cursor INTEGER NOT NULL, staged_at INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_tasks (kind INTEGER PRIMARY KEY, cursor TEXT, deadline INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_registers (id INTEGER PRIMARY KEY CHECK(id = 1), used_bytes INTEGER NOT NULL, quota_bytes INTEGER NOT NULL, current_rank INTEGER NOT NULL, account_generation INTEGER NOT NULL, delete_episode_seq INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_generations (device BLOB NOT NULL, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, commit_hash BLOB NOT NULL, parent_manifest_id BLOB, published_at INTEGER NOT NULL, key_epoch INTEGER NOT NULL, state INTEGER NOT NULL, cursor TEXT, retire_after INTEGER, PRIMARY KEY(device, rank))",
@@ -1635,11 +1784,12 @@ impl<B: SqlBackend> SqlRows<B> {
                 vec![SqlParam::Blob(pub_id.to_vec()), SqlParam::Text(serde_json::to_string(declaration).map_err(|e| RowsError::InvalidInput(e.to_string()))?)],
             ),
             Effect::DeletePublicationDeclaration(id) => ("DELETE FROM v2_publication_declarations WHERE pub_id=?", vec![SqlParam::Blob(id.to_vec())]),
-            Effect::SetStagedSettlement(row) => ("INSERT OR REPLACE INTO v2_staged_settlements (pub_id,rank,manifest_id,staged_at) VALUES (?,?,?,?)", vec![SqlParam::Blob(row.pub_id.to_vec()), SqlParam::Integer(row.rank as i64), SqlParam::Blob(row.manifest_id.to_vec()), SqlParam::Integer(row.staged_at as i64)]),
+            Effect::SetStagedSettlement(row) => ("INSERT OR REPLACE INTO v2_staged_settlements (pub_id,device,rank,manifest_id,head_hash,parent_manifest_id,cursor,staged_at) VALUES (?,?,?,?,?,?,?,?)", vec![SqlParam::Blob(row.pub_id.to_vec()), SqlParam::Blob(row.device.to_vec()), SqlParam::Integer(row.rank as i64), SqlParam::Blob(row.manifest_id.to_vec()), SqlParam::Blob(row.head_hash.to_vec()), row.parent_manifest_id.map_or(SqlParam::Null, |id| SqlParam::Blob(id.to_vec())), SqlParam::Integer(row.cursor as i64), SqlParam::Integer(row.staged_at as i64)]),
             Effect::ClearStagedSettlement(id) => ("DELETE FROM v2_staged_settlements WHERE pub_id=?", vec![SqlParam::Blob(id.to_vec())]),
             Effect::InsertPin(row) => ("INSERT OR REPLACE INTO v2_pins (pin_id,device,rank,created_at,expires_at) VALUES (?,?,?,?,?)", vec![SqlParam::Blob(row.pin_id.to_vec()), SqlParam::Blob(row.device.to_vec()), SqlParam::Integer(row.rank as i64), SqlParam::Integer(row.created_at as i64), SqlParam::Integer(row.expires_at as i64)]),
             Effect::DeletePin(id) => ("DELETE FROM v2_pins WHERE pin_id=?", vec![SqlParam::Blob(id.to_vec())]),
             Effect::InsertSupport(row) => ("INSERT OR REPLACE INTO v2_support (device,rank,object_id,active_entries) VALUES (?,?,?,?)", vec![SqlParam::Blob(row.device.to_vec()), SqlParam::Integer(row.rank as i64), SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.active_entries as i64)]),
+            Effect::DeleteSupport { dev, rank, id } => ("DELETE FROM v2_support WHERE device=? AND rank=? AND object_id=?", vec![SqlParam::Blob(dev.to_vec()), SqlParam::Integer(*rank as i64), SqlParam::Blob(id.to_vec())]),
             Effect::InsertEntrySupport { dev, rank, entry, id } => ("INSERT OR REPLACE INTO v2_entry_support (device,rank,entry_pseudonym,object_id) VALUES (?,?,?,?)", vec![SqlParam::Blob(dev.to_vec()), SqlParam::Integer(*rank as i64), SqlParam::Blob(entry.to_vec()), SqlParam::Blob(id.to_vec())]),
             Effect::UpdateSupportActiveEntries { dev, rank, id, delta } => ("UPDATE v2_support SET active_entries=max(0,active_entries+?) WHERE device=? AND rank=? AND object_id=?", vec![SqlParam::Integer(*delta), SqlParam::Blob(dev.to_vec()), SqlParam::Integer(*rank as i64), SqlParam::Blob(id.to_vec())]),
             Effect::RecordNonce { nonce, seen_at } => ("INSERT OR REPLACE INTO v2_nonces (nonce,seen_at) VALUES (?,?)", vec![SqlParam::Blob(nonce.to_vec()), SqlParam::Integer(*seen_at as i64)]),
@@ -1928,8 +2078,8 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
     ) -> R<Page<(Pseudonym, u64)>> {
         let after = cursor_blob::<16>(after)?;
         let (sql, params) = match after {
-            Some(device) => ("SELECT device,rank FROM v2_support WHERE object_id=? AND device>? ORDER BY device,rank LIMIT 256", vec![SqlParam::Blob(id.to_vec()), SqlParam::Blob(device.to_vec())]),
-            None => ("SELECT device,rank FROM v2_support WHERE object_id=? ORDER BY device,rank LIMIT 256", vec![SqlParam::Blob(id.to_vec())]),
+            Some(device) => ("SELECT device,rank FROM (SELECT device,rank FROM v2_support WHERE object_id=? UNION SELECT device,rank FROM v2_generations WHERE manifest_id=?) WHERE device>? ORDER BY device,rank LIMIT 256", vec![SqlParam::Blob(id.to_vec()), SqlParam::Blob(id.to_vec()), SqlParam::Blob(device.to_vec())]),
+            None => ("SELECT device,rank FROM (SELECT device,rank FROM v2_support WHERE object_id=? UNION SELECT device,rank FROM v2_generations WHERE manifest_id=?) ORDER BY device,rank LIMIT 256", vec![SqlParam::Blob(id.to_vec()), SqlParam::Blob(id.to_vec())]),
         };
         let rows = self
             .counting
@@ -2033,13 +2183,21 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         Ok(None)
     }
 
-    fn reservation_claims(&self, pub_id: &PubId, _after: Option<Cursor>) -> R<Page<PendingRow>> {
+    fn reservation_claims(&self, pub_id: &PubId, after: Option<Cursor>) -> R<Page<PendingRow>> {
+        let after = cursor_blob::<16>(after)?;
+        let (sql, params) = match after {
+            Some(after) => (
+                "SELECT pub_id,object_id,object_type,wire_len,wire_b3,state,in_closure FROM v2_pending WHERE pub_id=? AND object_id>? ORDER BY object_id LIMIT 256",
+                vec![SqlParam::Blob(pub_id.to_vec()), SqlParam::Blob(after.to_vec())],
+            ),
+            None => (
+                "SELECT pub_id,object_id,object_type,wire_len,wire_b3,state,in_closure FROM v2_pending WHERE pub_id=? ORDER BY object_id LIMIT 256",
+                vec![SqlParam::Blob(pub_id.to_vec())],
+            ),
+        };
         let rows = self
             .counting
-            .query_typed::<V2PendingSqlRow>(
-                "SELECT pub_id, object_id, object_type, wire_len, wire_b3, state, in_closure FROM v2_pending WHERE pub_id = ? ORDER BY object_id LIMIT 256",
-                &[SqlParam::Blob(pub_id.to_vec())],
-            )
+            .query_typed::<V2PendingSqlRow>(sql, &params)
             .map_err(RowsError::Storage)?;
         if rows.is_empty() {
             return Page::new(Vec::new(), None);
@@ -2058,7 +2216,9 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 })
             })
             .collect::<R<Vec<_>>>()?;
-        Page::new(decoded, None)
+        let next = (decoded.len() == PAGE_CAP)
+            .then(|| hex_cursor(&decoded.last().expect("full page").object_id));
+        Page::new(decoded, next)
     }
 
     fn pin(&self, pin_id: &PinId) -> R<Option<PinRow>> {
@@ -2369,7 +2529,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         let rows = self
             .counting
             .query_typed::<V2StagedSqlRow>(
-                "SELECT pub_id, rank, manifest_id, staged_at FROM v2_staged_settlements WHERE pub_id = ?",
+                "SELECT pub_id,device,rank,manifest_id,head_hash,parent_manifest_id,cursor,staged_at FROM v2_staged_settlements WHERE pub_id = ?",
                 &[SqlParam::Blob(pub_id.to_vec())],
             )
             .map_err(RowsError::Storage)?;
@@ -2377,8 +2537,16 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
             let row = row.deref();
             return Ok(Some(StagedRow {
                 pub_id: fixed(row.pub_id.clone(), "pub_id")?,
+                device: fixed(row.device.clone(), "device")?,
                 rank: row.rank as u64,
                 manifest_id: fixed(row.manifest_id.clone(), "manifest_id")?,
+                head_hash: fixed(row.head_hash.clone(), "head_hash")?,
+                parent_manifest_id: row
+                    .parent_manifest_id
+                    .clone()
+                    .map(|id| fixed(id, "parent_manifest_id"))
+                    .transpose()?,
+                cursor: row.cursor as u64,
                 staged_at: row.staged_at as u64,
             }));
         }
@@ -2640,4 +2808,54 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
             .commit_atomic()
             .map_err(RowsError::Storage)
     }
+}
+
+/// Materialize at most one page for the publication claim. The page is derived
+/// data: visibility is determined by the committed reservation and pending
+/// binding, so this task cannot change whether readers see the publication.
+pub fn materialize_publication_page<S: AccountRows>(
+    rows: &mut S,
+    pub_id: PubId,
+    after: Option<Cursor>,
+    now: u64,
+) -> R<Option<Cursor>> {
+    rows.set_request_time(now);
+    let reservation = rows
+        .reservation(&pub_id)?
+        .ok_or_else(|| publish_conflict("reservation_missing"))?;
+    if reservation.state != ReservationState::Committed {
+        return Err(publish_conflict("publication_not_committed"));
+    }
+    let page = rows.reservation_claims(&pub_id, after)?;
+    let mut effects = Vec::with_capacity(page.rows.len() * 3 + 1);
+    for claim in page.rows {
+        effects.push(Effect::UpdateObjectState {
+            id: claim.object_id,
+            state: if claim.in_closure {
+                ObjectState::Live
+            } else {
+                ObjectState::DeletePending
+            },
+        });
+        if !claim.in_closure {
+            effects.push(Effect::UpdateObjectUnreferencedSince {
+                id: claim.object_id,
+                at: Some(now),
+            });
+        }
+        effects.push(Effect::RemovePending(claim.object_id));
+    }
+    match &page.next {
+        Some(cursor) => effects.push(Effect::SetTask(TaskRow {
+            kind: TaskKind::PublicationMaterialize,
+            cursor: Some(format!(
+                "{}:{cursor}",
+                engram_core::cloud::rows::object_cursor(&pub_id)
+            )),
+            deadline: now,
+        })),
+        None => effects.push(Effect::ClearTask(TaskKind::PublicationMaterialize)),
+    }
+    rows.apply(&effects)?;
+    Ok(page.next)
 }

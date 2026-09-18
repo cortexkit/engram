@@ -194,6 +194,23 @@ fn exercise_page_map_publish<S: AccountRows>(rows: &mut S) -> Vec<PublishReply> 
     let manifest_id = [0x12; 16];
     let page_map_id = [0x13; 16];
     let now = 100;
+    let declaration = PublicationDeclaration {
+        entries: vec![PublicationEntry {
+            entry_pseudonym: [0x14; 16],
+            disposition: PublicationDisposition::Captured,
+            object_count: 1,
+        }],
+        closure: vec![PublishClaim {
+            object_id: page_map_id,
+            object_type: engram_core::envelope::ObjectType::PageMap as u8,
+            wire_len: 256,
+            wire_b3: [0x22; 32],
+        }],
+        support: vec![PublicationSupport {
+            entry_pseudonym: [0x14; 16],
+            object_id: page_map_id,
+        }],
+    };
     let mut replies = Vec::new();
 
     replies.push(
@@ -236,11 +253,7 @@ fn exercise_page_map_publish<S: AccountRows>(rows: &mut S) -> Vec<PublishReply> 
         process_publish(
             rows,
             PublishRequest::HeadCasBegin {
-                declaration: engram_core::client_ops::PublicationDeclaration {
-                    entries: vec![],
-                    closure: vec![],
-                    support: vec![],
-                },
+                declaration: declaration.clone(),
                 pub_id,
                 device,
                 rank: 1,
@@ -257,7 +270,8 @@ fn exercise_page_map_publish<S: AccountRows>(rows: &mut S) -> Vec<PublishReply> 
             rows,
             PublishRequest::HeadCasPage {
                 pub_id,
-                object_ids: vec![manifest_id, page_map_id],
+                cursor: 0,
+                records: declaration.page(0).unwrap(),
             },
             now + 3,
         )
@@ -292,14 +306,55 @@ fn exercise_page_map_publish<S: AccountRows>(rows: &mut S) -> Vec<PublishReply> 
         .unwrap(),
     );
 
+    let visible_before_materialization = rows.object(&page_map_id).unwrap().unwrap();
+    assert_eq!(visible_before_materialization.state, ObjectState::Live);
+    assert_eq!(visible_before_materialization.refcount, 1);
     assert_eq!(
-        rows.object(&page_map_id).unwrap().unwrap().state,
+        rows.object(&manifest_id).unwrap().unwrap().state,
         ObjectState::Live
     );
+    assert_eq!(
+        rows.generation(&device, 1).unwrap().unwrap().state,
+        GenerationState::Retained
+    );
+    assert_eq!(
+        rows.generation_entries(&device, 1, None)
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
+    assert_eq!(
+        rows.support(&device, 1, &IdSet::new(vec![page_map_id]).unwrap())
+            .unwrap()[0]
+            .active_entries,
+        1
+    );
+    assert!(rows
+        .object_generations(&manifest_id, None)
+        .unwrap()
+        .rows
+        .contains(&(device, 1)));
     assert_eq!(
         rows.head(&device).unwrap().unwrap().manifest_id,
         manifest_id
     );
+    assert!(rows
+        .task(TaskKind::PublicationMaterialize)
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        materialize_publication_page(rows, pub_id, None, now + 5).unwrap(),
+        None
+    );
+    assert_eq!(
+        rows.object(&page_map_id).unwrap(),
+        Some(visible_before_materialization)
+    );
+    assert!(rows
+        .task(TaskKind::PublicationMaterialize)
+        .unwrap()
+        .is_none());
     assert_eq!(rows.journal_tail(&device).unwrap().unwrap().seq, 0);
     assert!(rows
         .open_holds_on(&page_map_id, None)
@@ -549,10 +604,22 @@ fn publish_closure_refusal_message_is_pinned() {
     process_publish(
         &mut rows,
         PublishRequest::HeadCasBegin {
-            declaration: engram_core::client_ops::PublicationDeclaration {
-                entries: vec![],
-                closure: vec![],
-                support: vec![],
+            declaration: PublicationDeclaration {
+                entries: vec![PublicationEntry {
+                    entry_pseudonym: [0x46; 16],
+                    disposition: PublicationDisposition::Captured,
+                    object_count: 1,
+                }],
+                closure: vec![PublishClaim {
+                    object_id: archive_id,
+                    object_type: engram_core::envelope::ObjectType::HeaderArchive as u8,
+                    wire_len: 10,
+                    wire_b3: [2; 32],
+                }],
+                support: vec![PublicationSupport {
+                    entry_pseudonym: [0x46; 16],
+                    object_id: archive_id,
+                }],
             },
             pub_id,
             device: [0x44; 16],
@@ -564,11 +631,18 @@ fn publish_closure_refusal_message_is_pinned() {
         12,
     )
     .unwrap();
+    let records = rows
+        .publication_declaration(&pub_id)
+        .unwrap()
+        .unwrap()
+        .page(0)
+        .unwrap();
     let error = process_publish(
         &mut rows,
         PublishRequest::HeadCasPage {
             pub_id,
-            object_ids: vec![manifest_id, archive_id],
+            cursor: 0,
+            records,
         },
         13,
     )
@@ -836,17 +910,30 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
         },
     );
     assert_eq!(status, 200, "v2 claim batch failed: {body}");
+    let declaration = PublicationDeclaration {
+        entries: vec![PublicationEntry {
+            entry_pseudonym: [0x79; 16],
+            disposition: PublicationDisposition::Captured,
+            object_count: 1,
+        }],
+        closure: vec![PublishClaim {
+            object_id: page_map_id,
+            object_type: ObjectType::PageMap as u8,
+            wire_len: page_map_wire.len() as u64,
+            wire_b3: *blake3::hash(&page_map_wire).as_bytes(),
+        }],
+        support: vec![PublicationSupport {
+            entry_pseudonym: [0x79; 16],
+            object_id: page_map_id,
+        }],
+    };
     let (status, body) = post_publish(
         &base_url,
         account_id,
         &publish_token,
         control_head,
         &PublishRequest::HeadCasBegin {
-            declaration: engram_core::client_ops::PublicationDeclaration {
-                entries: vec![],
-                closure: vec![],
-                support: vec![],
-            },
+            declaration: declaration.clone(),
             pub_id: v2_pub,
             device: pseudonym,
             rank: 1,
@@ -863,7 +950,8 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
         control_head,
         &PublishRequest::HeadCasPage {
             pub_id: v2_pub,
-            object_ids: vec![page_map_id, manifest_id],
+            cursor: 0,
+            records: declaration.page(0).unwrap(),
         },
     );
     assert_eq!(status, 200, "v2 R2 HEAD page failed: {body}");
@@ -929,17 +1017,6 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
             manifest_id: bad_size_id,
             expected_manifest_id: None,
             head_hash: [0x7f; 32],
-        },
-    );
-    assert_eq!(status, 200, "mismatch head begin failed: {body}");
-    let (status, body) = post_publish(
-        &base_url,
-        account_id,
-        &publish_token,
-        control_head,
-        &PublishRequest::HeadCasPage {
-            pub_id: mismatched_pub,
-            object_ids: vec![bad_size_id],
         },
     );
     assert_eq!(status, 409, "mismatched R2 HEAD was accepted: {body}");
@@ -1273,6 +1350,18 @@ fn publish_head_and_journal_guards_are_pinned() {
             manifest_id: [3; 16],
             head_hash: [4; 32],
         }),
+        Effect::InsertObject(ObjectRow {
+            object_id: [5; 16],
+            object_type: ObjectType::Manifest as u8,
+            state: ObjectState::Live,
+            wire_len: 1,
+            wire_b3: [0; 32],
+            upload_seq: 1,
+            refcount: 0,
+            unreferenced_since: None,
+            session_provenance: None,
+            claim_expiry: None,
+        }),
     ])
     .unwrap();
     assert_eq!(
@@ -1313,81 +1402,45 @@ fn publish_head_and_journal_guards_are_pinned() {
         10,
     )
     .unwrap();
-    for object_ids in [vec![], vec![[7; 16]; PUBLISH_BATCH_CAP + 1]] {
+    for records in [
+        vec![],
+        vec![
+            PublicationRecord::Entry(PublicationEntry {
+                entry_pseudonym: [7; 16],
+                disposition: PublicationDisposition::Captured,
+                object_count: 0,
+            });
+            PUBLISH_BATCH_CAP + 1
+        ],
+    ] {
         assert!(matches!(
             process_publish(
                 &mut rows,
                 PublishRequest::HeadCasPage {
                     pub_id: [1; 16],
-                    object_ids,
+                    cursor: 0,
+                    records,
                 },
                 10,
             ),
-            Err(RowsError::InvalidInput(message)) if message == "head page must contain 1..=256 objects"
+            Err(RowsError::InvalidInput(message)) if message == "head page must contain 1..=256 records"
         ));
     }
-    let at_cap_ids = (0..PUBLISH_BATCH_CAP)
-        .map(|index| [index as u8; 16])
-        .collect();
     assert_eq!(
         process_publish(
             &mut rows,
             PublishRequest::HeadCasPage {
                 pub_id: [1; 16],
-                object_ids: at_cap_ids,
+                cursor: 0,
+                records: vec![PublicationRecord::Entry(PublicationEntry {
+                    entry_pseudonym: [8; 16],
+                    disposition: PublicationDisposition::Skipped("absent".into()),
+                    object_count: 0,
+                })],
             },
             10,
         ),
-        Err(RowsError::Conflict("upload_unverified".into()))
-    );
-    rows.apply(&[
-        Effect::InsertObject(ObjectRow {
-            object_id: [9; 16],
-            object_type: ObjectType::Manifest as u8,
-            state: ObjectState::Live,
-            wire_len: 1,
-            wire_b3: [0; 32],
-            upload_seq: 1,
-            refcount: 0,
-            unreferenced_since: None,
-            session_provenance: None,
-            claim_expiry: None,
-        }),
-        Effect::InsertObject(ObjectRow {
-            object_id: [10; 16],
-            object_type: ObjectType::PageMap as u8,
-            state: ObjectState::Deleted,
-            wire_len: 1,
-            wire_b3: [0; 32],
-            upload_seq: 1,
-            refcount: 0,
-            unreferenced_since: None,
-            session_provenance: None,
-            claim_expiry: None,
-        }),
-    ])
-    .unwrap();
-    assert_eq!(
-        process_publish(
-            &mut rows,
-            PublishRequest::HeadCasPage {
-                pub_id: [1; 16],
-                object_ids: vec![[9; 16]],
-            },
-            10,
-        ),
-        Err(RowsError::InvalidInput("not a closure-member type".into()))
-    );
-    assert_eq!(
-        process_publish(
-            &mut rows,
-            PublishRequest::HeadCasPage {
-                pub_id: [1; 16],
-                object_ids: vec![[10; 16]],
-            },
-            10,
-        ),
-        Err(RowsError::Conflict("upload_unverified".into()))
+        Err(RowsError::Conflict("publication_page_mismatch".into()))
     );
     assert_eq!(
         process_publish(
@@ -1552,7 +1605,8 @@ fn publish_sql_enum_mappings_are_total_and_stable() {
     assert_eq!(task_kind_code(TaskKind::GenerationGc), 9);
     assert_eq!(task_kind_code(TaskKind::ReattestAbort), 10);
     assert_eq!(task_kind_code(TaskKind::HeadCas), 11);
-    assert_eq!(task_kind_code(TaskKind::Reattest), 12);
+    assert_eq!(task_kind_code(TaskKind::PublicationMaterialize), 12);
+    assert_eq!(task_kind_code(TaskKind::Reattest), 13);
 }
 
 #[test]
@@ -2036,6 +2090,20 @@ fn begin_stores_the_complete_declaration_and_refuses_manifest_support() {
             1,
         )
         .unwrap();
+        process_publish(
+            rows,
+            PublishRequest::ClaimBatch {
+                pub_id,
+                claims: vec![PublishClaim {
+                    object_id: [0xb4; 16],
+                    object_type: ObjectType::Manifest as u8,
+                    wire_len: 1,
+                    wire_b3: [0xba; 32],
+                }],
+            },
+            1,
+        )
+        .unwrap();
         let declaration = PublicationDeclaration {
             entries: vec![PublicationEntry {
                 entry_pseudonym: [0xb2; 16],
@@ -2304,8 +2372,12 @@ fn publication_deadline_is_visible_without_an_alarm_transition() {
         .unwrap();
         rows.apply(&[Effect::SetStagedSettlement(StagedRow {
             pub_id,
+            device: [0xd6; 16],
             rank: 1,
             manifest_id: [0xd5; 16],
+            head_hash: [0xd7; 32],
+            parent_manifest_id: None,
+            cursor: 0,
             staged_at: 3,
         })])
         .unwrap();

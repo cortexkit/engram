@@ -96,12 +96,33 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             return Some(Response::error("control_head_mismatch", 409));
         }
         let request = envelope.request;
-        if let rows_sql::PublishRequest::HeadCasPage { pub_id, object_ids } = &request {
-            let ids =
-                match rows_sql::IdSet::<{ rows_sql::PUBLISH_BATCH_CAP }>::new(object_ids.clone()) {
-                    Ok(ids) => ids,
-                    Err(error) => return Some(Response::error(error.to_string(), 400)),
-                };
+        let publication_uploads = match &request {
+            rows_sql::PublishRequest::HeadCasBegin {
+                pub_id,
+                manifest_id,
+                ..
+            } => Some((*pub_id, vec![*manifest_id])),
+            rows_sql::PublishRequest::HeadCasPage {
+                pub_id, records, ..
+            } => Some((
+                *pub_id,
+                records
+                    .iter()
+                    .filter_map(|record| match record {
+                        engram_core::client_ops::PublicationRecord::Object(claim) => {
+                            Some(claim.object_id)
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+            )),
+            _ => None,
+        };
+        if let Some((pub_id, object_ids)) = publication_uploads {
+            let ids = match rows_sql::IdSet::<{ rows_sql::PUBLISH_BATCH_CAP }>::new(object_ids) {
+                Ok(ids) => ids,
+                Err(error) => return Some(Response::error(error.to_string(), 400)),
+            };
             let objects = match rows.objects(&ids) {
                 Ok(objects) => objects,
                 Err(error) => return Some(Response::error(error.to_string(), 500)),
@@ -118,7 +139,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 if object.state == rows_sql::ObjectState::Live {
                     continue;
                 }
-                let Some(binding) = pending.filter(|binding| binding.pub_id == *pub_id) else {
+                let Some(binding) = pending.filter(|binding| binding.pub_id == pub_id) else {
                     return Some(Response::error("upload_unverified", 409));
                 };
                 match crate::objects::publication_head_matches(
