@@ -417,3 +417,178 @@ fn reservation_pin_path_refuses_a_non_closure_member_type() {
         ))
     );
 }
+
+#[test]
+fn publication_declaration_validates_exact_membership_and_multiplicity() {
+    use engram_core::client_ops::{
+        PublicationDeclaration, PublicationDisposition, PublicationEntry, PublicationSupport,
+        PublishClaim,
+    };
+    let entry = PublicationEntry {
+        entry_pseudonym: [1; 16],
+        disposition: PublicationDisposition::Captured,
+        object_count: 1,
+    };
+    let object = PublishClaim {
+        object_id: [2; 16],
+        object_type: 0,
+        wire_len: 100,
+        wire_b3: [3; 32],
+    };
+    let edge = PublicationSupport {
+        entry_pseudonym: entry.entry_pseudonym,
+        object_id: object.object_id,
+    };
+    let declaration = PublicationDeclaration {
+        entries: vec![entry.clone()],
+        closure: vec![object.clone()],
+        support: vec![edge.clone()],
+    };
+    assert_eq!(declaration.validate(), Ok(()));
+    let wire = serde_json::to_vec(&declaration).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<PublicationDeclaration>(&wire).unwrap(),
+        declaration
+    );
+    let mut shared = declaration.clone();
+    shared.entries.push(PublicationEntry {
+        entry_pseudonym: [4; 16],
+        ..entry.clone()
+    });
+    shared.support.push(PublicationSupport {
+        entry_pseudonym: [4; 16],
+        ..edge.clone()
+    });
+    assert_eq!(shared.validate(), Ok(()));
+
+    let mut bad = declaration.clone();
+    bad.entries.push(entry.clone());
+    assert_eq!(bad.validate(), Err("duplicate_publication_entry"));
+    let mut bad = declaration.clone();
+    bad.closure.push(object);
+    assert_eq!(bad.validate(), Err("duplicate_publication_object"));
+    let mut bad = declaration.clone();
+    bad.support.push(edge);
+    assert_eq!(bad.validate(), Err("duplicate_publication_support"));
+    let mut bad = declaration.clone();
+    bad.support[0].entry_pseudonym = [9; 16];
+    assert_eq!(bad.validate(), Err("publication_support_entry_missing"));
+    let mut bad = declaration.clone();
+    bad.support[0].object_id = [9; 16];
+    assert_eq!(bad.validate(), Err("publication_support_object_missing"));
+    let mut bad = declaration.clone();
+    bad.entries[0].disposition = PublicationDisposition::Skipped("capture_failed".into());
+    assert_eq!(bad.validate(), Err("publication_support_not_captured"));
+    let mut bad = declaration.clone();
+    bad.entries[0].disposition = PublicationDisposition::Excluded("device_local".into());
+    assert_eq!(bad.validate(), Err("publication_support_not_captured"));
+    let mut bad = declaration.clone();
+    bad.entries[0].object_count = 2;
+    assert_eq!(bad.validate(), Err("publication_entry_count_mismatch"));
+    let mut bad = declaration.clone();
+    bad.support.clear();
+    bad.entries[0].object_count = 0;
+    assert_eq!(bad.validate(), Err("publication_object_without_support"));
+}
+
+#[test]
+fn publication_declaration_caps_reject_before_graph_validation() {
+    use engram_core::client_ops::{
+        PublicationDeclaration, PublicationDisposition, PublicationEntry, PublicationSupport,
+        PublishClaim, PUBLICATION_ENTRY_CAP, PUBLICATION_OBJECT_CAP, PUBLICATION_SUPPORT_CAP,
+    };
+    let mut declaration = PublicationDeclaration {
+        entries: vec![],
+        closure: vec![],
+        support: vec![],
+    };
+    declaration.entries = vec![
+        PublicationEntry {
+            entry_pseudonym: [0; 16],
+            disposition: PublicationDisposition::Captured,
+            object_count: 0
+        };
+        PUBLICATION_ENTRY_CAP + 1
+    ];
+    assert_eq!(declaration.validate(), Err("publication_entry_cap"));
+    declaration.entries.clear();
+    declaration.closure = vec![
+        PublishClaim {
+            object_id: [0; 16],
+            object_type: 0,
+            wire_len: 0,
+            wire_b3: [0; 32]
+        };
+        PUBLICATION_OBJECT_CAP + 1
+    ];
+    assert_eq!(declaration.validate(), Err("publication_object_cap"));
+    declaration.closure.clear();
+    declaration.support = vec![
+        PublicationSupport {
+            entry_pseudonym: [0; 16],
+            object_id: [0; 16]
+        };
+        PUBLICATION_SUPPORT_CAP + 1
+    ];
+    assert_eq!(declaration.validate(), Err("publication_support_cap"));
+}
+
+#[test]
+fn publication_declaration_accepts_each_admission_boundary() {
+    use engram_core::client_ops::{
+        PublicationDeclaration, PublicationDisposition, PublicationEntry, PublicationSupport,
+        PublishClaim, PUBLICATION_ENTRY_CAP, PUBLICATION_OBJECT_CAP, PUBLICATION_SUPPORT_CAP,
+    };
+    assert_eq!(PUBLICATION_ENTRY_CAP, 4_096);
+    assert_eq!(PUBLICATION_OBJECT_CAP, 65_536);
+    assert_eq!(PUBLICATION_SUPPORT_CAP, 1_048_576);
+    let mut declaration = PublicationDeclaration {
+        entries: (0..4_096u128)
+            .map(|id| PublicationEntry {
+                entry_pseudonym: id.to_le_bytes(),
+                disposition: PublicationDisposition::Excluded("device_local".into()),
+                object_count: 0,
+            })
+            .collect(),
+        closure: vec![],
+        support: vec![],
+    };
+    assert_eq!(declaration.validate(), Ok(()));
+    declaration.entries = vec![PublicationEntry {
+        entry_pseudonym: [1; 16],
+        disposition: PublicationDisposition::Captured,
+        object_count: 65_536,
+    }];
+    declaration.closure = (0..65_536u128)
+        .map(|id| PublishClaim {
+            object_id: id.to_le_bytes(),
+            object_type: 0,
+            wire_len: 0,
+            wire_b3: [0; 32],
+        })
+        .collect();
+    declaration.support = declaration
+        .closure
+        .iter()
+        .map(|member| PublicationSupport {
+            entry_pseudonym: [1; 16],
+            object_id: member.object_id,
+        })
+        .collect();
+    assert_eq!(declaration.validate(), Ok(()));
+    for id in 2..=16u8 {
+        declaration.entries.push(PublicationEntry {
+            entry_pseudonym: [id; 16],
+            disposition: PublicationDisposition::Captured,
+            object_count: 65_536,
+        });
+        declaration
+            .support
+            .extend(declaration.closure.iter().map(|member| PublicationSupport {
+                entry_pseudonym: [id; 16],
+                object_id: member.object_id,
+            }));
+    }
+    assert_eq!(declaration.support.len(), 1_048_576);
+    assert_eq!(declaration.validate(), Ok(()));
+}

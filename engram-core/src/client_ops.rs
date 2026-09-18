@@ -31,6 +31,104 @@ pub struct PublishClaim {
     pub wire_b3: [u8; 32],
 }
 
+pub const PUBLICATION_ENTRY_CAP: usize = 4_096;
+pub const PUBLICATION_OBJECT_CAP: usize = 65_536;
+pub const PUBLICATION_SUPPORT_CAP: usize = 1 << 20;
+
+/// Capture metadata for one pseudonymous entry. Membership is declared separately
+/// so a page of support edges has a bound independent of an entry's object count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicationEntry {
+    pub entry_pseudonym: [u8; 16],
+    pub disposition: PublicationDisposition,
+    pub object_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
+pub enum PublicationDisposition {
+    Captured,
+    Skipped(String),
+    Excluded(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicationSupport {
+    pub entry_pseudonym: [u8; 16],
+    pub object_id: [u8; 16],
+}
+
+/// The complete immutable input to a staged publication. The signed request
+/// authenticates this declaration before any of its row effects are installed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicationDeclaration {
+    pub entries: Vec<PublicationEntry>,
+    pub closure: Vec<PublishClaim>,
+    pub support: Vec<PublicationSupport>,
+}
+
+impl PublicationDeclaration {
+    /// Validate cardinalities and the membership graph before accepting Begin.
+    /// Duplicate edges cannot inflate multiplicity, and every declared count must
+    /// agree with the immutable graph used later for retirement and rescue.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        if self.entries.len() > PUBLICATION_ENTRY_CAP {
+            return Err("publication_entry_cap");
+        }
+        if self.closure.len() > PUBLICATION_OBJECT_CAP {
+            return Err("publication_object_cap");
+        }
+        if self.support.len() > PUBLICATION_SUPPORT_CAP {
+            return Err("publication_support_cap");
+        }
+        let mut entries = BTreeMap::new();
+        for entry in &self.entries {
+            if entries
+                .insert(entry.entry_pseudonym, (entry, 0u64))
+                .is_some()
+            {
+                return Err("duplicate_publication_entry");
+            }
+        }
+        let mut objects = BTreeSet::new();
+        for member in &self.closure {
+            if !objects.insert(member.object_id) {
+                return Err("duplicate_publication_object");
+            }
+        }
+        let mut edges = BTreeSet::new();
+        let mut supported = BTreeSet::new();
+        for edge in &self.support {
+            if !edges.insert((edge.entry_pseudonym, edge.object_id)) {
+                return Err("duplicate_publication_support");
+            }
+            let Some((entry, count)) = entries.get_mut(&edge.entry_pseudonym) else {
+                return Err("publication_support_entry_missing");
+            };
+            if !objects.contains(&edge.object_id) {
+                return Err("publication_support_object_missing");
+            }
+            if !matches!(entry.disposition, PublicationDisposition::Captured) {
+                return Err("publication_support_not_captured");
+            }
+            *count += 1;
+            supported.insert(edge.object_id);
+        }
+        if entries
+            .values()
+            .any(|(entry, count)| entry.object_count != *count)
+        {
+            return Err("publication_entry_count_mismatch");
+        }
+        if supported != objects {
+            return Err("publication_object_without_support");
+        }
+        Ok(())
+    }
+}
+
 /// Closed request set for `POST /account/:id/publish`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
