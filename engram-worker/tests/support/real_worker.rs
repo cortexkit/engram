@@ -236,7 +236,11 @@ impl WorkerHarness {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| action(&self.persist_dir)));
         let restart = self.spawn_worker();
         match outcome {
-            Ok(result) => result.and(restart),
+            Ok(Ok(value)) => restart.map(|()| value),
+            Ok(Err(error)) => {
+                let _ = restart;
+                Err(error)
+            }
             Err(payload) => {
                 let _ = restart;
                 std::panic::resume_unwind(payload)
