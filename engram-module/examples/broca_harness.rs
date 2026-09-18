@@ -2302,6 +2302,11 @@ mod tests {
         for scenario in Scenario::all() {
             scenario.assert_terminal_contract().unwrap();
         }
+        let malformed_floor = r#"{"code":"batch_floor","retryAfterDoMs":0}"#;
+        assert_eq!(
+            session_writer::UploadError::from_status_body(429, malformed_floor),
+            session_writer::UploadError::Rejected(malformed_floor.into())
+        );
 
         assert_batch_floor_schedule();
         assert_retryable_terminal(Scenario::S2, true);
