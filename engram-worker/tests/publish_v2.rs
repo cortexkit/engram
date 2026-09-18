@@ -851,7 +851,7 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
     };
     let local_wire = envelope::seal(&[0x73; 32], &local_context, &[0x79; 24], &[0x7a; 32]).unwrap();
     let refused = client
-        .put_object(&hex(&local_id), &local_wire, None)
+        .put_object_with_domain(&hex(&local_id), &local_wire, None, Some("publish"))
         .unwrap();
     assert_eq!(refused.status, 403);
     assert_eq!(

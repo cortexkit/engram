@@ -9975,14 +9975,6 @@ fn log_cloud_quota(state: &EngramState) {
 /// rate. The cost is explicit: while capture is suppressed, no new data is
 /// protected. A dead upload can delay capture by at most three idle ticks (15
 /// minutes), and a continuously trickling upload by at most 144 ticks (12 hours).
-///
-/// Drain the newest snapshot first because publishing an older snapshot can
-/// also remove a newer snapshot that covers additional entries. This ordering
-/// preserves coverage, but it does not account for upload progress: after many
-/// objects have been confirmed, snapshots are no longer interchangeable. Keep
-/// capture gating tied to that progress; any future drain policy should consider
-/// confirmed progress rather than simply reversing the order.
-
 /// Publish at most one healthy staged generation, preferring the freshest
 /// snapshot while continuing past plans that delete themselves as unpublishable.
 /// Keeping the walk here makes the queue progress rule directly testable without

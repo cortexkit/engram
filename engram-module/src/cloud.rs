@@ -1450,7 +1450,8 @@ impl CloudTarget {
             || receipt.account_id != account_id
             || receipt.account_generation != u64::from(account_generation)
             || receipt.batch_seq != claim_seq
-            || receipt.claims_b3 != engram_core::client_ops::publish_claims_digest(&[claim.clone()])
+            || receipt.claims_b3
+                != engram_core::client_ops::publish_claims_digest(std::slice::from_ref(&claim))
         {
             return Err(CloudError::Http(
                 "session claim receipt does not match the requested tail".into(),

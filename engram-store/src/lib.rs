@@ -3936,7 +3936,9 @@ impl EngramStore {
                 return Err(EngramStoreError::Db(rusqlite::Error::InvalidQuery));
             }
             let roots = roots_wire
-                .chunks_exact(16)
+                .as_chunks::<16>()
+                .0
+                .iter()
                 .map(|root| {
                     let mut value = [0u8; 16];
                     value.copy_from_slice(root);

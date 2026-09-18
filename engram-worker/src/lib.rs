@@ -65,11 +65,11 @@ pub(crate) const CLAIM_DOMAIN_HEADER: &str = "x-engram-claim-domain";
 
 fn receipt_key_from_hex(value: &str) -> Option<[u8; 32]> {
     let value = value.trim();
-    if value.len() < 64 || value.len() % 2 != 0 {
+    if value.len() < 64 || !value.len().is_multiple_of(2) {
         return None;
     }
     let mut secret = Vec::with_capacity(value.len() / 2);
-    for pair in value.as_bytes().chunks_exact(2) {
+    for pair in value.as_bytes().as_chunks::<2>().0 {
         let high = (pair[0] as char).to_digit(16)?;
         let low = (pair[1] as char).to_digit(16)?;
         secret.push(((high << 4) | low) as u8);

@@ -182,6 +182,7 @@ impl ReservationToken {
 }
 
 impl ClaimReceipt {
+    #[allow(clippy::too_many_arguments)]
     pub fn sign(
         key: &[u8; 32],
         domain: ReceiptDomain,
