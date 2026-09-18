@@ -47,7 +47,7 @@ async fn do_mutation(
     account: &str,
     route: &str,
     payload: &serde_json::Value,
-) -> Result<std::result::Result<serde_json::Value, (u16, String)>> {
+) -> Result<std::result::Result<(serde_json::Value, Vec<(String, String)>), (u16, String)>> {
     let namespace = env.durable_object("ENGRAM_ACCOUNT")?;
     let stub = namespace.id_from_name(account)?.get_stub()?;
     let mut init = RequestInit::new();
@@ -59,7 +59,24 @@ async fn do_mutation(
     if status != 200 {
         return Ok(Err((status, response.text().await.unwrap_or_default())));
     }
-    Ok(Ok(response.json().await?))
+    let counters = [
+        crate::account_do::rows_sql::HEADER_ROWS_READ,
+        crate::account_do::rows_sql::HEADER_ROWS_WRITTEN,
+        crate::account_do::rows_sql::HEADER_PEAK_ROWS,
+        crate::account_do::rows_sql::HEADER_RESIDUAL_ROWS,
+        crate::account_do::rows_sql::HEADER_INSTANCE_NONCE,
+    ]
+    .into_iter()
+    .filter_map(|name| {
+        response
+            .headers()
+            .get(name)
+            .ok()
+            .flatten()
+            .map(|value| (name.to_owned(), value))
+    })
+    .collect();
+    Ok(Ok((response.json().await?, counters)))
 }
 
 fn bytes_match_binding(body: &[u8], object_type: u8, bytes: u64, wire_b3: &[u8; 32]) -> bool {
@@ -118,6 +135,12 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
         Ok(claims) => claims,
         Err(response) => return response,
     };
+    if !claims.is_worker_token() {
+        return Ok(Response::from_json(&serde_json::json!({
+            "code": "device_token_required"
+        }))?
+        .with_status(403));
+    }
     let account_hex = match auth::account_hex_from_sub(&claims.sub) {
         Some(hex) => hex,
         None => return Response::error("malformed account identity", 401),
@@ -128,6 +151,14 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
     if let Some(response) = crate::precheck_content_length(&req, crate::MAX_PUT_BYTES) {
         return response;
     }
+    let declared_length = match req
+        .headers()
+        .get("content-length")?
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        Some(length) => length,
+        None => return Response::error("content-length required", 411),
+    };
     let account_generation = match req
         .headers()
         .get("x-engram-generation")?
@@ -136,14 +167,11 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
         Some(generation) => generation,
         None => return Response::error("x-engram-generation required", 400),
     };
-    let pub_id = req.headers().get("x-engram-pub-id")?;
-    let attempt = req
+    let pub_id = req
         .headers()
-        .get("x-engram-attempt")?
-        .and_then(|value| value.parse::<u32>().ok());
-    if pub_id.is_some() != attempt.is_some() {
-        return Response::error("publication id and attempt must be supplied together", 400);
-    }
+        .get("x-engram-pub-id")?
+        .map(|value| parse_hex::<16>(&value))
+        .transpose()?;
     let session_ref = req
         .headers()
         .get("x-engram-session-ref")?
@@ -160,6 +188,9 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
     }
 
     let body = req.bytes().await?;
+    if body.len() as u64 != declared_length {
+        return Response::error("content-length does not match body", 400);
+    }
     let header = match engram_core::envelope::parse_header(&body) {
         Ok(header) => header,
         Err(_) => return Response::error("malformed object header", 400),
@@ -195,20 +226,19 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
     let body_len = body.len() as u64;
     let binding = serde_json::json!({
         "accountGeneration": account_generation,
-        "objectId": hex(&object_path.object_id),
+        "objectId": object_path.object_id,
         "pubId": pub_id,
-        "attempt": attempt.unwrap_or(0),
         "objectType": object_type,
         "bytes": body_len,
-        "wireB3": hex(&digest),
-        "nowDoMs": worker::Date::now().as_millis(),
-        "sessionRef": session_ref.map(|value| hex(&value)),
+        "wireB3": digest,
+        "sessionRef": session_ref,
         "claimSeq": claim_seq,
     });
-    let claim = match do_mutation(env, &account_hex, "put-claim", &binding).await? {
-        Ok(value) => value,
-        Err((status, message)) => return Response::error(message, status),
-    };
+    let (claim, counter_headers) =
+        match do_mutation(env, &account_hex, "put-admit", &binding).await? {
+            Ok(value) => value,
+            Err((status, message)) => return Response::error(message, status),
+        };
     let claim_state = claim["ok"].as_str().unwrap_or_default();
     let key = object_path.r2_key;
     let mut r2_class_b_ops: u64 = 0;
@@ -228,8 +258,7 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
         ]
         .into();
         if let Some(publication) = &pub_id {
-            metadata.insert("pub_id".to_string(), publication.clone());
-            metadata.insert("attempt".to_string(), attempt.unwrap().to_string());
+            metadata.insert("pub_id".to_string(), hex(publication));
         }
         let written = bucket(env)?
             .put(&key, body)
@@ -250,66 +279,24 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
         return Response::error("malformed claim response", 502);
     }
 
-    let mut finalize_binding = binding.clone();
-    if let serde_json::Value::Object(fields) = &mut finalize_binding {
-        fields.insert("workerRequests".to_string(), serde_json::Value::from(1u64));
-        fields.insert(
-            "r2ClassBOps".to_string(),
-            serde_json::Value::from(r2_class_b_ops),
-        );
+    if let Err(error) = crate::record_edge_meter(
+        env,
+        &account_hex,
+        crate::metering::MeterDelta {
+            worker_requests: 1,
+            r2_class_b_ops,
+            ..Default::default()
+        },
+    )
+    .await
+    {
+        console_error!("object PUT measurement skipped: {error}");
     }
-    match do_mutation(env, &account_hex, "put-finalize", &finalize_binding).await? {
-        Ok(_) => Response::ok("stored"),
-        Err((status, message)) => Response::error(message, status),
+    let mut response = Response::ok("stored")?;
+    for (name, value) in counter_headers {
+        response.headers_mut().set(&name, &value)?;
     }
-}
-
-pub async fn get_gc_plan(
-    req: Request,
-    env: &Env,
-    account_id: &str,
-    plan_digest: &str,
-) -> Result<Response> {
-    let claims = match auth::verify_request_jwt(&req, env).await {
-        Ok(claims) => claims,
-        Err(response) => return response,
-    };
-    let account_hex = match auth::account_hex_from_sub(&claims.sub) {
-        Some(hex) => hex,
-        None => return Response::error("malformed account identity", 401),
-    };
-    if account_hex != account_id {
-        return Response::error("account mismatch", 403);
-    }
-    if plan_digest.len() != 64 || !plan_digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Response::error("plan digest must be 64 hex chars", 400);
-    }
-    let key = format!("{account_id}/gc-plan/{plan_digest}");
-    match bucket(env)?.get(&key).execute().await? {
-        Some(object) => {
-            let body = object
-                .body()
-                .ok_or_else(|| Error::RustError("GC plan object has no body".into()))?
-                .bytes()
-                .await?;
-            if let Err(error) = crate::record_edge_meter(
-                env,
-                &account_hex,
-                crate::metering::MeterDelta {
-                    r2_class_b_ops: 1,
-                    worker_requests: 1,
-                    egress_bytes: body.len() as u64,
-                    ..Default::default()
-                },
-            )
-            .await
-            {
-                console_error!("GC plan GET measurement skipped: {error}");
-            }
-            Response::from_bytes(body)
-        }
-        None => Response::error("not found", 404),
-    }
+    Ok(response)
 }
 
 pub async fn get_object(req: Request, env: &Env, object_id: &str) -> Result<Response> {

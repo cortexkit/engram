@@ -140,7 +140,111 @@ fn page_map(id: u8, wire_len: u64) -> ObjectRow {
         upload_seq: u64::from(id),
         refcount: 1,
         unreferenced_since: Some(0),
+        session_provenance: None,
+        claim_expiry: None,
     }
+}
+
+struct PublicationFixture<'a> {
+    pub_id: [u8; 16],
+    device: [u8; 16],
+    rank: u64,
+    manifest_id: [u8; 16],
+    head_hash: [u8; 32],
+    expected: Option<[u8; 16]>,
+    entry: [u8; 16],
+    closure: &'a [ObjectRow],
+}
+
+fn publish_generation<S: AccountRows>(rows: &mut S, fixture: PublicationFixture<'_>) {
+    let PublicationFixture {
+        pub_id,
+        device,
+        rank,
+        manifest_id,
+        head_hash,
+        expected,
+        entry,
+        closure,
+    } = fixture;
+    let declaration = PublicationDeclaration {
+        entries: vec![PublicationEntry {
+            entry_pseudonym: entry,
+            disposition: PublicationDisposition::Captured,
+            object_count: closure.len() as u64,
+        }],
+        closure: closure
+            .iter()
+            .map(|row| PublishClaim {
+                object_id: row.object_id,
+                object_type: row.object_type,
+                wire_len: row.wire_len,
+                wire_b3: row.wire_b3,
+            })
+            .collect(),
+        support: closure
+            .iter()
+            .map(|row| PublicationSupport {
+                entry_pseudonym: entry,
+                object_id: row.object_id,
+            })
+            .collect(),
+    };
+    let mut claims = declaration.closure.clone();
+    claims.push(PublishClaim {
+        object_id: manifest_id,
+        object_type: engram_core::envelope::ObjectType::Manifest as u8,
+        wire_len: 0,
+        wire_b3: head_hash,
+    });
+    let reserved_bytes = claims.iter().map(|claim| claim.wire_len).sum();
+    process_publish(
+        rows,
+        PublishRequest::Reserve {
+            pub_id,
+            bytes: reserved_bytes,
+            expires_at: 1_000,
+        },
+        rank,
+    )
+    .unwrap();
+    process_publish(rows, PublishRequest::ClaimBatch { pub_id, claims }, rank).unwrap();
+    process_publish(
+        rows,
+        PublishRequest::HeadCasBegin {
+            pub_id,
+            device,
+            expected_manifest_id: expected,
+            rank,
+            manifest_id,
+            head_hash,
+            declaration: declaration.clone(),
+        },
+        rank,
+    )
+    .unwrap();
+    process_publish(
+        rows,
+        PublishRequest::HeadCasPage {
+            pub_id,
+            cursor: 0,
+            records: declaration.page(0).unwrap(),
+        },
+        rank,
+    )
+    .unwrap();
+    process_publish(
+        rows,
+        PublishRequest::HeadCasCommit {
+            pub_id,
+            device,
+            rank,
+            manifest_id,
+            head_hash,
+        },
+        rank,
+    )
+    .unwrap();
 }
 
 fn run_map_chain_schedule<S: AccountRows>(rows: &mut S) {
@@ -155,85 +259,37 @@ fn run_map_chain_schedule<S: AccountRows>(rows: &mut S) {
     let old_ids = [old_base.object_id, old_patch.object_id];
     let old_wire_bytes = old_base.wire_len + old_patch.wire_len;
     let total = old_wire_bytes + new_base.wire_len;
-    let mut setup = objects
-        .iter()
-        .cloned()
-        .map(Effect::InsertObject)
-        .collect::<Vec<_>>();
-    setup.extend([
-        Effect::InsertGeneration(GenerationRow {
+    rows.apply(&[Effect::UpdateRegisters(Registers {
+        quota_bytes: 100_000,
+        ..Registers::default()
+    })])
+    .unwrap();
+    publish_generation(
+        rows,
+        PublicationFixture {
+            pub_id: [0x31; 16],
             device,
             rank: 1,
             manifest_id: [20; 16],
-            commit_hash: [21; 32],
-            parent_manifest_id: None,
-            published_at: 1,
-            key_epoch: 1,
-            state: GenerationState::Retained,
-            retire_after: Some(2),
-        }),
-        Effect::InsertGenerationEntry(GenerationEntryRow {
-            device,
-            rank: 1,
-            entry_pseudonym: old_entry,
-            disposition: 0,
-            object_count: 2,
-            entry_state: EntryState::Retained,
-        }),
-        Effect::InsertGeneration(GenerationRow {
+            head_hash: [21; 32],
+            expected: None,
+            entry: old_entry,
+            closure: &[old_base.clone(), old_patch.clone()],
+        },
+    );
+    publish_generation(
+        rows,
+        PublicationFixture {
+            pub_id: [0x32; 16],
             device,
             rank: 2,
             manifest_id: [22; 16],
-            commit_hash: [23; 32],
-            parent_manifest_id: Some([20; 16]),
-            published_at: 2,
-            key_epoch: 1,
-            state: GenerationState::Retained,
-            retire_after: None,
-        }),
-        Effect::InsertGenerationEntry(GenerationEntryRow {
-            device,
-            rank: 2,
-            entry_pseudonym: new_entry,
-            disposition: 0,
-            object_count: 1,
-            entry_state: EntryState::Retained,
-        }),
-        Effect::UpdateRegisters(Registers {
-            used_bytes: total,
-            quota_bytes: 100_000,
-            current_rank: 2,
-        }),
-    ]);
-    for object in [&old_base, &old_patch] {
-        setup.push(Effect::InsertSupport(SupportRow {
-            device,
-            rank: 1,
-            object_id: object.object_id,
-            active_entries: 1,
-        }));
-        setup.push(Effect::InsertEntrySupport {
-            dev: device,
-            rank: 1,
-            entry: old_entry,
-            id: object.object_id,
-        });
-    }
-    setup.extend([
-        Effect::InsertSupport(SupportRow {
-            device,
-            rank: 2,
-            object_id: new_base.object_id,
-            active_entries: 1,
-        }),
-        Effect::InsertEntrySupport {
-            dev: device,
-            rank: 2,
+            head_hash: [23; 32],
+            expected: Some([20; 16]),
             entry: new_entry,
-            id: new_base.object_id,
+            closure: std::slice::from_ref(&new_base),
         },
-    ]);
-    rows.apply(&setup).unwrap();
+    );
     assert_quota_invariant(rows, &ids).unwrap();
 
     let mut checkpoints = vec![("new_base", rows.registers().unwrap().used_bytes)];
@@ -248,13 +304,35 @@ fn run_map_chain_schedule<S: AccountRows>(rows: &mut S) {
     checkpoints.push(("delete_execute", rows.registers().unwrap().used_bytes));
 
     let before_base_confirm = rows.registers().unwrap().used_bytes;
-    rows.apply(&confirm_delete(rows, old_base.object_id, 11).unwrap())
-        .unwrap();
+    rows.apply(
+        &confirm_delete(
+            rows,
+            &rows
+                .delete_claim(&old_base.object_id)
+                .unwrap()
+                .unwrap()
+                .token,
+            200_011,
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let after_base_confirm = rows.registers().unwrap().used_bytes;
     assert_eq!(before_base_confirm - after_base_confirm, old_base.wire_len);
     let before_patch_confirm = after_base_confirm;
-    rows.apply(&confirm_delete(rows, old_patch.object_id, 12).unwrap())
-        .unwrap();
+    rows.apply(
+        &confirm_delete(
+            rows,
+            &rows
+                .delete_claim(&old_patch.object_id)
+                .unwrap()
+                .unwrap()
+                .token,
+            200_012,
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let after_patch_confirm = rows.registers().unwrap().used_bytes;
     assert_eq!(
         before_patch_confirm - after_patch_confirm,
@@ -300,6 +378,14 @@ fn run_map_chain_schedule<S: AccountRows>(rows: &mut S) {
         ObjectState::Live
     );
     assert!(rows.generation(&device, 1).unwrap().is_none());
+    assert_eq!(
+        rows.object(&[20; 16]).unwrap().unwrap().state,
+        ObjectState::DeletePending
+    );
+    assert_eq!(
+        rows.object(&[22; 16]).unwrap().unwrap().state,
+        ObjectState::Live
+    );
     assert!(rows.generation(&device, 2).unwrap().is_some());
     assert_quota_invariant(rows, &ids).unwrap();
 }
@@ -308,6 +394,8 @@ fn run_random_reconstruction_sequences<S: AccountRows>(
     rows: &mut S,
     scenario_seed: u64,
 ) -> Vec<(u64, u64)> {
+    rows.apply(&[Effect::UpdateRegisters(Registers::default())])
+        .unwrap();
     let mut random = scenario_seed;
     let mut reconstruction = ReconstructionState::begin([]);
     let mut admitted_ids = Vec::new();
@@ -354,11 +442,14 @@ fn run_random_reconstruction_sequences<S: AccountRows>(
                     upload_seq: ordinal,
                     refcount: 0,
                     unreferenced_since: Some(step),
+                    session_provenance: None,
+                    claim_expiry: None,
                 }),
                 Effect::UpdateRegisters(Registers {
                     used_bytes,
                     quota_bytes: u64::MAX,
                     current_rank: 0,
+                    ..rows.registers().unwrap()
                 }),
             ])
             .unwrap();
@@ -377,8 +468,15 @@ fn run_random_reconstruction_sequences<S: AccountRows>(
             let index = random as usize % claimed.len();
             let object_id = claimed.swap_remove(index);
             let wire_len = rows.object(&object_id).unwrap().unwrap().wire_len;
-            rows.apply(&confirm_delete(rows, object_id, step + 100).unwrap())
-                .unwrap();
+            rows.apply(
+                &confirm_delete(
+                    rows,
+                    &rows.delete_claim(&object_id).unwrap().unwrap().token,
+                    step + 100,
+                )
+                .unwrap(),
+            )
+            .unwrap();
             used_bytes -= wire_len;
         } else if !claimable.is_empty() {
             let index = random as usize % claimable.len();

@@ -7,14 +7,9 @@
 //! migration; after that move, handlers call the pure decisions retained in `gateway.rs` and never
 //! hydrate an account-wide `Gateway`.
 //!
-//! `GatewayState` and `Gateway::load` cannot be removed while the non-publish v1 routes still
-//! compile. Their deletion is therefore part of the terminal row-backed cutover, together with
-//! these remaining production consumers: `engram-worker/src/sql_state.rs::load`,
-//! `engram-worker/src/sql_state.rs::migrate_v2`,
-//! `engram-worker/src/sql_state.rs::migrate_v3_schema`,
-//! `engram-worker/src/account_do.rs::EngramAccountDo::checkout_wide_gateway`,
-//! `engram-worker/src/account_do.rs::EngramAccountDo::load_wide_state`, and the non-publish arms of
-//! `engram-worker/src/account_do.rs::EngramAccountDo::handle_explicit_wide_op`.
+//! Once account state is accessed through keyed rows, the account-wide snapshot, its loader, and
+//! schema-hydration paths are removed. The v2 worker dispatches capability-specific route enums and
+//! reads only the keyed rows each operation declares.
 //!
 //! ## Sync
 //!
@@ -119,10 +114,9 @@
 //! | `Gateway::put_claim_with_session` | moved to `engram-core/src/cloud/session_v2.rs` |
 //! | `Gateway::abort_session_claim` | moved to `engram-core/src/cloud/session_v2.rs` |
 //!
-//! `Gateway::load` and `GatewayState` are deleted at the terminal step described above.  Generic
-//! dispatch (`Gateway::process` and `Gateway::process_with_seed`) is deleted with the final v1 route;
-//! it is not moved because v2 capabilities are separate route enums rather than one operation-byte
-//! multiplexer.
+//! After account state moves to keyed rows, the account-wide loader and snapshot are removed.
+//! Generic operation-byte dispatch is removed with the final v1 route rather than moved because v2
+//! capabilities use separate route enums.
 
 use engram_core::cloud::gateway::{
     is_closure_member_type, is_publication_object_type, verify_head_cas_fences,
@@ -299,121 +293,299 @@ fn publish_client_builder_uses_the_closed_named_operation_set() {
             wire_b3: [0x93; 32],
         }],
     };
-    let body =
-        engram_core::client_ops::publish_request(&engram_core::client_ops::PublishEnvelope {
-            control_head: [0x94; 32],
-            request,
-        })
-        .unwrap();
-    let decoded: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(decoded["control_head"], serde_json::json!(vec![0x94; 32]));
-    assert_eq!(decoded["op"], "claim_batch");
+    let envelope = engram_core::client_ops::PublishEnvelope {
+        control_head: [0x94; 32],
+        request: request.clone(),
+    };
+    let body = engram_core::client_ops::publish_request(&envelope).unwrap();
     assert_eq!(
-        decoded["claims"][0]["object_type"],
-        ObjectType::PageMap as u8
+        serde_json::from_slice::<engram_core::client_ops::PublishEnvelope>(&body).unwrap(),
+        envelope
+    );
+    assert_eq!(
+        request.signed_operation(),
+        engram_core::signed_req::Operation::ObjectReserve
     );
 }
 
 #[test]
-fn reservation_pin_path_refuses_a_non_closure_member_type() {
-    use ed25519_dalek::SigningKey;
-    use engram_core::cloud::gateway::{Gateway, GatewayHydration, GatewayOk, GatewayState};
-    use engram_core::control::{
-        bmk_commitment, record_hash, record_to_bytes, sign_record, RecordBody,
+fn publication_declaration_validates_exact_membership_and_multiplicity() {
+    use engram_core::client_ops::{
+        PublicationDeclaration, PublicationDisposition, PublicationEntry, PublicationSupport,
+        PublishClaim,
     };
+    let entry = PublicationEntry {
+        entry_pseudonym: [1; 16],
+        disposition: PublicationDisposition::Captured,
+        object_count: 1,
+    };
+    let object = PublishClaim {
+        object_id: [2; 16],
+        object_type: 0,
+        wire_len: 100,
+        wire_b3: [3; 32],
+    };
+    let edge = PublicationSupport {
+        entry_pseudonym: entry.entry_pseudonym,
+        object_id: object.object_id,
+    };
+    let declaration = PublicationDeclaration {
+        entries: vec![entry.clone()],
+        closure: vec![object.clone()],
+        support: vec![edge.clone()],
+    };
+    assert_eq!(declaration.validate(), Ok(()));
+    let wire = serde_json::to_vec(&declaration).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<PublicationDeclaration>(&wire).unwrap(),
+        declaration
+    );
+    let mut shared = declaration.clone();
+    shared.entries.push(PublicationEntry {
+        entry_pseudonym: [4; 16],
+        ..entry.clone()
+    });
+    shared.support.push(PublicationSupport {
+        entry_pseudonym: [4; 16],
+        ..edge.clone()
+    });
+    assert_eq!(shared.validate(), Ok(()));
 
-    let device = SigningKey::from_bytes(&[0x51; 32]);
-    let genesis = sign_record(
-        [0; 32],
-        0,
-        &device,
-        RecordBody::Genesis {
-            account_id: [0x52; 16],
-            keyset_id: [0x53; 16],
-            device_pseudonym: [0x54; 16],
-            recovery_authority_pubkey: SigningKey::from_bytes(&[0x55; 32])
-                .verifying_key()
-                .to_bytes(),
-            bmk_commitment: bmk_commitment(&[0x53; 16], 0, &[0x56; 32]),
-            wrapper_locator: [0x57; 32],
-            ts: 1,
+    let mut bad = declaration.clone();
+    bad.entries.push(entry.clone());
+    assert_eq!(bad.validate(), Err("duplicate_publication_entry"));
+    let mut bad = declaration.clone();
+    bad.closure.push(object);
+    assert_eq!(bad.validate(), Err("duplicate_publication_object"));
+    let mut bad = declaration.clone();
+    bad.support.push(edge);
+    assert_eq!(bad.validate(), Err("duplicate_publication_support"));
+    let mut bad = declaration.clone();
+    bad.support[0].entry_pseudonym = [9; 16];
+    assert_eq!(bad.validate(), Err("publication_support_entry_missing"));
+    let mut bad = declaration.clone();
+    bad.support[0].object_id = [9; 16];
+    assert_eq!(bad.validate(), Err("publication_support_object_missing"));
+    let mut bad = declaration.clone();
+    bad.entries[0].disposition = PublicationDisposition::Skipped("capture_failed".into());
+    assert_eq!(bad.validate(), Err("publication_support_not_captured"));
+    let mut bad = declaration.clone();
+    bad.entries[0].disposition = PublicationDisposition::Excluded("device_local".into());
+    assert_eq!(bad.validate(), Err("publication_support_not_captured"));
+    let mut bad = declaration.clone();
+    bad.entries[0].object_count = 2;
+    assert_eq!(bad.validate(), Err("publication_entry_count_mismatch"));
+    let mut bad = declaration.clone();
+    bad.support.clear();
+    bad.entries[0].object_count = 0;
+    assert_eq!(bad.validate(), Err("publication_object_without_support"));
+}
+
+#[test]
+fn publication_declaration_caps_reject_before_graph_validation() {
+    use engram_core::client_ops::{
+        PublicationDeclaration, PublicationDisposition, PublicationEntry, PublicationSupport,
+        PublishClaim, PUBLICATION_ENTRY_CAP, PUBLICATION_OBJECT_CAP, PUBLICATION_SUPPORT_CAP,
+    };
+    let mut declaration = PublicationDeclaration {
+        entries: vec![],
+        closure: vec![],
+        support: vec![],
+    };
+    declaration.entries = vec![
+        PublicationEntry {
+            entry_pseudonym: [0; 16],
+            disposition: PublicationDisposition::Captured,
+            object_count: 0
+        };
+        PUBLICATION_ENTRY_CAP + 1
+    ];
+    assert_eq!(declaration.validate(), Err("publication_entry_cap"));
+    declaration.entries.clear();
+    declaration.closure = vec![
+        PublishClaim {
+            object_id: [0; 16],
+            object_type: 0,
+            wire_len: 0,
+            wire_b3: [0; 32]
+        };
+        PUBLICATION_OBJECT_CAP + 1
+    ];
+    assert_eq!(declaration.validate(), Err("publication_object_cap"));
+    declaration.closure.clear();
+    declaration.support = vec![
+        PublicationSupport {
+            entry_pseudonym: [0; 16],
+            object_id: [0; 16]
+        };
+        PUBLICATION_SUPPORT_CAP + 1
+    ];
+    assert_eq!(declaration.validate(), Err("publication_support_cap"));
+}
+
+#[test]
+fn publication_declaration_accepts_each_admission_boundary() {
+    use engram_core::client_ops::{
+        PublicationDeclaration, PublicationDisposition, PublicationEntry, PublicationSupport,
+        PublishClaim, PUBLICATION_ENTRY_CAP, PUBLICATION_OBJECT_CAP, PUBLICATION_SUPPORT_CAP,
+    };
+    assert_eq!(PUBLICATION_ENTRY_CAP, 4_096);
+    assert_eq!(PUBLICATION_OBJECT_CAP, 65_536);
+    assert_eq!(PUBLICATION_SUPPORT_CAP, 1_048_576);
+    let mut declaration = PublicationDeclaration {
+        entries: (0..4_096u128)
+            .map(|id| PublicationEntry {
+                entry_pseudonym: id.to_le_bytes(),
+                disposition: PublicationDisposition::Excluded("device_local".into()),
+                object_count: 0,
+            })
+            .collect(),
+        closure: vec![],
+        support: vec![],
+    };
+    assert_eq!(declaration.validate(), Ok(()));
+    declaration.entries = vec![PublicationEntry {
+        entry_pseudonym: [1; 16],
+        disposition: PublicationDisposition::Captured,
+        object_count: 65_536,
+    }];
+    declaration.closure = (0..65_536u128)
+        .map(|id| PublishClaim {
+            object_id: id.to_le_bytes(),
+            object_type: 0,
+            wire_len: 0,
+            wire_b3: [0; 32],
+        })
+        .collect();
+    declaration.support = declaration
+        .closure
+        .iter()
+        .map(|member| PublicationSupport {
+            entry_pseudonym: [1; 16],
+            object_id: member.object_id,
+        })
+        .collect();
+    assert_eq!(declaration.validate(), Ok(()));
+    for id in 2..=16u8 {
+        declaration.entries.push(PublicationEntry {
+            entry_pseudonym: [id; 16],
+            disposition: PublicationDisposition::Captured,
+            object_count: 65_536,
+        });
+        declaration
+            .support
+            .extend(declaration.closure.iter().map(|member| PublicationSupport {
+                entry_pseudonym: [id; 16],
+                object_id: member.object_id,
+            }));
+    }
+    assert_eq!(declaration.support.len(), 1_048_576);
+    assert_eq!(declaration.validate(), Ok(()));
+}
+
+#[test]
+fn publication_pages_bind_exact_order_length_and_cursor() {
+    use engram_core::client_ops::{
+        PublicationDeclaration, PublicationDisposition, PublicationEntry, PublicationRecord,
+        PublicationSupport, PublishClaim,
+    };
+    let mut declaration = PublicationDeclaration {
+        entries: vec![PublicationEntry {
+            entry_pseudonym: [1; 16],
+            disposition: PublicationDisposition::Captured,
+            object_count: 256,
+        }],
+        closure: vec![],
+        support: vec![],
+    };
+    for id in 0..256u128 {
+        declaration.closure.push(PublishClaim {
+            object_id: id.to_le_bytes(),
+            object_type: 0,
+            wire_len: 12,
+            wire_b3: [2; 32],
+        });
+        declaration.support.push(PublicationSupport {
+            entry_pseudonym: [1; 16],
+            object_id: id.to_le_bytes(),
+        });
+    }
+    assert_eq!(declaration.validate(), Ok(()));
+    assert_eq!(declaration.len(), 513);
+    assert!(!declaration.is_empty());
+    let first = declaration.page(0).unwrap();
+    assert_eq!(first.len(), 256);
+    assert!(matches!(first[0], PublicationRecord::Entry(_)));
+    assert!(matches!(first[255], PublicationRecord::Object(_)));
+    assert_eq!(declaration.verify_page(0, &first), Ok(()));
+    let second = declaration.page(256).unwrap();
+    assert_eq!(second.len(), 256);
+    assert!(matches!(second[0], PublicationRecord::Object(_)));
+    assert!(matches!(second[1], PublicationRecord::Support(_)));
+    assert_eq!(declaration.verify_page(256, &second), Ok(()));
+    let last = declaration.page(512).unwrap();
+    assert_eq!(
+        last,
+        vec![PublicationRecord::Support(PublicationSupport {
+            entry_pseudonym: [1; 16],
+            object_id: 255u128.to_le_bytes()
+        })]
+    );
+    assert_eq!(declaration.verify_page(512, &last), Ok(()));
+    assert!(declaration.page(513).unwrap().is_empty());
+    assert_eq!(
+        declaration.verify_page(513, &[]),
+        Err("publication_page_mismatch")
+    );
+    assert_eq!(declaration.page(514), Err("invalid_publication_cursor"));
+    assert_eq!(
+        declaration.page(u64::MAX),
+        Err("invalid_publication_cursor")
+    );
+    assert_eq!(
+        declaration.verify_page(1, &first),
+        Err("publication_page_mismatch")
+    );
+    assert_eq!(
+        declaration.verify_page(0, &first[..255]),
+        Err("publication_page_mismatch")
+    );
+    let mut long = first.clone();
+    long.push(second[0].clone());
+    assert_eq!(
+        declaration.verify_page(0, &long),
+        Err("publication_page_mismatch")
+    );
+    let mut substitute = first.clone();
+    substitute[1] = second[0].clone();
+    assert_eq!(
+        declaration.verify_page(0, &substitute),
+        Err("publication_page_mismatch")
+    );
+    for sparse in [
+        PublicationDeclaration {
+            entries: declaration.entries.clone(),
+            closure: vec![],
+            support: vec![],
         },
-    );
-    let mut gateway = Gateway::load(GatewayState::from_hydration(GatewayHydration {
-        quota_bytes: 1 << 30,
-        ..Default::default()
-    }))
-    .unwrap();
-    let genesis_context = engram_core::client_ops::OpContext {
-        account_id: [0x52; 16],
-        control_head: [0; 32],
-        account_generation: 0,
-        expiry_do_ms: 10_000,
+        PublicationDeclaration {
+            entries: vec![],
+            closure: declaration.closure.clone(),
+            support: vec![],
+        },
+        PublicationDeclaration {
+            entries: vec![],
+            closure: vec![],
+            support: declaration.support.clone(),
+        },
+    ] {
+        assert!(!sparse.is_empty());
+    }
+    let empty = PublicationDeclaration {
+        entries: vec![],
+        closure: vec![],
+        support: vec![],
     };
-    let genesis_wire = engram_core::client_ops::genesis_create(
-        &device,
-        &genesis_context,
-        record_to_bytes(&genesis),
-        [0x58; 24],
-    );
-    assert!(matches!(
-        gateway.process(&genesis_wire, 100),
-        Ok(GatewayOk::GenesisCreated { .. })
-    ));
-
-    let control_head = record_hash(&genesis);
-    let context = engram_core::client_ops::OpContext {
-        account_id: [0x52; 16],
-        control_head,
-        account_generation: 0,
-        expiry_do_ms: 10_000,
-    };
-    let archive_id = [0x59; 16];
-    let first_pub = [0x5a; 16];
-    let reserve_archive = engram_core::client_ops::object_reserve(
-        &device,
-        &context,
-        first_pub,
-        0,
-        [0x5b; 32],
-        128,
-        &[],
-        &[archive_id],
-        [0x5c; 24],
-    );
-    assert_eq!(
-        gateway.process(&reserve_archive, 101),
-        Ok(GatewayOk::Reserved)
-    );
-    let archive_binding = UploadBinding {
-        pub_id: Some(first_pub),
-        attempt: 0,
-        object_type: ObjectType::HeaderArchive as u8,
-        bytes: 128,
-        wire_b3: [0x5d; 32],
-    };
-    gateway
-        .put_claim(0, archive_id, archive_binding.clone(), 102)
-        .unwrap();
-    gateway
-        .put_finalize(0, archive_id, &archive_binding, 103)
-        .unwrap();
-
-    let reserve_with_bad_pin = engram_core::client_ops::object_reserve(
-        &device,
-        &context,
-        [0x5e; 16],
-        0,
-        [0x5f; 32],
-        1,
-        &[archive_id],
-        &[],
-        [0x60; 24],
-    );
-    assert_eq!(
-        gateway.process(&reserve_with_bad_pin, 104),
-        Err(GatewayError::Precondition(
-            "reuse pin is not a closure-member type"
-        ))
-    );
+    assert!(empty.is_empty());
+    assert_eq!(empty.len(), 0);
 }

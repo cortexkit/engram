@@ -17,6 +17,8 @@ fn object(id: u8, wire_len: u64) -> ObjectRow {
         upload_seq: u64::from(id),
         refcount: 1,
         unreferenced_since: Some(0),
+        session_provenance: None,
+        claim_expiry: None,
     }
 }
 
@@ -35,6 +37,8 @@ fn retained_entry_rows(pin_expires_at: Option<u64>) -> MemRows {
             upload_seq: 1,
             refcount: 1,
             unreferenced_since: None,
+            session_provenance: None,
+            claim_expiry: None,
         }),
         Effect::InsertGeneration(GenerationRow {
             device,
@@ -93,11 +97,14 @@ fn delete_candidate(state: ObjectState, refcount: u64, unreferenced_since: Optio
             upload_seq: 1,
             refcount,
             unreferenced_since,
+            session_provenance: None,
+            claim_expiry: None,
         }),
         Effect::UpdateRegisters(Registers {
             used_bytes: 10,
             quota_bytes: 100,
             current_rank: 0,
+            ..Registers::default()
         }),
     ])
     .unwrap();
@@ -118,8 +125,12 @@ fn page_map_chain_retires_and_quota_moves_only_at_delete_confirm() {
     ])
     .unwrap();
     let total_wire = base.wire_len + patch_one.wire_len + patch_two.wire_len;
+    let mut manifest = object(20, 0);
+    manifest.object_type = engram_core::envelope::ObjectType::Manifest as u8;
+    manifest.refcount = 0;
     let mut rows = MemRows::new();
     rows.apply(&[
+        Effect::InsertObject(manifest.clone()),
         Effect::InsertObject(base.clone()),
         Effect::InsertObject(patch_one.clone()),
         Effect::InsertObject(patch_two.clone()),
@@ -164,6 +175,7 @@ fn page_map_chain_retires_and_quota_moves_only_at_delete_confirm() {
             used_bytes: total_wire,
             quota_bytes: 10_000,
             current_rank: 2,
+            ..Registers::default()
         }),
     ])
     .unwrap();
@@ -192,13 +204,20 @@ fn page_map_chain_retires_and_quota_moves_only_at_delete_confirm() {
     used_after_each_step.push(rows.registers().unwrap().used_bytes);
 
     for id in ids.iter() {
-        rows.apply(&confirm_delete(&rows, *id, 11).unwrap())
-            .unwrap();
+        rows.apply(
+            &confirm_delete(&rows, &rows.delete_claim(id).unwrap().unwrap().token, 11).unwrap(),
+        )
+        .unwrap();
     }
     used_after_each_step.push(rows.registers().unwrap().used_bytes);
     // Intent revoke also performs only external idempotent I/O.
     used_after_each_step.push(rows.registers().unwrap().used_bytes);
 
+    assert_eq!(
+        rows.object(&manifest.object_id).unwrap().unwrap().state,
+        ObjectState::Live,
+        "retiring every entry must not retire the generation manifest"
+    );
     rows.apply(&[
         Effect::UpdateEntryState {
             dev: device,
@@ -222,6 +241,15 @@ fn page_map_chain_retires_and_quota_moves_only_at_delete_confirm() {
         vec![total_wire, total_wire, total_wire, 0, 0, 0]
     );
     assert_eq!(rows.generation(&device, 1).unwrap(), None);
+    assert_eq!(
+        rows.object(&manifest.object_id).unwrap().unwrap().state,
+        ObjectState::DeletePending
+    );
+    assert!(rows
+        .object_generations(&manifest.object_id, None)
+        .unwrap()
+        .rows
+        .is_empty());
     for id in ids.iter() {
         assert_eq!(
             rows.object(id).unwrap().unwrap().state,
@@ -257,6 +285,7 @@ fn quota_and_reclamation_guards_cover_independent_refusal_arms() {
             used_bytes: 9,
             quota_bytes: 100,
             current_rank: 0,
+            ..Registers::default()
         })])
         .unwrap();
     assert!(assert_quota_invariant(&wrong_quota, &IdSet::new(vec![[41; 16]]).unwrap()).is_err());
@@ -292,11 +321,27 @@ fn quota_and_reclamation_guards_cover_independent_refusal_arms() {
         .apply(&[Effect::InsertDelete(DeleteRow {
             object_id: [41; 16],
             scheduled_at: 10,
+            token: engram_core::cloud::rows::DeleteToken {
+                object_id: [41; 16],
+                wire_b3: [0; 32],
+                account_generation: 0,
+                episode_seq: 1,
+            },
         })])
         .unwrap();
-    assert!(confirm_delete(&wrong_state, [41; 16], 11).is_err());
+    assert!(confirm_delete(
+        &wrong_state,
+        &wrong_state.delete_claim(&[41; 16]).unwrap().unwrap().token,
+        11
+    )
+    .is_err());
     let missing_token = delete_candidate(ObjectState::DeletePending, 0, Some(0));
-    assert!(confirm_delete(&missing_token, [41; 16], 11).is_err());
+    assert!(confirm_delete(
+        &missing_token,
+        &wrong_state.delete_claim(&[41; 16]).unwrap().unwrap().token,
+        11
+    )
+    .is_err());
 }
 
 #[test]
@@ -313,4 +358,140 @@ fn demotion_uses_strict_pin_expiry_and_decrements_support() {
             0
         );
     }
+}
+
+#[test]
+fn delete_episodes_reject_stale_reused_and_cross_account_tokens() {
+    let mut rows = delete_candidate(ObjectState::Live, 0, Some(0));
+    rows.apply(&claim_delete(&rows, [41; 16], 10).unwrap())
+        .unwrap();
+    let first = rows.delete_claim(&[41; 16]).unwrap().unwrap().token;
+    assert_eq!(first.episode_seq, 1);
+    assert!(claim_delete(&rows, [41; 16], 10).is_err());
+    let mut forged = first.clone();
+    forged.account_generation += 1;
+    assert!(confirm_delete(&rows, &forged, 11).is_err());
+    forged = first.clone();
+    forged.wire_b3[0] ^= 1;
+    assert!(confirm_delete(&rows, &forged, 11).is_err());
+    rows.apply(&confirm_delete(&rows, &first, 11).unwrap())
+        .unwrap();
+    assert!(confirm_delete(&rows, &first, 12).is_err());
+    rows.apply(&[
+        Effect::UpdateObjectState {
+            id: [41; 16],
+            state: ObjectState::Live,
+        },
+        Effect::UpdateRegisters(Registers {
+            used_bytes: 10,
+            ..rows.registers().unwrap()
+        }),
+    ])
+    .unwrap();
+    rows.apply(&claim_delete(&rows, [41; 16], 12).unwrap())
+        .unwrap();
+    let second = rows.delete_claim(&[41; 16]).unwrap().unwrap().token;
+    assert_eq!(second.episode_seq, 2);
+    assert!(confirm_delete(&rows, &first, 13).is_err());
+    assert!(confirm_delete(&rows, &second, 13).is_ok());
+}
+
+#[test]
+fn session_reclaim_respects_episode_boundary_and_shared_quota() {
+    use engram_core::cloud::rows::{session_claim, RowsError, SessionProvenance};
+    let mut rows = MemRows::new();
+    rows.apply(&[Effect::UpdateRegisters(Registers {
+        quota_bytes: 10,
+        ..Registers::default()
+    })])
+    .unwrap();
+    let mut claim = object(70, 10);
+    claim.session_provenance = Some(SessionProvenance {
+        session_ref: [1; 16],
+        claim_seq: 1,
+        first_seq: 1,
+        last_seq: 2,
+        account_generation: 0,
+        key_epoch: 1,
+    });
+    claim.claim_expiry = Some(100);
+    rows.apply(&session_claim(&rows, claim.clone(), 1).unwrap())
+        .unwrap();
+    let mut competing = claim.clone();
+    competing.object_id = [71; 16];
+    competing.session_provenance.as_mut().unwrap().session_ref = [2; 16];
+    assert!(
+        matches!(session_claim(&rows, competing, 1), Err(RowsError::Conflict(code)) if code == "quota_exceeded")
+    );
+    assert_eq!(rows.registers().unwrap().used_bytes, 10);
+    rows.apply(&[
+        Effect::UpdateObjectState {
+            id: claim.object_id,
+            state: ObjectState::DeletePending,
+        },
+        Effect::UpdateObjectUnreferencedSince {
+            id: claim.object_id,
+            at: Some(2),
+        },
+    ])
+    .unwrap();
+    rows.apply(&session_claim(&rows, claim.clone(), 3).unwrap())
+        .unwrap();
+    assert_eq!(
+        rows.object(&claim.object_id).unwrap().unwrap().state,
+        ObjectState::Claimed
+    );
+    assert_eq!(rows.registers().unwrap().used_bytes, 10);
+    rows.apply(&[
+        Effect::UpdateObjectState {
+            id: claim.object_id,
+            state: ObjectState::DeletePending,
+        },
+        Effect::UpdateObjectUnreferencedSince {
+            id: claim.object_id,
+            at: Some(4),
+        },
+    ])
+    .unwrap();
+    assert!(claim_delete(&rows, claim.object_id, 99).is_err());
+    rows.apply(&claim_delete(&rows, claim.object_id, 100).unwrap())
+        .unwrap();
+    let token = rows.delete_claim(&claim.object_id).unwrap().unwrap().token;
+    claim.claim_expiry = Some(200);
+    assert!(
+        matches!(session_claim(&rows, claim, 101), Err(RowsError::Conflict(code)) if code == "delete_pending_reuse")
+    );
+    assert!(confirm_delete(&rows, &token, 180_099).is_err());
+    rows.apply(&confirm_delete(&rows, &token, 180_100).unwrap())
+        .unwrap();
+    assert_eq!(rows.registers().unwrap().used_bytes, 0);
+}
+
+#[test]
+fn manifest_is_not_an_entry_reclamation_candidate() {
+    for state in [ObjectState::Live, ObjectState::ProtectedUnknown] {
+        let mut rows = MemRows::new();
+        let mut manifest = object(91, 10);
+        manifest.object_type = engram_core::envelope::ObjectType::Manifest as u8;
+        manifest.state = state;
+        manifest.refcount = 0;
+        rows.apply(&[Effect::InsertObject(manifest)]).unwrap();
+        assert_eq!(
+            claim_delete(&rows, [91; 16], 100),
+            Err(engram_core::cloud::rows::RowsError::Conflict(
+                "manifest_requires_generation_delete".into()
+            ))
+        );
+        assert_eq!(rows.object(&[91; 16]).unwrap().unwrap().state, state);
+        assert!(rows.delete_claim(&[91; 16]).unwrap().is_none());
+    }
+    let mut rows = MemRows::new();
+    let mut manifest = object(91, 10);
+    manifest.object_type = engram_core::envelope::ObjectType::Manifest as u8;
+    manifest.state = ObjectState::DeletePending;
+    manifest.refcount = 0;
+    rows.apply(&[Effect::InsertObject(manifest)]).unwrap();
+    rows.apply(&claim_delete(&rows, [91; 16], 100).unwrap())
+        .unwrap();
+    assert!(rows.delete_claim(&[91; 16]).unwrap().is_some());
 }

@@ -1,0 +1,161 @@
+use super::*;
+use rows_sql::{AccountRows, Effect, GenerationState, PinRow, RowsError};
+use serde::Deserialize;
+use worker::{Method, Request, Response, Result};
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+enum RestoreRequest {
+    #[serde(rename = "pin_set")]
+    Set {
+        pin_id: [u8; 16],
+        device: [u8; 16],
+        rank: u64,
+        expires_at: u64,
+    },
+    #[serde(rename = "pin_renew")]
+    Renew { pin_id: [u8; 16], expires_at: u64 },
+    #[serde(rename = "pin_release")]
+    Release { pin_id: [u8; 16] },
+}
+
+pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
+    req: &mut Request,
+    rows: &rows_sql::SqlRows<B>,
+    account_do: &EngramAccountDo,
+) -> Option<Result<Response>> {
+    if req.method() != Method::Post || !req.path().ends_with("/restore") {
+        return None;
+    }
+    let caller = req
+        .headers()
+        .get(crate::DEVICE_PSEUDONYM_HEADER)
+        .ok()
+        .flatten()
+        .and_then(|value| hex_to_array::<16>(&value));
+    if caller.is_none() {
+        return Some(typed_error(403, "device_token_required"));
+    }
+    let request = match req.json::<RestoreRequest>().await {
+        Ok(request) => request,
+        Err(_) => return Some(typed_error(400, "malformed_restore_request")),
+    };
+    let effects = match restore_effects(rows, request) {
+        Ok(effects) => effects,
+        Err(RowsError::Conflict(code) | RowsError::InvalidInput(code)) => {
+            return Some(typed_error(409, &code));
+        }
+        Err(RowsError::NotFound(code)) => return Some(typed_error(404, &code)),
+        Err(error) => return Some(Response::error(error.to_string(), 500)),
+    };
+    Some(match apply_effects(rows, account_do, effects).await {
+        Ok(()) => Response::from_json(&serde_json::json!({"applied": true})),
+        Err(error) => Response::error(error.to_string(), 500),
+    })
+}
+
+fn restore_effects(
+    rows: &impl AccountRows,
+    request: RestoreRequest,
+) -> std::result::Result<Vec<Effect>, RowsError> {
+    match request {
+        RestoreRequest::Set {
+            pin_id,
+            device,
+            rank,
+            expires_at,
+        } => {
+            if expires_at <= rows.request_time() {
+                return Err(RowsError::InvalidInput("pin_expired".into()));
+            }
+            let generation = rows
+                .generation(&device, rank)?
+                .ok_or_else(|| RowsError::NotFound("generation".into()))?;
+            if matches!(generation.state, GenerationState::Deleting(_)) {
+                return Err(RowsError::Conflict("generation_deleting".into()));
+            }
+            if let Some(existing) = rows.pin(&pin_id)? {
+                if existing.device != device || existing.rank != rank {
+                    return Err(RowsError::Conflict("pin_bound_differently".into()));
+                }
+            }
+            Ok(vec![Effect::InsertPin(PinRow {
+                pin_id,
+                device,
+                rank,
+                created_at: rows.request_time(),
+                expires_at,
+            })])
+        }
+        RestoreRequest::Renew { pin_id, expires_at } => {
+            if expires_at <= rows.request_time() {
+                return Err(RowsError::InvalidInput("pin_expired".into()));
+            }
+            let mut pin = rows
+                .pin(&pin_id)?
+                .ok_or_else(|| RowsError::NotFound("pin".into()))?;
+            if expires_at <= pin.expires_at {
+                return Err(RowsError::Conflict("pin_expiry_not_advanced".into()));
+            }
+            pin.expires_at = expires_at;
+            Ok(vec![Effect::InsertPin(pin)])
+        }
+        RestoreRequest::Release { pin_id } => {
+            rows.pin(&pin_id)?
+                .ok_or_else(|| RowsError::NotFound("pin".into()))?;
+            Ok(vec![Effect::DeletePin(pin_id)])
+        }
+    }
+}
+
+fn typed_error(status: u16, code: &str) -> Result<Response> {
+    Ok(Response::from_json(&serde_json::json!({"code": code}))?.with_status(status))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rows_sql::{AccountRows, Effect, GenerationRow, GenerationState, MemRows};
+    use super::{restore_effects, RestoreRequest};
+
+    #[test]
+    fn pin_set_renew_release_round_trips_rows() {
+        let mut rows = MemRows::new();
+        rows.set_request_time(10);
+        rows.apply(&[Effect::InsertGeneration(GenerationRow {
+            device: [1; 16],
+            rank: 1,
+            manifest_id: [2; 16],
+            commit_hash: [3; 32],
+            parent_manifest_id: None,
+            published_at: 1,
+            key_epoch: 0,
+            state: GenerationState::Retained,
+            retire_after: None,
+        })])
+        .unwrap();
+        let effects = restore_effects(
+            &rows,
+            RestoreRequest::Set {
+                pin_id: [4; 16],
+                device: [1; 16],
+                rank: 1,
+                expires_at: 20,
+            },
+        )
+        .unwrap();
+        rows.apply(&effects).unwrap();
+        let effects = restore_effects(
+            &rows,
+            RestoreRequest::Renew {
+                pin_id: [4; 16],
+                expires_at: 30,
+            },
+        )
+        .unwrap();
+        rows.apply(&effects).unwrap();
+        assert_eq!(rows.pin(&[4; 16]).unwrap().unwrap().expires_at, 30);
+        let effects = restore_effects(&rows, RestoreRequest::Release { pin_id: [4; 16] }).unwrap();
+        rows.apply(&effects).unwrap();
+        assert!(rows.pin(&[4; 16]).unwrap().is_none());
+    }
+}

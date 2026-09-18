@@ -7,7 +7,7 @@ use engram_core::cloud::reconstruction::{
     reclaim_after_reconstruction, unfreeze_reconstruction, DeleteIntent, ReconstructionError,
     SurvivingPayload,
 };
-use rows_sql::{ObjectId, Pseudonym};
+use rows_sql::{AccountRows, ObjectId, Pseudonym};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -24,7 +24,7 @@ enum ReclamationRequest {
         now_ms: u64,
     },
     DeleteExecute {
-        object_id: ObjectId,
+        token: engram_core::cloud::rows::DeleteToken,
         now_ms: u64,
     },
     GenerationDelete {
@@ -169,7 +169,13 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         ReclamationRequest::ReconstructionReclaim { object_id, now_ms } => {
             reclaim_after_reconstruction(rows, object_id, now_ms).map_err(reconstruction_rows_error)
         }
-        ReclamationRequest::DeleteExecute { object_id, now_ms } => {
+        ReclamationRequest::DeleteExecute { token, now_ms } => {
+            let effects = match prepare_delete_execute(rows, &token, now_ms) {
+                Ok(effects) => effects,
+                Err(rows_sql::RowsError::Conflict(code)) => return Some(typed_error(409, &code)),
+                Err(error) => return Some(typed_error(409, &error.to_string())),
+            };
+            let object_id = token.object_id;
             let account = req
                 .path()
                 .trim_matches('/')
@@ -186,7 +192,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 return Some(Err(error));
             }
             match bucket.head(&key).await {
-                Ok(None) => confirm_delete(rows, object_id, now_ms),
+                Ok(None) => Ok(effects),
                 Ok(Some(_)) => return Some(typed_error(409, "r2_delete_not_confirmed")),
                 Err(error) => return Some(Err(error)),
             }
@@ -197,10 +203,24 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Err(rows_sql::RowsError::Conflict(code)) => return Some(typed_error(409, &code)),
         Err(error) => return Some(typed_error(409, &error.to_string())),
     };
+    let delete_token = effects.iter().find_map(|effect| match effect {
+        rows_sql::Effect::InsertDelete(row) => Some(row.token.clone()),
+        _ => None,
+    });
     Some(match apply_effects(rows, account_do, effects).await {
-        Ok(()) => Response::from_json(&serde_json::json!({"applied":true})),
+        Ok(()) => {
+            Response::from_json(&serde_json::json!({"applied":true, "delete_token":delete_token}))
+        }
         Err(error) => Response::error(error.to_string(), 500),
     })
+}
+
+fn prepare_delete_execute(
+    rows: &impl AccountRows,
+    token: &engram_core::cloud::rows::DeleteToken,
+    now_ms: u64,
+) -> rows_sql::R<Vec<rows_sql::Effect>> {
+    confirm_delete(rows, token, now_ms)
 }
 
 fn typed_error(status: u16, code: &str) -> Result<Response> {
@@ -231,5 +251,62 @@ fn reconstruction_error(error: ReconstructionError) -> Result<Response> {
     match error {
         rows_sql::RowsError::Conflict(code) => typed_error(409, &code),
         other => Response::error(other.to_string(), 500),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engram_core::cloud::rows::{Effect, MemRows, ObjectRow, ObjectState, Registers};
+
+    #[test]
+    fn delete_execute_route_refuses_stale_and_reused_episode_tokens() {
+        let object_id = [7; 16];
+        let mut rows = MemRows::new();
+        rows.apply(&[
+            Effect::UpdateRegisters(Registers {
+                delete_episode_seq: 3,
+                used_bytes: 10,
+                quota_bytes: 100,
+                ..Registers::default()
+            }),
+            Effect::InsertObject(ObjectRow {
+                object_id,
+                object_type: engram_core::envelope::ObjectType::Chunk as u8,
+                state: ObjectState::DeletePending,
+                wire_len: 10,
+                wire_b3: [8; 32],
+                upload_seq: 0,
+                refcount: 0,
+                unreferenced_since: Some(1),
+                session_provenance: None,
+                claim_expiry: None,
+            }),
+        ])
+        .unwrap();
+        let claim = claim_delete(&rows, object_id, 2).unwrap();
+        let token = claim
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::InsertDelete(row) => Some(row.token.clone()),
+                _ => None,
+            })
+            .unwrap();
+        rows.apply(&claim).unwrap();
+
+        let mut stale = token.clone();
+        stale.episode_seq = stale.episode_seq.saturating_add(1);
+        assert_eq!(
+            prepare_delete_execute(&rows, &stale, 3),
+            Err(rows_sql::RowsError::Conflict(
+                "delete_token_mismatch".into()
+            ))
+        );
+        let confirmed = prepare_delete_execute(&rows, &token, 3).unwrap();
+        rows.apply(&confirmed).unwrap();
+        assert!(matches!(
+            prepare_delete_execute(&rows, &token, 4),
+            Err(rows_sql::RowsError::Conflict(_))
+        ));
     }
 }

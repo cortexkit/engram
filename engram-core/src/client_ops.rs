@@ -31,6 +31,163 @@ pub struct PublishClaim {
     pub wire_b3: [u8; 32],
 }
 
+pub const PUBLICATION_ENTRY_CAP: usize = 4_096;
+pub const PUBLICATION_OBJECT_CAP: usize = 65_536;
+pub const PUBLICATION_SUPPORT_CAP: usize = 1 << 20;
+pub const PUBLICATION_PAGE_CAP: usize = 256;
+
+/// Capture metadata for one pseudonymous entry. Membership is declared separately
+/// so a page of support edges has a bound independent of an entry's object count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicationEntry {
+    pub entry_pseudonym: [u8; 16],
+    pub disposition: PublicationDisposition,
+    pub object_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
+pub enum PublicationDisposition {
+    Captured,
+    Skipped(String),
+    Excluded(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicationSupport {
+    pub entry_pseudonym: [u8; 16],
+    pub object_id: [u8; 16],
+}
+
+/// The complete immutable input to a staged publication. The signed request
+/// authenticates this declaration before any of its row effects are installed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicationDeclaration {
+    pub entries: Vec<PublicationEntry>,
+    pub closure: Vec<PublishClaim>,
+    pub support: Vec<PublicationSupport>,
+}
+
+/// Ordered row input carried by a settlement page. Entries precede objects,
+/// and objects precede support edges, so every edge's endpoints already exist
+/// when its page is installed under the staged generation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "row", rename_all = "snake_case")]
+pub enum PublicationRecord {
+    Entry(PublicationEntry),
+    Object(PublishClaim),
+    Support(PublicationSupport),
+}
+
+impl PublicationDeclaration {
+    pub fn len(&self) -> usize {
+        self.entries.len() + self.closure.len() + self.support.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.closure.is_empty() && self.support.is_empty()
+    }
+
+    /// Read the exact next slice without expanding the entire declaration into
+    /// a second record vector. The cursor counts records, not just object ids:
+    /// a high-multiplicity support graph therefore requires additional pages.
+    pub fn page(&self, cursor: u64) -> Result<Vec<PublicationRecord>, &'static str> {
+        let start = usize::try_from(cursor).map_err(|_| "invalid_publication_cursor")?;
+        if start > self.len() {
+            return Err("invalid_publication_cursor");
+        }
+        let end = start.saturating_add(PUBLICATION_PAGE_CAP).min(self.len());
+        Ok((start..end)
+            .map(|index| {
+                if index < self.entries.len() {
+                    PublicationRecord::Entry(self.entries[index].clone())
+                } else if index < self.entries.len() + self.closure.len() {
+                    PublicationRecord::Object(self.closure[index - self.entries.len()].clone())
+                } else {
+                    PublicationRecord::Support(
+                        self.support[index - self.entries.len() - self.closure.len()].clone(),
+                    )
+                }
+            })
+            .collect())
+    }
+
+    /// Require exactly the declaration's records at the requested cursor, with
+    /// no changes, omissions, or additions. To prevent skipping pages, the
+    /// caller must also atomically compare this cursor with stored progress.
+    pub fn verify_page(
+        &self,
+        cursor: u64,
+        records: &[PublicationRecord],
+    ) -> Result<(), &'static str> {
+        let expected = self.page(cursor)?;
+        if expected.is_empty() || expected != records {
+            return Err("publication_page_mismatch");
+        }
+        Ok(())
+    }
+
+    /// Validate cardinalities and the membership graph before accepting Begin.
+    /// Duplicate edges cannot inflate multiplicity, and every declared count must
+    /// agree with the immutable graph used later for retirement and rescue.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        if self.entries.len() > PUBLICATION_ENTRY_CAP {
+            return Err("publication_entry_cap");
+        }
+        if self.closure.len() > PUBLICATION_OBJECT_CAP {
+            return Err("publication_object_cap");
+        }
+        if self.support.len() > PUBLICATION_SUPPORT_CAP {
+            return Err("publication_support_cap");
+        }
+        let mut entries = BTreeMap::new();
+        for entry in &self.entries {
+            if entries
+                .insert(entry.entry_pseudonym, (entry, 0u64))
+                .is_some()
+            {
+                return Err("duplicate_publication_entry");
+            }
+        }
+        let mut objects = BTreeSet::new();
+        for member in &self.closure {
+            if !objects.insert(member.object_id) {
+                return Err("duplicate_publication_object");
+            }
+        }
+        let mut edges = BTreeSet::new();
+        let mut supported = BTreeSet::new();
+        for edge in &self.support {
+            if !edges.insert((edge.entry_pseudonym, edge.object_id)) {
+                return Err("duplicate_publication_support");
+            }
+            let Some((entry, count)) = entries.get_mut(&edge.entry_pseudonym) else {
+                return Err("publication_support_entry_missing");
+            };
+            if !objects.contains(&edge.object_id) {
+                return Err("publication_support_object_missing");
+            }
+            if !matches!(entry.disposition, PublicationDisposition::Captured) {
+                return Err("publication_support_not_captured");
+            }
+            *count += 1;
+            supported.insert(edge.object_id);
+        }
+        if entries
+            .values()
+            .any(|(entry, count)| entry.object_count != *count)
+        {
+            return Err("publication_entry_count_mismatch");
+        }
+        if supported != objects {
+            return Err("publication_object_without_support");
+        }
+        Ok(())
+    }
+}
+
 /// Closed request set for `POST /account/:id/publish`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -45,6 +202,7 @@ pub enum PublishRequest {
         claims: Vec<PublishClaim>,
     },
     HeadCasBegin {
+        declaration: PublicationDeclaration,
         pub_id: [u8; 16],
         device: [u8; 16],
         rank: u64,
@@ -54,7 +212,8 @@ pub enum PublishRequest {
     },
     HeadCasPage {
         pub_id: [u8; 16],
-        object_ids: Vec<[u8; 16]>,
+        cursor: u64,
+        records: Vec<PublicationRecord>,
     },
     HeadCasCommit {
         pub_id: [u8; 16],
@@ -72,6 +231,19 @@ pub enum PublishRequest {
     },
 }
 
+impl PublishRequest {
+    pub fn signed_operation(&self) -> Operation {
+        match self {
+            Self::Reserve { .. } => Operation::QuotaReserve,
+            Self::ClaimBatch { .. } => Operation::ObjectReserve,
+            Self::HeadCasBegin { .. } | Self::HeadCasPage { .. } | Self::HeadCasCommit { .. } => {
+                Operation::ManifestHeadCas
+            }
+            Self::JournalAppend { .. } => Operation::JournalIntentAppend,
+        }
+    }
+}
+
 /// A publication request bound to the exact account control head observed by
 /// the device that minted its short-lived Worker token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +256,34 @@ pub struct PublishEnvelope {
 /// Encode one exact-head-fenced request for the v2 publish capability route.
 pub fn publish_request(request: &PublishEnvelope) -> Result<Vec<u8>, serde_json::Error> {
     serde_json::to_vec(request)
+}
+
+/// Sign the canonical publication body using the shared request framing.
+/// The body contains the publication or journal identity, while the operation
+/// tag prevents replaying the same signature on a different route family.
+pub fn signed_publish_request(
+    key: &SigningKey,
+    ctx: &OpContext,
+    request: &PublishEnvelope,
+    nonce: [u8; 24],
+) -> Result<Vec<u8>, serde_json::Error> {
+    let idempotency_key = match &request.request {
+        PublishRequest::Reserve { pub_id, .. }
+        | PublishRequest::ClaimBatch { pub_id, .. }
+        | PublishRequest::HeadCasBegin { pub_id, .. }
+        | PublishRequest::HeadCasPage { pub_id, .. }
+        | PublishRequest::HeadCasCommit { pub_id, .. } => *pub_id,
+        PublishRequest::JournalAppend { device, .. } => *device,
+    };
+    Ok(build(
+        key,
+        ctx,
+        request.request.signed_operation(),
+        [0; 32],
+        publish_request(request)?,
+        idempotency_key,
+        nonce,
+    ))
 }
 
 fn assemble(req: &SignedReq, op_body: &[u8]) -> Vec<u8> {
@@ -803,133 +1003,81 @@ pub fn migration_exclude(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cloud::gateway::{
-        Gateway, GatewayHydration, GatewayOk, GatewayState, PutClaimOk, UploadBinding,
-    };
     use crate::control::{record_to_bytes, sign_record, RecordBody};
-    use crate::envelope::ObjectType;
+    use crate::signed_req::{req_from_bytes, Operation};
 
     fn key(seed: u8) -> SigningKey {
         SigningKey::from_bytes(&[seed; 32])
     }
 
-    /// The end-to-end client↔gateway proof: every builder's bytes are
-    /// accepted by the real gateway through publication and restore-pin
-    /// release; Worker claim/finalize is exercised at its pure boundary.
-    #[test]
-    fn full_lifecycle_through_builders() {
-        let d = key(1);
-        let recovery = key(9);
-        let genesis = sign_record(
-            [0; 32],
-            0,
-            &d,
-            RecordBody::Genesis {
-                account_id: [0xAA; 16],
-                keyset_id: [0xBB; 16],
-                device_pseudonym: [0x01; 16],
-                recovery_authority_pubkey: recovery.verifying_key().to_bytes(),
-                bmk_commitment: [0; 32],
-                wrapper_locator: [0xCC; 32],
-                ts: 1,
-            },
-        );
+    fn split(wire: &[u8]) -> (crate::signed_req::SignedReq, &[u8]) {
+        let request_len = u32::from_le_bytes(wire[..4].try_into().unwrap()) as usize;
+        let signed = req_from_bytes(&wire[4..4 + request_len]).unwrap();
+        (signed, &wire[4 + request_len..])
+    }
 
-        let state = GatewayState::from_hydration(GatewayHydration {
-            quota_bytes: 1 << 30,
-            ..Default::default()
-        });
-        let mut gw = Gateway::load(state).unwrap();
-        let mut ctx = OpContext {
-            account_id: [0xAA; 16],
+    #[test]
+    fn legacy_builders_keep_their_signed_operation_and_body_framing() {
+        let device = key(1);
+        let recovery = key(9);
+        let context = OpContext {
+            account_id: [0xaa; 16],
             control_head: [0; 32],
             account_generation: 0,
             expiry_do_ms: 120_000,
         };
-        let mut nonce_n = 0u8;
-        let mut nonce = || {
-            nonce_n += 1;
-            [nonce_n; 24]
-        };
-
-        // Genesis.
-        let body = genesis_create(&d, &ctx, record_to_bytes(&genesis), nonce());
-        let GatewayOk::GenesisCreated { head } = gw.process(&body, 100).unwrap() else {
-            panic!("genesis");
-        };
-        ctx.control_head = head;
-
-        // Roster add (device 2) through the control-append builder.
-        let d2 = key(2);
-        let add = sign_record(
-            head,
-            1,
-            &d,
-            RecordBody::RosterAdd {
-                new_pubkey: d2.verifying_key().to_bytes(),
-                device_pseudonym: [0x02; 16],
-                ts: 2,
+        let genesis = sign_record(
+            [0; 32],
+            0,
+            &device,
+            RecordBody::Genesis {
+                account_id: context.account_id,
+                keyset_id: [0xbb; 16],
+                device_pseudonym: [1; 16],
+                recovery_authority_pubkey: recovery.verifying_key().to_bytes(),
+                bmk_commitment: [0; 32],
+                wrapper_locator: [0xcc; 32],
+                ts: 1,
             },
         );
-        let body = control_append(&d, &ctx, record_to_bytes(&add), nonce());
-        let GatewayOk::ControlAppended { head, .. } = gw.process(&body, 100).unwrap() else {
-            panic!("append");
-        };
-        ctx.control_head = head;
+        let genesis_body = record_to_bytes(&genesis);
+        let wire = genesis_create(&device, &context, genesis_body.clone(), [1; 24]);
+        let (signed, body) = split(&wire);
+        assert_eq!(signed.operation, Operation::GenesisCreate);
+        assert_eq!(body, genesis_body);
 
-        // Reserve → Worker claim/finalize → head CAS.
-        let body = object_reserve(
-            &d,
-            &ctx,
+        let reserve = object_reserve(
+            &device,
+            &context,
             [0x10; 16],
             0,
             [0x77; 32],
             4096,
             &[],
             &[[0x20; 16]],
-            nonce(),
+            [2; 24],
         );
-        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::Reserved);
-        let binding = UploadBinding {
-            pub_id: Some([0x10; 16]),
-            attempt: 0,
-            object_type: ObjectType::Manifest as u8,
-            bytes: 4096,
-            wire_b3: [3; 32],
-        };
-        assert_eq!(
-            gw.put_claim(0, [0x20; 16], binding.clone(), 100).unwrap(),
-            PutClaimOk::Claimed
-        );
-        gw.put_finalize(0, [0x20; 16], &binding, 100).unwrap();
-        let new_head = WireRef {
+        assert_eq!(split(&reserve).0.operation, Operation::ObjectReserve);
+        let head = WireRef {
             object_id: [0x20; 16],
             commit_hash: [0x21; 32],
             key_epoch: 0,
             encoding_id: 1,
         };
-        let body = manifest_head_cas(
-            &d,
-            &ctx,
-            [0x01; 16],
-            [0x10; 16],
-            0,
-            None,
-            &new_head,
-            nonce(),
+        let cas = manifest_head_cas(
+            &device, &context, [1; 16], [0x10; 16], 0, None, &head, [3; 24],
         );
-        assert_eq!(gw.process(&body, 100).unwrap(), GatewayOk::HeadCasOk);
-
-        let pin_id = [0x44; 16];
-        let body = restore_pin_set(&d, &ctx, pin_id, 3_600_000, &[[0x20; 16]], nonce());
-        assert!(matches!(
-            gw.process(&body, 100),
-            Ok(GatewayOk::PinSet { .. })
-        ));
-        let body = restore_pin_release(&d, &ctx, pin_id, nonce());
-        assert!(matches!(
-            gw.process(&body, 100),
-            Ok(GatewayOk::PinReleased { .. })
-        ));
+        assert_eq!(split(&cas).0.operation, Operation::ManifestHeadCas);
+        let set = restore_pin_set(
+            &device,
+            &context,
+            [0x44; 16],
+            3_600_000,
+            &[[0x20; 16]],
+            [4; 24],
+        );
+        assert_eq!(split(&set).0.operation, Operation::RestorePin);
+        let release = restore_pin_release(&device, &context, [0x44; 16], [5; 24]);
+        assert_eq!(split(&release).0.operation, Operation::RestorePinRelease);
     }
 }

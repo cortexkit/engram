@@ -12,10 +12,28 @@ use rows_sql::AccountRows;
 use std::{cell::RefCell, rc::Rc};
 use worker::{Method, Request, Response, Result};
 
+#[path = "auth_routes.rs"]
+mod auth_routes;
+#[path = "lifecycle_routes.rs"]
+mod lifecycle_routes;
+#[path = "object_admission_routes.rs"]
+mod object_admission_routes;
+#[path = "purge_routes.rs"]
+mod purge_routes;
+#[path = "read_routes.rs"]
+mod read_routes;
 #[path = "reclamation_routes.rs"]
 mod reclamation_routes;
+#[path = "restore_routes.rs"]
+mod restore_routes;
+#[path = "roster_routes.rs"]
+mod roster_routes;
+#[path = "session_routes.rs"]
+mod session_routes;
 #[path = "sync_routes.rs"]
 mod sync_routes;
+#[path = "wrapper_row_routes.rs"]
+mod wrapper_row_routes;
 
 async fn apply_effects<B: rows_sql::SqlBackend + 'static>(
     rows: &rows_sql::SqlRows<B>,
@@ -59,6 +77,51 @@ async fn apply_effects<B: rows_sql::SqlBackend + 'static>(
     }
 }
 
+async fn apply_session_claim<B: rows_sql::SqlBackend + 'static>(
+    rows: &rows_sql::SqlRows<B>,
+    account_do: &EngramAccountDo,
+    claim: rows_sql::ObjectRow,
+    now: u64,
+) -> std::result::Result<(), rows_sql::RowsError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let outcome = Rc::new(RefCell::new(None));
+        let transaction_outcome = Rc::clone(&outcome);
+        let mut write_rows = rows.fork();
+        let transaction = account_do
+            .state
+            .storage()
+            .transaction(move |_txn| async move {
+                let result = rows_sql::session_claim(&write_rows, claim, now)
+                    .and_then(|effects| write_rows.apply(&effects));
+                let refused = result.is_err();
+                *transaction_outcome.borrow_mut() = Some(result);
+                if refused {
+                    Err(worker::Error::RustError("session claim refused".into()))
+                } else {
+                    Ok(())
+                }
+            })
+            .await;
+        let captured = outcome.borrow_mut().take();
+        captured.unwrap_or_else(|| {
+            Err(rows_sql::RowsError::Storage(
+                transaction
+                    .err()
+                    .map(|error| error.to_string())
+                    .unwrap_or_else(|| "session claim transaction produced no outcome".into()),
+            ))
+        })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = account_do;
+        let mut write_rows = rows.fork();
+        let effects = rows_sql::session_claim(&write_rows, claim, now)?;
+        write_rows.apply(&effects)
+    }
+}
+
 /// Dispatch v2 routes while keeping every state row read behind `CountingSql`.
 pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     req: &mut Request,
@@ -66,6 +129,39 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     account_do: &EngramAccountDo,
 ) -> Option<Result<Response>> {
     let path = req.path();
+    if let Err(error) = rows.prepare_publish_schema() {
+        return Some(Response::error(
+            format!("v2 row storage unavailable: {error}"),
+            500,
+        ));
+    }
+    if let Some(response) = auth_routes::dispatch(req, rows, account_do).await {
+        return Some(response);
+    }
+    if let Some(response) = object_admission_routes::dispatch(req, rows).await {
+        return Some(response);
+    }
+    if let Some(response) = lifecycle_routes::dispatch(req, rows, account_do).await {
+        return Some(response);
+    }
+    if let Some(response) = roster_routes::dispatch(req, rows, account_do).await {
+        return Some(response);
+    }
+    if let Some(response) = restore_routes::dispatch(req, rows, account_do).await {
+        return Some(response);
+    }
+    if let Some(response) = session_routes::dispatch(req, rows, account_do).await {
+        return Some(response);
+    }
+    if let Some(response) = purge_routes::dispatch(req, rows, account_do).await {
+        return Some(response);
+    }
+    if let Some(response) = wrapper_row_routes::dispatch(req, rows, account_do).await {
+        return Some(response);
+    }
+    if let Some(response) = read_routes::dispatch(req, rows) {
+        return Some(response);
+    }
     if let Some(response) = sync_routes::dispatch(req, rows, account_do).await {
         return Some(response);
     }
@@ -91,12 +187,33 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             return Some(Response::error("control_head_mismatch", 409));
         }
         let request = envelope.request;
-        if let rows_sql::PublishRequest::HeadCasPage { pub_id, object_ids } = &request {
-            let ids =
-                match rows_sql::IdSet::<{ rows_sql::PUBLISH_BATCH_CAP }>::new(object_ids.clone()) {
-                    Ok(ids) => ids,
-                    Err(error) => return Some(Response::error(error.to_string(), 400)),
-                };
+        let publication_uploads = match &request {
+            rows_sql::PublishRequest::HeadCasBegin {
+                pub_id,
+                manifest_id,
+                ..
+            } => Some((*pub_id, vec![*manifest_id])),
+            rows_sql::PublishRequest::HeadCasPage {
+                pub_id, records, ..
+            } => Some((
+                *pub_id,
+                records
+                    .iter()
+                    .filter_map(|record| match record {
+                        engram_core::client_ops::PublicationRecord::Object(claim) => {
+                            Some(claim.object_id)
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+            )),
+            _ => None,
+        };
+        if let Some((pub_id, object_ids)) = publication_uploads {
+            let ids = match rows_sql::IdSet::<{ rows_sql::PUBLISH_BATCH_CAP }>::new(object_ids) {
+                Ok(ids) => ids,
+                Err(error) => return Some(Response::error(error.to_string(), 400)),
+            };
             let objects = match rows.objects(&ids) {
                 Ok(objects) => objects,
                 Err(error) => return Some(Response::error(error.to_string(), 500)),
@@ -113,7 +230,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 if object.state == rows_sql::ObjectState::Live {
                     continue;
                 }
-                let Some(binding) = pending.filter(|binding| binding.pub_id == *pub_id) else {
+                let Some(binding) = pending.filter(|binding| binding.pub_id == pub_id) else {
                     return Some(Response::error("upload_unverified", 409));
                 };
                 match crate::objects::publication_head_matches(
@@ -132,7 +249,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
                 }
             }
         }
-        let now = Date::now().as_millis();
+        let now = rows.request_time();
         #[cfg(target_arch = "wasm32")]
         let result = {
             let outcome = Rc::new(RefCell::new(None));
@@ -189,31 +306,58 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     if req.method() != Method::Get || !path.ends_with("/state") {
         return None;
     }
-    if account_do.rebuilding() {
-        return Some(account_do.rebuilding_response());
-    }
-
+    let registers = match rows.registers() {
+        Ok(registers) => registers,
+        Err(error) => return Some(Response::error(error.to_string(), 500)),
+    };
+    let roster = match rows.roster() {
+        Ok(roster) => roster,
+        Err(error) => return Some(Response::error(error.to_string(), 500)),
+    };
     let calling_device = req
         .headers()
         .get(crate::DEVICE_PSEUDONYM_HEADER)
         .ok()
         .flatten()
         .and_then(|value| hex_to_array::<16>(&value));
-    let sql = account_do.state.storage().sql();
-
-    match sql_state::read_account_state_with(&sql, rows.counting()) {
-        Ok(view) if view.reseed_inventory_pending => {
-            account_do.cache.mark_reconstructing();
-            let _ = account_do.state.storage().set_alarm(1000i64).await;
-            Some(account_do.rebuilding_response())
-        }
-        Ok(view) => {
-            let payload = account_state_payload(&view, calling_device);
-            Some(Response::from_json(&payload))
-        }
-        Err(error) => Some(Response::error(
-            format!("read account state failed: {error}"),
-            500,
-        )),
-    }
+    let calling_head = match calling_device {
+        Some(device) => match rows.head(&device) {
+            Ok(head) => head.map(|head| {
+                serde_json::json!({
+                    "device": hex(&head.device),
+                    "rank": head.rank,
+                    "manifest_id": hex(&head.manifest_id),
+                    "head_hash": hex(&head.head_hash),
+                })
+            }),
+            Err(error) => return Some(Response::error(error.to_string(), 500)),
+        },
+        None => None,
+    };
+    let state_counts = match rows.read_state_counts() {
+        Ok(Some(counts)) => counts,
+        Ok(None) => return Some(Response::error("state_counts_unavailable", 500)),
+        Err(error) => return Some(Response::error(error.to_string(), 500)),
+    };
+    let control_head = rows
+        .control_head()
+        .map(|head| hex(&head))
+        .unwrap_or_default();
+    let session_reseed_unacked = rows.session_reseed_unacked().unwrap_or(true);
+    let payload = serde_json::json!({
+        "account_generation": registers.account_generation,
+        "used_bytes": registers.used_bytes,
+        "quota_bytes": registers.quota_bytes,
+        "current_rank": registers.current_rank,
+        "purging": registers.purging,
+        "retention_keep_generations": registers.retention_keep_generations,
+        "retention_keep_days": registers.retention_keep_days,
+        "control_head": control_head,
+        "roster": roster.devices.iter().map(|device| hex(device)).collect::<Vec<_>>(),
+        "calling_device_head": calling_head,
+        "session_reseed_unacked": session_reseed_unacked,
+        "pending_deletion": state_counts["pending_deletion"],
+        "migration_pending_count": state_counts["migration_pending_count"],
+    });
+    Some(Response::from_json(&payload))
 }

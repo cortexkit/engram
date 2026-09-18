@@ -964,6 +964,12 @@ pub struct WorkerClient {
     nonce_counter: u64,
 }
 
+pub enum V2Credential {
+    AccountJwt,
+    WorkerToken,
+    None,
+}
+
 impl WorkerClient {
     fn new(base_url: String, account_jwt: String) -> Result<Self, String> {
         let http = Client::builder()
@@ -978,6 +984,140 @@ impl WorkerClient {
             worker_token: None,
             nonce_counter: 0,
         })
+    }
+
+    pub fn worker_token(&self) -> Option<&str> {
+        self.worker_token.as_deref()
+    }
+
+    pub fn post_v2_bytes(
+        &self,
+        account_id: [u8; 16],
+        route: &str,
+        body: Vec<u8>,
+        credential: V2Credential,
+    ) -> Result<HttpResponse, String> {
+        let request = self
+            .http
+            .post(format!(
+                "{}/a/{}/{}",
+                self.base_url,
+                hex(&account_id),
+                route.trim_start_matches('/')
+            ))
+            .header("content-type", "application/octet-stream")
+            .body(body);
+        self.send_with_v2_credential(request, credential)
+    }
+
+    pub fn post_v2_with_header(
+        &self,
+        account_id: [u8; 16],
+        route: &str,
+        body: &serde_json::Value,
+        credential: V2Credential,
+        name: &str,
+        value: &str,
+    ) -> Result<HttpResponse, String> {
+        let request = self
+            .http
+            .post(format!(
+                "{}/a/{}/{}",
+                self.base_url,
+                hex(&account_id),
+                route.trim_start_matches('/')
+            ))
+            .header("content-type", "application/json")
+            .header(name, value)
+            .body(body.to_string());
+        self.send_with_v2_credential(request, credential)
+    }
+
+    pub fn post_v2(
+        &self,
+        account_id: [u8; 16],
+        route: &str,
+        body: &serde_json::Value,
+        credential: V2Credential,
+    ) -> Result<HttpResponse, String> {
+        let request = self
+            .http
+            .post(format!(
+                "{}/a/{}/{}",
+                self.base_url,
+                hex(&account_id),
+                route.trim_start_matches('/')
+            ))
+            .header("content-type", "application/json")
+            .body(body.to_string());
+        self.send_with_v2_credential(request, credential)
+    }
+
+    pub fn delete_v2(
+        &self,
+        account_id: [u8; 16],
+        route: &str,
+        credential: V2Credential,
+    ) -> Result<HttpResponse, String> {
+        let request = self.http.delete(format!(
+            "{}/a/{}/{}",
+            self.base_url,
+            hex(&account_id),
+            route.trim_start_matches('/')
+        ));
+        self.send_with_v2_credential(request, credential)
+    }
+
+    pub fn get_v2_with_header(
+        &self,
+        account_id: [u8; 16],
+        route: &str,
+        credential: V2Credential,
+        name: &str,
+        value: &str,
+    ) -> Result<HttpResponse, String> {
+        let request = self
+            .http
+            .get(format!(
+                "{}/a/{}/{}",
+                self.base_url,
+                hex(&account_id),
+                route.trim_start_matches('/')
+            ))
+            .header(name, value);
+        self.send_with_v2_credential(request, credential)
+    }
+
+    pub fn get_v2(
+        &self,
+        account_id: [u8; 16],
+        route: &str,
+        credential: V2Credential,
+    ) -> Result<HttpResponse, String> {
+        let request = self.http.get(format!(
+            "{}/a/{}/{}",
+            self.base_url,
+            hex(&account_id),
+            route.trim_start_matches('/')
+        ));
+        self.send_with_v2_credential(request, credential)
+    }
+
+    fn send_with_v2_credential(
+        &self,
+        request: RequestBuilder,
+        credential: V2Credential,
+    ) -> Result<HttpResponse, String> {
+        let request = match credential {
+            V2Credential::AccountJwt => request.bearer_auth(&self.account_jwt),
+            V2Credential::WorkerToken => request.bearer_auth(
+                self.worker_token
+                    .as_deref()
+                    .ok_or_else(|| "worker token has not been minted".to_string())?,
+            ),
+            V2Credential::None => request,
+        };
+        self.send(request)
     }
 
     pub fn mint_worker_token(
@@ -1029,11 +1169,7 @@ impl WorkerClient {
     ) -> Result<HttpResponse, String> {
         self.send(
             self.http
-                .post(format!(
-                    "{}/account/{}/device-auth",
-                    self.base_url,
-                    hex(&account_id)
-                ))
+                .post(format!("{}/a/{}/auth", self.base_url, hex(&account_id)))
                 .body(body),
         )
     }
@@ -1129,14 +1265,13 @@ impl WorkerClient {
     }
 
     pub fn state(&self, account_id: [u8; 16]) -> Result<HttpResponse, String> {
-        self.send(self.authorized(
-            self.http.get(format!(
-                "{}/account/{}/state",
-                self.base_url,
-                hex(&account_id)
-            )),
-            false,
-        ))
+        self.send(
+            self.authorized(
+                self.http
+                    .get(format!("{}/a/{}/state", self.base_url, hex(&account_id))),
+                false,
+            ),
+        )
     }
 
     pub fn retain_test_row(&self, account_id: [u8; 16]) -> Result<HttpResponse, String> {
@@ -1238,6 +1373,30 @@ impl WorkerClient {
             )),
             false,
         ))
+    }
+
+    pub fn put_wrapper(
+        &self,
+        locator: &[u8; 32],
+        wire: &[u8],
+        credential: V2Credential,
+    ) -> Result<HttpResponse, String> {
+        let request = self
+            .http
+            .put(format!("{}/wrapper/{}", self.base_url, hex(locator)))
+            .body(wire.to_vec());
+        self.send_with_v2_credential(request, credential)
+    }
+
+    pub fn get_wrapper(
+        &self,
+        locator: &[u8; 32],
+        credential: V2Credential,
+    ) -> Result<HttpResponse, String> {
+        let request = self
+            .http
+            .get(format!("{}/wrapper/{}", self.base_url, hex(locator)));
+        self.send_with_v2_credential(request, credential)
     }
 
     pub fn put_object(
@@ -1434,6 +1593,34 @@ fn expire_reservation_in_local_do(
 ) -> Result<(), String> {
     let account_name = hex(&account_id);
     let (connection, file) = open_account_do(persist_dir, account_id)?;
+    let has_v2_reservations = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='v2_reservations')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        != 0;
+    if has_v2_reservations {
+        let updated = connection
+            .execute(
+                "UPDATE v2_reservations SET expires_at=0 WHERE pub_id=?1",
+                params![pub_id.to_vec()],
+            )
+            .map_err(|error| format!("expire v2 reservation in {}: {error}", file.display()))?;
+        connection
+            .execute("UPDATE v2_tasks SET deadline=0 WHERE kind=11", [])
+            .map_err(|error| {
+                format!("expire v2 publication task in {}: {error}", file.display())
+            })?;
+        return if updated == 1 {
+            Ok(())
+        } else {
+            Err(format!(
+                "expected exactly one local v2 reservation row in account {account_name}, updated {updated}"
+            ))
+        };
+    }
     let has_reservations = connection
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='reservations')",

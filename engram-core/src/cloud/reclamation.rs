@@ -142,15 +142,35 @@ pub fn claim_delete<S: AccountRows>(
     let object = rows
         .object(&object_id)?
         .ok_or_else(|| RowsError::NotFound("object".into()))?;
+    if rows.task(TaskKind::Freeze)?.is_some() {
+        return Err(RowsError::Conflict("reclamation_frozen".into()));
+    }
+    // A manifest belongs to its generation, not to an entry's support graph.
+    // Only generation deletion may nominate it by moving it to DeletePending.
+    if object.object_type == crate::envelope::ObjectType::Manifest as u8
+        && object.state != ObjectState::DeletePending
+    {
+        return Err(RowsError::Conflict(
+            "manifest_requires_generation_delete".into(),
+        ));
+    }
+    if rows.delete_claim(&object_id)?.is_some() {
+        return Err(RowsError::Conflict("delete_already_claimed".into()));
+    }
     if !matches!(
         object.state,
-        ObjectState::Live | ObjectState::ProtectedUnknown
+        ObjectState::Live | ObjectState::ProtectedUnknown | ObjectState::DeletePending
     ) || object.refcount != 0
         || object
             .unreferenced_since
             .is_none_or(|unreferenced| unreferenced > now_ms)
     {
         return Err(RowsError::Conflict("object_not_delete_candidate".into()));
+    }
+    if object.session_provenance.is_some()
+        && object.claim_expiry.is_none_or(|expiry| now_ms < expiry)
+    {
+        return Err(RowsError::Conflict("session_claim_unexpired".into()));
     }
     if !rows.open_holds_on(&object_id, None)?.rows.is_empty() {
         return Err(RowsError::Conflict("object_has_open_hold".into()));
@@ -160,7 +180,20 @@ pub fn claim_delete<S: AccountRows>(
             return Err(RowsError::Conflict("object_generation_pinned".into()));
         }
     }
+    let mut registers = rows.registers()?;
+    registers.delete_episode_seq = registers
+        .delete_episode_seq
+        .checked_add(1)
+        .filter(|seq| *seq <= i64::MAX as u64)
+        .ok_or_else(|| RowsError::Conflict("delete_episode_exhausted".into()))?;
+    let token = crate::cloud::rows::DeleteToken {
+        object_id,
+        wire_b3: object.wire_b3,
+        account_generation: registers.account_generation,
+        episode_seq: registers.delete_episode_seq,
+    };
     Ok(vec![
+        Effect::UpdateRegisters(registers),
         Effect::UpdateObjectState {
             id: object_id,
             state: ObjectState::DeletePending,
@@ -168,26 +201,51 @@ pub fn claim_delete<S: AccountRows>(
         Effect::InsertDelete(crate::cloud::rows::DeleteRow {
             object_id,
             scheduled_at: now_ms,
+            token,
         }),
     ])
 }
 
 pub fn confirm_delete<S: AccountRows>(
     rows: &S,
-    object_id: ObjectId,
+    token: &crate::cloud::rows::DeleteToken,
     now_ms: u64,
 ) -> Result<Vec<Effect>, RowsError> {
+    let object_id = token.object_id;
     let object = rows
         .object(&object_id)?
         .ok_or_else(|| RowsError::NotFound("object".into()))?;
     if object.state != ObjectState::DeletePending
-        || !rows
-            .pending_deletes(None)?
-            .rows
-            .iter()
-            .any(|row| row.object_id == object_id)
+        || rows
+            .delete_claim(&object_id)?
+            .is_none_or(|row| row.token != *token)
+        || object.wire_b3 != token.wire_b3
+        || rows.registers()?.account_generation != token.account_generation
     {
         return Err(RowsError::Conflict("delete_token_mismatch".into()));
+    }
+    if rows.task(TaskKind::Freeze)?.is_some() {
+        return Err(RowsError::Conflict("reclamation_frozen".into()));
+    }
+    if object
+        .claim_expiry
+        .is_some_and(|expiry| now_ms < expiry.saturating_add(180_000))
+    {
+        return Err(RowsError::Conflict("edge_upload_window_open".into()));
+    }
+    if object.refcount != 0 || !rows.open_holds_on(&object_id, None)?.rows.is_empty() {
+        return Err(RowsError::Conflict("object_regained_protection".into()));
+    }
+    let generations = rows.object_generations(&object_id, None)?;
+    if generations.next.is_some() {
+        return Err(RowsError::Conflict(
+            "delete_protection_page_required".into(),
+        ));
+    }
+    for (device, rank) in generations.rows {
+        if !rows.pins_on(&device, rank, None)?.rows.is_empty() {
+            return Err(RowsError::Conflict("object_generation_pinned".into()));
+        }
     }
     let mut registers = rows.registers()?;
     registers.used_bytes = registers
@@ -219,14 +277,42 @@ pub fn delete_generation<S: AccountRows>(
     if !matches!(generation.state, GenerationState::Deleting(_)) {
         return Err(RowsError::Conflict("generation_not_deleting".into()));
     }
-    let entries = rows.generation_entries(&device, rank, None)?.rows;
+    let entries = rows.generation_entries(&device, rank, None)?;
+    if entries.next.is_some() {
+        return Err(RowsError::Conflict(
+            "generation_entry_cleanup_page_required".into(),
+        ));
+    }
     if entries
+        .rows
         .iter()
         .any(|entry| !matches!(entry.entry_state, EntryState::Retired | EntryState::Lost))
     {
         return Err(RowsError::Conflict("generation_has_live_entries".into()));
     }
+    let closure = rows.closure_page(&device, rank, None)?;
+    if closure.next.is_some() {
+        return Err(RowsError::Conflict(
+            "generation_support_cleanup_page_required".into(),
+        ));
+    }
+    let support_ids = IdSet::<256>::new(closure.rows.clone())?;
+    if rows
+        .support(&device, rank, &support_ids)?
+        .iter()
+        .any(|support| support.active_entries != 0)
+    {
+        return Err(RowsError::Conflict("generation_has_active_support".into()));
+    }
+    let manifest = rows
+        .object(&generation.manifest_id)?
+        .ok_or_else(|| RowsError::NotFound("generation_manifest".into()))?;
+    if manifest.object_type != crate::envelope::ObjectType::Manifest as u8 {
+        return Err(RowsError::Conflict("generation_manifest_type".into()));
+    }
+
     let mut effects = entries
+        .rows
         .into_iter()
         .map(|entry| Effect::DeleteGenerationEntry {
             dev: device,
@@ -234,7 +320,22 @@ pub fn delete_generation<S: AccountRows>(
             entry: entry.entry_pseudonym,
         })
         .collect::<Vec<_>>();
-    effects.push(Effect::DeleteGeneration { dev: device, rank });
+    effects.extend(closure.rows.into_iter().map(|id| Effect::DeleteSupport {
+        dev: device,
+        rank,
+        id,
+    }));
+    effects.extend([
+        Effect::UpdateObjectState {
+            id: generation.manifest_id,
+            state: ObjectState::DeletePending,
+        },
+        Effect::UpdateObjectUnreferencedSince {
+            id: generation.manifest_id,
+            at: Some(rows.request_time()),
+        },
+        Effect::DeleteGeneration { dev: device, rank },
+    ]);
     Ok(effects)
 }
 

@@ -636,18 +636,6 @@ impl<B: SqlBackend> CountingSql<B> {
     }
 }
 
-impl<B: SqlBackend> crate::sql_state::StateReadSql for CountingSql<B> {
-    fn rows<T: serde::de::DeserializeOwned>(
-        &self,
-        sql: &str,
-        params: &[SqlParam],
-    ) -> worker::Result<Vec<T>> {
-        self.query_typed(sql, params)
-            .map(|rows| rows.into_iter().map(Tracked::into_inner).collect())
-            .map_err(|error| worker::Error::RustError(format!("statement `{sql}` failed: {error}")))
-    }
-}
-
 pub const PUBLISH_BATCH_CAP: usize = 256;
 pub const PUBLISH_RESERVE_ROWS_READ_MAX: u64 = 3;
 pub const PUBLISH_RESERVE_ROWS_WRITTEN_MAX: u64 = 2;
@@ -659,7 +647,10 @@ pub const PUBLISH_JOURNAL_ROWS_READ_MAX: u64 = 3;
 pub const PUBLISH_JOURNAL_ROWS_WRITTEN_MAX: u64 = 1;
 pub const PUBLISH_RESIDUAL_ROWS: u64 = 0;
 
-pub use engram_core::client_ops::{PublishClaim, PublishEnvelope, PublishRequest};
+pub use engram_core::client_ops::{
+    PublicationDeclaration, PublicationDisposition, PublicationEntry, PublicationRecord,
+    PublicationSupport, PublishClaim, PublishEnvelope, PublishRequest,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimClassification {
@@ -675,7 +666,9 @@ pub enum PublishReply {
         classifications: Vec<ClaimClassification>,
     },
     HeadCasBegun,
-    HeadCasPageReady,
+    HeadCasPageReady {
+        next_cursor: u64,
+    },
     HeadCasCommitted,
     JournalAppended,
 }
@@ -688,11 +681,72 @@ fn publish_invalid(message: impl Into<String>) -> RowsError {
     RowsError::InvalidInput(message.into())
 }
 
+/// Check the signed publication envelope against current account rows.
+/// The caller must perform this check and consume the returned nonce in the
+/// same transaction as settlement; a successful read alone does not reserve it.
+pub fn verify_signed_publish<S: AccountRows>(
+    rows: &S,
+    wire: &[u8],
+    account: &[u8; 16],
+    now: u64,
+) -> R<(engram_core::signed_req::SignedReq, PublishEnvelope)> {
+    use engram_core::signed_req::{req_from_bytes, verify_req_by_key};
+    let length: [u8; 4] = wire
+        .get(..4)
+        .and_then(|v| v.try_into().ok())
+        .ok_or_else(|| publish_invalid("malformed_signed_publish"))?;
+    let end = 4usize
+        .checked_add(u32::from_le_bytes(length) as usize)
+        .filter(|end| *end <= wire.len())
+        .ok_or_else(|| publish_invalid("malformed_signed_publish"))?;
+    let signed =
+        req_from_bytes(&wire[4..end]).ok_or_else(|| publish_invalid("malformed_signed_publish"))?;
+    let body = &wire[end..];
+    let envelope: PublishEnvelope =
+        serde_json::from_slice(body).map_err(|_| publish_invalid("malformed_publish_request"))?;
+    if signed.account_id != *account {
+        return Err(publish_conflict("account_mismatch"));
+    }
+    if signed.operation != envelope.request.signed_operation() || signed.resource_id != [0; 32] {
+        return Err(publish_conflict("publish_operation_mismatch"));
+    }
+    let current_head = rows.control_head()?;
+    if signed.control_head != current_head || envelope.control_head != current_head {
+        return Err(publish_conflict("control_head_mismatch"));
+    }
+    if signed.expiry_do_ms <= now {
+        return Err(publish_conflict("publish_request_expired"));
+    }
+    let generation = u32::try_from(rows.registers()?.account_generation)
+        .map_err(|_| publish_invalid("account_generation_overflow"))?;
+    verify_req_by_key(&signed, body, &signed.signer_pubkey, generation)
+        .map_err(|_| publish_conflict("invalid_publish_signature"))?;
+    let device = engram_core::cloud::sync::device_pseudonym(&signed.signer_pubkey);
+    if !rows.roster()?.devices.contains(&device) {
+        return Err(publish_conflict("device_not_enrolled"));
+    }
+    match &envelope.request {
+        PublishRequest::HeadCasBegin { device: owner, .. }
+        | PublishRequest::HeadCasCommit { device: owner, .. }
+        | PublishRequest::JournalAppend { device: owner, .. }
+            if *owner != device =>
+        {
+            return Err(publish_conflict("publish_device_mismatch"));
+        }
+        _ => {}
+    }
+    if rows.nonce_seen(&signed.nonce)? {
+        return Err(publish_conflict("publish_nonce_replayed"));
+    }
+    Ok((signed, envelope))
+}
+
 pub fn process_publish<S: AccountRows>(
     rows: &mut S,
     request: PublishRequest,
     now: u64,
 ) -> R<PublishReply> {
+    rows.set_request_time(now);
     match request {
         PublishRequest::Reserve {
             pub_id,
@@ -782,6 +836,15 @@ pub fn process_publish<S: AccountRows>(
                 }) {
                     return Err(publish_conflict("delete_pending_reuse"));
                 }
+                if object
+                    .as_ref()
+                    .is_some_and(|row| row.state == ObjectState::Claimed)
+                    && existing_pending
+                        .as_ref()
+                        .is_some_and(|binding| binding.pub_id != pub_id)
+                {
+                    return Err(publish_conflict("upload_not_yet_live"));
+                }
                 if object.is_some() || existing_pending.is_some() {
                     return Err(publish_conflict("object_id_bound_differently"));
                 }
@@ -789,6 +852,7 @@ pub fn process_publish<S: AccountRows>(
                     .checked_add(claim.wire_len)
                     .ok_or_else(|| publish_invalid("claim byte total overflow"))?;
                 let pending_row = PendingRow {
+                    in_closure: false,
                     pub_id,
                     object_id: claim.object_id,
                     object_type: claim.object_type,
@@ -805,6 +869,8 @@ pub fn process_publish<S: AccountRows>(
                     upload_seq: 0,
                     refcount: 0,
                     unreferenced_since: None,
+                    session_provenance: None,
+                    claim_expiry: Some(reservation.expires_at),
                 }));
                 effects.push(Effect::InsertPending(pending_row));
                 effects.push(Effect::InsertReservationHold(ReservationHoldRow {
@@ -832,12 +898,13 @@ pub fn process_publish<S: AccountRows>(
             Ok(PublishReply::Claimed { classifications })
         }
         PublishRequest::HeadCasBegin {
+            declaration,
             pub_id,
             device,
             rank,
             manifest_id,
             expected_manifest_id,
-            head_hash: _,
+            head_hash,
         } => {
             let reservation = rows
                 .reservation(&pub_id)?
@@ -848,59 +915,217 @@ pub fn process_publish<S: AccountRows>(
             if rows.head(&device)?.map(|head| head.manifest_id) != expected_manifest_id {
                 return Err(publish_conflict("head_cas_mismatch"));
             }
-            rows.apply(&[
-                Effect::SetStagedSettlement(StagedRow {
+            declaration.validate().map_err(publish_invalid)?;
+            if declaration.closure.iter().any(|member| {
+                member.object_id == manifest_id
+                    || member.object_type == engram_core::envelope::ObjectType::Manifest as u8
+            }) {
+                return Err(publish_invalid("publication_manifest_in_closure"));
+            }
+            if rows.publication_declaration(&pub_id)?.is_some() {
+                return Err(publish_conflict("publication_declaration_exists"));
+            }
+            if rows.generation(&device, rank)?.is_some() {
+                return Err(publish_conflict("generation_already_exists"));
+            }
+            let manifest = rows
+                .object(&manifest_id)?
+                .ok_or_else(|| publish_conflict("upload_unverified"))?;
+            if manifest.object_type != engram_core::envelope::ObjectType::Manifest as u8
+                || !matches!(manifest.state, ObjectState::Claimed | ObjectState::Live)
+            {
+                return Err(publish_conflict("manifest_unverified"));
+            }
+            let manifest_binding = rows
+                .pending_bindings(&IdSet::new(vec![manifest_id])?)?
+                .pop()
+                .flatten();
+            let mut effects = Vec::new();
+            if manifest.state == ObjectState::Claimed {
+                let mut binding = manifest_binding
+                    .filter(|binding| binding.pub_id == pub_id)
+                    .ok_or_else(|| publish_conflict("upload_unverified"))?;
+                binding.in_closure = true;
+                effects.push(Effect::InsertPending(binding));
+            }
+            effects.extend([
+                Effect::InsertPublicationDeclaration {
                     pub_id,
+                    declaration,
+                },
+                Effect::InsertGeneration(GenerationRow {
+                    device,
                     rank,
                     manifest_id,
+                    commit_hash: head_hash,
+                    parent_manifest_id: expected_manifest_id,
+                    published_at: now,
+                    key_epoch: 0,
+                    state: GenerationState::Staged,
+                    retire_after: None,
+                }),
+                Effect::SetStagedSettlement(StagedRow {
+                    pub_id,
+                    device,
+                    rank,
+                    manifest_id,
+                    head_hash,
+                    parent_manifest_id: expected_manifest_id,
+                    cursor: 0,
                     staged_at: now,
                 }),
                 Effect::SetTask(TaskRow {
                     kind: TaskKind::HeadCas,
-                    cursor: None,
+                    cursor: Some(format!(
+                        "{}|0",
+                        engram_core::cloud::rows::object_cursor(&pub_id)
+                    )),
                     deadline: reservation.expires_at,
                 }),
-            ])?;
+            ]);
+            rows.apply(&effects)?;
             Ok(PublishReply::HeadCasBegun)
         }
-        PublishRequest::HeadCasPage { pub_id, object_ids } => {
-            if object_ids.is_empty() || object_ids.len() > PUBLISH_BATCH_CAP {
-                return Err(publish_invalid("head page must contain 1..=256 objects"));
+        PublishRequest::HeadCasPage {
+            pub_id,
+            cursor,
+            records,
+        } => {
+            if records.is_empty() || records.len() > PUBLISH_BATCH_CAP {
+                return Err(publish_invalid("head page must contain 1..=256 records"));
             }
-            let staged = rows
+            let mut staged = rows
                 .staged_settlement(&pub_id)?
                 .ok_or_else(|| publish_conflict("head_cas_not_begun"))?;
-            let ids = IdSet::<PUBLISH_BATCH_CAP>::new(object_ids)?;
+            if staged.cursor != cursor {
+                return Err(publish_conflict("publication_cursor_mismatch"));
+            }
+            let reservation = rows
+                .reservation(&pub_id)?
+                .ok_or_else(|| publish_conflict("reservation_missing"))?;
+            if reservation.state != ReservationState::Open || reservation.expires_at <= now {
+                return Err(publish_conflict("reservation_expired"));
+            }
+            let declaration = rows
+                .publication_declaration(&pub_id)?
+                .ok_or_else(|| publish_conflict("publication_declaration_missing"))?;
+            declaration
+                .verify_page(cursor, &records)
+                .map_err(publish_conflict)?;
+
+            let object_claims = records
+                .iter()
+                .filter_map(|record| match record {
+                    engram_core::client_ops::PublicationRecord::Object(claim) => {
+                        Some(claim.clone())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let ids = IdSet::<PUBLISH_BATCH_CAP>::new(
+                object_claims.iter().map(|claim| claim.object_id).collect(),
+            )?;
             let objects = rows.objects(&ids)?;
             let pending = rows.pending_bindings(&ids)?;
-            let mut effects = Vec::new();
-            for ((object_id, object), pending) in ids.iter().zip(objects).zip(pending) {
+            for ((claim, object), binding) in object_claims.iter().zip(objects).zip(pending) {
                 let object = object.ok_or_else(|| publish_conflict("upload_unverified"))?;
-                let is_manifest = *object_id == staged.manifest_id
-                    && object.object_type == engram_core::envelope::ObjectType::Manifest as u8;
-                if !is_manifest
-                    && !engram_core::cloud::gateway::is_closure_member_type(object.object_type)
-                {
+                if !engram_core::cloud::gateway::is_closure_member_type(object.object_type) {
                     return Err(publish_invalid("not a closure-member type"));
                 }
-                if object.state != ObjectState::Claimed && object.state != ObjectState::Live {
+                if object.object_type != claim.object_type
+                    || object.wire_len != claim.wire_len
+                    || object.wire_b3 != claim.wire_b3
+                    || !matches!(object.state, ObjectState::Claimed | ObjectState::Live)
+                {
                     return Err(publish_conflict("upload_unverified"));
                 }
-                if object.state == ObjectState::Claimed {
-                    if pending
+                if object.state == ObjectState::Claimed
+                    && binding
                         .as_ref()
                         .is_none_or(|binding| binding.pub_id != pub_id)
-                    {
-                        return Err(publish_conflict("upload_unverified"));
-                    }
-                    effects.push(Effect::UpdateObjectState {
-                        id: *object_id,
-                        state: ObjectState::Live,
-                    });
+                {
+                    return Err(publish_conflict("upload_unverified"));
                 }
             }
+
+            let record_count = records.len() as u64;
+            let mut object_index = 0usize;
+            let mut effects = Vec::new();
+            for record in records {
+                match record {
+                    engram_core::client_ops::PublicationRecord::Entry(entry) => {
+                        let disposition = match entry.disposition {
+                            engram_core::client_ops::PublicationDisposition::Captured => 0,
+                            engram_core::client_ops::PublicationDisposition::Skipped(_) => 1,
+                            engram_core::client_ops::PublicationDisposition::Excluded(_) => 2,
+                        };
+                        effects.push(Effect::InsertGenerationEntry(GenerationEntryRow {
+                            device: staged.device,
+                            rank: staged.rank,
+                            entry_pseudonym: entry.entry_pseudonym,
+                            disposition,
+                            object_count: entry.object_count,
+                            entry_state: EntryState::Retained,
+                        }));
+                    }
+                    engram_core::client_ops::PublicationRecord::Object(claim) => {
+                        let object = &object_claims[object_index];
+                        debug_assert_eq!(object.object_id, claim.object_id);
+                        object_index += 1;
+                        if let Some(mut binding) = rows
+                            .pending_bindings(&IdSet::new(vec![claim.object_id])?)?
+                            .pop()
+                            .flatten()
+                        {
+                            binding.in_closure = true;
+                            effects.push(Effect::InsertPending(binding));
+                        }
+                        effects.push(Effect::InsertSupport(SupportRow {
+                            device: staged.device,
+                            rank: staged.rank,
+                            object_id: claim.object_id,
+                            active_entries: 0,
+                        }));
+                        effects.push(Effect::UpdateObjectRefcount {
+                            id: claim.object_id,
+                            delta: 1,
+                        });
+                        effects.push(Effect::UpdateObjectUnreferencedSince {
+                            id: claim.object_id,
+                            at: None,
+                        });
+                    }
+                    engram_core::client_ops::PublicationRecord::Support(edge) => {
+                        effects.push(Effect::InsertEntrySupport {
+                            dev: staged.device,
+                            rank: staged.rank,
+                            entry: edge.entry_pseudonym,
+                            id: edge.object_id,
+                        });
+                        effects.push(Effect::UpdateSupportActiveEntries {
+                            dev: staged.device,
+                            rank: staged.rank,
+                            id: edge.object_id,
+                            delta: 1,
+                        });
+                    }
+                }
+            }
+            staged.cursor = cursor + record_count;
+            effects.push(Effect::SetStagedSettlement(staged.clone()));
+            effects.push(Effect::SetTask(TaskRow {
+                kind: TaskKind::HeadCas,
+                cursor: Some(format!(
+                    "{}|{}",
+                    engram_core::cloud::rows::object_cursor(&pub_id),
+                    staged.cursor
+                )),
+                deadline: reservation.expires_at,
+            }));
             rows.apply(&effects)?;
-            Ok(PublishReply::HeadCasPageReady)
+            Ok(PublishReply::HeadCasPageReady {
+                next_cursor: staged.cursor,
+            })
         }
         PublishRequest::HeadCasCommit {
             pub_id,
@@ -912,7 +1137,11 @@ pub fn process_publish<S: AccountRows>(
             let staged = rows
                 .staged_settlement(&pub_id)?
                 .ok_or_else(|| publish_conflict("head_cas_not_begun"))?;
-            if staged.rank != rank || staged.manifest_id != manifest_id {
+            if staged.device != device
+                || staged.rank != rank
+                || staged.manifest_id != manifest_id
+                || staged.head_hash != head_hash
+            {
                 return Err(publish_conflict("head_cas_staging_mismatch"));
             }
             let reservation = rows
@@ -921,21 +1150,12 @@ pub fn process_publish<S: AccountRows>(
             if reservation.state != ReservationState::Open || reservation.expires_at <= now {
                 return Err(publish_conflict("reservation_expired"));
             }
-            let mut cursor = None;
-            loop {
-                let page = rows.reservation_claims(&pub_id, cursor)?;
-                for claim in &page.rows {
-                    let object = rows
-                        .object(&claim.object_id)?
-                        .ok_or_else(|| publish_conflict("upload_unverified"))?;
-                    if object.state != ObjectState::Live {
-                        return Err(publish_conflict("upload_unverified"));
-                    }
-                }
-                cursor = page.next;
-                if cursor.is_none() {
-                    break;
-                }
+            let declaration_len = rows
+                .publication_declaration(&pub_id)?
+                .ok_or_else(|| publish_conflict("publication_declaration_missing"))?
+                .len() as u64;
+            if staged.cursor != declaration_len {
+                return Err(publish_conflict("publication_incomplete"));
             }
             let mut registers = rows.registers()?;
             registers.used_bytes = registers
@@ -943,17 +1163,16 @@ pub fn process_publish<S: AccountRows>(
                 .checked_sub(reservation.unspent_allotment)
                 .ok_or_else(|| publish_invalid("quota accounting underflow"))?;
             registers.current_rank = registers.current_rank.max(rank);
-            let claims = rows.reservation_claims(&pub_id, None)?;
-            let mut effects = claims
-                .rows
-                .iter()
-                .map(|claim| Effect::RemovePending(claim.object_id))
-                .collect::<Vec<_>>();
-            effects.extend([
+            rows.apply(&[
                 Effect::UpdateReservation {
                     pub_id,
                     state: ReservationState::Committed,
                     unspent: 0,
+                },
+                Effect::UpdateGenerationState {
+                    dev: device,
+                    rank,
+                    state: GenerationState::Retained,
                 },
                 Effect::UpsertHead(HeadRow {
                     device,
@@ -964,9 +1183,14 @@ pub fn process_publish<S: AccountRows>(
                 Effect::RemoveReservationHolds(pub_id),
                 Effect::ClearStagedSettlement(pub_id),
                 Effect::ClearTask(TaskKind::HeadCas),
+                Effect::DeletePublicationDeclaration(pub_id),
+                Effect::SetTask(TaskRow {
+                    kind: TaskKind::PublicationMaterialize,
+                    cursor: Some(engram_core::cloud::rows::object_cursor(&pub_id)),
+                    deadline: now,
+                }),
                 Effect::UpdateRegisters(registers),
-            ]);
-            rows.apply(&effects)?;
+            ])?;
             Ok(PublishReply::HeadCasCommitted)
         }
         PublishRequest::JournalAppend {
@@ -1014,10 +1238,13 @@ struct V2ObjectSqlRow {
     upload_seq: i64,
     refcount: i64,
     unreferenced_since: Option<i64>,
+    session_provenance: Option<String>,
+    claim_expiry: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct V2PendingSqlRow {
+    in_closure: i64,
     #[serde(with = "serde_bytes")]
     pub_id: Vec<u8>,
     #[serde(with = "serde_bytes")]
@@ -1078,9 +1305,16 @@ struct V2JournalSqlRow {
 struct V2StagedSqlRow {
     #[serde(with = "serde_bytes")]
     pub_id: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    device: Vec<u8>,
     rank: i64,
     #[serde(with = "serde_bytes")]
     manifest_id: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    head_hash: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    parent_manifest_id: Option<Vec<u8>>,
+    cursor: i64,
     staged_at: i64,
 }
 
@@ -1092,10 +1326,20 @@ struct V2TaskSqlRow {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+struct V2StateCountsSqlRow {
+    pending_deletion: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct V2RegistersSqlRow {
+    account_generation: i64,
+    delete_episode_seq: i64,
     used_bytes: i64,
     quota_bytes: i64,
     current_rank: i64,
+    purging: i64,
+    retention_keep_generations: i64,
+    retention_keep_days: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1198,12 +1442,22 @@ struct V2DeleteSqlRow {
     #[serde(with = "serde_bytes")]
     object_id: Vec<u8>,
     scheduled_at: i64,
+    token: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct V2NonceSqlRow {
     #[serde(with = "serde_bytes")]
     nonce: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct V2WrapperSqlRow {
+    #[serde(with = "serde_bytes")]
+    locator: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    wire_b3: Vec<u8>,
+    wire_len: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1277,7 +1531,8 @@ pub(crate) const fn task_kind_code(value: TaskKind) -> i64 {
         TaskKind::GenerationGc => 9,
         TaskKind::ReattestAbort => 10,
         TaskKind::HeadCas => 11,
-        TaskKind::Reattest => 12,
+        TaskKind::PublicationMaterialize => 12,
+        TaskKind::Reattest => 13,
     }
 }
 
@@ -1358,7 +1613,7 @@ fn hex_cursor(bytes: &[u8]) -> String {
 fn cursor_blob<const N: usize>(cursor: Option<Cursor>) -> R<Option<[u8; N]>> {
     cursor
         .map(|value| {
-            if value.len() != N * 2 {
+            if value.len() != N * 2 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                 return Err(RowsError::InvalidInput("cursor has wrong length".into()));
             }
             let mut bytes = [0u8; N];
@@ -1392,12 +1647,21 @@ fn entry_state_columns(value: &EntryState) -> (i64, SqlParam, SqlParam) {
 
 /// SqlRows implementation of AccountRows trait holding CountingSql.
 pub struct SqlRows<B: SqlBackend> {
+    request_now: u64,
     counting: CountingSql<B>,
 }
 
 impl<B: SqlBackend> SqlRows<B> {
     pub fn new(counting: CountingSql<B>) -> Self {
-        Self { counting }
+        Self {
+            counting,
+            request_now: 0,
+        }
+    }
+
+    pub fn with_request_time(mut self, now: u64) -> Self {
+        self.request_now = now;
+        self
     }
 
     pub fn counting(&self) -> &CountingSql<B> {
@@ -1406,6 +1670,7 @@ impl<B: SqlBackend> SqlRows<B> {
 
     pub fn fork(&self) -> Self {
         Self {
+            request_now: self.request_now,
             counting: CountingSql::new(
                 Arc::clone(&self.counting.backend),
                 self.counting.counters.clone(),
@@ -1419,8 +1684,8 @@ impl<B: SqlBackend> SqlRows<B> {
 
     fn ensure_publish_schema(&self) -> R<()> {
         const SCHEMA: &[&str] = &[
-            "CREATE TABLE IF NOT EXISTS v2_objects (object_id BLOB PRIMARY KEY, object_type INTEGER NOT NULL, state INTEGER NOT NULL, wire_len INTEGER NOT NULL, wire_b3 BLOB NOT NULL, upload_seq INTEGER NOT NULL, refcount INTEGER NOT NULL, unreferenced_since INTEGER)",
-            "CREATE TABLE IF NOT EXISTS v2_pending (object_id BLOB PRIMARY KEY, pub_id BLOB NOT NULL, object_type INTEGER NOT NULL, wire_len INTEGER NOT NULL, wire_b3 BLOB NOT NULL, state INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_objects (object_id BLOB PRIMARY KEY, object_type INTEGER NOT NULL, state INTEGER NOT NULL, wire_len INTEGER NOT NULL, wire_b3 BLOB NOT NULL, upload_seq INTEGER NOT NULL, refcount INTEGER NOT NULL, unreferenced_since INTEGER, session_provenance TEXT, claim_expiry INTEGER)",
+            "CREATE TABLE IF NOT EXISTS v2_pending (object_id BLOB PRIMARY KEY, pub_id BLOB NOT NULL, object_type INTEGER NOT NULL, wire_len INTEGER NOT NULL, wire_b3 BLOB NOT NULL, state INTEGER NOT NULL, in_closure INTEGER NOT NULL)",
             "CREATE INDEX IF NOT EXISTS v2_pending_pub_id ON v2_pending(pub_id, object_id)",
             "CREATE TABLE IF NOT EXISTS v2_reservation_holds (pub_id BLOB NOT NULL, object_id BLOB NOT NULL, kind INTEGER NOT NULL, PRIMARY KEY(pub_id, object_id))",
             "CREATE TABLE IF NOT EXISTS v2_retired (object_id BLOB PRIMARY KEY, retired_at INTEGER NOT NULL)",
@@ -1428,9 +1693,10 @@ impl<B: SqlBackend> SqlRows<B> {
             "CREATE TABLE IF NOT EXISTS v2_reservations (pub_id BLOB PRIMARY KEY, state INTEGER NOT NULL, bytes INTEGER NOT NULL, unspent_allotment INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_heads (device BLOB PRIMARY KEY, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, head_hash BLOB NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_journal (device BLOB NOT NULL, seq INTEGER NOT NULL, object_id BLOB NOT NULL, kind INTEGER NOT NULL, body_hash BLOB NOT NULL, PRIMARY KEY(device, seq))",
-            "CREATE TABLE IF NOT EXISTS v2_staged_settlements (pub_id BLOB PRIMARY KEY, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, staged_at INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_publication_declarations (pub_id BLOB PRIMARY KEY, declaration TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_staged_settlements (pub_id BLOB PRIMARY KEY, device BLOB NOT NULL, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, head_hash BLOB NOT NULL, parent_manifest_id BLOB, cursor INTEGER NOT NULL, staged_at INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_tasks (kind INTEGER PRIMARY KEY, cursor TEXT, deadline INTEGER NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS v2_registers (id INTEGER PRIMARY KEY CHECK(id = 1), used_bytes INTEGER NOT NULL, quota_bytes INTEGER NOT NULL, current_rank INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_registers (id INTEGER PRIMARY KEY CHECK(id = 1), used_bytes INTEGER NOT NULL, quota_bytes INTEGER NOT NULL, current_rank INTEGER NOT NULL, account_generation INTEGER NOT NULL, delete_episode_seq INTEGER NOT NULL, purging INTEGER NOT NULL, retention_keep_generations INTEGER NOT NULL, retention_keep_days INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_generations (device BLOB NOT NULL, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, commit_hash BLOB NOT NULL, parent_manifest_id BLOB, published_at INTEGER NOT NULL, key_epoch INTEGER NOT NULL, state INTEGER NOT NULL, cursor TEXT, retire_after INTEGER, PRIMARY KEY(device, rank))",
             "CREATE INDEX IF NOT EXISTS v2_generations_manifest ON v2_generations(manifest_id, device, rank)",
             "CREATE TABLE IF NOT EXISTS v2_generation_entries (device BLOB NOT NULL, rank INTEGER NOT NULL, entry_pseudonym BLOB NOT NULL, disposition INTEGER NOT NULL, object_count INTEGER NOT NULL, entry_state INTEGER NOT NULL, state_at INTEGER, cursor TEXT, PRIMARY KEY(device, rank, entry_pseudonym))",
@@ -1440,13 +1706,16 @@ impl<B: SqlBackend> SqlRows<B> {
             "CREATE TABLE IF NOT EXISTS v2_nonces (nonce BLOB PRIMARY KEY, seen_at INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_rates (rate_key TEXT NOT NULL, timestamp INTEGER NOT NULL)",
             "CREATE INDEX IF NOT EXISTS v2_rates_key_time ON v2_rates(rate_key, timestamp)",
+            "CREATE TABLE IF NOT EXISTS v2_control_meta (id INTEGER PRIMARY KEY CHECK(id = 1), control_head BLOB NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_wrappers (locator BLOB PRIMARY KEY, wire_b3 BLOB NOT NULL, wire_len INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_control_chain (seq INTEGER PRIMARY KEY, wire BLOB NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_roster (device BLOB PRIMARY KEY)",
             "CREATE TABLE IF NOT EXISTS v2_session_meta (id INTEGER PRIMARY KEY CHECK(id = 1), reseed_unacked INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_session_watermarks (session_ref BLOB PRIMARY KEY, watermark INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_support (device BLOB NOT NULL, rank INTEGER NOT NULL, object_id BLOB NOT NULL, active_entries INTEGER NOT NULL, PRIMARY KEY(device, rank, object_id))",
             "CREATE INDEX IF NOT EXISTS v2_support_object ON v2_support(object_id, device, rank)",
             "CREATE TABLE IF NOT EXISTS v2_entry_support (device BLOB NOT NULL, rank INTEGER NOT NULL, entry_pseudonym BLOB NOT NULL, object_id BLOB NOT NULL, PRIMARY KEY(device, rank, entry_pseudonym, object_id))",
-            "CREATE TABLE IF NOT EXISTS v2_deletes (object_id BLOB PRIMARY KEY, scheduled_at INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_deletes (object_id BLOB PRIMARY KEY, scheduled_at INTEGER NOT NULL, token TEXT NOT NULL)",
         ];
         for statement in SCHEMA {
             self.counting
@@ -1457,6 +1726,31 @@ impl<B: SqlBackend> SqlRows<B> {
     }
 
     fn apply_publish_effect(&self, effect: &Effect) -> R<()> {
+        if let Effect::UpdateReservation {
+            pub_id,
+            state: ReservationState::Expired,
+            ..
+        } = effect
+        {
+            self.counting
+                .exec_direct(
+                    "DELETE FROM v2_publication_declarations WHERE pub_id=?",
+                    &[SqlParam::Blob(pub_id.to_vec())],
+                )
+                .map_err(RowsError::Storage)?;
+        }
+        if let Effect::DeleteGenerationEntry { dev, rank, entry } = effect {
+            self.counting
+                .exec_direct(
+                    "DELETE FROM v2_entry_support WHERE device=? AND rank=? AND entry_pseudonym=?",
+                    &[
+                        SqlParam::Blob(dev.to_vec()),
+                        SqlParam::Integer(*rank as i64),
+                        SqlParam::Blob(entry.to_vec()),
+                    ],
+                )
+                .map_err(RowsError::Storage)?;
+        }
         if let Effect::UpdateRoster(roster) = effect {
             self.counting
                 .exec_direct("DELETE FROM v2_roster", &[])
@@ -1473,12 +1767,12 @@ impl<B: SqlBackend> SqlRows<B> {
         }
         let (sql, params) = match effect {
             Effect::InsertObject(row) => (
-                "INSERT OR REPLACE INTO v2_objects (object_id,object_type,state,wire_len,wire_b3,upload_seq,refcount,unreferenced_since) VALUES (?,?,?,?,?,?,?,?)",
-                vec![SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.object_type as i64), SqlParam::Integer(object_state_code(row.state)), SqlParam::Integer(row.wire_len as i64), SqlParam::Blob(row.wire_b3.to_vec()), SqlParam::Integer(row.upload_seq as i64), SqlParam::Integer(row.refcount as i64), row.unreferenced_since.map_or(SqlParam::Null, |value| SqlParam::Integer(value as i64))],
+                "INSERT OR REPLACE INTO v2_objects (object_id,object_type,state,wire_len,wire_b3,upload_seq,refcount,unreferenced_since,session_provenance,claim_expiry) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                vec![SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.object_type as i64), SqlParam::Integer(object_state_code(row.state)), SqlParam::Integer(row.wire_len as i64), SqlParam::Blob(row.wire_b3.to_vec()), SqlParam::Integer(row.upload_seq as i64), SqlParam::Integer(row.refcount as i64), row.unreferenced_since.map_or(SqlParam::Null, |value| SqlParam::Integer(value as i64)), row.session_provenance.as_ref().map(|v| serde_json::to_string(v).map(SqlParam::Text)).transpose().map_err(|e| RowsError::Storage(e.to_string()))?.unwrap_or(SqlParam::Null), row.claim_expiry.map_or(SqlParam::Null, |v| SqlParam::Integer(v as i64))],
             ),
             Effect::InsertPending(row) => (
-                "INSERT OR REPLACE INTO v2_pending (pub_id,object_id,object_type,wire_len,wire_b3,state) VALUES (?,?,?,?,?,?)",
-                vec![SqlParam::Blob(row.pub_id.to_vec()), SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.object_type as i64), SqlParam::Integer(row.wire_len as i64), SqlParam::Blob(row.wire_b3.to_vec()), SqlParam::Integer(object_state_code(row.state))],
+                "INSERT OR REPLACE INTO v2_pending (pub_id,object_id,object_type,wire_len,wire_b3,state,in_closure) VALUES (?,?,?,?,?,?,?)",
+                vec![SqlParam::Blob(row.pub_id.to_vec()), SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.object_type as i64), SqlParam::Integer(row.wire_len as i64), SqlParam::Blob(row.wire_b3.to_vec()), SqlParam::Integer(object_state_code(row.state)), SqlParam::Integer(i64::from(row.in_closure))],
             ),
             Effect::RemovePending(id) => ("DELETE FROM v2_pending WHERE object_id=?", vec![SqlParam::Blob(id.to_vec())]),
             Effect::InsertReservationHold(row) => (
@@ -1512,44 +1806,146 @@ impl<B: SqlBackend> SqlRows<B> {
             Effect::UpdateReservation { pub_id, state, unspent } => ("UPDATE v2_reservations SET state=?,unspent_allotment=? WHERE pub_id=?", vec![SqlParam::Integer(reservation_state_code(*state)), SqlParam::Integer(*unspent as i64), SqlParam::Blob(pub_id.to_vec())]),
             Effect::UpsertHead(row) => ("INSERT OR REPLACE INTO v2_heads (device,rank,manifest_id,head_hash) VALUES (?,?,?,?)", vec![SqlParam::Blob(row.device.to_vec()), SqlParam::Integer(row.rank as i64), SqlParam::Blob(row.manifest_id.to_vec()), SqlParam::Blob(row.head_hash.to_vec())]),
             Effect::InsertJournal(row) => ("INSERT OR REPLACE INTO v2_journal (device,seq,object_id,kind,body_hash) VALUES (?,?,?,?,?)", vec![SqlParam::Blob(row.device.to_vec()), SqlParam::Integer(row.seq as i64), SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.kind as i64), SqlParam::Blob(row.body_hash.to_vec())]),
-            Effect::SetStagedSettlement(row) => ("INSERT OR REPLACE INTO v2_staged_settlements (pub_id,rank,manifest_id,staged_at) VALUES (?,?,?,?)", vec![SqlParam::Blob(row.pub_id.to_vec()), SqlParam::Integer(row.rank as i64), SqlParam::Blob(row.manifest_id.to_vec()), SqlParam::Integer(row.staged_at as i64)]),
+            Effect::InsertPublicationDeclaration { pub_id, declaration } => (
+                "INSERT OR IGNORE INTO v2_publication_declarations (pub_id,declaration) VALUES (?,?)",
+                vec![SqlParam::Blob(pub_id.to_vec()), SqlParam::Text(serde_json::to_string(declaration).map_err(|e| RowsError::InvalidInput(e.to_string()))?)],
+            ),
+            Effect::DeletePublicationDeclaration(id) => ("DELETE FROM v2_publication_declarations WHERE pub_id=?", vec![SqlParam::Blob(id.to_vec())]),
+            Effect::SetStagedSettlement(row) => ("INSERT OR REPLACE INTO v2_staged_settlements (pub_id,device,rank,manifest_id,head_hash,parent_manifest_id,cursor,staged_at) VALUES (?,?,?,?,?,?,?,?)", vec![SqlParam::Blob(row.pub_id.to_vec()), SqlParam::Blob(row.device.to_vec()), SqlParam::Integer(row.rank as i64), SqlParam::Blob(row.manifest_id.to_vec()), SqlParam::Blob(row.head_hash.to_vec()), row.parent_manifest_id.map_or(SqlParam::Null, |id| SqlParam::Blob(id.to_vec())), SqlParam::Integer(row.cursor as i64), SqlParam::Integer(row.staged_at as i64)]),
             Effect::ClearStagedSettlement(id) => ("DELETE FROM v2_staged_settlements WHERE pub_id=?", vec![SqlParam::Blob(id.to_vec())]),
             Effect::InsertPin(row) => ("INSERT OR REPLACE INTO v2_pins (pin_id,device,rank,created_at,expires_at) VALUES (?,?,?,?,?)", vec![SqlParam::Blob(row.pin_id.to_vec()), SqlParam::Blob(row.device.to_vec()), SqlParam::Integer(row.rank as i64), SqlParam::Integer(row.created_at as i64), SqlParam::Integer(row.expires_at as i64)]),
             Effect::DeletePin(id) => ("DELETE FROM v2_pins WHERE pin_id=?", vec![SqlParam::Blob(id.to_vec())]),
             Effect::InsertSupport(row) => ("INSERT OR REPLACE INTO v2_support (device,rank,object_id,active_entries) VALUES (?,?,?,?)", vec![SqlParam::Blob(row.device.to_vec()), SqlParam::Integer(row.rank as i64), SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.active_entries as i64)]),
+            Effect::DeleteSupport { dev, rank, id } => ("DELETE FROM v2_support WHERE device=? AND rank=? AND object_id=?", vec![SqlParam::Blob(dev.to_vec()), SqlParam::Integer(*rank as i64), SqlParam::Blob(id.to_vec())]),
             Effect::InsertEntrySupport { dev, rank, entry, id } => ("INSERT OR REPLACE INTO v2_entry_support (device,rank,entry_pseudonym,object_id) VALUES (?,?,?,?)", vec![SqlParam::Blob(dev.to_vec()), SqlParam::Integer(*rank as i64), SqlParam::Blob(entry.to_vec()), SqlParam::Blob(id.to_vec())]),
             Effect::UpdateSupportActiveEntries { dev, rank, id, delta } => ("UPDATE v2_support SET active_entries=max(0,active_entries+?) WHERE device=? AND rank=? AND object_id=?", vec![SqlParam::Integer(*delta), SqlParam::Blob(dev.to_vec()), SqlParam::Integer(*rank as i64), SqlParam::Blob(id.to_vec())]),
             Effect::RecordNonce { nonce, seen_at } => ("INSERT OR REPLACE INTO v2_nonces (nonce,seen_at) VALUES (?,?)", vec![SqlParam::Blob(nonce.to_vec()), SqlParam::Integer(*seen_at as i64)]),
             Effect::RecordRate { key, timestamp } => ("INSERT INTO v2_rates (rate_key,timestamp) VALUES (?,?)", vec![SqlParam::Text(key.key.clone()), SqlParam::Integer(*timestamp as i64)]),
-            Effect::UpdateRegisters(row) => ("INSERT OR REPLACE INTO v2_registers (id,used_bytes,quota_bytes,current_rank) VALUES (1,?,?,?)", vec![SqlParam::Integer(row.used_bytes as i64), SqlParam::Integer(row.quota_bytes as i64), SqlParam::Integer(row.current_rank as i64)]),
+            Effect::UpdateRegisters(row) => ("INSERT OR REPLACE INTO v2_registers (id,used_bytes,quota_bytes,current_rank,account_generation,delete_episode_seq,purging,retention_keep_generations,retention_keep_days) VALUES (1,?,?,?,?,?,?,?,?)", vec![SqlParam::Integer(row.used_bytes as i64), SqlParam::Integer(row.quota_bytes as i64), SqlParam::Integer(row.current_rank as i64), SqlParam::Integer(row.account_generation as i64), SqlParam::Integer(row.delete_episode_seq as i64), SqlParam::Integer(i64::from(row.purging)), SqlParam::Integer(row.retention_keep_generations as i64), SqlParam::Integer(row.retention_keep_days as i64)]),
+            Effect::SetControlHead(head) => ("INSERT OR REPLACE INTO v2_control_meta (id,control_head) VALUES (1,?)", vec![SqlParam::Blob(head.to_vec())]),
+            Effect::UpsertWrapper(row) => (
+                "INSERT OR REPLACE INTO v2_wrappers(locator,wire_b3,wire_len) VALUES(?,?,?)",
+                vec![
+                    SqlParam::Blob(row.locator.to_vec()),
+                    SqlParam::Blob(row.wire_b3.to_vec()),
+                    SqlParam::Integer(row.wire_len as i64),
+                ],
+            ),
+            Effect::InsertChain(row) => ("INSERT OR REPLACE INTO v2_control_chain (seq,wire) VALUES (?,?)", vec![SqlParam::Integer(row.seq as i64), SqlParam::Blob(row.wire.clone())]),
             Effect::UpdateRoster(_) => unreachable!("handled above"),
             Effect::SetSessionReseedUnacked(value) => ("INSERT OR REPLACE INTO v2_session_meta (id,reseed_unacked) VALUES (1,?)", vec![SqlParam::Integer(i64::from(*value))]),
             Effect::UpsertSessionWatermark(row) => ("INSERT OR REPLACE INTO v2_session_watermarks (session_ref,watermark) VALUES (?,?)", vec![SqlParam::Blob(row.session_ref.to_vec()), SqlParam::Integer(row.watermark as i64)]),
-            Effect::InsertDelete(row) => ("INSERT OR REPLACE INTO v2_deletes (object_id,scheduled_at) VALUES (?,?)", vec![SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.scheduled_at as i64)]),
+            Effect::InsertDelete(row) => ("INSERT OR REPLACE INTO v2_deletes (object_id,scheduled_at,token) VALUES (?,?,?)", vec![SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.scheduled_at as i64), SqlParam::Text(serde_json::to_string(&row.token).map_err(|e| RowsError::InvalidInput(e.to_string()))?)]),
             Effect::RemoveDelete(id) => ("DELETE FROM v2_deletes WHERE object_id=?", vec![SqlParam::Blob(id.to_vec())]),
             Effect::RecordRetired(row) => ("INSERT OR REPLACE INTO v2_retired (object_id,retired_at) VALUES (?,?)", vec![SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.retired_at as i64)]),
             Effect::SetTask(row) => ("INSERT OR REPLACE INTO v2_tasks (kind,cursor,deadline) VALUES (?,?,?)", vec![SqlParam::Integer(task_kind_code(row.kind)), row.cursor.clone().map_or(SqlParam::Null, SqlParam::Text), SqlParam::Integer(row.deadline as i64)]),
             Effect::ClearTask(kind) => ("DELETE FROM v2_tasks WHERE kind=?", vec![SqlParam::Integer(task_kind_code(*kind))]),
         };
-        self.counting
+        let written = self
+            .counting
             .exec_direct(sql, &params)
-            .map(|_| ())
-            .map_err(RowsError::Storage)
+            .map_err(RowsError::Storage)?;
+        if matches!(effect, Effect::InsertPublicationDeclaration { .. }) && written == 0 {
+            return Err(RowsError::Conflict("publication_declaration_exists".into()));
+        }
+        Ok(())
     }
 }
 
 impl<B: SqlBackend> AccountRows for SqlRows<B> {
+    fn set_request_time(&mut self, now: u64) {
+        self.request_now = now;
+    }
+    fn request_time(&self) -> u64 {
+        self.request_now
+    }
+    fn chain_page(&self, from: u64, after: Option<Cursor>) -> R<Page<ChainRow>> {
+        const MAX_CHAIN_WIRE: usize = 1024 * 1024;
+        #[derive(Deserialize)]
+        struct StoredChainRow {
+            seq: i64,
+            #[serde(with = "serde_bytes")]
+            wire: Vec<u8>,
+        }
+        let start = match after {
+            Some(cursor) => {
+                let (seq, hash) = decode_chain_cursor(&cursor)?;
+                let previous = self.counting.query_typed::<StoredChainRow>(
+                    "SELECT seq,substr(wire,1,1048577) AS wire FROM v2_control_chain WHERE seq=?",
+                    &[SqlParam::Integer(seq as i64)],
+                ).map_err(RowsError::Storage)?;
+                let valid = previous.first().is_some_and(|row| {
+                    row.wire.len() <= MAX_CHAIN_WIRE && blake3::hash(&row.wire).as_bytes() == &hash
+                });
+                if seq < from || !valid {
+                    return Err(RowsError::InvalidInput("invalid_chain_cursor".into()));
+                }
+                match seq.checked_add(1) {
+                    Some(next) => next,
+                    None => return Ok(Page::empty()),
+                }
+            }
+            None => from,
+        };
+        let stored = self.counting.query_typed::<StoredChainRow>(
+            "SELECT seq,substr(wire,1,1048577) AS wire FROM v2_control_chain WHERE seq>=? ORDER BY seq LIMIT ?",
+            &[SqlParam::Integer(start as i64), SqlParam::Integer(CHAIN_PAGE_RECORDS as i64)],
+        ).map_err(RowsError::Storage)?;
+        let rows = stored
+            .iter()
+            .map(|row| {
+                if row.wire.len() > MAX_CHAIN_WIRE {
+                    return Err(RowsError::Storage("control_record_too_large".into()));
+                }
+                Ok(ChainRow {
+                    seq: row.seq as u64,
+                    wire: row.wire.clone(),
+                })
+            })
+            .collect::<R<Vec<_>>>()?;
+        let next = (rows.len() == CHAIN_PAGE_RECORDS)
+            .then(|| chain_cursor(rows.last().expect("full page")));
+        Page::new(rows, next)
+    }
+
+    fn generations_page(&self, after: Option<Cursor>) -> R<Page<GenerationRow>> {
+        let after = after.as_deref().map(decode_generation_cursor).transpose()?;
+        let (predicate, mut params) = match after {
+            Some((device, rank)) => {
+                let rank = i64::try_from(rank)
+                    .map_err(|_| RowsError::InvalidInput("invalid_generation_cursor".into()))?;
+                (
+                    "WHERE state<>0 AND (device,rank)>(?,?)",
+                    vec![SqlParam::Blob(device.to_vec()), SqlParam::Integer(rank)],
+                )
+            }
+            None => ("WHERE state<>0", Vec::new()),
+        };
+        params.push(SqlParam::Integer(GENERATIONS_PAGE_ROWS as i64));
+        let stored = self.counting.query_typed::<V2GenerationSqlRow>(
+            &format!("SELECT device,rank,manifest_id,commit_hash,parent_manifest_id,published_at,key_epoch,state,cursor,retire_after FROM v2_generations {predicate} ORDER BY device,rank LIMIT ?"),
+            &params,
+        ).map_err(RowsError::Storage)?;
+        let rows = stored
+            .iter()
+            .map(|row| decode_generation_row(row))
+            .collect::<R<Vec<_>>>()?;
+        let next = (rows.len() == GENERATIONS_PAGE_ROWS)
+            .then(|| generation_cursor(rows.last().expect("full page")));
+        Page::new(rows, next)
+    }
+
     fn object(&self, id: &ObjectId) -> R<Option<ObjectRow>> {
         let rows = self
             .counting
             .query_typed::<V2ObjectSqlRow>(
-                "SELECT object_id, object_type, state, wire_len, wire_b3, upload_seq, refcount, unreferenced_since FROM v2_objects WHERE object_id = ?",
+                "SELECT object_id, object_type, state, wire_len, wire_b3, upload_seq, refcount, unreferenced_since, session_provenance, claim_expiry FROM v2_objects WHERE object_id = ?",
                 &[SqlParam::Blob(id.to_vec())],
             )
             .map_err(RowsError::Storage)?;
         if let Some(row) = rows.first() {
             let row = row.deref();
-            return Ok(Some(ObjectRow {
+            let mut object = ObjectRow {
                 object_id: fixed(row.object_id.clone(), "object_id")?,
                 object_type: row.object_type as u8,
                 state: object_state(row.state)?,
@@ -1558,7 +1954,26 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 upload_seq: row.upload_seq as u64,
                 refcount: row.refcount as u64,
                 unreferenced_since: row.unreferenced_since.map(|value| value as u64),
-            }));
+                session_provenance: row
+                    .session_provenance
+                    .as_ref()
+                    .map(|v| serde_json::from_str(v))
+                    .transpose()
+                    .map_err(|e| RowsError::Storage(e.to_string()))?,
+                claim_expiry: row.claim_expiry.map(|value| value as u64),
+            };
+            let binding = self
+                .pending_bindings(&IdSet::new(vec![*id])?)?
+                .into_iter()
+                .next()
+                .flatten();
+            let publication = binding
+                .as_ref()
+                .map(|binding| self.reservation(&binding.pub_id))
+                .transpose()?
+                .flatten();
+            object.state = effective_state(&object, binding.as_ref(), publication.as_ref())?;
+            return Ok(Some(object));
         }
         Ok(None)
     }
@@ -1573,13 +1988,14 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 let rows = self
                     .counting
                     .query_typed::<V2PendingSqlRow>(
-                        "SELECT pub_id, object_id, object_type, wire_len, wire_b3, state FROM v2_pending WHERE object_id = ?",
+                        "SELECT pub_id, object_id, object_type, wire_len, wire_b3, state, in_closure FROM v2_pending WHERE object_id = ?",
                         &[SqlParam::Blob(id.to_vec())],
                     )
                     .map_err(RowsError::Storage)?;
                 if let Some(row) = rows.first() {
                     let row = row.deref();
                     Ok(Some(PendingRow {
+                        in_closure: row.in_closure != 0,
                         pub_id: fixed(row.pub_id.clone(), "pub_id")?,
                         object_id: fixed(row.object_id.clone(), "object_id")?,
                         object_type: row.object_type as u8,
@@ -1696,8 +2112,8 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
     ) -> R<Page<(Pseudonym, u64)>> {
         let after = cursor_blob::<16>(after)?;
         let (sql, params) = match after {
-            Some(device) => ("SELECT device,rank FROM v2_support WHERE object_id=? AND device>? ORDER BY device,rank LIMIT 256", vec![SqlParam::Blob(id.to_vec()), SqlParam::Blob(device.to_vec())]),
-            None => ("SELECT device,rank FROM v2_support WHERE object_id=? ORDER BY device,rank LIMIT 256", vec![SqlParam::Blob(id.to_vec())]),
+            Some(device) => ("SELECT device,rank FROM (SELECT device,rank FROM v2_support WHERE object_id=? UNION SELECT device,rank FROM v2_generations WHERE manifest_id=?) WHERE device>? ORDER BY device,rank LIMIT 256", vec![SqlParam::Blob(id.to_vec()), SqlParam::Blob(id.to_vec()), SqlParam::Blob(device.to_vec())]),
+            None => ("SELECT device,rank FROM (SELECT device,rank FROM v2_support WHERE object_id=? UNION SELECT device,rank FROM v2_generations WHERE manifest_id=?) ORDER BY device,rank LIMIT 256", vec![SqlParam::Blob(id.to_vec()), SqlParam::Blob(id.to_vec())]),
         };
         let rows = self
             .counting
@@ -1786,25 +2202,36 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
             .map_err(RowsError::Storage)?;
         if let Some(row) = rows.first() {
             let row = row.deref();
-            return Ok(Some(ReservationRow {
-                pub_id: fixed(row.pub_id.clone(), "pub_id")?,
-                state: reservation_state(row.state)?,
-                bytes: row.bytes as u64,
-                unspent_allotment: row.unspent_allotment as u64,
-                created_at: row.created_at as u64,
-                expires_at: row.expires_at as u64,
-            }));
+            return Ok(Some(publication_at(
+                ReservationRow {
+                    pub_id: fixed(row.pub_id.clone(), "pub_id")?,
+                    state: reservation_state(row.state)?,
+                    bytes: row.bytes as u64,
+                    unspent_allotment: row.unspent_allotment as u64,
+                    created_at: row.created_at as u64,
+                    expires_at: row.expires_at as u64,
+                },
+                self.request_now,
+            )));
         }
         Ok(None)
     }
 
-    fn reservation_claims(&self, pub_id: &PubId, _after: Option<Cursor>) -> R<Page<PendingRow>> {
+    fn reservation_claims(&self, pub_id: &PubId, after: Option<Cursor>) -> R<Page<PendingRow>> {
+        let after = cursor_blob::<16>(after)?;
+        let (sql, params) = match after {
+            Some(after) => (
+                "SELECT pub_id,object_id,object_type,wire_len,wire_b3,state,in_closure FROM v2_pending WHERE pub_id=? AND object_id>? ORDER BY object_id LIMIT 256",
+                vec![SqlParam::Blob(pub_id.to_vec()), SqlParam::Blob(after.to_vec())],
+            ),
+            None => (
+                "SELECT pub_id,object_id,object_type,wire_len,wire_b3,state,in_closure FROM v2_pending WHERE pub_id=? ORDER BY object_id LIMIT 256",
+                vec![SqlParam::Blob(pub_id.to_vec())],
+            ),
+        };
         let rows = self
             .counting
-            .query_typed::<V2PendingSqlRow>(
-                "SELECT pub_id, object_id, object_type, wire_len, wire_b3, state FROM v2_pending WHERE pub_id = ? ORDER BY object_id LIMIT 256",
-                &[SqlParam::Blob(pub_id.to_vec())],
-            )
+            .query_typed::<V2PendingSqlRow>(sql, &params)
             .map_err(RowsError::Storage)?;
         if rows.is_empty() {
             return Page::new(Vec::new(), None);
@@ -1813,6 +2240,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
             .into_iter()
             .map(|row| {
                 Ok(PendingRow {
+                    in_closure: row.in_closure != 0,
                     pub_id: fixed(row.pub_id.clone(), "pub_id")?,
                     object_id: fixed(row.object_id.clone(), "object_id")?,
                     object_type: row.object_type as u8,
@@ -1822,7 +2250,9 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 })
             })
             .collect::<R<Vec<_>>>()?;
-        Page::new(decoded, None)
+        let next = (decoded.len() == PAGE_CAP)
+            .then(|| hex_cursor(&decoded.last().expect("full page").object_id));
+        Page::new(decoded, next)
     }
 
     fn pin(&self, pin_id: &PinId) -> R<Option<PinRow>> {
@@ -1921,20 +2351,40 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         u32::try_from(count).map_err(|_| RowsError::InvalidInput("rate count overflow".into()))
     }
 
+    fn read_state_counts(&self) -> R<Option<serde_json::Value>> {
+        let rows = self
+            .counting
+            .query_typed::<V2StateCountsSqlRow>(
+                "SELECT COUNT(*) AS pending_deletion FROM v2_objects WHERE state=2",
+                &[],
+            )
+            .map_err(RowsError::Storage)?;
+        let count = rows.first().map(|row| row.pending_deletion).unwrap_or(0);
+        Ok(Some(serde_json::json!({
+            "pending_deletion": count,
+            "migration_pending_count": 0,
+        })))
+    }
+
     fn registers(&self) -> R<Registers> {
         let rows = self
             .counting
             .query_typed::<V2RegistersSqlRow>(
-                "SELECT used_bytes, quota_bytes, current_rank FROM v2_registers WHERE id = 1",
+                "SELECT used_bytes,quota_bytes,current_rank,account_generation,delete_episode_seq,purging,retention_keep_generations,retention_keep_days FROM v2_registers WHERE id = 1",
                 &[],
             )
             .map_err(RowsError::Storage)?;
         if let Some(row) = rows.first() {
             let row = row.deref();
             return Ok(Registers {
+                account_generation: row.account_generation as u64,
+                delete_episode_seq: row.delete_episode_seq as u64,
                 used_bytes: row.used_bytes as u64,
                 quota_bytes: row.quota_bytes as u64,
                 current_rank: row.current_rank as u64,
+                purging: row.purging != 0,
+                retention_keep_generations: row.retention_keep_generations as u64,
+                retention_keep_days: row.retention_keep_days as u64,
             });
         }
         Ok(Registers::default())
@@ -1944,7 +2394,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         let rows = self
             .counting
             .query_typed::<ControlHeadSqlRow>(
-                "SELECT control_head FROM mint_roster_meta WHERE id = 1",
+                "SELECT control_head FROM v2_control_meta WHERE id = 1",
                 &[],
             )
             .map_err(RowsError::Storage)?;
@@ -1965,6 +2415,26 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 .map(|row| fixed(row.device.clone(), "device"))
                 .collect::<R<Vec<_>>>()?,
         })
+    }
+
+    fn wrapper(&self, locator: &[u8; 32]) -> R<Option<WrapperRow>> {
+        let rows = self
+            .counting
+            .query_typed::<V2WrapperSqlRow>(
+                "SELECT locator,wire_b3,wire_len FROM v2_wrappers WHERE locator=?",
+                &[SqlParam::Blob(locator.to_vec())],
+            )
+            .map_err(RowsError::Storage)?;
+        rows.first()
+            .map(|row| {
+                let row = row.deref();
+                Ok(WrapperRow {
+                    locator: fixed(row.locator.clone(), "wrapper locator")?,
+                    wire_b3: fixed(row.wire_b3.clone(), "wrapper digest")?,
+                    wire_len: row.wire_len as u64,
+                })
+            })
+            .transpose()
     }
 
     fn session_reseed_unacked(&self) -> R<bool> {
@@ -2043,11 +2513,95 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         Page::new(decoded, next)
     }
 
+    fn publication_declaration(
+        &self,
+        pub_id: &PubId,
+    ) -> R<Option<engram_core::client_ops::PublicationDeclaration>> {
+        #[derive(Deserialize)]
+        struct StoredDeclaration {
+            declaration: String,
+        }
+        let stored = self
+            .counting
+            .query_typed::<StoredDeclaration>(
+                "SELECT declaration FROM v2_publication_declarations WHERE pub_id=?",
+                &[SqlParam::Blob(pub_id.to_vec())],
+            )
+            .map_err(RowsError::Storage)?;
+        let Some(row) = stored.first() else {
+            return Ok(None);
+        };
+        let declaration: engram_core::client_ops::PublicationDeclaration =
+            serde_json::from_str(&row.declaration)
+                .map_err(|e| RowsError::Storage(format!("invalid publication declaration: {e}")))?;
+        // A blob is one SQL row but decoding it materialises every declared member.
+        self.counting
+            .counters
+            .rows_read
+            .fetch_add(declaration.len() as u64, Ordering::SeqCst);
+        let _members: Vec<_> = (0..declaration.len())
+            .map(|_| self.counting.counters.create_token())
+            .collect();
+        Ok(Some(declaration))
+    }
+
+    fn publication_declaration_page(
+        &self,
+        pub_id: &PubId,
+        cursor: u64,
+    ) -> R<Option<Vec<engram_core::client_ops::PublicationRecord>>> {
+        #[derive(Deserialize)]
+        struct Counts {
+            entries: u64,
+            objects: u64,
+            support: u64,
+        }
+        #[derive(Deserialize)]
+        struct Record {
+            record: String,
+        }
+        let counts = self.counting.query_typed::<Counts>(
+            "SELECT json_array_length(declaration,'$.entries') AS entries,json_array_length(declaration,'$.closure') AS objects,json_array_length(declaration,'$.support') AS support FROM v2_publication_declarations WHERE pub_id=?",
+            &[SqlParam::Blob(pub_id.to_vec())],
+        ).map_err(RowsError::Storage)?;
+        let Some(counts) = counts.first() else {
+            return Ok(None);
+        };
+        let length = counts
+            .entries
+            .checked_add(counts.objects)
+            .and_then(|n| n.checked_add(counts.support))
+            .ok_or_else(|| RowsError::Storage("invalid publication declaration length".into()))?;
+        if cursor > length {
+            return Err(RowsError::InvalidInput("invalid_publication_cursor".into()));
+        }
+        let end = cursor
+            .saturating_add(engram_core::client_ops::PUBLICATION_PAGE_CAP as u64)
+            .min(length);
+        if end == cursor {
+            return Ok(Some(Vec::new()));
+        }
+        // Extract only this page in SQLite; decoding the complete blob in Rust
+        // would materialise the entire membership graph on every page request.
+        let records = self.counting.query_typed::<Record>(
+            "WITH RECURSIVE positions(i) AS (SELECT ? UNION ALL SELECT i+1 FROM positions WHERE i+1<?) SELECT CASE WHEN i<? THEN json_object('kind','entry','row',json_extract(declaration,'$.entries['||i||']')) WHEN i<? THEN json_object('kind','object','row',json_extract(declaration,'$.closure['||(i-?)||']')) ELSE json_object('kind','support','row',json_extract(declaration,'$.support['||(i-?)||']')) END AS record FROM v2_publication_declarations,positions WHERE pub_id=? ORDER BY i",
+            &[SqlParam::Integer(cursor as i64), SqlParam::Integer(end as i64), SqlParam::Integer(counts.entries as i64), SqlParam::Integer((counts.entries + counts.objects) as i64), SqlParam::Integer(counts.entries as i64), SqlParam::Integer((counts.entries + counts.objects) as i64), SqlParam::Blob(pub_id.to_vec())],
+        ).map_err(RowsError::Storage)?;
+        records
+            .iter()
+            .map(|row| {
+                serde_json::from_str(&row.record)
+                    .map_err(|e| RowsError::Storage(format!("invalid publication record: {e}")))
+            })
+            .collect::<R<Vec<_>>>()
+            .map(Some)
+    }
+
     fn staged_settlement(&self, pub_id: &PubId) -> R<Option<StagedRow>> {
         let rows = self
             .counting
             .query_typed::<V2StagedSqlRow>(
-                "SELECT pub_id, rank, manifest_id, staged_at FROM v2_staged_settlements WHERE pub_id = ?",
+                "SELECT pub_id,device,rank,manifest_id,head_hash,parent_manifest_id,cursor,staged_at FROM v2_staged_settlements WHERE pub_id = ?",
                 &[SqlParam::Blob(pub_id.to_vec())],
             )
             .map_err(RowsError::Storage)?;
@@ -2055,8 +2609,16 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
             let row = row.deref();
             return Ok(Some(StagedRow {
                 pub_id: fixed(row.pub_id.clone(), "pub_id")?,
+                device: fixed(row.device.clone(), "device")?,
                 rank: row.rank as u64,
                 manifest_id: fixed(row.manifest_id.clone(), "manifest_id")?,
+                head_hash: fixed(row.head_hash.clone(), "head_hash")?,
+                parent_manifest_id: row
+                    .parent_manifest_id
+                    .clone()
+                    .map(|id| fixed(id, "parent_manifest_id"))
+                    .transpose()?,
+                cursor: row.cursor as u64,
                 staged_at: row.staged_at as u64,
             }));
         }
@@ -2207,8 +2769,8 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
     fn unreferenced_objects(&self, older_than: u64, after: Option<Cursor>) -> R<Page<ObjectId>> {
         let after = cursor_blob::<16>(after)?;
         let (sql, params) = match after {
-            Some(id) => ("SELECT object_id FROM v2_objects WHERE state IN (1,3) AND refcount=0 AND unreferenced_since<=? AND object_id>? ORDER BY object_id LIMIT 256", vec![SqlParam::Integer(older_than as i64), SqlParam::Blob(id.to_vec())]),
-            None => ("SELECT object_id FROM v2_objects WHERE state IN (1,3) AND refcount=0 AND unreferenced_since<=? ORDER BY object_id LIMIT 256", vec![SqlParam::Integer(older_than as i64)]),
+            Some(id) => ("SELECT object_id FROM v2_objects WHERE state IN (0,1,3) AND refcount=0 AND unreferenced_since<=? AND object_id>? ORDER BY object_id LIMIT 256", vec![SqlParam::Integer(older_than as i64), SqlParam::Blob(id.to_vec())]),
+            None => ("SELECT object_id FROM v2_objects WHERE state IN (0,1,3) AND refcount=0 AND unreferenced_since<=? ORDER BY object_id LIMIT 256", vec![SqlParam::Integer(older_than as i64)]),
         };
         let rows = self
             .counting
@@ -2223,11 +2785,31 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         Page::new(decoded, next)
     }
 
+    fn delete_claim(&self, id: &ObjectId) -> R<Option<DeleteRow>> {
+        let rows = self
+            .counting
+            .query_typed::<V2DeleteSqlRow>(
+                "SELECT object_id,scheduled_at,token FROM v2_deletes WHERE object_id=?",
+                &[SqlParam::Blob(id.to_vec())],
+            )
+            .map_err(RowsError::Storage)?;
+        rows.first()
+            .map(|row| {
+                Ok(DeleteRow {
+                    object_id: fixed(row.object_id.clone(), "object_id")?,
+                    scheduled_at: row.scheduled_at as u64,
+                    token: serde_json::from_str(&row.deref().token)
+                        .map_err(|e| RowsError::Storage(e.to_string()))?,
+                })
+            })
+            .transpose()
+    }
+
     fn pending_deletes(&self, after: Option<Cursor>) -> R<Page<DeleteRow>> {
         let after = cursor_blob::<16>(after)?;
         let (sql, params) = match after {
-            Some(id) => ("SELECT object_id,scheduled_at FROM v2_deletes WHERE object_id>? ORDER BY object_id LIMIT 256", vec![SqlParam::Blob(id.to_vec())]),
-            None => ("SELECT object_id,scheduled_at FROM v2_deletes ORDER BY object_id LIMIT 256", Vec::new()),
+            Some(id) => ("SELECT object_id,scheduled_at,token FROM v2_deletes WHERE object_id>? ORDER BY object_id LIMIT 256", vec![SqlParam::Blob(id.to_vec())]),
+            None => ("SELECT object_id,scheduled_at,token FROM v2_deletes ORDER BY object_id LIMIT 256", Vec::new()),
         };
         let rows = self
             .counting
@@ -2239,6 +2821,8 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 Ok(DeleteRow {
                     object_id: fixed(row.object_id.clone(), "object_id")?,
                     scheduled_at: row.scheduled_at as u64,
+                    token: serde_json::from_str(&row.deref().token)
+                        .map_err(|e| RowsError::Storage(e.to_string()))?,
                 })
             })
             .collect::<R<Vec<_>>>()?;
@@ -2296,4 +2880,174 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
             .commit_atomic()
             .map_err(RowsError::Storage)
     }
+}
+
+/// Materialize at most one page for the publication claim. The page is derived
+/// data: visibility is determined by the committed reservation and pending
+/// binding, so this task cannot change whether readers see the publication.
+pub fn materialize_publication_page<S: AccountRows>(
+    rows: &mut S,
+    pub_id: PubId,
+    after: Option<Cursor>,
+    now: u64,
+) -> R<Option<Cursor>> {
+    rows.set_request_time(now);
+    let reservation = rows
+        .reservation(&pub_id)?
+        .ok_or_else(|| publish_conflict("reservation_missing"))?;
+    if !matches!(
+        reservation.state,
+        ReservationState::Committed | ReservationState::Expired
+    ) {
+        return Err(publish_conflict("publication_not_settled"));
+    }
+    let page = rows.reservation_claims(&pub_id, after)?;
+    let mut effects = Vec::with_capacity(page.rows.len() * 3 + 1);
+    for claim in page.rows {
+        effects.push(Effect::UpdateObjectState {
+            id: claim.object_id,
+            state: if reservation.state == ReservationState::Committed && claim.in_closure {
+                ObjectState::Live
+            } else {
+                ObjectState::DeletePending
+            },
+        });
+        if reservation.state == ReservationState::Expired || !claim.in_closure {
+            effects.push(Effect::UpdateObjectUnreferencedSince {
+                id: claim.object_id,
+                at: Some(now),
+            });
+        }
+        effects.push(Effect::RemovePending(claim.object_id));
+    }
+    match &page.next {
+        Some(cursor) => effects.push(Effect::SetTask(TaskRow {
+            kind: TaskKind::PublicationMaterialize,
+            cursor: Some(format!(
+                "{}:{cursor}",
+                engram_core::cloud::rows::object_cursor(&pub_id)
+            )),
+            deadline: now,
+        })),
+        None => effects.push(Effect::ClearTask(TaskKind::PublicationMaterialize)),
+    }
+    rows.apply(&effects)?;
+    Ok(page.next)
+}
+
+/// Roll back one bounded slice of an abandoned staged publication. Support is
+/// removed before entry membership and the generation row is removed last, so
+/// the open reservation holds every claimed object until rollback completes.
+pub fn expire_staged_publication_page<S: AccountRows>(
+    rows: &mut S,
+    pub_id: PubId,
+    phase_cursor: Option<Cursor>,
+    now: u64,
+) -> R<Option<Cursor>> {
+    rows.set_request_time(now);
+    let reservation = rows
+        .reservation(&pub_id)?
+        .ok_or_else(|| publish_conflict("reservation_missing"))?;
+    if reservation.state != ReservationState::Expired {
+        return Err(publish_conflict("reservation_not_expired"));
+    }
+    let staged = rows
+        .staged_settlement(&pub_id)?
+        .ok_or_else(|| publish_conflict("head_cas_not_begun"))?;
+    let (phase, after) = match phase_cursor.as_deref() {
+        None | Some("support:") => ("support", None),
+        Some(cursor) if cursor.starts_with("support:") => {
+            ("support", Some(cursor["support:".len()..].to_owned()))
+        }
+        Some("entries:") => ("entries", None),
+        Some(cursor) if cursor.starts_with("entries:") => {
+            ("entries", Some(cursor["entries:".len()..].to_owned()))
+        }
+        Some(_) => return Err(publish_invalid("invalid_expiry_cursor")),
+    };
+    let task_cursor = |cursor: &str| {
+        format!(
+            "{}|{cursor}",
+            engram_core::cloud::rows::object_cursor(&pub_id)
+        )
+    };
+
+    if phase == "support" {
+        let page = rows.closure_page(&staged.device, staged.rank, after)?;
+        let mut effects = Vec::with_capacity(page.rows.len() * 2 + 1);
+        for id in page.rows {
+            effects.push(Effect::UpdateObjectRefcount { id, delta: -1 });
+            effects.push(Effect::DeleteSupport {
+                dev: staged.device,
+                rank: staged.rank,
+                id,
+            });
+        }
+        let next = page
+            .next
+            .map(|cursor| format!("support:{cursor}"))
+            .unwrap_or_else(|| "entries:".into());
+        effects.push(Effect::SetTask(TaskRow {
+            kind: TaskKind::ExpirySweep,
+            cursor: Some(task_cursor(&next)),
+            deadline: now,
+        }));
+        rows.apply(&effects)?;
+        return Ok(Some(next));
+    }
+
+    let page = rows.generation_entries(&staged.device, staged.rank, after)?;
+    let mut effects = page
+        .rows
+        .into_iter()
+        .map(|entry| Effect::DeleteGenerationEntry {
+            dev: staged.device,
+            rank: staged.rank,
+            entry: entry.entry_pseudonym,
+        })
+        .collect::<Vec<_>>();
+    if let Some(cursor) = page.next {
+        let next = format!("entries:{cursor}");
+        effects.push(Effect::SetTask(TaskRow {
+            kind: TaskKind::ExpirySweep,
+            cursor: Some(task_cursor(&next)),
+            deadline: now,
+        }));
+        rows.apply(&effects)?;
+        return Ok(Some(next));
+    }
+
+    let mut registers = rows.registers()?;
+    let charged_bytes = reservation
+        .bytes
+        .checked_sub(reservation.unspent_allotment)
+        .ok_or_else(|| publish_invalid("reservation accounting underflow"))?;
+    registers.used_bytes = registers
+        .used_bytes
+        .checked_sub(charged_bytes)
+        .ok_or_else(|| publish_invalid("quota accounting underflow"))?;
+    effects.extend([
+        Effect::DeleteGeneration {
+            dev: staged.device,
+            rank: staged.rank,
+        },
+        Effect::UpdateReservation {
+            pub_id,
+            state: ReservationState::Expired,
+            unspent: 0,
+        },
+        Effect::RemoveReservationHolds(pub_id),
+        Effect::ClearStagedSettlement(pub_id),
+        Effect::DeletePublicationDeclaration(pub_id),
+        Effect::ClearTask(TaskKind::HeadCas),
+        Effect::ClearTask(TaskKind::ExpirySweep),
+        Effect::SetTask(TaskRow {
+            kind: TaskKind::PublicationMaterialize,
+            cursor: Some(engram_core::cloud::rows::object_cursor(&pub_id)),
+            deadline: now,
+        }),
+        Effect::UpdateRegisters(registers),
+    ]);
+    rows.apply(&effects)?;
+    Ok(None)
 }

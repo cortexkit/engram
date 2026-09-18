@@ -53,6 +53,8 @@ fn mem_rows_object_lifecycle_and_refcount() {
         upload_seq: 1,
         refcount: 1,
         unreferenced_since: None,
+        session_provenance: None,
+        claim_expiry: None,
     };
 
     store.apply(&[Effect::InsertObject(row.clone())]).unwrap();
@@ -152,6 +154,7 @@ fn mem_rows_reservation_and_registers() {
             used_bytes: 10_000,
             quota_bytes: 100_000,
             current_rank: 5,
+            ..Registers::default()
         })])
         .unwrap();
     assert_eq!(store.registers().unwrap().used_bytes, 10_000);
@@ -212,6 +215,7 @@ fn publish_effects_cover_pending_holds_heads_journal_and_staged_state() {
     let object_id = [0x32; 16];
     let device = [0x33; 16];
     let pending = PendingRow {
+        in_closure: false,
         pub_id,
         object_id,
         object_type: 9,
@@ -221,8 +225,12 @@ fn publish_effects_cover_pending_holds_heads_journal_and_staged_state() {
     };
     let staged = StagedRow {
         pub_id,
+        device,
         rank: 7,
         manifest_id: [0x35; 16],
+        head_hash: [0x36; 32],
+        parent_manifest_id: None,
+        cursor: 0,
         staged_at: 100,
     };
 

@@ -260,13 +260,6 @@ pub struct PageDbCapture {
     pub snapshot_image: Vec<u8>,
 }
 
-/// Cheap PageDb shape read used before any page bytes are swept or staged.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PageDbSourceGeometry {
-    pub page_count: usize,
-    pub page_size: usize,
-}
-
 fn sqlite_read_only_uri(path: &Path) -> Result<String, DbCaptureError> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -321,49 +314,6 @@ fn wal_companion_present(path: &Path) -> bool {
     let mut name = path.as_os_str().to_os_string();
     name.push("-wal");
     Path::new(&name).exists()
-}
-
-/// Read only the pager shape needed for fleet planning. This deliberately uses
-/// the same WAL and journal-mode guards as the later sweep, but it never reads a
-/// page body, hashes content, compresses, encrypts, or creates staging output.
-pub fn inspect_page_db_geometry(source_db: &Path) -> Result<PageDbSourceGeometry, DbCaptureError> {
-    if header_declares_wal(source_db) && !wal_companion_present(source_db) {
-        return Err(DbCaptureError::PageSweep(format!(
-            "{}: the -wal companion is absent, so this database would be read at its \
-             last checkpoint and silently omit every commit after it",
-            source_db.display()
-        )));
-    }
-
-    let mut connection = open_page_source(source_db)?;
-    let journal_mode: String = connection
-        .query_row("PRAGMA main.journal_mode", [], |row| row.get(0))
-        .map_err(|error| DbCaptureError::PageSweep(format!("read journal_mode: {error}")))?;
-    if !journal_mode.eq_ignore_ascii_case("wal") {
-        return Err(DbCaptureError::UnsupportedJournalMode(journal_mode));
-    }
-    let transaction = connection.transaction().map_err(|error| {
-        DbCaptureError::PageSweep(format!("BEGIN planning transaction: {error}"))
-    })?;
-    let page_size_i64: i64 = transaction
-        .query_row("PRAGMA main.page_size", [], |row| row.get(0))
-        .map_err(|error| DbCaptureError::PageSweep(format!("read page_size: {error}")))?;
-    let page_count_i64: i64 = transaction
-        .query_row("PRAGMA main.page_count", [], |row| row.get(0))
-        .map_err(|error| DbCaptureError::PageSweep(format!("read page_count: {error}")))?;
-    let page_size = usize::try_from(page_size_i64)
-        .ok()
-        .filter(|size| size.is_power_of_two() && (512..=65_536).contains(size))
-        .ok_or_else(|| DbCaptureError::PageSweep(format!("invalid page_size {page_size_i64}")))?;
-    let page_count = usize::try_from(page_count_i64)
-        .map_err(|_| DbCaptureError::PageSweep(format!("invalid page_count {page_count_i64}")))?;
-    transaction.commit().map_err(|error| {
-        DbCaptureError::PageSweep(format!("COMMIT planning transaction: {error}"))
-    })?;
-    Ok(PageDbSourceGeometry {
-        page_count,
-        page_size,
-    })
 }
 
 pub fn slab_pages_for(page_bytes: usize) -> usize {

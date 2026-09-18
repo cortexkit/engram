@@ -20,6 +20,34 @@ pub type Cursor = String;
 pub type SessionRef = [u8; 16];
 
 pub const PAGE_CAP: usize = 256;
+pub const CHAIN_PAGE_RECORDS: usize = 16;
+pub const GENERATIONS_PAGE_ROWS: usize = PAGE_CAP;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainRow {
+    pub seq: u64,
+    pub wire: Vec<u8>,
+}
+
+/// Identify the page's last record by sequence and wire hash. Readers verify
+/// both against stored data before accepting a continuation cursor.
+pub fn chain_cursor(row: &ChainRow) -> Cursor {
+    format!("{:016x}{}", row.seq, blake3::hash(&row.wire).to_hex())
+}
+
+pub fn decode_chain_cursor(cursor: &str) -> R<(u64, [u8; 32])> {
+    if cursor.len() != 80 || !cursor.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(RowsError::InvalidInput("invalid_chain_cursor".into()));
+    }
+    let seq = u64::from_str_radix(&cursor[..16], 16)
+        .map_err(|_| RowsError::InvalidInput("invalid_chain_cursor".into()))?;
+    let mut hash = [0; 32];
+    for (index, byte) in hash.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&cursor[16 + index * 2..18 + index * 2], 16)
+            .map_err(|_| RowsError::InvalidInput("invalid_chain_cursor".into()))?;
+    }
+    Ok((seq, hash))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowsError {
@@ -49,6 +77,45 @@ impl std::fmt::Display for RowsError {
 impl std::error::Error for RowsError {}
 
 pub type R<T> = Result<T, RowsError>;
+
+pub fn generation_cursor(row: &GenerationRow) -> Cursor {
+    let device: String = row
+        .device
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{device}{:016x}", row.rank)
+}
+
+pub fn decode_generation_cursor(cursor: &str) -> R<(Pseudonym, u64)> {
+    if cursor.len() != 48 || !cursor.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(RowsError::InvalidInput("invalid_generation_cursor".into()));
+    }
+    let mut device = [0; 16];
+    for (index, byte) in device.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&cursor[index * 2..index * 2 + 2], 16)
+            .map_err(|_| RowsError::InvalidInput("invalid_generation_cursor".into()))?;
+    }
+    let rank = u64::from_str_radix(&cursor[32..], 16)
+        .map_err(|_| RowsError::InvalidInput("invalid_generation_cursor".into()))?;
+    Ok((device, rank))
+}
+
+pub fn object_cursor(id: &ObjectId) -> Cursor {
+    id.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub fn decode_object_cursor(cursor: &str) -> R<ObjectId> {
+    if cursor.len() != 32 || !cursor.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(RowsError::InvalidInput("invalid_object_cursor".into()));
+    }
+    let mut id = [0; 16];
+    for (index, byte) in id.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&cursor[index * 2..index * 2 + 2], 16)
+            .map_err(|_| RowsError::InvalidInput("invalid_object_cursor".into()))?;
+    }
+    Ok(id)
+}
 
 /// Bounded ID set: constructor refuses more than `CAP` IDs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,7 +187,7 @@ impl<T> Page<T> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ObjectState {
     Claimed,
     Live,
@@ -129,7 +196,17 @@ pub enum ObjectState {
     Deleted,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionProvenance {
+    pub session_ref: SessionRef,
+    pub claim_seq: u64,
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub account_generation: u64,
+    pub key_epoch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ObjectRow {
     pub object_id: ObjectId,
     pub object_type: u8,
@@ -139,10 +216,13 @@ pub struct ObjectRow {
     pub upload_seq: u64,
     pub refcount: u64,
     pub unreferenced_since: Option<u64>,
+    pub session_provenance: Option<SessionProvenance>,
+    pub claim_expiry: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingRow {
+    pub in_closure: bool,
     pub pub_id: PubId,
     pub object_id: ObjectId,
     pub object_type: u8,
@@ -241,6 +321,41 @@ pub struct ReservationRow {
     pub expires_at: u64,
 }
 
+/// Use the caller-provided request time so a delayed expiration alarm cannot
+/// extend a publication's lifetime. This function never reads the system clock.
+pub fn publication_at(mut row: ReservationRow, now: u64) -> ReservationRow {
+    if row.state == ReservationState::Open && row.expires_at <= now {
+        row.state = ReservationState::Expired;
+    }
+    row
+}
+
+/// Publication visibility is determined by one committed reservation cell.
+/// A verified membership bit lives on the keyed pending binding, so reads never
+/// scan the declaration or depend on when physical cleanup happens to run.
+pub fn effective_state(
+    object: &ObjectRow,
+    binding: Option<&PendingRow>,
+    publication: Option<&ReservationRow>,
+) -> R<ObjectState> {
+    if !matches!(object.state, ObjectState::Claimed | ObjectState::Live) {
+        return Ok(object.state);
+    }
+    let Some(binding) = binding else {
+        return Ok(object.state);
+    };
+    let publication =
+        publication.ok_or_else(|| RowsError::NotFound("publication_missing".into()))?;
+    if binding.pub_id != publication.pub_id || binding.object_id != object.object_id {
+        return Err(RowsError::Conflict("publication_binding_mismatch".into()));
+    }
+    Ok(match publication.state {
+        ReservationState::Open => ObjectState::Claimed,
+        ReservationState::Committed if binding.in_closure => ObjectState::Live,
+        ReservationState::Committed | ReservationState::Expired => ObjectState::DeletePending,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinRow {
     pub pin_id: PinId,
@@ -273,9 +388,14 @@ pub struct RateKey {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Registers {
+    pub account_generation: u64,
+    pub delete_episode_seq: u64,
     pub used_bytes: u64,
     pub quota_bytes: u64,
     pub current_rank: u64,
+    pub purging: bool,
+    pub retention_keep_generations: u64,
+    pub retention_keep_days: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -290,6 +410,13 @@ pub struct SessionWatermark {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrapperRow {
+    pub locator: [u8; 32],
+    pub wire_b3: [u8; 32],
+    pub wire_len: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SupportRow {
     pub device: Pseudonym,
     pub rank: u64,
@@ -300,8 +427,12 @@ pub struct SupportRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagedRow {
     pub pub_id: PubId,
+    pub device: Pseudonym,
     pub rank: u64,
     pub manifest_id: ObjectId,
+    pub head_hash: [u8; 32],
+    pub parent_manifest_id: Option<ObjectId>,
+    pub cursor: u64,
     pub staged_at: u64,
 }
 
@@ -319,6 +450,7 @@ pub enum TaskKind {
     GenerationGc,
     ReattestAbort,
     HeadCas,
+    PublicationMaterialize,
     Reattest,
 }
 
@@ -335,10 +467,19 @@ pub struct Retention {
     pub keep_days: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DeleteToken {
+    pub object_id: ObjectId,
+    pub wire_b3: [u8; 32],
+    pub account_generation: u64,
+    pub episode_seq: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeleteRow {
     pub object_id: ObjectId,
     pub scheduled_at: u64,
+    pub token: DeleteToken,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -395,11 +536,21 @@ pub enum Effect {
     },
     UpsertHead(HeadRow),
     InsertJournal(JournalRow),
+    InsertPublicationDeclaration {
+        pub_id: PubId,
+        declaration: crate::client_ops::PublicationDeclaration,
+    },
+    DeletePublicationDeclaration(PubId),
     SetStagedSettlement(StagedRow),
     ClearStagedSettlement(PubId),
     InsertPin(PinRow),
     DeletePin(PinId),
     InsertSupport(SupportRow),
+    DeleteSupport {
+        dev: Pseudonym,
+        rank: u64,
+        id: ObjectId,
+    },
     InsertEntrySupport {
         dev: Pseudonym,
         rank: u64,
@@ -421,8 +572,11 @@ pub enum Effect {
         timestamp: u64,
     },
     UpdateRegisters(Registers),
+    SetControlHead([u8; 32]),
+    InsertChain(ChainRow),
     UpdateRoster(RosterState),
     SetSessionReseedUnacked(bool),
+    UpsertWrapper(WrapperRow),
     UpsertSessionWatermark(SessionWatermark),
     InsertDelete(DeleteRow),
     RemoveDelete(ObjectId),
@@ -433,6 +587,14 @@ pub enum Effect {
 
 /// The AccountRows trait: CP2 §2 normative interface.
 pub trait AccountRows {
+    fn set_request_time(&mut self, now: u64);
+    fn request_time(&self) -> u64;
+    fn chain_page(&self, _from: u64, _after: Option<Cursor>) -> R<Page<ChainRow>> {
+        Err(RowsError::Unimplemented("chain_page"))
+    }
+    fn generations_page(&self, _after: Option<Cursor>) -> R<Page<GenerationRow>> {
+        Err(RowsError::Unimplemented("generations_page"))
+    }
     fn object(&self, id: &ObjectId) -> R<Option<ObjectRow>>;
     fn objects(&self, ids: &IdSet<256>) -> R<Vec<Option<ObjectRow>>>;
     fn pending_bindings(&self, ids: &IdSet<256>) -> R<Vec<Option<PendingRow>>>;
@@ -468,6 +630,9 @@ pub trait AccountRows {
     fn control_head(&self) -> R<[u8; 32]>;
     fn roster(&self) -> R<RosterState>;
     fn session_reseed_unacked(&self) -> R<bool>;
+    fn wrapper(&self, _locator: &[u8; 32]) -> R<Option<WrapperRow>> {
+        Err(RowsError::Unimplemented("wrapper"))
+    }
     fn session_watermark(&self, session_ref: &SessionRef) -> R<Option<SessionWatermark>>;
     fn support(&self, dev: &Pseudonym, rank: u64, ids: &IdSet<256>) -> R<Vec<SupportRow>>;
     fn entry_support(
@@ -477,6 +642,15 @@ pub trait AccountRows {
         entry: &EntryPseudonym,
         after: Option<Cursor>,
     ) -> R<Page<ObjectId>>;
+    fn publication_declaration(
+        &self,
+        pub_id: &PubId,
+    ) -> R<Option<crate::client_ops::PublicationDeclaration>>;
+    fn publication_declaration_page(
+        &self,
+        pub_id: &PubId,
+        cursor: u64,
+    ) -> R<Option<Vec<crate::client_ops::PublicationRecord>>>;
     fn staged_settlement(&self, pub_id: &PubId) -> R<Option<StagedRow>>;
     fn task(&self, kind: TaskKind) -> R<Option<TaskRow>>;
 
@@ -498,6 +672,7 @@ pub trait AccountRows {
         after: Option<Cursor>,
     ) -> R<Page<GenerationEntryRow>>;
     fn unreferenced_objects(&self, older_than: u64, after: Option<Cursor>) -> R<Page<ObjectId>>;
+    fn delete_claim(&self, id: &ObjectId) -> R<Option<DeleteRow>>;
     fn pending_deletes(&self, after: Option<Cursor>) -> R<Page<DeleteRow>>;
     fn expired_nonces(&self, now: u64, after: Option<Cursor>) -> R<Page<Nonce>>;
 
@@ -540,6 +715,8 @@ pub trait AccountRows {
 /// In-memory implementation of AccountRows using BTreeMaps.
 #[derive(Debug, Clone, Default)]
 pub struct MemRows {
+    pub request_now: u64,
+    pub control_chain: BTreeMap<u64, Vec<u8>>,
     pub objects: BTreeMap<ObjectId, ObjectRow>,
     pub pending_rows: BTreeMap<ObjectId, PendingRow>,
     pub generations: BTreeMap<(Pseudonym, u64), GenerationRow>,
@@ -562,9 +739,11 @@ pub struct MemRows {
     pub control_head: [u8; 32],
     pub roster_state: RosterState,
     pub session_reseed_unacknowledged: bool,
+    pub wrappers: BTreeMap<[u8; 32], WrapperRow>,
     pub session_watermarks: BTreeMap<SessionRef, SessionWatermark>,
     pub support_rows: BTreeMap<(Pseudonym, u64, ObjectId), SupportRow>,
     pub entry_supports: BTreeMap<(Pseudonym, u64, EntryPseudonym), Vec<ObjectId>>,
+    pub publication_declarations: BTreeMap<PubId, crate::client_ops::PublicationDeclaration>,
     pub staged_settlements: BTreeMap<PubId, StagedRow>,
     pub tasks: BTreeMap<TaskKind, TaskRow>,
     pub deletes: BTreeMap<ObjectId, DeleteRow>,
@@ -577,12 +756,75 @@ impl MemRows {
 }
 
 impl AccountRows for MemRows {
+    fn set_request_time(&mut self, now: u64) {
+        self.request_now = now;
+    }
+    fn request_time(&self) -> u64 {
+        self.request_now
+    }
+    fn chain_page(&self, from: u64, after: Option<Cursor>) -> R<Page<ChainRow>> {
+        let start = match after {
+            Some(cursor) => {
+                let (seq, hash) = decode_chain_cursor(&cursor)?;
+                let wire = self
+                    .control_chain
+                    .get(&seq)
+                    .ok_or_else(|| RowsError::InvalidInput("invalid_chain_cursor".into()))?;
+                if seq < from || blake3::hash(wire).as_bytes() != &hash {
+                    return Err(RowsError::InvalidInput("invalid_chain_cursor".into()));
+                }
+                match seq.checked_add(1) {
+                    Some(next) => next,
+                    None => return Ok(Page::empty()),
+                }
+            }
+            None => from,
+        };
+        let rows: Vec<_> = self
+            .control_chain
+            .range(start..)
+            .take(CHAIN_PAGE_RECORDS)
+            .map(|(&seq, wire)| ChainRow {
+                seq,
+                wire: wire.clone(),
+            })
+            .collect();
+        let next = (rows.len() == CHAIN_PAGE_RECORDS)
+            .then(|| chain_cursor(rows.last().expect("full page")));
+        Page::new(rows, next)
+    }
+
+    fn generations_page(&self, after: Option<Cursor>) -> R<Page<GenerationRow>> {
+        let after = after.as_deref().map(decode_generation_cursor).transpose()?;
+        let rows: Vec<_> = self
+            .generations
+            .iter()
+            .filter(|(key, row)| {
+                row.state != GenerationState::Staged && after.is_none_or(|after| **key > after)
+            })
+            .take(GENERATIONS_PAGE_ROWS)
+            .map(|(_, row)| row.clone())
+            .collect();
+        let next = (rows.len() == GENERATIONS_PAGE_ROWS)
+            .then(|| generation_cursor(rows.last().expect("full page")));
+        Page::new(rows, next)
+    }
+
     fn object(&self, id: &ObjectId) -> R<Option<ObjectRow>> {
-        Ok(self.objects.get(id).cloned())
+        let Some(mut object) = self.objects.get(id).cloned() else {
+            return Ok(None);
+        };
+        let binding = self.pending_rows.get(id);
+        let publication = binding
+            .map(|binding| self.reservation(&binding.pub_id))
+            .transpose()?
+            .flatten();
+        object.state = effective_state(&object, binding, publication.as_ref())?;
+        Ok(Some(object))
     }
 
     fn objects(&self, ids: &IdSet<256>) -> R<Vec<Option<ObjectRow>>> {
-        Ok(ids.iter().map(|id| self.objects.get(id).cloned()).collect())
+        ids.iter().map(|id| self.object(id)).collect()
     }
 
     fn pending_bindings(&self, ids: &IdSet<256>) -> R<Vec<Option<PendingRow>>> {
@@ -689,16 +931,26 @@ impl AccountRows for MemRows {
     }
 
     fn reservation(&self, pub_id: &PubId) -> R<Option<ReservationRow>> {
-        Ok(self.reservations.get(pub_id).cloned())
+        Ok(self
+            .reservations
+            .get(pub_id)
+            .cloned()
+            .map(|row| publication_at(row, self.request_now)))
     }
 
-    fn reservation_claims(&self, pub_id: &PubId, _after: Option<Cursor>) -> R<Page<PendingRow>> {
-        let rows = self
+    fn reservation_claims(&self, pub_id: &PubId, after: Option<Cursor>) -> R<Page<PendingRow>> {
+        let after = after.as_deref().map(decode_object_cursor).transpose()?;
+        let mut rows = self
             .reservation_claims_map
             .get(pub_id)
             .cloned()
             .unwrap_or_default();
-        Page::new(rows, None)
+        rows.sort_by_key(|row| row.object_id);
+        rows.retain(|row| after.is_none_or(|cursor| row.object_id > cursor));
+        rows.truncate(PAGE_CAP);
+        let next = (rows.len() == PAGE_CAP)
+            .then(|| object_cursor(&rows.last().expect("full page").object_id));
+        Page::new(rows, next)
     }
 
     fn pin(&self, pin_id: &PinId) -> R<Option<PinRow>> {
@@ -754,6 +1006,10 @@ impl AccountRows for MemRows {
         Ok(self.session_reseed_unacknowledged)
     }
 
+    fn wrapper(&self, locator: &[u8; 32]) -> R<Option<WrapperRow>> {
+        Ok(self.wrappers.get(locator).cloned())
+    }
+
     fn session_watermark(&self, session_ref: &SessionRef) -> R<Option<SessionWatermark>> {
         Ok(self.session_watermarks.get(session_ref).cloned())
     }
@@ -783,6 +1039,28 @@ impl AccountRows for MemRows {
         Page::new(rows, None)
     }
 
+    fn publication_declaration(
+        &self,
+        pub_id: &PubId,
+    ) -> R<Option<crate::client_ops::PublicationDeclaration>> {
+        Ok(self.publication_declarations.get(pub_id).cloned())
+    }
+
+    fn publication_declaration_page(
+        &self,
+        pub_id: &PubId,
+        cursor: u64,
+    ) -> R<Option<Vec<crate::client_ops::PublicationRecord>>> {
+        self.publication_declarations
+            .get(pub_id)
+            .map(|declaration| {
+                declaration
+                    .page(cursor)
+                    .map_err(|message| RowsError::InvalidInput(message.into()))
+            })
+            .transpose()
+    }
+
     fn staged_settlement(&self, pub_id: &PubId) -> R<Option<StagedRow>> {
         Ok(self.staged_settlements.get(pub_id).cloned())
     }
@@ -791,13 +1069,20 @@ impl AccountRows for MemRows {
         Ok(self.tasks.get(&kind).cloned())
     }
 
-    fn closure_page(
-        &self,
-        _dev: &Pseudonym,
-        _rank: u64,
-        _after: Option<Cursor>,
-    ) -> R<Page<ObjectId>> {
-        Page::new(Vec::new(), None)
+    fn closure_page(&self, dev: &Pseudonym, rank: u64, after: Option<Cursor>) -> R<Page<ObjectId>> {
+        let after = after.as_deref().map(decode_object_cursor).transpose()?;
+        let mut rows = self
+            .support_rows
+            .keys()
+            .filter(|(row_dev, row_rank, id)| {
+                row_dev == dev && *row_rank == rank && after.is_none_or(|cursor| *id > cursor)
+            })
+            .map(|(_, _, id)| *id)
+            .take(PAGE_CAP)
+            .collect::<Vec<_>>();
+        rows.sort_unstable();
+        let next = (rows.len() == PAGE_CAP).then(|| object_cursor(rows.last().expect("full page")));
+        Page::new(rows, next)
     }
 
     fn expired_reservations(&self, now: u64, _after: Option<Cursor>) -> R<Page<ReservationRow>> {
@@ -877,6 +1162,10 @@ impl AccountRows for MemRows {
         Page::new(rows, None)
     }
 
+    fn delete_claim(&self, id: &ObjectId) -> R<Option<DeleteRow>> {
+        Ok(self.deletes.get(id).cloned())
+    }
+
     fn pending_deletes(&self, _after: Option<Cursor>) -> R<Page<DeleteRow>> {
         let rows: Vec<DeleteRow> = self.deletes.values().take(PAGE_CAP).cloned().collect();
         Page::new(rows, None)
@@ -893,7 +1182,41 @@ impl AccountRows for MemRows {
         Page::new(rows, None)
     }
 
+    fn read_state_counts(&self) -> R<Option<serde_json::Value>> {
+        Ok(Some(serde_json::json!({
+            "pending_deletion": self
+                .objects
+                .values()
+                .filter(|row| row.state == ObjectState::DeletePending)
+                .count(),
+            "migration_pending_count": 0,
+        })))
+    }
+
     fn apply(&mut self, effects: &[Effect]) -> R<()> {
+        let mut declarations = BTreeMap::new();
+        for effect in effects {
+            match effect {
+                Effect::InsertPublicationDeclaration { pub_id, .. } => {
+                    let present = declarations
+                        .entry(*pub_id)
+                        .or_insert_with(|| self.publication_declarations.contains_key(pub_id));
+                    if *present {
+                        return Err(RowsError::Conflict("publication_declaration_exists".into()));
+                    }
+                    *present = true;
+                }
+                Effect::DeletePublicationDeclaration(pub_id)
+                | Effect::UpdateReservation {
+                    pub_id,
+                    state: ReservationState::Expired,
+                    ..
+                } => {
+                    declarations.insert(*pub_id, false);
+                }
+                _ => {}
+            }
+        }
         for effect in effects {
             match effect {
                 Effect::InsertObject(obj) => {
@@ -967,6 +1290,10 @@ impl AccountRows for MemRows {
                         .entry(gen.manifest_id)
                         .or_default()
                         .insert((gen.device, gen.rank));
+                    self.object_gen_index
+                        .entry(gen.manifest_id)
+                        .or_default()
+                        .insert((gen.device, gen.rank));
                 }
                 Effect::UpdateGenerationState { dev, rank, state } => {
                     if let Some(g) = self.generations.get_mut(&(*dev, *rank)) {
@@ -981,6 +1308,12 @@ impl AccountRows for MemRows {
                             rows.remove(&(*dev, *rank));
                             if rows.is_empty() {
                                 self.manifest_generations.remove(&generation.manifest_id);
+                            }
+                        }
+                        if let Some(rows) = self.object_gen_index.get_mut(&generation.manifest_id) {
+                            rows.remove(&(*dev, *rank));
+                            if rows.is_empty() {
+                                self.object_gen_index.remove(&generation.manifest_id);
                             }
                         }
                     }
@@ -1024,6 +1357,9 @@ impl AccountRows for MemRows {
                         r.state = *state;
                         r.unspent_allotment = *unspent;
                     }
+                    if *state == ReservationState::Expired {
+                        self.publication_declarations.remove(pub_id);
+                    }
                 }
                 Effect::UpsertHead(head) => {
                     self.heads.insert(head.device, head.clone());
@@ -1039,6 +1375,16 @@ impl AccountRows for MemRows {
                             kind: journal.kind,
                         },
                     );
+                }
+                Effect::InsertPublicationDeclaration {
+                    pub_id,
+                    declaration,
+                } => {
+                    self.publication_declarations
+                        .insert(*pub_id, declaration.clone());
+                }
+                Effect::DeletePublicationDeclaration(pub_id) => {
+                    self.publication_declarations.remove(pub_id);
                 }
                 Effect::SetStagedSettlement(staged) => {
                     self.staged_settlements
@@ -1062,6 +1408,15 @@ impl AccountRows for MemRows {
                         .entry(support.object_id)
                         .or_default()
                         .insert((support.device, support.rank));
+                }
+                Effect::DeleteSupport { dev, rank, id } => {
+                    self.support_rows.remove(&(*dev, *rank, *id));
+                    if let Some(rows) = self.object_gen_index.get_mut(id) {
+                        rows.remove(&(*dev, *rank));
+                        if rows.is_empty() {
+                            self.object_gen_index.remove(id);
+                        }
+                    }
                 }
                 Effect::InsertEntrySupport {
                     dev,
@@ -1104,8 +1459,17 @@ impl AccountRows for MemRows {
                 Effect::UpdateRegisters(regs) => {
                     self.reg = regs.clone();
                 }
+                Effect::SetControlHead(head) => {
+                    self.control_head = *head;
+                }
+                Effect::InsertChain(row) => {
+                    self.control_chain.insert(row.seq, row.wire.clone());
+                }
                 Effect::UpdateRoster(roster) => {
                     self.roster_state = roster.clone();
+                }
+                Effect::UpsertWrapper(row) => {
+                    self.wrappers.insert(row.locator, row.clone());
                 }
                 Effect::SetSessionReseedUnacked(value) => {
                     self.session_reseed_unacknowledged = *value;
@@ -1132,5 +1496,140 @@ impl AccountRows for MemRows {
             }
         }
         Ok(())
+    }
+}
+
+/// Compute the row changes that admit a session object's upload claim.
+/// The caller must read and apply these changes in one account transaction:
+/// checking quota separately in each session's Durable Object could let two
+/// writers spend the same remaining account capacity.
+pub fn session_claim<S: AccountRows>(
+    rows: &S,
+    mut claim: ObjectRow,
+    now_ms: u64,
+) -> R<Vec<Effect>> {
+    let provenance = claim
+        .session_provenance
+        .as_ref()
+        .ok_or_else(|| RowsError::InvalidInput("session_provenance_missing".into()))?;
+    if claim.claim_expiry.is_none_or(|expiry| expiry <= now_ms) {
+        return Err(RowsError::Conflict("claim_expired".into()));
+    }
+    let mut registers = rows.registers()?;
+    if provenance.account_generation != registers.account_generation {
+        return Err(RowsError::Conflict("object_id_bound_differently".into()));
+    }
+    if rows.retired(&claim.object_id)?.is_some() {
+        return Err(RowsError::Conflict("retired_id".into()));
+    }
+    if let Some(existing) = rows.object(&claim.object_id)? {
+        if existing.state == ObjectState::Deleted {
+            return Err(RowsError::Conflict("retired_id".into()));
+        }
+        if rows.delete_claim(&claim.object_id)?.is_some() {
+            return Err(RowsError::Conflict("delete_pending_reuse".into()));
+        }
+        if existing.session_provenance != claim.session_provenance
+            || existing.wire_b3 != claim.wire_b3
+            || existing.wire_len != claim.wire_len
+            || existing.object_type != claim.object_type
+        {
+            return Err(RowsError::Conflict("object_id_bound_differently".into()));
+        }
+        claim.refcount = existing.refcount;
+        claim.upload_seq = existing.upload_seq;
+        claim.state = if existing.state == ObjectState::Live {
+            ObjectState::Live
+        } else {
+            ObjectState::Claimed
+        };
+        claim.unreferenced_since = None;
+        return Ok(vec![Effect::InsertObject(claim)]);
+    }
+    if rows
+        .session_watermark(&provenance.session_ref)?
+        .is_some_and(|watermark| provenance.claim_seq <= watermark.watermark)
+    {
+        return Err(RowsError::Conflict("claim_seq_conflict".into()));
+    }
+    registers.used_bytes = registers
+        .used_bytes
+        .checked_add(claim.wire_len)
+        .filter(|used| *used <= registers.quota_bytes)
+        .ok_or_else(|| RowsError::Conflict("quota_exceeded".into()))?;
+    let watermark = SessionWatermark {
+        session_ref: provenance.session_ref,
+        watermark: provenance.claim_seq,
+    };
+    claim.state = ObjectState::Claimed;
+    claim.upload_seq = provenance.claim_seq;
+    claim.refcount = 0;
+    claim.unreferenced_since = None;
+    Ok(vec![
+        Effect::InsertObject(claim),
+        Effect::UpdateRegisters(registers),
+        Effect::UpsertSessionWatermark(watermark),
+    ])
+}
+
+#[cfg(test)]
+mod paged_read_tests {
+    use super::*;
+
+    #[test]
+    fn chain_page_at_bound_continues_and_past_end_finishes() {
+        let mut rows = MemRows::default();
+        for seq in 0..CHAIN_PAGE_RECORDS as u64 {
+            rows.control_chain.insert(seq, seq.to_be_bytes().to_vec());
+        }
+        let page = rows.chain_page(0, None).unwrap();
+        assert_eq!(page.rows.len(), CHAIN_PAGE_RECORDS);
+        assert!(page.next.is_some());
+        let end = rows.chain_page(0, page.next).unwrap();
+        assert!(end.rows.is_empty());
+        assert!(end.next.is_none());
+    }
+
+    #[test]
+    fn chain_page_refuses_forged_or_cross_range_cursor() {
+        let mut rows = MemRows::default();
+        rows.control_chain.insert(0, vec![1, 2, 3]);
+        let authentic = chain_cursor(&ChainRow {
+            seq: 0,
+            wire: vec![1, 2, 3],
+        });
+        let forged = chain_cursor(&ChainRow {
+            seq: 0,
+            wire: vec![4],
+        });
+        assert!(rows.chain_page(0, Some(forged)).is_err());
+        assert!(rows.chain_page(1, Some(authentic)).is_err());
+        assert!(decode_chain_cursor(&"é".repeat(40)).is_err());
+    }
+
+    #[test]
+    fn generations_page_preserves_device_rank_cursor_and_finishes() {
+        let mut rows = MemRows::default();
+        for rank in 0..GENERATIONS_PAGE_ROWS as u64 {
+            rows.apply(&[Effect::InsertGeneration(GenerationRow {
+                device: [1; 16],
+                rank,
+                manifest_id: [2; 16],
+                commit_hash: [3; 32],
+                parent_manifest_id: None,
+                published_at: 4,
+                key_epoch: 0,
+                state: GenerationState::Retained,
+                retire_after: None,
+            })])
+            .unwrap();
+        }
+        let page = rows.generations_page(None).unwrap();
+        assert_eq!(page.rows.len(), GENERATIONS_PAGE_ROWS);
+        assert!(page.next.is_some());
+        let end = rows.generations_page(page.next).unwrap();
+        assert!(end.rows.is_empty());
+        assert!(end.next.is_none());
+        assert!(rows.generations_page(Some("bad".into())).is_err());
     }
 }
