@@ -1557,11 +1557,13 @@ impl WorkerClient {
             self.http.put(format!("{}/o/{object_id}", self.base_url)),
             false,
         );
+        if let Some(domain) = domain {
+            request = request.header("x-engram-claim-domain", domain);
+        }
         if let Some((receipt, claims)) = authority {
             let receipt = serde_json::to_vec(receipt).map_err(|error| error.to_string())?;
             let claims = serde_json::to_vec(claims).map_err(|error| error.to_string())?;
             request = request
-                .header("x-engram-claim-domain", domain.unwrap_or("publish"))
                 .header(
                     "x-engram-claim-receipt",
                     engram_core::jwt::b64url_encode(&receipt),
