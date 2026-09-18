@@ -1269,68 +1269,6 @@ impl AccountRows for MemRows {
     }
 }
 
-#[cfg(test)]
-mod paged_read_tests {
-    use super::*;
-
-    #[test]
-    fn chain_page_at_bound_continues_and_past_end_finishes() {
-        let mut rows = MemRows::default();
-        for seq in 0..CHAIN_PAGE_RECORDS as u64 {
-            rows.control_chain.insert(seq, seq.to_be_bytes().to_vec());
-        }
-        let page = rows.chain_page(0, None).unwrap();
-        assert_eq!(page.rows.len(), CHAIN_PAGE_RECORDS);
-        assert!(page.next.is_some());
-        let end = rows.chain_page(0, page.next).unwrap();
-        assert!(end.rows.is_empty());
-        assert!(end.next.is_none());
-    }
-
-    #[test]
-    fn chain_page_refuses_forged_or_cross_range_cursor() {
-        let mut rows = MemRows::default();
-        rows.control_chain.insert(0, vec![1, 2, 3]);
-        let authentic = chain_cursor(&ChainRow {
-            seq: 0,
-            wire: vec![1, 2, 3],
-        });
-        let forged = chain_cursor(&ChainRow {
-            seq: 0,
-            wire: vec![4],
-        });
-        assert!(rows.chain_page(0, Some(forged)).is_err());
-        assert!(rows.chain_page(1, Some(authentic)).is_err());
-        assert!(decode_chain_cursor(&"é".repeat(40)).is_err());
-    }
-
-    #[test]
-    fn generations_page_preserves_device_rank_cursor_and_finishes() {
-        let mut rows = MemRows::default();
-        for rank in 0..GENERATIONS_PAGE_ROWS as u64 {
-            rows.apply(&[Effect::InsertGeneration(GenerationRow {
-                device: [1; 16],
-                rank,
-                manifest_id: [2; 16],
-                commit_hash: [3; 32],
-                parent_manifest_id: None,
-                published_at: 4,
-                key_epoch: 0,
-                state: GenerationState::Retained,
-                retire_after: None,
-            })])
-            .unwrap();
-        }
-        let page = rows.generations_page(None).unwrap();
-        assert_eq!(page.rows.len(), GENERATIONS_PAGE_ROWS);
-        assert!(page.next.is_some());
-        let end = rows.generations_page(page.next).unwrap();
-        assert!(end.rows.is_empty());
-        assert!(end.next.is_none());
-        assert!(rows.generations_page(Some("bad".into())).is_err());
-    }
-}
-
 /// Compute the row changes that admit a session object's upload claim.
 /// The caller must read and apply these changes in one account transaction:
 /// checking quota separately in each session's Durable Object could let two
@@ -1402,4 +1340,66 @@ pub fn session_claim<S: AccountRows>(
         Effect::UpdateRegisters(registers),
         Effect::UpsertSessionWatermark(watermark),
     ])
+}
+
+#[cfg(test)]
+mod paged_read_tests {
+    use super::*;
+
+    #[test]
+    fn chain_page_at_bound_continues_and_past_end_finishes() {
+        let mut rows = MemRows::default();
+        for seq in 0..CHAIN_PAGE_RECORDS as u64 {
+            rows.control_chain.insert(seq, seq.to_be_bytes().to_vec());
+        }
+        let page = rows.chain_page(0, None).unwrap();
+        assert_eq!(page.rows.len(), CHAIN_PAGE_RECORDS);
+        assert!(page.next.is_some());
+        let end = rows.chain_page(0, page.next).unwrap();
+        assert!(end.rows.is_empty());
+        assert!(end.next.is_none());
+    }
+
+    #[test]
+    fn chain_page_refuses_forged_or_cross_range_cursor() {
+        let mut rows = MemRows::default();
+        rows.control_chain.insert(0, vec![1, 2, 3]);
+        let authentic = chain_cursor(&ChainRow {
+            seq: 0,
+            wire: vec![1, 2, 3],
+        });
+        let forged = chain_cursor(&ChainRow {
+            seq: 0,
+            wire: vec![4],
+        });
+        assert!(rows.chain_page(0, Some(forged)).is_err());
+        assert!(rows.chain_page(1, Some(authentic)).is_err());
+        assert!(decode_chain_cursor(&"é".repeat(40)).is_err());
+    }
+
+    #[test]
+    fn generations_page_preserves_device_rank_cursor_and_finishes() {
+        let mut rows = MemRows::default();
+        for rank in 0..GENERATIONS_PAGE_ROWS as u64 {
+            rows.apply(&[Effect::InsertGeneration(GenerationRow {
+                device: [1; 16],
+                rank,
+                manifest_id: [2; 16],
+                commit_hash: [3; 32],
+                parent_manifest_id: None,
+                published_at: 4,
+                key_epoch: 0,
+                state: GenerationState::Retained,
+                retire_after: None,
+            })])
+            .unwrap();
+        }
+        let page = rows.generations_page(None).unwrap();
+        assert_eq!(page.rows.len(), GENERATIONS_PAGE_ROWS);
+        assert!(page.next.is_some());
+        let end = rows.generations_page(page.next).unwrap();
+        assert!(end.rows.is_empty());
+        assert!(end.next.is_none());
+        assert!(rows.generations_page(Some("bad".into())).is_err());
+    }
 }
