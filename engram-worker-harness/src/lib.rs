@@ -60,6 +60,85 @@ static START_LOCK: Mutex<()> = Mutex::new(());
 /// with EADDRINUSE. Other failures are never retried.
 const PORT_COLLISION_RETRIES: usize = 3;
 
+/// Name of the ownership record every harness writes beside its state so a
+/// later run can tell a live harness from the residue of a test process that
+/// died without running `Drop` (a killed session, a timed-out worker). Wrangler
+/// and workerd survive their parent on macOS, so without this record a cut
+/// test run leaves a runtime at full CPU until someone notices.
+const OWNER_RECORD: &str = "owner.json";
+const HARNESS_DIR_PREFIX: &str = "engram-real-worker-e2e-";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct OwnerRecord {
+    owner_pid: u32,
+    worker_pgid: i32,
+}
+
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    // kill(pid, 0) probes existence without signalling. ESRCH is the only
+    // "dead" answer; EPERM means alive but not ours, which we treat as alive
+    // so a reused pid can never be mistaken for our dead owner.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+/// Kill the runtimes of harness directories whose owning test process is gone,
+/// then remove the directories. Only process groups our own owner records
+/// name are ever signalled; nothing is matched by name.
+#[cfg(unix)]
+pub fn reap_orphaned_harnesses() -> usize {
+    let Ok(entries) = fs::read_dir(std::env::temp_dir()) else {
+        return 0;
+    };
+    let mut reaped = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_harness_dir = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(HARNESS_DIR_PREFIX));
+        if !is_harness_dir {
+            continue;
+        }
+        let Ok(bytes) = fs::read(path.join(OWNER_RECORD)) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_slice::<OwnerRecord>(&bytes) else {
+            continue;
+        };
+        if process_alive(record.owner_pid) {
+            continue;
+        }
+        unsafe {
+            libc::kill(-record.worker_pgid, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && process_alive(record.worker_pgid as u32) {
+            thread::sleep(Duration::from_millis(100));
+        }
+        if process_alive(record.worker_pgid as u32) {
+            unsafe {
+                libc::kill(-record.worker_pgid, libc::SIGKILL);
+            }
+        }
+        eprintln!(
+            "real_worker harness: reaped orphaned runtime pgid {} (owner pid {} is dead) at {}",
+            record.worker_pgid,
+            record.owner_pid,
+            path.display()
+        );
+        let _ = fs::remove_dir_all(&path);
+        reaped += 1;
+    }
+    reaped
+}
+
+#[cfg(not(unix))]
+pub fn reap_orphaned_harnesses() -> usize {
+    0
+}
+
 #[derive(Debug)]
 pub struct HttpResponse {
     pub status: u16,
@@ -221,6 +300,7 @@ impl WorkerHarness {
         let _serialised = START_LOCK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        reap_orphaned_harnesses();
         let mut attempt = 0;
         loop {
             harness.port = available_port()?;
@@ -765,6 +845,17 @@ impl WorkerHarness {
         let child = command
             .spawn()
             .map_err(|error| format!("start Wrangler: {error}"))?;
+        // The record must exist before we wait on readiness: a test process
+        // killed during startup is exactly the case the reaper is for.
+        let record = OwnerRecord {
+            owner_pid: std::process::id(),
+            worker_pgid: child.id() as i32,
+        };
+        fs::write(
+            self.root.join(OWNER_RECORD),
+            serde_json::to_vec(&record).expect("owner record serialises"),
+        )
+        .map_err(|error| format!("write harness owner record: {error}"))?;
         self.worker = Some(WorkerProcess { child });
         self.wait_until_ready()
     }

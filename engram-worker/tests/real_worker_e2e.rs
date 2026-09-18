@@ -143,6 +143,12 @@ fn main() -> ExitCode {
             Arc::clone(&fixture),
             required_runtime_mode_missing_exits_nonzero,
         ),
+        #[cfg(unix)]
+        trial(
+            "orphan_reaper_kills_dead_owners_and_spares_live_ones",
+            Arc::clone(&fixture),
+            orphan_reaper_kills_dead_owners_and_spares_live_ones,
+        ),
         trial(
             "negative_trial_retaining_row_fails_residual_assertion",
             Arc::clone(&fixture),
@@ -578,6 +584,106 @@ fn required_runtime_mode_missing_exits_nonzero(
     }
     if evaluate_runtime_entry(false, &missing).is_err() {
         return Err("normal mode must permit an ignored runtime trial".into());
+    }
+    Ok(())
+}
+
+/// The reaper must kill a runtime whose owning test process is gone and must
+/// leave a runtime whose owner is alive untouched. Both arms use `sleep`
+/// processes in their own process groups standing in for workerd, and the
+/// dead owner is a real pid that has exited, not a made-up number.
+#[cfg(unix)]
+fn orphan_reaper_kills_dead_owners_and_spares_live_ones(
+    _harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    fn spawn_group() -> Result<std::process::Child, String> {
+        let mut command = Command::new("sleep");
+        command.arg("300").process_group(0);
+        command
+            .spawn()
+            .map_err(|error| format!("spawn sleep: {error}"))
+    }
+    fn alive(pid: u32) -> bool {
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    }
+    fn harness_dir(tag: &str) -> Result<std::path::PathBuf, String> {
+        let dir = std::env::temp_dir().join(format!(
+            "engram-real-worker-e2e-reaper-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir)
+            .map_err(|error| format!("create {}: {error}", dir.display()))?;
+        Ok(dir)
+    }
+
+    // A pid that has genuinely exited: spawn and wait a trivial process.
+    let mut exited = Command::new("true")
+        .spawn()
+        .map_err(|error| format!("spawn true: {error}"))?;
+    let dead_owner = exited.id();
+    exited
+        .wait()
+        .map_err(|error| format!("wait true: {error}"))?;
+
+    let mut orphan = spawn_group()?;
+    let orphan_dir = harness_dir("orphan")?;
+    std::fs::write(
+        orphan_dir.join("owner.json"),
+        format!(
+            r#"{{"owner_pid":{dead_owner},"worker_pgid":{}}}"#,
+            orphan.id()
+        ),
+    )
+    .map_err(|error| format!("write orphan record: {error}"))?;
+
+    let mut live = spawn_group()?;
+    let live_dir = harness_dir("live")?;
+    std::fs::write(
+        live_dir.join("owner.json"),
+        format!(
+            r#"{{"owner_pid":{},"worker_pgid":{}}}"#,
+            std::process::id(),
+            live.id()
+        ),
+    )
+    .map_err(|error| format!("write live record: {error}"))?;
+
+    if !alive(orphan.id()) || !alive(live.id()) {
+        return Err("precondition: both stand-in runtimes must be alive before reaping".into());
+    }
+
+    let reaped = real_worker::reap_orphaned_harnesses();
+
+    let orphan_gone = orphan
+        .try_wait()
+        .map_err(|error| format!("poll orphan: {error}"))?
+        .is_some();
+    let live_alive = alive(live.id());
+    let _ = live.kill();
+    let _ = live.wait();
+    let _ = std::fs::remove_dir_all(&live_dir);
+
+    if reaped < 1 {
+        return Err(format!(
+            "expected at least one reaped harness, got {reaped}"
+        ));
+    }
+    if !orphan_gone {
+        let _ = orphan.kill();
+        return Err("runtime with a dead owner survived the reaper".into());
+    }
+    if orphan_dir.exists() {
+        return Err("orphan harness directory was not removed".into());
+    }
+    if !live_alive {
+        return Err("runtime with a live owner was killed by the reaper".into());
     }
     Ok(())
 }
