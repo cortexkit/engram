@@ -1027,7 +1027,7 @@ async fn forward_device_auth(mut req: Request, env: &Env, account_id: &str) -> R
     init.with_method(Method::Post);
     init.with_body(Some(body.into()));
     let mut forwarded =
-        Request::new_with_init(&format!("https://do/account/{account_id}/op"), &init)?;
+        Request::new_with_init(&format!("https://do/account/{account_id}/auth"), &init)?;
     forwarded.headers_mut()?.set("x-engram-edge-request", "1")?;
     let ns = env.durable_object("ENGRAM_ACCOUNT")?;
     let stub = ns.id_from_name(account_id)?.get_stub()?;
