@@ -83,6 +83,16 @@ fn main() -> ExitCode {
             canonical_object_ids_refuse_uppercase_and_lowercase_round_trip_exact_bytes,
         ),
         trial(
+            "expired_unfinalized_reservation_removes_bytes_and_refuses_late_put",
+            Arc::clone(&fixture),
+            expired_unfinalized_reservation_removes_bytes_and_refuses_late_put,
+        ),
+        trial(
+            "edge_forwards_the_enable_attestation_header_to_the_account_do",
+            Arc::clone(&fixture),
+            edge_forwards_the_enable_attestation_header_to_the_account_do,
+        ),
+        trial(
             "lifecycle_write_is_observed_by_state_and_has_bidirectional_fences",
             Arc::clone(&fixture),
             lifecycle_write_is_observed_by_state_and_has_bidirectional_fences,
@@ -456,6 +466,112 @@ fn canonical_object_ids_refuse_uppercase_and_lowercase_round_trip_exact_bytes(
     let read = account.client.get_object(&lowercase)?;
     assert_status(read.status, 200, "lowercase object GET")?;
     assert_equal(read.body, wire, "lowercase exact-byte round trip")
+}
+
+fn expired_unfinalized_reservation_removes_bytes_and_refuses_late_put(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let mut harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut account = V2Account::create(&harness, 0x55, 1_000_000)?;
+    let pub_id = [0x71; 16];
+    let object_id = [0x72; 16];
+    let manifest_id = [0x73; 16];
+    let object = object_wire(account.id, object_id, 0x74, ObjectType::Chunk);
+    let manifest = object_wire(account.id, manifest_id, 0x75, ObjectType::Manifest);
+    account.reserve_and_claim(
+        pub_id,
+        now_ms().saturating_add(600_000),
+        vec![
+            claim_for(object_id, ObjectType::Chunk, &object),
+            claim_for(manifest_id, ObjectType::Manifest, &manifest),
+        ],
+    )?;
+    for (id, wire) in [(object_id, &object), (manifest_id, &manifest)] {
+        let stored =
+            account
+                .client
+                .put_object(&real_worker::hex(&id), wire, 1, Some((pub_id, 0)))?;
+        assert_status(stored.status, 200, "expiry fixture PUT")?;
+    }
+    let declaration = PublicationDeclaration {
+        entries: vec![PublicationEntry {
+            entry_pseudonym: [0x76; 16],
+            disposition: PublicationDisposition::Captured,
+            object_count: 1,
+        }],
+        closure: vec![claim_for(object_id, ObjectType::Chunk, &object)],
+        support: vec![PublicationSupport {
+            entry_pseudonym: [0x76; 16],
+            object_id,
+        }],
+    };
+    let begun = account.publish(&PublishRequest::HeadCasBegin {
+        pub_id,
+        device: account.pseudonym,
+        expected_manifest_id: None,
+        rank: 1,
+        manifest_id,
+        head_hash: [0x77; 32],
+        declaration,
+    })?;
+    assert_status(begun.status, 200, "staged publication before expiry")?;
+
+    let key = format!(
+        "{}/{}",
+        real_worker::hex(&account.id),
+        real_worker::hex(&object_id)
+    );
+    harness.land_claimed_bytes_and_expire_reservation(account.id, &key, &object, pub_id, 0)?;
+    let late =
+        account
+            .client
+            .put_object(&real_worker::hex(&object_id), &object, 1, Some((pub_id, 0)))?;
+    assert_status(late.status, 409, "late PUT after v2 expiry")?;
+
+    let mut observed_zero = false;
+    for _ in 0..40 {
+        let state = account.client.state(account.id)?;
+        if state.json()?["used_bytes"].as_u64() == Some(0) {
+            observed_zero = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if !observed_zero {
+        return Err("expired v2 reservation did not release charged bytes".into());
+    }
+    Ok(())
+}
+
+fn edge_forwards_the_enable_attestation_header_to_the_account_do(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let account = [0x56; 16];
+    let device = SigningKey::from_bytes(&[0x57; 32]);
+    let pseudonym = engram_core::cloud::sync::device_pseudonym(&device.verifying_key().to_bytes());
+    let record = b"v2-attested-genesis".to_vec();
+    let control_head = *blake3::hash(&record).as_bytes();
+    let client = harness.client_for_account(account)?;
+    let request = serde_json::json!({
+        "operation": "genesis_create",
+        "account_generation": 1,
+        "quota_bytes": 1_000_000,
+        "control_head": control_head,
+        "control_record": record,
+        "device": pseudonym,
+    });
+    let refused = client.post_v2_with_header(
+        account,
+        "lifecycle",
+        &request,
+        V2Credential::AccountJwt,
+        "x-engram-enable-attestation",
+        "not.a.valid.attestation",
+    )?;
+    assert_status(refused.status, 401, "forwarded malformed attestation")?;
+    let control = client.post_v2(account, "lifecycle", &request, V2Credential::AccountJwt)?;
+    assert_status(control.status, 200, "same genesis without attestation")
 }
 
 fn assert_bounded(

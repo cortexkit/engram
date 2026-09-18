@@ -2560,7 +2560,7 @@ fn abandoned_staged_publication_rolls_back_before_claim_materialization() {
             );
             assert!(rows.open_holds_on(&id, None).unwrap().rows.is_empty());
         }
-        assert_eq!(rows.registers().unwrap().used_bytes, 30);
+        assert_eq!(rows.registers().unwrap().used_bytes, 0);
         materialize_publication_page(rows, pub_id, None, 11).unwrap();
         for id in [manifest_id, member_id, orphan_id] {
             assert_eq!(

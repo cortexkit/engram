@@ -53,6 +53,17 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     {
         return Some(typed_error(403, "account_jwt_required"));
     }
+    if req
+        .headers()
+        .get(crate::auth::ATTESTATION_HEADER)
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        if let Err(response) = crate::auth::verify_request_attestation(req, &account_do.env).await {
+            return Some(response);
+        }
+    }
     let request = match req.json::<LifecycleRequest>().await {
         Ok(request) => request,
         Err(_) => return Some(typed_error(400, "malformed_lifecycle_request")),

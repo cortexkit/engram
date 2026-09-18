@@ -3018,9 +3018,13 @@ pub fn expire_staged_publication_page<S: AccountRows>(
     }
 
     let mut registers = rows.registers()?;
+    let charged_bytes = reservation
+        .bytes
+        .checked_sub(reservation.unspent_allotment)
+        .ok_or_else(|| publish_invalid("reservation accounting underflow"))?;
     registers.used_bytes = registers
         .used_bytes
-        .checked_sub(reservation.unspent_allotment)
+        .checked_sub(charged_bytes)
         .ok_or_else(|| publish_invalid("quota accounting underflow"))?;
     effects.extend([
         Effect::DeleteGeneration {

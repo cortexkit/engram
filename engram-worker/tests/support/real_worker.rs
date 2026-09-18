@@ -1549,6 +1549,34 @@ fn expire_reservation_in_local_do(
 ) -> Result<(), String> {
     let account_name = hex(&account_id);
     let (connection, file) = open_account_do(persist_dir, account_id)?;
+    let has_v2_reservations = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='v2_reservations')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        != 0;
+    if has_v2_reservations {
+        let updated = connection
+            .execute(
+                "UPDATE v2_reservations SET expires_at=0 WHERE pub_id=?1",
+                params![pub_id.to_vec()],
+            )
+            .map_err(|error| format!("expire v2 reservation in {}: {error}", file.display()))?;
+        connection
+            .execute("UPDATE v2_tasks SET deadline=0 WHERE kind=11", [])
+            .map_err(|error| {
+                format!("expire v2 publication task in {}: {error}", file.display())
+            })?;
+        return if updated == 1 {
+            Ok(())
+        } else {
+            Err(format!(
+                "expected exactly one local v2 reservation row in account {account_name}, updated {updated}"
+            ))
+        };
+    }
     let has_reservations = connection
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='reservations')",
