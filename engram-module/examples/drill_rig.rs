@@ -602,11 +602,7 @@ async fn route_open(
         json!({
             "op": "route.open",
             "target": RouteTarget::ManagementSurface { module_id: MODULE_ID.into() },
-            "identity": BindIdentity {
-                project_root: project_root.to_path_buf(),
-                harness: "engram-drill-rig".into(),
-                session: "total-loss-drill".into(),
-            }
+            "identity": BindIdentity::new(project_root, "engram-drill-rig", "total-loss-drill")
         }),
     )
     .await?;

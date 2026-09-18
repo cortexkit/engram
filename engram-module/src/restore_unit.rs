@@ -422,11 +422,10 @@ async fn call_owner_wire(
     project_root: &Path,
     params: Value,
 ) -> Result<OwnerReply, OwnerWireError> {
-    let identity = BindIdentity {
-        project_root: project_root.to_path_buf(),
-        harness: "engram-restore-unit".into(),
-        session: unit_id.into(),
-    };
+    // Engram never resolves a registered project id for its restore binds (the
+    // fleet-wide rule: a producer that cannot answer consistently answers None
+    // consistently), so the constructor's absent id is the honest value.
+    let identity = BindIdentity::new(project_root, "engram-restore-unit", unit_id);
     match call_owner_method(
         connection_file_path,
         module,

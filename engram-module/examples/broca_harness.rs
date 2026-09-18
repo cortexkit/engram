@@ -711,11 +711,7 @@ async fn route_open(
         json!({
             "op": "route.open",
             "target": RouteTarget::ManagementSurface { module_id: module_id.to_string() },
-            "identity": BindIdentity {
-                project_root: project_root.to_path_buf(),
-                harness: "broca-pairing-harness".into(),
-                session: session.to_string(),
-            }
+            "identity": BindIdentity::new(project_root, "broca-pairing-harness", session)
         }),
     )
     .await?;
