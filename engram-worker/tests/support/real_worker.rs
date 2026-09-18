@@ -227,6 +227,23 @@ impl WorkerHarness {
         self.spawn_worker()
     }
 
+    pub fn with_worker_stopped<T>(
+        &mut self,
+        action: impl FnOnce(&Path) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.stop_worker();
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| action(&self.persist_dir)));
+        let restart = self.spawn_worker();
+        match outcome {
+            Ok(result) => result.and(restart),
+            Err(payload) => {
+                let _ = restart;
+                std::panic::resume_unwind(payload)
+            }
+        }
+    }
+
     fn with_restore_pin_sql<T>(
         &mut self,
         account_id: [u8; 16],
