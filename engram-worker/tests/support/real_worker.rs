@@ -227,6 +227,7 @@ impl WorkerHarness {
         self.spawn_worker()
     }
 
+    #[allow(dead_code)]
     pub fn with_worker_stopped<T>(
         &mut self,
         action: impl FnOnce(&Path) -> Result<T, String>,
@@ -1021,6 +1022,7 @@ impl WorkerClient {
         )
     }
 
+    #[allow(dead_code)]
     pub fn post_reclamation(
         &self,
         account_id: [u8; 16],

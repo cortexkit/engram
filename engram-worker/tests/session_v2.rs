@@ -1,3 +1,4 @@
+#[allow(dead_code)]
 #[path = "support/real_worker.rs"]
 mod real_worker;
 
