@@ -145,6 +145,15 @@ pub fn claim_delete<S: AccountRows>(
     if rows.task(TaskKind::Freeze)?.is_some() {
         return Err(RowsError::Conflict("reclamation_frozen".into()));
     }
+    // A manifest belongs to its generation, not to an entry's support graph.
+    // Only generation deletion may nominate it by moving it to DeletePending.
+    if object.object_type == crate::envelope::ObjectType::Manifest as u8
+        && object.state != ObjectState::DeletePending
+    {
+        return Err(RowsError::Conflict(
+            "manifest_requires_generation_delete".into(),
+        ));
+    }
     if rows.delete_claim(&object_id)?.is_some() {
         return Err(RowsError::Conflict("delete_already_claimed".into()));
     }

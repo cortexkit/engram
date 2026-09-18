@@ -448,3 +448,32 @@ fn session_reclaim_respects_episode_boundary_and_shared_quota() {
         .unwrap();
     assert_eq!(rows.registers().unwrap().used_bytes, 0);
 }
+
+#[test]
+fn manifest_is_not_an_entry_reclamation_candidate() {
+    for state in [ObjectState::Live, ObjectState::ProtectedUnknown] {
+        let mut rows = MemRows::new();
+        let mut manifest = object(91, 10);
+        manifest.object_type = engram_core::envelope::ObjectType::Manifest as u8;
+        manifest.state = state;
+        manifest.refcount = 0;
+        rows.apply(&[Effect::InsertObject(manifest)]).unwrap();
+        assert_eq!(
+            claim_delete(&rows, [91; 16], 100),
+            Err(engram_core::cloud::rows::RowsError::Conflict(
+                "manifest_requires_generation_delete".into()
+            ))
+        );
+        assert_eq!(rows.object(&[91; 16]).unwrap().unwrap().state, state);
+        assert!(rows.delete_claim(&[91; 16]).unwrap().is_none());
+    }
+    let mut rows = MemRows::new();
+    let mut manifest = object(91, 10);
+    manifest.object_type = engram_core::envelope::ObjectType::Manifest as u8;
+    manifest.state = ObjectState::DeletePending;
+    manifest.refcount = 0;
+    rows.apply(&[Effect::InsertObject(manifest)]).unwrap();
+    rows.apply(&claim_delete(&rows, [91; 16], 100).unwrap())
+        .unwrap();
+    assert!(rows.delete_claim(&[91; 16]).unwrap().is_some());
+}
