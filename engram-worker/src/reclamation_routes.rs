@@ -2,7 +2,7 @@ use super::*;
 use engram_core::cloud::reclamation::{
     claim_delete, confirm_delete, delete_generation, demote_entry,
 };
-use rows_sql::{AccountRows, ObjectId, Pseudonym};
+use rows_sql::{ObjectId, Pseudonym};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -35,6 +35,12 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
 ) -> Option<Result<Response>> {
     if req.method() != Method::Post || !req.path().ends_with("/reclamation") {
         return None;
+    }
+    if let Err(error) = rows.prepare_publish_schema() {
+        return Some(Response::error(
+            format!("reclamation storage unavailable: {error}"),
+            500,
+        ));
     }
     let request = match req.json::<ReclamationRequest>().await {
         Ok(request) => request,
@@ -80,8 +86,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         Ok(effects) => effects,
         Err(error) => return Some(typed_error(409, &error.to_string())),
     };
-    let mut write_rows = rows.fork();
-    Some(match write_rows.apply(&effects) {
+    Some(match apply_effects(rows, account_do, effects).await {
         Ok(()) => Response::from_json(&serde_json::json!({"applied":true})),
         Err(error) => Response::error(error.to_string(), 500),
     })

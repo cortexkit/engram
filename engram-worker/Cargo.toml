@@ -13,6 +13,7 @@ crate-type = ["cdylib"]
 engram-core = { workspace = true, default-features = false }
 worker = "0.8"
 futures-util = "0.3"
+getrandom = { workspace = true }
 blake3 = { workspace = true }
 ed25519-dalek = { workspace = true }
 serde = { workspace = true }
@@ -29,6 +30,7 @@ libc = "0.2"
 libtest-mimic = "0.8.2"
 reqwest = { workspace = true }
 rusqlite = { workspace = true }
+x25519-dalek = { workspace = true }
 
 [[test]]
 name = "real_worker_e2e"

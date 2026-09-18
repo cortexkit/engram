@@ -130,8 +130,8 @@ fn account_route_content_length_limit(route: &str) -> Option<u64> {
 mod guard_tests {
     use super::{
         account_do_url, account_route_content_length_limit, account_route_credential_denial,
-        classify_edge_route, content_length_exceeds, operation_credential_denial, EdgeRoute,
-        MAX_PUT_BYTES, MAX_SIGNED_OP_BYTES,
+        classify_edge_route, content_length_exceeds, is_unauthenticated_sync_route,
+        operation_credential_denial, EdgeRoute, MAX_PUT_BYTES, MAX_SIGNED_OP_BYTES,
     };
     use crate::auth::CredentialProfile;
     use engram_core::signed_req::Operation;
@@ -448,6 +448,22 @@ mod guard_tests {
     }
 
     #[test]
+    fn jwt_bypass_is_exactly_sync_challenge_get_and_sync_post() {
+        let methods = [Method::Get, Method::Post, Method::Put, Method::Delete];
+        let routes = ["sync-challenge", "sync", "state", "publish", "reclamation"];
+        let admitted = methods
+            .iter()
+            .flat_map(|method| routes.iter().map(move |route| (method, *route)))
+            .filter(|(method, route)| is_unauthenticated_sync_route(method, route))
+            .map(|(method, route)| (method.clone(), route))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            admitted,
+            vec![(Method::Get, "sync-challenge"), (Method::Post, "sync")]
+        );
+    }
+
+    #[test]
     fn device_auth_is_a_dedicated_bearerless_route() {
         let segments = ["account", "0123456789abcdef0123456789abcdef", "device-auth"];
         assert_eq!(
@@ -715,6 +731,11 @@ pub(crate) async fn record_edge_meter(
     Ok(())
 }
 
+fn is_unauthenticated_sync_route(method: &Method, route: &str) -> bool {
+    (route == "sync-challenge" && *method == Method::Get)
+        || (route == "sync" && *method == Method::Post)
+}
+
 fn account_do_url(
     account_id: &str,
     route: &str,
@@ -734,8 +755,7 @@ async fn forward_to_account_do(
     route: &str,
     trailing_segment: Option<&str>,
 ) -> Result<Response> {
-    let unauthenticated_sync = (route == "sync-challenge" && req.method() == Method::Get)
-        || (route == "sync" && req.method() == Method::Post);
+    let unauthenticated_sync = is_unauthenticated_sync_route(&req.method(), route);
     if unauthenticated_sync {
         let source = req
             .headers()

@@ -16,8 +16,19 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     account_do: &EngramAccountDo,
 ) -> Option<Result<Response>> {
     let path = req.path();
+    let is_sync_route = path.ends_with("/sync-rate")
+        || path.ends_with("/sync-challenge")
+        || path.ends_with("/sync");
+    if is_sync_route {
+        if let Err(error) = rows.prepare_publish_schema() {
+            return Some(Response::error(
+                format!("sync storage unavailable: {error}"),
+                500,
+            ));
+        }
+    }
     if req.method() == Method::Post && path.ends_with("/sync-rate") {
-        return Some(rate_charge(req, rows));
+        return Some(rate_charge(req, rows, account_do).await);
     }
     if req.method() == Method::Get && path.ends_with("/sync-challenge") {
         return Some(challenge(req, account_do));
@@ -28,9 +39,10 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     Some(sync(req, rows, account_do).await)
 }
 
-fn rate_charge<B: rows_sql::SqlBackend>(
+async fn rate_charge<B: rows_sql::SqlBackend + 'static>(
     req: &Request,
     rows: &rows_sql::SqlRows<B>,
+    account_do: &EngramAccountDo,
 ) -> Result<Response> {
     let source = req
         .headers()
@@ -52,16 +64,19 @@ fn rate_charge<B: rows_sql::SqlBackend>(
     };
     match rows.rate_counter(&key, window_start) {
         Ok(count) if count >= limit => typed_error(429, "sync_rate_limited"),
-        Ok(_) => {
-            let mut write_rows = rows.fork();
-            match write_rows.apply(&[Effect::RecordRate {
+        Ok(_) => match apply_effects(
+            rows,
+            account_do,
+            vec![Effect::RecordRate {
                 key,
                 timestamp: now,
-            }]) {
-                Ok(()) => Response::from_json(&serde_json::json!({"charged":true})),
-                Err(error) => Response::error(error.to_string(), 500),
-            }
-        }
+            }],
+        )
+        .await
+        {
+            Ok(()) => Response::from_json(&serde_json::json!({"charged":true})),
+            Err(error) => Response::error(error.to_string(), 500),
+        },
         Err(error) => Response::error(error.to_string(), 500),
     }
 }
@@ -76,18 +91,10 @@ fn challenge(req: &Request, account_do: &EngramAccountDo) -> Result<Response> {
     };
     let account = account_from_path(&req.path())?;
     let now = Date::now().as_millis();
-    let source = req
-        .headers()
-        .get(SYNC_SOURCE_HEADER)?
-        .unwrap_or_else(|| "unknown".into());
-    let mut random_material = Vec::new();
-    random_material.extend_from_slice(&account);
-    random_material.extend_from_slice(&device_public);
-    random_material.extend_from_slice(&now.to_be_bytes());
-    random_material.extend_from_slice(source.as_bytes());
-    let digest = blake3::hash(&random_material);
     let mut random = [0u8; 16];
-    random.copy_from_slice(&digest.as_bytes()[..16]);
+    if getrandom::getrandom(&mut random).is_err() {
+        return typed_error(500, "challenge_entropy_unavailable");
+    }
     let do_key = sync_key(account_do);
     Response::from_json(&issue_challenge(
         &do_key,
@@ -98,7 +105,7 @@ fn challenge(req: &Request, account_do: &EngramAccountDo) -> Result<Response> {
     ))
 }
 
-async fn sync<B: rows_sql::SqlBackend>(
+async fn sync<B: rows_sql::SqlBackend + 'static>(
     req: &mut Request,
     rows: &rows_sql::SqlRows<B>,
     account_do: &EngramAccountDo,
@@ -131,7 +138,10 @@ async fn sync<B: rows_sql::SqlBackend>(
         Err(error) => return Response::error(error.to_string(), 500),
     };
     let do_key = sync_key(account_do);
-    let server_secret = *blake3::keyed_hash(&do_key, &request.challenge.tag).as_bytes();
+    let mut server_secret = [0u8; 32];
+    if getrandom::getrandom(&mut server_secret).is_err() {
+        return typed_error(500, "response_entropy_unavailable");
+    }
     let sealed = match verify_and_seal(
         &do_key,
         &roster,
@@ -146,11 +156,16 @@ async fn sync<B: rows_sql::SqlBackend>(
         Ok(sealed) => sealed,
         Err(_) => return typed_error(403, "sync_verification_failed"),
     };
-    let mut write_rows = rows.fork();
-    if let Err(error) = write_rows.apply(&[Effect::RecordNonce {
-        nonce,
-        seen_at: Date::now().as_millis(),
-    }]) {
+    if let Err(error) = apply_effects(
+        rows,
+        account_do,
+        vec![Effect::RecordNonce {
+            nonce,
+            seen_at: Date::now().as_millis(),
+        }],
+    )
+    .await
+    {
         return Response::error(error.to_string(), 500);
     }
     Response::from_json(&sealed)

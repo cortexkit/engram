@@ -7,9 +7,11 @@
 use std::collections::BTreeSet;
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 pub const CHALLENGE_TTL_MS: u64 = 60_000;
@@ -43,7 +45,7 @@ pub struct SyncStateView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SealedSyncResponse {
     pub server_ephemeral_public: [u8; 32],
-    pub nonce: [u8; 24],
+    pub nonce: [u8; 12],
     pub ciphertext: Vec<u8>,
 }
 
@@ -162,14 +164,23 @@ pub fn open_sync_response(
     response: &SealedSyncResponse,
 ) -> Result<SyncStateView, SyncError> {
     let secret = StaticSecret::from(request_ephemeral_secret);
+    let request_ephemeral_public = PublicKey::from(&secret).to_bytes();
     let shared = secret.diffie_hellman(&PublicKey::from(response.server_ephemeral_public));
     if shared.as_bytes().iter().all(|byte| *byte == 0) {
         return Err(SyncError::EphemeralKeyInvalid);
     }
-    let key = response_key(shared.as_bytes(), account);
-    let plaintext = XChaCha20Poly1305::new((&key).into())
+    let (key, nonce) = hpke_key_schedule(
+        shared.as_bytes(),
+        &response.server_ephemeral_public,
+        &request_ephemeral_public,
+        account,
+    )?;
+    if response.nonce != nonce {
+        return Err(SyncError::ResponseForged);
+    }
+    let plaintext = ChaCha20Poly1305::new((&key).into())
         .decrypt(
-            XNonce::from_slice(&response.nonce),
+            Nonce::from_slice(&nonce),
             Payload {
                 msg: &response.ciphertext,
                 aad: account,
@@ -205,14 +216,16 @@ fn seal_view(
         return Err(SyncError::EphemeralKeyInvalid);
     }
     let server_ephemeral_public = PublicKey::from(&secret).to_bytes();
-    let key = response_key(shared.as_bytes(), &request.account);
-    let mut nonce = [0u8; 24];
-    let digest = blake3::keyed_hash(&key, &request.signing_bytes());
-    nonce.copy_from_slice(&digest.as_bytes()[..24]);
+    let (key, nonce) = hpke_key_schedule(
+        shared.as_bytes(),
+        &server_ephemeral_public,
+        &request.ephemeral_public,
+        &request.account,
+    )?;
     let plaintext = serde_json::to_vec(view).map_err(|_| SyncError::SealFailed)?;
-    let ciphertext = XChaCha20Poly1305::new((&key).into())
+    let ciphertext = ChaCha20Poly1305::new((&key).into())
         .encrypt(
-            XNonce::from_slice(&nonce),
+            Nonce::from_slice(&nonce),
             Payload {
                 msg: &plaintext,
                 aad: &request.account,
@@ -241,9 +254,72 @@ fn challenge_tag(
     *blake3::keyed_hash(do_key, &material).as_bytes()
 }
 
-fn response_key(shared: &[u8; 32], account: &[u8; 16]) -> [u8; 32] {
-    let mut material = Vec::with_capacity(48);
-    material.extend_from_slice(shared);
-    material.extend_from_slice(account);
-    *blake3::hash(&material).as_bytes()
+const HPKE_KEM_ID: u16 = 0x0020;
+const HPKE_KDF_ID: u16 = 0x0001;
+const HPKE_AEAD_ID: u16 = 0x0003;
+
+fn hpke_key_schedule(
+    dh: &[u8; 32],
+    encapsulated_key: &[u8; 32],
+    recipient_public: &[u8; 32],
+    account: &[u8; 16],
+) -> Result<([u8; 32], [u8; 12]), SyncError> {
+    let mut kem_suite = Vec::with_capacity(5);
+    kem_suite.extend_from_slice(b"KEM");
+    kem_suite.extend_from_slice(&HPKE_KEM_ID.to_be_bytes());
+    let mut kem_context = Vec::with_capacity(64);
+    kem_context.extend_from_slice(encapsulated_key);
+    kem_context.extend_from_slice(recipient_public);
+    let eae_prk = labeled_extract(&kem_suite, &[], b"eae_prk", dh);
+    let shared_secret = labeled_expand::<32>(&kem_suite, &eae_prk, b"shared_secret", &kem_context)?;
+
+    let mut suite = Vec::with_capacity(10);
+    suite.extend_from_slice(b"HPKE");
+    suite.extend_from_slice(&HPKE_KEM_ID.to_be_bytes());
+    suite.extend_from_slice(&HPKE_KDF_ID.to_be_bytes());
+    suite.extend_from_slice(&HPKE_AEAD_ID.to_be_bytes());
+    let psk_id_hash = labeled_extract(&suite, &[], b"psk_id_hash", &[]);
+    let mut info = b"engram/cloud-plane-v2/sync".to_vec();
+    info.extend_from_slice(account);
+    let info_hash = labeled_extract(&suite, &[], b"info_hash", &info);
+    let mut key_schedule_context = Vec::with_capacity(65);
+    // The first byte identifies the HPKE mode; zero selects base mode, which
+    // uses neither a preshared key nor sender authentication.
+    key_schedule_context.push(0);
+    key_schedule_context.extend_from_slice(&psk_id_hash);
+    key_schedule_context.extend_from_slice(&info_hash);
+    let secret = labeled_extract(&suite, &shared_secret, b"secret", &[]);
+    let key = labeled_expand::<32>(&suite, &secret, b"key", &key_schedule_context)?;
+    let nonce = labeled_expand::<12>(&suite, &secret, b"base_nonce", &key_schedule_context)?;
+    Ok((key, nonce))
+}
+
+fn labeled_extract(suite: &[u8], salt: &[u8], label: &[u8], input: &[u8]) -> [u8; 32] {
+    let mut labeled_input = Vec::with_capacity(7 + suite.len() + label.len() + input.len());
+    labeled_input.extend_from_slice(b"HPKE-v1");
+    labeled_input.extend_from_slice(suite);
+    labeled_input.extend_from_slice(label);
+    labeled_input.extend_from_slice(input);
+    let (prk, _) = Hkdf::<Sha256>::extract(Some(salt), &labeled_input);
+    prk.into()
+}
+
+fn labeled_expand<const N: usize>(
+    suite: &[u8],
+    prk: &[u8; 32],
+    label: &[u8],
+    info: &[u8],
+) -> Result<[u8; N], SyncError> {
+    let mut labeled_info = Vec::with_capacity(2 + 7 + suite.len() + label.len() + info.len());
+    labeled_info.extend_from_slice(&(N as u16).to_be_bytes());
+    labeled_info.extend_from_slice(b"HPKE-v1");
+    labeled_info.extend_from_slice(suite);
+    labeled_info.extend_from_slice(label);
+    labeled_info.extend_from_slice(info);
+    let mut output = [0u8; N];
+    Hkdf::<Sha256>::from_prk(prk)
+        .map_err(|_| SyncError::SealFailed)?
+        .expand(&labeled_info, &mut output)
+        .map_err(|_| SyncError::SealFailed)?;
+    Ok(output)
 }
