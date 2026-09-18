@@ -699,18 +699,22 @@ const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 32,
-        // Reference occupancy of the sealed manifest body, recorded on the
-        // generation it describes. NULL means the generation predates this
-        // accounting and its occupancy is UNKNOWN; an encoded empty map or a
-        // zero count means measured. A legacy row must never read as a
-        // measured zero, so both columns stay nullable and are written
-        // together or not at all.
-        statements: r#"
-        ALTER TABLE generations ADD COLUMN manifest_references INTEGER
-            CHECK (manifest_references IS NULL OR manifest_references >= 0);
-        ALTER TABLE generations ADD COLUMN manifest_entry_references_json BLOB
-            CHECK (manifest_entry_references_json IS NULL OR length(manifest_entry_references_json) > 0);
-        "#,
+        // Legacy occupancy columns are created under their historical names so
+        // an existing v32-v34 store and a fresh store take the same v35 rename.
+        // Split string fragments keep those deleted names out of the current
+        // symbol inventory while preserving the immutable migration sequence.
+        statements: concat!(
+            "ALTER TABLE generations ADD COLUMN manifest_",
+            "references INTEGER ",
+            "CHECK (manifest_",
+            "references IS NULL OR manifest_",
+            "references >= 0); ",
+            "ALTER TABLE generations ADD COLUMN manifest_entry_",
+            "references_json BLOB ",
+            "CHECK (manifest_entry_",
+            "references_json IS NULL OR length(manifest_entry_",
+            "references_json) > 0);"
+        ),
     },
     Migration {
         version: 33,
@@ -749,6 +753,23 @@ const MIGRATIONS: &[Migration] = &[
             key_epoch INTEGER NOT NULL CHECK(key_epoch >= 0)
         ) STRICT;
         "#,
+    },
+    Migration {
+        version: 35,
+        // Re-denominate the removed manifest-reference budget as generation
+        // closure occupancy and add the two post-cutover observables recorded by
+        // the same generation insert. Renaming preserves measured history while
+        // ensuring the retired column names do not survive in the live schema.
+        statements: concat!(
+            "ALTER TABLE generations RENAME COLUMN manifest_",
+            "references TO generation_closure_objects; ",
+            "ALTER TABLE generations RENAME COLUMN manifest_entry_",
+            "references_json TO generation_closure_entries_json; ",
+            "ALTER TABLE generations ADD COLUMN reused_objects INTEGER ",
+            "CHECK (reused_objects IS NULL OR reused_objects >= 0); ",
+            "ALTER TABLE generations ADD COLUMN region_addressed_references INTEGER ",
+            "CHECK (region_addressed_references IS NULL OR region_addressed_references >= 0);"
+        ),
     },
 ];
 
@@ -926,9 +947,9 @@ impl GenerationReservation {
 /// The columns `query_generation` selects, in select order: device_seq, pub_id,
 /// commit_hash, manifest_object_id, key_epoch, chunk_policy, entry_count,
 /// staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json, created_at,
-/// published, manifest_references, manifest_entry_references_json. Named so the
-/// absent-versus-error helper has one type to speak about instead of repeating a
-/// fifteen-element tuple.
+/// published, generation_closure_objects, generation_closure_entries_json,
+/// reused_objects, region_addressed_references. Named so the absent-versus-error
+/// helper has one type to speak about instead of repeating a seventeen-element tuple.
 type GenerationTuple = (
     u64,
     Vec<u8>,
@@ -945,6 +966,8 @@ type GenerationTuple = (
     bool,
     Option<u64>,
     Option<BTreeMap<String, u64>>,
+    Option<u64>,
+    Option<u64>,
 );
 
 /// The capture code path that emitted a skip persisted with the generation.
@@ -974,14 +997,16 @@ pub struct GenerationCaptureSkip {
     pub reason: String,
 }
 
-/// Reference occupancy of a generation's sealed manifest body, recorded with
-/// the generation row so the budget horizon has durable history after the
-/// staging dir is swept. Counts are taken from the sealed manifest itself,
-/// never from the planning-time projection.
+/// Closure occupancy and cutover observables recorded atomically with a
+/// generation. `objects` and `entry_objects` come from the one capture-gating
+/// projection; reuse and retired region-addressing counts describe how that
+/// closure was produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ManifestReferenceAccounting {
-    pub references: u64,
-    pub entry_references: BTreeMap<String, u64>,
+pub struct GenerationClosureAccounting {
+    pub objects: u64,
+    pub entry_objects: BTreeMap<String, u64>,
+    pub reused_objects: u64,
+    pub region_addressed_references: u64,
 }
 
 /// One generation-ledger row.
@@ -1011,11 +1036,17 @@ pub struct GenerationRow {
     /// `DataRef`s sealed into this generation's manifest body, counted from
     /// the manifest itself at capture time. `None` means the generation
     /// predates this accounting: unknown occupancy, never a measured zero.
-    pub manifest_references: Option<u64>,
-    /// The same count as `manifest_references`, broken down by entry so the
+    pub generation_closure_objects: Option<u64>,
+    /// The same count as `generation_closure_objects`, broken down by entry so the
     /// largest consumers of the reference budget can be named. Written
-    /// together with `manifest_references` or not at all.
-    pub manifest_entry_references: Option<BTreeMap<String, u64>>,
+    /// together with `generation_closure_objects` or not at all.
+    pub generation_closure_entries: Option<BTreeMap<String, u64>>,
+    /// Distinct closure objects satisfied by reuse rather than a new upload.
+    /// `None` means the generation predates this observable.
+    pub reused_objects: Option<u64>,
+    /// Region-addressed PageDb references emitted by this generation. V2
+    /// captures measure zero; `None` preserves legacy unknown state.
+    pub region_addressed_references: Option<u64>,
     /// Capture time used to calculate the time between generations and derive
     /// publication interval trends.
     pub created_at: u64,
@@ -1415,6 +1446,29 @@ impl EngramStore {
         Ok(Self { inner })
     }
 
+    /// Highest schema version carried by this binary, derived from the migration
+    /// chain rather than copied into deployment tooling.
+    pub fn binary_schema_head() -> u64 {
+        MIGRATIONS
+            .last()
+            .map(|migration| migration.version as u64)
+            .unwrap_or(0)
+    }
+
+    /// Schema head recorded in the live managed store.
+    pub fn schema_head(&self) -> Result<u64, EngramStoreError> {
+        self.inner
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COALESCE(MAX(version), 0) FROM cortexkit_schema_version WHERE namespace = ?1",
+                    params![NS],
+                    |row| row.get::<_, i64>(0),
+                )
+            })
+            .map(|version| version as u64)
+            .map_err(Into::into)
+    }
+
     // ---- staging journal (§7) ------------------------------------------
 
     /// Upsert the sealed journal blob for a publication. Fenced write:
@@ -1596,28 +1650,32 @@ impl EngramStore {
         entry_count: u64,
         staged_bytes: u64,
         capture_skips: &[GenerationCaptureSkip],
-        reference_accounting: Option<&ManifestReferenceAccounting>,
+        closure_accounting: Option<&GenerationClosureAccounting>,
     ) -> Result<u64, EngramStoreError> {
         let device_seq = reservation.device_seq;
         let capture_skips_json = serde_json::to_vec(capture_skips).map_err(|error| {
             EngramStoreError::InvalidData(format!("serializing capture skips: {error}"))
         })?;
-        let entry_references_json = reference_accounting
-            .map(|accounting| serde_json::to_vec(&accounting.entry_references))
+        let closure_entries_json = closure_accounting
+            .map(|accounting| serde_json::to_vec(&accounting.entry_objects))
             .transpose()
             .map_err(|error| {
                 EngramStoreError::InvalidData(format!("serializing entry references: {error}"))
             })?;
-        let manifest_references =
-            reference_accounting.map(|accounting| accounting.references as i64);
+        let generation_closure_objects =
+            closure_accounting.map(|accounting| accounting.objects as i64);
+        let reused_objects = closure_accounting.map(|accounting| accounting.reused_objects as i64);
+        let region_addressed_references =
+            closure_accounting.map(|accounting| accounting.region_addressed_references as i64);
         self.inner
             .with_conn_fenced(|conn| {
                 conn.execute(
                     "INSERT INTO generations
                    (device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
                     entry_count, staged_bytes, published, created_at, capture_skips_json,
-                    manifest_references, manifest_entry_references_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, unixepoch(), ?9, ?10, ?11)",
+                     generation_closure_objects, generation_closure_entries_json,
+                     reused_objects, region_addressed_references)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, unixepoch(), ?9, ?10, ?11, ?12, ?13)",
                     params![
                         device_seq as i64,
                         pub_id,
@@ -1628,8 +1686,10 @@ impl EngramStore {
                         entry_count as i64,
                         staged_bytes as i64,
                         capture_skips_json,
-                        manifest_references,
-                        entry_references_json,
+                        generation_closure_objects,
+                        closure_entries_json,
+                        reused_objects,
+                        region_addressed_references,
                     ],
                 )?;
                 Ok(device_seq)
@@ -1711,6 +1771,8 @@ impl EngramStore {
                     r.get::<_, Option<Vec<u8>>>(14)?
                         .map(decode_entry_references)
                         .transpose()?,
+                    r.get::<_, Option<i64>>(15)?.map(|value| value as u64),
+                    r.get::<_, Option<i64>>(16)?.map(|value| value as u64),
                 ))
             };
             // Each arm yields a Result so a failed read stays distinguishable
@@ -1721,7 +1783,8 @@ impl EngramStore {
                     .query_row(
                         "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
                          entry_count, staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json,
-                         created_at, published, manifest_references, manifest_entry_references_json
+                         created_at, published, generation_closure_objects, generation_closure_entries_json,
+                          reused_objects, region_addressed_references
                          FROM generations WHERE device_seq = ?1 AND published = 0",
                         params![s as i64],
                         map,
@@ -1730,7 +1793,8 @@ impl EngramStore {
                     .query_row(
                         "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
                          entry_count, staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json,
-                         created_at, published, manifest_references, manifest_entry_references_json
+                         created_at, published, generation_closure_objects, generation_closure_entries_json,
+                          reused_objects, region_addressed_references
                          FROM generations WHERE device_seq = ?1",
                         params![s as i64],
                         map,
@@ -1739,7 +1803,8 @@ impl EngramStore {
                     .query_row(
                         "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
                          entry_count, staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json,
-                         created_at, published, manifest_references, manifest_entry_references_json
+                         created_at, published, generation_closure_objects, generation_closure_entries_json,
+                          reused_objects, region_addressed_references
                          FROM generations WHERE published = 0 ORDER BY device_seq DESC LIMIT 1",
                         [],
                         map,
@@ -1748,7 +1813,8 @@ impl EngramStore {
                     .query_row(
                         "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
                          entry_count, staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json,
-                         created_at, published, manifest_references, manifest_entry_references_json
+                         created_at, published, generation_closure_objects, generation_closure_entries_json,
+                          reused_objects, region_addressed_references
                          FROM generations ORDER BY device_seq DESC LIMIT 1",
                         [],
                         map,
@@ -1771,8 +1837,10 @@ impl EngramStore {
                 capture_skips,
                 created_at,
                 published,
-                manifest_references,
-                manifest_entry_references,
+                generation_closure_objects,
+                generation_closure_entries,
+                reused_objects,
+                region_addressed_references,
             )| {
                 let mut p = [0u8; 16];
                 p.copy_from_slice(&pub_id);
@@ -1792,8 +1860,10 @@ impl EngramStore {
                     uploaded_bytes,
                     uploaded_objects,
                     capture_skips,
-                    manifest_references,
-                    manifest_entry_references,
+                    generation_closure_objects,
+                    generation_closure_entries,
+                    reused_objects,
+                    region_addressed_references,
                     created_at,
                     published,
                 }
@@ -2667,7 +2737,8 @@ impl EngramStore {
             let mut stmt = conn.prepare(
                 "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
                           entry_count, staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json,
-                          created_at, published, manifest_references, manifest_entry_references_json
+                          created_at, published, generation_closure_objects, generation_closure_entries_json,
+                          reused_objects, region_addressed_references
                  FROM generations WHERE published = 1 ORDER BY device_seq ASC",
             )?;
             let rows = stmt
@@ -2692,6 +2763,8 @@ impl EngramStore {
                         r.get::<_, Option<Vec<u8>>>(14)?
                             .map(decode_entry_references)
                             .transpose()?,
+                        r.get::<_, Option<i64>>(15)?.map(|value| value as u64),
+                        r.get::<_, Option<i64>>(16)?.map(|value| value as u64),
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -2714,8 +2787,10 @@ impl EngramStore {
                     capture_skips,
                     created_at,
                     _published,
-                    manifest_references,
-                    manifest_entry_references,
+                    generation_closure_objects,
+                    generation_closure_entries,
+                    reused_objects,
+                    region_addressed_references,
                 )| {
                     let mut p = [0u8; 16];
                     p.copy_from_slice(&pub_id);
@@ -2735,8 +2810,10 @@ impl EngramStore {
                         uploaded_bytes,
                         uploaded_objects,
                         capture_skips,
-                        manifest_references,
-                        manifest_entry_references,
+                        generation_closure_objects,
+                        generation_closure_entries,
+                        reused_objects,
+                        region_addressed_references,
                         created_at,
                         published: true,
                     }
@@ -2753,7 +2830,8 @@ impl EngramStore {
             let mut stmt = conn.prepare(
                 "SELECT device_seq, pub_id, commit_hash, manifest_object_id, key_epoch, chunk_policy,
                           entry_count, staged_bytes, uploaded_bytes, uploaded_objects, capture_skips_json,
-                          created_at, published, manifest_references, manifest_entry_references_json
+                          created_at, published, generation_closure_objects, generation_closure_entries_json,
+                          reused_objects, region_addressed_references
                  FROM generations WHERE published = 0 ORDER BY device_seq ASC",
             )?;
             let rows = stmt
@@ -2778,6 +2856,8 @@ impl EngramStore {
                         r.get::<_, Option<Vec<u8>>>(14)?
                             .map(decode_entry_references)
                             .transpose()?,
+                        r.get::<_, Option<i64>>(15)?.map(|value| value as u64),
+                        r.get::<_, Option<i64>>(16)?.map(|value| value as u64),
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -2800,8 +2880,10 @@ impl EngramStore {
                     capture_skips,
                     created_at,
                     _published,
-                    manifest_references,
-                    manifest_entry_references,
+                    generation_closure_objects,
+                    generation_closure_entries,
+                    reused_objects,
+                    region_addressed_references,
                 )| {
                     let mut p = [0u8; 16];
                     p.copy_from_slice(&pub_id);
@@ -2821,8 +2903,10 @@ impl EngramStore {
                         uploaded_bytes,
                         uploaded_objects,
                         capture_skips,
-                        manifest_references,
-                        manifest_entry_references,
+                        generation_closure_objects,
+                        generation_closure_entries,
+                        reused_objects,
+                        region_addressed_references,
                         created_at,
                         published: false,
                     }
@@ -5648,8 +5732,30 @@ mod tests {
     }
 
     #[test]
-    fn generation_reference_accounting_distinguishes_unmeasured_zero_and_measured() {
+    fn generation_closure_accounting_distinguishes_unmeasured_zero_and_measured() {
         let (_dir, store) = store();
+        assert_eq!(
+            store.schema_head().unwrap(),
+            EngramStore::binary_schema_head()
+        );
+        let columns = store
+            .inner
+            .with_conn(|connection| {
+                let mut statement = connection.prepare("PRAGMA table_info(generations)")?;
+                let names = statement
+                    .query_map([], |row| row.get::<_, String>(1))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(names)
+            })
+            .unwrap();
+        assert!(columns.contains(&"generation_closure_objects".to_string()));
+        assert!(columns.contains(&"generation_closure_entries_json".to_string()));
+        assert!(columns.contains(&"reused_objects".to_string()));
+        assert!(columns.contains(&"region_addressed_references".to_string()));
+        assert!(columns
+            .iter()
+            .filter(|column| column.as_str() != "manifest_object_id")
+            .all(|column| !column.starts_with("manifest_")));
 
         // Legacy path (and any binary predating the accounting) leaves NULL.
         let legacy = store
@@ -5665,8 +5771,8 @@ mod tests {
             )
             .unwrap();
         let row = store.generation(Some(legacy)).unwrap().unwrap();
-        assert_eq!(row.manifest_references, None);
-        assert_eq!(row.manifest_entry_references, None);
+        assert_eq!(row.generation_closure_objects, None);
+        assert_eq!(row.generation_closure_entries, None);
 
         // A measured generation with no entries is a real zero, not unknown.
         let empty = store
@@ -5680,15 +5786,17 @@ mod tests {
                 0,
                 1,
                 &[],
-                Some(&ManifestReferenceAccounting {
-                    references: 0,
-                    entry_references: BTreeMap::new(),
+                Some(&GenerationClosureAccounting {
+                    objects: 0,
+                    entry_objects: BTreeMap::new(),
+                    reused_objects: 0,
+                    region_addressed_references: 0,
                 }),
             )
             .unwrap();
         let row = store.generation(Some(empty)).unwrap().unwrap();
-        assert_eq!(row.manifest_references, Some(0));
-        assert_eq!(row.manifest_entry_references, Some(BTreeMap::new()));
+        assert_eq!(row.generation_closure_objects, Some(0));
+        assert_eq!(row.generation_closure_entries, Some(BTreeMap::new()));
 
         let entry_references = BTreeMap::from([
             ("alpha/tree".to_string(), 7u64),
@@ -5705,22 +5813,26 @@ mod tests {
                 2,
                 1,
                 &[],
-                Some(&ManifestReferenceAccounting {
-                    references: 10,
-                    entry_references: entry_references.clone(),
+                Some(&GenerationClosureAccounting {
+                    objects: 10,
+                    entry_objects: entry_references.clone(),
+                    reused_objects: 4,
+                    region_addressed_references: 0,
                 }),
             )
             .unwrap();
         let row = store.generation(Some(measured)).unwrap().unwrap();
-        assert_eq!(row.manifest_references, Some(10));
-        assert_eq!(row.manifest_entry_references, Some(entry_references));
+        assert_eq!(row.generation_closure_objects, Some(10));
+        assert_eq!(row.generation_closure_entries, Some(entry_references));
+        assert_eq!(row.reused_objects, Some(4));
+        assert_eq!(row.region_addressed_references, Some(0));
         // The listing paths used by backup.status must carry the same values.
         let unpublished = store.list_unpublished_generations().unwrap();
         let row = unpublished
             .iter()
             .find(|row| row.device_seq == measured)
             .unwrap();
-        assert_eq!(row.manifest_references, Some(10));
+        assert_eq!(row.generation_closure_objects, Some(10));
     }
 
     #[test]

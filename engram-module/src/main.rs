@@ -21,6 +21,7 @@
 mod capture_hold;
 mod cloud;
 mod config;
+mod export;
 mod fleet;
 mod keystore;
 mod restore_unit;
@@ -53,6 +54,10 @@ const DEFAULT_MODULE_ID: &str = "engram";
 const BACKUP_STATUS_OP: &str = "backup.status";
 const BACKUP_RUN_OP: &str = "backup.run";
 const BACKUP_PUBLISH_OP: &str = "backup.publish";
+const BACKUP_STATUS_REUSED_OBJECTS_PATH: [&str; 2] = ["lastGeneration", "reusedObjects"];
+const BACKUP_STATUS_REGION_REFERENCES_PATH: [&str; 2] =
+    ["lastGeneration", "regionAddressedReferences"];
+const EXPORT_GENERATION_OP: &str = "engram.export_generation";
 const GENERATION_RETIREMENT_BACKFILL_OP: &str = "engram.generation_retirement_backfill";
 const RESTORE_RUN_OP: &str = "restore.run";
 const RESTORE_UNIT_OP: &str = "restore.unit";
@@ -1133,58 +1138,49 @@ fn generation_closure_by_entry(
     counts
 }
 
-/// Generation closure occupancy, rendered so a countdown cannot be mistaken
-/// for room. Counts come from the ledger's durable per-generation accounting
-/// (the sealed manifest's own object closure, recorded at capture time) —
-/// never from the planning-time projection and never from a cloud manifest
-/// fetch, both of which would either drift from what was sealed or put a
-/// decode on this latency-sensitive path.
-///
-/// `horizon` carries the honest states a bare number cannot: "unknown" when
-/// fewer than two measured generations exist (NOT infinite headroom — the
-/// growth rate is unmeasured), "notGrowing" when a measured rate is not
-/// rising, and "countingDown" with `daysToBudget` when it is.
+/// Render generation-closure occupancy from the single projection that also
+/// gates capture (`engram-core/src/reference_budget.rs:generation_closure_over_cap`).
+/// Persisted totals are retained only as legacy unknown/measurement witnesses;
+/// whenever per-entry inputs exist, `used` comes from that projection.
 fn generation_closure_status(
     published: &[engram_store::GenerationRow],
     latest: Option<&engram_store::GenerationRow>,
 ) -> serde_json::Value {
     let to_sample = |row: &engram_store::GenerationRow| {
+        let projected = row.generation_closure_entries.as_ref().map(|entries| {
+            engram_core::reference_budget::generation_closure_over_cap(entries)
+                .map(|projection| projection.used)
+                .unwrap_or_else(|over_cap| over_cap.used)
+        });
         engram_core::reference_budget::GenerationClosureSample {
             captured_at: row.created_at,
-            closure_objects: row.manifest_references,
-            entry_objects: row.manifest_entry_references.clone(),
+            closure_objects: projected.or(row.generation_closure_objects),
+            entry_objects: row.generation_closure_entries.clone(),
         }
     };
     let mut samples: Vec<_> = published.iter().map(to_sample).collect();
-    // The freshest occupancy fact is a staged generation mid-publication: it
-    // is exactly the closure the next capture will build on.
     if let Some(row) = latest.filter(|row| !row.published) {
         samples.push(to_sample(row));
     }
     let report = engram_core::reference_budget::classify_generation_closure(
         &samples,
-        engram_core::staging::GENERATION_CLOSURE_LIMIT,
+        engram_core::reference_budget::GENERATION_CLOSURE_LIMIT,
     );
+    let horizon =
+        |state: engram_core::reference_budget::HorizonState, days: Option<f64>| match state {
+            engram_core::reference_budget::HorizonState::Unknown => json!("unknown"),
+            engram_core::reference_budget::HorizonState::NotGrowing => json!("notGrowing"),
+            engram_core::reference_budget::HorizonState::CountingDown => {
+                json!({ "countingDown": { "days": days } })
+            }
+        };
     json!({
-        // Measured from the sealed manifest body; "source" is named so a
-        // future planning-time projection cannot be added here and pass as
-        // the same quantity.
-        "source": "sealed_manifest",
         "limit": report.limit,
         "used": report.used,
-        "spare": report.spare,
-        "growthPerDay": report.growth_per_day,
-        "daysToBudget": report.days_to_budget,
-        "horizon": report.horizon.as_str(),
-        "sampleCount": report.sample_count,
+        "horizon": horizon(report.horizon, report.days_to_budget),
         "topConsumers": report.top_consumers.iter().map(|entry| json!({
             "entryId": entry.entry_id,
             "objects": entry.objects,
-            "growthPerDay": entry.growth_per_day,
-            // Days until this entry ALONE would exhaust the generation's
-            // remaining closure limit at its own rate.
-            "daysToBudget": entry.days_to_budget,
-            "horizon": entry.horizon.as_str(),
         })).collect::<Vec<_>>(),
     })
 }
@@ -1778,6 +1774,10 @@ impl EngramState {
     /// status, not a quiet field.
     fn status(&self, params: &serde_json::Value) -> serde_json::Value {
         let enrollment = self.enrollment();
+        let schema_head = self
+            .store
+            .as_ref()
+            .and_then(|store| store.schema_head().ok());
 
         // Latest generation + staleness from the ledger.
         let latest_row = self
@@ -2406,7 +2406,7 @@ impl EngramState {
                     Some("no generation has been published"),
                 ),
             };
-            json!({
+            let mut rendered = json!({
                 "generation": row.device_seq,
                 "published": row.published,
                 "capturedUnix": row.created_at,
@@ -2420,7 +2420,11 @@ impl EngramState {
                 // capture measured no omissions.
                 "skippedEntries": row.capture_skips.as_ref().map(Vec::len),
                 "skips": skips,
-            })
+            });
+            rendered[BACKUP_STATUS_REUSED_OBJECTS_PATH[1]] = json!(row.reused_objects);
+            rendered[BACKUP_STATUS_REGION_REFERENCES_PATH[1]] =
+                json!(row.region_addressed_references);
+            rendered
         });
         if let (Some(reason), Some(last_generation)) = (rechunk_reason, last_generation.as_mut()) {
             if let Some(object) = last_generation.as_object_mut() {
@@ -2452,6 +2456,8 @@ impl EngramState {
             "settlementBlockers": settlement_blockers,
             "sessionBlockers": session_blockers,
             "storeReady": self.store.is_some(),
+            "schemaHead": schema_head,
+            "binarySchemaHead": engram_store::EngramStore::binary_schema_head(),
             "lifecycleBlockers": degraded_rotation.into_iter().collect::<Vec<_>>(),
             "stage": {
                 "backup": if cloud_purged {
@@ -8412,6 +8418,25 @@ fn cloud_target_for_publish(
     )))
 }
 
+fn ensure_cloud_plane_version(target: &cloud::CloudTarget) -> Result<(), (String, String)> {
+    match target.ensure_cloud_plane_version() {
+        Ok(_) => Ok(()),
+        Err(cloud::CloudError::CloudPlaneVersionMismatch { found }) => Err((
+            cloud::cloud_plane_version_mismatch_code(),
+            format!(
+                "worker cloud-plane version {} is below the required version 2",
+                found
+                    .map(|version| version.to_string())
+                    .unwrap_or_else(|| "unknown".to_string())
+            ),
+        )),
+        Err(error) => Err((
+            "cloud_health_failed".into(),
+            format!("reading worker cloud-plane version: {error:?}"),
+        )),
+    }
+}
+
 fn cloud_configured(params: &serde_json::Value) -> bool {
     if params["stageOnly"].as_bool() == Some(true) || params["captureOnly"].as_bool() == Some(true)
     {
@@ -8434,6 +8459,7 @@ fn publish_phase_error(error: (String, String)) -> (String, String) {
     if code == "nothing_to_publish"
         || code == "staging_missing"
         || code == "stale_dedup_plan"
+        || code.ends_with("_version_mismatch")
         || code.starts_with("publish_")
     {
         (code, detail)
@@ -9239,6 +9265,53 @@ impl EngramState {
         result
     }
 
+    fn export_generation(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, (String, String)> {
+        let _guard = RunGuard::acquire(self, RunKind::Restore)?;
+        let generation_seq = params["generationSeq"].as_u64().ok_or((
+            "invalid_request".into(),
+            "generationSeq must be an unsigned integer".into(),
+        ))?;
+        let dir = params["dir"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .ok_or((
+                "invalid_request".into(),
+                "dir must be a non-empty path".into(),
+            ))?;
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(("no_storage".into(), "no managed storage".into()))?;
+        let keystore_file = self
+            .keystore
+            .as_ref()
+            .ok_or(("no_storage".into(), "no keystore home".into()))?;
+        let keystore = self
+            .enrollment()
+            .ok_or(("not_enrolled".into(), "run engram.enroll first".into()))?;
+        let target = cloud_target_for_publish(params)?.ok_or((
+            "export_cloud_not_configured".into(),
+            "configure workerUrl/accountJwt or jwtPath before export".into(),
+        ))?;
+        ensure_cloud_plane_version(&target)?;
+        target
+            .ensure_worker_token(&keystore)
+            .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;
+        let result = export::export_generation(
+            store,
+            keystore_file,
+            &keystore,
+            &target,
+            generation_seq,
+            std::path::Path::new(dir),
+        )
+        .map_err(|error| ("export_failed".into(), error.to_string()))?;
+        serde_json::to_value(result).map_err(|error| ("export_failed".into(), error.to_string()))
+    }
+
     /// `backup.publish` resumes the cloud half for an unpublished staged
     /// generation without walking or chunking any source path.
     fn backup_publish(
@@ -9704,7 +9777,6 @@ impl EngramState {
         let closure_projection =
             engram_core::staging::generation_closure_over_cap(&closure_by_entry)
                 .map_err(|error| ("generation_closure_over_cap".to_string(), error.to_string()))?;
-        let projected_manifest_references = engram_core::staging::journal_reference_count(&journal);
         // Wire lengths for every distinct payload object, including dedup hits.
         // PageDb can publish many logical runs into one slab; object accounting
         // must count that slab once rather than once per manifest DataRef.
@@ -9802,17 +9874,6 @@ impl EngramState {
             ts,
             expected_head,
         );
-        engram_core::commit::validate_manifest_reference_projection(
-            projected_manifest_references,
-            &split.entries,
-            engram_core::staging::GENERATION_CLOSURE_LIMIT as usize,
-        )
-        .map_err(|error| {
-            (
-                "manifest_reference_projection_drift".to_string(),
-                format!("manifest reference projection failed before sealing: {error:?}"),
-            )
-        })?;
         let planned_expected_head = store
             .publication_head_before(device_seq)
             .map_err(store_error)?
@@ -9831,17 +9892,16 @@ impl EngramState {
         let entry_count = split.entries.len() as u64;
         let commit_hash = commit.commit_hash();
 
-        // Budget occupancy is measured from the sealed manifest body itself,
-        // not from the planning-time projection: the projection gates capture,
-        // but only the sealed count can tell an operator what a generation
-        // actually consumed. Recording it with the row keeps per-generation
-        // history available for the growth horizon after staging is swept.
-        // The ledger columns record the generation's object CLOSURE per entry
-        // (what the cloud admits against 65,536), not the manifest's inline
-        // reference count, which page maps made small and uninformative.
-        let reference_accounting = engram_store::ManifestReferenceAccounting {
-            references: closure_projection.used,
-            entry_references: closure_by_entry.clone(),
+        // Persist the exact projection that admitted capture; status consumes
+        // these values instead of constructing another closure count. Reuse is
+        // the immutable publication pin set, and v2 has no region-addressed
+        // PageDb reference form, so each new generation measures that count as
+        // zero rather than leaving it unknown.
+        let closure_accounting = engram_store::GenerationClosureAccounting {
+            objects: closure_projection.used,
+            entry_objects: closure_by_entry.clone(),
+            reused_objects: split.pin_ids.len() as u64,
+            region_addressed_references: 0,
         };
 
         // Seal the manifest into staging alongside the chunks — it IS
@@ -9926,7 +9986,7 @@ impl EngramState {
                     entry_count,
                     staged_bytes,
                     &capture_skips,
-                    Some(&reference_accounting),
+                    Some(&closure_accounting),
                 )
             },
         )?;
@@ -9996,8 +10056,10 @@ impl EngramState {
             uploaded_bytes: None,
             uploaded_objects: None,
             capture_skips: Some(capture_skips.clone()),
-            manifest_references: Some(reference_accounting.references),
-            manifest_entry_references: Some(reference_accounting.entry_references.clone()),
+            generation_closure_objects: Some(closure_accounting.objects),
+            generation_closure_entries: Some(closure_accounting.entry_objects.clone()),
+            reused_objects: Some(closure_accounting.reused_objects),
+            region_addressed_references: Some(closure_accounting.region_addressed_references),
             created_at: 0,
             published: false,
         };
@@ -10781,6 +10843,7 @@ impl EngramState {
                 "cloud backups were purged; captureOnly remains available for local staging".into(),
             ));
         }
+        ensure_cloud_plane_version(&target)?;
         // Mint before any non-bootstrap call. An already enrolled account can
         // therefore publish with a stale or empty account JWT; the signed
         // device-auth request is the only credential needed for the normal
@@ -14888,13 +14951,19 @@ async fn handle_management_request(
                 }
             }
         }
-        GENERATION_RETIREMENT_BACKFILL_OP => {
+        GENERATION_RETIREMENT_BACKFILL_OP | EXPORT_GENERATION_OP => {
             let state = Arc::clone(state);
             let params = request.params.clone();
-            let result =
-                tokio::task::spawn_blocking(move || state.generation_retirement_backfill(&params))
-                    .await
-                    .map_err(|error| ModuleError::Message(error.to_string()))?;
+            let export = request.method == EXPORT_GENERATION_OP;
+            let result = tokio::task::spawn_blocking(move || {
+                if export {
+                    state.export_generation(&params)
+                } else {
+                    state.generation_retirement_backfill(&params)
+                }
+            })
+            .await
+            .map_err(|error| ModuleError::Message(error.to_string()))?;
             match result {
                 Ok(result) => {
                     let body = serde_json::to_vec(&json!({ "result": result }))
@@ -15007,7 +15076,7 @@ async fn handle_management_request(
                 &format!(
                     "unknown method '{other}', expected one of \
                      '{BACKUP_STATUS_OP}', '{BACKUP_RUN_OP}', '{BACKUP_PUBLISH_OP}', \
-                     '{GENERATION_RETIREMENT_BACKFILL_OP}', '{RESTORE_RUN_OP}', \
+                      '{EXPORT_GENERATION_OP}', '{GENERATION_RETIREMENT_BACKFILL_OP}', '{RESTORE_RUN_OP}', \
                      '{RESTORE_UNIT_OP}', '{GC_UNQUARANTINE_OP}', '{GC_RUN_OP}', \
                      '{ENROLL_OP}', '{RECOVER_OP}', '{ENROLL_REQUEST_OP}', \
                      '{ENROLL_CHALLENGE_OP}', '{ENROLL_APPROVE_OP}', \
@@ -15090,6 +15159,11 @@ fn manifest(module_id: &str) -> ModuleManifest {
                     name: BACKUP_PUBLISH_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
                     description: Some("Publish an already-captured generation without recapturing.".to_string()),
+                },
+                ManagementOperation {
+                    name: EXPORT_GENERATION_OP.to_string(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Export a generation's complete encrypted closure and keystore to a private directory.".to_string()),
                 },
                 ManagementOperation {
                     name: GENERATION_RETIREMENT_BACKFILL_OP.to_string(),
@@ -16199,8 +16273,10 @@ mod tests {
             uploaded_bytes: None,
             uploaded_objects: None,
             capture_skips: None,
-            manifest_references: None,
-            manifest_entry_references: None,
+            generation_closure_objects: None,
+            generation_closure_entries: None,
+            reused_objects: None,
+            region_addressed_references: None,
             created_at: 1,
             published: true,
         }];
@@ -16311,110 +16387,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
-    /// Decode a generation's staged manifest and count its references — the
-    /// authoritative expectation a status report must match, computed from
-    /// the sealed body rather than from the ledger column under test.
-    fn staged_manifest_reference_counts(
-        row: &engram_store::GenerationRow,
-        kf: &keystore::KeystoreFile,
-        ks: &keystore::Keystore,
-    ) -> Option<(u64, std::collections::BTreeMap<String, u64>)> {
-        let bmk = ks.bmk_for_epoch(row.key_epoch)?;
-        let wire = std::fs::read(
-            kf.data_dir()
-                .join("staging")
-                .join(hex16(&row.pub_id))
-                .join(hex16(&row.manifest_object_id)),
-        )
-        .ok()?;
-        let context = engram_core::envelope::ObjectContext {
-            account_id: ks.account_id,
-            keyset_id: ks.keyset_id,
-            object_id: row.manifest_object_id,
-            object_type: engram_core::envelope::ObjectType::Manifest,
-            key_epoch: row.key_epoch,
-            encoding: engram_core::envelope::Encoding::Zstd,
-        };
-        let plaintext = engram_core::envelope::open(&bmk, &context, &wire).ok()?;
-        let (commit, entries) = engram_core::commit::decode_manifest_plaintext(&plaintext)?;
-        if commit.commit_hash() != row.commit_hash {
-            return None;
-        }
-        Some((
-            engram_core::commit::manifest_reference_count(&entries) as u64,
-            engram_core::commit::entry_reference_counts(&entries),
-        ))
-    }
-
-    #[test]
-    fn generation_closure_status_reports_sealed_manifest_occupancy() {
-        let (path, state) = three_published_generations();
-        let mut rows = state
-            .store
-            .as_ref()
-            .unwrap()
-            .list_published_generations()
-            .unwrap();
-        assert_eq!(rows.len(), 3);
-        for (index, row) in rows.iter_mut().enumerate() {
-            assert!(
-                row.manifest_references.is_some(),
-                "the capture path must record sealed-manifest accounting"
-            );
-            // Spread capture times a day apart so the horizon is computable;
-            // the fixture captures an unchanged source, so the measured rate
-            // is zero and the verdict must be measured-not-growing.
-            row.created_at = index as u64 * 86_400;
-        }
-        let ks = state.enrollment().unwrap();
-        let kf = state.keystore.as_ref().unwrap();
-        let latest = rows.last().unwrap();
-        let (expected_total, expected_entries) = staged_manifest_reference_counts(latest, kf, &ks)
-            .expect("latest staging must contain a readable manifest");
-        assert!(expected_total > 0);
-        assert_eq!(
-            Some(expected_total),
-            latest.manifest_references,
-            "the recorded occupancy must equal the sealed manifest's own count"
-        );
-        assert_eq!(
-            Some(&expected_entries),
-            latest.manifest_entry_references.as_ref()
-        );
-
-        let report = generation_closure_status(&rows, rows.last());
-        assert_eq!(
-            report["limit"],
-            engram_core::staging::GENERATION_CLOSURE_LIMIT
-        );
-        assert_eq!(report["source"], "sealed_manifest");
-        assert_eq!(report["used"], expected_total);
-        assert_eq!(
-            report["spare"],
-            engram_core::staging::GENERATION_CLOSURE_LIMIT - expected_total
-        );
-        assert_eq!(report["horizon"], "notGrowing");
-        assert_eq!(report["daysToBudget"], serde_json::Value::Null);
-        assert_eq!(report["sampleCount"], 3);
-        assert_eq!(
-            report["topConsumers"][0],
-            json!({
-                "entryId": "configs/tree",
-                "objects": expected_entries["configs/tree"],
-                "growthPerDay": 0.0,
-                "daysToBudget": serde_json::Value::Null,
-                "horizon": "notGrowing",
-            })
-        );
-        drop(state);
-        let _ = std::fs::remove_dir_all(path);
-    }
-
     fn budget_row(
         seq: u64,
         at: u64,
-        manifest_references: Option<u64>,
-        entry_references: Option<std::collections::BTreeMap<String, u64>>,
+        generation_closure_objects: Option<u64>,
+        entry_objects: Option<std::collections::BTreeMap<String, u64>>,
     ) -> engram_store::GenerationRow {
         engram_store::GenerationRow {
             device_seq: seq,
@@ -16428,93 +16405,142 @@ mod tests {
             uploaded_bytes: None,
             uploaded_objects: None,
             capture_skips: None,
-            manifest_references,
-            manifest_entry_references: entry_references,
+            generation_closure_objects,
+            generation_closure_entries: entry_objects,
+            reused_objects: None,
+            region_addressed_references: None,
             created_at: at,
             published: true,
         }
     }
 
     #[test]
-    fn generation_closure_status_distinguishes_unmeasured_from_zero() {
-        let legacy = budget_row(1, 0, None, None);
-        let report = generation_closure_status(&[legacy], None);
-        assert_eq!(report["used"], serde_json::Value::Null);
-        assert_eq!(report["spare"], serde_json::Value::Null);
-        assert_eq!(report["horizon"], "unknown");
-        assert_eq!(report["daysToBudget"], serde_json::Value::Null);
-        assert_eq!(report["sampleCount"], 0);
+    fn generation_closure_status_calls_generation_closure_over_cap_without_a_second_count() {
+        let entries = std::collections::BTreeMap::from([
+            ("alpha".to_string(), 30_000),
+            ("beta".to_string(), 20_000),
+            ("gamma".to_string(), 10_000),
+            ("delta".to_string(), 3_000),
+            ("epsilon".to_string(), 2_000),
+            ("zeta".to_string(), 537),
+        ]);
+        let gate = engram_core::reference_budget::generation_closure_over_cap(&entries);
+        let projected_used = gate
+            .as_ref()
+            .map(|value| value.used)
+            .unwrap_or_else(|error| error.used);
+        let row = budget_row(1, 0, Some(1), Some(entries));
+        let rendered = generation_closure_status(&[row], None);
 
-        // Measured-and-zero is a real measurement, not the legacy unknown.
-        let measured_zero = budget_row(1, 0, Some(0), Some(Default::default()));
-        let report = generation_closure_status(&[measured_zero], None);
-        assert_eq!(report["used"], 0);
+        assert_eq!(rendered["used"], projected_used);
         assert_eq!(
-            report["spare"],
-            engram_core::staging::GENERATION_CLOSURE_LIMIT
+            gate.is_err(),
+            rendered["used"].as_u64().unwrap() > rendered["limit"].as_u64().unwrap(),
+            "the admission verdict and rendered projection must not disagree"
         );
-
-        // A single measured generation has no rate: the horizon must read
-        // unknown, never as unlimited headroom.
-        let single = budget_row(1, 0, Some(681), None);
-        let report = generation_closure_status(&[single], None);
-        assert_eq!(report["horizon"], "unknown");
-        assert_eq!(report["daysToBudget"], serde_json::Value::Null);
-        assert_ne!(report["horizon"], "notGrowing");
+        assert_eq!(rendered["limit"], 65_536);
+        assert_eq!(rendered["topConsumers"].as_array().unwrap().len(), 5);
     }
 
-    /// A growing entry across several generations: the quoted horizon must
-    /// shorten as the rate rises. This is the property the surface exists
-    /// for, so it is asserted through the rendered status JSON, not only the
-    /// core classifier.
     #[test]
-    fn generation_closure_status_shortens_horizon_as_entry_grows() {
-        let entries = |big: u64| {
-            std::collections::BTreeMap::from([
-                ("configs/big".to_string(), big),
-                ("configs/flat".to_string(), 500u64),
-            ])
-        };
-        let mut rows = Vec::new();
-        let mut horizons = Vec::new();
-        for (index, big) in [1_000u64, 2_000, 4_000, 8_000].iter().enumerate() {
-            let entry_references = entries(*big);
-            let total = entry_references.values().sum();
-            rows.push(budget_row(
-                index as u64 + 1,
-                index as u64 * 86_400,
-                Some(total),
-                Some(entry_references),
-            ));
-            let report = generation_closure_status(&rows, None);
-            horizons.push((
-                report["horizon"].as_str().unwrap().to_string(),
-                report["daysToBudget"].as_f64(),
-            ));
-        }
-        assert_eq!(horizons[0].0, "unknown");
-        let mut previous = None;
-        for (day, (state, days)) in horizons.iter().enumerate().skip(1) {
-            assert_eq!(
-                state, "countingDown",
-                "day {day}: a rising rate counts down"
-            );
-            let days = days.expect("counting down quotes daysToBudget");
-            if let Some(previous) = previous {
-                assert!(
-                    days < previous,
-                    "day {day}: horizon {days} must shorten as the rate rises (was {previous})"
-                );
-            }
-            previous = Some(days);
-        }
-        let final_report = generation_closure_status(&rows, None);
-        let big = &final_report["topConsumers"][0];
-        assert_eq!(big["entryId"], "configs/big");
-        assert_eq!(big["horizon"], "countingDown");
-        let flat = &final_report["topConsumers"][1];
-        assert_eq!(flat["entryId"], "configs/flat");
-        assert_eq!(flat["horizon"], "notGrowing");
+    fn generation_closure_status_includes_the_unpublished_latest_row() {
+        let published = budget_row(
+            1,
+            0,
+            Some(100),
+            Some(std::collections::BTreeMap::from([(
+                "entry".to_string(),
+                100,
+            )])),
+        );
+        let mut unpublished = budget_row(
+            2,
+            86_400,
+            Some(999),
+            Some(std::collections::BTreeMap::from([(
+                "entry".to_string(),
+                999,
+            )])),
+        );
+        unpublished.published = false;
+        let rendered = generation_closure_status(&[published], Some(&unpublished));
+        assert_eq!(rendered["used"], 999);
+    }
+
+    #[test]
+    fn generation_closure_status_does_not_duplicate_the_published_latest_row() {
+        let first_entries = std::collections::BTreeMap::from([("growing".to_string(), 100)]);
+        let second_entries = std::collections::BTreeMap::from([("growing".to_string(), 200)]);
+        let rows = [
+            budget_row(1, 0, Some(100), Some(first_entries)),
+            budget_row(2, 86_400, Some(200), Some(second_entries)),
+        ];
+        assert_eq!(
+            generation_closure_status(&rows, None),
+            generation_closure_status(&rows, rows.last()),
+            "the latest published row already appears in published history"
+        );
+    }
+
+    #[test]
+    fn generation_closure_horizon_unknown_preserves_no_false_zero_rules() {
+        let legacy = budget_row(1, 0, None, None);
+        let rendered = generation_closure_status(&[legacy], None);
+        assert_eq!(rendered["used"], serde_json::Value::Null);
+        assert_eq!(rendered["horizon"], "unknown");
+        assert_ne!(
+            rendered["used"], 0,
+            "unmeasured occupancy is not measured zero"
+        );
+
+        let entries = std::collections::BTreeMap::from([("only".to_string(), 681)]);
+        let single = budget_row(2, 86_400, Some(681), Some(entries));
+        let rendered = generation_closure_status(&[single], None);
+        assert_eq!(rendered["used"], 681);
+        assert_eq!(rendered["horizon"], "unknown");
+        assert_ne!(rendered["horizon"], "unlimited");
+    }
+
+    #[test]
+    fn generation_closure_horizon_not_growing_is_exact() {
+        let entries = std::collections::BTreeMap::from([("flat".to_string(), 500)]);
+        let rows = [
+            budget_row(1, 0, Some(500), Some(entries.clone())),
+            budget_row(2, 86_400, Some(500), Some(entries)),
+        ];
+        let rendered = generation_closure_status(&rows, None);
+        assert_eq!(rendered["horizon"], "notGrowing");
+        assert_eq!(rendered["used"], 500);
+    }
+
+    #[test]
+    fn generation_closure_horizon_counting_down_contains_days() {
+        let rows = [
+            budget_row(
+                1,
+                0,
+                Some(1_000),
+                Some(std::collections::BTreeMap::from([(
+                    "growing".to_string(),
+                    1_000,
+                )])),
+            ),
+            budget_row(
+                2,
+                86_400,
+                Some(2_000),
+                Some(std::collections::BTreeMap::from([(
+                    "growing".to_string(),
+                    2_000,
+                )])),
+            ),
+        ];
+        let rendered = generation_closure_status(&rows, None);
+        let days = rendered["horizon"]["countingDown"]["days"]
+            .as_f64()
+            .expect("countingDown carries a numeric days field");
+        assert!(days > 0.0);
+        assert_eq!(rendered["used"], 2_000);
     }
 
     /// The enrollment adopts the CKCRED account identity: the JWT sub is
@@ -21987,6 +22013,42 @@ mod tests {
     }
 
     #[test]
+    fn second_generation_status_reports_nonzero_reuse_and_zero_region_references() {
+        let (data_home, state) = fleet_backup_test_fixture();
+        write_fleet_module(&data_home, "reuse", "reuse/tree", 0x42);
+        let keystore = state.enrollment().unwrap();
+        let cloud = SimCloud::new(vec![keystore.genesis_wire.clone()]);
+
+        let first = publish_status_generation(&state, &cloud, &json!({"captureOnly": true}));
+        let second = publish_status_generation(&state, &cloud, &json!({"captureOnly": true}));
+        assert!(second.device_seq > first.device_seq);
+        assert!(
+            second.reused_objects.unwrap_or(0) > 0,
+            "the unchanged second generation must persist a non-zero reuse count"
+        );
+        assert_eq!(second.region_addressed_references, Some(0));
+
+        let status = state.status(&cloud.params());
+        let reused =
+            &status[BACKUP_STATUS_REUSED_OBJECTS_PATH[0]][BACKUP_STATUS_REUSED_OBJECTS_PATH[1]];
+        assert!(reused.as_u64().unwrap_or(0) > 0);
+        assert_eq!(
+            status[BACKUP_STATUS_REGION_REFERENCES_PATH[0]]
+                [BACKUP_STATUS_REGION_REFERENCES_PATH[1]],
+            0
+        );
+        assert_eq!(status["storeReady"], true);
+        assert_eq!(
+            status["schemaHead"],
+            engram_store::EngramStore::binary_schema_head()
+        );
+
+        drop(state);
+        drop(cloud);
+        let _ = std::fs::remove_dir_all(data_home);
+    }
+
+    #[test]
     fn backup_status_rolls_up_broca_log_stream_as_uncapturable_and_keeps_plan_detail() {
         let (data_home, state) = fleet_backup_test_fixture();
         write_fleet_descriptor(
@@ -22088,9 +22150,9 @@ mod tests {
         assert_eq!(observed["isBase"], run["pageDb"][0]["isBase"]);
         assert_eq!(observed["slabsWritten"], run["pageDb"][0]["slabsWritten"]);
 
-        // The generation closure surface replaced the manifest reference
-        // budget: one measured generation renders its object count against the
-        // admission limit and an unknown horizon (a rate needs two samples).
+        // The generation closure surface renders one measured generation's
+        // object count against the admission limit and an unknown horizon (a
+        // rate needs two samples).
         let closure = &status["generationClosure"];
         assert_eq!(
             closure["limit"],
@@ -22099,7 +22161,6 @@ mod tests {
         assert!(closure["used"].as_u64().unwrap() > 0);
         assert_eq!(closure["horizon"], json!("unknown"));
         assert_eq!(closure["topConsumers"][0]["entryId"], json!("page-test/db"));
-        assert!(status.get("manifestReferenceBudget").is_none());
 
         drop(connection);
         drop(state);
@@ -23645,6 +23706,289 @@ mod tests {
             (next_seq, previous_object_id),
             "publication completion must advance the local journal cursor"
         );
+    }
+
+    #[test]
+    fn module_publish_preflights_v1_worker_and_returns_typed_contract_variant() {
+        let (path, state, cloud, publish, generation, _) = staged_sim_publication();
+        cloud.set_cloud_plane_version(1);
+
+        let target = direct_cloud_target(&cloud);
+        assert!(matches!(
+            target.ensure_cloud_plane_version(),
+            Err(cloud::CloudError::CloudPlaneVersionMismatch { found: Some(1) })
+        ));
+
+        let (code, detail) = state.backup_publish(&publish).unwrap_err();
+        assert_eq!(code, cloud::cloud_plane_version_mismatch_code());
+        assert!(detail.contains("version 1"));
+        assert!(
+            !state
+                .store
+                .as_ref()
+                .unwrap()
+                .generation(Some(generation.device_seq))
+                .unwrap()
+                .unwrap()
+                .published,
+            "the refused generation must remain unpublished"
+        );
+        assert_eq!(
+            cloud.mint_count(),
+            0,
+            "preflight must run before token mint"
+        );
+        assert_eq!(cloud.reservation_request_count(), 0);
+        assert!(cloud.objects.lock().unwrap().is_empty());
+        let requests = cloud.request_log();
+        assert_eq!(requests.first(), Some(&("GET".into(), "/health".into())));
+        assert!(
+            requests
+                .iter()
+                .all(|(method, _)| method.eq_ignore_ascii_case("GET")),
+            "no mutating request may precede or follow the refusal: {requests:?}"
+        );
+
+        let contract = include_str!("../../SESSION_WRITER_CONTRACT.md");
+        assert!(contract.contains("| `CloudPlaneVersionMismatch` | S7 | `426` plus the typed code"));
+
+        drop(state);
+        drop(cloud);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn export_generation_complete_closure_has_private_keys_and_openable_objects() {
+        let (path, state, cloud, _, generation, _) = staged_sim_publication();
+        let staging_manifest = path
+            .join("staging")
+            .join(hex16(&generation.pub_id))
+            .join(hex16(&generation.manifest_object_id));
+        let staged_manifest_wire = std::fs::read(&staging_manifest).unwrap();
+        cloud
+            .objects
+            .lock()
+            .unwrap()
+            .insert(hex16(&generation.manifest_object_id), staged_manifest_wire);
+        std::fs::remove_file(staging_manifest).unwrap();
+
+        let export_dir = path.join("retained-export");
+        let result = state
+            .export_generation(&json!({
+                "generationSeq": generation.device_seq,
+                "dir": export_dir,
+                "workerUrl": cloud.base_url,
+                "accountJwt": "sim-test-jwt",
+            }))
+            .unwrap();
+        assert_eq!(result["missing"], json!([]));
+
+        let keystore = keystore::KeystoreFile::new(&export_dir)
+            .load()
+            .unwrap()
+            .expect("exported keystore loads");
+        let manifest_name = hex16(&generation.manifest_object_id);
+        let manifest_wire = std::fs::read(export_dir.join(&manifest_name)).unwrap();
+        let entries = decode_generation_manifest(&generation, &keystore, &manifest_wire).unwrap();
+        let mut closure = std::collections::BTreeSet::from([generation.manifest_object_id]);
+        for entry in entries {
+            for item in entry.items {
+                for data in item.data {
+                    let object = match data {
+                        engram_core::commit::DataRef::Whole { obj } => obj,
+                        engram_core::commit::DataRef::Slice { slab, .. } => slab,
+                    };
+                    closure.insert(object.object_id);
+                    let wire = std::fs::read(export_dir.join(hex16(&object.object_id))).unwrap();
+                    let header = engram_core::envelope::parse_header(&wire).unwrap();
+                    let context = engram_core::envelope::ObjectContext {
+                        account_id: keystore.account_id,
+                        keyset_id: keystore.keyset_id,
+                        object_id: object.object_id,
+                        object_type: header.object_type,
+                        key_epoch: header.key_epoch,
+                        encoding: header.encoding,
+                    };
+                    engram_core::envelope::open(
+                        &keystore.bmk_for_epoch(header.key_epoch).unwrap(),
+                        &context,
+                        &wire,
+                    )
+                    .expect("the copied keystore opens every exported payload object");
+                }
+            }
+        }
+        assert_eq!(result["objects"].as_u64(), Some(closure.len() as u64));
+        assert!(export_dir.join("manifest.sha256").is_file());
+        assert!(export_dir.join("keystore.json").is_file());
+        assert!(
+            cloud.route_bearers().iter().any(|(route, bearer)| route
+                .contains(&format!("/o/{}", manifest_name))
+                && bearer.starts_with("ey")),
+            "a manifest absent from staging must be fetched with the worker token"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&export_dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(export_dir.join("keystore.json"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+
+        drop(state);
+        drop(cloud);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn export_generation_reports_an_unfetchable_closure_object_in_missing() {
+        let (path, state, cloud, _, generation, _) = staged_sim_publication();
+        let keystore = state.enrollment().unwrap();
+        let staging_dir = path.join("staging").join(hex16(&generation.pub_id));
+        let manifest_wire =
+            std::fs::read(staging_dir.join(hex16(&generation.manifest_object_id))).unwrap();
+        let entries = decode_generation_manifest(&generation, &keystore, &manifest_wire).unwrap();
+        let missing_id = entries
+            .iter()
+            .flat_map(|entry| &entry.items)
+            .flat_map(|item| &item.data)
+            .next()
+            .map(|data| match data {
+                engram_core::commit::DataRef::Whole { obj } => obj.object_id,
+                engram_core::commit::DataRef::Slice { slab, .. } => slab.object_id,
+            })
+            .expect("fixture has one payload object");
+        std::fs::remove_file(staging_dir.join(hex16(&missing_id))).unwrap();
+
+        let export_dir = path.join("incomplete-export");
+        let result = state
+            .export_generation(&json!({
+                "generationSeq": generation.device_seq,
+                "dir": export_dir,
+                "workerUrl": cloud.base_url,
+                "accountJwt": "sim-test-jwt",
+            }))
+            .unwrap();
+        assert_eq!(result["missing"], json!([hex16(&missing_id)]));
+        assert!(!export_dir.join(hex16(&missing_id)).exists());
+        assert!(
+            cloud.route_bearers().iter().any(|(route, bearer)| route
+                .contains(&format!("/o/{}", hex16(&missing_id)))
+                && bearer
+                    .split('.')
+                    .next()
+                    .and_then(engram_core::jwt::b64url_decode)
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                    .and_then(|header| header["typ"].as_str().map(str::to_string))
+                    .as_deref()
+                    == Some(engram_core::worker_token::WORKER_TOKEN_TYP)),
+            "the missing object fetch must use the worker token"
+        );
+
+        drop(state);
+        drop(cloud);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn export_generation_refuses_a_non_file_staged_payload() {
+        let (path, state, cloud, _, generation, _) = staged_sim_publication();
+        let keystore = state.enrollment().unwrap();
+        let staging_dir = path.join("staging").join(hex16(&generation.pub_id));
+        let manifest_wire =
+            std::fs::read(staging_dir.join(hex16(&generation.manifest_object_id))).unwrap();
+        let entries = decode_generation_manifest(&generation, &keystore, &manifest_wire).unwrap();
+        let object_id = entries
+            .iter()
+            .flat_map(|entry| &entry.items)
+            .flat_map(|item| &item.data)
+            .next()
+            .map(|data| match data {
+                engram_core::commit::DataRef::Whole { obj } => obj.object_id,
+                engram_core::commit::DataRef::Slice { slab, .. } => slab.object_id,
+            })
+            .expect("fixture has one payload object");
+        let staged_payload = staging_dir.join(hex16(&object_id));
+        let payload_wire = std::fs::read(&staged_payload).unwrap();
+        cloud
+            .objects
+            .lock()
+            .unwrap()
+            .insert(hex16(&object_id), payload_wire);
+        std::fs::remove_file(&staged_payload).unwrap();
+        std::fs::create_dir(&staged_payload).unwrap();
+
+        let error = state
+            .export_generation(&json!({
+                "generationSeq": generation.device_seq,
+                "dir": path.join("bad-staged-payload-export"),
+                "workerUrl": cloud.base_url,
+                "accountJwt": "sim-test-jwt",
+            }))
+            .expect_err("a local non-file is corruption, not a cloud miss");
+        assert_eq!(error.0, "export_failed");
+        assert!(error.1.contains("Is a directory"), "{error:?}");
+
+        drop(state);
+        drop(cloud);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn export_generation_refuses_a_non_file_staged_manifest() {
+        let (path, state, cloud, _, generation, _) = staged_sim_publication();
+        let staging_manifest = path
+            .join("staging")
+            .join(hex16(&generation.pub_id))
+            .join(hex16(&generation.manifest_object_id));
+        let staged_manifest_wire = std::fs::read(&staging_manifest).unwrap();
+        cloud
+            .objects
+            .lock()
+            .unwrap()
+            .insert(hex16(&generation.manifest_object_id), staged_manifest_wire);
+        std::fs::remove_file(&staging_manifest).unwrap();
+        std::fs::create_dir(&staging_manifest).unwrap();
+
+        let error = state
+            .export_generation(&json!({
+                "generationSeq": generation.device_seq,
+                "dir": path.join("bad-staged-manifest-export"),
+                "workerUrl": cloud.base_url,
+                "accountJwt": "sim-test-jwt",
+            }))
+            .expect_err("a local non-file is corruption, not a cloud miss");
+        assert_eq!(error.0, "export_failed");
+        assert!(error.1.contains("Is a directory"), "{error:?}");
+
+        drop(state);
+        drop(cloud);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn c13_6_broca_harness_covers_cutover_guards() {
+        module_publish_preflights_v1_worker_and_returns_typed_contract_variant();
+        export_generation_complete_closure_has_private_keys_and_openable_objects();
+        export_generation_reports_an_unfetchable_closure_object_in_missing();
+        export_generation_refuses_a_non_file_staged_manifest();
+        export_generation_refuses_a_non_file_staged_payload();
+        generation_closure_status_calls_generation_closure_over_cap_without_a_second_count();
+        generation_closure_status_does_not_duplicate_the_published_latest_row();
+        generation_closure_status_includes_the_unpublished_latest_row();
+        generation_closure_horizon_unknown_preserves_no_false_zero_rules();
+        generation_closure_horizon_not_growing_is_exact();
+        generation_closure_horizon_counting_down_contains_days();
+        second_generation_status_reports_nonzero_reuse_and_zero_region_references();
     }
 
     #[test]
@@ -27285,8 +27629,10 @@ mod tests {
             uploaded_bytes: None,
             uploaded_objects: None,
             capture_skips: None,
-            manifest_references: None,
-            manifest_entry_references: None,
+            generation_closure_objects: None,
+            generation_closure_entries: None,
+            reused_objects: None,
+            region_addressed_references: None,
             created_at: 1,
             published: false,
         };
@@ -27987,7 +28333,7 @@ mod tests {
     /// stops it from downloading, decrypting and hashing each referenced object
     /// to learn ids the manifest had already authenticated.
     #[test]
-    fn live_set_is_head_plus_authenticated_manifest_references() {
+    fn live_set_is_head_plus_authenticated_generation_closure_objects() {
         let refs = [[0x11; 16], [0x22; 16], [0x33; 16]];
         let fixture = LiveSetFixture::build(&refs);
         // A healthy account: the chain, the manifest, and every referenced
@@ -28085,8 +28431,10 @@ mod tests {
             uploaded_bytes: Some(1),
             uploaded_objects: Some(1),
             capture_skips: None,
-            manifest_references: None,
-            manifest_entry_references: None,
+            generation_closure_objects: None,
+            generation_closure_entries: None,
+            reused_objects: None,
+            region_addressed_references: None,
             created_at: 1,
             published: true,
         };
@@ -28150,6 +28498,7 @@ mod tests {
         std::sync::Arc<std::sync::Mutex<Option<([u8; 16], [u8; 16], [u8; 32])>>>;
     type SimReject = std::sync::Arc<std::sync::Mutex<Option<(u16, String)>>>;
     type SimGeneration = std::sync::Arc<std::sync::atomic::AtomicU32>;
+    type SimRequestLog = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
 
     type SimDeleteOnOp = std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>;
     type SimObjects = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>;
@@ -28217,6 +28566,8 @@ mod tests {
         base_url: String,
         chain: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
         requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        cloud_plane_version: std::sync::Arc<std::sync::atomic::AtomicU32>,
+        request_log: SimRequestLog,
         state_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         session_reseed_status_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         session_reseed_status_available: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -28283,6 +28634,8 @@ mod tests {
             let address = listener.local_addr().unwrap();
             let chain = std::sync::Arc::new(std::sync::Mutex::new(chain));
             let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let cloud_plane_version = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(2));
+            let request_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let state_requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let session_reseed_status_requests =
                 std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -28338,6 +28691,8 @@ mod tests {
             let stop = std::sync::Arc::new(AtomicBool::new(false));
             let thread_chain = std::sync::Arc::clone(&chain);
             let thread_requests = std::sync::Arc::clone(&requests);
+            let thread_cloud_plane_version = std::sync::Arc::clone(&cloud_plane_version);
+            let thread_request_log = std::sync::Arc::clone(&request_log);
             let thread_state_requests = std::sync::Arc::clone(&state_requests);
             let thread_session_reseed_status_requests =
                 std::sync::Arc::clone(&session_reseed_status_requests);
@@ -28381,6 +28736,8 @@ mod tests {
                             stream,
                             &thread_chain,
                             &thread_requests,
+                            &thread_cloud_plane_version,
+                            &thread_request_log,
                             &thread_state_requests,
                             &thread_session_reseed_status_requests,
                             &thread_session_reseed_status_available,
@@ -28427,6 +28784,8 @@ mod tests {
                 base_url: format!("http://{address}"),
                 chain,
                 requests,
+                cloud_plane_version,
+                request_log,
                 state_requests,
                 session_reseed_status_requests,
                 session_reseed_status_available,
@@ -28464,6 +28823,15 @@ mod tests {
 
         fn params(&self) -> serde_json::Value {
             json!({"workerUrl": self.base_url, "accountJwt": "sim-test-jwt"})
+        }
+
+        fn set_cloud_plane_version(&self, version: u32) {
+            self.cloud_plane_version
+                .store(version, std::sync::atomic::Ordering::Release);
+        }
+
+        fn request_log(&self) -> Vec<(String, String)> {
+            self.request_log.lock().unwrap().clone()
         }
 
         fn set_gc_preview_pages(&self, pages: Vec<cloud::GcSnapshotPage>) {
@@ -28755,6 +29123,8 @@ mod tests {
         mut stream: std::net::TcpStream,
         chain: &std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
         requests: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        cloud_plane_version: &std::sync::Arc<std::sync::atomic::AtomicU32>,
+        request_log: &SimRequestLog,
         state_requests: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
         session_reseed_status_requests: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
         session_reseed_status_available: &std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -28851,6 +29221,23 @@ mod tests {
             .next()
             .and_then(|line| line.split_whitespace().next())
             .unwrap_or("");
+        request_log
+            .lock()
+            .unwrap()
+            .push((method.to_string(), path.to_string()));
+        if method.eq_ignore_ascii_case("GET") && path == "/health" {
+            let body = serde_json::to_vec(&json!({
+                "version": cloud_plane_version.load(std::sync::atomic::Ordering::Acquire),
+            }))
+            .unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.write_all(&body);
+            return;
+        }
         let method_is_put = method.eq_ignore_ascii_case("PUT");
         let method_is_delete = method.eq_ignore_ascii_case("DELETE");
         if let Some(bearer) = header.lines().find_map(|line| {
@@ -31343,6 +31730,7 @@ mod tests {
                 BACKUP_STATUS_OP,
                 BACKUP_RUN_OP,
                 BACKUP_PUBLISH_OP,
+                EXPORT_GENERATION_OP,
                 GENERATION_RETIREMENT_BACKFILL_OP,
                 RESTORE_RUN_OP,
                 RESTORE_UNIT_OP,
