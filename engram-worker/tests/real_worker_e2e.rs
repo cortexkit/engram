@@ -232,7 +232,7 @@ impl V2Account {
         let declaration = PublicationDeclaration {
             entries: vec![PublicationEntry {
                 entry_pseudonym: [marker.wrapping_add(0xc0); 16],
-                disposition: PublicationDisposition::Skipped,
+                disposition: PublicationDisposition::Skipped("scale fixture".into()),
                 object_count: 0,
             }],
             closure: Vec::new(),
@@ -252,7 +252,7 @@ impl V2Account {
         let paged = self.publish(&PublishRequest::HeadCasPage {
             pub_id,
             cursor: 0,
-            records: declaration.page(0),
+            records: declaration.page(0).map_err(str::to_owned)?,
         })?;
         assert_status(paged.status, 200, "generation declaration page")?;
         let committed = self.publish(&PublishRequest::HeadCasCommit {
