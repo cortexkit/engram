@@ -37,6 +37,7 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Sender};
+use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -45,6 +46,18 @@ const JWT_KID: &str = "engram-real-worker-e2e";
 const JWT_SEED: [u8; 32] = [0xA5; 32];
 const WORKER_TOKEN_SEED: [u8; 32] = [0xC7; 32];
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(240);
+
+/// Serialises port allocation through Wrangler's bind within this process.
+/// `available_port` binds port 0 and releases it, so two harnesses starting on
+/// parallel test threads can be handed the same ephemeral port before either
+/// Wrangler binds it (seen in CI as `::bind ... Address already in use`).
+/// Holding this lock from allocation until the worker answers /health removes
+/// that window; the residual cross-process race is retried below.
+static START_LOCK: Mutex<()> = Mutex::new(());
+
+/// How many fresh port allocations `start` tries when Wrangler dies at bind
+/// with EADDRINUSE. Other failures are never retried.
+const PORT_COLLISION_RETRIES: usize = 3;
 
 #[derive(Debug)]
 pub struct HttpResponse {
@@ -183,27 +196,45 @@ impl WorkerHarness {
             .map_err(|error| format!("create persistence directory: {error}"))?;
         let log_path = root.join("wrangler.log");
         let jwks = LocalJwks::start()?;
-        let port = available_port()?;
-        let mut inspector_port = available_port()?;
-        while inspector_port == port {
-            inspector_port = available_port()?;
-        }
         let mut harness = Self {
             wrangler,
             manifest_dir,
             root,
             persist_dir,
             log_path,
-            port,
-            inspector_port,
+            port: 0,
+            inspector_port: 0,
             jwks: Some(jwks),
             worker: None,
         };
         for fixture in fixtures {
             harness.r2_put(&fixture.key, &fixture.bytes)?;
         }
-        harness.spawn_worker()?;
-        Ok(harness)
+        let _serialised = START_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let mut attempt = 0;
+        loop {
+            harness.port = available_port()?;
+            harness.inspector_port = available_port()?;
+            while harness.inspector_port == harness.port {
+                harness.inspector_port = available_port()?;
+            }
+            match harness.spawn_worker() {
+                Ok(()) => return Ok(harness),
+                Err(error)
+                    if error.contains("Address already in use")
+                        && attempt < PORT_COLLISION_RETRIES =>
+                {
+                    attempt += 1;
+                    eprintln!(
+                        "real_worker harness: port {} taken between allocation and bind; retry {attempt}/{PORT_COLLISION_RETRIES}",
+                        harness.port
+                    );
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     pub fn client_for_account(&self, account_id: [u8; 16]) -> Result<WorkerClient, String> {
