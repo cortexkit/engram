@@ -31,6 +31,200 @@ pub struct PublishClaim {
     pub wire_b3: [u8; 32],
 }
 
+/// Server-authenticated reservation authority returned by `Reserve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReservationToken {
+    pub account_id: [u8; 16],
+    pub account_generation: u64,
+    pub pub_id: [u8; 16],
+    pub expires_at: u64,
+    pub mac: [u8; 32],
+}
+
+/// Server-authenticated authority for one exact publication claim batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimReceipt {
+    pub account_id: [u8; 16],
+    pub account_generation: u64,
+    pub reservation_token_digest: [u8; 32],
+    pub batch_seq: u64,
+    pub claims_b3: [u8; 32],
+    pub expires_at: u64,
+    pub mac: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimClassification {
+    pub object_id: [u8; 16],
+    pub upload: bool,
+}
+
+/// Response set for the v2 `/publish` family.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "ok", rename_all = "snake_case")]
+pub enum PublishRouteReply {
+    Reserved {
+        reservation_token: ReservationToken,
+    },
+    Claimed {
+        classifications: Vec<ClaimClassification>,
+        claim_receipt: ClaimReceipt,
+    },
+    HeadCasBegun,
+    HeadCasPageReady {
+        next_cursor: u64,
+    },
+    HeadCasCommitted,
+    JournalAppended,
+}
+
+const RESERVATION_RECEIPT_DOMAIN: &[u8] = b"engram/v2/reservation-receipt\0";
+const CLAIM_RECEIPT_DOMAIN: &[u8] = b"engram/v2/claim-receipt\0";
+const CLAIM_BATCH_DOMAIN: &[u8] = b"engram/v2/claim-batch\0";
+const RESERVATION_TOKEN_DOMAIN: &[u8] = b"engram/v2/reservation-token\0";
+
+fn reservation_payload(
+    account_id: &[u8; 16],
+    account_generation: u64,
+    pub_id: &[u8; 16],
+    expires_at: u64,
+) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(RESERVATION_RECEIPT_DOMAIN.len() + 48);
+    payload.extend_from_slice(RESERVATION_RECEIPT_DOMAIN);
+    payload.extend_from_slice(account_id);
+    payload.extend_from_slice(&account_generation.to_be_bytes());
+    payload.extend_from_slice(pub_id);
+    payload.extend_from_slice(&expires_at.to_be_bytes());
+    payload
+}
+
+fn claim_receipt_payload(
+    account_id: &[u8; 16],
+    account_generation: u64,
+    reservation_token_digest: &[u8; 32],
+    batch_seq: u64,
+    claims_b3: &[u8; 32],
+    expires_at: u64,
+) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(CLAIM_RECEIPT_DOMAIN.len() + 104);
+    payload.extend_from_slice(CLAIM_RECEIPT_DOMAIN);
+    payload.extend_from_slice(account_id);
+    payload.extend_from_slice(&account_generation.to_be_bytes());
+    payload.extend_from_slice(reservation_token_digest);
+    payload.extend_from_slice(&batch_seq.to_be_bytes());
+    payload.extend_from_slice(claims_b3);
+    payload.extend_from_slice(&expires_at.to_be_bytes());
+    payload
+}
+
+fn mac_matches(actual: &[u8; 32], expected: &[u8; 32]) -> bool {
+    actual
+        .iter()
+        .zip(expected)
+        .fold(0u8, |difference, (left, right)| difference | (left ^ right))
+        == 0
+}
+
+impl ReservationToken {
+    pub fn sign(
+        key: &[u8; 32],
+        account_id: [u8; 16],
+        account_generation: u64,
+        pub_id: [u8; 16],
+        expires_at: u64,
+    ) -> Self {
+        let payload = reservation_payload(&account_id, account_generation, &pub_id, expires_at);
+        let mac = *blake3::keyed_hash(key, &payload).as_bytes();
+        Self {
+            account_id,
+            account_generation,
+            pub_id,
+            expires_at,
+            mac,
+        }
+    }
+
+    pub fn verify(&self, key: &[u8; 32]) -> bool {
+        let payload = reservation_payload(
+            &self.account_id,
+            self.account_generation,
+            &self.pub_id,
+            self.expires_at,
+        );
+        let expected = *blake3::keyed_hash(key, &payload).as_bytes();
+        mac_matches(&self.mac, &expected)
+    }
+
+    pub fn digest(&self) -> [u8; 32] {
+        let mut payload = Vec::with_capacity(RESERVATION_TOKEN_DOMAIN.len() + 80);
+        payload.extend_from_slice(RESERVATION_TOKEN_DOMAIN);
+        payload.extend_from_slice(&self.account_id);
+        payload.extend_from_slice(&self.account_generation.to_be_bytes());
+        payload.extend_from_slice(&self.pub_id);
+        payload.extend_from_slice(&self.expires_at.to_be_bytes());
+        payload.extend_from_slice(&self.mac);
+        *blake3::hash(&payload).as_bytes()
+    }
+}
+
+impl ClaimReceipt {
+    pub fn sign(
+        key: &[u8; 32],
+        account_id: [u8; 16],
+        account_generation: u64,
+        reservation_token_digest: [u8; 32],
+        batch_seq: u64,
+        claims_b3: [u8; 32],
+        expires_at: u64,
+    ) -> Self {
+        let payload = claim_receipt_payload(
+            &account_id,
+            account_generation,
+            &reservation_token_digest,
+            batch_seq,
+            &claims_b3,
+            expires_at,
+        );
+        let mac = *blake3::keyed_hash(key, &payload).as_bytes();
+        Self {
+            account_id,
+            account_generation,
+            reservation_token_digest,
+            batch_seq,
+            claims_b3,
+            expires_at,
+            mac,
+        }
+    }
+
+    pub fn verify(&self, key: &[u8; 32]) -> bool {
+        let payload = claim_receipt_payload(
+            &self.account_id,
+            self.account_generation,
+            &self.reservation_token_digest,
+            self.batch_seq,
+            &self.claims_b3,
+            self.expires_at,
+        );
+        let expected = *blake3::keyed_hash(key, &payload).as_bytes();
+        mac_matches(&self.mac, &expected)
+    }
+}
+
+/// Hash the exact ordered claim batch carried alongside an object PUT.
+pub fn publish_claims_digest(claims: &[PublishClaim]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(CLAIM_BATCH_DOMAIN);
+    hasher.update(&(claims.len() as u32).to_be_bytes());
+    for claim in claims {
+        hasher.update(&claim.object_id);
+        hasher.update(&[claim.object_type]);
+        hasher.update(&claim.wire_len.to_be_bytes());
+        hasher.update(&claim.wire_b3);
+    }
+    *hasher.finalize().as_bytes()
+}
+
 pub const PUBLICATION_ENTRY_CAP: usize = 4_096;
 pub const PUBLICATION_OBJECT_CAP: usize = 65_536;
 pub const PUBLICATION_SUPPORT_CAP: usize = 1 << 20;
@@ -199,6 +393,7 @@ pub enum PublishRequest {
     },
     ClaimBatch {
         pub_id: [u8; 16],
+        batch_seq: u64,
         claims: Vec<PublishClaim>,
     },
     HeadCasBegin {
@@ -1014,6 +1209,39 @@ mod tests {
         let request_len = u32::from_le_bytes(wire[..4].try_into().unwrap()) as usize;
         let signed = req_from_bytes(&wire[4..4 + request_len]).unwrap();
         (signed, &wire[4 + request_len..])
+    }
+
+    #[test]
+    fn receipt_macs_bind_reservation_and_exact_ordered_claim_batch() {
+        let key = [0x41; 32];
+        let reservation = ReservationToken::sign(&key, [1; 16], 2, [3; 16], 4);
+        assert!(reservation.verify(&key));
+        let mut forged_reservation = reservation.clone();
+        forged_reservation.expires_at += 1;
+        assert!(!forged_reservation.verify(&key));
+
+        let claims = vec![PublishClaim {
+            object_id: [5; 16],
+            object_type: 1,
+            wire_len: 6,
+            wire_b3: [7; 32],
+        }];
+        let receipt = ClaimReceipt::sign(
+            &key,
+            reservation.account_id,
+            reservation.account_generation,
+            reservation.digest(),
+            8,
+            publish_claims_digest(&claims),
+            reservation.expires_at,
+        );
+        assert!(receipt.verify(&key));
+        let mut changed_claims = claims;
+        changed_claims[0].wire_len += 1;
+        assert_ne!(receipt.claims_b3, publish_claims_digest(&changed_claims));
+        let mut forged_receipt = receipt.clone();
+        forged_receipt.batch_seq += 1;
+        assert!(!forged_receipt.verify(&key));
     }
 
     #[test]

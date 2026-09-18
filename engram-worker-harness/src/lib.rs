@@ -45,6 +45,7 @@ const WRANGLER_VERSION: &str = "4.120.0";
 const JWT_KID: &str = "engram-real-worker-e2e";
 const JWT_SEED: [u8; 32] = [0xA5; 32];
 const WORKER_TOKEN_SEED: [u8; 32] = [0xC7; 32];
+const RECEIPT_KEY: [u8; 32] = [0xD9; 32];
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(240);
 
 /// Serialises port allocation through Wrangler's bind within this process.
@@ -746,6 +747,8 @@ impl WorkerHarness {
             .arg("--var")
             .arg(format!("WORKER_TOKEN_SEED:{}", hex(&WORKER_TOKEN_SEED)))
             .arg("--var")
+            .arg(format!("RECEIPT_KEY:{}", hex(&RECEIPT_KEY)))
+            .arg("--var")
             .arg("TEST_ROW_COUNTERS:1")
             .arg("--log-level")
             .arg("warn")
@@ -1410,19 +1413,27 @@ impl WorkerClient {
         &self,
         object_id: &str,
         wire: &[u8],
-        account_generation: u32,
-        reservation: Option<([u8; 16], u32)>,
+        authority: Option<(
+            &engram_core::client_ops::ClaimReceipt,
+            &[engram_core::client_ops::PublishClaim],
+        )>,
     ) -> Result<HttpResponse, String> {
-        let mut request = self
-            .authorized(
-                self.http.put(format!("{}/o/{object_id}", self.base_url)),
-                false,
-            )
-            .header("x-engram-generation", account_generation.to_string());
-        if let Some((pub_id, attempt)) = reservation {
+        let mut request = self.authorized(
+            self.http.put(format!("{}/o/{object_id}", self.base_url)),
+            false,
+        );
+        if let Some((receipt, claims)) = authority {
+            let receipt = serde_json::to_vec(receipt).map_err(|error| error.to_string())?;
+            let claims = serde_json::to_vec(claims).map_err(|error| error.to_string())?;
             request = request
-                .header("x-engram-pub-id", hex(&pub_id))
-                .header("x-engram-attempt", attempt.to_string());
+                .header(
+                    "x-engram-claim-receipt",
+                    engram_core::jwt::b64url_encode(&receipt),
+                )
+                .header(
+                    "x-engram-claim-batch",
+                    engram_core::jwt::b64url_encode(&claims),
+                );
         }
         self.send(request.body(wire.to_vec()))
     }

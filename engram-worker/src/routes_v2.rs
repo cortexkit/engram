@@ -16,8 +16,6 @@ use worker::{Method, Request, Response, Result};
 mod auth_routes;
 #[path = "lifecycle_routes.rs"]
 mod lifecycle_routes;
-#[path = "object_admission_routes.rs"]
-mod object_admission_routes;
 #[path = "purge_routes.rs"]
 mod purge_routes;
 #[path = "read_routes.rs"]
@@ -122,6 +120,99 @@ async fn apply_session_claim<B: rows_sql::SqlBackend + 'static>(
     }
 }
 
+fn publish_response<B: rows_sql::SqlBackend + 'static>(
+    rows: &rows_sql::SqlRows<B>,
+    account_do: &EngramAccountDo,
+    account_id: [u8; 16],
+    request: &rows_sql::PublishRequest,
+    reply: rows_sql::PublishReply,
+) -> Result<Response> {
+    use engram_core::client_ops::{
+        publish_claims_digest, ClaimClassification, ClaimReceipt, PublishRouteReply,
+        ReservationToken,
+    };
+
+    match (request, reply) {
+        (rows_sql::PublishRequest::Reserve { pub_id, .. }, rows_sql::PublishReply::Reserved) => {
+            let reservation = rows
+                .reservation(pub_id)
+                .map_err(|error| Error::RustError(error.to_string()))?
+                .ok_or_else(|| Error::RustError("reserved publication row is missing".into()))?;
+            let generation = rows
+                .registers()
+                .map_err(|error| Error::RustError(error.to_string()))?
+                .account_generation;
+            let token = ReservationToken::sign(
+                &crate::receipt_key(&account_do.env)?,
+                account_id,
+                generation,
+                *pub_id,
+                reservation.expires_at,
+            );
+            Response::from_json(&PublishRouteReply::Reserved {
+                reservation_token: token,
+            })
+        }
+        (
+            rows_sql::PublishRequest::ClaimBatch {
+                pub_id,
+                batch_seq,
+                claims,
+            },
+            rows_sql::PublishReply::Claimed { classifications },
+        ) => {
+            let reservation = rows
+                .reservation(pub_id)
+                .map_err(|error| Error::RustError(error.to_string()))?
+                .ok_or_else(|| Error::RustError("claimed reservation row is missing".into()))?;
+            let generation = rows
+                .registers()
+                .map_err(|error| Error::RustError(error.to_string()))?
+                .account_generation;
+            let key = crate::receipt_key(&account_do.env)?;
+            let reservation_token = ReservationToken::sign(
+                &key,
+                account_id,
+                generation,
+                *pub_id,
+                reservation.expires_at,
+            );
+            let receipt = ClaimReceipt::sign(
+                &key,
+                account_id,
+                generation,
+                reservation_token.digest(),
+                *batch_seq,
+                publish_claims_digest(claims),
+                reservation.expires_at,
+            );
+            Response::from_json(&PublishRouteReply::Claimed {
+                classifications: classifications
+                    .into_iter()
+                    .map(|classification| ClaimClassification {
+                        object_id: classification.object_id,
+                        upload: classification.upload,
+                    })
+                    .collect(),
+                claim_receipt: receipt,
+            })
+        }
+        (_, rows_sql::PublishReply::HeadCasBegun) => {
+            Response::from_json(&PublishRouteReply::HeadCasBegun)
+        }
+        (_, rows_sql::PublishReply::HeadCasPageReady { next_cursor }) => {
+            Response::from_json(&PublishRouteReply::HeadCasPageReady { next_cursor })
+        }
+        (_, rows_sql::PublishReply::HeadCasCommitted) => {
+            Response::from_json(&PublishRouteReply::HeadCasCommitted)
+        }
+        (_, rows_sql::PublishReply::JournalAppended) => {
+            Response::from_json(&PublishRouteReply::JournalAppended)
+        }
+        _ => Response::error("publish response did not match request", 500),
+    }
+}
+
 /// Dispatch v2 routes while keeping every state row read behind `CountingSql`.
 pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     req: &mut Request,
@@ -136,9 +227,6 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         ));
     }
     if let Some(response) = auth_routes::dispatch(req, rows, account_do).await {
-        return Some(response);
-    }
-    if let Some(response) = object_admission_routes::dispatch(req, rows).await {
         return Some(response);
     }
     if let Some(response) = lifecycle_routes::dispatch(req, rows, account_do).await {
@@ -187,6 +275,7 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             return Some(Response::error("control_head_mismatch", 409));
         }
         let request = envelope.request;
+        let receipt_request = request.clone();
         let publication_uploads = match &request {
             rows_sql::PublishRequest::HeadCasBegin {
                 pub_id,
@@ -287,7 +376,13 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
             rows_sql::process_publish(&mut publish_rows, request, now)
         };
         return Some(match result {
-            Ok(reply) => Response::from_json(&reply),
+            Ok(reply) => {
+                let account = path.trim_matches('/').split('/').nth(1).unwrap_or_default();
+                let Some(account_id) = hex_to_array::<16>(account) else {
+                    return Some(Response::error("malformed account id", 400));
+                };
+                publish_response(rows, account_do, account_id, &receipt_request, reply)
+            }
             Err(
                 error @ (rows_sql::RowsError::CapacityExceeded { .. }
                 | rows_sql::RowsError::InvalidInput(_)),

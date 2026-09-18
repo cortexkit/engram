@@ -231,6 +231,7 @@ fn exercise_page_map_publish<S: AccountRows>(rows: &mut S) -> Vec<PublishReply> 
         process_publish(
             rows,
             PublishRequest::ClaimBatch {
+                batch_seq: 0,
                 pub_id,
                 claims: vec![
                     PublishClaim {
@@ -542,6 +543,7 @@ fn publish_local_only_and_unknown_types_refuse_while_page_map_is_a_closure_membe
         let error = process_publish(
             &mut rows,
             PublishRequest::ClaimBatch {
+                batch_seq: 0,
                 pub_id: [1; 16],
                 claims: vec![PublishClaim {
                     object_id: [2; 16],
@@ -584,6 +586,7 @@ fn publish_closure_refusal_message_is_pinned() {
     process_publish(
         &mut rows,
         PublishRequest::ClaimBatch {
+            batch_seq: 0,
             pub_id,
             claims: vec![
                 PublishClaim {
@@ -784,36 +787,44 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
         },
     );
     assert_eq!(status, 200, "v2 reserve failed: {body}");
+    let claims = vec![
+        PublishClaim {
+            object_id: page_map_id,
+            object_type: ObjectType::PageMap as u8,
+            wire_len: page_map_wire.len() as u64,
+            wire_b3: *blake3::hash(&page_map_wire).as_bytes(),
+        },
+        PublishClaim {
+            object_id: manifest_id,
+            object_type: ObjectType::Manifest as u8,
+            wire_len: manifest_wire.len() as u64,
+            wire_b3: *blake3::hash(&manifest_wire).as_bytes(),
+        },
+    ];
     let (status, body) = post_publish(
         &base_url,
         account_id,
         &token,
         control_head,
         &PublishRequest::ClaimBatch {
+            batch_seq: 0,
             pub_id: publication,
-            claims: vec![
-                PublishClaim {
-                    object_id: page_map_id,
-                    object_type: ObjectType::PageMap as u8,
-                    wire_len: page_map_wire.len() as u64,
-                    wire_b3: *blake3::hash(&page_map_wire).as_bytes(),
-                },
-                PublishClaim {
-                    object_id: manifest_id,
-                    object_type: ObjectType::Manifest as u8,
-                    wire_len: manifest_wire.len() as u64,
-                    wire_b3: *blake3::hash(&manifest_wire).as_bytes(),
-                },
-            ],
+            claims: claims.clone(),
         },
     );
     assert_eq!(status, 200, "v2 claim failed: {body}");
+    let receipt = match serde_json::from_str::<engram_core::client_ops::PublishRouteReply>(&body)
+        .expect("claim reply")
+    {
+        engram_core::client_ops::PublishRouteReply::Claimed { claim_receipt, .. } => claim_receipt,
+        other => panic!("unexpected claim reply: {other:?}"),
+    };
     for (id, wire, label) in [
         (page_map_id, page_map_wire.as_slice(), "PageMap"),
         (manifest_id, manifest_wire.as_slice(), "Manifest"),
     ] {
         let stored = client
-            .put_object(&hex(&id), wire, 0, Some((publication, 0)))
+            .put_object(&hex(&id), wire, Some((&receipt, &claims)))
             .unwrap();
         assert_eq!(stored.status, 200, "{label} PUT failed: {}", stored.text());
     }
@@ -826,10 +837,13 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
     };
     let local_wire = envelope::seal(&[0x73; 32], &local_context, &[0x79; 24], &[0x7a; 32]).unwrap();
     let refused = client
-        .put_object(&hex(&local_id), &local_wire, 0, None)
+        .put_object(&hex(&local_id), &local_wire, None)
         .unwrap();
-    assert_eq!(refused.status, 400);
-    assert_eq!(refused.text(), "local-only object type");
+    assert_eq!(refused.status, 403);
+    assert_eq!(
+        refused.json().unwrap()["code"].as_str(),
+        Some("claim_receipt_required")
+    );
 
     let declaration = PublicationDeclaration {
         entries: vec![PublicationEntry {
@@ -884,6 +898,7 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
             expires_at: now + 600_000,
         },
         PublishRequest::ClaimBatch {
+            batch_seq: 0,
             pub_id: mismatched_pub,
             claims: vec![PublishClaim {
                 object_id: bad_size_id,
@@ -1053,6 +1068,7 @@ fn publish_reserve_and_claim_guards_are_pinned() {
         process_publish(
             &mut claims,
             PublishRequest::ClaimBatch {
+                batch_seq: 0,
                 pub_id: [5; 16],
                 claims: vec![],
             },
@@ -1067,6 +1083,7 @@ fn publish_reserve_and_claim_guards_are_pinned() {
         process_publish(
             &mut claims,
             PublishRequest::ClaimBatch {
+                batch_seq: 0,
                 pub_id: [5; 16],
                 claims: over_cap,
             },
@@ -1081,6 +1098,7 @@ fn publish_reserve_and_claim_guards_are_pinned() {
         process_publish(
             &mut claims,
             PublishRequest::ClaimBatch {
+                batch_seq: 0,
                 pub_id: [5; 16],
                 claims: at_cap,
             },
@@ -1101,6 +1119,7 @@ fn publish_reserve_and_claim_guards_are_pinned() {
             process_publish(
                 &mut guarded,
                 PublishRequest::ClaimBatch {
+                    batch_seq: 0,
                     pub_id: [6; 16],
                     claims: vec![claim([7; 16], ObjectType::PageMap as u8, 1, [8; 32])],
                 },
@@ -1133,6 +1152,7 @@ fn publish_reserve_and_claim_guards_are_pinned() {
     let PublishReply::Claimed { classifications } = process_publish(
         &mut reuse,
         PublishRequest::ClaimBatch {
+            batch_seq: 0,
             pub_id: [11; 16],
             claims: vec![exact_claim.clone()],
         },
@@ -1159,6 +1179,7 @@ fn publish_reserve_and_claim_guards_are_pinned() {
             process_publish(
                 &mut mismatch,
                 PublishRequest::ClaimBatch {
+                    batch_seq: 0,
                     pub_id: [13; 16],
                     claims: vec![changed],
                 },
@@ -1176,6 +1197,7 @@ fn publish_reserve_and_claim_guards_are_pinned() {
         process_publish(
             &mut too_large,
             PublishRequest::ClaimBatch {
+                batch_seq: 0,
                 pub_id: [14; 16],
                 claims: vec![claim([15; 16], ObjectType::PageMap as u8, 2, [16; 32])],
             },
@@ -1989,6 +2011,7 @@ fn begin_stores_the_complete_declaration_and_refuses_manifest_support() {
         process_publish(
             rows,
             PublishRequest::ClaimBatch {
+                batch_seq: 0,
                 pub_id,
                 claims: vec![PublishClaim {
                     object_id: [0xb4; 16],
@@ -2156,6 +2179,7 @@ fn publication_visibility_waits_for_commit_and_ignores_materialization() {
         process_publish(
             rows,
             PublishRequest::ClaimBatch {
+                batch_seq: 0,
                 pub_id,
                 claims: vec![claim.clone(), orphan.clone()],
             },
@@ -2178,6 +2202,7 @@ fn publication_visibility_waits_for_commit_and_ignores_materialization() {
             process_publish(
                 rows,
                 PublishRequest::ClaimBatch {
+                    batch_seq: 0,
                     pub_id: other,
                     claims: vec![claim.clone()]
                 },
@@ -2212,7 +2237,7 @@ fn publication_visibility_waits_for_commit_and_ignores_materialization() {
         .unwrap();
         assert_eq!(rows.object(&claim.object_id).unwrap(), Some(before));
         assert!(
-            matches!(process_publish(rows, PublishRequest::ClaimBatch { pub_id: other, claims: vec![claim] }, 4), Ok(PublishReply::Claimed { classifications }) if !classifications[0].upload)
+            matches!(process_publish(rows, PublishRequest::ClaimBatch { batch_seq: 0, pub_id: other, claims: vec![claim] }, 4), Ok(PublishReply::Claimed { classifications }) if !classifications[0].upload)
         );
     }
     exercise(&mut MemRows::new());
@@ -2260,6 +2285,7 @@ fn publication_deadline_is_visible_without_an_alarm_transition() {
         process_publish(
             rows,
             PublishRequest::ClaimBatch {
+                batch_seq: 0,
                 pub_id,
                 claims: vec![claim.clone()],
             },
@@ -2294,6 +2320,7 @@ fn publication_deadline_is_visible_without_an_alarm_transition() {
             process_publish(
                 rows,
                 PublishRequest::ClaimBatch {
+                    batch_seq: 0,
                     pub_id: other,
                     claims: vec![claim]
                 },
@@ -2363,6 +2390,7 @@ fn empty_closure_publication_keeps_its_manifest_live() {
         process_publish(
             rows,
             PublishRequest::ClaimBatch {
+                batch_seq: 0,
                 pub_id,
                 claims: vec![PublishClaim {
                     object_id: manifest_id,
@@ -2467,6 +2495,7 @@ fn abandoned_staged_publication_rolls_back_before_claim_materialization() {
         process_publish(
             rows,
             PublishRequest::ClaimBatch {
+                batch_seq: 0,
                 pub_id,
                 claims: vec![
                     PublishClaim {

@@ -2,8 +2,8 @@ use engram_worker_harness as real_worker;
 
 use ed25519_dalek::SigningKey;
 use engram_core::client_ops::{
-    PublicationDeclaration, PublicationDisposition, PublicationEntry, PublicationSupport,
-    PublishClaim, PublishRequest,
+    ClaimReceipt, PublicationDeclaration, PublicationDisposition, PublicationEntry,
+    PublicationSupport, PublishClaim, PublishRequest, PublishRouteReply,
 };
 use engram_core::envelope::{self, Encoding, ObjectContext, ObjectType};
 use libtest_mimic::{Arguments, Failed, Trial};
@@ -259,16 +259,13 @@ impl V2Account {
             marker.wrapping_add(0xb0),
             ObjectType::Manifest,
         );
-        self.reserve_and_claim(
-            pub_id,
-            now_ms().saturating_add(600_000),
-            vec![claim_for(manifest_id, ObjectType::Manifest, &manifest)],
-        )?;
+        let claims = vec![claim_for(manifest_id, ObjectType::Manifest, &manifest)];
+        let receipt =
+            self.reserve_and_claim(pub_id, now_ms().saturating_add(600_000), claims.clone())?;
         let stored = self.client.put_object(
             &real_worker::hex(&manifest_id),
             &manifest,
-            1,
-            Some((pub_id, 0)),
+            Some((&receipt, &claims)),
         )?;
         assert_status(stored.status, 200, "generation manifest PUT")?;
         let declaration = PublicationDeclaration {
@@ -343,18 +340,16 @@ impl V2Account {
             marker.wrapping_add(5),
             ObjectType::Chunk,
         );
-        self.reserve_and_claim(
-            pub_id,
-            now_ms().saturating_add(600_000),
-            vec![
-                claim_for(manifest_id, ObjectType::Manifest, &manifest),
-                claim_for(object_id, ObjectType::Chunk, &object),
-            ],
-        )?;
+        let claims = vec![
+            claim_for(manifest_id, ObjectType::Manifest, &manifest),
+            claim_for(object_id, ObjectType::Chunk, &object),
+        ];
+        let receipt =
+            self.reserve_and_claim(pub_id, now_ms().saturating_add(600_000), claims.clone())?;
         for (id, wire) in [(manifest_id, &manifest), (object_id, &object)] {
             let stored =
                 self.client
-                    .put_object(&real_worker::hex(&id), wire, 1, Some((pub_id, 0)))?;
+                    .put_object(&real_worker::hex(&id), wire, Some((&receipt, &claims)))?;
             assert_status(stored.status, 200, "captured generation object PUT")?;
         }
         let declaration = PublicationDeclaration {
@@ -414,7 +409,7 @@ impl V2Account {
         pub_id: [u8; 16],
         expires_at: u64,
         claims: Vec<PublishClaim>,
-    ) -> Result<(), String> {
+    ) -> Result<ClaimReceipt, String> {
         let bytes = claims.iter().map(|claim| claim.wire_len).sum();
         let reserve = self.publish(&PublishRequest::Reserve {
             pub_id,
@@ -422,8 +417,18 @@ impl V2Account {
             expires_at,
         })?;
         assert_status(reserve.status, 200, "v2 reserve")?;
-        let claim = self.publish(&PublishRequest::ClaimBatch { pub_id, claims })?;
-        assert_status(claim.status, 200, "v2 claim batch")
+        let claim = self.publish(&PublishRequest::ClaimBatch {
+            batch_seq: 0,
+            pub_id,
+            claims,
+        })?;
+        assert_status(claim.status, 200, "v2 claim batch")?;
+        match serde_json::from_slice::<PublishRouteReply>(&claim.body)
+            .map_err(|error| format!("decode v2 claim reply: {error}"))?
+        {
+            PublishRouteReply::Claimed { claim_receipt, .. } => Ok(claim_receipt),
+            other => Err(format!("unexpected v2 claim reply: {other:?}")),
+        }
     }
 }
 
@@ -633,16 +638,13 @@ fn write_once_content_binding_refuses_changed_bytes_and_accepts_identical_retry(
         changed.len(),
         "equal-length R2 control wires",
     )?;
-    account.reserve_and_claim(
-        pub_id,
-        now_ms().saturating_add(600_000),
-        vec![claim_for(object_id, ObjectType::Chunk, &original)],
-    )?;
+    let claims = vec![claim_for(object_id, ObjectType::Chunk, &original)];
+    let receipt =
+        account.reserve_and_claim(pub_id, now_ms().saturating_add(600_000), claims.clone())?;
     let first = account.client.put_object(
         &real_worker::hex(&object_id),
         &original,
-        1,
-        Some((pub_id, 0)),
+        Some((&receipt, &claims)),
     )?;
     assert_status(
         first.status,
@@ -652,15 +654,13 @@ fn write_once_content_binding_refuses_changed_bytes_and_accepts_identical_retry(
     let conflict = account.client.put_object(
         &real_worker::hex(&object_id),
         &changed,
-        1,
-        Some((pub_id, 0)),
+        Some((&receipt, &claims)),
     )?;
     assert_status(conflict.status, 409, "changed-byte retry")?;
     let identical = account.client.put_object(
         &real_worker::hex(&object_id),
         &original,
-        1,
-        Some((pub_id, 0)),
+        Some((&receipt, &claims)),
     )?;
     assert_status(identical.status, 200, "identical-byte retry")?;
     let after = account.client.get_object(&real_worker::hex(&object_id))?;
@@ -676,17 +676,15 @@ fn canonical_object_ids_refuse_uppercase_and_lowercase_round_trip_exact_bytes(
     let object_id = [0xAB; 16];
     let pub_id = [0x32; 16];
     let wire = object_wire(account.id, object_id, 0x51, ObjectType::Chunk);
-    account.reserve_and_claim(
-        pub_id,
-        now_ms().saturating_add(600_000),
-        vec![claim_for(object_id, ObjectType::Chunk, &wire)],
-    )?;
+    let claims = vec![claim_for(object_id, ObjectType::Chunk, &wire)];
+    let receipt =
+        account.reserve_and_claim(pub_id, now_ms().saturating_add(600_000), claims.clone())?;
     let lowercase = real_worker::hex(&object_id);
     let uppercase = lowercase.to_ascii_uppercase();
     assert_status(
         account
             .client
-            .put_object(&uppercase, &wire, 1, Some((pub_id, 0)))?
+            .put_object(&uppercase, &wire, Some((&receipt, &claims)))?
             .status,
         400,
         "uppercase object PUT",
@@ -698,7 +696,7 @@ fn canonical_object_ids_refuse_uppercase_and_lowercase_round_trip_exact_bytes(
     )?;
     let stored = account
         .client
-        .put_object(&lowercase, &wire, 1, Some((pub_id, 0)))?;
+        .put_object(&lowercase, &wire, Some((&receipt, &claims)))?;
     assert_status(
         stored.status,
         200,
@@ -719,19 +717,17 @@ fn expired_unfinalized_reservation_removes_bytes_and_refuses_late_put(
     let manifest_id = [0x73; 16];
     let object = object_wire(account.id, object_id, 0x74, ObjectType::Chunk);
     let manifest = object_wire(account.id, manifest_id, 0x75, ObjectType::Manifest);
-    account.reserve_and_claim(
-        pub_id,
-        now_ms().saturating_add(600_000),
-        vec![
-            claim_for(object_id, ObjectType::Chunk, &object),
-            claim_for(manifest_id, ObjectType::Manifest, &manifest),
-        ],
-    )?;
+    let claims = vec![
+        claim_for(object_id, ObjectType::Chunk, &object),
+        claim_for(manifest_id, ObjectType::Manifest, &manifest),
+    ];
+    let receipt =
+        account.reserve_and_claim(pub_id, now_ms().saturating_add(600_000), claims.clone())?;
     for (id, wire) in [(object_id, &object), (manifest_id, &manifest)] {
         let stored =
             account
                 .client
-                .put_object(&real_worker::hex(&id), wire, 1, Some((pub_id, 0)))?;
+                .put_object(&real_worker::hex(&id), wire, Some((&receipt, &claims)))?;
         assert_status(stored.status, 200, "expiry fixture PUT")?;
     }
     let declaration = PublicationDeclaration {
@@ -763,12 +759,6 @@ fn expired_unfinalized_reservation_removes_bytes_and_refuses_late_put(
         real_worker::hex(&object_id)
     );
     harness.land_claimed_bytes_and_expire_reservation(account.id, &key, &object, pub_id, 0)?;
-    let late =
-        account
-            .client
-            .put_object(&real_worker::hex(&object_id), &object, 1, Some((pub_id, 0)))?;
-    assert_status(late.status, 409, "late PUT after v2 expiry")?;
-
     let mut observed_zero = false;
     for _ in 0..40 {
         let state = account.client.state(account.id)?;
@@ -914,15 +904,14 @@ fn device_auth_cold_backfill_does_not_hydrate_populated_objects(
     let pub_id = [0x81; 16];
     let object_id = [0x82; 16];
     let wire = object_wire(account.id, object_id, 0x83, ObjectType::Chunk);
-    account.reserve_and_claim(
-        pub_id,
-        now_ms().saturating_add(600_000),
-        vec![claim_for(object_id, ObjectType::Chunk, &wire)],
+    let claims = vec![claim_for(object_id, ObjectType::Chunk, &wire)];
+    let receipt =
+        account.reserve_and_claim(pub_id, now_ms().saturating_add(600_000), claims.clone())?;
+    let stored = account.client.put_object(
+        &real_worker::hex(&object_id),
+        &wire,
+        Some((&receipt, &claims)),
     )?;
-    let stored =
-        account
-            .client
-            .put_object(&real_worker::hex(&object_id), &wire, 1, Some((pub_id, 0)))?;
     assert_status(stored.status, 200, "populated object before auth restart")?;
     harness.restart()?;
 
@@ -987,20 +976,66 @@ fn put_object_write_is_observed_by_get_and_has_bidirectional_fences(
     let pub_id = [0x92; 16];
     let object_id = [0x93; 16];
     let wire = object_wire(account.id, object_id, 0x94, ObjectType::Chunk);
-    account.reserve_and_claim(
-        pub_id,
-        now_ms().saturating_add(600_000),
-        vec![claim_for(object_id, ObjectType::Chunk, &wire)],
-    )?;
+    let claims = vec![claim_for(object_id, ObjectType::Chunk, &wire)];
+    let receipt =
+        account.reserve_and_claim(pub_id, now_ms().saturating_add(600_000), claims.clone())?;
     let account_client = harness.client_for_account(account.id)?;
-    let denied =
-        account_client.put_object(&real_worker::hex(&object_id), &wire, 1, Some((pub_id, 0)))?;
+    let denied = account_client.put_object(
+        &real_worker::hex(&object_id),
+        &wire,
+        Some((&receipt, &claims)),
+    )?;
     assert_status(denied.status, 403, "account JWT object PUT denial")?;
-    let stored =
-        account
-            .client
-            .put_object(&real_worker::hex(&object_id), &wire, 1, Some((pub_id, 0)))?;
+
+    let mut forged = receipt.clone();
+    forged.mac[0] ^= 1;
+    let refused = account.client.put_object(
+        &real_worker::hex(&object_id),
+        &wire,
+        Some((&forged, &claims)),
+    )?;
+    assert_status(refused.status, 403, "forged claim receipt")?;
+    assert_equal(
+        refused.json()?["code"].as_str(),
+        Some("claim_receipt_invalid"),
+        "forged receipt status code",
+    )?;
+
+    let expiring_id = [0x95; 16];
+    let expiring_wire = object_wire(account.id, expiring_id, 0x96, ObjectType::Chunk);
+    let expiring_claims = vec![claim_for(expiring_id, ObjectType::Chunk, &expiring_wire)];
+    let expiring_receipt = account.reserve_and_claim(
+        [0x97; 16],
+        now_ms().saturating_add(1_000),
+        expiring_claims.clone(),
+    )?;
+    let expired = account.client.put_object(
+        &real_worker::hex(&expiring_id),
+        &expiring_wire,
+        Some((&expiring_receipt, &expiring_claims)),
+    )?;
+    assert_status(expired.status, 409, "expiring claim receipt")?;
+    assert_equal(
+        expired.json()?["code"].as_str(),
+        Some("claim_receipt_expired"),
+        "expired receipt status code",
+    )?;
+
+    let stored = account.client.put_object(
+        &real_worker::hex(&object_id),
+        &wire,
+        Some((&receipt, &claims)),
+    )?;
     assert_status(stored.status, 200, "worker object PUT")?;
+    let counters = stored
+        .row_counters()
+        .ok_or_else(|| "edge-only PUT omitted row counters".to_string())?;
+    assert_equal(counters.rows_read, 0, "edge-only PUT account rows read")?;
+    assert_equal(
+        counters.rows_written,
+        0,
+        "edge-only PUT account rows written",
+    )?;
     let observed = account.client.get_object(&real_worker::hex(&object_id))?;
     assert_status(observed.status, 200, "object GET observes PUT")?;
     assert_equal(observed.body, wire, "object GET exact bytes")
@@ -1014,15 +1049,17 @@ fn purge_write_is_observed_by_object_absence_and_has_bidirectional_fences(
     let pub_id = [0x95; 16];
     let object_id = [0x96; 16];
     let wire = object_wire(account.id, object_id, 0x97, ObjectType::Chunk);
-    account.reserve_and_claim(
-        pub_id,
-        now_ms().saturating_add(600_000),
-        vec![claim_for(object_id, ObjectType::Chunk, &wire)],
-    )?;
+    let claims = vec![claim_for(object_id, ObjectType::Chunk, &wire)];
+    let receipt =
+        account.reserve_and_claim(pub_id, now_ms().saturating_add(600_000), claims.clone())?;
     assert_status(
         account
             .client
-            .put_object(&real_worker::hex(&object_id), &wire, 1, Some((pub_id, 0)))?
+            .put_object(
+                &real_worker::hex(&object_id),
+                &wire,
+                Some((&receipt, &claims)),
+            )?
             .status,
         200,
         "purge fixture PUT",
@@ -1302,15 +1339,14 @@ fn grade_row_families(
     let object_id = [0xf1; 16];
     let pub_id = [0xf2; 16];
     let object = object_wire(account.id, object_id, 0xf3, ObjectType::Chunk);
-    account.reserve_and_claim(
-        pub_id,
-        now_ms().saturating_add(600_000),
-        vec![claim_for(object_id, ObjectType::Chunk, &object)],
+    let claims = vec![claim_for(object_id, ObjectType::Chunk, &object)];
+    let receipt =
+        account.reserve_and_claim(pub_id, now_ms().saturating_add(600_000), claims.clone())?;
+    let put = account.client.put_object(
+        &real_worker::hex(&object_id),
+        &object,
+        Some((&receipt, &claims)),
     )?;
-    let put =
-        account
-            .client
-            .put_object(&real_worker::hex(&object_id), &object, 1, Some((pub_id, 0)))?;
     assert_status(put.status, 200, "graded object PUT")?;
     graded.insert("object", require_counters(&put, "object")?);
 

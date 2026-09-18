@@ -788,7 +788,7 @@ pub fn process_publish<S: AccountRows>(
             ])?;
             Ok(PublishReply::Reserved)
         }
-        PublishRequest::ClaimBatch { pub_id, claims } => {
+        PublishRequest::ClaimBatch { pub_id, claims, .. } => {
             if claims.is_empty() || claims.len() > PUBLISH_BATCH_CAP {
                 return Err(publish_invalid("claim batch must contain 1..=256 objects"));
             }
@@ -844,6 +844,21 @@ pub fn process_publish<S: AccountRows>(
                         .is_some_and(|binding| binding.pub_id != pub_id)
                 {
                     return Err(publish_conflict("upload_not_yet_live"));
+                }
+                let exact_retry = object.as_ref().is_some_and(|row| {
+                    row.state == ObjectState::Claimed
+                        && row.object_type == claim.object_type
+                        && row.wire_len == claim.wire_len
+                        && row.wire_b3 == claim.wire_b3
+                }) && existing_pending
+                    .as_ref()
+                    .is_some_and(|binding| binding.pub_id == pub_id);
+                if exact_retry {
+                    classifications.push(ClaimClassification {
+                        object_id: claim.object_id,
+                        upload: true,
+                    });
+                    continue;
                 }
                 if object.is_some() || existing_pending.is_some() {
                     return Err(publish_conflict("object_id_bound_differently"));
