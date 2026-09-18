@@ -87,7 +87,8 @@ SlabRef = ObjRef { object_id, digest, encoding_id, key_epoch, raw_len } + wire_l
 Rows carry the slab's FULL object reference plus its wire bindings, because a
 reused page becomes a Reuse claim at publish and `CLOUD_PLANE_V2.md` §5 binds
 every claim by `wire_len` and `wire_b3`; a digest alone cannot reconstruct a
-claim (the lesson `PAGEDB.md` already recorded for regions).
+claim (the lesson the superseded region-addressing design recorded; that
+document was deleted with region addressing and lives in git history).
 
 Pages themselves are packed, as before regions existed, into **slabs**: sealed
 `ObjectType::Slab` objects of `SLAB_PAGES = min(256, ⌊4 MiB / page_bytes⌋)`
@@ -486,7 +487,7 @@ guard, the WholeDb differential oracle, slab sealing and `validate_slab`.
 |---|---|
 | Header had `base` and `seq` but no predecessor link; intermediates unreachable; a tip applied onto the base silently restores stale pages | `prev: ObjRef` names the immediate predecessor; materialisation contract in §2 with `page_map_chain_broken` |
 | Materialisation had no totality rule; shrink could disagree with stale rows | §2 step 3: exactly `[0, page_count)`, `page_map_incomplete` otherwise |
-| Rows carried a digest only; a Reuse claim needs `wire_len`/`wire_b3` (regression of PAGEDB.md's full-ObjRef rule) | `SlabRef` carries the full ObjRef plus wire bindings |
+| Rows carried a digest only; a Reuse claim needs `wire_len`/`wire_b3` (regression of the region-addressing design's full-ObjRef rule) | `SlabRef` carries the full ObjRef plus wire bindings |
 | "One reference" vs a 150 MB base under the 16 MiB wire cap | roots + row chunks in §2; chunks are closure members and counted |
 | Cache keyed by `(entry, seq)` is ambiguous across failed attempts; poison-filter drop unjustified unless the cache is write-after-commit | §3 cache: key includes the tip's content digest; written only from published maps after HeadCas readback; that rule is what retires the filter |
 | Digest index persisted across heads could name a GC'd slab | §3: the index is a per-capture projection of the head's map, discarded after |

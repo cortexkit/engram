@@ -208,6 +208,15 @@ pub trait AccountRows {
 Capability is the route. Worker tokens cannot reach `/lifecycle` because the
 route does not accept them. Each family is an exhaustive enum.
 
+**SessionClaimBatch placement ruling (draft 10, implementation).** The
+`/session` route family is the edge path; `SessionClaimBatch` alone executes on
+the ACCOUNT Durable Object, because its Claimed object row and its `+= wire_len`
+admission are §5.8's single increment site and that ledger lives in the account
+rows. Running it on the session Durable Object would make a second authority for
+one ledger, which two concurrent sessions can over-admit. Lease, `TokenHeadCas`,
+`SessionRootsAttest` and the settlement outbox stay on the session Durable
+Object over its own rows; there is no cross-object forwarding for admission.
+
 ## 4. Closures, support, and refcounts (one currency)
 
 ```

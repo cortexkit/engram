@@ -9999,7 +9999,6 @@ impl EngramState {
         // back (best-effort: a failed save costs future duplicate
         // uploads, never this publication).
         dedup.warm_from_entries(&split.entries);
-        dedup.warm_page_db_regions(&split.entries);
         let map_body = serde_json::to_vec(&dedup).expect("map serializes");
         let mut map_object_id = [0u8; 16];
         getrandom::getrandom(&mut map_object_id).expect("OS CSPRNG");
@@ -11672,14 +11671,6 @@ impl EngramState {
             .join(hex16(&generation.pub_id));
         let mut dedup = engram_core::dedup::DedupMap::default();
         dedup.warm_from_entries(&entries);
-        let region_report = dedup.warm_page_db_regions(&entries);
-        if region_report.migration_entries != 0 || region_report.non_conforming_entries != 0 {
-            eprintln!(
-                "engram: published PageDb entries require a reported cold region capture ({} legacy slice entries, {} non-conforming entries)",
-                region_report.migration_entries,
-                region_report.non_conforming_entries
-            );
-        }
         dedup.set_wire_lengths(&prior_wire_lengths);
 
         // The manifest does not record object wire lengths. Preserve previously
