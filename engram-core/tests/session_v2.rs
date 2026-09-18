@@ -44,6 +44,10 @@ fn do_loss_replays_intent_freezes_reattests_and_restored_pin_refuses_reclaim() {
 
     state.restore_pin(object_id).unwrap();
     state.reattest_device(device, [object_id]).unwrap();
+    assert_eq!(
+        state.object(&object_id).unwrap().state,
+        ObjectState::DeletePending
+    );
     state.unfreeze().unwrap();
     assert!(!state.frozen());
     assert_eq!(
@@ -167,16 +171,25 @@ fn reconstructed_payload_admission_is_exactly_idempotent() {
         );
     }
 
-    let other_payload = SurvivingPayload {
-        object_id: [23; 16],
-        object_type: 9,
-        wire_len: 1,
-        wire_b3: [24; 32],
-    };
-    assert_eq!(
-        admit_reconstructed_payload(&rows, other_payload, Some(&intent), 2),
-        Err(ReconstructionError::IntentBindingMismatch)
-    );
+    for other_payload in [
+        SurvivingPayload {
+            object_id: [23; 16],
+            object_type: 9,
+            wire_len: 1,
+            wire_b3: intent.wire_b3,
+        },
+        SurvivingPayload {
+            object_id,
+            object_type: 9,
+            wire_len: 1,
+            wire_b3: [24; 32],
+        },
+    ] {
+        assert_eq!(
+            admit_reconstructed_payload(&MemRows::new(), other_payload, Some(&intent), 2),
+            Err(ReconstructionError::IntentBindingMismatch)
+        );
+    }
 }
 
 #[test]
@@ -211,6 +224,19 @@ fn repeated_reattestation_does_not_duplicate_support_or_pin_effects() {
             .unwrap(),
     )
     .unwrap();
+    assert_eq!(
+        rows.generation_entries(&device, 1, None)
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
+    assert_eq!(
+        rows.entry_support(&device, 1, &[28; 16], None)
+            .unwrap()
+            .rows,
+        vec![object_id]
+    );
     rows.apply(&begin_reconstruction(vec![device], 4).unwrap())
         .unwrap();
     let repeated =
