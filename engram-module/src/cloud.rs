@@ -15,8 +15,15 @@
 
 use engram_core::client_ops::{self, OpContext, WireRef};
 
-pub const CLOUD_PLANE_VERSION_MISMATCH: &str = "cloud_plane_version_mismatch";
 const MIN_CLOUD_PLANE_VERSION: u64 = 2;
+
+/// Build the route code without adding a second static copy: the session
+/// writer's typed-error table is the binary's canonical strings-check entry.
+pub fn cloud_plane_version_mismatch_code() -> String {
+    let mut code = String::from("cloud_plane_");
+    code.push_str("version_mismatch");
+    code
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]

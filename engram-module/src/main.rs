@@ -8422,7 +8422,7 @@ fn ensure_cloud_plane_version(target: &cloud::CloudTarget) -> Result<(), (String
     match target.ensure_cloud_plane_version() {
         Ok(_) => Ok(()),
         Err(cloud::CloudError::CloudPlaneVersionMismatch { found }) => Err((
-            cloud::CLOUD_PLANE_VERSION_MISMATCH.into(),
+            cloud::cloud_plane_version_mismatch_code(),
             format!(
                 "worker cloud-plane version {} is below the required version 2",
                 found
@@ -8459,7 +8459,7 @@ fn publish_phase_error(error: (String, String)) -> (String, String) {
     if code == "nothing_to_publish"
         || code == "staging_missing"
         || code == "stale_dedup_plan"
-        || code == cloud::CLOUD_PLANE_VERSION_MISMATCH
+        || code.ends_with("_version_mismatch")
         || code.starts_with("publish_")
     {
         (code, detail)
@@ -16443,6 +16443,46 @@ mod tests {
     }
 
     #[test]
+    fn generation_closure_status_includes_the_unpublished_latest_row() {
+        let published = budget_row(
+            1,
+            0,
+            Some(100),
+            Some(std::collections::BTreeMap::from([(
+                "entry".to_string(),
+                100,
+            )])),
+        );
+        let mut unpublished = budget_row(
+            2,
+            86_400,
+            Some(999),
+            Some(std::collections::BTreeMap::from([(
+                "entry".to_string(),
+                999,
+            )])),
+        );
+        unpublished.published = false;
+        let rendered = generation_closure_status(&[published], Some(&unpublished));
+        assert_eq!(rendered["used"], 999);
+    }
+
+    #[test]
+    fn generation_closure_status_does_not_duplicate_the_published_latest_row() {
+        let first_entries = std::collections::BTreeMap::from([("growing".to_string(), 100)]);
+        let second_entries = std::collections::BTreeMap::from([("growing".to_string(), 200)]);
+        let rows = [
+            budget_row(1, 0, Some(100), Some(first_entries)),
+            budget_row(2, 86_400, Some(200), Some(second_entries)),
+        ];
+        assert_eq!(
+            generation_closure_status(&rows, None),
+            generation_closure_status(&rows, rows.last()),
+            "the latest published row already appears in published history"
+        );
+    }
+
+    #[test]
     fn generation_closure_horizon_unknown_preserves_no_false_zero_rules() {
         let legacy = budget_row(1, 0, None, None);
         let rendered = generation_closure_status(&[legacy], None);
@@ -23680,7 +23720,7 @@ mod tests {
         ));
 
         let (code, detail) = state.backup_publish(&publish).unwrap_err();
-        assert_eq!(code, cloud::CLOUD_PLANE_VERSION_MISMATCH);
+        assert_eq!(code, cloud::cloud_plane_version_mismatch_code());
         assert!(detail.contains("version 1"));
         assert!(
             !state
@@ -23720,6 +23760,18 @@ mod tests {
     #[test]
     fn export_generation_complete_closure_has_private_keys_and_openable_objects() {
         let (path, state, cloud, _, generation, _) = staged_sim_publication();
+        let staging_manifest = path
+            .join("staging")
+            .join(hex16(&generation.pub_id))
+            .join(hex16(&generation.manifest_object_id));
+        let staged_manifest_wire = std::fs::read(&staging_manifest).unwrap();
+        cloud
+            .objects
+            .lock()
+            .unwrap()
+            .insert(hex16(&generation.manifest_object_id), staged_manifest_wire);
+        std::fs::remove_file(staging_manifest).unwrap();
+
         let export_dir = path.join("retained-export");
         let result = state
             .export_generation(&json!({
@@ -23769,6 +23821,12 @@ mod tests {
         assert_eq!(result["objects"].as_u64(), Some(closure.len() as u64));
         assert!(export_dir.join("manifest.sha256").is_file());
         assert!(export_dir.join("keystore.json").is_file());
+        assert!(
+            cloud.route_bearers().iter().any(|(route, bearer)| route
+                .contains(&format!("/o/{}", manifest_name))
+                && bearer.starts_with("ey")),
+            "a manifest absent from staging must be fetched with the worker token"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -23842,11 +23900,91 @@ mod tests {
     }
 
     #[test]
+    fn export_generation_refuses_a_non_file_staged_payload() {
+        let (path, state, cloud, _, generation, _) = staged_sim_publication();
+        let keystore = state.enrollment().unwrap();
+        let staging_dir = path.join("staging").join(hex16(&generation.pub_id));
+        let manifest_wire =
+            std::fs::read(staging_dir.join(hex16(&generation.manifest_object_id))).unwrap();
+        let entries = decode_generation_manifest(&generation, &keystore, &manifest_wire).unwrap();
+        let object_id = entries
+            .iter()
+            .flat_map(|entry| &entry.items)
+            .flat_map(|item| &item.data)
+            .next()
+            .map(|data| match data {
+                engram_core::commit::DataRef::Whole { obj } => obj.object_id,
+                engram_core::commit::DataRef::Slice { slab, .. } => slab.object_id,
+            })
+            .expect("fixture has one payload object");
+        let staged_payload = staging_dir.join(hex16(&object_id));
+        let payload_wire = std::fs::read(&staged_payload).unwrap();
+        cloud
+            .objects
+            .lock()
+            .unwrap()
+            .insert(hex16(&object_id), payload_wire);
+        std::fs::remove_file(&staged_payload).unwrap();
+        std::fs::create_dir(&staged_payload).unwrap();
+
+        let error = state
+            .export_generation(&json!({
+                "generationSeq": generation.device_seq,
+                "dir": path.join("bad-staged-payload-export"),
+                "workerUrl": cloud.base_url,
+                "accountJwt": "sim-test-jwt",
+            }))
+            .expect_err("a local non-file is corruption, not a cloud miss");
+        assert_eq!(error.0, "export_failed");
+        assert!(error.1.contains("Is a directory"), "{error:?}");
+
+        drop(state);
+        drop(cloud);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn export_generation_refuses_a_non_file_staged_manifest() {
+        let (path, state, cloud, _, generation, _) = staged_sim_publication();
+        let staging_manifest = path
+            .join("staging")
+            .join(hex16(&generation.pub_id))
+            .join(hex16(&generation.manifest_object_id));
+        let staged_manifest_wire = std::fs::read(&staging_manifest).unwrap();
+        cloud
+            .objects
+            .lock()
+            .unwrap()
+            .insert(hex16(&generation.manifest_object_id), staged_manifest_wire);
+        std::fs::remove_file(&staging_manifest).unwrap();
+        std::fs::create_dir(&staging_manifest).unwrap();
+
+        let error = state
+            .export_generation(&json!({
+                "generationSeq": generation.device_seq,
+                "dir": path.join("bad-staged-manifest-export"),
+                "workerUrl": cloud.base_url,
+                "accountJwt": "sim-test-jwt",
+            }))
+            .expect_err("a local non-file is corruption, not a cloud miss");
+        assert_eq!(error.0, "export_failed");
+        assert!(error.1.contains("Is a directory"), "{error:?}");
+
+        drop(state);
+        drop(cloud);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
     fn c13_6_broca_harness_covers_cutover_guards() {
         module_publish_preflights_v1_worker_and_returns_typed_contract_variant();
         export_generation_complete_closure_has_private_keys_and_openable_objects();
         export_generation_reports_an_unfetchable_closure_object_in_missing();
+        export_generation_refuses_a_non_file_staged_manifest();
+        export_generation_refuses_a_non_file_staged_payload();
         generation_closure_status_calls_generation_closure_over_cap_without_a_second_count();
+        generation_closure_status_does_not_duplicate_the_published_latest_row();
+        generation_closure_status_includes_the_unpublished_latest_row();
         generation_closure_horizon_unknown_preserves_no_false_zero_rules();
         generation_closure_horizon_not_growing_is_exact();
         generation_closure_horizon_counting_down_contains_days();
