@@ -1435,6 +1435,7 @@ impl<B: SqlBackend> SqlRows<B> {
             "CREATE TABLE IF NOT EXISTS v2_reservations (pub_id BLOB PRIMARY KEY, state INTEGER NOT NULL, bytes INTEGER NOT NULL, unspent_allotment INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_heads (device BLOB PRIMARY KEY, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, head_hash BLOB NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_journal (device BLOB NOT NULL, seq INTEGER NOT NULL, object_id BLOB NOT NULL, kind INTEGER NOT NULL, body_hash BLOB NOT NULL, PRIMARY KEY(device, seq))",
+            "CREATE TABLE IF NOT EXISTS v2_publication_declarations (pub_id BLOB PRIMARY KEY, declaration TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_staged_settlements (pub_id BLOB PRIMARY KEY, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, staged_at INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_tasks (kind INTEGER PRIMARY KEY, cursor TEXT, deadline INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_registers (id INTEGER PRIMARY KEY CHECK(id = 1), used_bytes INTEGER NOT NULL, quota_bytes INTEGER NOT NULL, current_rank INTEGER NOT NULL, account_generation INTEGER NOT NULL, delete_episode_seq INTEGER NOT NULL)",
@@ -1464,6 +1465,19 @@ impl<B: SqlBackend> SqlRows<B> {
     }
 
     fn apply_publish_effect(&self, effect: &Effect) -> R<()> {
+        if let Effect::UpdateReservation {
+            pub_id,
+            state: ReservationState::Expired,
+            ..
+        } = effect
+        {
+            self.counting
+                .exec_direct(
+                    "DELETE FROM v2_publication_declarations WHERE pub_id=?",
+                    &[SqlParam::Blob(pub_id.to_vec())],
+                )
+                .map_err(RowsError::Storage)?;
+        }
         if let Effect::UpdateRoster(roster) = effect {
             self.counting
                 .exec_direct("DELETE FROM v2_roster", &[])
@@ -1519,6 +1533,11 @@ impl<B: SqlBackend> SqlRows<B> {
             Effect::UpdateReservation { pub_id, state, unspent } => ("UPDATE v2_reservations SET state=?,unspent_allotment=? WHERE pub_id=?", vec![SqlParam::Integer(reservation_state_code(*state)), SqlParam::Integer(*unspent as i64), SqlParam::Blob(pub_id.to_vec())]),
             Effect::UpsertHead(row) => ("INSERT OR REPLACE INTO v2_heads (device,rank,manifest_id,head_hash) VALUES (?,?,?,?)", vec![SqlParam::Blob(row.device.to_vec()), SqlParam::Integer(row.rank as i64), SqlParam::Blob(row.manifest_id.to_vec()), SqlParam::Blob(row.head_hash.to_vec())]),
             Effect::InsertJournal(row) => ("INSERT OR REPLACE INTO v2_journal (device,seq,object_id,kind,body_hash) VALUES (?,?,?,?,?)", vec![SqlParam::Blob(row.device.to_vec()), SqlParam::Integer(row.seq as i64), SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.kind as i64), SqlParam::Blob(row.body_hash.to_vec())]),
+            Effect::InsertPublicationDeclaration { pub_id, declaration } => (
+                "INSERT INTO v2_publication_declarations (pub_id,declaration) VALUES (?,?)",
+                vec![SqlParam::Blob(pub_id.to_vec()), SqlParam::Text(serde_json::to_string(declaration).map_err(|e| RowsError::InvalidInput(e.to_string()))?)],
+            ),
+            Effect::DeletePublicationDeclaration(id) => ("DELETE FROM v2_publication_declarations WHERE pub_id=?", vec![SqlParam::Blob(id.to_vec())]),
             Effect::SetStagedSettlement(row) => ("INSERT OR REPLACE INTO v2_staged_settlements (pub_id,rank,manifest_id,staged_at) VALUES (?,?,?,?)", vec![SqlParam::Blob(row.pub_id.to_vec()), SqlParam::Integer(row.rank as i64), SqlParam::Blob(row.manifest_id.to_vec()), SqlParam::Integer(row.staged_at as i64)]),
             Effect::ClearStagedSettlement(id) => ("DELETE FROM v2_staged_settlements WHERE pub_id=?", vec![SqlParam::Blob(id.to_vec())]),
             Effect::InsertPin(row) => ("INSERT OR REPLACE INTO v2_pins (pin_id,device,rank,created_at,expires_at) VALUES (?,?,?,?,?)", vec![SqlParam::Blob(row.pin_id.to_vec()), SqlParam::Blob(row.device.to_vec()), SqlParam::Integer(row.rank as i64), SqlParam::Integer(row.created_at as i64), SqlParam::Integer(row.expires_at as i64)]),
@@ -2136,6 +2155,38 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         let next =
             (decoded.len() == PAGE_CAP).then(|| hex_cursor(decoded.last().expect("full page")));
         Page::new(decoded, next)
+    }
+
+    fn publication_declaration(
+        &self,
+        pub_id: &PubId,
+    ) -> R<Option<engram_core::client_ops::PublicationDeclaration>> {
+        #[derive(Deserialize)]
+        struct StoredDeclaration {
+            declaration: String,
+        }
+        let stored = self
+            .counting
+            .query_typed::<StoredDeclaration>(
+                "SELECT declaration FROM v2_publication_declarations WHERE pub_id=?",
+                &[SqlParam::Blob(pub_id.to_vec())],
+            )
+            .map_err(RowsError::Storage)?;
+        let Some(row) = stored.first() else {
+            return Ok(None);
+        };
+        let declaration: engram_core::client_ops::PublicationDeclaration =
+            serde_json::from_str(&row.declaration)
+                .map_err(|e| RowsError::Storage(format!("invalid publication declaration: {e}")))?;
+        // A blob is one SQL row but decoding it materialises every declared member.
+        self.counting
+            .counters
+            .rows_read
+            .fetch_add(declaration.len() as u64, Ordering::SeqCst);
+        let _members: Vec<_> = (0..declaration.len())
+            .map(|_| self.counting.counters.create_token())
+            .collect();
+        Ok(Some(declaration))
     }
 
     fn staged_settlement(&self, pub_id: &PubId) -> R<Option<StagedRow>> {

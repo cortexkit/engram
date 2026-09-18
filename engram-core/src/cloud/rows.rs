@@ -469,6 +469,11 @@ pub enum Effect {
     },
     UpsertHead(HeadRow),
     InsertJournal(JournalRow),
+    InsertPublicationDeclaration {
+        pub_id: PubId,
+        declaration: crate::client_ops::PublicationDeclaration,
+    },
+    DeletePublicationDeclaration(PubId),
     SetStagedSettlement(StagedRow),
     ClearStagedSettlement(PubId),
     InsertPin(PinRow),
@@ -557,6 +562,10 @@ pub trait AccountRows {
         entry: &EntryPseudonym,
         after: Option<Cursor>,
     ) -> R<Page<ObjectId>>;
+    fn publication_declaration(
+        &self,
+        pub_id: &PubId,
+    ) -> R<Option<crate::client_ops::PublicationDeclaration>>;
     fn staged_settlement(&self, pub_id: &PubId) -> R<Option<StagedRow>>;
     fn task(&self, kind: TaskKind) -> R<Option<TaskRow>>;
 
@@ -647,6 +656,7 @@ pub struct MemRows {
     pub session_watermarks: BTreeMap<SessionRef, SessionWatermark>,
     pub support_rows: BTreeMap<(Pseudonym, u64, ObjectId), SupportRow>,
     pub entry_supports: BTreeMap<(Pseudonym, u64, EntryPseudonym), Vec<ObjectId>>,
+    pub publication_declarations: BTreeMap<PubId, crate::client_ops::PublicationDeclaration>,
     pub staged_settlements: BTreeMap<PubId, StagedRow>,
     pub tasks: BTreeMap<TaskKind, TaskRow>,
     pub deletes: BTreeMap<ObjectId, DeleteRow>,
@@ -913,6 +923,13 @@ impl AccountRows for MemRows {
         Page::new(rows, None)
     }
 
+    fn publication_declaration(
+        &self,
+        pub_id: &PubId,
+    ) -> R<Option<crate::client_ops::PublicationDeclaration>> {
+        Ok(self.publication_declarations.get(pub_id).cloned())
+    }
+
     fn staged_settlement(&self, pub_id: &PubId) -> R<Option<StagedRow>> {
         Ok(self.staged_settlements.get(pub_id).cloned())
     }
@@ -1028,6 +1045,24 @@ impl AccountRows for MemRows {
     }
 
     fn apply(&mut self, effects: &[Effect]) -> R<()> {
+        let mut declarations = BTreeMap::new();
+        for effect in effects {
+            match effect {
+                Effect::InsertPublicationDeclaration { pub_id, .. } => {
+                    let present = declarations
+                        .entry(*pub_id)
+                        .or_insert_with(|| self.publication_declarations.contains_key(pub_id));
+                    if *present {
+                        return Err(RowsError::Conflict("publication_declaration_exists".into()));
+                    }
+                    *present = true;
+                }
+                Effect::DeletePublicationDeclaration(pub_id) => {
+                    declarations.insert(*pub_id, false);
+                }
+                _ => {}
+            }
+        }
         for effect in effects {
             match effect {
                 Effect::InsertObject(obj) => {
@@ -1158,6 +1193,9 @@ impl AccountRows for MemRows {
                         r.state = *state;
                         r.unspent_allotment = *unspent;
                     }
+                    if *state == ReservationState::Expired {
+                        self.publication_declarations.remove(pub_id);
+                    }
                 }
                 Effect::UpsertHead(head) => {
                     self.heads.insert(head.device, head.clone());
@@ -1173,6 +1211,16 @@ impl AccountRows for MemRows {
                             kind: journal.kind,
                         },
                     );
+                }
+                Effect::InsertPublicationDeclaration {
+                    pub_id,
+                    declaration,
+                } => {
+                    self.publication_declarations
+                        .insert(*pub_id, declaration.clone());
+                }
+                Effect::DeletePublicationDeclaration(pub_id) => {
+                    self.publication_declarations.remove(pub_id);
                 }
                 Effect::SetStagedSettlement(staged) => {
                     self.staged_settlements

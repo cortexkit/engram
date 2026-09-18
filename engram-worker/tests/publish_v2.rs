@@ -1518,3 +1518,122 @@ fn publish_sql_enum_mappings_are_total_and_stable() {
     assert_eq!(task_kind_code(TaskKind::HeadCas), 11);
     assert_eq!(task_kind_code(TaskKind::Reattest), 12);
 }
+
+#[test]
+fn declaration_blob_is_immutable_and_explicitly_removed_in_both_stores() {
+    use engram_core::client_ops::{
+        PublicationDeclaration, PublicationDisposition, PublicationEntry,
+    };
+    fn exercise(rows: &mut impl AccountRows) {
+        let pub_id = [0xe1; 16];
+        let declaration = PublicationDeclaration {
+            entries: vec![PublicationEntry {
+                entry_pseudonym: [0xe2; 16],
+                disposition: PublicationDisposition::Skipped("unavailable".into()),
+                object_count: 0,
+            }],
+            closure: vec![],
+            support: vec![],
+        };
+        rows.apply(&[Effect::InsertPublicationDeclaration {
+            pub_id,
+            declaration: declaration.clone(),
+        }])
+        .unwrap();
+        assert_eq!(
+            rows.publication_declaration(&pub_id).unwrap(),
+            Some(declaration.clone())
+        );
+        let replacement = PublicationDeclaration {
+            entries: vec![],
+            closure: vec![],
+            support: vec![],
+        };
+        assert!(rows
+            .apply(&[
+                Effect::UpdateRegisters(Registers {
+                    used_bytes: 42,
+                    ..Registers::default()
+                }),
+                Effect::InsertPublicationDeclaration {
+                    pub_id,
+                    declaration: replacement
+                },
+            ])
+            .is_err());
+        assert_eq!(rows.registers().unwrap().used_bytes, 0);
+        assert_eq!(
+            rows.publication_declaration(&pub_id).unwrap(),
+            Some(declaration)
+        );
+        rows.apply(&[Effect::DeletePublicationDeclaration(pub_id)])
+            .unwrap();
+        assert_eq!(rows.publication_declaration(&pub_id).unwrap(), None);
+        rows.apply(&[Effect::InsertPublicationDeclaration {
+            pub_id,
+            declaration: PublicationDeclaration {
+                entries: vec![],
+                closure: vec![],
+                support: vec![],
+            },
+        }])
+        .unwrap();
+        rows.apply(&[Effect::UpdateReservation {
+            pub_id,
+            state: ReservationState::Expired,
+            unspent: 0,
+        }])
+        .unwrap();
+        assert_eq!(rows.publication_declaration(&pub_id).unwrap(), None);
+    }
+    exercise(&mut MemRows::new());
+    let counters = RequestCounters::new(Arc::new(InstanceGauge::new("declaration".into())));
+    let mut rows = SqlRows::new(CountingSql::new(Arc::new(TestSqlBackend::new()), counters));
+    rows.prepare_publish_schema().unwrap();
+    rows.apply(&[Effect::UpdateRegisters(Registers::default())])
+        .unwrap();
+    exercise(&mut rows);
+}
+
+#[test]
+fn declaration_blob_charges_each_decoded_member() {
+    use engram_core::client_ops::{
+        PublicationDeclaration, PublicationDisposition, PublicationEntry,
+    };
+    let counters = RequestCounters::new(Arc::new(InstanceGauge::new("declaration-counts".into())));
+    let mut rows = SqlRows::new(CountingSql::new(
+        Arc::new(TestSqlBackend::new()),
+        counters.clone(),
+    ));
+    rows.apply(&[Effect::InsertPublicationDeclaration {
+        pub_id: [0xe3; 16],
+        declaration: PublicationDeclaration {
+            entries: (0..300u16)
+                .map(|i| {
+                    let mut id = [0; 16];
+                    id[..2].copy_from_slice(&i.to_le_bytes());
+                    PublicationEntry {
+                        entry_pseudonym: id,
+                        disposition: PublicationDisposition::Excluded("disabled".into()),
+                        object_count: 0,
+                    }
+                })
+                .collect(),
+            closure: vec![],
+            support: vec![],
+        },
+    }])
+    .unwrap();
+    let before = counters.snapshot().rows_read;
+    assert_eq!(
+        rows.publication_declaration(&[0xe3; 16])
+            .unwrap()
+            .unwrap()
+            .len(),
+        300
+    );
+    let after = counters.snapshot();
+    assert_eq!(after.rows_read - before, 301);
+    assert_eq!(after.peak_rows_materialised, 301);
+    assert_eq!(counters.current_live.load(Ordering::SeqCst), 0);
+}
