@@ -36,6 +36,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
@@ -55,6 +56,7 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(240);
 /// Holding this lock from allocation until the worker answers /health removes
 /// that window; the residual cross-process race is retried below.
 static START_LOCK: Mutex<()> = Mutex::new(());
+static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// How many fresh port allocations `start` tries when Wrangler dies at bind
 /// with EADDRINUSE. Other failures are never retried.
@@ -68,7 +70,6 @@ const PORT_COLLISION_RETRIES: usize = 3;
 const OWNER_RECORD: &str = "owner.json";
 const HARNESS_DIR_PREFIX: &str = "engram-real-worker-e2e-";
 
-#[derive(serde::Serialize, serde::Deserialize)]
 struct OwnerRecord {
     owner_pid: u32,
     worker_pgid: i32,
@@ -104,8 +105,26 @@ pub fn reap_orphaned_harnesses() -> usize {
         let Ok(bytes) = fs::read(path.join(OWNER_RECORD)) else {
             continue;
         };
-        let Ok(record) = serde_json::from_slice::<OwnerRecord>(&bytes) else {
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
             continue;
+        };
+        let Some(owner_pid) = value
+            .get("owner_pid")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+        else {
+            continue;
+        };
+        let Some(worker_pgid) = value
+            .get("worker_pgid")
+            .and_then(serde_json::Value::as_i64)
+            .and_then(|value| i32::try_from(value).ok())
+        else {
+            continue;
+        };
+        let record = OwnerRecord {
+            owner_pid,
+            worker_pgid,
         };
         if process_alive(record.owner_pid) {
             continue;
@@ -853,7 +872,11 @@ impl WorkerHarness {
         };
         fs::write(
             self.root.join(OWNER_RECORD),
-            serde_json::to_vec(&record).expect("owner record serialises"),
+            serde_json::json!({
+                "owner_pid": record.owner_pid,
+                "worker_pgid": record.worker_pgid,
+            })
+            .to_string(),
         )
         .map_err(|error| format!("write harness owner record: {error}"))?;
         self.worker = Some(WorkerProcess { child });
@@ -945,7 +968,7 @@ impl WorkerHarness {
         }
     }
 
-    fn logs(&self) -> String {
+    pub fn logs(&self) -> String {
         fs::read_to_string(&self.log_path)
             .unwrap_or_else(|error| format!("<cannot read Wrangler log: {error}>"))
     }
@@ -1085,6 +1108,10 @@ impl WorkerClient {
             worker_token: None,
             nonce_counter: 0,
         })
+    }
+
+    pub fn account_jwt(&self) -> &str {
+        &self.account_jwt
     }
 
     pub fn worker_token(&self) -> Option<&str> {
@@ -2609,17 +2636,28 @@ fn available_port() -> Result<u16, String> {
 }
 
 fn unique_temp_dir() -> Result<PathBuf, String> {
-    let suffix = SystemTime::now()
+    let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let path = std::env::temp_dir().join(format!(
-        "engram-real-worker-e2e-{}-{suffix}",
-        std::process::id()
-    ));
-    fs::create_dir(&path)
-        .map_err(|error| format!("create harness directory {}: {error}", path.display()))?;
-    Ok(path)
+    for _ in 0..16 {
+        let suffix = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "engram-real-worker-e2e-{}-{nanos}-{suffix}",
+            std::process::id()
+        ));
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!(
+                    "create harness directory {}: {error}",
+                    path.display()
+                ))
+            }
+        }
+    }
+    Err("could not allocate a unique real-Worker harness directory".into())
 }
 
 fn now_ms() -> u64 {

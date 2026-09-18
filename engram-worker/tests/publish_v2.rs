@@ -704,8 +704,22 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
     let account_id = [0x61; 16];
     let device = SigningKey::from_bytes(&[0x62; 32]);
     let pseudonym = engram_core::cloud::sync::device_pseudonym(&device.verifying_key().to_bytes());
-    let control_record = b"v2-publish-genesis".to_vec();
-    let control_head = *blake3::hash(&control_record).as_bytes();
+    let control_record = engram_core::control::sign_record(
+        [0; 32],
+        0,
+        &device,
+        engram_core::control::RecordBody::Genesis {
+            account_id,
+            keyset_id: [0x63; 16],
+            device_pseudonym: pseudonym,
+            recovery_authority_pubkey: [0x64; 32],
+            bmk_commitment: [0x65; 32],
+            wrapper_locator: [0x66; 32],
+            ts: 1,
+        },
+    );
+    let control_head = engram_core::control::record_hash(&control_record);
+    let control_record = engram_core::control::record_to_bytes(&control_record);
     let mut client = harness.client_for_account(account_id).unwrap();
     let created = client
         .post_v2(

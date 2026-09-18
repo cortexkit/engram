@@ -46,6 +46,11 @@ pub enum ExportError {
     },
     #[error("manifest for generation {generation} is invalid: {detail}")]
     ManifestInvalid { generation: u64, detail: String },
+    #[error("fetching object {object_id}: {error:?}")]
+    ObjectFetch {
+        object_id: String,
+        error: cloud::CloudError,
+    },
 }
 
 fn io(path: impl Into<PathBuf>, source: std::io::Error) -> ExportError {
@@ -129,9 +134,12 @@ pub fn export_generation(
             let local_path = staging_dir.join(&name);
             match fs::read(&local_path) {
                 Ok(wire) => Some(wire),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    target.get_object(&object_id).ok().flatten()
-                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => target
+                    .get_object(&object_id)
+                    .map_err(|error| ExportError::ObjectFetch {
+                        object_id: name.clone(),
+                        error,
+                    })?,
                 Err(error) => return Err(io(local_path, error)),
             }
         };

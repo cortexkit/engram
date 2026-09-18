@@ -37,6 +37,14 @@ pub struct SessionOutboxRow {
     pub payload: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SessionSnapshot {
+    lease: Option<SessionLeaseRow>,
+    token_head: Option<SessionTokenHeadRow>,
+    roots: Vec<SessionRootsRow>,
+    outbox: Vec<SessionOutboxRow>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionEffect {
     SetLease(Option<SessionLeaseRow>),
@@ -369,52 +377,71 @@ impl<'a> SqlSessionRows<'a> {
         )
         .map_err(|error| SessionRowsError::Storage(error.to_string()))
     }
+
+    fn snapshot(&self) -> std::result::Result<SessionSnapshot, SessionRowsError> {
+        Ok(self.read("snapshot", vec![0])?.unwrap_or_default())
+    }
+
+    fn write_snapshot(
+        &self,
+        snapshot: &SessionSnapshot,
+    ) -> std::result::Result<(), SessionRowsError> {
+        self.write("snapshot", vec![0], snapshot)
+    }
 }
 
 impl SessionRows for SqlSessionRows<'_> {
     fn lease(&self) -> std::result::Result<Option<SessionLeaseRow>, SessionRowsError> {
-        self.read("lease", vec![0])
+        Ok(self.snapshot()?.lease)
     }
 
     fn token_head(&self) -> std::result::Result<Option<SessionTokenHeadRow>, SessionRowsError> {
-        self.read("token_head", vec![0])
+        Ok(self.snapshot()?.token_head)
     }
 
     fn roots(
         &self,
         device: &[u8; 16],
     ) -> std::result::Result<Option<SessionRootsRow>, SessionRowsError> {
-        self.read("roots", device.to_vec())
+        Ok(self
+            .snapshot()?
+            .roots
+            .into_iter()
+            .find(|row| &row.device == device))
     }
 
     fn outbox(&self, seq: u64) -> std::result::Result<Option<SessionOutboxRow>, SessionRowsError> {
-        self.read("outbox", seq.to_be_bytes().to_vec())
+        Ok(self
+            .snapshot()?
+            .outbox
+            .into_iter()
+            .find(|row| row.seq == seq))
     }
 
     fn apply(&mut self, effects: &[SessionEffect]) -> std::result::Result<(), SessionRowsError> {
+        let mut snapshot = self.snapshot()?;
         for effect in effects {
             match effect {
-                SessionEffect::SetLease(Some(row)) => self.write("lease", vec![0], row)?,
-                SessionEffect::SetLease(None) => exec(
-                    self.sql,
-                    "DELETE FROM v2_session_rows WHERE kind='lease' AND row_key=?",
-                    vec![vec![0].into()],
-                )
-                .map_err(|error| SessionRowsError::Storage(error.to_string()))?,
-                SessionEffect::SetTokenHead(row) => self.write("token_head", vec![0], row)?,
-                SessionEffect::SetRoots(row) => self.write("roots", row.device.to_vec(), row)?,
-                SessionEffect::SetOutbox(row) => {
-                    self.write("outbox", row.seq.to_be_bytes().to_vec(), row)?
+                SessionEffect::SetLease(row) => snapshot.lease = row.clone(),
+                SessionEffect::SetTokenHead(row) => snapshot.token_head = Some(row.clone()),
+                SessionEffect::SetRoots(row) => {
+                    snapshot
+                        .roots
+                        .retain(|current| current.device != row.device);
+                    snapshot.roots.push(row.clone());
                 }
-                SessionEffect::RemoveOutbox(seq) => exec(
-                    self.sql,
-                    "DELETE FROM v2_session_rows WHERE kind='outbox' AND row_key=?",
-                    vec![seq.to_be_bytes().to_vec().into()],
-                )
-                .map_err(|error| SessionRowsError::Storage(error.to_string()))?,
+                SessionEffect::SetOutbox(row) => {
+                    snapshot.outbox.retain(|current| current.seq != row.seq);
+                    snapshot.outbox.push(row.clone());
+                }
+                SessionEffect::RemoveOutbox(seq) => {
+                    snapshot.outbox.retain(|current| current.seq != *seq);
+                }
             }
         }
-        Ok(())
+        snapshot.roots.sort_by_key(|row| row.device);
+        snapshot.outbox.sort_by_key(|row| row.seq);
+        self.write_snapshot(&snapshot)
     }
 }
 

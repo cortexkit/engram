@@ -269,7 +269,19 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
         }
     };
     Some(match stub.fetch_with_request(forwarded).await {
-        Ok(response) => Ok(response),
+        Ok(mut response) => {
+            let status = response.status_code();
+            let body = match response.bytes().await {
+                Ok(body) => body,
+                Err(error) => {
+                    return Some(Response::error(
+                        format!("session authority response failed: {error}"),
+                        500,
+                    ));
+                }
+            };
+            Response::from_bytes(body).map(|response| response.with_status(status))
+        }
         Err(error) => Response::error(format!("session authority failed: {error}"), 500),
     })
 }

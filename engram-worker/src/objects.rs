@@ -165,8 +165,21 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
     if matching.next().is_some() {
         return typed_upload_error(400, "duplicate_object_claim");
     }
-    if !engram_core::cloud::gateway::is_publication_object_type(claim.object_type) {
-        return typed_upload_error(400, "not_a_publication_object_type");
+    let admitted_type = match expected_domain {
+        ReceiptDomain::Publish => {
+            engram_core::cloud::gateway::is_publication_object_type(claim.object_type)
+        }
+        ReceiptDomain::Session => matches!(
+            engram_core::envelope::ObjectType::from_u8(claim.object_type),
+            Some(
+                engram_core::envelope::ObjectType::Slab
+                    | engram_core::envelope::ObjectType::Token
+                    | engram_core::envelope::ObjectType::TokenHeaderArchive
+            )
+        ),
+    };
+    if !admitted_type {
+        return typed_upload_error(400, "object_type_not_admitted_for_receipt_domain");
     }
 
     let declared_length = match req

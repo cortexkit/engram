@@ -83,7 +83,6 @@ const SESSION_HANDOFF_OP: &str = "session.handoff";
 const SESSION_FORCE_TAKE_OP: &str = "session.force_take";
 const SESSION_PARK_REPAIR_OP: &str = "session.park_repair";
 const SESSION_FORK_PUBLISH_OP: &str = "session.fork_publish";
-const SESSION_RETIRE_OP: &str = "session.retire";
 const ROOTS_OP: &str = "engram.roots";
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -1952,7 +1951,7 @@ impl EngramState {
         let account_state = enrollment
             .as_ref()
             .zip(worker_target.as_ref())
-            .and_then(|(ks, target)| target.account_state(ks.account_id).ok());
+            .and_then(|(ks, target)| target.get_state(&ks.account_id).ok());
         let published_coverage = newest_published.as_ref().map(|row| {
             match (self.keystore.as_ref(), enrollment.as_ref()) {
                 (Some(kf), Some(ks)) => published_manifest_coverage(row, kf, ks, worker_target),
@@ -2398,18 +2397,22 @@ impl EngramState {
             0,
             b"recovery-code",
         );
+        let device_pseudonym = engram_core::cloud::sync::device_pseudonym(
+            &ed25519_dalek::SigningKey::from_bytes(&device_seed)
+                .verifying_key()
+                .to_bytes(),
+        );
         let entropy = engram_core::account::GenesisEntropy {
             bmk: to32(rand(32)),
             device_seed,
             recovery_seed: to32(rand(32)),
             code,
-            device_pseudonym: to16(rand(16)),
+            device_pseudonym,
             keyset_id,
             wrapper_salt: to16(rand(16)),
             wrapper_nonce: rand(24).try_into().unwrap(),
             locator_salt: to32(rand(32)),
         };
-        let device_pseudonym = entropy.device_pseudonym;
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_micros() as u64)
@@ -4755,35 +4758,7 @@ impl EngramState {
                 "sessionRef is already present in the live or retired root store".into(),
             ));
         }
-        let mut publication = "pending_cloud_registration";
-        if let Some((ks, target)) = self.enrollment().and_then(|ks| {
-            cloud_worker_target(params, &ks)
-                .or_else(|| cloud_target(params))
-                .map(|target| (ks, target))
-        }) {
-            let generation = target
-                .current_generation(&ks.account_id)
-                .map_err(|error| ("generation_unavailable".into(), format!("{error:?}")))?;
-            let context = engram_core::client_ops::OpContext {
-                account_id: ks.account_id,
-                control_head: ks.control_head,
-                account_generation: generation,
-                expiry_do_ms: session_wall_now_ms().saturating_add(120_000),
-            };
-            let key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
-            target
-                .session_register(
-                    ks.account_id,
-                    engram_core::client_ops::session_register(
-                        &key,
-                        &context,
-                        session_ref,
-                        session_nonce(),
-                    ),
-                )
-                .map_err(|error| ("cloud_registration_failed".into(), format!("{error:?}")))?;
-            publication = "cloud_registered";
-        }
+        let publication = "local_registered";
         store
             .put_lease_state(&engram_store::LeaseRow {
                 session_ref,
@@ -5141,46 +5116,8 @@ impl EngramState {
         let digest = blake3::hash(&material);
         let mut identity = [0u8; 16];
         identity.copy_from_slice(&digest.as_bytes()[..16]);
-        let already_registered = store
-            .get_lease_state(identity)
-            .map_err(store_error)?
-            .is_some();
-        let mut registered = already_registered;
-        let mut publication = if already_registered {
-            "registered_pending_publication"
-        } else {
-            "pending_cloud_registration"
-        };
-        if !already_registered {
-            if let (Some(ks), Some(target)) = (self.enrollment(), cloud_target(params)) {
-                target
-                    .ensure_worker_token(&ks)
-                    .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;
-                let generation = target
-                    .current_generation(&ks.account_id)
-                    .map_err(|error| ("generation_unavailable".into(), format!("{error:?}")))?;
-                let context = engram_core::client_ops::OpContext {
-                    account_id: ks.account_id,
-                    control_head: ks.control_head,
-                    account_generation: generation,
-                    expiry_do_ms: session_wall_now_ms().saturating_add(120_000),
-                };
-                let key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
-                target
-                    .session_register(
-                        ks.account_id,
-                        engram_core::client_ops::session_register(
-                            &key,
-                            &context,
-                            identity,
-                            session_nonce(),
-                        ),
-                    )
-                    .map_err(|error| ("cloud_registration_failed".into(), format!("{error:?}")))?;
-                registered = true;
-                publication = "registered_pending_publication";
-            }
-        }
+        let registered = true;
+        let publication = "local_registered";
         store
             .put_lease_state(&engram_store::LeaseRow {
                 session_ref: identity,
@@ -5198,160 +5135,6 @@ impl EngramState {
             .map_err(store_error)?;
         Ok(
             json!({ "sessionRef": hex16(&session_ref), "forkSessionRef": hex16(&identity), "forkNonce": hex16(&nonce), "registered": registered, "publication": publication }),
-        )
-    }
-
-    fn session_retire(
-        &self,
-        params: &serde_json::Value,
-    ) -> Result<serde_json::Value, (String, String)> {
-        let session_ref = Self::session_ref(params)?;
-        let store = self.store.as_ref().ok_or((
-            "no_storage".into(),
-            "session retirement requires the module store".into(),
-        ))?;
-        let row = store
-            .get_lease_state(session_ref)
-            .map_err(store_error)?
-            .ok_or(("not_found".into(), "session has not been registered".into()))?;
-        if row.state != engram_store::LeaseState::Active
-            && row.state != engram_store::LeaseState::Handoff
-        {
-            return Err((
-                "invalid_state".into(),
-                "retirement requires an active holder or handoff".into(),
-            ));
-        }
-
-        let (ks, target) = match (self.enrollment(), cloud_target(params)) {
-            (Some(ks), Some(target)) => {
-                target
-                    .ensure_worker_token(&ks)
-                    .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;
-                (ks, target)
-            }
-            _ => {
-                return Err((
-                    "cloud_target_required".into(),
-                    "session retirement must be finalized by the session DO".into(),
-                ))
-            }
-        };
-        let status = target
-            .session_status(ks.account_id, session_ref)
-            .map_err(|error| ("session_status_failed".into(), format!("{error:?}")))?;
-        if status["lastCasWasFold"] != serde_json::Value::Bool(true) {
-            return Err((
-                "final_fold_required".into(),
-                "session retirement requires a final token fold".into(),
-            ));
-        }
-        let terminal_header_hash = status["currentHeaderHash"]
-            .as_str()
-            .and_then(hex_to_32)
-            .ok_or((
-                "session_status_invalid".into(),
-                "session status has no current header hash".into(),
-            ))?;
-        let term = status["term"].as_u64().ok_or((
-            "session_status_invalid".into(),
-            "session status has no lease term".into(),
-        ))?;
-        let token_seq = status["tokenSeq"].as_u64().ok_or((
-            "session_status_invalid".into(),
-            "session status has no token sequence".into(),
-        ))?;
-        let archive_index = status["cumulativeArchiveIndex"]
-            .as_array()
-            .ok_or((
-                "session_status_invalid".into(),
-                "session status has no archive index".into(),
-            ))?
-            .iter()
-            .map(|value| {
-                value.as_str().and_then(hex_to_16).ok_or((
-                    "session_status_invalid".into(),
-                    "session status contains a malformed archive id".into(),
-                ))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut retire_body =
-            vec![engram_core::signed_req::TokenHeadCasSubtype::VoluntaryRetire as u8];
-        retire_body.extend_from_slice(&term.to_le_bytes());
-        retire_body.extend_from_slice(&terminal_header_hash);
-        retire_body.extend_from_slice(&(archive_index.len() as u32).to_le_bytes());
-        for archive in archive_index {
-            retire_body.extend_from_slice(&archive);
-        }
-        let generation = target
-            .current_generation(&ks.account_id)
-            .map_err(|error| ("generation_unavailable".into(), format!("{error:?}")))?;
-        let context = engram_core::client_ops::OpContext {
-            account_id: ks.account_id,
-            control_head: ks.control_head,
-            account_generation: generation,
-            expiry_do_ms: session_wall_now_ms().saturating_add(120_000),
-        };
-        let key = ed25519_dalek::SigningKey::from_bytes(&ks.device_seed);
-        let signed =
-            engram_core::client_ops::token_head_cas(&key, &context, retire_body, session_nonce());
-        let req_len = u32::from_le_bytes(signed[..4].try_into().map_err(|_| {
-            (
-                "session_retire_failed".into(),
-                "malformed signed request".into(),
-            )
-        })?) as usize;
-        let req_wire = signed.get(4..4 + req_len).ok_or((
-            "session_retire_failed".into(),
-            "malformed signed request".into(),
-        ))?;
-        let op_body = signed.get(4 + req_len..).ok_or((
-            "session_retire_failed".into(),
-            "malformed signed operation".into(),
-        ))?;
-        let req = engram_core::signed_req::req_from_bytes(req_wire).ok_or((
-            "session_retire_failed".into(),
-            "malformed signed request".into(),
-        ))?;
-        let handle = target
-            .authorize_session_op(ks.account_id, session_ref, signed.clone())
-            .map_err(|error| ("session_retire_failed".into(), format!("{error:?}")))?;
-        target
-            .session_op(
-                ks.account_id,
-                session_ref,
-                engram_core::cloud::session_gateway::request_wire(&req, &handle, op_body),
-            )
-            .map_err(|error| ("session_retire_failed".into(), format!("{error:?}")))?;
-
-        let transport = session::lease_driver::CloudLeaseTransport {
-            target,
-            account_id: ks.account_id,
-            session_ref,
-            device_seed: ks.device_seed,
-            holder: ks.device_pseudonym,
-            control_head: ks.control_head,
-            account_generation: generation,
-        };
-        let mut driver = session::lease_driver::LeaseDriver::load(store, session_ref, transport)
-            .map_err(|error| ("lease_driver_failed".into(), format!("{error:?}")))?;
-        driver
-            .release()
-            .map_err(|error| ("session_retire_release_failed".into(), format!("{error:?}")))?;
-
-        let mut updated = row;
-        updated.state = engram_store::LeaseState::Inactive;
-        updated.acquire_id = None;
-        store.put_lease_state(&updated).map_err(store_error)?;
-        store
-            .put_retired_root(&engram_store::RetiredRootRow {
-                session_ref,
-                terminal_header_hash,
-                terminal_token_seq: token_seq,
-            })
-            .map_err(store_error)?;
-        Ok(
-            json!({ "sessionRef": hex16(&session_ref), "retired": true, "terminalRootPreserved": true }),
         )
     }
 
@@ -5415,7 +5198,7 @@ impl EngramState {
         // enforces authoritatively at reserve time; this merely opens the
         // client-side gate.
         let state = target
-            .account_state(ks.account_id)
+            .get_state(&ks.account_id)
             .map_err(|error| ("cloud_unreachable".into(), format!("{error:?}")))?;
         let used = state["usedBytes"].as_u64().unwrap_or(0);
         let quota = state["quotaBytes"].as_u64().unwrap_or(0);
@@ -6222,11 +6005,6 @@ fn local_root_set(
     }
 }
 
-fn session_nonce() -> [u8; 24] {
-    let mut value = [0; 24];
-    getrandom::getrandom(&mut value).expect("OS CSPRNG");
-    value
-}
 fn session_wall_now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -6302,9 +6080,12 @@ fn sync_chain_settling(
         .mint_with_synced_head(&minted_ks, synced.current_head)
         .map_err(|error| ("cloud_credential_failed".into(), format!("{error:?}")))?;
 
-    let wires = target
-        .get_chain(&ks.account_id, 0)
-        .map_err(|error| ("cloud_unreachable".to_string(), format!("{error:?}")))?;
+    let wires = target.get_chain(&ks.account_id, 0).map_err(|error| {
+        (
+            "cloud_unreachable".to_string(),
+            format!("GET /chain failed: {error:?}"),
+        )
+    })?;
     let chain: Vec<engram_core::control::ControlRecord> = wires
         .iter()
         .map(|wire| engram_core::control::record_from_bytes(wire))
@@ -6319,6 +6100,57 @@ fn sync_chain_settling(
         return Err((
             "chain_equivocation_detected".into(),
             "paged chain head disagrees with the sealed sync response".into(),
+        ));
+    }
+    let roster_read = target.get_roster(&ks.account_id).map_err(|error| {
+        (
+            "cloud_unreachable".into(),
+            format!("GET /roster failed: {error:?}"),
+        )
+    })?;
+    let roster_head = roster_read
+        .get("head")
+        .and_then(serde_json::Value::as_str)
+        .and_then(hex_to_32)
+        .ok_or((
+            "roster_invalid".into(),
+            "v2 /roster omitted or malformed its head".into(),
+        ))?;
+    let roster_generation = roster_read
+        .get("generation")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or((
+            "roster_invalid".into(),
+            "v2 /roster omitted or malformed its generation".into(),
+        ))?;
+    if roster_head != synced.current_head || roster_generation != synced.account_generation {
+        return Err((
+            "roster_equivocation_detected".into(),
+            "sealed sync and /roster authority fences disagree".into(),
+        ));
+    }
+    let mut observed_devices = roster_read
+        .get("devices")
+        .and_then(serde_json::Value::as_array)
+        .ok_or((
+            "roster_invalid".into(),
+            "v2 /roster omitted the devices array".into(),
+        ))?
+        .iter()
+        .map(|value| {
+            value.as_str().and_then(hex_to_16).ok_or((
+                "roster_invalid".into(),
+                "v2 /roster device is malformed".into(),
+            ))
+        })
+        .collect::<Result<Vec<_>, (String, String)>>()?;
+    observed_devices.sort_unstable();
+    let mut projected_devices: Vec<[u8; 16]> = roster.devices.values().copied().collect();
+    projected_devices.sort_unstable();
+    if observed_devices != projected_devices {
+        return Err((
+            "roster_equivocation_detected".into(),
+            "paged control chain and /roster disagree".into(),
         ));
     }
     let at_our_seq = chain
@@ -9413,66 +9245,106 @@ impl EngramState {
                 ks.device_pseudonym,
             ),
             None => {
-                let Some(_c) = cloud.as_ref() else {
+                let Some(target) = cloud.as_ref() else {
                     return Err(("not_found".to_string(), "no such generation".to_string()));
                 };
-                if seq.is_some() {
-                    // Point-in-time by seq needs the local ledger; the
-                    // cloud head is only ever the LATEST generation.
-                    return Err((
-                        "not_found".to_string(),
-                        "no local ledger for that generation; omit 'generation' to restore the cloud head".to_string(),
-                    ));
-                }
-                let state = cloud_state.as_ref().ok_or((
-                    "cloud_unreachable".to_string(),
-                    "cloud head state is unavailable".to_string(),
-                ))?;
-                if let Some(device) = params["device"].as_str() {
-                    if hex_to_16(device) != Some(ks.device_pseudonym) {
-                        return Err((
+                if let Some(rank) = seq {
+                    let device = params
+                        .get("device")
+                        .and_then(serde_json::Value::as_str)
+                        .map(|value| {
+                            hex_to_16(value).ok_or((
+                                "invalid_params".to_string(),
+                                "device must be 32 lowercase hexadecimal characters".to_string(),
+                            ))
+                        })
+                        .transpose()?
+                        .unwrap_or(ks.device_pseudonym);
+                    let row = target
+                        .get_generations(&ks.account_id, Some(device), None)
+                        .map_err(|error| ("cloud_unreachable".to_string(), format!("{error:?}")))?
+                        .into_iter()
+                        .find(|row| {
+                            row.get("rank").and_then(serde_json::Value::as_u64) == Some(rank)
+                        })
+                        .ok_or((
                             "not_found".to_string(),
-                            "v2 /state exposes only this device's head".to_string(),
-                        ));
+                            "the requested cloud generation does not exist".to_string(),
+                        ))?;
+                    let oid = row
+                        .get("manifest_id")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(hex_to_16)
+                        .ok_or((
+                            "cloud_unreachable".to_string(),
+                            "generation manifest_id is malformed".to_string(),
+                        ))?;
+                    let hash = row
+                        .get("commit_hash")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(hex_to_32)
+                        .ok_or((
+                            "cloud_unreachable".to_string(),
+                            "generation commit_hash is malformed".to_string(),
+                        ))?;
+                    (
+                        oid,
+                        hash,
+                        format!("cloud-{}-{rank}", hex16(&device)),
+                        rank,
+                        device,
+                    )
+                } else {
+                    let state = cloud_state.as_ref().ok_or((
+                        "cloud_unreachable".to_string(),
+                        "cloud head state is unavailable".to_string(),
+                    ))?;
+                    if let Some(device) = params["device"].as_str() {
+                        if hex_to_16(device) != Some(ks.device_pseudonym) {
+                            return Err((
+                                "not_found".to_string(),
+                                "v2 /state exposes only this device's head".to_string(),
+                            ));
+                        }
                     }
+                    let head = state
+                        .get("calling_device_head")
+                        .and_then(serde_json::Value::as_object)
+                        .ok_or((
+                            "not_found".to_string(),
+                            "this device has no cloud head".to_string(),
+                        ))?;
+                    let oid = head
+                        .get("manifest_id")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(hex_to_16)
+                        .ok_or((
+                            "cloud_unreachable".to_string(),
+                            "calling_device_head manifest_id is malformed".to_string(),
+                        ))?;
+                    let hash = head
+                        .get("head_hash")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(hex_to_32)
+                        .ok_or((
+                            "cloud_unreachable".to_string(),
+                            "calling_device_head head_hash is malformed".to_string(),
+                        ))?;
+                    let rank = head
+                        .get("rank")
+                        .and_then(serde_json::Value::as_u64)
+                        .ok_or((
+                            "cloud_unreachable".to_string(),
+                            "calling_device_head rank is malformed".to_string(),
+                        ))?;
+                    (
+                        oid,
+                        hash,
+                        "cloud-head".to_string(),
+                        rank,
+                        ks.device_pseudonym,
+                    )
                 }
-                let head = state
-                    .get("calling_device_head")
-                    .and_then(serde_json::Value::as_object)
-                    .ok_or((
-                        "not_found".to_string(),
-                        "this device has no cloud head".to_string(),
-                    ))?;
-                let oid = head
-                    .get("manifest_id")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(hex_to_16)
-                    .ok_or((
-                        "cloud_unreachable".to_string(),
-                        "calling_device_head manifest_id is malformed".to_string(),
-                    ))?;
-                let hash = head
-                    .get("head_hash")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(hex_to_32)
-                    .ok_or((
-                        "cloud_unreachable".to_string(),
-                        "calling_device_head head_hash is malformed".to_string(),
-                    ))?;
-                let rank = head
-                    .get("rank")
-                    .and_then(serde_json::Value::as_u64)
-                    .ok_or((
-                        "cloud_unreachable".to_string(),
-                        "calling_device_head rank is malformed".to_string(),
-                    ))?;
-                (
-                    oid,
-                    hash,
-                    "cloud-head".to_string(),
-                    rank,
-                    ks.device_pseudonym,
-                )
             }
         };
         let staging_dir = kf.data_dir().join("staging").join(&pub_hex);
@@ -10726,7 +10598,6 @@ fn session_mutation(
         SESSION_FORCE_TAKE_OP => state.session_force_take(params),
         SESSION_PARK_REPAIR_OP => state.session_park_repair(params),
         SESSION_FORK_PUBLISH_OP => state.session_fork_publish(params),
-        SESSION_RETIRE_OP => state.session_retire(params),
         _ => Err(("unknown_method".into(), "unknown session mutation".into())),
     }
 }
@@ -10805,8 +10676,7 @@ async fn handle_management_request(
         | SESSION_HANDOFF_OP
         | SESSION_FORCE_TAKE_OP
         | SESSION_PARK_REPAIR_OP
-        | SESSION_FORK_PUBLISH_OP
-        | SESSION_RETIRE_OP => {
+        | SESSION_FORK_PUBLISH_OP => {
             let state = Arc::clone(state);
             let params = request.params.clone();
             let method = request.method.clone();
@@ -11319,11 +11189,6 @@ fn manifest(module_id: &str) -> ModuleManifest {
                     name: SESSION_FORK_PUBLISH_OP.to_string(),
                     kind: ManagementOperationKind::Mutate,
                     description: Some("Publish a forked session under a new session identity.".to_string()),
-                },
-                ManagementOperation {
-                    name: SESSION_RETIRE_OP.to_string(),
-                    kind: ManagementOperationKind::Mutate,
-                    description: Some("Retire a session and release the resources it holds.".to_string()),
                 },
                 ManagementOperation {
                     name: ROOTS_OP.to_string(),

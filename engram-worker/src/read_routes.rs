@@ -26,6 +26,25 @@ pub fn dispatch<B: rows_sql::SqlBackend + 'static>(
         return None;
     }
     let path = req.path();
+    if path.ends_with("/roster") {
+        let roster = match rows.roster() {
+            Ok(roster) => roster,
+            Err(error) => return Some(row_error(error)),
+        };
+        let head = match rows.control_head() {
+            Ok(head) => head,
+            Err(error) => return Some(row_error(error)),
+        };
+        let generation = match rows.registers() {
+            Ok(registers) => registers.account_generation,
+            Err(error) => return Some(row_error(error)),
+        };
+        return Some(Response::from_json(&serde_json::json!({
+            "devices": roster.devices.into_iter().map(|device| hex(&device)).collect::<Vec<_>>(),
+            "head": hex(&head),
+            "generation": generation,
+        })));
+    }
     if !path.ends_with("/chain") && !path.ends_with("/generations") {
         return None;
     }
@@ -130,6 +149,7 @@ fn serve<B: rows_sql::SqlBackend + 'static>(
                     serde_json::json!({
                         "device": hex(&row.device), "rank": row.rank,
                         "manifest_id": hex(&row.manifest_id),
+                        "commit_hash": hex(&row.commit_hash),
                         "state": match row.state {
                             GenerationState::Staged => "staged",
                             GenerationState::Retained => "retained",

@@ -30,27 +30,13 @@ impl DurableObject for EngramSessionDo {
         };
         let now = Date::now().as_millis();
         let sql = self.state.storage().sql();
-        let transaction = self
-            .state
-            .storage()
-            .transaction(move |_txn| async move {
-                let mut rows = SqlSessionRows::new(&sql)
-                    .map_err(|error| Error::RustError(error.to_string()))?;
-                let effects = process_session_request(&rows, request, now)
-                    .map_err(|error| Error::RustError(error.to_string()))?;
-                rows.apply(&effects)
-                    .map_err(|error| Error::RustError(error.to_string()))
-            })
-            .await;
-        match transaction {
-            Ok(()) => {
-                let sql = self.state.storage().sql();
-                let rows = SqlSessionRows::new(&sql)
-                    .map_err(|error| Error::RustError(error.to_string()))?;
-                let status = lease_status(&rows, now, roots_device)
-                    .map_err(|error| Error::RustError(error.to_string()))?;
-                Response::from_json(&status)
-            }
+        let mut rows =
+            SqlSessionRows::new(&sql).map_err(|error| Error::RustError(error.to_string()))?;
+        let result = process_session_request(&rows, request, now)
+            .and_then(|effects| rows.apply(&effects))
+            .and_then(|()| lease_status(&rows, now, roots_device));
+        match result {
+            Ok(status) => Response::from_json(&status),
             Err(error) => Response::error(error.to_string(), 409),
         }
     }

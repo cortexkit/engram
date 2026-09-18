@@ -204,7 +204,7 @@ impl CloudTarget {
             idempotency,
             Self::nonce(),
         );
-        let url = format!("{}/account/{}/auth", self.base_url, hex(&creds.account_id));
+        let url = format!("{}/a/{}/auth", self.base_url, hex(&creds.account_id));
         let response = self
             .client()
             .post(url)
@@ -260,11 +260,7 @@ impl CloudTarget {
 
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&device_seed);
         let device_public = signing_key.verifying_key().to_bytes();
-        let challenge_url = format!(
-            "{}/account/{}/sync-challenge",
-            self.base_url,
-            hex(&account_id)
-        );
+        let challenge_url = format!("{}/a/{}/sync-challenge", self.base_url, hex(&account_id));
         let challenge_response = self
             .client()
             .get(challenge_url)
@@ -286,7 +282,7 @@ impl CloudTarget {
             .map_err(|error| CloudError::Http(error.to_string()))?;
         let ephemeral_public = PublicKey::from(&StaticSecret::from(ephemeral_secret)).to_bytes();
         let request = sign_request(&signing_key, challenge, now_ms(), ephemeral_public);
-        let sync_url = format!("{}/account/{}/sync", self.base_url, hex(&account_id));
+        let sync_url = format!("{}/a/{}/sync", self.base_url, hex(&account_id));
         let response = self
             .client()
             .post(sync_url)
@@ -324,11 +320,11 @@ impl CloudTarget {
         if status != 200 {
             return Err(CloudError::Rejected(status, error_body(response)));
         }
-        let body = response
+        let text = response
             .text()
-            .ok()
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-            .ok_or(CloudError::CloudPlaneVersionMismatch { found: None })?;
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let body: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|_| CloudError::CloudPlaneVersionMismatch { found: None })?;
         let found = body.get("version").and_then(serde_json::Value::as_u64);
         match found {
             Some(version) if version >= MIN_CLOUD_PLANE_VERSION => Ok(version),
@@ -478,7 +474,7 @@ impl CloudTarget {
     }
 
     pub fn get_state(&self, account_id: &[u8; 16]) -> Result<serde_json::Value, CloudError> {
-        let url = format!("{}/account/{}/state", self.base_url, hex(account_id));
+        let url = format!("{}/a/{}/state", self.base_url, hex(account_id));
         let mut request = self.client().get(&url).bearer_auth(self.bearer());
         let pseudonym = self
             .mint_creds
@@ -566,7 +562,7 @@ impl CloudTarget {
         let mut records = Vec::new();
         loop {
             let mut url = format!(
-                "{}/account/{}/chain?from={from_seq}",
+                "{}/a/{}/chain?from={from_seq}",
                 self.base_url,
                 hex(account_id)
             );
@@ -621,6 +617,107 @@ impl CloudTarget {
             match next {
                 Some(next) => cursor = Some(next),
                 None => return Ok(records),
+            }
+        }
+    }
+
+    pub fn get_roster(&self, account_id: &[u8; 16]) -> Result<serde_json::Value, CloudError> {
+        let pseudonym = self
+            .mint_creds
+            .lock()
+            .map_err(|_| CloudError::Http("worker mint credential cache poisoned".into()))?
+            .as_ref()
+            .map(|creds| creds.device_pseudonym)
+            .ok_or_else(|| CloudError::Http("/roster requires minted credentials".into()))?;
+        let response = self
+            .client()
+            .get(format!("{}/a/{}/roster", self.base_url, hex(account_id)))
+            .bearer_auth(self.bearer())
+            .header("x-engram-device-pseudonym", hex(&pseudonym))
+            .send()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(CloudError::Rejected(status, error_body(response)));
+        }
+        let text = response
+            .text()
+            .map_err(|error| CloudError::Http(error.to_string()))?;
+        serde_json::from_str(&text)
+            .map_err(|error| CloudError::Http(format!("bad roster response: {error}")))
+    }
+
+    pub fn get_generations(
+        &self,
+        account_id: &[u8; 16],
+        device: Option<[u8; 16]>,
+        state: Option<&str>,
+    ) -> Result<Vec<serde_json::Value>, CloudError> {
+        let pseudonym = self
+            .mint_creds
+            .lock()
+            .map_err(|_| CloudError::Http("worker mint credential cache poisoned".into()))?
+            .as_ref()
+            .map(|creds| creds.device_pseudonym)
+            .ok_or_else(|| CloudError::Http("/generations requires minted credentials".into()))?;
+        let mut cursor: Option<String> = None;
+        let mut rows = Vec::new();
+        loop {
+            let mut url = format!("{}/a/{}/generations", self.base_url, hex(account_id));
+            let mut separator = '?';
+            if let Some(device) = device {
+                url.push(separator);
+                separator = '&';
+                url.push_str(&format!("device={}", hex(&device)));
+            }
+            if let Some(state) = state {
+                url.push(separator);
+                separator = '&';
+                url.push_str(&format!("state={state}"));
+            }
+            if let Some(cursor) = cursor.as_deref() {
+                url.push(separator);
+                url.push_str(&format!("cursor={cursor}"));
+            }
+            let response = self
+                .client()
+                .get(url)
+                .bearer_auth(self.bearer())
+                .header("x-engram-device-pseudonym", hex(&pseudonym))
+                .send()
+                .map_err(|error| CloudError::Http(error.to_string()))?;
+            let status = response.status().as_u16();
+            if status != 200 {
+                return Err(CloudError::Rejected(status, error_body(response)));
+            }
+            let text = response
+                .text()
+                .map_err(|error| CloudError::Http(error.to_string()))?;
+            let page: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|error| CloudError::Http(format!("bad generations page: {error}")))?;
+            let mut page_rows = page
+                .get("rows")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .ok_or_else(|| CloudError::Http("generations page omitted rows".into()))?;
+            let next = match page.get("next") {
+                Some(serde_json::Value::String(next)) => Some(next.clone()),
+                Some(serde_json::Value::Null) => None,
+                _ => {
+                    return Err(CloudError::Http(
+                        "generations page omitted its opaque next cursor".into(),
+                    ))
+                }
+            };
+            rows.append(&mut page_rows);
+            match next {
+                Some(next) if cursor.as_deref() == Some(next.as_str()) => {
+                    return Err(CloudError::Http(
+                        "generations cursor did not advance".into(),
+                    ));
+                }
+                Some(next) => cursor = Some(next),
+                None => return Ok(rows),
             }
         }
     }
@@ -698,7 +795,7 @@ impl CloudTarget {
     /// admits worker tokens here because the route carries no authority of its
     /// own. `bearer()` still falls back to the JWT when no token is available.
     pub fn purge_execute(&self, account_id: [u8; 16]) -> Result<serde_json::Value, CloudError> {
-        let url = format!("{}/account/{}/purge", self.base_url, hex(&account_id));
+        let url = format!("{}/a/{}/purge", self.base_url, hex(&account_id));
         let response = self
             .client()
             .delete(url)
@@ -717,11 +814,7 @@ impl CloudTarget {
     /// Poll the deletion job. Uses `bearer()` for the same reason as
     /// `purge_execute`: polling spans the whole sweep, which outlives a JWT.
     pub fn purge_status(&self, account_id: [u8; 16]) -> Result<serde_json::Value, CloudError> {
-        let url = format!(
-            "{}/account/{}/purge/status",
-            self.base_url,
-            hex(&account_id)
-        );
+        let url = format!("{}/a/{}/purge/status", self.base_url, hex(&account_id));
         let response = self
             .client()
             .get(url)
@@ -737,44 +830,68 @@ impl CloudTarget {
             .map_err(|e| CloudError::Http(format!("bad purge status response: {e}")))
     }
 
-    /// Append a signed record to the account's control chain (ceremony
-    /// paths: enrollment, revocation, rotation, recovery reset).
-    ///
-    /// SAME PRECONDITION AS `gc_append_control_record`: reconcile the
-    /// persisted head before returning, on every path. Signed requests bind
-    /// the head by equality, so a caller that returns holding the pre-append
-    /// head cannot mint a worker token, and the read that would teach it the
-    /// new head needs a bearer.
-    ///
-    /// The exposure here is genuinely milder than on the scheduled paths, and
-    /// the reason is worth stating so nobody mistakes the two: every caller of
-    /// this function is a human-driven ceremony that already required a live
-    /// account JWT to start, so the credential that breaks the deadlock is
-    /// present by construction and the next operation recovers. The scheduled
-    /// sweeps have no such credential — that is what made the same shape
-    /// unrecoverable there on 2026-07-26. Milder is not absent: if the JWT
-    /// expires before the operator retries, this strands the device too.
     pub fn control_append(
         &self,
         account_id: [u8; 16],
-        signer: &ed25519_dalek::SigningKey,
-        control_head: [u8; 32],
+        _device_key: &ed25519_dalek::SigningKey,
+        _control_head: [u8; 32],
         record_wire: Vec<u8>,
     ) -> Result<serde_json::Value, CloudError> {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        let ctx = OpContext {
-            account_id,
-            control_head,
-            account_generation: self.current_generation(&account_id)?,
-            expiry_do_ms: now_ms + 120_000,
-        };
-        let mut v = [0u8; 24];
-        getrandom::getrandom(&mut v).expect("OS CSPRNG");
-        let body = client_ops::control_append(signer, &ctx, record_wire, v);
-        self.post_family(&account_id, "roster", body)
+        let record = engram_core::control::record_from_bytes(&record_wire)
+            .ok_or_else(|| CloudError::Http("control record is malformed".into()))?;
+        let expected_head = record.parent;
+        let new_head = *blake3::hash(&record_wire).as_bytes();
+        let mut chain = self
+            .get_chain(&account_id, 0)?
+            .into_iter()
+            .map(|wire| {
+                engram_core::control::record_from_bytes(&wire)
+                    .ok_or_else(|| CloudError::Http("cloud chain record is malformed".into()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if chain.last().map(engram_core::control::record_hash) != Some(expected_head)
+            || record.seq != chain.len() as u64
+        {
+            return Err(CloudError::Http(
+                "control append does not extend the current cloud chain".into(),
+            ));
+        }
+        chain.push(record.clone());
+        let projection = engram_core::control::verify_chain(&chain)
+            .map_err(|error| CloudError::Http(format!("projecting control roster: {error:?}")))?;
+        let mut devices: Vec<[u8; 16]> = projection.devices.values().copied().collect();
+        devices.sort_unstable();
+        devices.dedup();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "operation": "control_head_cas",
+            "expected_head": expected_head,
+            "new_head": new_head,
+            "seq": record.seq,
+            "record": record_wire,
+            "devices": devices,
+        }))
+        .map_err(|error| CloudError::Http(error.to_string()))?;
+        let mutation = self.post_family(&account_id, "roster", body);
+        let readback = self.get_chain(&account_id, record.seq);
+        match readback {
+            Ok(wires)
+                if wires.first().is_some_and(|wire| {
+                    wire == &engram_core::control::record_to_bytes(&record)
+                }) =>
+            {
+                Ok(serde_json::json!({ "applied": true }))
+            }
+            Ok(_) if mutation.is_ok() => Err(CloudError::Http(
+                "control append was not confirmed by /chain".into(),
+            )),
+            Ok(_) => Err(mutation.unwrap_err()),
+            Err(readback) => match mutation {
+                Ok(_) => Err(readback),
+                Err(error) => Err(CloudError::Http(format!(
+                    "control append failed ({error:?}) and /chain readback failed ({readback:?})"
+                ))),
+            },
+        }
     }
 
     fn restore_pin_op(
@@ -795,11 +912,7 @@ impl CloudTarget {
             serde_json::to_vec(request).map_err(|error| CloudError::Http(error.to_string()))?;
         let response = self
             .client()
-            .post(format!(
-                "{}/account/{}/restore",
-                self.base_url,
-                hex(&account_id)
-            ))
+            .post(format!("{}/a/{}/restore", self.base_url, hex(&account_id)))
             .bearer_auth(self.bearer())
             .header("content-type", "application/json")
             .header("x-engram-device-pseudonym", hex(&pseudonym))
@@ -903,11 +1016,7 @@ impl CloudTarget {
         let wire = serde_json::to_vec(body).map_err(|error| CloudError::Http(error.to_string()))?;
         let response = self
             .client()
-            .post(format!(
-                "{}/account/{}/session",
-                self.base_url,
-                hex(&account_id)
-            ))
+            .post(format!("{}/a/{}/session", self.base_url, hex(&account_id)))
             .bearer_auth(self.bearer())
             .header("content-type", "application/json")
             .header("x-engram-device-pseudonym", hex(&pseudonym))
@@ -923,119 +1032,6 @@ impl CloudTarget {
             .map_err(|error| CloudError::Http(error.to_string()))?;
         serde_json::from_str(&text)
             .map_err(|error| CloudError::Http(format!("bad session response: {error}")))
-    }
-
-    pub fn session_register(
-        &self,
-        account_id: [u8; 16],
-        wire: Vec<u8>,
-    ) -> Result<serde_json::Value, CloudError> {
-        let url = format!(
-            "{}/account/{}/session-register",
-            self.base_url,
-            hex(&account_id)
-        );
-        let response = self
-            .client()
-            .post(url)
-            .bearer_auth(self.bearer())
-            .body(wire)
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
-        }
-        let text = response.text().unwrap_or_default();
-        serde_json::from_str(&text).map_err(|error| {
-            CloudError::Http(format!("bad session registration response: {error}"))
-        })
-    }
-
-    /// Authorize one exact session operation at the account DO. The bytes
-    /// are returned unchanged as a handle-bound session request.
-    #[allow(dead_code)]
-    pub fn authorize_session_op(
-        &self,
-        account_id: [u8; 16],
-        session_ref: [u8; 16],
-        signed_request_wire: Vec<u8>,
-    ) -> Result<engram_core::cloud::session_gateway::SessionHandle, CloudError> {
-        let url = format!(
-            "{}/account/{}/authorize-session-op?sessionRef={}",
-            self.base_url,
-            hex(&account_id),
-            hex(&session_ref)
-        );
-        let response = self
-            .client()
-            .post(url)
-            .bearer_auth(self.bearer())
-            .body(signed_request_wire)
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
-        }
-        let text = response.text().unwrap_or_default();
-        let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
-            CloudError::Http(format!("bad session authorization response: {error}"))
-        })?;
-        let encoded = value["handle"]
-            .as_str()
-            .ok_or_else(|| CloudError::Http("session authorization has no handle".into()))?;
-        let bytes = hex_decode_public(encoded)
-            .ok_or_else(|| CloudError::Http("session handle is not hex".into()))?;
-        engram_core::cloud::session_gateway::SessionHandle::decode(&bytes)
-            .map_err(|error| CloudError::Http(format!("invalid session handle: {error:?}")))
-    }
-
-    #[allow(dead_code)]
-    pub fn session_op(
-        &self,
-        account_id: [u8; 16],
-        session_ref: [u8; 16],
-        wire: Vec<u8>,
-    ) -> Result<serde_json::Value, CloudError> {
-        let url = format!(
-            "{}/session/{}/{}/op",
-            self.base_url,
-            hex(&account_id),
-            hex(&session_ref)
-        );
-        let response = self
-            .client()
-            .post(url)
-            .bearer_auth(self.bearer())
-            .body(wire)
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
-        }
-        let text = response.text().unwrap_or_default();
-        serde_json::from_str(&text)
-            .map_err(|error| CloudError::Http(format!("bad session response: {error}")))
-    }
-
-    #[allow(dead_code)]
-    pub fn account_state(&self, account_id: [u8; 16]) -> Result<serde_json::Value, CloudError> {
-        let url = format!("{}/account/{}/state", self.base_url, hex(&account_id));
-        let response = self
-            .client()
-            .get(url)
-            .bearer_auth(self.bearer())
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
-        }
-        let text = response.text().unwrap_or_default();
-        serde_json::from_str(&text)
-            .map_err(|error| CloudError::Http(format!("bad account state response: {error}")))
     }
 
     pub fn session_status(
@@ -1073,35 +1069,6 @@ impl CloudTarget {
                 CloudError::Http(format!("session token blob is malformed: {error:?}"))
             })?;
         Ok(serde_json::json!({ "current": hex(&blob.encoded()) }))
-    }
-
-    #[allow(dead_code)]
-    fn session_read(
-        &self,
-        account_id: [u8; 16],
-        session_ref: [u8; 16],
-        suffix: &str,
-    ) -> Result<serde_json::Value, CloudError> {
-        let url = format!(
-            "{}/session/{}/{}/{}",
-            self.base_url,
-            hex(&account_id),
-            hex(&session_ref),
-            suffix
-        );
-        let response = self
-            .client()
-            .get(url)
-            .bearer_auth(self.bearer())
-            .send()
-            .map_err(|error| CloudError::Http(error.to_string()))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Err(CloudError::Rejected(status, error_body(response)));
-        }
-        let text = response.text().unwrap_or_default();
-        serde_json::from_str(&text)
-            .map_err(|error| CloudError::Http(format!("bad session read response: {error}")))
     }
 
     /// GET one object's wire bytes (restore path). 404 → None so the
@@ -1357,11 +1324,20 @@ impl CloudTarget {
         family: &str,
         body: Vec<u8>,
     ) -> Result<serde_json::Value, CloudError> {
-        let url = format!("{}/account/{}/{family}", self.base_url, hex(account_id));
+        let url = format!("{}/a/{}/{family}", self.base_url, hex(account_id));
+        let pseudonym = self
+            .mint_creds
+            .lock()
+            .map_err(|_| CloudError::Http("worker mint credential cache poisoned".into()))?
+            .as_ref()
+            .map(|creds| creds.device_pseudonym)
+            .ok_or_else(|| CloudError::Http("device route requires minted credentials".into()))?;
         let response = self
             .client()
             .post(url)
             .bearer_auth(self.bearer())
+            .header("content-type", "application/json")
+            .header("x-engram-device-pseudonym", hex(&pseudonym))
             .body(body)
             .send()
             .map_err(|error| CloudError::Http(error.to_string()))?;
@@ -1384,7 +1360,7 @@ impl CloudTarget {
         body: Vec<u8>,
         attestation: Option<&str>,
     ) -> Result<serde_json::Value, CloudError> {
-        let url = format!("{}/account/{}/{family}", self.base_url, hex(account_id));
+        let url = format!("{}/a/{}/{family}", self.base_url, hex(account_id));
         let mut request = self.client().post(url).bearer_auth(&self.jwt).body(body);
         if let Some(attestation) = attestation {
             request = request.header("x-engram-enable-attestation", attestation);
@@ -1555,7 +1531,7 @@ impl CloudTarget {
         claims.push(manifest_claim);
 
         let post_publish = |request: PublishRequest| -> Result<PublishRouteReply, CloudError> {
-            let url = format!("{}/account/{}/publish", self.base_url, hex(&p.account_id));
+            let url = format!("{}/a/{}/publish", self.base_url, hex(&p.account_id));
             let response = self
                 .client()
                 .post(url)
@@ -1831,7 +1807,7 @@ impl CloudTarget {
             ))),
             Err(error) => Some(error),
         };
-        let state_url = format!("{}/account/{}/state", self.base_url, hex(&p.account_id));
+        let state_url = format!("{}/a/{}/state", self.base_url, hex(&p.account_id));
         let state_response = match self
             .client()
             .get(state_url)
@@ -1929,7 +1905,7 @@ impl CloudTarget {
                 ))
             }
         };
-        let control_head = *blake3::hash(&genesis_wire).as_bytes();
+        let control_head = engram_core::control::record_hash(&record);
         let body = serde_json::to_vec(&serde_json::json!({
             "operation": "genesis_create",
             "account_generation": 0,

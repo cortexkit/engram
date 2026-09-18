@@ -47,6 +47,9 @@ fn deleted_symbols() -> Vec<String> {
         joined(&["manifestReference", "Budget"]),
         joined(&["manifest_", "references"]),
         joined(&["manifest_entry_", "references_json"]),
+        joined(&["object_", "reserve"]),
+        joined(&["manifest_head_", "cas"]),
+        joined(&["journal_intent_", "append"]),
     ]
 }
 
@@ -125,7 +128,11 @@ fn integrated_tree_contains_no_deleted_v2_symbols() {
             continue;
         }
 
-        let bytes = std::fs::read(repository_root.join(relative))
+        let path = repository_root.join(relative);
+        if !path.exists() {
+            continue;
+        }
+        let bytes = std::fs::read(&path)
             .unwrap_or_else(|error| panic!("read {}: {error}", relative.display()));
         let Ok(source) = std::str::from_utf8(&bytes) else {
             continue;

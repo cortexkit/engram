@@ -6085,6 +6085,8 @@ mod tests {
             code_hash: [0xC1; 32],
             key_epoch: row.new_epoch,
             derivation_seed: Some(row.derivation_seed),
+            reset_record: None,
+            rekey_record: None,
         })
         .unwrap();
         assert_eq!(

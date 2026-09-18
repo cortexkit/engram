@@ -481,7 +481,7 @@ fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRout
         (Method::Get, [".well-known", "jwks.json"]) => EdgeRoute::Jwks,
         (
             Method::Get,
-            ["a", account_id, route @ ("state" | "chain" | "generations" | "sync-challenge")],
+            ["a", account_id, route @ ("state" | "roster" | "chain" | "generations" | "sync-challenge")],
         ) => EdgeRoute::AccountDo {
             account_id,
             route,
@@ -521,7 +521,10 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
 
     match classify_edge_route(&req.method(), &segments) {
-        EdgeRoute::Health => Response::ok("engram-worker ok"),
+        EdgeRoute::Health => Response::from_json(&serde_json::json!({
+            "status": "ok",
+            "version": 2,
+        })),
         EdgeRoute::Jwks => match auth::jwks_json(&env) {
             Ok(body) => Response::from_json(&serde_json::from_str::<serde_json::Value>(&body)?),
             Err(why) => {
