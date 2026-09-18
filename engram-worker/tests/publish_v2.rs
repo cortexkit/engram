@@ -1549,8 +1549,8 @@ fn declaration_blob_is_immutable_and_explicitly_removed_in_both_stores() {
             closure: vec![],
             support: vec![],
         };
-        assert!(rows
-            .apply(&[
+        assert_eq!(
+            rows.apply(&[
                 Effect::UpdateRegisters(Registers {
                     used_bytes: 42,
                     ..Registers::default()
@@ -1559,8 +1559,9 @@ fn declaration_blob_is_immutable_and_explicitly_removed_in_both_stores() {
                     pub_id,
                     declaration: replacement
                 },
-            ])
-            .is_err());
+            ]),
+            Err(RowsError::Conflict("publication_declaration_exists".into()))
+        );
         assert_eq!(rows.registers().unwrap().used_bytes, 0);
         assert_eq!(
             rows.publication_declaration(&pub_id).unwrap(),

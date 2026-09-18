@@ -1534,7 +1534,7 @@ impl<B: SqlBackend> SqlRows<B> {
             Effect::UpsertHead(row) => ("INSERT OR REPLACE INTO v2_heads (device,rank,manifest_id,head_hash) VALUES (?,?,?,?)", vec![SqlParam::Blob(row.device.to_vec()), SqlParam::Integer(row.rank as i64), SqlParam::Blob(row.manifest_id.to_vec()), SqlParam::Blob(row.head_hash.to_vec())]),
             Effect::InsertJournal(row) => ("INSERT OR REPLACE INTO v2_journal (device,seq,object_id,kind,body_hash) VALUES (?,?,?,?,?)", vec![SqlParam::Blob(row.device.to_vec()), SqlParam::Integer(row.seq as i64), SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.kind as i64), SqlParam::Blob(row.body_hash.to_vec())]),
             Effect::InsertPublicationDeclaration { pub_id, declaration } => (
-                "INSERT INTO v2_publication_declarations (pub_id,declaration) VALUES (?,?)",
+                "INSERT OR IGNORE INTO v2_publication_declarations (pub_id,declaration) VALUES (?,?)",
                 vec![SqlParam::Blob(pub_id.to_vec()), SqlParam::Text(serde_json::to_string(declaration).map_err(|e| RowsError::InvalidInput(e.to_string()))?)],
             ),
             Effect::DeletePublicationDeclaration(id) => ("DELETE FROM v2_publication_declarations WHERE pub_id=?", vec![SqlParam::Blob(id.to_vec())]),
@@ -1557,10 +1557,14 @@ impl<B: SqlBackend> SqlRows<B> {
             Effect::SetTask(row) => ("INSERT OR REPLACE INTO v2_tasks (kind,cursor,deadline) VALUES (?,?,?)", vec![SqlParam::Integer(task_kind_code(row.kind)), row.cursor.clone().map_or(SqlParam::Null, SqlParam::Text), SqlParam::Integer(row.deadline as i64)]),
             Effect::ClearTask(kind) => ("DELETE FROM v2_tasks WHERE kind=?", vec![SqlParam::Integer(task_kind_code(*kind))]),
         };
-        self.counting
+        let written = self
+            .counting
             .exec_direct(sql, &params)
-            .map(|_| ())
-            .map_err(RowsError::Storage)
+            .map_err(RowsError::Storage)?;
+        if matches!(effect, Effect::InsertPublicationDeclaration { .. }) && written == 0 {
+            return Err(RowsError::Conflict("publication_declaration_exists".into()));
+        }
+        Ok(())
     }
 }
 
