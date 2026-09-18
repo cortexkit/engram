@@ -42,7 +42,7 @@ async fn apply_effects<B: rows_sql::SqlBackend + 'static>(
             })
             .await;
         let captured = outcome.borrow_mut().take();
-        return captured.unwrap_or_else(|| {
+        captured.unwrap_or_else(|| {
             Err(rows_sql::RowsError::Storage(
                 transaction
                     .err()
