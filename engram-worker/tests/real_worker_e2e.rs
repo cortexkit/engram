@@ -4,17 +4,100 @@ mod real_worker;
 
 use ed25519_dalek::SigningKey;
 use engram_core::client_ops::{
-    PublicationDeclaration, PublicationDisposition, PublicationEntry, PublicationRecord,
-    PublicationSupport, PublishClaim, PublishRequest,
+    PublicationDeclaration, PublicationDisposition, PublicationEntry, PublicationSupport,
+    PublishClaim, PublishRequest,
 };
 use engram_core::envelope::{self, Encoding, ObjectContext, ObjectType};
 use libtest_mimic::{Arguments, Failed, Trial};
 use real_worker::{runtime_availability, RuntimeAvailability, V2Credential, WorkerHarness};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
 type Scenario = fn(&Mutex<WorkerHarness>) -> Result<(), String>;
+
+const ROUTE_TRIALS: &[(&str, Scenario, &[&str])] = &[
+    (
+        "lifecycle_write_is_observed_by_state_and_has_bidirectional_fences",
+        lifecycle_write_is_observed_by_state_and_has_bidirectional_fences,
+        &["lifecycle", "state"],
+    ),
+    (
+        "roster_write_is_observed_by_chain_and_has_bidirectional_fences",
+        roster_write_is_observed_by_chain_and_has_bidirectional_fences,
+        &["roster", "chain"],
+    ),
+    (
+        "restore_write_is_observed_by_renew_and_has_bidirectional_fences",
+        restore_write_is_observed_by_renew_and_has_bidirectional_fences,
+        &["restore"],
+    ),
+    (
+        "auth_nonce_write_is_observed_by_replay_and_bearers_are_refused",
+        auth_nonce_write_is_observed_by_replay_and_bearers_are_refused,
+        &["auth"],
+    ),
+    (
+        "put_object_write_is_observed_by_get_and_has_bidirectional_fences",
+        put_object_write_is_observed_by_get_and_has_bidirectional_fences,
+        &["object"],
+    ),
+    (
+        "purge_write_is_observed_by_object_absence_and_has_bidirectional_fences",
+        purge_write_is_observed_by_object_absence_and_has_bidirectional_fences,
+        &["purge"],
+    ),
+    (
+        "wrapper_write_is_observed_by_get_and_has_bidirectional_fences",
+        wrapper_write_is_observed_by_get_and_has_bidirectional_fences,
+        &["wrapper"],
+    ),
+    (
+        "sync_write_is_observed_by_challenge_replay",
+        sync_write_is_observed_by_challenge_replay,
+        &["sync"],
+    ),
+    (
+        "reclamation_write_is_observed_by_delete_claim",
+        reclamation_write_is_observed_by_delete_claim,
+        &["reclamation"],
+    ),
+    (
+        "a1_grading_at_scale_and_size_invariance",
+        a1_grading_at_scale_and_size_invariance,
+        &["publish", "session", "generations"],
+    ),
+    (
+        "write_once_content_binding_refuses_changed_bytes_and_accepts_identical_retry",
+        write_once_content_binding_refuses_changed_bytes_and_accepts_identical_retry,
+        &["object", "publish"],
+    ),
+    (
+        "canonical_object_ids_refuse_uppercase_and_lowercase_round_trip_exact_bytes",
+        canonical_object_ids_refuse_uppercase_and_lowercase_round_trip_exact_bytes,
+        &["object"],
+    ),
+    (
+        "expired_unfinalized_reservation_removes_bytes_and_refuses_late_put",
+        expired_unfinalized_reservation_removes_bytes_and_refuses_late_put,
+        &["publish", "object"],
+    ),
+    (
+        "edge_forwards_the_enable_attestation_header_to_the_account_do",
+        edge_forwards_the_enable_attestation_header_to_the_account_do,
+        &["lifecycle"],
+    ),
+    (
+        "stale_roster_projection_rebuilds_before_rekeyed_device_auth",
+        stale_roster_projection_rebuilds_before_rekeyed_device_auth,
+        &["roster", "auth"],
+    ),
+    (
+        "device_auth_cold_backfill_does_not_hydrate_populated_objects",
+        device_auth_cold_backfill_does_not_hydrate_populated_objects,
+        &["auth"],
+    ),
+];
 
 enum SuiteFixture {
     Available(Box<Mutex<WorkerHarness>>),
@@ -56,7 +139,7 @@ fn main() -> ExitCode {
             )),
         },
     });
-    let trials = vec![
+    let mut trials = vec![
         trial(
             "required_runtime_mode_missing_exits_nonzero",
             Arc::clone(&fixture),
@@ -73,73 +156,22 @@ fn main() -> ExitCode {
             negative_trial_forced_restart_fails_with_nonce_mismatch,
         ),
         trial(
-            "write_once_content_binding_refuses_changed_bytes_and_accepts_identical_retry",
+            "a2a_local_row_proxy_gate_at_scale",
             Arc::clone(&fixture),
-            write_once_content_binding_refuses_changed_bytes_and_accepts_identical_retry,
+            a2a_local_row_proxy_gate_at_scale,
         ),
         trial(
-            "canonical_object_ids_refuse_uppercase_and_lowercase_round_trip_exact_bytes",
+            "enumerated_op_coverage_check",
             Arc::clone(&fixture),
-            canonical_object_ids_refuse_uppercase_and_lowercase_round_trip_exact_bytes,
-        ),
-        trial(
-            "expired_unfinalized_reservation_removes_bytes_and_refuses_late_put",
-            Arc::clone(&fixture),
-            expired_unfinalized_reservation_removes_bytes_and_refuses_late_put,
-        ),
-        trial(
-            "edge_forwards_the_enable_attestation_header_to_the_account_do",
-            Arc::clone(&fixture),
-            edge_forwards_the_enable_attestation_header_to_the_account_do,
-        ),
-        trial(
-            "auth_nonce_write_is_observed_by_replay_and_bearers_are_refused",
-            Arc::clone(&fixture),
-            auth_nonce_write_is_observed_by_replay_and_bearers_are_refused,
-        ),
-        trial(
-            "stale_roster_projection_rebuilds_before_rekeyed_device_auth",
-            Arc::clone(&fixture),
-            stale_roster_projection_rebuilds_before_rekeyed_device_auth,
-        ),
-        trial(
-            "device_auth_cold_backfill_does_not_hydrate_populated_objects",
-            Arc::clone(&fixture),
-            device_auth_cold_backfill_does_not_hydrate_populated_objects,
-        ),
-        trial(
-            "restore_write_is_observed_by_renew_and_has_bidirectional_fences",
-            Arc::clone(&fixture),
-            restore_write_is_observed_by_renew_and_has_bidirectional_fences,
-        ),
-        trial(
-            "put_object_write_is_observed_by_get_and_has_bidirectional_fences",
-            Arc::clone(&fixture),
-            put_object_write_is_observed_by_get_and_has_bidirectional_fences,
-        ),
-        trial(
-            "purge_write_is_observed_by_object_absence_and_has_bidirectional_fences",
-            Arc::clone(&fixture),
-            purge_write_is_observed_by_object_absence_and_has_bidirectional_fences,
-        ),
-        trial(
-            "wrapper_write_is_observed_by_get_and_has_bidirectional_fences",
-            Arc::clone(&fixture),
-            wrapper_write_is_observed_by_get_and_has_bidirectional_fences,
-        ),
-        trial(
-            "lifecycle_write_is_observed_by_state_and_has_bidirectional_fences",
-            Arc::clone(&fixture),
-            lifecycle_write_is_observed_by_state_and_has_bidirectional_fences,
-        ),
-        trial(
-            "roster_write_is_observed_by_chain_and_has_bidirectional_fences",
-            Arc::clone(&fixture),
-            roster_write_is_observed_by_chain_and_has_bidirectional_fences,
+            enumerated_op_coverage_check,
         ),
     ];
-    let conclusion = libtest_mimic::run(&arguments, trials);
-    conclusion.exit_code()
+    trials.extend(
+        ROUTE_TRIALS
+            .iter()
+            .map(|(name, scenario, _)| trial(name, Arc::clone(&fixture), *scenario)),
+    );
+    libtest_mimic::run(&arguments, trials).exit_code()
 }
 
 fn trial(name: &'static str, fixture: Arc<SuiteFixture>, scenario: Scenario) -> Trial {
@@ -208,6 +240,18 @@ impl V2Account {
         rank: u64,
         expected_manifest_id: Option<[u8; 16]>,
     ) -> Result<[u8; 16], String> {
+        self.publish_skipped_batch(rank, expected_manifest_id, 1)
+    }
+
+    fn publish_skipped_batch(
+        &mut self,
+        rank: u64,
+        expected_manifest_id: Option<[u8; 16]>,
+        entry_count: usize,
+    ) -> Result<[u8; 16], String> {
+        if entry_count == 0 || entry_count > 4_096 {
+            return Err("scale publication batch is outside the roster bound".into());
+        }
         let marker = u8::try_from(rank).map_err(|_| "rank fixture overflow".to_string())?;
         let pub_id = [marker.wrapping_add(0x90); 16];
         let manifest_id = [marker.wrapping_add(0xa0); 16];
@@ -230,11 +274,18 @@ impl V2Account {
         )?;
         assert_status(stored.status, 200, "generation manifest PUT")?;
         let declaration = PublicationDeclaration {
-            entries: vec![PublicationEntry {
-                entry_pseudonym: [marker.wrapping_add(0xc0); 16],
-                disposition: PublicationDisposition::Skipped("scale fixture".into()),
-                object_count: 0,
-            }],
+            entries: (0..entry_count)
+                .map(|index| {
+                    let mut entry_pseudonym = [0u8; 16];
+                    entry_pseudonym[..8].copy_from_slice(&rank.to_le_bytes());
+                    entry_pseudonym[8..].copy_from_slice(&(index as u64).to_le_bytes());
+                    PublicationEntry {
+                        entry_pseudonym,
+                        disposition: PublicationDisposition::Skipped("scale fixture".into()),
+                        object_count: 0,
+                    }
+                })
+                .collect(),
             closure: Vec::new(),
             support: Vec::new(),
         };
@@ -249,12 +300,18 @@ impl V2Account {
             head_hash,
         })?;
         assert_status(begun.status, 200, "generation begin")?;
-        let paged = self.publish(&PublishRequest::HeadCasPage {
-            pub_id,
-            cursor: 0,
-            records: declaration.page(0).map_err(str::to_owned)?,
-        })?;
-        assert_status(paged.status, 200, "generation declaration page")?;
+        let mut cursor = 0u64;
+        while cursor < declaration.len() as u64 {
+            let records = declaration.page(cursor).map_err(str::to_owned)?;
+            let page_len = records.len() as u64;
+            let paged = self.publish(&PublishRequest::HeadCasPage {
+                pub_id,
+                cursor,
+                records,
+            })?;
+            assert_status(paged.status, 200, "generation declaration page")?;
+            cursor = cursor.saturating_add(page_len);
+        }
         let committed = self.publish(&PublishRequest::HeadCasCommit {
             pub_id,
             device: self.pseudonym,
@@ -264,6 +321,94 @@ impl V2Account {
         })?;
         assert_status(committed.status, 200, "generation commit")?;
         Ok(manifest_id)
+    }
+
+    fn publish_captured_generation(
+        &mut self,
+        rank: u64,
+        expected_manifest_id: Option<[u8; 16]>,
+        marker: u8,
+    ) -> Result<([u8; 16], [u8; 16], [u8; 16]), String> {
+        let pub_id = [marker; 16];
+        let manifest_id = [marker.wrapping_add(1); 16];
+        let object_id = [marker.wrapping_add(2); 16];
+        let entry = [marker.wrapping_add(3); 16];
+        let manifest = object_wire(
+            self.id,
+            manifest_id,
+            marker.wrapping_add(4),
+            ObjectType::Manifest,
+        );
+        let object = object_wire(
+            self.id,
+            object_id,
+            marker.wrapping_add(5),
+            ObjectType::Chunk,
+        );
+        self.reserve_and_claim(
+            pub_id,
+            now_ms().saturating_add(600_000),
+            vec![
+                claim_for(manifest_id, ObjectType::Manifest, &manifest),
+                claim_for(object_id, ObjectType::Chunk, &object),
+            ],
+        )?;
+        for (id, wire) in [(manifest_id, &manifest), (object_id, &object)] {
+            let stored =
+                self.client
+                    .put_object(&real_worker::hex(&id), wire, 1, Some((pub_id, 0)))?;
+            assert_status(stored.status, 200, "captured generation object PUT")?;
+        }
+        let declaration = PublicationDeclaration {
+            entries: vec![PublicationEntry {
+                entry_pseudonym: entry,
+                disposition: PublicationDisposition::Captured,
+                object_count: 1,
+            }],
+            closure: vec![claim_for(object_id, ObjectType::Chunk, &object)],
+            support: vec![PublicationSupport {
+                entry_pseudonym: entry,
+                object_id,
+            }],
+        };
+        let head_hash = [marker.wrapping_add(6); 32];
+        assert_status(
+            self.publish(&PublishRequest::HeadCasBegin {
+                declaration: declaration.clone(),
+                pub_id,
+                device: self.pseudonym,
+                rank,
+                manifest_id,
+                expected_manifest_id,
+                head_hash,
+            })?
+            .status,
+            200,
+            "captured generation begin",
+        )?;
+        assert_status(
+            self.publish(&PublishRequest::HeadCasPage {
+                pub_id,
+                cursor: 0,
+                records: declaration.page(0).map_err(str::to_owned)?,
+            })?
+            .status,
+            200,
+            "captured generation page",
+        )?;
+        assert_status(
+            self.publish(&PublishRequest::HeadCasCommit {
+                pub_id,
+                device: self.pseudonym,
+                rank,
+                manifest_id,
+                head_hash,
+            })?
+            .status,
+            200,
+            "captured generation commit",
+        )?;
+        Ok((manifest_id, entry, object_id))
     }
 
     fn reserve_and_claim(
@@ -924,6 +1069,366 @@ fn wrapper_write_is_observed_by_get_and_has_bidirectional_fences(
         .get_wrapper(&locator, V2Credential::AccountJwt)?;
     assert_status(observed.status, 200, "wrapper GET observes PUT")?;
     assert_equal(observed.body, wire, "wrapper GET exact bytes")
+}
+
+fn perform_sync(account: &mut V2Account) -> Result<real_worker::HttpResponse, String> {
+    let device_public = account.device.verifying_key().to_bytes();
+    let challenge_response = account.client.get_v2_with_header(
+        account.id,
+        "sync-challenge",
+        V2Credential::None,
+        "x-engram-device-key",
+        &real_worker::hex(&device_public),
+    )?;
+    assert_status(challenge_response.status, 200, "sync challenge")?;
+    let challenge: engram_core::cloud::sync::SyncChallenge =
+        serde_json::from_slice(&challenge_response.body).map_err(|error| error.to_string())?;
+    let request =
+        engram_core::cloud::sync::sign_request(&account.device, challenge, now_ms(), [0xa5; 32]);
+    account.client.post_v2(
+        account.id,
+        "sync",
+        &serde_json::to_value(request).map_err(|error| error.to_string())?,
+        V2Credential::None,
+    )
+}
+
+fn sync_write_is_observed_by_challenge_replay(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut account = V2Account::create(&harness, 0x63, 1_000_000)?;
+    let first = perform_sync(&mut account)?;
+    assert_status(first.status, 200, "signed sync")?;
+    let replay = perform_sync(&mut account)?;
+    assert_status(replay.status, 200, "fresh sync after nonce write")
+}
+
+fn reclamation_write_is_observed_by_delete_claim(
+    harness: &Mutex<WorkerHarness>,
+) -> Result<(), String> {
+    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut account = V2Account::create(&harness, 0x64, 1_000_000)?;
+    let (_, entry, object_id) = account.publish_captured_generation(1, None, 0xa6)?;
+    let now = now_ms().saturating_add(400_000);
+    let demote = serde_json::json!({
+        "operation": "demote",
+        "device": account.pseudonym,
+        "rank": 1,
+        "entry": entry,
+        "now_ms": now,
+    });
+    let denied =
+        account
+            .client
+            .post_v2(account.id, "reclamation", &demote, V2Credential::AccountJwt)?;
+    assert_status(denied.status, 403, "account JWT reclamation denial")?;
+    let demoted = account.client.post_v2(
+        account.id,
+        "reclamation",
+        &demote,
+        V2Credential::WorkerToken,
+    )?;
+    assert_status(demoted.status, 200, "entry demotion")?;
+    let claimed = account.client.post_v2(
+        account.id,
+        "reclamation",
+        &serde_json::json!({
+            "operation": "delete_claim",
+            "object_id": object_id,
+            "now_ms": now.saturating_add(400_000),
+        }),
+        V2Credential::WorkerToken,
+    )?;
+    assert_status(claimed.status, 200, "delete claim observes demotion")
+}
+
+fn populate_v2_entries(account: &mut V2Account, total: usize) -> Result<(), String> {
+    const GENERATIONS: usize = 13;
+    if total < GENERATIONS || total > GENERATIONS * 4_096 {
+        return Err("scale fixture is outside the thirteen-generation envelope".into());
+    }
+    let base = total / GENERATIONS;
+    let remainder = total % GENERATIONS;
+    let mut expected = None;
+    for generation in 0..GENERATIONS {
+        let batch = base + usize::from(generation < remainder);
+        let rank = generation as u64 + 1;
+        expected = Some(account.publish_skipped_batch(rank, expected, batch)?);
+    }
+    Ok(())
+}
+
+fn require_counters(
+    response: &real_worker::HttpResponse,
+    label: &str,
+) -> Result<real_worker::ResponseRowCounters, String> {
+    response
+        .row_counters()
+        .ok_or_else(|| format!("{label}: missing row counters"))
+}
+
+fn grade_row_families(
+    account: &mut V2Account,
+) -> Result<BTreeMap<&'static str, real_worker::ResponseRowCounters>, String> {
+    let mut graded = BTreeMap::new();
+    let state = account.client.state(account.id)?;
+    graded.insert("state", require_counters(&state, "state")?);
+
+    let lifecycle = account.client.post_v2(
+        account.id,
+        "lifecycle",
+        &serde_json::json!({"operation": "quota_set", "quota_bytes": 2_000_000}),
+        V2Credential::AccountJwt,
+    )?;
+    assert_status(lifecycle.status, 200, "graded lifecycle")?;
+    graded.insert("lifecycle", require_counters(&lifecycle, "lifecycle")?);
+
+    let pin_id = [0xeeu8; 16];
+    let pin = account.client.post_v2(
+        account.id,
+        "restore",
+        &serde_json::json!({
+            "operation": "pin_set",
+            "pin_id": pin_id,
+            "device": account.pseudonym,
+            "rank": 1,
+            "expires_at": now_ms().saturating_add(600_000),
+        }),
+        V2Credential::WorkerToken,
+    )?;
+    assert_status(pin.status, 200, "graded restore")?;
+    graded.insert("restore", require_counters(&pin, "restore")?);
+
+    let record = format!("scale-roster-{}", real_worker::hex(&account.id)).into_bytes();
+    let new_head = *blake3::hash(&record).as_bytes();
+    let roster = account.client.post_v2(
+        account.id,
+        "roster",
+        &serde_json::json!({
+            "operation": "control_head_cas",
+            "expected_head": account.control_head,
+            "new_head": new_head,
+            "seq": 1,
+            "record": record,
+            "devices": [account.pseudonym],
+        }),
+        V2Credential::WorkerToken,
+    )?;
+    assert_status(roster.status, 200, "graded roster")?;
+    graded.insert("roster", require_counters(&roster, "roster")?);
+    account.control_head = new_head;
+
+    let chain = account
+        .client
+        .get_v2(account.id, "chain?from=0", V2Credential::WorkerToken)?;
+    assert_status(chain.status, 200, "graded chain")?;
+    graded.insert("chain", require_counters(&chain, "chain")?);
+    let generations =
+        account
+            .client
+            .get_v2(account.id, "generations", V2Credential::WorkerToken)?;
+    assert_status(generations.status, 200, "graded generations")?;
+    graded.insert(
+        "generations",
+        require_counters(&generations, "generations")?,
+    );
+
+    let device = account.device.clone();
+    let request = device_auth_request(account, &device, new_head, 0xe1);
+    let auth = account.client.post_device_auth(account.id, request)?;
+    assert_status(auth.status, 200, "graded auth")?;
+    graded.insert("auth", require_counters(&auth, "auth")?);
+
+    let object_id = [account.id[0].wrapping_add(1); 16];
+    let wire_b3 = [account.id[0].wrapping_add(2); 32];
+    let session_ref = [account.id[0].wrapping_add(3); 16];
+    let session = account.client.post_v2(
+        account.id,
+        "session",
+        &serde_json::json!({
+            "operation": "session_claim_batch",
+            "claim": {
+                "object_id": object_id,
+                "object_type": ObjectType::Token as u8,
+                "state": "Claimed",
+                "wire_len": 1,
+                "wire_b3": wire_b3,
+                "upload_seq": 0,
+                "refcount": 0,
+                "unreferenced_since": null,
+                "session_provenance": {
+                    "session_ref": session_ref,
+                    "claim_seq": 1,
+                    "first_seq": 0,
+                    "last_seq": 0,
+                    "account_generation": 1,
+                    "key_epoch": 0
+                },
+                "claim_expiry": now_ms().saturating_add(600_000)
+            }
+        }),
+        V2Credential::WorkerToken,
+    )?;
+    assert_status(session.status, 200, "graded session")?;
+    graded.insert("session", require_counters(&session, "session")?);
+
+    let sync = perform_sync(account)?;
+    assert_status(sync.status, 200, "graded sync")?;
+    graded.insert("sync", require_counters(&sync, "sync")?);
+
+    let reclamation = account.client.post_v2(
+        account.id,
+        "reclamation",
+        &serde_json::json!({"operation": "reconstruction_unfreeze"}),
+        V2Credential::WorkerToken,
+    )?;
+    assert_status(
+        reclamation.status,
+        200,
+        &format!("graded reclamation: {}", reclamation.text()),
+    )?;
+    graded.insert(
+        "reclamation",
+        require_counters(&reclamation, "reclamation")?,
+    );
+
+    let publish = account.publish(&PublishRequest::Reserve {
+        pub_id: [0xf0; 16],
+        bytes: 0,
+        expires_at: now_ms().saturating_add(600_000),
+    })?;
+    assert_status(publish.status, 200, "graded publish")?;
+    graded.insert("publish", require_counters(&publish, "publish")?);
+
+    let object_id = [0xf1; 16];
+    let pub_id = [0xf2; 16];
+    let object = object_wire(account.id, object_id, 0xf3, ObjectType::Chunk);
+    account.reserve_and_claim(
+        pub_id,
+        now_ms().saturating_add(600_000),
+        vec![claim_for(object_id, ObjectType::Chunk, &object)],
+    )?;
+    let put =
+        account
+            .client
+            .put_object(&real_worker::hex(&object_id), &object, 1, Some((pub_id, 0)))?;
+    assert_status(put.status, 200, "graded object PUT")?;
+    graded.insert("object", require_counters(&put, "object")?);
+
+    let locator = [0xf4; 32];
+    let mut wrapper = vec![0xf5; 96];
+    wrapper[..4].copy_from_slice(b"ENGW");
+    let wrapper_put = account
+        .client
+        .put_wrapper(&locator, &wrapper, V2Credential::AccountJwt)?;
+    assert_status(wrapper_put.status, 200, "graded wrapper")?;
+    graded.insert("wrapper", require_counters(&wrapper_put, "wrapper")?);
+
+    let purge_request = account.client.post_v2(
+        account.id,
+        "lifecycle",
+        &serde_json::json!({"operation": "purge_request"}),
+        V2Credential::AccountJwt,
+    )?;
+    assert_status(purge_request.status, 200, "graded purge request")?;
+    let purge = account
+        .client
+        .delete_v2(account.id, "purge", V2Credential::WorkerToken)?;
+    assert_status(purge.status, 200, "graded purge execution")?;
+    graded.insert("purge", require_counters(&purge, "purge")?);
+    Ok(graded)
+}
+
+fn a1_grading_at_scale_and_size_invariance(harness: &Mutex<WorkerHarness>) -> Result<(), String> {
+    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut small = V2Account::create(&harness, 0x60, 2_000_000)?;
+    let mut large = V2Account::create(&harness, 0x61, 2_000_000)?;
+    populate_v2_entries(&mut small, 5_000)?;
+    populate_v2_entries(&mut large, 50_000)?;
+    let small_grades = grade_row_families(&mut small)?;
+    let large_grades = grade_row_families(&mut large)?;
+    for (family, small_counter) in &small_grades {
+        let large_counter = large_grades
+            .get(family)
+            .ok_or_else(|| format!("missing 50k grade for {family}"))?;
+        assert_equal(
+            large_counter.rows_read,
+            small_counter.rows_read,
+            &format!("{family} rows-read size invariance"),
+        )?;
+        assert_equal(
+            large_counter.rows_written,
+            small_counter.rows_written,
+            &format!("{family} rows-written size invariance"),
+        )?;
+        let diff = large_counter
+            .peak_rows_materialised
+            .abs_diff(small_counter.peak_rows_materialised);
+        let allowed = 2u64.max(small_counter.peak_rows_materialised / 10);
+        if diff > allowed {
+            return Err(format!(
+                "{family} materialisation peak differs by {diff}, allowed {allowed}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn a2a_local_row_proxy_gate_at_scale(harness: &Mutex<WorkerHarness>) -> Result<(), String> {
+    let harness = harness.lock().map_err(|_| "harness lock poisoned")?;
+    let mut account = V2Account::create(&harness, 0x62, 2_000_000)?;
+    populate_v2_entries(&mut account, 50_000)?;
+    let response = account.client.state(account.id)?;
+    assert_status(response.status, 200, "A2a 50k state")?;
+    let counters = require_counters(&response, "A2a 50k state")?;
+    if counters.rows_read == 0 || counters.rows_read > 256 {
+        return Err(format!(
+            "A2a 50k row proxy read {} rows; expected 1..=256",
+            counters.rows_read
+        ));
+    }
+    let sampler = account.client.state(account.id)?;
+    let sampled = require_counters(&sampler, "A2a sampler")?;
+    assert_equal(
+        counters.instance_nonce,
+        sampled.instance_nonce,
+        "A2a sampler instance nonce",
+    )?;
+    assert_equal(sampled.residual_live_rows, 0, "A2a residual rows")
+}
+
+fn enumerated_op_coverage_check(_harness: &Mutex<WorkerHarness>) -> Result<(), String> {
+    let expected = BTreeSet::from([
+        "lifecycle",
+        "roster",
+        "restore",
+        "auth",
+        "session",
+        "state",
+        "chain",
+        "generations",
+        "publish",
+        "object",
+        "purge",
+        "wrapper",
+        "sync",
+        "reclamation",
+    ]);
+    let covered = ROUTE_TRIALS
+        .iter()
+        .flat_map(|(_, _, families)| families.iter().copied())
+        .collect::<BTreeSet<_>>();
+    assert_equal(covered, expected, "v2 route-family trial coverage")?;
+    let names = ROUTE_TRIALS
+        .iter()
+        .map(|(name, _, _)| *name)
+        .collect::<BTreeSet<_>>();
+    assert_equal(
+        names.len(),
+        ROUTE_TRIALS.len(),
+        "route trial names are unique",
+    )
 }
 
 fn assert_bounded(

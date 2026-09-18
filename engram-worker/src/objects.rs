@@ -47,7 +47,7 @@ async fn do_mutation(
     account: &str,
     route: &str,
     payload: &serde_json::Value,
-) -> Result<std::result::Result<serde_json::Value, (u16, String)>> {
+) -> Result<std::result::Result<(serde_json::Value, Vec<(String, String)>), (u16, String)>> {
     let namespace = env.durable_object("ENGRAM_ACCOUNT")?;
     let stub = namespace.id_from_name(account)?.get_stub()?;
     let mut init = RequestInit::new();
@@ -59,7 +59,24 @@ async fn do_mutation(
     if status != 200 {
         return Ok(Err((status, response.text().await.unwrap_or_default())));
     }
-    Ok(Ok(response.json().await?))
+    let counters = [
+        crate::account_do::rows_sql::HEADER_ROWS_READ,
+        crate::account_do::rows_sql::HEADER_ROWS_WRITTEN,
+        crate::account_do::rows_sql::HEADER_PEAK_ROWS,
+        crate::account_do::rows_sql::HEADER_RESIDUAL_ROWS,
+        crate::account_do::rows_sql::HEADER_INSTANCE_NONCE,
+    ]
+    .into_iter()
+    .filter_map(|name| {
+        response
+            .headers()
+            .get(name)
+            .ok()
+            .flatten()
+            .map(|value| (name.to_owned(), value))
+    })
+    .collect();
+    Ok(Ok((response.json().await?, counters)))
 }
 
 fn bytes_match_binding(body: &[u8], object_type: u8, bytes: u64, wire_b3: &[u8; 32]) -> bool {
@@ -217,10 +234,11 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
         "sessionRef": session_ref,
         "claimSeq": claim_seq,
     });
-    let claim = match do_mutation(env, &account_hex, "put-admit", &binding).await? {
-        Ok(value) => value,
-        Err((status, message)) => return Response::error(message, status),
-    };
+    let (claim, counter_headers) =
+        match do_mutation(env, &account_hex, "put-admit", &binding).await? {
+            Ok(value) => value,
+            Err((status, message)) => return Response::error(message, status),
+        };
     let claim_state = claim["ok"].as_str().unwrap_or_default();
     let key = object_path.r2_key;
     let mut r2_class_b_ops: u64 = 0;
@@ -274,7 +292,11 @@ pub async fn put_object(mut req: Request, env: &Env, object_id: &str) -> Result<
     {
         console_error!("object PUT measurement skipped: {error}");
     }
-    Response::ok("stored")
+    let mut response = Response::ok("stored")?;
+    for (name, value) in counter_headers {
+        response.headers_mut().set(&name, &value)?;
+    }
+    Ok(response)
 }
 
 pub async fn get_object(req: Request, env: &Env, object_id: &str) -> Result<Response> {

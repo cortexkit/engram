@@ -21,6 +21,13 @@ fn locator_ok(l: &str) -> bool {
 }
 
 /// Decode a 64-hex string to 32 bytes (the wrapper locator).
+fn attach_row_counters(mut response: Response, headers: &[(String, String)]) -> Result<Response> {
+    for (name, value) in headers {
+        response.headers_mut().set(name, value)?;
+    }
+    Ok(response)
+}
+
 fn hex_to_32(s: &str) -> Option<[u8; 32]> {
     if s.len() != 64 {
         return None;
@@ -108,6 +115,23 @@ pub async fn put_wrapper(mut req: Request, env: &Env, locator: &str) -> Result<R
         let status = binding_response.status_code();
         return Response::error(binding_response.text().await.unwrap_or_default(), status);
     }
+    let counter_headers = [
+        crate::account_do::rows_sql::HEADER_ROWS_READ,
+        crate::account_do::rows_sql::HEADER_ROWS_WRITTEN,
+        crate::account_do::rows_sql::HEADER_PEAK_ROWS,
+        crate::account_do::rows_sql::HEADER_RESIDUAL_ROWS,
+        crate::account_do::rows_sql::HEADER_INSTANCE_NONCE,
+    ]
+    .into_iter()
+    .filter_map(|name| {
+        binding_response
+            .headers()
+            .get(name)
+            .ok()
+            .flatten()
+            .map(|value| (name.to_owned(), value))
+    })
+    .collect::<Vec<_>>();
 
     let bucket = env.bucket("ENGRAM_OBJECTS")?;
     let k = key(&account_hex, locator);
@@ -131,7 +155,7 @@ pub async fn put_wrapper(mut req: Request, env: &Env, locator: &str) -> Result<R
             {
                 console_error!("wrapper PUT measurement skipped: {error}");
             }
-            return Response::ok("exists");
+            return attach_row_counters(Response::ok("exists")?, &counter_headers);
         }
         return Response::error("locator already bound to different bytes", 409);
     }
@@ -153,7 +177,7 @@ pub async fn put_wrapper(mut req: Request, env: &Env, locator: &str) -> Result<R
     {
         console_error!("wrapper PUT measurement skipped: {error}");
     }
-    Response::ok("stored")
+    attach_row_counters(Response::ok("stored")?, &counter_headers)
 }
 
 pub async fn get_wrapper(req: Request, env: &Env, locator: &str) -> Result<Response> {

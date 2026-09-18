@@ -440,13 +440,14 @@ fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRout
     match (method, segments) {
         (Method::Get, ["health"]) => EdgeRoute::Health,
         (Method::Get, [".well-known", "jwks.json"]) => EdgeRoute::Jwks,
-        (Method::Get, ["a", account_id, route @ ("state" | "chain" | "generations")]) => {
-            EdgeRoute::AccountDo {
-                account_id,
-                route,
-                trailing_segment: None,
-            }
-        }
+        (
+            Method::Get,
+            ["a", account_id, route @ ("state" | "chain" | "generations" | "sync-challenge")],
+        ) => EdgeRoute::AccountDo {
+            account_id,
+            route,
+            trailing_segment: None,
+        },
         (
             Method::Post,
             ["a", account_id, route @ ("lifecycle" | "roster" | "publish" | "restore" | "session" | "sync"
@@ -852,8 +853,28 @@ async fn forward_device_auth(mut req: Request, env: &Env, account_id: &str) -> R
     // on headers_mut), so rebuild it with a fresh, mutable header set
     // instead of mutating in place.
     let status = response.status_code();
+    let counter_headers = [
+        account_do::rows_sql::HEADER_ROWS_READ,
+        account_do::rows_sql::HEADER_ROWS_WRITTEN,
+        account_do::rows_sql::HEADER_PEAK_ROWS,
+        account_do::rows_sql::HEADER_RESIDUAL_ROWS,
+        account_do::rows_sql::HEADER_INSTANCE_NONCE,
+    ]
+    .into_iter()
+    .filter_map(|name| {
+        response
+            .headers()
+            .get(name)
+            .ok()
+            .flatten()
+            .map(|value| (name, value))
+    })
+    .collect::<Vec<_>>();
     let resp_body = response.bytes().await?;
     let mut response = Response::from_bytes(resp_body)?.with_status(status);
     response.headers_mut().set("Cache-Control", "no-store")?;
+    for (name, value) in counter_headers {
+        response.headers_mut().set(name, &value)?;
+    }
     Ok(response)
 }

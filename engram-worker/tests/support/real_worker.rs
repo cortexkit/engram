@@ -1068,6 +1068,26 @@ impl WorkerClient {
         self.send_with_v2_credential(request, credential)
     }
 
+    pub fn get_v2_with_header(
+        &self,
+        account_id: [u8; 16],
+        route: &str,
+        credential: V2Credential,
+        name: &str,
+        value: &str,
+    ) -> Result<HttpResponse, String> {
+        let request = self
+            .http
+            .get(format!(
+                "{}/a/{}/{}",
+                self.base_url,
+                hex(&account_id),
+                route.trim_start_matches('/')
+            ))
+            .header(name, value);
+        self.send_with_v2_credential(request, credential)
+    }
+
     pub fn get_v2(
         &self,
         account_id: [u8; 16],
