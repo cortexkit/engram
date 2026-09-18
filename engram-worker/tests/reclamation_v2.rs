@@ -140,6 +140,8 @@ fn page_map(id: u8, wire_len: u64) -> ObjectRow {
         upload_seq: u64::from(id),
         refcount: 1,
         unreferenced_since: Some(0),
+        session_provenance: None,
+        claim_expiry: None,
     }
 }
 
@@ -379,6 +381,8 @@ fn run_random_reconstruction_sequences<S: AccountRows>(
                     upload_seq: ordinal,
                     refcount: 0,
                     unreferenced_since: Some(step),
+                    session_provenance: None,
+                    claim_expiry: None,
                 }),
                 Effect::UpdateRegisters(Registers {
                     used_bytes,

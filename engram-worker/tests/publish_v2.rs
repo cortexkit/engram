@@ -339,6 +339,8 @@ fn sql_effect_batch_rolls_back_when_the_last_effect_fails() {
                 upload_seq: 0,
                 refcount: 0,
                 unreferenced_since: None,
+                session_provenance: None,
+                claim_expiry: None,
             }),
             Effect::InsertPending(PendingRow {
                 pub_id: [0x93; 16],
@@ -1123,6 +1125,8 @@ fn publish_reserve_and_claim_guards_are_pinned() {
         upload_seq: 1,
         refcount: 0,
         unreferenced_since: None,
+        session_provenance: None,
+        claim_expiry: None,
     };
     let exact_claim = claim([9; 16], ObjectType::PageMap as u8, 4, [10; 32]);
     let mut reuse = MemRows::new();
@@ -1310,6 +1314,8 @@ fn publish_head_and_journal_guards_are_pinned() {
             upload_seq: 1,
             refcount: 0,
             unreferenced_since: None,
+            session_provenance: None,
+            claim_expiry: None,
         }),
         Effect::InsertObject(ObjectRow {
             object_id: [10; 16],
@@ -1320,6 +1326,8 @@ fn publish_head_and_journal_guards_are_pinned() {
             upload_seq: 1,
             refcount: 0,
             unreferenced_since: None,
+            session_provenance: None,
+            claim_expiry: None,
         }),
     ])
     .unwrap();

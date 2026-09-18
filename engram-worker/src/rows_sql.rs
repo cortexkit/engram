@@ -805,6 +805,8 @@ pub fn process_publish<S: AccountRows>(
                     upload_seq: 0,
                     refcount: 0,
                     unreferenced_since: None,
+                    session_provenance: None,
+                    claim_expiry: Some(reservation.expires_at),
                 }));
                 effects.push(Effect::InsertPending(pending_row));
                 effects.push(Effect::InsertReservationHold(ReservationHoldRow {
@@ -1014,6 +1016,8 @@ struct V2ObjectSqlRow {
     upload_seq: i64,
     refcount: i64,
     unreferenced_since: Option<i64>,
+    session_provenance: Option<String>,
+    claim_expiry: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1422,7 +1426,7 @@ impl<B: SqlBackend> SqlRows<B> {
 
     fn ensure_publish_schema(&self) -> R<()> {
         const SCHEMA: &[&str] = &[
-            "CREATE TABLE IF NOT EXISTS v2_objects (object_id BLOB PRIMARY KEY, object_type INTEGER NOT NULL, state INTEGER NOT NULL, wire_len INTEGER NOT NULL, wire_b3 BLOB NOT NULL, upload_seq INTEGER NOT NULL, refcount INTEGER NOT NULL, unreferenced_since INTEGER)",
+            "CREATE TABLE IF NOT EXISTS v2_objects (object_id BLOB PRIMARY KEY, object_type INTEGER NOT NULL, state INTEGER NOT NULL, wire_len INTEGER NOT NULL, wire_b3 BLOB NOT NULL, upload_seq INTEGER NOT NULL, refcount INTEGER NOT NULL, unreferenced_since INTEGER, session_provenance TEXT, claim_expiry INTEGER)",
             "CREATE TABLE IF NOT EXISTS v2_pending (object_id BLOB PRIMARY KEY, pub_id BLOB NOT NULL, object_type INTEGER NOT NULL, wire_len INTEGER NOT NULL, wire_b3 BLOB NOT NULL, state INTEGER NOT NULL)",
             "CREATE INDEX IF NOT EXISTS v2_pending_pub_id ON v2_pending(pub_id, object_id)",
             "CREATE TABLE IF NOT EXISTS v2_reservation_holds (pub_id BLOB NOT NULL, object_id BLOB NOT NULL, kind INTEGER NOT NULL, PRIMARY KEY(pub_id, object_id))",
@@ -1476,8 +1480,8 @@ impl<B: SqlBackend> SqlRows<B> {
         }
         let (sql, params) = match effect {
             Effect::InsertObject(row) => (
-                "INSERT OR REPLACE INTO v2_objects (object_id,object_type,state,wire_len,wire_b3,upload_seq,refcount,unreferenced_since) VALUES (?,?,?,?,?,?,?,?)",
-                vec![SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.object_type as i64), SqlParam::Integer(object_state_code(row.state)), SqlParam::Integer(row.wire_len as i64), SqlParam::Blob(row.wire_b3.to_vec()), SqlParam::Integer(row.upload_seq as i64), SqlParam::Integer(row.refcount as i64), row.unreferenced_since.map_or(SqlParam::Null, |value| SqlParam::Integer(value as i64))],
+                "INSERT OR REPLACE INTO v2_objects (object_id,object_type,state,wire_len,wire_b3,upload_seq,refcount,unreferenced_since,session_provenance,claim_expiry) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                vec![SqlParam::Blob(row.object_id.to_vec()), SqlParam::Integer(row.object_type as i64), SqlParam::Integer(object_state_code(row.state)), SqlParam::Integer(row.wire_len as i64), SqlParam::Blob(row.wire_b3.to_vec()), SqlParam::Integer(row.upload_seq as i64), SqlParam::Integer(row.refcount as i64), row.unreferenced_since.map_or(SqlParam::Null, |value| SqlParam::Integer(value as i64)), row.session_provenance.as_ref().map(|v| serde_json::to_string(v).map(SqlParam::Text)).transpose().map_err(|e| RowsError::Storage(e.to_string()))?.unwrap_or(SqlParam::Null), row.claim_expiry.map_or(SqlParam::Null, |v| SqlParam::Integer(v as i64))],
             ),
             Effect::InsertPending(row) => (
                 "INSERT OR REPLACE INTO v2_pending (pub_id,object_id,object_type,wire_len,wire_b3,state) VALUES (?,?,?,?,?,?)",
@@ -1625,7 +1629,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         let rows = self
             .counting
             .query_typed::<V2ObjectSqlRow>(
-                "SELECT object_id, object_type, state, wire_len, wire_b3, upload_seq, refcount, unreferenced_since FROM v2_objects WHERE object_id = ?",
+                "SELECT object_id, object_type, state, wire_len, wire_b3, upload_seq, refcount, unreferenced_since, session_provenance, claim_expiry FROM v2_objects WHERE object_id = ?",
                 &[SqlParam::Blob(id.to_vec())],
             )
             .map_err(RowsError::Storage)?;
@@ -1640,6 +1644,13 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 upload_seq: row.upload_seq as u64,
                 refcount: row.refcount as u64,
                 unreferenced_since: row.unreferenced_since.map(|value| value as u64),
+                session_provenance: row
+                    .session_provenance
+                    .as_ref()
+                    .map(|v| serde_json::from_str(v))
+                    .transpose()
+                    .map_err(|e| RowsError::Storage(e.to_string()))?,
+                claim_expiry: row.claim_expiry.map(|value| value as u64),
             }));
         }
         Ok(None)

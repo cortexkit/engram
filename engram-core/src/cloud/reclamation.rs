@@ -158,6 +158,11 @@ pub fn claim_delete<S: AccountRows>(
     {
         return Err(RowsError::Conflict("object_not_delete_candidate".into()));
     }
+    if object.session_provenance.is_some()
+        && object.claim_expiry.is_none_or(|expiry| now_ms < expiry)
+    {
+        return Err(RowsError::Conflict("session_claim_unexpired".into()));
+    }
     if !rows.open_holds_on(&object_id, None)?.rows.is_empty() {
         return Err(RowsError::Conflict("object_has_open_hold".into()));
     }
@@ -212,6 +217,12 @@ pub fn confirm_delete<S: AccountRows>(
     }
     if rows.task(TaskKind::Freeze)?.is_some() {
         return Err(RowsError::Conflict("reclamation_frozen".into()));
+    }
+    if object
+        .claim_expiry
+        .is_some_and(|expiry| now_ms < expiry.saturating_add(180_000))
+    {
+        return Err(RowsError::Conflict("edge_upload_window_open".into()));
     }
     if object.refcount != 0 || !rows.open_holds_on(&object_id, None)?.rows.is_empty() {
         return Err(RowsError::Conflict("object_regained_protection".into()));

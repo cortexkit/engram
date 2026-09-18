@@ -17,6 +17,8 @@ fn object(id: u8, wire_len: u64) -> ObjectRow {
         upload_seq: u64::from(id),
         refcount: 1,
         unreferenced_since: Some(0),
+        session_provenance: None,
+        claim_expiry: None,
     }
 }
 
@@ -35,6 +37,8 @@ fn retained_entry_rows(pin_expires_at: Option<u64>) -> MemRows {
             upload_seq: 1,
             refcount: 1,
             unreferenced_since: None,
+            session_provenance: None,
+            claim_expiry: None,
         }),
         Effect::InsertGeneration(GenerationRow {
             device,
@@ -93,6 +97,8 @@ fn delete_candidate(state: ObjectState, refcount: u64, unreferenced_since: Optio
             upload_seq: 1,
             refcount,
             unreferenced_since,
+            session_provenance: None,
+            claim_expiry: None,
         }),
         Effect::UpdateRegisters(Registers {
             used_bytes: 10,
@@ -370,4 +376,73 @@ fn delete_episodes_reject_stale_reused_and_cross_account_tokens() {
     assert_eq!(second.episode_seq, 2);
     assert!(confirm_delete(&rows, &first, 13).is_err());
     assert!(confirm_delete(&rows, &second, 13).is_ok());
+}
+
+#[test]
+fn session_reclaim_respects_episode_boundary_and_shared_quota() {
+    use engram_core::cloud::rows::{session_claim, RowsError, SessionProvenance};
+    let mut rows = MemRows::new();
+    rows.apply(&[Effect::UpdateRegisters(Registers {
+        quota_bytes: 10,
+        ..Registers::default()
+    })])
+    .unwrap();
+    let mut claim = object(70, 10);
+    claim.session_provenance = Some(SessionProvenance {
+        session_ref: [1; 16],
+        claim_seq: 1,
+        account_generation: 0,
+        key_epoch: 1,
+    });
+    claim.claim_expiry = Some(100);
+    rows.apply(&session_claim(&rows, claim.clone(), 1).unwrap())
+        .unwrap();
+    let mut competing = claim.clone();
+    competing.object_id = [71; 16];
+    competing.session_provenance.as_mut().unwrap().session_ref = [2; 16];
+    assert!(
+        matches!(session_claim(&rows, competing, 1), Err(RowsError::Conflict(code)) if code == "quota_exceeded")
+    );
+    assert_eq!(rows.registers().unwrap().used_bytes, 10);
+    rows.apply(&[
+        Effect::UpdateObjectState {
+            id: claim.object_id,
+            state: ObjectState::DeletePending,
+        },
+        Effect::UpdateObjectUnreferencedSince {
+            id: claim.object_id,
+            at: Some(2),
+        },
+    ])
+    .unwrap();
+    rows.apply(&session_claim(&rows, claim.clone(), 3).unwrap())
+        .unwrap();
+    assert_eq!(
+        rows.object(&claim.object_id).unwrap().unwrap().state,
+        ObjectState::Claimed
+    );
+    assert_eq!(rows.registers().unwrap().used_bytes, 10);
+    rows.apply(&[
+        Effect::UpdateObjectState {
+            id: claim.object_id,
+            state: ObjectState::DeletePending,
+        },
+        Effect::UpdateObjectUnreferencedSince {
+            id: claim.object_id,
+            at: Some(4),
+        },
+    ])
+    .unwrap();
+    assert!(claim_delete(&rows, claim.object_id, 99).is_err());
+    rows.apply(&claim_delete(&rows, claim.object_id, 100).unwrap())
+        .unwrap();
+    let token = rows.delete_claim(&claim.object_id).unwrap().unwrap().token;
+    claim.claim_expiry = Some(200);
+    assert!(
+        matches!(session_claim(&rows, claim, 101), Err(RowsError::Conflict(code)) if code == "delete_pending_reuse")
+    );
+    assert!(confirm_delete(&rows, &token, 180_099).is_err());
+    rows.apply(&confirm_delete(&rows, &token, 180_100).unwrap())
+        .unwrap();
+    assert_eq!(rows.registers().unwrap().used_bytes, 0);
 }

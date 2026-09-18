@@ -214,6 +214,8 @@ pub fn admit_reconstructed_payload<S: AccountRows>(
             upload_seq: intent.map_or(0, |row| row.episode_seq),
             refcount: 0,
             unreferenced_since: Some(now_ms),
+            session_provenance: None,
+            claim_expiry: None,
         }),
         Effect::UpdateRegisters(registers),
     ])

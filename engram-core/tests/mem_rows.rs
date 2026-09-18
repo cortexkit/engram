@@ -53,6 +53,8 @@ fn mem_rows_object_lifecycle_and_refcount() {
         upload_seq: 1,
         refcount: 1,
         unreferenced_since: None,
+        session_provenance: None,
+        claim_expiry: None,
     };
 
     store.apply(&[Effect::InsertObject(row.clone())]).unwrap();

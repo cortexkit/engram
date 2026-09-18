@@ -180,6 +180,14 @@ pub enum ObjectState {
     Deleted,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionProvenance {
+    pub session_ref: SessionRef,
+    pub claim_seq: u64,
+    pub account_generation: u64,
+    pub key_epoch: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectRow {
     pub object_id: ObjectId,
@@ -190,6 +198,8 @@ pub struct ObjectRow {
     pub upload_seq: u64,
     pub refcount: u64,
     pub unreferenced_since: Option<u64>,
+    pub session_provenance: Option<SessionProvenance>,
+    pub claim_expiry: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1317,4 +1327,75 @@ mod paged_read_tests {
         assert!(end.next.is_none());
         assert!(rows.generations_page(Some("bad".into())).is_err());
     }
+}
+
+/// Decide a session receipt inside the account transaction so quota is shared
+/// by all session writers rather than independently admitted by session DOs.
+pub fn session_claim<S: AccountRows>(
+    rows: &S,
+    mut claim: ObjectRow,
+    now_ms: u64,
+) -> R<Vec<Effect>> {
+    let provenance = claim
+        .session_provenance
+        .as_ref()
+        .ok_or_else(|| RowsError::InvalidInput("session_provenance_missing".into()))?;
+    if claim.claim_expiry.is_none_or(|expiry| expiry <= now_ms) {
+        return Err(RowsError::Conflict("claim_expired".into()));
+    }
+    let mut registers = rows.registers()?;
+    if provenance.account_generation != registers.account_generation {
+        return Err(RowsError::Conflict("object_id_bound_differently".into()));
+    }
+    if rows.retired(&claim.object_id)?.is_some() {
+        return Err(RowsError::Conflict("retired_id".into()));
+    }
+    if let Some(existing) = rows.object(&claim.object_id)? {
+        if existing.state == ObjectState::Deleted {
+            return Err(RowsError::Conflict("retired_id".into()));
+        }
+        if rows.delete_claim(&claim.object_id)?.is_some() {
+            return Err(RowsError::Conflict("delete_pending_reuse".into()));
+        }
+        if existing.session_provenance != claim.session_provenance
+            || existing.wire_b3 != claim.wire_b3
+            || existing.wire_len != claim.wire_len
+            || existing.object_type != claim.object_type
+        {
+            return Err(RowsError::Conflict("object_id_bound_differently".into()));
+        }
+        claim.refcount = existing.refcount;
+        claim.upload_seq = existing.upload_seq;
+        claim.state = if existing.state == ObjectState::Live {
+            ObjectState::Live
+        } else {
+            ObjectState::Claimed
+        };
+        claim.unreferenced_since = None;
+        return Ok(vec![Effect::InsertObject(claim)]);
+    }
+    if rows
+        .session_watermark(&provenance.session_ref)?
+        .is_some_and(|watermark| provenance.claim_seq <= watermark.watermark)
+    {
+        return Err(RowsError::Conflict("claim_seq_conflict".into()));
+    }
+    registers.used_bytes = registers
+        .used_bytes
+        .checked_add(claim.wire_len)
+        .filter(|used| *used <= registers.quota_bytes)
+        .ok_or_else(|| RowsError::Conflict("quota_exceeded".into()))?;
+    let watermark = SessionWatermark {
+        session_ref: provenance.session_ref,
+        watermark: provenance.claim_seq,
+    };
+    claim.state = ObjectState::Claimed;
+    claim.upload_seq = provenance.claim_seq;
+    claim.refcount = 0;
+    claim.unreferenced_since = None;
+    Ok(vec![
+        Effect::InsertObject(claim),
+        Effect::UpdateRegisters(registers),
+        Effect::UpsertSessionWatermark(watermark),
+    ])
 }
