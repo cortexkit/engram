@@ -1766,3 +1766,99 @@ fn declaration_expiry_cleanup_rolls_back_with_the_reservation_batch() {
     let mut rows = SqlRows::new(CountingSql::new(Arc::new(TestSqlBackend::new()), counters));
     exercise(&mut rows);
 }
+
+#[test]
+fn declaration_pages_cross_member_kinds_without_decoding_the_whole_blob() {
+    use engram_core::client_ops::{
+        PublicationDeclaration, PublicationDisposition, PublicationEntry, PublicationSupport,
+    };
+    let declaration = PublicationDeclaration {
+        entries: (0..260u16)
+            .map(|i| {
+                let mut id = [0; 16];
+                id[..2].copy_from_slice(&i.to_le_bytes());
+                PublicationEntry {
+                    entry_pseudonym: id,
+                    disposition: PublicationDisposition::Captured,
+                    object_count: 1,
+                }
+            })
+            .collect(),
+        closure: (0..260u16)
+            .map(|i| {
+                let mut id = [0; 16];
+                id[..2].copy_from_slice(&i.to_le_bytes());
+                PublishClaim {
+                    object_id: id,
+                    object_type: ObjectType::PageMap as u8,
+                    wire_len: 17,
+                    wire_b3: [5; 32],
+                }
+            })
+            .collect(),
+        support: (0..260u16)
+            .map(|i| {
+                let mut id = [0; 16];
+                id[..2].copy_from_slice(&i.to_le_bytes());
+                PublicationSupport {
+                    entry_pseudonym: id,
+                    object_id: id,
+                }
+            })
+            .collect(),
+    };
+    declaration.validate().unwrap();
+    let pub_id = [9; 16];
+    let mut memory = MemRows::new();
+    memory
+        .apply(&[Effect::InsertPublicationDeclaration {
+            pub_id,
+            declaration: declaration.clone(),
+        }])
+        .unwrap();
+    let backend = Arc::new(TestSqlBackend::new());
+    let counters = RequestCounters::new(Arc::new(InstanceGauge::new(
+        "declaration-page-setup".into(),
+    )));
+    let mut rows = SqlRows::new(CountingSql::new(Arc::clone(&backend), counters));
+    rows.apply(&[Effect::InsertPublicationDeclaration {
+        pub_id,
+        declaration: declaration.clone(),
+    }])
+    .unwrap();
+    for cursor in [0, 256, 512, 768, 780] {
+        let counters =
+            RequestCounters::new(Arc::new(InstanceGauge::new("declaration-page".into())));
+        let fresh = SqlRows::new(CountingSql::new(Arc::clone(&backend), counters.clone()));
+        let expected = declaration.page(cursor).unwrap();
+        assert_eq!(
+            memory
+                .publication_declaration_page(&pub_id, cursor)
+                .unwrap(),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            fresh.publication_declaration_page(&pub_id, cursor).unwrap(),
+            Some(expected.clone())
+        );
+        assert_eq!(counters.snapshot().rows_read, expected.len() as u64 + 1);
+        assert_eq!(
+            counters.snapshot().peak_rows_materialised,
+            expected.len() as u64 + 1
+        );
+    }
+    for cursor in [781, u64::MAX] {
+        assert!(memory
+            .publication_declaration_page(&pub_id, cursor)
+            .is_err());
+        assert!(rows.publication_declaration_page(&pub_id, cursor).is_err());
+    }
+    assert_eq!(
+        memory.publication_declaration_page(&[0xff; 16], 0).unwrap(),
+        None
+    );
+    assert_eq!(
+        rows.publication_declaration_page(&[0xff; 16], 0).unwrap(),
+        None
+    );
+}

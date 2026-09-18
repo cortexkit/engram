@@ -2189,6 +2189,58 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         Ok(Some(declaration))
     }
 
+    fn publication_declaration_page(
+        &self,
+        pub_id: &PubId,
+        cursor: u64,
+    ) -> R<Option<Vec<engram_core::client_ops::PublicationRecord>>> {
+        #[derive(Deserialize)]
+        struct Counts {
+            entries: u64,
+            objects: u64,
+            support: u64,
+        }
+        #[derive(Deserialize)]
+        struct Record {
+            record: String,
+        }
+        let counts = self.counting.query_typed::<Counts>(
+            "SELECT json_array_length(declaration,'$.entries') AS entries,json_array_length(declaration,'$.closure') AS objects,json_array_length(declaration,'$.support') AS support FROM v2_publication_declarations WHERE pub_id=?",
+            &[SqlParam::Blob(pub_id.to_vec())],
+        ).map_err(RowsError::Storage)?;
+        let Some(counts) = counts.first() else {
+            return Ok(None);
+        };
+        let length = counts
+            .entries
+            .checked_add(counts.objects)
+            .and_then(|n| n.checked_add(counts.support))
+            .ok_or_else(|| RowsError::Storage("invalid publication declaration length".into()))?;
+        if cursor > length {
+            return Err(RowsError::InvalidInput("invalid_publication_cursor".into()));
+        }
+        let end = cursor
+            .saturating_add(engram_core::client_ops::PUBLICATION_PAGE_CAP as u64)
+            .min(length);
+        if end == cursor {
+            return Ok(Some(Vec::new()));
+        }
+        // Extract only this page in SQLite; decoding the complete blob in Rust
+        // would materialise the entire membership graph on every page request.
+        let records = self.counting.query_typed::<Record>(
+            "WITH RECURSIVE positions(i) AS (SELECT ? UNION ALL SELECT i+1 FROM positions WHERE i+1<?) SELECT CASE WHEN i<? THEN json_object('kind','entry','row',json_extract(declaration,'$.entries['||i||']')) WHEN i<? THEN json_object('kind','object','row',json_extract(declaration,'$.closure['||(i-?)||']')) ELSE json_object('kind','support','row',json_extract(declaration,'$.support['||(i-?)||']')) END AS record FROM v2_publication_declarations,positions WHERE pub_id=? ORDER BY i",
+            &[SqlParam::Integer(cursor as i64), SqlParam::Integer(end as i64), SqlParam::Integer(counts.entries as i64), SqlParam::Integer((counts.entries + counts.objects) as i64), SqlParam::Integer(counts.entries as i64), SqlParam::Integer((counts.entries + counts.objects) as i64), SqlParam::Blob(pub_id.to_vec())],
+        ).map_err(RowsError::Storage)?;
+        records
+            .iter()
+            .map(|row| {
+                serde_json::from_str(&row.record)
+                    .map_err(|e| RowsError::Storage(format!("invalid publication record: {e}")))
+            })
+            .collect::<R<Vec<_>>>()
+            .map(Some)
+    }
+
     fn staged_settlement(&self, pub_id: &PubId) -> R<Option<StagedRow>> {
         let rows = self
             .counting

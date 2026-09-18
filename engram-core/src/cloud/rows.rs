@@ -566,6 +566,11 @@ pub trait AccountRows {
         &self,
         pub_id: &PubId,
     ) -> R<Option<crate::client_ops::PublicationDeclaration>>;
+    fn publication_declaration_page(
+        &self,
+        pub_id: &PubId,
+        cursor: u64,
+    ) -> R<Option<Vec<crate::client_ops::PublicationRecord>>>;
     fn staged_settlement(&self, pub_id: &PubId) -> R<Option<StagedRow>>;
     fn task(&self, kind: TaskKind) -> R<Option<TaskRow>>;
 
@@ -928,6 +933,21 @@ impl AccountRows for MemRows {
         pub_id: &PubId,
     ) -> R<Option<crate::client_ops::PublicationDeclaration>> {
         Ok(self.publication_declarations.get(pub_id).cloned())
+    }
+
+    fn publication_declaration_page(
+        &self,
+        pub_id: &PubId,
+        cursor: u64,
+    ) -> R<Option<Vec<crate::client_ops::PublicationRecord>>> {
+        self.publication_declarations
+            .get(pub_id)
+            .map(|declaration| {
+                declaration
+                    .page(cursor)
+                    .map_err(|message| RowsError::InvalidInput(message.into()))
+            })
+            .transpose()
     }
 
     fn staged_settlement(&self, pub_id: &PubId) -> R<Option<StagedRow>> {
