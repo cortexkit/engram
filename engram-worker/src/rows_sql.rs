@@ -1337,6 +1337,9 @@ struct V2RegistersSqlRow {
     used_bytes: i64,
     quota_bytes: i64,
     current_rank: i64,
+    purging: i64,
+    retention_keep_generations: i64,
+    retention_keep_days: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1684,7 +1687,7 @@ impl<B: SqlBackend> SqlRows<B> {
             "CREATE TABLE IF NOT EXISTS v2_publication_declarations (pub_id BLOB PRIMARY KEY, declaration TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_staged_settlements (pub_id BLOB PRIMARY KEY, device BLOB NOT NULL, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, head_hash BLOB NOT NULL, parent_manifest_id BLOB, cursor INTEGER NOT NULL, staged_at INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_tasks (kind INTEGER PRIMARY KEY, cursor TEXT, deadline INTEGER NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS v2_registers (id INTEGER PRIMARY KEY CHECK(id = 1), used_bytes INTEGER NOT NULL, quota_bytes INTEGER NOT NULL, current_rank INTEGER NOT NULL, account_generation INTEGER NOT NULL, delete_episode_seq INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_registers (id INTEGER PRIMARY KEY CHECK(id = 1), used_bytes INTEGER NOT NULL, quota_bytes INTEGER NOT NULL, current_rank INTEGER NOT NULL, account_generation INTEGER NOT NULL, delete_episode_seq INTEGER NOT NULL, purging INTEGER NOT NULL, retention_keep_generations INTEGER NOT NULL, retention_keep_days INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_generations (device BLOB NOT NULL, rank INTEGER NOT NULL, manifest_id BLOB NOT NULL, commit_hash BLOB NOT NULL, parent_manifest_id BLOB, published_at INTEGER NOT NULL, key_epoch INTEGER NOT NULL, state INTEGER NOT NULL, cursor TEXT, retire_after INTEGER, PRIMARY KEY(device, rank))",
             "CREATE INDEX IF NOT EXISTS v2_generations_manifest ON v2_generations(manifest_id, device, rank)",
             "CREATE TABLE IF NOT EXISTS v2_generation_entries (device BLOB NOT NULL, rank INTEGER NOT NULL, entry_pseudonym BLOB NOT NULL, disposition INTEGER NOT NULL, object_count INTEGER NOT NULL, entry_state INTEGER NOT NULL, state_at INTEGER, cursor TEXT, PRIMARY KEY(device, rank, entry_pseudonym))",
@@ -1694,6 +1697,8 @@ impl<B: SqlBackend> SqlRows<B> {
             "CREATE TABLE IF NOT EXISTS v2_nonces (nonce BLOB PRIMARY KEY, seen_at INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_rates (rate_key TEXT NOT NULL, timestamp INTEGER NOT NULL)",
             "CREATE INDEX IF NOT EXISTS v2_rates_key_time ON v2_rates(rate_key, timestamp)",
+            "CREATE TABLE IF NOT EXISTS v2_control_meta (id INTEGER PRIMARY KEY CHECK(id = 1), control_head BLOB NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS v2_control_chain (seq INTEGER PRIMARY KEY, wire BLOB NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_roster (device BLOB PRIMARY KEY)",
             "CREATE TABLE IF NOT EXISTS v2_session_meta (id INTEGER PRIMARY KEY CHECK(id = 1), reseed_unacked INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS v2_session_watermarks (session_ref BLOB PRIMARY KEY, watermark INTEGER NOT NULL)",
@@ -1806,7 +1811,9 @@ impl<B: SqlBackend> SqlRows<B> {
             Effect::UpdateSupportActiveEntries { dev, rank, id, delta } => ("UPDATE v2_support SET active_entries=max(0,active_entries+?) WHERE device=? AND rank=? AND object_id=?", vec![SqlParam::Integer(*delta), SqlParam::Blob(dev.to_vec()), SqlParam::Integer(*rank as i64), SqlParam::Blob(id.to_vec())]),
             Effect::RecordNonce { nonce, seen_at } => ("INSERT OR REPLACE INTO v2_nonces (nonce,seen_at) VALUES (?,?)", vec![SqlParam::Blob(nonce.to_vec()), SqlParam::Integer(*seen_at as i64)]),
             Effect::RecordRate { key, timestamp } => ("INSERT INTO v2_rates (rate_key,timestamp) VALUES (?,?)", vec![SqlParam::Text(key.key.clone()), SqlParam::Integer(*timestamp as i64)]),
-            Effect::UpdateRegisters(row) => ("INSERT OR REPLACE INTO v2_registers (id,used_bytes,quota_bytes,current_rank,account_generation,delete_episode_seq) VALUES (1,?,?,?,?,?)", vec![SqlParam::Integer(row.used_bytes as i64), SqlParam::Integer(row.quota_bytes as i64), SqlParam::Integer(row.current_rank as i64), SqlParam::Integer(row.account_generation as i64), SqlParam::Integer(row.delete_episode_seq as i64)]),
+            Effect::UpdateRegisters(row) => ("INSERT OR REPLACE INTO v2_registers (id,used_bytes,quota_bytes,current_rank,account_generation,delete_episode_seq,purging,retention_keep_generations,retention_keep_days) VALUES (1,?,?,?,?,?,?,?,?)", vec![SqlParam::Integer(row.used_bytes as i64), SqlParam::Integer(row.quota_bytes as i64), SqlParam::Integer(row.current_rank as i64), SqlParam::Integer(row.account_generation as i64), SqlParam::Integer(row.delete_episode_seq as i64), SqlParam::Integer(i64::from(row.purging)), SqlParam::Integer(row.retention_keep_generations as i64), SqlParam::Integer(row.retention_keep_days as i64)]),
+            Effect::SetControlHead(head) => ("INSERT OR REPLACE INTO v2_control_meta (id,control_head) VALUES (1,?)", vec![SqlParam::Blob(head.to_vec())]),
+            Effect::InsertChain(row) => ("INSERT OR REPLACE INTO v2_control_chain (seq,wire) VALUES (?,?)", vec![SqlParam::Integer(row.seq as i64), SqlParam::Blob(row.wire.clone())]),
             Effect::UpdateRoster(_) => unreachable!("handled above"),
             Effect::SetSessionReseedUnacked(value) => ("INSERT OR REPLACE INTO v2_session_meta (id,reseed_unacked) VALUES (1,?)", vec![SqlParam::Integer(i64::from(*value))]),
             Effect::UpsertSessionWatermark(row) => ("INSERT OR REPLACE INTO v2_session_watermarks (session_ref,watermark) VALUES (?,?)", vec![SqlParam::Blob(row.session_ref.to_vec()), SqlParam::Integer(row.watermark as i64)]),
@@ -1838,36 +1845,33 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         const MAX_CHAIN_WIRE: usize = 1024 * 1024;
         #[derive(Deserialize)]
         struct StoredChainRow {
-            #[serde(with = "serde_bytes")]
-            seq: Vec<u8>,
+            seq: i64,
             #[serde(with = "serde_bytes")]
             wire: Vec<u8>,
         }
-        let start =
-            match after {
-                Some(cursor) => {
-                    let (seq, hash) = decode_chain_cursor(&cursor)?;
-                    let previous = self.counting.query_typed::<StoredChainRow>(
-                    "SELECT seq,substr(wire,1,1048577) AS wire FROM control_chain WHERE seq=?",
-                    &[SqlParam::Blob(seq.to_be_bytes().to_vec())],
+        let start = match after {
+            Some(cursor) => {
+                let (seq, hash) = decode_chain_cursor(&cursor)?;
+                let previous = self.counting.query_typed::<StoredChainRow>(
+                    "SELECT seq,substr(wire,1,1048577) AS wire FROM v2_control_chain WHERE seq=?",
+                    &[SqlParam::Integer(seq as i64)],
                 ).map_err(RowsError::Storage)?;
-                    let valid = previous.first().is_some_and(|row| {
-                        row.wire.len() <= MAX_CHAIN_WIRE
-                            && blake3::hash(&row.wire).as_bytes() == &hash
-                    });
-                    if seq < from || !valid {
-                        return Err(RowsError::InvalidInput("invalid_chain_cursor".into()));
-                    }
-                    match seq.checked_add(1) {
-                        Some(next) => next,
-                        None => return Ok(Page::empty()),
-                    }
+                let valid = previous.first().is_some_and(|row| {
+                    row.wire.len() <= MAX_CHAIN_WIRE && blake3::hash(&row.wire).as_bytes() == &hash
+                });
+                if seq < from || !valid {
+                    return Err(RowsError::InvalidInput("invalid_chain_cursor".into()));
                 }
-                None => from,
-            };
+                match seq.checked_add(1) {
+                    Some(next) => next,
+                    None => return Ok(Page::empty()),
+                }
+            }
+            None => from,
+        };
         let stored = self.counting.query_typed::<StoredChainRow>(
-            "SELECT seq,substr(wire,1,1048577) AS wire FROM control_chain WHERE seq>=? ORDER BY seq LIMIT ?",
-            &[SqlParam::Blob(start.to_be_bytes().to_vec()), SqlParam::Integer(CHAIN_PAGE_RECORDS as i64)],
+            "SELECT seq,substr(wire,1,1048577) AS wire FROM v2_control_chain WHERE seq>=? ORDER BY seq LIMIT ?",
+            &[SqlParam::Integer(start as i64), SqlParam::Integer(CHAIN_PAGE_RECORDS as i64)],
         ).map_err(RowsError::Storage)?;
         let rows = stored
             .iter()
@@ -1876,7 +1880,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                     return Err(RowsError::Storage("control_record_too_large".into()));
                 }
                 Ok(ChainRow {
-                    seq: u64::from_be_bytes(fixed(row.seq.clone(), "chain_seq")?),
+                    seq: row.seq as u64,
                     wire: row.wire.clone(),
                 })
             })
@@ -2333,7 +2337,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         let rows = self
             .counting
             .query_typed::<V2RegistersSqlRow>(
-                "SELECT used_bytes, quota_bytes, current_rank, account_generation, delete_episode_seq FROM v2_registers WHERE id = 1",
+                "SELECT used_bytes,quota_bytes,current_rank,account_generation,delete_episode_seq,purging,retention_keep_generations,retention_keep_days FROM v2_registers WHERE id = 1",
                 &[],
             )
             .map_err(RowsError::Storage)?;
@@ -2345,6 +2349,9 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
                 used_bytes: row.used_bytes as u64,
                 quota_bytes: row.quota_bytes as u64,
                 current_rank: row.current_rank as u64,
+                purging: row.purging != 0,
+                retention_keep_generations: row.retention_keep_generations as u64,
+                retention_keep_days: row.retention_keep_days as u64,
             });
         }
         Ok(Registers::default())
@@ -2354,7 +2361,7 @@ impl<B: SqlBackend> AccountRows for SqlRows<B> {
         let rows = self
             .counting
             .query_typed::<ControlHeadSqlRow>(
-                "SELECT control_head FROM mint_roster_meta WHERE id = 1",
+                "SELECT control_head FROM v2_control_meta WHERE id = 1",
                 &[],
             )
             .map_err(RowsError::Storage)?;

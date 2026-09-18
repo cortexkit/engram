@@ -12,10 +12,16 @@ use rows_sql::AccountRows;
 use std::{cell::RefCell, rc::Rc};
 use worker::{Method, Request, Response, Result};
 
+#[path = "lifecycle_routes.rs"]
+mod lifecycle_routes;
 #[path = "read_routes.rs"]
 mod read_routes;
 #[path = "reclamation_routes.rs"]
 mod reclamation_routes;
+#[path = "restore_routes.rs"]
+mod restore_routes;
+#[path = "roster_routes.rs"]
+mod roster_routes;
 #[path = "sync_routes.rs"]
 mod sync_routes;
 
@@ -68,6 +74,21 @@ pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
     account_do: &EngramAccountDo,
 ) -> Option<Result<Response>> {
     let path = req.path();
+    if let Err(error) = rows.prepare_publish_schema() {
+        return Some(Response::error(
+            format!("v2 row storage unavailable: {error}"),
+            500,
+        ));
+    }
+    if let Some(response) = lifecycle_routes::dispatch(req, rows, account_do).await {
+        return Some(response);
+    }
+    if let Some(response) = roster_routes::dispatch(req, rows, account_do).await {
+        return Some(response);
+    }
+    if let Some(response) = restore_routes::dispatch(req, rows, account_do).await {
+        return Some(response);
+    }
     if let Some(response) = read_routes::dispatch(req, rows) {
         return Some(response);
     }

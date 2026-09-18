@@ -1,0 +1,240 @@
+use super::*;
+use rows_sql::{AccountRows, Effect, ObjectState, RowsError};
+use serde::Deserialize;
+use worker::{Method, Request, Response, Result};
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+enum LifecycleRequest {
+    GenesisCreate {
+        account_generation: u64,
+        quota_bytes: u64,
+        control_head: [u8; 32],
+        control_record: Vec<u8>,
+        device: [u8; 16],
+    },
+    Reseed {
+        account_generation: u64,
+    },
+    ReseedConfirm,
+    ReseedOverride,
+    PurgeRequest,
+    QuotaSet {
+        quota_bytes: u64,
+    },
+    RetentionPolicySet {
+        keep_generations: u64,
+        keep_days: u64,
+    },
+    ReleaseEntryFloor {
+        device: [u8; 16],
+        entry: [u8; 16],
+        rank: u64,
+    },
+    ReclaimUnknown {
+        object_id: [u8; 16],
+    },
+}
+
+pub async fn dispatch<B: rows_sql::SqlBackend + 'static>(
+    req: &mut Request,
+    rows: &rows_sql::SqlRows<B>,
+    account_do: &EngramAccountDo,
+) -> Option<Result<Response>> {
+    if req.method() != Method::Post || !req.path().ends_with("/lifecycle") {
+        return None;
+    }
+    if req
+        .headers()
+        .get(crate::DEVICE_PSEUDONYM_HEADER)
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return Some(typed_error(403, "account_jwt_required"));
+    }
+    let request = match req.json::<LifecycleRequest>().await {
+        Ok(request) => request,
+        Err(_) => return Some(typed_error(400, "malformed_lifecycle_request")),
+    };
+    let effects = match lifecycle_effects(rows, request) {
+        Ok(effects) => effects,
+        Err(RowsError::Conflict(code) | RowsError::InvalidInput(code)) => {
+            return Some(typed_error(409, &code));
+        }
+        Err(error) => return Some(Response::error(error.to_string(), 500)),
+    };
+    Some(match apply_effects(rows, account_do, effects).await {
+        Ok(()) => Response::from_json(&serde_json::json!({"applied": true})),
+        Err(error) => Response::error(error.to_string(), 500),
+    })
+}
+
+fn lifecycle_effects(
+    rows: &impl AccountRows,
+    request: LifecycleRequest,
+) -> std::result::Result<Vec<Effect>, RowsError> {
+    let mut registers = rows.registers()?;
+    match request {
+        LifecycleRequest::GenesisCreate {
+            account_generation,
+            quota_bytes,
+            control_head,
+            control_record,
+            device,
+        } => {
+            if rows.control_head()? != [0; 32] || !rows.roster()?.devices.is_empty() {
+                return Err(RowsError::Conflict("genesis_exists".into()));
+            }
+            if control_record.is_empty()
+                || blake3::hash(&control_record).as_bytes() != &control_head
+            {
+                return Err(RowsError::InvalidInput("control_head_mismatch".into()));
+            }
+            registers.account_generation = account_generation;
+            registers.quota_bytes = quota_bytes;
+            Ok(vec![
+                Effect::UpdateRegisters(registers),
+                Effect::SetControlHead(control_head),
+                Effect::InsertChain(rows_sql::ChainRow {
+                    seq: 0,
+                    wire: control_record,
+                }),
+                Effect::UpdateRoster(rows_sql::RosterState {
+                    devices: vec![device],
+                }),
+            ])
+        }
+        LifecycleRequest::Reseed { account_generation } => {
+            if account_generation <= registers.account_generation {
+                return Err(RowsError::Conflict(
+                    "account_generation_not_advanced".into(),
+                ));
+            }
+            registers.account_generation = account_generation;
+            Ok(vec![
+                Effect::UpdateRegisters(registers),
+                Effect::SetSessionReseedUnacked(true),
+            ])
+        }
+        LifecycleRequest::ReseedConfirm | LifecycleRequest::ReseedOverride => {
+            Ok(vec![Effect::SetSessionReseedUnacked(false)])
+        }
+        LifecycleRequest::PurgeRequest => {
+            registers.purging = true;
+            Ok(vec![Effect::UpdateRegisters(registers)])
+        }
+        LifecycleRequest::QuotaSet { quota_bytes } => {
+            if quota_bytes < registers.used_bytes {
+                return Err(RowsError::Conflict("quota_below_used_bytes".into()));
+            }
+            registers.quota_bytes = quota_bytes;
+            Ok(vec![Effect::UpdateRegisters(registers)])
+        }
+        LifecycleRequest::RetentionPolicySet {
+            keep_generations,
+            keep_days,
+        } => {
+            registers.retention_keep_generations = keep_generations;
+            registers.retention_keep_days = keep_days;
+            Ok(vec![Effect::UpdateRegisters(registers)])
+        }
+        LifecycleRequest::ReleaseEntryFloor {
+            device,
+            entry,
+            rank,
+        } => Ok(vec![Effect::SetFloorRelease {
+            dev: device,
+            entry,
+            release: rows_sql::FloorRelease {
+                rank,
+                at: rows.request_time(),
+            },
+        }]),
+        LifecycleRequest::ReclaimUnknown { object_id } => {
+            let object = rows
+                .object(&object_id)?
+                .ok_or_else(|| RowsError::NotFound("object".into()))?;
+            if object.state != ObjectState::ProtectedUnknown || object.refcount != 0 {
+                return Err(RowsError::Conflict("object_not_unknown_candidate".into()));
+            }
+            Ok(vec![
+                Effect::UpdateObjectState {
+                    id: object_id,
+                    state: ObjectState::DeletePending,
+                },
+                Effect::UpdateObjectUnreferencedSince {
+                    id: object_id,
+                    at: Some(rows.request_time()),
+                },
+            ])
+        }
+    }
+}
+
+fn typed_error(status: u16, code: &str) -> Result<Response> {
+    Ok(Response::from_json(&serde_json::json!({"code": code}))?.with_status(status))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rows_sql::{AccountRows, Effect, MemRows, ObjectRow, ObjectState};
+    use super::{lifecycle_effects, LifecycleRequest};
+
+    #[test]
+    fn lifecycle_rows_cover_genesis_quota_retention_and_unknown_reclaim() {
+        let mut rows = MemRows::new();
+        let record = b"genesis".to_vec();
+        let head = *blake3::hash(&record).as_bytes();
+        let effects = lifecycle_effects(
+            &rows,
+            LifecycleRequest::GenesisCreate {
+                account_generation: 1,
+                quota_bytes: 100,
+                control_head: head,
+                control_record: record,
+                device: [1; 16],
+            },
+        )
+        .unwrap();
+        rows.apply(&effects).unwrap();
+        assert_eq!(rows.control_head().unwrap(), head);
+        assert_eq!(rows.roster().unwrap().devices, vec![[1; 16]]);
+        assert_eq!(rows.chain_page(0, None).unwrap().rows.len(), 1);
+
+        let effects = lifecycle_effects(
+            &rows,
+            LifecycleRequest::RetentionPolicySet {
+                keep_generations: 3,
+                keep_days: 7,
+            },
+        )
+        .unwrap();
+        rows.apply(&effects).unwrap();
+        assert_eq!(rows.registers().unwrap().retention_keep_generations, 3);
+
+        let unknown = ObjectRow {
+            object_id: [2; 16],
+            object_type: 1,
+            state: ObjectState::ProtectedUnknown,
+            wire_len: 4,
+            wire_b3: [3; 32],
+            upload_seq: 0,
+            refcount: 0,
+            unreferenced_since: None,
+            session_provenance: None,
+            claim_expiry: None,
+        };
+        rows.apply(&[Effect::InsertObject(unknown)]).unwrap();
+        let effects = lifecycle_effects(
+            &rows,
+            LifecycleRequest::ReclaimUnknown { object_id: [2; 16] },
+        )
+        .unwrap();
+        rows.apply(&effects).unwrap();
+        assert_eq!(
+            rows.object(&[2; 16]).unwrap().unwrap().state,
+            ObjectState::DeletePending
+        );
+    }
+}

@@ -393,6 +393,9 @@ pub struct Registers {
     pub used_bytes: u64,
     pub quota_bytes: u64,
     pub current_rank: u64,
+    pub purging: bool,
+    pub retention_keep_generations: u64,
+    pub retention_keep_days: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -562,6 +565,8 @@ pub enum Effect {
         timestamp: u64,
     },
     UpdateRegisters(Registers),
+    SetControlHead([u8; 32]),
+    InsertChain(ChainRow),
     UpdateRoster(RosterState),
     SetSessionReseedUnacked(bool),
     UpsertSessionWatermark(SessionWatermark),
@@ -1426,6 +1431,12 @@ impl AccountRows for MemRows {
                 }
                 Effect::UpdateRegisters(regs) => {
                     self.reg = regs.clone();
+                }
+                Effect::SetControlHead(head) => {
+                    self.control_head = *head;
+                }
+                Effect::InsertChain(row) => {
+                    self.control_chain.insert(row.seq, row.wire.clone());
                 }
                 Effect::UpdateRoster(roster) => {
                     self.roster_state = roster.clone();

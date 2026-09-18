@@ -518,6 +518,20 @@ fn classify_edge_route<'a>(method: &Method, segments: &'a [&'a str]) -> EdgeRout
                 trailing_segment: None,
             }
         }
+        (
+            Method::Post,
+            ["a", account_id, route @ ("lifecycle" | "roster" | "publish" | "restore" | "session")],
+        ) => EdgeRoute::AccountDo {
+            account_id,
+            route,
+            trailing_segment: None,
+        },
+        (Method::Post, ["a", account_id, "auth"]) => EdgeRoute::DeviceAuth { account_id },
+        (Method::Delete, ["a", account_id, "purge"]) => EdgeRoute::AccountDo {
+            account_id,
+            route: "purge",
+            trailing_segment: None,
+        },
         (Method::Put, ["o", object_id]) => EdgeRoute::PutObject(object_id),
         (Method::Get, ["o", object_id]) => EdgeRoute::GetObject(object_id),
         (Method::Put, ["wrapper", locator]) => EdgeRoute::PutWrapper(locator),
@@ -707,10 +721,13 @@ pub(crate) fn account_route_credential_denial(
     route: &str,
 ) -> Option<&'static str> {
     match (profile, route) {
-        (auth::CredentialProfile::WorkerToken, "gc-delete") => Some("worker_token_forbidden"),
-        (auth::CredentialProfile::AccountJwt, "publish" | "chain" | "generations") => {
-            Some("device_token_required")
+        (auth::CredentialProfile::WorkerToken, "gc-delete" | "lifecycle") => {
+            Some("worker_token_forbidden")
         }
+        (
+            auth::CredentialProfile::AccountJwt,
+            "publish" | "roster" | "restore" | "session" | "chain" | "generations",
+        ) => Some("device_token_required"),
         _ => None,
     }
 }
