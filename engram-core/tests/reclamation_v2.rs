@@ -125,8 +125,12 @@ fn page_map_chain_retires_and_quota_moves_only_at_delete_confirm() {
     ])
     .unwrap();
     let total_wire = base.wire_len + patch_one.wire_len + patch_two.wire_len;
+    let mut manifest = object(20, 0);
+    manifest.object_type = engram_core::envelope::ObjectType::Manifest as u8;
+    manifest.refcount = 0;
     let mut rows = MemRows::new();
     rows.apply(&[
+        Effect::InsertObject(manifest.clone()),
         Effect::InsertObject(base.clone()),
         Effect::InsertObject(patch_one.clone()),
         Effect::InsertObject(patch_two.clone()),
@@ -209,6 +213,11 @@ fn page_map_chain_retires_and_quota_moves_only_at_delete_confirm() {
     // Intent revoke also performs only external idempotent I/O.
     used_after_each_step.push(rows.registers().unwrap().used_bytes);
 
+    assert_eq!(
+        rows.object(&manifest.object_id).unwrap().unwrap().state,
+        ObjectState::Live,
+        "retiring every entry must not retire the generation manifest"
+    );
     rows.apply(&[
         Effect::UpdateEntryState {
             dev: device,
@@ -232,6 +241,15 @@ fn page_map_chain_retires_and_quota_moves_only_at_delete_confirm() {
         vec![total_wire, total_wire, total_wire, 0, 0, 0]
     );
     assert_eq!(rows.generation(&device, 1).unwrap(), None);
+    assert_eq!(
+        rows.object(&manifest.object_id).unwrap().unwrap().state,
+        ObjectState::DeletePending
+    );
+    assert!(rows
+        .object_generations(&manifest.object_id, None)
+        .unwrap()
+        .rows
+        .is_empty());
     for id in ids.iter() {
         assert_eq!(
             rows.object(id).unwrap().unwrap().state,

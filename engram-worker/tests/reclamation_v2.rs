@@ -162,6 +162,12 @@ fn run_map_chain_schedule<S: AccountRows>(rows: &mut S) {
         .cloned()
         .map(Effect::InsertObject)
         .collect::<Vec<_>>();
+    for id in [20, 22] {
+        let mut manifest = page_map(id, 0);
+        manifest.object_type = engram_core::envelope::ObjectType::Manifest as u8;
+        manifest.refcount = 0;
+        setup.push(Effect::InsertObject(manifest));
+    }
     setup.extend([
         Effect::InsertGeneration(GenerationRow {
             device,
@@ -325,6 +331,14 @@ fn run_map_chain_schedule<S: AccountRows>(rows: &mut S) {
         ObjectState::Live
     );
     assert!(rows.generation(&device, 1).unwrap().is_none());
+    assert_eq!(
+        rows.object(&[20; 16]).unwrap().unwrap().state,
+        ObjectState::DeletePending
+    );
+    assert_eq!(
+        rows.object(&[22; 16]).unwrap().unwrap().state,
+        ObjectState::Live
+    );
     assert!(rows.generation(&device, 2).unwrap().is_some());
     assert_quota_invariant(rows, &ids).unwrap();
 }

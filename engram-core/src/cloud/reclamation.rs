@@ -277,14 +277,42 @@ pub fn delete_generation<S: AccountRows>(
     if !matches!(generation.state, GenerationState::Deleting(_)) {
         return Err(RowsError::Conflict("generation_not_deleting".into()));
     }
-    let entries = rows.generation_entries(&device, rank, None)?.rows;
+    let entries = rows.generation_entries(&device, rank, None)?;
+    if entries.next.is_some() {
+        return Err(RowsError::Conflict(
+            "generation_entry_cleanup_page_required".into(),
+        ));
+    }
     if entries
+        .rows
         .iter()
         .any(|entry| !matches!(entry.entry_state, EntryState::Retired | EntryState::Lost))
     {
         return Err(RowsError::Conflict("generation_has_live_entries".into()));
     }
+    let closure = rows.closure_page(&device, rank, None)?;
+    if closure.next.is_some() {
+        return Err(RowsError::Conflict(
+            "generation_support_cleanup_page_required".into(),
+        ));
+    }
+    let support_ids = IdSet::<256>::new(closure.rows.clone())?;
+    if rows
+        .support(&device, rank, &support_ids)?
+        .iter()
+        .any(|support| support.active_entries != 0)
+    {
+        return Err(RowsError::Conflict("generation_has_active_support".into()));
+    }
+    let manifest = rows
+        .object(&generation.manifest_id)?
+        .ok_or_else(|| RowsError::NotFound("generation_manifest".into()))?;
+    if manifest.object_type != crate::envelope::ObjectType::Manifest as u8 {
+        return Err(RowsError::Conflict("generation_manifest_type".into()));
+    }
+
     let mut effects = entries
+        .rows
         .into_iter()
         .map(|entry| Effect::DeleteGenerationEntry {
             dev: device,
@@ -292,7 +320,22 @@ pub fn delete_generation<S: AccountRows>(
             entry: entry.entry_pseudonym,
         })
         .collect::<Vec<_>>();
-    effects.push(Effect::DeleteGeneration { dev: device, rank });
+    effects.extend(closure.rows.into_iter().map(|id| Effect::DeleteSupport {
+        dev: device,
+        rank,
+        id,
+    }));
+    effects.extend([
+        Effect::UpdateObjectState {
+            id: generation.manifest_id,
+            state: ObjectState::DeletePending,
+        },
+        Effect::UpdateObjectUnreferencedSince {
+            id: generation.manifest_id,
+            at: Some(rows.request_time()),
+        },
+        Effect::DeleteGeneration { dev: device, rank },
+    ]);
     Ok(effects)
 }
 

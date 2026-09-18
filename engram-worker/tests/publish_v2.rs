@@ -2446,3 +2446,105 @@ fn publication_deadline_is_visible_without_an_alarm_transition() {
         .unwrap();
     assert_eq!(stored, 0);
 }
+
+#[test]
+fn empty_closure_publication_keeps_its_manifest_live() {
+    fn exercise(rows: &mut impl AccountRows) {
+        seed_registers(rows);
+        let pub_id = [0xf1; 16];
+        let device = [0xf2; 16];
+        let manifest_id = [0xf3; 16];
+        process_publish(
+            rows,
+            PublishRequest::Reserve {
+                pub_id,
+                bytes: 10,
+                expires_at: 100,
+            },
+            1,
+        )
+        .unwrap();
+        process_publish(
+            rows,
+            PublishRequest::ClaimBatch {
+                pub_id,
+                claims: vec![PublishClaim {
+                    object_id: manifest_id,
+                    object_type: ObjectType::Manifest as u8,
+                    wire_len: 10,
+                    wire_b3: [0xf4; 32],
+                }],
+            },
+            2,
+        )
+        .unwrap();
+        let declaration = PublicationDeclaration {
+            entries: vec![PublicationEntry {
+                entry_pseudonym: [0xf5; 16],
+                disposition: PublicationDisposition::Skipped("not present".into()),
+                object_count: 0,
+            }],
+            closure: vec![],
+            support: vec![],
+        };
+        process_publish(
+            rows,
+            PublishRequest::HeadCasBegin {
+                declaration: declaration.clone(),
+                pub_id,
+                device,
+                rank: 1,
+                manifest_id,
+                expected_manifest_id: None,
+                head_hash: [0xf6; 32],
+            },
+            3,
+        )
+        .unwrap();
+        process_publish(
+            rows,
+            PublishRequest::HeadCasPage {
+                pub_id,
+                cursor: 0,
+                records: declaration.page(0).unwrap(),
+            },
+            4,
+        )
+        .unwrap();
+        process_publish(
+            rows,
+            PublishRequest::HeadCasCommit {
+                pub_id,
+                device,
+                rank: 1,
+                manifest_id,
+                head_hash: [0xf6; 32],
+            },
+            5,
+        )
+        .unwrap();
+        assert!(rows.closure_page(&device, 1, None).unwrap().rows.is_empty());
+        assert_eq!(
+            rows.object(&manifest_id).unwrap().unwrap().state,
+            ObjectState::Live
+        );
+        assert_eq!(
+            rows.object_generations(&manifest_id, None).unwrap().rows,
+            vec![(device, 1)]
+        );
+        materialize_publication_page(rows, pub_id, None, 6).unwrap();
+        assert_eq!(
+            rows.object(&manifest_id).unwrap().unwrap().state,
+            ObjectState::Live
+        );
+    }
+
+    exercise(&mut MemRows::new());
+    let counters = RequestCounters::new(Arc::new(InstanceGauge::new(
+        "empty-closure-manifest".into(),
+    )));
+    exercise(&mut SqlRows::new(CountingSql::new(
+        Arc::new(TestSqlBackend::new()),
+        counters,
+    )));
+}

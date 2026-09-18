@@ -1724,6 +1724,18 @@ impl<B: SqlBackend> SqlRows<B> {
                 )
                 .map_err(RowsError::Storage)?;
         }
+        if let Effect::DeleteGenerationEntry { dev, rank, entry } = effect {
+            self.counting
+                .exec_direct(
+                    "DELETE FROM v2_entry_support WHERE device=? AND rank=? AND entry_pseudonym=?",
+                    &[
+                        SqlParam::Blob(dev.to_vec()),
+                        SqlParam::Integer(*rank as i64),
+                        SqlParam::Blob(entry.to_vec()),
+                    ],
+                )
+                .map_err(RowsError::Storage)?;
+        }
         if let Effect::UpdateRoster(roster) = effect {
             self.counting
                 .exec_direct("DELETE FROM v2_roster", &[])
