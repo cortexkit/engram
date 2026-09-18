@@ -229,6 +229,19 @@ pub enum PublishRequest {
     },
 }
 
+impl PublishRequest {
+    pub fn signed_operation(&self) -> Operation {
+        match self {
+            Self::Reserve { .. } => Operation::QuotaReserve,
+            Self::ClaimBatch { .. } => Operation::ObjectReserve,
+            Self::HeadCasBegin { .. } | Self::HeadCasPage { .. } | Self::HeadCasCommit { .. } => {
+                Operation::ManifestHeadCas
+            }
+            Self::JournalAppend { .. } => Operation::JournalIntentAppend,
+        }
+    }
+}
+
 /// A publication request bound to the exact account control head observed by
 /// the device that minted its short-lived Worker token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,6 +254,34 @@ pub struct PublishEnvelope {
 /// Encode one exact-head-fenced request for the v2 publish capability route.
 pub fn publish_request(request: &PublishEnvelope) -> Result<Vec<u8>, serde_json::Error> {
     serde_json::to_vec(request)
+}
+
+/// Sign the canonical publication body using the shared request framing.
+/// The body contains the publication or journal identity, while the operation
+/// tag prevents replaying the same signature on a different route family.
+pub fn signed_publish_request(
+    key: &SigningKey,
+    ctx: &OpContext,
+    request: &PublishEnvelope,
+    nonce: [u8; 24],
+) -> Result<Vec<u8>, serde_json::Error> {
+    let idempotency_key = match &request.request {
+        PublishRequest::Reserve { pub_id, .. }
+        | PublishRequest::ClaimBatch { pub_id, .. }
+        | PublishRequest::HeadCasBegin { pub_id, .. }
+        | PublishRequest::HeadCasPage { pub_id, .. }
+        | PublishRequest::HeadCasCommit { pub_id, .. } => *pub_id,
+        PublishRequest::JournalAppend { device, .. } => *device,
+    };
+    Ok(build(
+        key,
+        ctx,
+        request.request.signed_operation(),
+        [0; 32],
+        publish_request(request)?,
+        idempotency_key,
+        nonce,
+    ))
 }
 
 fn assemble(req: &SignedReq, op_body: &[u8]) -> Vec<u8> {

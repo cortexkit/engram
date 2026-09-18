@@ -688,6 +688,66 @@ fn publish_invalid(message: impl Into<String>) -> RowsError {
     RowsError::InvalidInput(message.into())
 }
 
+/// Check the signed publication envelope against current account rows.
+/// The caller must perform this check and consume the returned nonce in the
+/// same transaction as settlement; a successful read alone does not reserve it.
+pub fn verify_signed_publish<S: AccountRows>(
+    rows: &S,
+    wire: &[u8],
+    account: &[u8; 16],
+    now: u64,
+) -> R<(engram_core::signed_req::SignedReq, PublishEnvelope)> {
+    use engram_core::signed_req::{req_from_bytes, verify_req_by_key};
+    let length: [u8; 4] = wire
+        .get(..4)
+        .and_then(|v| v.try_into().ok())
+        .ok_or_else(|| publish_invalid("malformed_signed_publish"))?;
+    let end = 4usize
+        .checked_add(u32::from_le_bytes(length) as usize)
+        .filter(|end| *end <= wire.len())
+        .ok_or_else(|| publish_invalid("malformed_signed_publish"))?;
+    let signed =
+        req_from_bytes(&wire[4..end]).ok_or_else(|| publish_invalid("malformed_signed_publish"))?;
+    let body = &wire[end..];
+    let envelope: PublishEnvelope =
+        serde_json::from_slice(body).map_err(|_| publish_invalid("malformed_publish_request"))?;
+    if signed.account_id != *account {
+        return Err(publish_conflict("account_mismatch"));
+    }
+    if signed.operation != envelope.request.signed_operation() || signed.resource_id != [0; 32] {
+        return Err(publish_conflict("publish_operation_mismatch"));
+    }
+    let current_head = rows.control_head()?;
+    if signed.control_head != current_head || envelope.control_head != current_head {
+        return Err(publish_conflict("control_head_mismatch"));
+    }
+    if signed.expiry_do_ms <= now {
+        return Err(publish_conflict("publish_request_expired"));
+    }
+    let generation = u32::try_from(rows.registers()?.account_generation)
+        .map_err(|_| publish_invalid("account_generation_overflow"))?;
+    verify_req_by_key(&signed, body, &signed.signer_pubkey, generation)
+        .map_err(|_| publish_conflict("invalid_publish_signature"))?;
+    let device = engram_core::cloud::sync::device_pseudonym(&signed.signer_pubkey);
+    if !rows.roster()?.devices.contains(&device) {
+        return Err(publish_conflict("device_not_enrolled"));
+    }
+    match &envelope.request {
+        PublishRequest::HeadCasBegin { device: owner, .. }
+        | PublishRequest::HeadCasCommit { device: owner, .. }
+        | PublishRequest::JournalAppend { device: owner, .. }
+            if *owner != device =>
+        {
+            return Err(publish_conflict("publish_device_mismatch"));
+        }
+        _ => {}
+    }
+    if rows.nonce_seen(&signed.nonce)? {
+        return Err(publish_conflict("publish_nonce_replayed"));
+    }
+    Ok((signed, envelope))
+}
+
 pub fn process_publish<S: AccountRows>(
     rows: &mut S,
     request: PublishRequest,
