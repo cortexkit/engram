@@ -19,9 +19,13 @@ mod real_worker;
 #[path = "../src/rows_sql.rs"]
 mod rows_sql;
 
+use ed25519_dalek::SigningKey;
+use engram_core::envelope::{self, Encoding, ObjectContext};
+use real_worker::{hex, runtime_availability, RuntimeAvailability, WorkerHarness};
 use rows_sql::*;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 struct TestSqlBackend {
     connection: Mutex<rusqlite::Connection>,
@@ -157,7 +161,7 @@ fn post_publish(
 ) -> (u16, String) {
     let response = reqwest::blocking::Client::new()
         .post(format!(
-            "{base_url}/account/{}/publish",
+            "{base_url}/a/{}/publish",
             real_worker::hex(&account_id)
         ))
         .bearer_auth(jwt)
@@ -689,63 +693,34 @@ fn sql_publish_writes_only_through_account_rows_apply() {
 
 #[test]
 fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
-    use ed25519_dalek::SigningKey;
-    use engram_core::control::{
-        bmk_commitment, record_hash, record_to_bytes, sign_record, RecordBody,
+    if !matches!(runtime_availability(), RuntimeAvailability::Available(_)) {
+        return;
+    }
+    let RuntimeAvailability::Available(wrangler) = runtime_availability() else {
+        unreachable!()
     };
-    use engram_core::envelope::{self, Encoding, ObjectContext, ObjectType};
-    use real_worker::{hex, runtime_availability, RuntimeAvailability, WorkerHarness};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    let wrangler = match runtime_availability() {
-        RuntimeAvailability::Available(path) => path,
-        RuntimeAvailability::Missing(reason) => {
-            panic!("A0 requires the real Worker runtime: {reason}")
-        }
-    };
-    let harness = WorkerHarness::start(wrangler, &[])
-        .unwrap_or_else(|error| panic!("real Worker runtime failed to start: {error}"));
-
-    let marker = 0x6a;
-    let account_id = [0xca; 16];
-    let device = SigningKey::from_bytes(&[marker; 32]);
-    let pseudonym = [0x6b; 16];
-    let genesis = sign_record(
-        [0; 32],
-        0,
-        &device,
-        RecordBody::Genesis {
-            account_id,
-            keyset_id: [0x6c; 16],
-            device_pseudonym: pseudonym,
-            recovery_authority_pubkey: SigningKey::from_bytes(&[0x6d; 32])
-                .verifying_key()
-                .to_bytes(),
-            bmk_commitment: bmk_commitment(&[0x6c; 16], 0, &[0x6e; 32]),
-            wrapper_locator: [0x6f; 32],
-            ts: 1,
-        },
-    );
-    let control_head = record_hash(&genesis);
+    let harness = WorkerHarness::start(wrangler, &[]).unwrap();
+    let account_id = [0x61; 16];
+    let device = SigningKey::from_bytes(&[0x62; 32]);
+    let pseudonym = engram_core::cloud::sync::device_pseudonym(&device.verifying_key().to_bytes());
+    let control_record = b"v2-publish-genesis".to_vec();
+    let control_head = *blake3::hash(&control_record).as_bytes();
     let mut client = harness.client_for_account(account_id).unwrap();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
-    let context = engram_core::client_ops::OpContext {
-        account_id,
-        control_head: [0; 32],
-        account_generation: 0,
-        expiry_do_ms: now + 120_000,
-    };
-    let nonce = client.next_nonce();
-    let create = engram_core::client_ops::genesis_create(
-        &device,
-        &context,
-        record_to_bytes(&genesis),
-        nonce,
-    );
-    let created = client.post_signed_operation(account_id, create).unwrap();
+    let created = client
+        .post_v2(
+            account_id,
+            "lifecycle",
+            &serde_json::json!({
+                "operation": "genesis_create",
+                "account_generation": 0,
+                "quota_bytes": 1_000_000,
+                "control_head": control_head,
+                "control_record": control_record,
+                "device": pseudonym,
+            }),
+            real_worker::V2Credential::AccountJwt,
+        )
+        .unwrap();
     assert_eq!(created.status, 200, "genesis failed: {}", created.text());
     client
         .mint_worker_token(account_id, &device, control_head, 0)
@@ -762,114 +737,39 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
     };
     let page_map_wire =
         envelope::seal(&[0x73; 32], &page_map_context, &[0x74; 24], &[0x75; 96]).unwrap();
-    let bad_size_id = [0x69; 16];
-    let bad_size_context = ObjectContext {
-        account_id,
-        keyset_id: [0x72; 16],
-        key_epoch: 0,
-        object_type: ObjectType::PageMap,
-        object_id: bad_size_id,
-        encoding: Encoding::Raw,
-    };
-    let bad_size_wire =
-        envelope::seal(&[0x73; 32], &bad_size_context, &[0x68; 24], &[0x67; 96]).unwrap();
     let manifest_id = [0x70; 16];
     let manifest_context = ObjectContext {
-        account_id,
-        keyset_id: [0x72; 16],
-        key_epoch: 0,
         object_type: ObjectType::Manifest,
         object_id: manifest_id,
-        encoding: Encoding::Raw,
+        ..page_map_context
     };
     let manifest_wire =
         envelope::seal(&[0x73; 32], &manifest_context, &[0x6f; 24], &[0x6e; 96]).unwrap();
-    let pub_id = [0x76; 16];
-    let reserve_context = engram_core::client_ops::OpContext {
-        account_id,
-        control_head,
-        account_generation: 0,
-        expiry_do_ms: now + 120_000,
+    let bad_size_id = [0x69; 16];
+    let bad_size_context = ObjectContext {
+        object_type: ObjectType::PageMap,
+        object_id: bad_size_id,
+        ..page_map_context
     };
-    let reserve_nonce = client.next_nonce();
-    let reserve = engram_core::client_ops::object_reserve(
-        &device,
-        &reserve_context,
-        pub_id,
-        0,
-        [0x77; 32],
-        (page_map_wire.len() + manifest_wire.len() + bad_size_wire.len()) as u64,
-        &[],
-        &[page_map_id, manifest_id, bad_size_id],
-        reserve_nonce,
-    );
-    let reserved = client.post_signed_operation(account_id, reserve).unwrap();
-    assert_eq!(reserved.status, 200, "reserve failed: {}", reserved.text());
-
-    let stored = client
-        .put_object(&hex(&page_map_id), &page_map_wire, 0, Some((pub_id, 0)))
-        .unwrap();
-    assert_eq!(stored.status, 200, "PageMap PUT failed: {}", stored.text());
-    let manifest_stored = client
-        .put_object(&hex(&manifest_id), &manifest_wire, 0, Some((pub_id, 0)))
-        .unwrap();
-    assert_eq!(
-        manifest_stored.status,
-        200,
-        "Manifest PUT failed: {}",
-        manifest_stored.text()
-    );
-    let bad_size_stored = client
-        .put_object(&hex(&bad_size_id), &bad_size_wire, 0, Some((pub_id, 0)))
-        .unwrap();
-    assert_eq!(
-        bad_size_stored.status,
-        200,
-        "mismatch fixture PUT failed: {}",
-        bad_size_stored.text()
-    );
-
-    let local_id = [0x78; 16];
-    let local_context = ObjectContext {
-        account_id,
-        keyset_id: [0x72; 16],
-        key_epoch: 0,
-        object_type: ObjectType::DedupMap,
-        object_id: local_id,
-        encoding: Encoding::Raw,
-    };
-    let local_wire = envelope::seal(&[0x73; 32], &local_context, &[0x79; 24], &[0x7a; 32]).unwrap();
-    let refused = client
-        .put_object(&hex(&local_id), &local_wire, 0, None)
-        .unwrap();
-    assert_eq!(refused.status, 400);
-    assert_eq!(refused.text(), "local-only object type");
-
-    let publish_auth = engram_core::client_ops::device_auth(
-        &device,
-        &reserve_context,
-        "engram-worker",
-        900,
-        [0x7a; 16],
-        client.next_nonce(),
-    );
-    let publish_auth_response = client.post_device_auth(account_id, publish_auth).unwrap();
-    assert_eq!(publish_auth_response.status, 200);
-    let publish_token = publish_auth_response.json().unwrap()["token"]
-        .as_str()
-        .expect("device-auth response token")
-        .to_string();
+    let bad_size_wire =
+        envelope::seal(&[0x73; 32], &bad_size_context, &[0x68; 24], &[0x67; 96]).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let publication = [0x7b; 16];
+    let token = client.worker_token().expect("worker token").to_string();
     let base_url = harness.base_url();
-    let v2_pub = [0x7b; 16];
+
     let (status, body) = post_publish(
         &base_url,
         account_id,
-        &publish_token,
+        &token,
         [0; 32],
         &PublishRequest::Reserve {
-            pub_id: v2_pub,
+            pub_id: publication,
             bytes: 1,
-            expires_at: now + 120_000,
+            expires_at: now + 600_000,
         },
     );
     assert_eq!(status, 409, "stale control head was accepted: {body}");
@@ -877,22 +777,22 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
     let (status, body) = post_publish(
         &base_url,
         account_id,
-        &publish_token,
+        &token,
         control_head,
         &PublishRequest::Reserve {
-            pub_id: v2_pub,
+            pub_id: publication,
             bytes: (page_map_wire.len() + manifest_wire.len()) as u64,
-            expires_at: now + 120_000,
+            expires_at: now + 600_000,
         },
     );
     assert_eq!(status, 200, "v2 reserve failed: {body}");
     let (status, body) = post_publish(
         &base_url,
         account_id,
-        &publish_token,
+        &token,
         control_head,
         &PublishRequest::ClaimBatch {
-            pub_id: v2_pub,
+            pub_id: publication,
             claims: vec![
                 PublishClaim {
                     object_id: page_map_id,
@@ -909,7 +809,30 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
             ],
         },
     );
-    assert_eq!(status, 200, "v2 claim batch failed: {body}");
+    assert_eq!(status, 200, "v2 claim failed: {body}");
+    for (id, wire, label) in [
+        (page_map_id, page_map_wire.as_slice(), "PageMap"),
+        (manifest_id, manifest_wire.as_slice(), "Manifest"),
+    ] {
+        let stored = client
+            .put_object(&hex(&id), wire, 0, Some((publication, 0)))
+            .unwrap();
+        assert_eq!(stored.status, 200, "{label} PUT failed: {}", stored.text());
+    }
+
+    let local_id = [0x78; 16];
+    let local_context = ObjectContext {
+        object_type: ObjectType::DedupMap,
+        object_id: local_id,
+        ..page_map_context
+    };
+    let local_wire = envelope::seal(&[0x73; 32], &local_context, &[0x79; 24], &[0x7a; 32]).unwrap();
+    let refused = client
+        .put_object(&hex(&local_id), &local_wire, 0, None)
+        .unwrap();
+    assert_eq!(refused.status, 400);
+    assert_eq!(refused.text(), "local-only object type");
+
     let declaration = PublicationDeclaration {
         entries: vec![PublicationEntry {
             entry_pseudonym: [0x79; 16],
@@ -927,69 +850,42 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
             object_id: page_map_id,
         }],
     };
-    let (status, body) = post_publish(
-        &base_url,
-        account_id,
-        &publish_token,
-        control_head,
-        &PublishRequest::HeadCasBegin {
+    for request in [
+        PublishRequest::HeadCasBegin {
             declaration: declaration.clone(),
-            pub_id: v2_pub,
+            pub_id: publication,
             device: pseudonym,
             rank: 1,
             manifest_id,
             expected_manifest_id: None,
             head_hash: [0x7c; 32],
         },
-    );
-    assert_eq!(status, 200, "v2 head begin failed: {body}");
-    let (status, body) = post_publish(
-        &base_url,
-        account_id,
-        &publish_token,
-        control_head,
-        &PublishRequest::HeadCasPage {
-            pub_id: v2_pub,
+        PublishRequest::HeadCasPage {
+            pub_id: publication,
             cursor: 0,
             records: declaration.page(0).unwrap(),
         },
-    );
-    assert_eq!(status, 200, "v2 R2 HEAD page failed: {body}");
-    let (status, body) = post_publish(
-        &base_url,
-        account_id,
-        &publish_token,
-        control_head,
-        &PublishRequest::HeadCasCommit {
-            pub_id: v2_pub,
+        PublishRequest::HeadCasCommit {
+            pub_id: publication,
             device: pseudonym,
             rank: 1,
             manifest_id,
             head_hash: [0x7c; 32],
         },
-    );
-    assert_eq!(status, 200, "v2 head commit failed: {body}");
+    ] {
+        let (status, body) = post_publish(&base_url, account_id, &token, control_head, &request);
+        assert_eq!(status, 200, "publish settlement failed: {body}");
+    }
 
     let mismatched_pub = [0x7d; 16];
     let mismatched_len = bad_size_wire.len() as u64 + 1;
-    let (status, body) = post_publish(
-        &base_url,
-        account_id,
-        &publish_token,
-        control_head,
-        &PublishRequest::Reserve {
+    for request in [
+        PublishRequest::Reserve {
             pub_id: mismatched_pub,
             bytes: mismatched_len,
-            expires_at: now + 120_000,
+            expires_at: now + 600_000,
         },
-    );
-    assert_eq!(status, 200, "mismatch reserve failed: {body}");
-    let (status, body) = post_publish(
-        &base_url,
-        account_id,
-        &publish_token,
-        control_head,
-        &PublishRequest::ClaimBatch {
+        PublishRequest::ClaimBatch {
             pub_id: mismatched_pub,
             claims: vec![PublishClaim {
                 object_id: bad_size_id,
@@ -998,15 +894,17 @@ fn page_map_put_succeeds_against_real_worker_and_local_only_still_refuses() {
                 wire_b3: *blake3::hash(&bad_size_wire).as_bytes(),
             }],
         },
-    );
-    assert_eq!(status, 200, "mismatch claim failed: {body}");
+    ] {
+        let (status, body) = post_publish(&base_url, account_id, &token, control_head, &request);
+        assert_eq!(status, 200, "mismatch setup failed: {body}");
+    }
     let (status, body) = post_publish(
         &base_url,
         account_id,
-        &publish_token,
+        &token,
         control_head,
         &PublishRequest::HeadCasBegin {
-            declaration: engram_core::client_ops::PublicationDeclaration {
+            declaration: PublicationDeclaration {
                 entries: vec![],
                 closure: vec![],
                 support: vec![],

@@ -986,6 +986,10 @@ impl WorkerClient {
         })
     }
 
+    pub fn worker_token(&self) -> Option<&str> {
+        self.worker_token.as_deref()
+    }
+
     pub fn post_v2(
         &self,
         account_id: [u8; 16],
