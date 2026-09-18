@@ -31,11 +31,13 @@ pub struct WireCaptureHold {
 
 impl WireCaptureHold {
     fn identity(&self, capture_id: &str) -> BindIdentity {
-        BindIdentity {
-            project_root: self.project_root.clone(),
-            harness: "engram-capture-hold".into(),
-            session: format!("capture-{capture_id}"),
-        }
+        // No registered project id on capture-hold binds, for the same reason as
+        // restore_unit: engram cannot resolve one consistently, so it sends none.
+        BindIdentity::new(
+            self.project_root.clone(),
+            "engram-capture-hold",
+            format!("capture-{capture_id}"),
+        )
     }
 
     fn call(

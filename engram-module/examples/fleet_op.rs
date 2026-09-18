@@ -118,11 +118,11 @@ async fn run(connection_path: &Path, method: &str, params: Value) -> OpResult<Va
         json!({
             "op": "route.open",
             "target": RouteTarget::ManagementSurface { module_id: "engram".into() },
-            "identity": BindIdentity {
-                project_root: std::env::temp_dir().join("engram-fleet-op"),
-                harness: "engram-fleet-op".into(),
-                session: format!("op-{}", std::process::id()),
-            }
+            "identity": BindIdentity::new(
+                std::env::temp_dir().join("engram-fleet-op"),
+                "engram-fleet-op",
+                format!("op-{}", std::process::id()),
+            )
         }),
     )
     .await?;

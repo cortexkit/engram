@@ -211,11 +211,7 @@ async fn route_open(stream: &mut TcpStream, project_root: &Path, corr: u64) -> (
     let target = RouteTarget::ManagementSurface {
         module_id: MODULE_ID.to_string(),
     };
-    let identity = BindIdentity {
-        project_root: project_root.to_path_buf(),
-        harness: "engram-e2e".to_string(),
-        session: "session-1".to_string(),
-    };
+    let identity = BindIdentity::new(project_root, "engram-e2e", "session-1");
     let frame = control_rpc(
         stream,
         corr,
