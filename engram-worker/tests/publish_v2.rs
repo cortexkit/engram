@@ -13,9 +13,7 @@ mod sql_state {
     }
 }
 
-#[allow(dead_code)]
-#[path = "support/real_worker.rs"]
-mod real_worker;
+use engram_worker_harness as real_worker;
 #[path = "../src/rows_sql.rs"]
 mod rows_sql;
 

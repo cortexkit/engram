@@ -1,6 +1,4 @@
-#[allow(dead_code)]
-#[path = "support/real_worker.rs"]
-mod real_worker;
+use engram_worker_harness as real_worker;
 
 use ed25519_dalek::SigningKey;
 use real_worker::{runtime_availability, RuntimeAvailability, V2Credential, WorkerHarness};

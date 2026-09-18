@@ -143,8 +143,15 @@ pub enum RuntimeAvailability {
     Missing(String),
 }
 
+fn worker_manifest_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("worker harness crate has a workspace parent")
+        .join("engram-worker")
+}
+
 pub fn runtime_availability() -> RuntimeAvailability {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = worker_manifest_dir();
     let binary = if cfg!(windows) {
         manifest_dir.join("node_modules/.bin/wrangler.cmd")
     } else {
@@ -189,7 +196,7 @@ pub struct WorkerHarness {
 
 impl WorkerHarness {
     pub fn start(wrangler: PathBuf, fixtures: &[R2Fixture]) -> Result<Self, String> {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let manifest_dir = worker_manifest_dir();
         let root = unique_temp_dir()?;
         let persist_dir = root.join("state");
         fs::create_dir_all(&persist_dir)
