@@ -315,7 +315,8 @@ recovery wrapper, so a recovered device derives the same pseudonyms.
 
 **Implementation rulings (cutover).** `K_entry = HKDF(bmk_epoch0,
 info = "engram/entry-pseudonym/v1")`, derived on demand and never stored;
-`entry_pseudonym = blake3::keyed_hash(K_entry, entry_id)`. Reuse claims need
+`entry_pseudonym = blake3::keyed_hash(K_entry, entry_id)[..16]` (the wire
+and row key are 16 bytes; a keyed-hash prefix is uniform). Reuse claims need
 the sealed binding, so `ObjRef` in the manifest carries `wire_len` and
 `wire_b3` recorded at seal; the dedup map rebuilt from a published manifest
 therefore forms Reuse claims with no object fetch. The flat-closure `all`
