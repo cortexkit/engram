@@ -49,7 +49,7 @@ async fn apply_effects<B: rows_sql::SqlBackend + 'static>(
                     .map(|error| error.to_string())
                     .unwrap_or_else(|| "row transaction produced no outcome".into()),
             ))
-        });
+        })
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
