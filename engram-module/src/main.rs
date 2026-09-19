@@ -7753,7 +7753,7 @@ impl EngramState {
         // Dedup map from the store blob (fail-open to empty — §5.3:
         // a missing/corrupt cache costs duplicate uploads, never
         // correctness).
-        let mut dedup = load_dedup_map(store, &ks).unwrap_or_default();
+        let mut dedup = engram_core::dedup::DedupMap::default();
         // Capture-time dedup truth: ALWAYS reset the map to the newest
         // published head's manifest entries before capture. The map is warmed
         // with this capture's own just-minted object ids and persisted BEFORE
@@ -7764,9 +7764,19 @@ impl EngramState {
         // makes the map reflect ONLY cloud-live objects, so a failed publish
         // can never corrupt the next one. The cost is one local manifest read
         // per capture; the lost cross-unpublished-generation dedup is
-        // acceptable (duplicate uploads are waste, never incorrect). No
-        // published head: the reusable set is EMPTY by definition, so the map
-        // is cleared rather than kept (see the else branch below).
+        // acceptable (duplicate uploads are waste, never incorrect).
+        //
+        // A CLOUD DEVICE WITH NO PUBLISHED HEAD STARTS EMPTY, and that is what
+        // the branches below encode: nothing is cloud-live, so the only rows a
+        // stored map could hold are ones an earlier capture warmed and whose
+        // publish never landed -- every one of them Pending or DeletePending in
+        // the cloud. Reusing one is refused (`delete_pending_reuse`); the
+        // self-heal evicts the single id the worker named, deletes the staged
+        // generation and recaptures, and the next capture reuses the next
+        // poisoned row. That loop spent 43.7 GB of quota in ten minutes on the
+        // cutover account, paying a full fleet capture per bad id. A LOCAL-ONLY
+        // device is the opposite case: its reusable set is local staging, which
+        // is exactly what its stored map names, and no reuse can be refused.
         //
         // This reset (and the load above) runs BEFORE capture so the SAME map
         // value can be threaded into capture — where a hit skips sealing — and
@@ -7840,19 +7850,17 @@ impl EngramState {
                     ));
                 }
             }
-        } else {
-            // No published head means no object is cloud-live, so the reusable
-            // set is empty by definition. Keeping a loaded map here breaks the
-            // invariant the reset above exists to maintain: the only way such a
-            // map can hold rows is that earlier captures warmed it and their
-            // publishes never landed, so every row names an object the cloud
-            // has as Pending or DeletePending. Reusing one is refused
-            // (`delete_pending_reuse`); the self-heal evicts the single id the
-            // worker named, deletes the staged generation and recaptures, and
-            // the next capture reuses the next poisoned row. That loop spent
-            // 43.7 GB of quota in ten minutes on this account, paying a full
-            // fleet capture per bad id, before it was stopped by hand.
-            dedup = engram_core::dedup::DedupMap::default();
+        } else if ks.cloud_quota_bytes.is_none() {
+            // A LOCAL-ONLY enrollment (no cloud quota because there is no cloud)
+            // is the opposite case: its reusable set is local staging, which is
+            // exactly what the stored map names, and no reuse can be refused.
+            // Dropping it would re-seal every unchanged byte on every capture.
+            //
+            // The discriminator is the enrollment, not this run's flags: a
+            // `captureOnly` run on a CLOUD device is still a cloud device, and
+            // the objects its map names still have to exist in the cloud before
+            // a later publish may reuse them.
+            dedup = load_dedup_map(store, &ks).unwrap_or_default();
         }
 
         let replan_exclusions = store.publication_replan_exclusions().map_err(store_error)?;
@@ -13481,6 +13489,28 @@ mod tests {
             "precondition: the fixture must have no published head"
         );
 
+        // The fixture enrolls local-only because a cloud enrollment needs a
+        // credential. Recording the quota is what enrolling against a cloud
+        // durably does, and it is the field the rule reads. `Keystore` is
+        // deliberately not `Clone` (it zeroizes on drop), so this edits the
+        // custodian file rather than round-tripping the secret through memory.
+        let keystore_path = data_home.join("engram").join("keystore.json");
+        let mut custodian: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&keystore_path).expect("keystore file"))
+                .expect("keystore json");
+        custodian["cloud_quota_bytes"] = json!(96u64 * 1024 * 1024 * 1024);
+        std::fs::write(
+            &keystore_path,
+            serde_json::to_vec(&custodian).expect("serialize"),
+        )
+        .expect("record a cloud enrollment");
+        drop(ks);
+        let ks = state.enrollment().expect("reload the cloud enrollment");
+        assert!(
+            ks.cloud_quota_bytes.is_some(),
+            "precondition: the fixture must be a CLOUD enrollment, or this test \
+             exercises the local-only rule instead"
+        );
         state
             .backup_run(&json!({"captureOnly": true}))
             .expect("capture must succeed");
