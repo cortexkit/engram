@@ -9624,11 +9624,15 @@ impl EngramState {
                         .transpose()?
                         .unwrap_or(ks.device_pseudonym);
                     let row = target
-                        .get_generations(&ks.account_id, Some(device), None)
+                        .get_generations(&ks.account_id)
                         .map_err(|error| ("cloud_unreachable".to_string(), format!("{error:?}")))?
                         .into_iter()
                         .find(|row| {
-                            row.get("rank").and_then(serde_json::Value::as_u64) == Some(rank)
+                            row.get("device")
+                                .and_then(serde_json::Value::as_str)
+                                .and_then(hex_to_16)
+                                == Some(device)
+                                && row.get("rank").and_then(serde_json::Value::as_u64) == Some(rank)
                         })
                         .ok_or((
                             "not_found".to_string(),

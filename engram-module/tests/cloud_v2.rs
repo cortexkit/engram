@@ -369,7 +369,10 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
 
     let staging = daemon.temp_dir.join("data/cortexkit/engram/staging");
     std::fs::remove_dir_all(&staging).expect("published staging exists");
-    let restored = daemon.temp_dir.join("restored");
+
+    // "local-ledger-control" is deliberately not a hexadecimal device id.
+    // Restore must skip that cloud-only selector while the generation row is local.
+    let local_restore = daemon.temp_dir.join("restored-local-ledger");
     rpc(
         &mut consumer,
         route,
@@ -377,17 +380,55 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
         "restore.run",
         serde_json::json!({
             "generation": 1,
-            "targetRoot": restored,
+            "device": "local-ledger-control",
+            "targetRoot": local_restore,
             "workerUrl": worker_url,
             "accountJwt": worker_client.account_jwt(),
         }),
     )
     .await;
     assert_eq!(
-        std::fs::read(restored.join("configs_tree/changing.txt")).unwrap(),
+        std::fs::read(local_restore.join("configs_tree/changing.txt")).unwrap(),
         b"first generation\n"
     );
-    assert_eq!(std::fs::read(restored.join("configs_pages/configs/pages")).unwrap(), expected_db);
+    assert_eq!(
+        std::fs::read(local_restore.join("configs_pages/configs/pages")).unwrap(),
+        expected_db
+    );
+
+    let local_store_path = daemon.temp_dir.join("data/cortexkit/engram/store.db");
+    let local_store = rusqlite::Connection::open(&local_store_path).unwrap();
+    assert_eq!(
+        local_store
+            .execute("DELETE FROM generations WHERE device_seq = ?1", [1_i64])
+            .unwrap(),
+        1,
+        "the cloud fallback requires the requested local generation row to be absent"
+    );
+    drop(local_store);
+
+    let cloud_restore = daemon.temp_dir.join("restored-cloud-fallback");
+    rpc(
+        &mut consumer,
+        route,
+        19,
+        "restore.run",
+        serde_json::json!({
+            "generation": 1,
+            "targetRoot": cloud_restore,
+            "workerUrl": worker_url,
+            "accountJwt": worker_client.account_jwt(),
+        }),
+    )
+    .await;
+    assert_eq!(
+        std::fs::read(cloud_restore.join("configs_tree/changing.txt")).unwrap(),
+        b"first generation\n"
+    );
+    assert_eq!(
+        std::fs::read(cloud_restore.join("configs_pages/configs/pages")).unwrap(),
+        expected_db
+    );
     drop(db);
     });
 }
