@@ -12,3 +12,10 @@
 .cortexkit/
 .DS_Store
 staging/
+
+# Cloudflare worker-build regenerates this tree (and its own nested
+# .gitignore containing `*`) on every `wrangler dev` and every deploy, which
+# the real-Worker test suite runs. The nested rule already keeps the output out
+# of git; this root rule keeps it out of index corpora that walk ignore files
+# from the root and do not descend into an ignored subtree.
+engram-worker/build/
