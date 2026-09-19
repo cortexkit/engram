@@ -674,8 +674,6 @@ impl CloudTarget {
     pub fn get_generations(
         &self,
         account_id: &[u8; 16],
-        device: Option<[u8; 16]>,
-        state: Option<&str>,
     ) -> Result<Vec<serde_json::Value>, CloudError> {
         let pseudonym = self
             .mint_creds
@@ -687,25 +685,12 @@ impl CloudTarget {
         let mut cursor: Option<String> = None;
         let mut rows = Vec::new();
         loop {
-            let mut url = format!("{}/a/{}/generations", self.base_url, hex(account_id));
-            let mut separator = '?';
-            if let Some(device) = device {
-                url.push(separator);
-                separator = '&';
-                url.push_str(&format!("device={}", hex(&device)));
+            let url = format!("{}/a/{}/generations", self.base_url, hex(account_id));
+            let mut request = self.client().get(url);
+            if let Some(after) = cursor.as_deref() {
+                request = request.query(&[("after", after)]);
             }
-            if let Some(state) = state {
-                url.push(separator);
-                separator = '&';
-                url.push_str(&format!("state={state}"));
-            }
-            if let Some(cursor) = cursor.as_deref() {
-                url.push(separator);
-                url.push_str(&format!("cursor={cursor}"));
-            }
-            let response = self
-                .client()
-                .get(url)
+            let response = request
                 .bearer_auth(self.bearer())
                 .header("x-engram-device-pseudonym", hex(&pseudonym))
                 .send()
@@ -2175,6 +2160,68 @@ mod tests {
             .unwrap();
         server.join().unwrap();
         response
+    }
+
+    #[test]
+    fn generation_listing_sends_only_route_accepted_parameters() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut targets = Vec::new();
+            for body in [
+                r#"{"rows":[],"next":"page cursor/+ ="}"#,
+                r#"{"rows":[],"next":null}"#,
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 8_192];
+                let received = stream.read(&mut request).unwrap();
+                assert!(received > 0, "the fixture client must send a request");
+                let request = std::str::from_utf8(&request[..received]).unwrap();
+                targets.push(
+                    request
+                        .lines()
+                        .next()
+                        .unwrap()
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap()
+                        .to_string(),
+                );
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+            targets
+        });
+
+        let target = CloudTarget::new(format!("http://{address}"), "expired-jwt".into(), None);
+        let credentials = MintCreds {
+            device_seed: [1; 32],
+            account_id: [2; 16],
+            control_head: [3; 32],
+            account_generation: 4,
+            device_pseudonym: [5; 16],
+        };
+        *target.mint_creds.lock().unwrap() = Some(credentials.clone());
+        *target.token.lock().unwrap() = Some(TokenState {
+            token: "worker-token".into(),
+            exp_unix: u64::MAX,
+            credentials,
+        });
+
+        assert!(target.get_generations(&[0xAB; 16]).unwrap().is_empty());
+        let targets = server.join().unwrap();
+        assert_eq!(targets[0], format!("/a/{}/generations", hex(&[0xAB; 16])));
+        let second = reqwest::Url::parse(&format!("http://localhost{}", targets[1])).unwrap();
+        let query: Vec<_> = second.query_pairs().into_owned().collect();
+        assert_eq!(query, vec![("after".into(), "page cursor/+ =".into())]);
+        assert!(query
+            .iter()
+            .all(|(key, _)| ["after"].contains(&key.as_str())));
     }
 
     #[test]
