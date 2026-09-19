@@ -249,6 +249,22 @@ impl PurgedAccountWorker {
             for mut stream in listener.incoming().flatten().take(8) {
                 let mut request = [0u8; 4096];
                 let _ = stream.read(&mut request);
+                // Refuse a missing bearer exactly as the edge does. Without this
+                // the double answers an EMPTY credential, and the test would
+                // certify a module that presents nothing on /state.
+                let head = String::from_utf8_lossy(&request);
+                if !head.contains("authorization: Bearer ")
+                    && !head.contains("Authorization: Bearer ")
+                {
+                    let body = b"missing bearer token";
+                    let response = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).unwrap();
+                    stream.write_all(body).unwrap();
+                    continue;
+                }
                 // A purged account answers /state with an EMPTY ROSTER rather
                 // than 404: purge deletes rows, so the account reads like a
                 // fresh one. The device asks whether the cloud still lists it.
@@ -459,6 +475,22 @@ impl LiveRosterWorker {
             for mut stream in listener.incoming().flatten().take(8) {
                 let mut request = [0u8; 4096];
                 let _ = stream.read(&mut request);
+                // Refuse a missing bearer exactly as the edge does. Without this
+                // the double answers an EMPTY credential, and the test would
+                // certify a module that presents nothing on /state.
+                let head = String::from_utf8_lossy(&request);
+                if !head.contains("authorization: Bearer ")
+                    && !head.contains("Authorization: Bearer ")
+                {
+                    let body = b"missing bearer token";
+                    let response = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).unwrap();
+                    stream.write_all(body).unwrap();
+                    continue;
+                }
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
@@ -488,6 +520,22 @@ impl RosterlessWorker {
             for mut stream in listener.incoming().flatten().take(8) {
                 let mut request = [0u8; 4096];
                 let _ = stream.read(&mut request);
+                // Refuse a missing bearer exactly as the edge does. Without this
+                // the double answers an EMPTY credential, and the test would
+                // certify a module that presents nothing on /state.
+                let head = String::from_utf8_lossy(&request);
+                if !head.contains("authorization: Bearer ")
+                    && !head.contains("Authorization: Bearer ")
+                {
+                    let body = b"missing bearer token";
+                    let response = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).unwrap();
+                    stream.write_all(body).unwrap();
+                    continue;
+                }
                 let body = br#"{"account_generation":0,"quota_bytes":0}"#;
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",

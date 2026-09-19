@@ -478,7 +478,18 @@ impl CloudTarget {
 
     pub fn get_state(&self, account_id: &[u8; 16]) -> Result<serde_json::Value, CloudError> {
         let url = format!("{}/a/{}/state", self.base_url, hex(account_id));
-        let mut request = self.client().get(&url).bearer_auth(self.bearer());
+        // `/state` is one of the reads the edge admits on an ACCOUNT JWT, and it
+        // is the only such read: a device that cannot mint (not yet enrolled,
+        // or enrolled in a roster the cloud no longer holds) has nothing else
+        // to present. `bearer()` fails closed to an empty credential on purpose
+        // for device-token routes; here the JWT is a legitimate second arm.
+        let device_bearer = self.bearer();
+        let bearer = if device_bearer.is_empty() {
+            self.jwt.clone()
+        } else {
+            device_bearer
+        };
+        let mut request = self.client().get(&url).bearer_auth(bearer);
         let pseudonym = self
             .mint_creds
             .lock()
