@@ -56,10 +56,38 @@ async fn rpc(
     serde_json::from_slice(&frame.body).unwrap()
 }
 
+async fn rpc_error(
+    stream: &mut tokio::net::TcpStream,
+    route: (u16, u32),
+    corr: u64,
+    method: &str,
+    params: Value,
+) -> Value {
+    let frame = route_request(
+        stream,
+        route,
+        corr,
+        serde_json::json!({ "method": method, "params": params }),
+    )
+    .await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Error,
+        "{method} unexpectedly succeeded: {}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    serde_json::from_slice(&frame.body).unwrap()
+}
+
 fn bytes<const N: usize>(value: &Value, field: &str) -> [u8; N] {
     let values = value[field].as_array().expect("keystore byte array");
     assert_eq!(values.len(), N, "keystore {field} length");
     std::array::from_fn(|index| values[index].as_u64().unwrap() as u8)
+}
+
+fn fixed_hex<const N: usize>(value: &str) -> [u8; N] {
+    assert_eq!(value.len(), N * 2, "fixed-width hex");
+    std::array::from_fn(|index| u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).unwrap())
 }
 
 #[test]
@@ -67,7 +95,7 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
     let Some(wrangler) = required_runtime() else {
         return;
     };
-    let worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
+    let mut worker = WorkerHarness::start(wrangler, &[]).expect("start real Worker");
     let account_id = [0xC2; 16];
     let mut worker_client = worker
         .client_for_account(account_id)
@@ -203,22 +231,85 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
     );
 
     std::fs::write(source.join("tree/changing.txt"), b"third generation\n").unwrap();
-    let mut third_params = cloud_params(&descriptor, &source);
-    third_params["testLapseStoredReservation"] = Value::Bool(true);
-    let third = rpc(
+    let mut interrupted_params = cloud_params(&descriptor, &source);
+    interrupted_params["testStopAfterFirstUpload"] = Value::Bool(true);
+    let interrupted = rpc_error(
         &mut consumer,
         route,
         15,
         "backup.run",
-        third_params,
+        interrupted_params,
     )
     .await;
-    assert_eq!(third["result"]["published"], true, "{third}");
-    assert_eq!(
-        third["result"]["cloud"]["reservationRetries"].as_u64(),
-        Some(1),
-        "a lapsed stored reservation must rotate to a new publication id and land: {third}"
+    assert_eq!(interrupted["code"], "publish_cloud_publish_failed", "{interrupted}");
+
+    let interrupted_message = interrupted["message"].as_str().unwrap();
+    let pub_id: [u8; 16] = fixed_hex(
+        interrupted_message
+            .split("pub_id=")
+            .nth(1)
+            .and_then(|suffix| suffix.split_ascii_whitespace().next())
+            .expect("test interruption names its publication id"),
     );
+    let uploaded_id: [u8; 16] = fixed_hex(
+        interrupted_message
+            .split("object_id=")
+            .nth(1)
+            .and_then(|suffix| suffix.split(|character: char| !character.is_ascii_hexdigit()).next())
+            .expect("test interruption names its uploaded object id"),
+    );
+    let uploaded_wire = std::fs::read(
+        daemon
+            .temp_dir
+            .join("data/cortexkit/engram/staging")
+            .join(hex(&pub_id))
+            .join(hex(&uploaded_id)),
+    )
+    .unwrap();
+    let r2_key = format!("{}/{}", hex(&account_id), hex(&uploaded_id));
+    tokio::task::block_in_place(|| {
+        worker
+            .land_claimed_bytes_and_expire_reservation(
+                account_id,
+                &r2_key,
+                &uploaded_wire,
+                pub_id,
+                0,
+            )
+            .unwrap()
+    });
+
+    let mut recovery_params = serde_json::json!({
+        "workerUrl": worker_url,
+        "accountJwt": worker_client.account_jwt(),
+    });
+    recovery_params["testLapseStoredReservation"] = Value::Bool(true);
+    let replan = rpc_error(
+        &mut consumer,
+        route,
+        16,
+        "backup.publish",
+        recovery_params,
+    )
+    .await;
+    assert_eq!(replan["code"], "stale_dedup_plan", "{replan}");
+    assert!(
+        replan["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("reservation_expired_after_upload")),
+        "a lapsed Upload claim must skip futile pub_id rotation: {replan}"
+    );
+
+    let recovered = rpc(
+        &mut consumer,
+        route,
+        17,
+        "backup.run",
+        cloud_params(&descriptor, &source),
+    )
+    .await;
+    assert_eq!(recovered["result"]["published"], true, "{recovered}");
+    let recovered_rank = recovered["result"]["generation"].as_u64().unwrap();
 
     let keystore: Value = serde_json::from_slice(
         &std::fs::read(daemon.temp_dir.join("data/cortexkit/engram/keystore.json")).unwrap(),
@@ -256,9 +347,13 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
     assert!(rows
         .iter()
         .any(|row| row["rank"] == 2 && row["commit_hash"].is_string()));
-    assert!(rows
-        .iter()
-        .any(|row| row["rank"] == 3 && row["commit_hash"].is_string()));
+    assert!(rows.iter().any(
+        |row| row["rank"].as_u64() == Some(recovered_rank) && row["commit_hash"].is_string()
+    ));
+    assert!(
+        !rows.iter().any(|row| row["rank"] == 3),
+        "the abandoned partial publication must not land: {generations_body}"
+    );
 
     let staging = daemon.temp_dir.join("data/cortexkit/engram/staging");
     std::fs::remove_dir_all(&staging).expect("published staging exists");
@@ -266,7 +361,7 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
     rpc(
         &mut consumer,
         route,
-        16,
+        18,
         "restore.run",
         serde_json::json!({
             "generation": 1,
