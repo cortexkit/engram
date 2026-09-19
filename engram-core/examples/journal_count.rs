@@ -63,7 +63,10 @@ fn main() {
 
     let mut total = 0usize;
     for (entry, items) in &journal.entries {
-        let refs: usize = items.iter().map(|item| item.chunks.len()).sum();
+        let refs = engram_core::staging::entry_closure(items)
+            .map(|reference| reference.object_id)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
         let is_db = items.iter().any(|item| item.is_db);
         total += refs;
         println!("  {entry}: {refs} refs in journal (is_db={is_db})");

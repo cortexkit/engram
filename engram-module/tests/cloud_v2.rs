@@ -107,10 +107,22 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
     std::fs::create_dir_all(source.join("tree")).unwrap();
     std::fs::write(source.join("tree/stable.bin"), vec![0x51; 180_000]).unwrap();
     std::fs::write(source.join("tree/changing.txt"), b"first generation\n").unwrap();
+    let db = rusqlite::Connection::open(source.join("pages.db")).unwrap();
+    db.execute_batch("PRAGMA page_size=512; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB)").unwrap();
+    let tx = db.unchecked_transaction().unwrap();
+    {
+        let mut insert = tx.prepare("INSERT INTO t VALUES (?1, zeroblob(400))").unwrap();
+        for id in 0..30_000 {
+            insert.execute([id]).unwrap();
+        }
+    }
+    tx.commit().unwrap();
+    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let expected_db = std::fs::read(source.join("pages.db")).unwrap();
     let descriptor = daemon.temp_dir.join("engram-catalog.json");
     std::fs::write(
         &descriptor,
-        r#"{"schema_version":1,"module_id":"configs","entries":[{"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"}]}"#,
+        r#"{"schema_version":1,"module_id":"configs","entries":[{"entry_id":"configs/tree","class":"portable","mechanism":"filetree","path":"tree"},{"entry_id":"configs/pages","class":"portable","mechanism":"page-db","path":"pages.db","writer_interaction":"read-transaction-live"}]}"#,
     )
     .unwrap();
 
@@ -146,7 +158,25 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
     let entries = status["result"]["lastGeneration"]["entries"]
         .as_array()
         .expect("backup.status.lastGeneration.entries[]");
-    assert_eq!(entries.len(), 1, "{status}");
+    assert_eq!(entries.len(), 2, "{status}");
+    let capture_keys: Value = serde_json::from_slice(&std::fs::read(
+        daemon.temp_dir.join("data/cortexkit/engram/keystore.json")).unwrap()).unwrap();
+    let bmk = bytes::<32>(&serde_json::json!({"bmk": capture_keys["bmks"][0][1]}), "bmk");
+    let stage_dir = std::fs::read_dir(daemon.temp_dir.join("data/cortexkit/engram/staging"))
+        .unwrap().map(|entry| entry.unwrap().path()).find(|path| path.join("journal.bin").exists()).unwrap();
+    let staged = engram_core::staging::Staging {
+        dir: stage_dir, bmk: &bmk, account_id,
+        keyset_id: bytes(&capture_keys, "keyset_id"), key_epoch: 0,
+    }.resume().unwrap();
+    let declaration = &staged.publication.as_ref().unwrap().declaration;
+    let page_refs: Vec<_> = engram_core::staging::entry_closure(&staged.entries["configs/pages"]).collect();
+    assert!(page_refs.iter().any(|r| r.object_type == engram_core::envelope::ObjectType::PageMap && r.wire_len.unwrap() > 5 * 1024 * 1024));
+    assert!(page_refs.iter().filter(|r| r.object_type == engram_core::envelope::ObjectType::Slab).count() >= 100);
+    let pseudonym = engram_core::account::entry_pseudonym(&engram_core::account::derive_entry_pseudonym_key(&bmk), "configs/pages");
+    let support_count = declaration.support.iter().filter(|s| s.entry_pseudonym == pseudonym).count();
+    let closure_consumer = status["result"]["generationClosure"]["topConsumers"].as_array().unwrap()
+        .iter().find(|entry| entry["entryId"] == "configs/pages").unwrap();
+    assert_eq!(closure_consumer["objects"].as_u64(), Some(support_count as u64), "generationClosure must equal declaration support");
 
     std::fs::write(source.join("tree/changing.txt"), b"second generation\n").unwrap();
     let mut second_params = cloud_params(&descriptor, &source);
@@ -229,6 +259,8 @@ fn enroll_capture_publish_incremental_reuse_and_restore_from_real_worker() {
         std::fs::read(restored.join("configs_tree/changing.txt")).unwrap(),
         b"first generation\n"
     );
+    assert_eq!(std::fs::read(restored.join("configs_pages/configs/pages")).unwrap(), expected_db);
+    drop(db);
     });
 }
 

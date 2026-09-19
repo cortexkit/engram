@@ -20,6 +20,7 @@ use crate::commit::{
     CommitHeader, CommitRef, DataRef, Entry, Item, ItemKind, ObjRef, SignedCommit,
 };
 use crate::dedup::DedupMap;
+#[cfg(test)]
 use crate::envelope::ObjectType;
 use crate::staging::Journal;
 
@@ -29,6 +30,8 @@ pub const CTX_INTENT: &str = "engram/v1/intent";
 /// and which become pins on already-remote objects.
 pub struct DedupSplit {
     pub entries: Vec<Entry>,
+    /// Resolved typed support, including objects absent from the manifest.
+    pub closure: std::collections::BTreeMap<String, Vec<crate::staging::ChunkRef>>,
     /// Staged object_ids that must upload (map miss).
     pub upload_ids: Vec<[u8; 16]>,
     /// Remote object_ids reused by reference (map hit) — the intent's
@@ -36,9 +39,8 @@ pub struct DedupSplit {
     pub pin_ids: Vec<[u8; 16]>,
 }
 
-/// Convert whole-chunk items and ordered PageDb regions into manifest entries
-/// while deriving the distinct upload and pin inventories. Legacy staged PageDb
-/// slices remain publishable for crash-resume compatibility.
+/// Convert staged items into manifest entries and retain typed indirect support
+/// beside them. Upload and pin inventories cover the full generation closure.
 pub fn journal_to_entries(
     journal: &Journal,
     dedup: &DedupMap,
@@ -66,11 +68,6 @@ pub fn journal_to_entries(
                         .iter()
                         .map(|reference| {
                             if staged.is_db {
-                                if reference.staged_locally {
-                                    upload_ids.push(reference.object_id);
-                                } else {
-                                    pin_ids.push(reference.object_id);
-                                }
                                 let object = ObjRef {
                                     object_id: reference.object_id,
                                     digest: reference.digest,
@@ -93,10 +90,8 @@ pub fn journal_to_entries(
                                     None => DataRef::Whole { obj: object },
                                 }
                             } else if let Some(remote) = dedup.to_objref(&reference.digest) {
-                                pin_ids.push(remote.object_id);
                                 DataRef::Whole { obj: remote }
                             } else {
-                                upload_ids.push(reference.object_id);
                                 DataRef::Whole {
                                     obj: ObjRef {
                                         object_id: reference.object_id,
@@ -136,6 +131,14 @@ pub fn journal_to_entries(
                 .collect(),
         })
         .collect();
+    let closure = publication_closure(journal, dedup);
+    for reference in closure.values().flatten() {
+        if reference.staged_locally {
+            upload_ids.push(reference.object_id);
+        } else {
+            pin_ids.push(reference.object_id);
+        }
+    }
     entries.sort_by(|a, b| a.entry_id.cmp(&b.entry_id));
     upload_ids.sort();
     upload_ids.dedup();
@@ -143,9 +146,39 @@ pub fn journal_to_entries(
     pin_ids.dedup();
     DedupSplit {
         entries,
+        closure,
         upload_ids,
         pin_ids,
     }
+}
+
+/// Resolve the full typed per-entry support once for declaration and closure
+/// accounting. Both callers see the same dedup substitutions and indirect ids.
+pub fn publication_closure(
+    journal: &Journal,
+    dedup: &DedupMap,
+) -> std::collections::BTreeMap<String, Vec<crate::staging::ChunkRef>> {
+    journal
+        .entries
+        .iter()
+        .map(|(id, items)| {
+            let refs = crate::staging::entry_closure(items)
+                .map(|reference| {
+                    let mut resolved = reference.clone();
+                    if reference.object_type == crate::envelope::ObjectType::Chunk {
+                        if let Some(remote) = dedup.to_objref(&reference.digest) {
+                            resolved.object_id = remote.object_id;
+                            resolved.wire_len = Some(remote.wire_len);
+                            resolved.wire_b3 = Some(remote.wire_b3);
+                            resolved.staged_locally = false;
+                        }
+                    }
+                    resolved
+                })
+                .collect();
+            (id.clone(), refs)
+        })
+        .collect()
 }
 
 /// Everything the reservation binds (§7 RESERVED). `upload_set` is
@@ -200,39 +233,55 @@ impl PublicationIntent {
 /// Object support is per logical entry, while duplicate object references are
 /// collapsed in the closure and retained as distinct support edges.
 pub fn publication_declaration(
-    entries: &[Entry],
+    split: &DedupSplit,
     bmk_epoch0: &[u8; 32],
 ) -> Result<PublicationDeclaration, &'static str> {
     use std::collections::{BTreeMap, BTreeSet};
 
     let pseudonym_key = crate::account::derive_entry_pseudonym_key(bmk_epoch0);
-    let mut declared_entries = Vec::with_capacity(entries.len());
+    let mut declared_entries = Vec::with_capacity(split.entries.len());
     let mut closure = BTreeMap::<[u8; 16], PublishClaim>::new();
     let mut support = Vec::new();
 
-    for entry in entries {
+    for entry in &split.entries {
         let entry_pseudonym = crate::account::entry_pseudonym(&pseudonym_key, &entry.entry_id);
         let mut supported_objects = BTreeSet::new();
-        for item in &entry.items {
-            for data in &item.data {
-                let (reference, object_type) = match data {
-                    DataRef::Whole { obj } => (obj, ObjectType::Chunk),
-                    DataRef::Slice { slab, .. } => (slab, ObjectType::Slab),
-                };
-                let claim = PublishClaim {
-                    object_id: reference.object_id,
-                    object_type: object_type as u8,
-                    wire_len: reference.wire_len,
-                    wire_b3: reference.wire_b3,
-                };
-                if closure
-                    .insert(reference.object_id, claim.clone())
-                    .is_some_and(|existing| existing != claim)
-                {
-                    return Err("publication_object_binding_conflict");
-                }
-                supported_objects.insert(reference.object_id);
+        let references = split
+            .closure
+            .get(&entry.entry_id)
+            .ok_or("publication_entry_support_missing")?;
+        for item in entry.items.iter().filter(|item| item.kind == ItemKind::Db) {
+            let tip = match item.data.as_slice() {
+                [DataRef::Whole { obj }] => obj,
+                _ => return Err("publication_pagedb_closure_unavailable"),
+            };
+            if !references.iter().any(|r| {
+                r.object_id == tip.object_id
+                    && r.object_type == crate::envelope::ObjectType::PageMap
+            }) || (item.raw_len > 0
+                && !references
+                    .iter()
+                    .any(|r| r.object_type == crate::envelope::ObjectType::Slab))
+            {
+                return Err("publication_pagedb_closure_unavailable");
             }
+        }
+        for reference in references {
+            let claim = PublishClaim {
+                object_id: reference.object_id,
+                object_type: reference.object_type as u8,
+                wire_len: reference
+                    .wire_len
+                    .ok_or("publication_wire_length_missing")?,
+                wire_b3: reference.wire_b3.ok_or("publication_wire_digest_missing")?,
+            };
+            if closure
+                .insert(reference.object_id, claim.clone())
+                .is_some_and(|existing| existing != claim)
+            {
+                return Err("publication_object_binding_conflict");
+            }
+            supported_objects.insert(reference.object_id);
         }
         declared_entries.push(PublicationEntry {
             entry_pseudonym,
@@ -277,8 +326,14 @@ pub fn build_publication(
 ) -> (SignedCommit, DedupSplit, PublicationIntent) {
     let split = journal_to_entries(journal, dedup, key_epoch, capture_stamp);
     let commit = SignedCommit::build(header, &split.entries, signing_key);
-    validate_reference_inventory(&commit, &split.entries, &split.upload_ids, &split.pin_ids)
-        .expect("publication reference inventory diverged from manifest resolver");
+    validate_reference_inventory(
+        &commit,
+        &split.entries,
+        &split.upload_ids,
+        &split.pin_ids,
+        &split.closure,
+    )
+    .expect("publication reference inventory diverged from manifest resolver");
     let manifest = CommitRef {
         object_id: manifest_object_id,
         commit_hash: commit.commit_hash(),
@@ -305,15 +360,16 @@ pub fn build_publication(
     (commit, split, intent)
 }
 
-/// Cross-check the independent construction inventory against the manifest
-/// resolver before a publication can be acknowledged. A mismatch is a
-/// builder bug and must abort publication rather than produce an underclosed
-/// head.
+/// Require every manifest reference in the typed closure and require the upload
+/// and pin union to equal that closure exactly. Indirect objects are permitted
+/// only when the staged closure names them; missing or extraneous inventory
+/// objects still abort publication.
 pub fn validate_reference_inventory(
     commit: &SignedCommit,
     entries: &[Entry],
     upload_ids: &[[u8; 16]],
     pin_ids: &[[u8; 16]],
+    closure: &std::collections::BTreeMap<String, Vec<crate::staging::ChunkRef>>,
 ) -> Result<(), String> {
     let mut expected = std::collections::BTreeSet::new();
     expected.extend(upload_ids.iter().copied());
@@ -323,7 +379,9 @@ pub fn validate_reference_inventory(
         visited.insert(reference.object_id);
     })
     .map_err(|error| error.to_string())?;
-    if expected != visited {
+    let declared: std::collections::BTreeSet<_> =
+        closure.values().flatten().map(|r| r.object_id).collect();
+    if !visited.is_subset(&declared) || expected != declared {
         return Err(format!(
             "publication inventory mismatch: builder={}, resolver={}",
             expected.len(),
@@ -344,11 +402,13 @@ mod tests {
         entries.insert(
             "configs/tree".to_string(),
             vec![StagedItem {
+                closure_only: Vec::new(),
                 path: "a.toml".into(),
                 raw_len: 10,
                 digest: [1; 32],
                 is_db: false,
                 chunks: vec![ChunkRef {
+                    object_type: ObjectType::Chunk,
                     object_id: [2; 16],
                     digest: [3; 32],
                     raw_len: 10,
@@ -395,9 +455,69 @@ mod tests {
     }
 
     #[test]
+    fn legacy_page_db_publication_requires_recapture() {
+        let mut journal = journal();
+        journal.entries.values_mut().next().unwrap()[0].is_db = true;
+        let split = journal_to_entries(&journal, &DedupMap::default(), 0, 0);
+        assert_eq!(
+            publication_declaration(&split, &[0; 32]),
+            Err("publication_pagedb_closure_unavailable")
+        );
+    }
+
+    #[test]
+    fn inventory_requires_exact_full_closure() {
+        let mut journal = journal();
+        let item = &mut journal.entries.values_mut().next().unwrap()[0];
+        let mut indirect = item.chunks[0].clone();
+        indirect.object_id = [9; 16];
+        indirect.object_type = ObjectType::Slab;
+        item.closure_only.push(indirect);
+        let split = journal_to_entries(&journal, &DedupMap::default(), 0, 0);
+        let commit =
+            SignedCommit::build(header(), &split.entries, &SigningKey::from_bytes(&[1; 32]));
+        assert!(validate_reference_inventory(
+            &commit,
+            &split.entries,
+            &split.upload_ids,
+            &split.pin_ids,
+            &split.closure
+        )
+        .is_ok());
+        assert!(validate_reference_inventory(
+            &commit,
+            &split.entries,
+            &[[2; 16]],
+            &[],
+            &split.closure
+        )
+        .is_err());
+        assert!(validate_reference_inventory(
+            &commit,
+            &split.entries,
+            &[[2; 16], [9; 16], [8; 16]],
+            &[],
+            &split.closure
+        )
+        .is_err());
+        let mut missing_manifest = split.closure.clone();
+        missing_manifest
+            .values_mut()
+            .for_each(|refs| refs.retain(|r| r.object_id != [2; 16]));
+        assert!(validate_reference_inventory(
+            &commit,
+            &split.entries,
+            &[[9; 16]],
+            &[],
+            &missing_manifest
+        )
+        .is_err());
+    }
+
+    #[test]
     fn publication_declaration_binds_wire_objects_per_entry() {
         let split = journal_to_entries(&journal(), &DedupMap::default(), 0, 123);
-        let declaration = publication_declaration(&split.entries, &[0x42; 32]).unwrap();
+        let declaration = publication_declaration(&split, &[0x42; 32]).unwrap();
         assert_eq!(declaration.entries.len(), 1);
         assert_eq!(declaration.entries[0].object_count, 1);
         assert_eq!(declaration.closure.len(), 1);
@@ -533,6 +653,7 @@ mod tests {
         j.entries.insert(
             "alfonso/docs".to_string(),
             vec![StagedItem {
+                closure_only: Vec::new(),
                 path: "d.md".into(),
                 raw_len: 1,
                 digest: [4; 32],

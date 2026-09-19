@@ -924,28 +924,16 @@ fn saturation_status(
     })
 }
 
-/// Objects each entry contributes to the generation's closure, from the
-/// captured journal: distinct chunk object ids for chunked entries; for a
-/// PageDb entry the slabs written this capture, the head slabs still
-/// referenced, and every map object on the chain (`seq + 1`). The PageDb
-/// count mirrors the per-entry check `capture_page_db` already ran; summing
-/// across entries is the fleet-wide bound only the module can evaluate.
+/// Count the same full object support that publication resolves from the journal.
 fn generation_closure_by_entry(
     journal: &engram_core::staging::Journal,
+    dedup: &engram_core::dedup::DedupMap,
 ) -> std::collections::BTreeMap<String, u64> {
     let mut counts = std::collections::BTreeMap::new();
-    for (entry_id, items) in &journal.entries {
-        if let Some(status) = journal.page_db.get(entry_id) {
-            let map_objects = u64::from(status.seq) + 1;
-            counts.insert(
-                entry_id.clone(),
-                status.slabs_written as u64 + status.slabs_reused as u64 + map_objects,
-            );
-            continue;
-        }
-        let distinct: std::collections::BTreeSet<[u8; 16]> = items
+    for (entry_id, references) in engram_core::publish::publication_closure(journal, dedup) {
+        let distinct: std::collections::BTreeSet<[u8; 16]> = references
             .iter()
-            .flat_map(|item| item.chunks.iter().map(|chunk| chunk.object_id))
+            .map(|reference| reference.object_id)
             .collect();
         counts.insert(entry_id.clone(), distinct.len() as u64);
     }
@@ -8027,7 +8015,7 @@ impl EngramState {
         // Generation closure: every object this generation will name. The sum
         // across entries is what the cloud admits (65,536), so an over-cap
         // generation is refused here, before sealing and before any upload.
-        let closure_by_entry = generation_closure_by_entry(&journal);
+        let closure_by_entry = generation_closure_by_entry(&journal, &dedup);
         let closure_projection =
             engram_core::staging::generation_closure_over_cap(&closure_by_entry)
                 .map_err(|error| ("generation_closure_over_cap".to_string(), error.to_string()))?;
@@ -8035,8 +8023,8 @@ impl EngramState {
         // PageDb can publish many logical runs into one slab; object accounting
         // must count that slab once rather than once per manifest DataRef.
         let mut payload_objects = std::collections::BTreeMap::new();
-        for item in journal.entries.values().flatten() {
-            for reference in &item.chunks {
+        for items in journal.entries.values() {
+            for reference in engram_core::staging::entry_closure(items) {
                 payload_objects
                     .entry(reference.object_id)
                     .or_insert(reference);
@@ -8141,9 +8129,8 @@ impl EngramState {
             "keystore_corrupt".into(),
             "epoch-zero BMK required for stable entry pseudonyms".into(),
         ))?;
-        let declaration =
-            engram_core::publish::publication_declaration(&split.entries, &bmk_epoch0)
-                .map_err(|error| ("capture_failed".into(), error.to_string()))?;
+        let declaration = engram_core::publish::publication_declaration(&split, &bmk_epoch0)
+            .map_err(|error| ("capture_failed".into(), error.to_string()))?;
         journal.publication = Some(engram_core::staging::PublicationPlan {
             declaration,
             upload_ids: split.upload_ids.clone(),

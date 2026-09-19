@@ -270,6 +270,16 @@ fn fetch_data_piece(
     Ok(piece.to_vec())
 }
 
+/// Only a single whole reference on a Db item names a page-map tip. Legacy
+/// slab slices continue through the ordinary data-piece materializer.
+#[cfg(feature = "capture-db")]
+fn page_map_tip(item: &crate::commit::Item) -> Option<&ObjRef> {
+    match (item.kind, item.data.as_slice()) {
+        (crate::commit::ItemKind::Db, [DataRef::Whole { obj }]) => Some(obj),
+        _ => None,
+    }
+}
+
 #[cfg(feature = "capture-db")]
 pub fn restore_page_db(
     source: &dyn ChunkSource,
@@ -433,15 +443,11 @@ pub fn materialize_selected(
                 continue;
             }
 
-            if item.kind == crate::commit::ItemKind::Db && item.data.len() == 1 {
-                if let crate::commit::DataRef::Whole { obj } = &item.data[0] {
-                    #[cfg(feature = "capture-db")]
-                    {
-                        restore_page_db(source, obj, &dest)?;
-                        copied.push(item.path.clone());
-                        continue;
-                    }
-                }
+            #[cfg(feature = "capture-db")]
+            if let Some(tip) = page_map_tip(item) {
+                restore_page_db(source, tip, &dest)?;
+                copied.push(item.path.clone());
+                continue;
             }
 
             use std::io::Write as _;
@@ -806,6 +812,11 @@ impl RestoreRun<'_> {
                 }
                 if item.kind == crate::commit::ItemKind::Tombstone {
                     continue; // deliberate absence — nothing materializes
+                }
+                #[cfg(feature = "capture-db")]
+                if let Some(tip) = page_map_tip(item) {
+                    restore_page_db(self.source, tip, &dest)?;
+                    continue;
                 }
                 // Stream chunk-by-chunk into the temp file with a
                 // running item hash — never hold the whole item in

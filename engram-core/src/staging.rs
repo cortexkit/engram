@@ -2,7 +2,7 @@
 //! entries, seal payload objects, and commit a durable encrypted journal.
 //!
 //! Filetree and WholeDb items use content-defined chunks. PageDb contributes
-//! run-compressed slab slices. Every mechanism shares the same ciphertext-only
+//! a map tip and indirect map/slab support. Every mechanism shares the same ciphertext-only
 //! object staging, fsync barrier, encrypted journal, and crash-resume contract.
 
 use std::collections::BTreeMap;
@@ -23,10 +23,11 @@ pub struct StagedSlice {
     pub len: u64,
 }
 
-/// One payload-object reference in the would-be commit body. Legacy journals
-/// contain only whole chunks; PageDb records slab slices in the additive fields.
+/// One typed payload-object reference in the staged generation's closure.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ChunkRef {
+    #[serde(default = "default_object_type", with = "staged_object_type")]
+    pub object_type: ObjectType,
     pub object_id: [u8; 16],
     /// BLAKE3 of the complete chunk or slab plaintext (§6.0 ObjRef).
     pub digest: [u8; 32],
@@ -54,6 +55,24 @@ pub struct ChunkRef {
     /// dir; false when a dedup-map hit names an already-published remote object.
     #[serde(default = "default_staged_locally")]
     pub staged_locally: bool,
+}
+
+fn default_object_type() -> ObjectType {
+    ObjectType::Chunk
+}
+
+mod staged_object_type {
+    use super::ObjectType;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &ObjectType, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u8(*value as u8)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<ObjectType, D::Error> {
+        ObjectType::from_u8(u8::deserialize(deserializer)?)
+            .ok_or_else(|| serde::de::Error::custom("unknown staged object type"))
+    }
 }
 
 fn default_encoding_id() -> u8 {
@@ -87,7 +106,7 @@ impl CaptureCost {
             .fold(0u64, |total, item| total.saturating_add(item.raw_len));
         let mut local_objects = std::collections::BTreeMap::new();
         for item in items {
-            for reference in &item.chunks {
+            for reference in item.chunks.iter().chain(&item.closure_only) {
                 if reference.staged_locally {
                     local_objects
                         .entry(reference.object_id)
@@ -125,9 +144,37 @@ pub struct StagedItem {
     /// PageDb items publish as `ItemKind::Db`; absent means the legacy File kind.
     #[serde(default)]
     pub is_db: bool,
-    /// Whole chunks for File/WholeDb, or ordered whole-region refs for PageDb.
-    /// Legacy journals may still contain PageDb slab slices.
+    /// Whole chunks for File/WholeDb, or only the map tip for PageDb.
     pub chunks: Vec<ChunkRef>,
+    /// Indirect objects required by this item but not listed in the manifest.
+    #[serde(default)]
+    pub closure_only: Vec<ChunkRef>,
+}
+
+/// Enumerate the full generation support, including indirect PageDb objects.
+pub fn entry_closure(items: &[StagedItem]) -> impl Iterator<Item = &ChunkRef> {
+    items
+        .iter()
+        .flat_map(|item| item.chunks.iter().chain(&item.closure_only))
+}
+
+/// Reject older PageDb journals that lack typed indirect references: they cannot
+/// enumerate all objects required for restoration and must be recaptured.
+pub fn validate_page_db_closure(items: &[StagedItem]) -> Result<(), &'static str> {
+    for item in items.iter().filter(|item| item.is_db) {
+        if item.chunks.len() != 1
+            || item.chunks[0].object_type != ObjectType::PageMap
+            || item.chunks[0].slice.is_some()
+            || (item.raw_len > 0
+                && !item
+                    .closure_only
+                    .iter()
+                    .any(|r| r.object_type == ObjectType::Slab))
+        {
+            return Err("publication_pagedb_closure_unavailable");
+        }
+    }
+    Ok(())
 }
 
 /// Cloud head persisted with a publication plan so retries bind the same CAS.
@@ -378,6 +425,7 @@ pub enum StageError {
     /// Journal missing or its `complete` flag unset — partial staging.
     Incomplete,
     GenerationClosureOverCap(GenerationClosureOverCap),
+    PublicationClosureUnavailable(&'static str),
     #[cfg(feature = "capture-db")]
     PageMap(crate::capture_db::PageMapError),
 }
@@ -831,6 +879,7 @@ impl Staging<'_> {
             if let Some(row) = map.lookup(&digest) {
                 if row.slice.is_none() {
                     return Ok(ChunkRef {
+                        object_type: ObjectType::Chunk,
                         object_id: row.object_id,
                         digest,
                         raw_len: piece.len() as u64,
@@ -857,6 +906,7 @@ impl Staging<'_> {
         let mut fh = fs::File::create(&f)?;
         fh.write_all(&wire)?;
         Ok(ChunkRef {
+            object_type: ObjectType::Chunk,
             object_id,
             digest,
             raw_len: piece.len() as u64,
@@ -881,7 +931,7 @@ impl Staging<'_> {
             .entries
             .values()
             .flatten()
-            .flat_map(|item| item.chunks.iter())
+            .flat_map(|item| item.chunks.iter().chain(&item.closure_only))
             .filter(|chunk| chunk.staged_locally)
             .map(|chunk| chunk.object_id)
             .collect();
@@ -948,6 +998,7 @@ impl Staging<'_> {
             digest: *hasher.finalize().as_bytes(),
             is_db: false,
             chunks,
+            closure_only: Vec::new(),
         })
     }
 
@@ -1092,6 +1143,9 @@ impl Staging<'_> {
         if !journal.complete {
             return Err(StageError::Incomplete);
         }
+        for items in journal.entries.values() {
+            validate_page_db_closure(items).map_err(StageError::PublicationClosureUnavailable)?;
+        }
         Ok(journal)
     }
 
@@ -1099,11 +1153,7 @@ impl Staging<'_> {
     /// plaintext before a caller selects a slab range.
     pub fn read_chunk(&self, r: &ChunkRef) -> Result<Vec<u8>, StageError> {
         let wire = fs::read(self.dir.join(hex(&r.object_id)))?;
-        let object_type = if r.slice.is_some() {
-            ObjectType::Slab
-        } else {
-            ObjectType::Chunk
-        };
+        let object_type = r.object_type;
         let out = open(self.bmk, &self.ctx(r.object_id, object_type), &wire)?;
         if *blake3::hash(&out).as_bytes() != r.digest || out.len() as u64 != r.raw_len {
             return Err(StageError::Envelope(EnvelopeError::ObjectCorrupt));

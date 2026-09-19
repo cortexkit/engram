@@ -706,6 +706,7 @@ fn test_pagemap_cp2p_test_9_repack_progress() {
 
         let map = MaterializedPageMap {
             map_object_count: 1,
+            map_objects: vec![dummy_tip.clone()],
             tip_ref: dummy_tip.clone(),
             header: PageMapHeader {
                 format_version: 1,
@@ -812,6 +813,7 @@ fn test_pagemap_cp2p_test_9_repack_progress() {
 
         let map = MaterializedPageMap {
             map_object_count: 1,
+            map_objects: vec![dummy_tip.clone()],
             tip_ref: dummy_tip.clone(),
             header: PageMapHeader {
                 format_version: 1,
@@ -861,6 +863,7 @@ fn test_pagemap_cp2p_test_9_repack_progress() {
         }
         let map = MaterializedPageMap {
             map_object_count: 1,
+            map_objects: vec![dummy_tip.clone()],
             tip_ref: dummy_tip.clone(),
             header: PageMapHeader {
                 format_version: 1,
@@ -1437,6 +1440,7 @@ fn test_pagemap_repack_cap_escalation() {
     }
     let map = MaterializedPageMap {
         map_object_count: 1,
+        map_objects: vec![dummy_tip.clone()],
         tip_ref: dummy_tip,
         header: PageMapHeader {
             format_version: 1,
